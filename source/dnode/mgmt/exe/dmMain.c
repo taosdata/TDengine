@@ -31,6 +31,10 @@
 #include "tmisce.h"
 #include "tss.h"
 #include "version.h"
+#include "vnode.h"
+
+extern int32_t vmOfflineCopyVnode(const char *source, const char *destination);
+extern int32_t vmOfflineSplitVnodeList(const char *vnodeDir, int32_t sourceId, int32_t firstId, int32_t secondId);
 
 #ifdef TD_JEMALLOC_ENABLED
 #define ALLOW_FORBID_FUNC
@@ -136,6 +140,7 @@ static struct {
   bool modifySdb;
   char sdbJsonFile[PATH_MAX];
   bool flushMnode;
+  int32_t splitVgId;
   bool generateGrant;
   bool memDbg;
 
@@ -1288,11 +1293,233 @@ static int32_t dmFinalizeRestoreOption(void) {
   return TSDB_CODE_SUCCESS;
 }
 
+static int32_t dmSplitMarkerPath(char *path, size_t size) {
+  int written = snprintf(path, size, "%s%s.offline-split-in-progress", tsDataDir, TD_DIRSEP);
+  return written < 0 || (size_t)written >= size ? TSDB_CODE_OUT_OF_RANGE : 0;
+}
+
+static int32_t dmWriteSplitMarker(int32_t vgId) {
+  char path[PATH_MAX] = {0};
+  int32_t code = dmSplitMarkerPath(path, sizeof(path));
+  if (code != 0) return code;
+  TdFilePtr file = taosOpenFile(path, TD_FILE_CREATE | TD_FILE_EXCL | TD_FILE_WRITE | TD_FILE_NOFOLLOW);
+  if (file == NULL) return terrno;
+  char message[128] = {0};
+  int length = snprintf(message, sizeof(message), "offline split vgId:%d in progress\n", vgId);
+  if (taosWriteFile(file, message, length) != length) code = terrno != 0 ? terrno : TSDB_CODE_FAILED;
+  if (code == 0) code = taosFsyncFile(file);
+  int32_t closeCode = taosCloseFile(&file);
+  if (code == 0) code = closeCode;
+  if (code == 0) code = taosFsyncDirectory(tsDataDir);
+  return code;
+}
+
+static int32_t dmRemoveSplitMarker(void) {
+  char path[PATH_MAX] = {0};
+  int32_t code = dmSplitMarkerPath(path, sizeof(path));
+  if (code == 0) code = taosRemoveFile(path);
+  if (code == 0) code = taosFsyncDirectory(tsDataDir);
+  return code;
+}
+
+static int32_t dmOfflineSplit(int32_t vgId) {
+#if !defined(LINUX)
+  dError("offline split is not supported on this platform");
+  return TSDB_CODE_OPS_NOT_SUPPORT;
+#endif
+  if (tsDiskCfgNum > 1) return TSDB_CODE_OPS_NOT_SUPPORT;
+  int32_t code = 0;
+  SDiskCfg fallbackDisk = {.level = 0, .primary = 1};
+  tstrncpy(fallbackDisk.dir, tsDataDir, sizeof(fallbackDisk.dir));
+  SDiskCfg *disks = tsDiskCfgNum > 0 ? tsDiskCfg : &fallbackDisk;
+  int32_t diskCount = tsDiskCfgNum > 0 ? tsDiskCfgNum : 1;
+  STfs *sourceTfs = NULL;
+  code = tfsOpen(disks, diskCount, &sourceTfs);
+  if (code != 0) {
+    dError("offline split failed to open source disk layout: %s", tstrerror(code));
+    return code;
+  }
+  bool singleDisk = tfsIsSingleDiskLayout(sourceTfs);
+  tfsClose(sourceTfs);
+  if (!singleDisk) {
+    dError("offline split requires exactly one level-0 disk");
+    return TSDB_CODE_OPS_NOT_SUPPORT;
+  }
+  SMndOfflineSplit *handle = NULL;
+  SMndOfflineSplitPlan plan = {0};
+  STfs *stageTfs[2] = {NULL, NULL};
+  bool stageCreated[2] = {false, false};
+  bool vnodeInitialized = false;
+  bool committed = false;
+  char mnodePath[PATH_MAX], vnodeDir[PATH_MAX], sourcePath[PATH_MAX];
+  char stageRoot[2][PATH_MAX], stageVnode[2][PATH_MAX], stageSource[2][PATH_MAX];
+  char stageResult[2][PATH_MAX], finalPath[2][PATH_MAX], sourceRel[64], destRel[2][64];
+  int firstId = 0, secondId = 0;
+  if (snprintf(mnodePath, sizeof(mnodePath), "%s%smnode", tsDataDir, TD_DIRSEP) >= sizeof(mnodePath) ||
+      snprintf(vnodeDir, sizeof(vnodeDir), "%s%svnode", tsDataDir, TD_DIRSEP) >= sizeof(vnodeDir) ||
+      snprintf(sourcePath, sizeof(sourcePath), "%s%svnode%d", vnodeDir, TD_DIRSEP, vgId) >= sizeof(sourcePath)) {
+    return TSDB_CODE_OUT_OF_RANGE;
+  }
+  code = dmWriteSplitMarker(vgId);
+  if (code != 0) goto done;
+  code = mndOfflineSplitPrepare(mnodePath, vgId, &handle, &plan);
+  if (code != 0) goto done;
+  code = vnodeInit(NULL);
+  if (code != 0) {
+    dError("offline split failed to initialize vnode: %s", tstrerror(code));
+    goto done;
+  }
+  vnodeInitialized = true;
+  firstId = plan.leftVgId;
+  secondId = plan.rightVgId;
+  if (firstId <= 0 || secondId <= 0 || firstId == secondId || firstId == vgId || secondId == vgId) {
+    code = TSDB_CODE_INVALID_CFG;
+    dError("offline split returned invalid target vgroup ids: source:%d left:%d right:%d", vgId, firstId, secondId);
+    goto done;
+  }
+  int ids[2] = {firstId, secondId};
+  int sourceRelLen = snprintf(sourceRel, sizeof(sourceRel), "vnode%svnode%d", TD_DIRSEP, vgId);
+  if (sourceRelLen < 0 || sourceRelLen >= sizeof(sourceRel)) {
+    code = TSDB_CODE_OUT_OF_RANGE;
+    goto done;
+  }
+  for (int index = 0; index < 2; ++index) {
+    if (snprintf(stageRoot[index], sizeof(stageRoot[index]), "%s%s.offline-split-%d-%d", tsDataDir, TD_DIRSEP,
+                 vgId, index) >= sizeof(stageRoot[index]) ||
+        snprintf(stageVnode[index], sizeof(stageVnode[index]), "%s%svnode", stageRoot[index], TD_DIRSEP) >= sizeof(stageVnode[index]) ||
+        snprintf(stageSource[index], sizeof(stageSource[index]), "%s%svnode%d", stageVnode[index], TD_DIRSEP, vgId) >= sizeof(stageSource[index]) ||
+        snprintf(stageResult[index], sizeof(stageResult[index]), "%s%svnode%d", stageVnode[index], TD_DIRSEP, ids[index]) >= sizeof(stageResult[index]) ||
+        snprintf(finalPath[index], sizeof(finalPath[index]), "%s%svnode%d", vnodeDir, TD_DIRSEP, ids[index]) >= sizeof(finalPath[index])) {
+      code = TSDB_CODE_OUT_OF_RANGE;
+      goto done;
+    }
+    int destRelLen = snprintf(destRel[index], sizeof(destRel[index]), "vnode%svnode%d", TD_DIRSEP, ids[index]);
+    if (destRelLen < 0 || destRelLen >= sizeof(destRel[index])) {
+      code = TSDB_CODE_OUT_OF_RANGE;
+      goto done;
+    }
+    if (taosCheckExistFile(finalPath[index])) { code = TSDB_CODE_INVALID_CFG; goto done; }
+    code = taosMkDirExclusive(stageRoot[index]);
+    if (code != 0) goto done;
+    stageCreated[index] = true;
+    code = taosMkDirExclusive(stageVnode[index]);
+    if (code != 0) goto done;
+    code = vmOfflineCopyVnode(sourcePath, stageSource[index]);
+    if (code != 0) goto done;
+    SDiskCfg cfg = {.level = 0, .primary = 1};
+    tstrncpy(cfg.dir, stageRoot[index], sizeof(cfg.dir));
+    code = tfsOpen(&cfg, 1, &stageTfs[index]);
+    if (code != 0) goto done;
+    SAlterVnodeHashRangeReq req = {.srcVgId = vgId, .dstVgId = ids[index],
+        .hashBegin = index == 0 ? plan.hashBegin : plan.hashMiddle + 1,
+        .hashEnd = index == 0 ? plan.hashMiddle : plan.hashEnd};
+    code = vnodeOfflineSplitMaterialize(sourceRel, destRel[index], &req, plan.hashBegin, plan.hashEnd, 0,
+                                        stageTfs[index]);
+    if (code != 0) goto done;
+    tfsClose(stageTfs[index]);
+    stageTfs[index] = NULL;
+    code = taosFsyncDirTreeNoFollow(stageResult[index]);
+    if (code != 0) goto done;
+    code = taosFsyncDirectory(stageVnode[index]);
+    if (code != 0) goto done;
+  }
+  for (int index = 0; index < 2; ++index) {
+    code = taosRenameDirNoReplace(stageResult[index], finalPath[index]);
+    if (code != 0) goto done;
+    code = taosFsyncDirectory(vnodeDir);
+    if (code != 0) goto done;
+  }
+  code = mndOfflineSplitCommit(handle);
+  if (code != 0) goto done;
+  code = vmOfflineSplitVnodeList(vnodeDir, vgId, firstId, secondId);
+  if (code == 0) code = taosFsyncDirectory(vnodeDir);
+  if (code != 0) goto done;
+  committed = true;
+  code = taosRemovePrivateDir(sourcePath);
+  if (code == 0) code = taosFsyncDirectory(vnodeDir);
+done:
+  for (int index = 0; index < 2; ++index) if (stageTfs[index] != NULL) tfsClose(stageTfs[index]);
+  mndOfflineSplitClose(handle);
+  if (vnodeInitialized) vnodeCleanup();
+  for (int index = 0; index < 2; ++index) {
+    if (stageCreated[index]) {
+      int32_t cleanupCode = taosRemovePrivateDir(stageRoot[index]);
+      if (cleanupCode != 0) {
+        dError("offline split failed to remove staging directory %s: %s", stageRoot[index], tstrerror(cleanupCode));
+        if (code == 0) code = cleanupCode;
+      }
+    }
+  }
+  if (committed && code != 0) dError("offline split published metadata but failed to remove old vnode");
+  if (code == 0) code = taosFsyncDirectory(tsDataDir);
+  if (code == 0) code = dmRemoveSplitMarker();
+  if (code != 0) {
+    dError("offline split vgId:%d failed with code:%d (%s)", vgId, code, tstrerror(code));
+    printf("offline split failed: %s; restore the complete backup before starting taosd\n", tstrerror(code));
+    if (code == TSDB_CODE_VND_OFFLINE_SPLIT_WAL_VERSION_MISMATCH) {
+      const char *recovery =
+          "For this error, restore the complete backup taken before the split and start taosd. Stop all writes, "
+          "execute FLUSH DATABASE successfully, stop taosd again, and take a new backup before retrying the split.";
+      dError("offline split recovery: %s", recovery);
+      printf("%s\n", recovery);
+    }
+  } else {
+    dInfo("offline split vgId:%d completed, new vgIds:%d,%d", vgId, firstId, secondId);
+    printf("offline split vgId:%d completed, new vgIds:%d,%d\n", vgId, firstId, secondId);
+  }
+  return code;
+}
+
+static int32_t dmParseSplitArgs(int32_t argc, char const *argv[]) {
+  bool hasSplit = false;
+  for (int32_t index = 1; index < argc; ++index) {
+    if (strcmp(argv[index], "--split") == 0) hasSplit = true;
+  }
+  if (!hasSplit) return 0;
+
+  bool hasConfig = false;
+  bool parsedSplit = false;
+  for (int32_t index = 1; index < argc; ++index) {
+    if (strcmp(argv[index], "-c") == 0 && !hasConfig && index + 1 < argc &&
+        argv[index + 1][0] != '-' && argv[index + 1][0] != '\0') {
+      hasConfig = true;
+      ++index;
+      continue;
+    }
+    if (strcmp(argv[index], "--split") == 0 && !parsedSplit && index + 2 < argc &&
+        strcmp(argv[index + 1], "vgroup") == 0) {
+      const char *value = argv[index + 2];
+      int64_t vgId = 0;
+      if (*value == '\0') goto invalid;
+      for (const char *digit = value; *digit != '\0'; ++digit) {
+        if (*digit < '0' || *digit > '9') goto invalid;
+        vgId = vgId * 10 + (*digit - '0');
+        if (vgId > INT32_MAX) goto invalid;
+      }
+      if (vgId == 0) goto invalid;
+      global.splitVgId = (int32_t)vgId;
+      parsedSplit = true;
+      index += 2;
+      continue;
+    }
+    goto invalid;
+  }
+  return 0;
+
+invalid:
+  printf("invalid split arguments; use --split vgroup <positive vgroup id> [-c configDir]\n");
+  return TSDB_CODE_INVALID_CFG;
+}
+
 static int32_t dmParseArgs(int32_t argc, char const *argv[]) {
   global.startTime = taosGetTimestampMs();
   memset(&global.repairOpt, 0, sizeof(global.repairOpt));
   memset(&global.restoreOpt, 0, sizeof(global.restoreOpt));
   global.restoreOpt.verify = 1;
+  global.splitVgId = 0;
+
+  int32_t splitCode = dmParseSplitArgs(argc, argv);
+  if (splitCode != 0) return splitCode;
 
   int32_t cmdEnvIndex = 0;
   bool    hasOtherOptions = false;
@@ -1304,6 +1531,13 @@ static int32_t dmParseArgs(int32_t argc, char const *argv[]) {
   }
   memset(global.envCmd, 0, (argc - 1) * sizeof(char *));
   for (int32_t i = 1; i < argc; ++i) {
+    if (strcmp(argv[i], "--split") == 0) {
+      // dmParseSplitArgs already validated the complete split invocation and rejects
+      // options other than -c. This loop skips its operands but still parses -c;
+      // revisit hasOtherOptions and the finalizers if split combinations are expanded.
+      i += 2;
+      continue;
+    }
     bool    optionParsed = false;
     int32_t code =
         dmParseRewriteEndpointsOption(argc, argv, &i, &optionParsed);
@@ -1522,6 +1756,7 @@ static void dmPrintHelp() {
   printf("%s%s%s%s\n", indent, "-e,", indent, DM_ENV_CMD);
   printf("%s%s%s%s\n", indent, "-E,", indent, DM_ENV_FILE);
   printf("%s%s%s%s\n", indent, "-r,", indent, DM_REPAIR_MODE);
+  printf("%s--split vgroup <vgid>  split a vgroup offline\n", indent);
   printf("%s%s%s%s\n", indent, "--rewrite-endpoints-precheck DIR --map 'oldFQDN:oldPort=newFQDN:newPort' [--map ...]",
          indent, DM_REWRITE_PRECHECK);
   printf("%s%s%s%s\n", indent, "--rewrite-endpoints-apply DIR", indent, DM_REWRITE_APPLY);
@@ -1663,6 +1898,7 @@ void    dmTestResetState(void) {
   global.runRepairFlow = false;
   global.printHelp = false;
   global.printRepairHelp = false;
+  global.splitVgId = 0;
   memset(&global.restoreOpt, 0, sizeof(global.restoreOpt));
 }
 #endif
@@ -1812,6 +2048,16 @@ int mainWindows(int argc, char **argv) {
     return code;
   }
 
+  char splitMarker[PATH_MAX] = {0};
+  code = dmSplitMarkerPath(splitMarker, sizeof(splitMarker));
+  if (code != 0 || taosCheckExistFile(splitMarker)) {
+    printf("offline split was interrupted; restore the complete backup before starting taosd\n");
+    dError("offline split marker exists or cannot be checked: %s", splitMarker);
+    taosCloseLog();
+    taosCleanupArgs();
+    return EXIT_FAILURE;
+  }
+
   if ((code = dmRewriteEndpointsCheckLeftovers(configDir)) != 0) {
     dError("failed to start since an endpoint rewrite backup was left behind");
     taosCloseLog();
@@ -1922,6 +2168,31 @@ int mainWindows(int argc, char **argv) {
     return code == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
   }
 #endif
+
+  if (global.splitVgId != 0) {
+    TdFilePtr lock = NULL;
+    code = dmCheckRunning(tsDataDir, &lock);
+    if (code != 0) {
+      printf("failed to split vgroup %d: stop taosd first: %s\n", global.splitVgId, tstrerror(code));
+      if (lock != NULL) {
+        int32_t closeCode = taosCloseFile(&lock);
+        if (closeCode != 0) {
+          printf("failed to release split lock: %s\n", tstrerror(closeCode));
+        }
+      }
+    } else {
+      code = dmOfflineSplit(global.splitVgId);
+      int32_t closeCode = taosCloseFile(&lock);
+      if (closeCode != 0) {
+        printf("failed to release split lock: %s\n", tstrerror(closeCode));
+      }
+    }
+    taosCleanupCfg();
+    taosCloseLog();
+    taosCleanupArgs();
+    taosConvDestroy();
+    return code == 0 ? EXIT_SUCCESS : EXIT_FAILURE;
+  }
 
   if (global.flushMnode) {
     int32_t   code = 0;

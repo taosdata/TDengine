@@ -26,12 +26,14 @@
 extern "C" {
 #endif
 
-// Exposed (non-static) purely so unit tests can exercise the sdb.json
-// import/export field-mapping logic in mndDump.c without booting a full
-// mnode; not part of any public API. Keep in sync with mndDump.c's switch
-// statements (dumpRecordFields/applyOverlay) if a table type is added.
+// Internal helpers for sdb.json field mapping and offline split validation.
+// Keep field mapping declarations in sync with mndDump.c when adding a table type.
 ESdbType sdbTypeFromName(const char *name);
 bool     isOverlayType(ESdbType t);
+int32_t mndValidateOfflineWalBoundary(int64_t snapshot, int64_t first, int64_t last, int64_t committed);
+int32_t mndValidateOfflineSnapshotBoundary(int64_t apply, int64_t last, int64_t committed, int64_t walSnapshot);
+int32_t mndBuildOfflineSplitVgroups(const SVgObj *source, int32_t firstId, SVgObj *left, SVgObj *right);
+int32_t mndValidateOfflineVgroupRanges(const SDbObj *db, const SVgObj *groups, int32_t count);
 
 void overlayDnode(SDnodeObj *p, SJson *f);
 void overlayVgroup(SVgObj *p, SJson *f);

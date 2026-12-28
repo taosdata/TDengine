@@ -31,13 +31,132 @@
 #include <limits>
 #include <thread>
 #include <vector>
+#include <fstream>
+#include <string>
+#include <unistd.h>
+#include <sys/stat.h>
 
 extern "C" {
 #include "tmsg.h"
+#include "tjson.h"
+#include "tglobal.h"
 #include "vmInt.h"
 }
 
 namespace {
+
+extern "C" int32_t vmOfflineCopyVnode(const char *source, const char *destination);
+extern "C" int32_t vmOfflineSplitVnodeList(const char *vnodeDir, int32_t sourceId, int32_t leftId, int32_t rightId);
+
+struct TempDirectoryGuard {
+  const char *path;
+  ~TempDirectoryGuard() { taosRemoveDir(path); }
+};
+
+TEST(vmOfflineSplit, copiesIndependentFilesAndRejectsExistingDestination) {
+#if defined(__APPLE__)
+  char directory[] = "/private/tmp/td-vnode-copy-XXXXXX";
+#else
+  char directory[] = "/tmp/td-vnode-copy-XXXXXX";
+#endif
+  ASSERT_NE(mkdtemp(directory), nullptr);
+  TempDirectoryGuard directoryGuard{directory};
+  std::string source = std::string(directory) + "/source";
+  std::string destination = std::string(directory) + "/destination";
+  ASSERT_EQ(mkdir(source.c_str(), 0700), 0);
+  ASSERT_EQ(mkdir((source + "/nested").c_str(), 0700), 0);
+  std::ofstream(source + "/nested/data") << "original";
+  ASSERT_EQ(vmOfflineCopyVnode(source.c_str(), destination.c_str()), 0);
+  std::ofstream(destination + "/nested/data") << "changed";
+  std::ifstream original(source + "/nested/data");
+  std::string value;
+  original >> value;
+  EXPECT_EQ(value, "original");
+  EXPECT_NE(vmOfflineCopyVnode(source.c_str(), destination.c_str()), 0);
+  unlink((source + "/nested/data").c_str());
+  unlink((destination + "/nested/data").c_str());
+  rmdir((source + "/nested").c_str());
+  rmdir((destination + "/nested").c_str());
+  rmdir(source.c_str());
+  rmdir(destination.c_str());
+  rmdir(directory);
+}
+
+TEST(vmOfflineSplit, rejectsSymlinkAndExistingEmptyDestination) {
+#if defined(__APPLE__)
+  char directory[] = "/private/tmp/td-vnode-links-XXXXXX";
+#else
+  char directory[] = "/tmp/td-vnode-links-XXXXXX";
+#endif
+  ASSERT_NE(mkdtemp(directory), nullptr);
+  TempDirectoryGuard directoryGuard{directory};
+  std::string source = std::string(directory) + "/source";
+  std::string destination = std::string(directory) + "/destination";
+  ASSERT_EQ(mkdir(source.c_str(), 0700), 0);
+  ASSERT_EQ(mkdir(destination.c_str(), 0700), 0);
+  EXPECT_NE(vmOfflineCopyVnode(source.c_str(), destination.c_str()), 0);
+  ASSERT_EQ(rmdir(destination.c_str()), 0);
+  ASSERT_EQ(symlink("/etc/passwd", (source + "/link").c_str()), 0);
+  EXPECT_NE(vmOfflineCopyVnode(source.c_str(), destination.c_str()), 0);
+  EXPECT_FALSE(taosCheckExistFile((destination + "/link").c_str()));
+  unlink((source + "/link").c_str());
+  EXPECT_FALSE(taosCheckExistFile(destination.c_str()));
+  ASSERT_EQ(symlink(source.c_str(), (std::string(directory) + "/alias").c_str()), 0);
+  EXPECT_NE(vmOfflineCopyVnode((std::string(directory) + "/alias").c_str(), destination.c_str()), 0);
+  unlink((std::string(directory) + "/alias").c_str());
+  rmdir(source.c_str());
+  rmdir(directory);
+}
+
+TEST(vmOfflineSplit, replacesOneManifestEntryAndPreservesOthers) {
+  struct EncryptStatusGuard {
+    int32_t saved = tsEncryptKeysStatus;
+    ~EncryptStatusGuard() { tsEncryptKeysStatus = saved; }
+  } guard;
+  tsEncryptKeysStatus = TSDB_ENCRYPT_KEY_STAT_NOT_EXIST;
+  char directory[] = "/tmp/td-vnode-list-XXXXXX";
+  ASSERT_NE(mkdtemp(directory), nullptr);
+  TempDirectoryGuard directoryGuard{directory};
+  std::string path = std::string(directory) + "/vnodes.json";
+  std::ofstream(path) << R"({"vnodes":[{"vgId":2,"dropped":0,"vgVersion":5,"diskPrimary":0,"future":"keep"},{"vgId":9,"dropped":0,"vgVersion":7,"diskPrimary":0}]})";
+  EXPECT_NE(vmOfflineSplitVnodeList(directory, 2, 9, 11), 0);
+  EXPECT_NE(vmOfflineSplitVnodeList(directory, 2, 10, 9), 0);
+  ASSERT_EQ(vmOfflineSplitVnodeList(directory, 2, 10, 11), 0);
+  std::ifstream input(path);
+  std::string json((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+  SJson *root = tjsonParse(json.c_str());
+  ASSERT_NE(root, nullptr);
+  SJson *vnodes = tjsonGetObjectItem(root, "vnodes");
+  ASSERT_EQ(tjsonGetArraySize(vnodes), 3);
+  EXPECT_EQ(cJSON_GetObjectItem(static_cast<cJSON *>(tjsonGetArrayItem(vnodes, 0)), "vgId")->valueint, 10);
+  EXPECT_STREQ(cJSON_GetObjectItem(static_cast<cJSON *>(tjsonGetArrayItem(vnodes, 0)), "future")->valuestring, "keep");
+  EXPECT_EQ(cJSON_GetObjectItem(static_cast<cJSON *>(tjsonGetArrayItem(vnodes, 1)), "vgId")->valueint, 11);
+  EXPECT_EQ(cJSON_GetObjectItem(static_cast<cJSON *>(tjsonGetArrayItem(vnodes, 2)), "vgId")->valueint, 9);
+  tjsonDelete(root);
+  EXPECT_NE(vmOfflineSplitVnodeList(directory, 2, 12, 13), 0);
+  unlink(path.c_str());
+  rmdir(directory);
+}
+
+TEST(vmOfflineSplit, rejectsOversizedManifestWithoutChangingIt) {
+  struct EncryptStatusGuard {
+    int32_t saved = tsEncryptKeysStatus;
+    ~EncryptStatusGuard() { tsEncryptKeysStatus = saved; }
+  } guard;
+  tsEncryptKeysStatus = TSDB_ENCRYPT_KEY_STAT_NOT_EXIST;
+  char directory[] = "/tmp/td-vnode-large-XXXXXX";
+  ASSERT_NE(mkdtemp(directory), nullptr);
+  TempDirectoryGuard directoryGuard{directory};
+  std::string path = std::string(directory) + "/vnodes.json";
+  std::string content = "{\"padding\":\"" + std::string(2 * 1024 * 1024, 'x') + "\",\"vnodes\":[{\"vgId\":2}]}";
+  { std::ofstream output(path); output << content; }
+  EXPECT_EQ(vmOfflineSplitVnodeList(directory, 2, 10, 11), TSDB_CODE_OUT_OF_RANGE);
+  std::ifstream input(path);
+  std::string actual((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+  EXPECT_EQ(actual, content);
+  unlink(path.c_str());
+  rmdir(directory);
+}
 
 constexpr int32_t kNodeInfoCapacity = TSDB_MAX_REPLICA + TSDB_MAX_LEARNER_REPLICA;
 

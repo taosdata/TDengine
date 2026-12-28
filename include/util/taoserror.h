@@ -728,6 +728,7 @@ int32_t  taosGetErrSize();
 #define TSDB_CODE_VND_TXN_MSGS_NOT_READY        TAOS_DEF_ERROR_CODE(0, 0x0546)
 // txn WAL cache: messages permanently lost (WAL truncated / corrupted), caller should skip
 #define TSDB_CODE_VND_TXN_MSGS_LOST             TAOS_DEF_ERROR_CODE(0, 0x0547)
+#define TSDB_CODE_VND_OFFLINE_SPLIT_WAL_VERSION_MISMATCH TAOS_DEF_ERROR_CODE(0, 0x0548)
 
 // tsdb
 #define TSDB_CODE_TDB_INVALID_TABLE_ID          TAOS_DEF_ERROR_CODE(0, 0x0600)

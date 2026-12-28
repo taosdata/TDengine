@@ -22,6 +22,99 @@
 
 #define MAX_CONTENT_LEN 2 * 1024 * 1024
 
+int32_t vmOfflineCopyVnode(const char *source, const char *destination) {
+  if (source == NULL || destination == NULL) return TSDB_CODE_INVALID_PARA;
+  int32_t code = taosCopyDirNoFollow(source, destination);
+  if (code != 0) dError("offline vnode copy %s to %s failed since %s; restore from backup if needed", source,
+                        destination, tstrerror(code));
+  return code;
+}
+
+int32_t vmOfflineSplitVnodeList(const char *vnodeDir, int32_t sourceId, int32_t firstId, int32_t secondId) {
+  if (vnodeDir == NULL || sourceId <= 0 || firstId <= 0 || secondId <= 0 || sourceId == firstId ||
+      sourceId == secondId || firstId == secondId) return TSDB_CODE_INVALID_PARA;
+  char path[PATH_MAX] = {0};
+  int length = snprintf(path, sizeof(path), "%s%svnodes.json", vnodeDir, TD_DIRSEP);
+  if (length < 0 || length >= sizeof(path)) return TSDB_CODE_OUT_OF_RANGE;
+  char *content = NULL;
+  int32_t contentLen = 0;
+  int32_t code = taosReadCfgFile(path, &content, &contentLen);
+  if (code != 0) return code;
+  if (contentLen > MAX_CONTENT_LEN) {
+    taosMemoryFree(content);
+    return TSDB_CODE_OUT_OF_RANGE;
+  }
+  cJSON *root = cJSON_Parse(content);
+  taosMemoryFree(content);
+  if (root == NULL) return TSDB_CODE_INVALID_JSON_FORMAT;
+  cJSON *vnodes = cJSON_GetObjectItem(root, "vnodes");
+  if (!cJSON_IsArray(vnodes)) {
+    code = TSDB_CODE_INVALID_JSON_FORMAT;
+    goto done;
+  }
+  int sourceIndex = -1;
+  int count = cJSON_GetArraySize(vnodes);
+  for (int index = 0; index < count; ++index) {
+    cJSON *entry = cJSON_GetArrayItem(vnodes, index);
+    cJSON *id = cJSON_GetObjectItem(entry, "vgId");
+    if (!cJSON_IsNumber(id) || id->valuedouble < 1 || id->valuedouble > INT32_MAX ||
+        id->valuedouble != (double)(int32_t)id->valuedouble) {
+      code = TSDB_CODE_INVALID_JSON_FORMAT;
+      goto done;
+    }
+    if (id->valueint == firstId || id->valueint == secondId || (id->valueint == sourceId && sourceIndex >= 0)) {
+      code = TSDB_CODE_INVALID_PARA;
+      goto done;
+    }
+    if (id->valueint == sourceId) sourceIndex = index;
+  }
+  if (sourceIndex < 0) {
+    code = TSDB_CODE_INVALID_PARA;
+    goto done;
+  }
+  cJSON *sourceEntry = cJSON_GetArrayItem(vnodes, sourceIndex);
+  cJSON *first = cJSON_Duplicate(sourceEntry, true);
+  cJSON *second = cJSON_Duplicate(sourceEntry, true);
+  if (first == NULL || second == NULL) {
+    cJSON_Delete(first);
+    cJSON_Delete(second);
+    code = TSDB_CODE_OUT_OF_MEMORY;
+    goto done;
+  }
+  cJSON_SetNumberValue(cJSON_GetObjectItem(first, "vgId"), firstId);
+  cJSON_SetNumberValue(cJSON_GetObjectItem(second, "vgId"), secondId);
+  if (!cJSON_ReplaceItemInArray(vnodes, sourceIndex, first)) {
+    cJSON_Delete(first);
+    cJSON_Delete(second);
+    code = TSDB_CODE_OUT_OF_MEMORY;
+    goto done;
+  }
+  if (!cJSON_InsertItemInArray(vnodes, sourceIndex + 1, second)) {
+    // The in-memory tree is discarded below; the original file is unchanged because writing happens later.
+    cJSON_Delete(second);
+    code = TSDB_CODE_OUT_OF_MEMORY;
+    goto done;
+  }
+  content = cJSON_PrintUnformatted(root);
+  if (content == NULL) {
+    code = TSDB_CODE_OUT_OF_MEMORY;
+    goto done;
+  }
+  if (strlen(content) > MAX_CONTENT_LEN) {
+    cJSON_free(content);
+    content = NULL;
+    code = TSDB_CODE_OUT_OF_RANGE;
+    goto done;
+  }
+  code = taosWriteCfgFile(path, content, strlen(content));
+  cJSON_free(content);
+done:
+  cJSON_Delete(root);
+  if (code != 0) dError("offline vnode list split vgId:%d failed since %s; restore from backup if needed", sourceId,
+                        tstrerror(code));
+  return code;
+}
+
 int32_t vmGetAllVnodeListFromHash(SVnodeMgmt *pMgmt, int32_t *numOfVnodes, SVnodeObj ***ppVnodes) {
   int32_t num = 0;
   int32_t size = taosHashGetSize(pMgmt->runngingHash);

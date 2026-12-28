@@ -221,6 +221,7 @@ typedef struct SMnode {
   int32_t        syncRef;
   bool           stopped;
   bool           restored;
+  bool           strictOfflineReplay;
   bool           deploy;
   int8_t         sodPhase;
   int8_t         macActive;
