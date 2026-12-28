@@ -2535,11 +2535,14 @@ TEST(FunctionMgtTest, validatesAllMySqlDateTimeUserInputTypes) {
   ASSERT_EQ(TSDB_CODE_SUCCESS, fmFuncMgtInit());
   const std::vector<int8_t> strings = {TSDB_DATA_TYPE_NULL, TSDB_DATA_TYPE_VARCHAR, TSDB_DATA_TYPE_NCHAR};
   std::vector<int8_t> dates = strings;
+  // GCC 14 reports a stringop-overflow if push_back grows a vector copied at its exact size.
+  dates.reserve(strings.size() + 1);
   dates.push_back(TSDB_DATA_TYPE_TIMESTAMP);
   const std::vector<int8_t> integers = {
       TSDB_DATA_TYPE_TINYINT, TSDB_DATA_TYPE_SMALLINT, TSDB_DATA_TYPE_INT, TSDB_DATA_TYPE_BIGINT,
       TSDB_DATA_TYPE_UTINYINT, TSDB_DATA_TYPE_USMALLINT, TSDB_DATA_TYPE_UINT, TSDB_DATA_TYPE_UBIGINT};
   std::vector<int8_t> modes = integers;
+  modes.reserve(integers.size() + 1);
   modes.push_back(TSDB_DATA_TYPE_NULL);
   std::vector<int8_t> numbers = modes;
   numbers.insert(numbers.end(), {TSDB_DATA_TYPE_FLOAT, TSDB_DATA_TYPE_DOUBLE,
