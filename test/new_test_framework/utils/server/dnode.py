@@ -307,7 +307,7 @@ class TDDnode:
             else:
                 if self.asan:
                     asanDir = "%s/asan/dnode%d.asan" % (self.path, self.index)
-                    cmd = "nohup %s -c %s > /dev/null 2> %s & " % (
+                    cmd = 'ASAN_OPTIONS="${TD_TAOSD_ASAN_OPTIONS:-detect_odr_violation=0:malloc_context_size=10:quarantine_size_mb=64:detect_leaks=1}" nohup %s -c %s > /dev/null 2> %s & ' % (
                         self.binPath,
                         self.cfgDir,
                         asanDir,
@@ -419,7 +419,7 @@ class TDDnode:
             else:
                 if self.asan:
                     asanDir = "%s/asan/dnode%d.asan" % (self.path, self.index)
-                    cmd = "nohup %s -c %s > /dev/null 2> %s & " % (
+                    cmd = 'ASAN_OPTIONS="${TD_TAOSD_ASAN_OPTIONS:-detect_odr_violation=0:malloc_context_size=10:quarantine_size_mb=64:detect_leaks=1}" nohup %s -c %s > /dev/null 2> %s & ' % (
                         self.binPath,
                         self.cfgDir,
                         asanDir,
@@ -526,7 +526,7 @@ class TDDnode:
             else:
                 if self.asan:
                     asanDir = "%s/asan/dnode%d.asan" % (self.path, self.index)
-                    cmd = "nohup %s -c %s > /dev/null 2> %s & " % (
+                    cmd = 'ASAN_OPTIONS="${TD_TAOSD_ASAN_OPTIONS:-detect_odr_violation=0:malloc_context_size=10:quarantine_size_mb=64:detect_leaks=1}" nohup %s -c %s > /dev/null 2> %s & ' % (
                         self.binPath,
                         self.cfgDir,
                         asanDir,

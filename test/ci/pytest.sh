@@ -29,9 +29,15 @@ fi
 
 # malloc_context_size=10: 每次分配只记录10层调用栈（默认30），大幅减少 ASAN 内存开销，避免 OOM-kill
 # quarantine_size_mb=64:  减小 ASAN 隔离区（默认256MB），进一步降低内存峰值
-# detect_leaks 默认开启（不设置 detect_leaks=0），由 checkAsan.sh 过滤 Python/numpy 等已知噪声，
-#              只统计调用栈中含 TDinternal/TDengine 路径的泄漏帧。
-export ASAN_OPTIONS=detect_odr_violation=0:malloc_context_size=10:quarantine_size_mb=64
+# Python 测试进程保留 ASan 的越界/UAF 检测，但关闭 LSan：CPython、NumPy、pandas
+# 在解释器退出时会保留大量进程级对象，LSan 将其报为 ~1.3MB 的“泄漏”，会淹没
+# 真正的 pytest 失败。策略是“仅 taosd 保留 LSan”：原生 taosd 启动时通过
+# TD_TAOSD_ASAN_OPTIONS 恢复 LSan 并沿用同一组内存上限；taosadapter、
+# taosbenchmark、taosdump、taos CLI 等其他 pytest 后代产品进程不再检查泄漏。
+_asan_base="detect_odr_violation=0:malloc_context_size=10:quarantine_size_mb=64"
+export ASAN_OPTIONS="${_asan_base}:detect_leaks=0"
+export TD_TAOSD_ASAN_OPTIONS="${_asan_base}:detect_leaks=1"
+unset _asan_base
 
 # Get script directory
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
