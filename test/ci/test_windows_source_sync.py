@@ -375,19 +375,38 @@ class SourceSyncTest(unittest.TestCase):
                 ci.prepare_external_build(source)
             remove.assert_called_once_with(external_build)
 
+    def test_go_caches_exist_before_cmake_and_respect_runner_overrides(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            workspace = Path(temporary).resolve()
+            source = workspace / "tsdb"
+            cache = workspace / "ci-cache"
+            go = cache / "go-toolchains" / ci.GO_TOOLCHAIN_VERSION / "bin" / "go.exe"
+            go.parent.mkdir(parents=True)
+            go.touch()
+            with patch.dict(os.environ, {}, clear=True):
+                for root in (cache, workspace / "custom"):
+                    expected = {"GOMODCACHE": str(root / "go-mod"), "GOCACHE": str(root / "go-build")}
+                    environment = {"PATH": "tools"}
+                    if root != cache:
+                        environment.update(expected)
+                    ci.install_go_toolchain(source, environment)
+                    for name, path in expected.items():
+                        self.assertEqual(environment[name], path)
+                        self.assertTrue(Path(path).is_dir())
+
     def test_cargo_prefetch_retries_the_whole_fetch_before_failing_the_build(self):
         with tempfile.TemporaryDirectory() as temporary:
-            source = Path(temporary)
+            source = Path(temporary).resolve() / "tsdb"
             debug_dir = source / "debug"
             environment = {"PATH": "tools"}
             connector_dir = source / "source" / "taos-connector-rust"
             manifest = str(connector_dir / "Cargo.toml")
             expected_environment = {
                 **environment,
-                "CARGO_HOME": str(debug_dir / "build" / "taos-connector-rust" / "cargo-home"),
+                "CARGO_HOME": str(source.parent / "ci-cache" / "cargo-home"),
                 "CARGO_TARGET_DIR": str(debug_dir / "build" / "taos-connector-rust" / "target"),
                 "GIT_CONFIG_GLOBAL": str(
-                    debug_dir / "build" / "taos-connector-rust" / "cargo-home" / "gitconfig"
+                    source.parent / "ci-cache" / "cargo-home" / "gitconfig"
                 ),
                 "CARGO_HTTP_TIMEOUT": "120",
                 "CARGO_NET_RETRY": "5",
@@ -422,7 +441,7 @@ class SourceSyncTest(unittest.TestCase):
 
     def test_cargo_prefetch_uses_the_cmake_mirror_configuration(self):
         with tempfile.TemporaryDirectory() as temporary:
-            source = Path(temporary)
+            source = Path(temporary).resolve() / "tsdb"
             debug_dir = source / "debug"
             connector_dir = source / "source" / "taos-connector-rust"
             connector_dir.mkdir(parents=True)
@@ -443,7 +462,7 @@ class SourceSyncTest(unittest.TestCase):
                     source, debug_dir, environment, "cargo", attempts=1,
                 )
 
-            cargo_home = debug_dir / "build" / "taos-connector-rust" / "cargo-home"
+            cargo_home = source.parent / "ci-cache" / "cargo-home"
             self.assertEqual(
                 (cargo_home / "config.toml").read_text(encoding="utf-8"),
                 internal_config.read_text(encoding="utf-8"),
@@ -699,6 +718,41 @@ class SourceSyncTest(unittest.TestCase):
         pytest.assert_not_called()
         stop.assert_not_called()
         collect.assert_called_once()
+
+
+class StabilityInstallationTest(unittest.TestCase):
+    def test_install_build_uses_fresh_source_even_with_skip_flags(self):
+        args = ["run_windows_ci.py", "--install-stability", "install", "--artifact-dir", "artifacts"]
+        env = dict(WIN_SKIP_BUILD="true", WIN_TSDB_SRC="src", WIN_DEBUG_DIR="debug")
+        with patch.object(sys, "argv", args), patch.dict(os.environ, env), \
+             patch.object(ci, "print_host_identity"), patch.object(ci, "build") as build, \
+             patch.object(ci, "install_stability_build") as install:
+            self.assertEqual(ci.main(), 0)
+        build.assert_called_once_with(Path("src"), Path("debug"), Path("artifacts"))
+        install.assert_called_once_with(Path("debug"), Path("install"))
+
+    def test_install_verifies_the_runtime_and_stages_ws(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            bin_dir = root / "build" / "bin"
+            bin_dir.mkdir(parents=True)
+            ws = ci.rust_shared_library_path(root)
+            ws.parent.mkdir(parents=True)
+            ws.write_bytes(b"websocket")
+            installed = root / "install"
+            installed.mkdir()
+            for name in (*ci.BUILD_BINARIES, "taos.dll", "taosnative.dll", "pthreadVC3.dll"):
+                (bin_dir / name).write_text(name)
+                (installed / name).write_text(name)
+            (installed / "taosws.dll").write_bytes(ws.read_bytes())
+            with patch.object(ci, "visual_studio_environment", return_value={}), \
+                 patch.object(ci, "run", return_value=SimpleNamespace(returncode=0)) as run:
+                ci.install_stability_build(root, installed)
+                self.assertEqual(run.call_args.args[0], ["cmake", "--install", str(root)])
+                self.assertEqual(run.call_args.kwargs["env"]["TD_STABILITY_INSTALL_DIR"], str(installed))
+                (installed / "taosnative.dll").write_bytes(b"stale")
+                with self.assertRaisesRegex(RuntimeError, "taosnative.dll"):
+                    ci.install_stability_build(root, installed)
 
 
 class TestSystemRuntimeDllIsolation(unittest.TestCase):

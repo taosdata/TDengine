@@ -25,6 +25,9 @@ if exist C:\\TDengine\\data\\dnode\\dnodeCfg.json (
   echo The default data directory C:/TDengine/data contains old data of tdengine 2.x, please clear it before installing!
 )
 
+rem CI stops services before building and retains their registration.
+if defined TD_STABILITY_INSTALL_DIR goto :install_files
+
 rem // stop and delete service
 mshta vbscript:createobject("shell.application").shellexecute("%~s0",":stop_delete","","runas",1)(window.close)
 
@@ -40,6 +43,7 @@ call :check_svc taosd
 call :check_svc taosadapter
 call :check_svc taoskeeper
 
+:install_files
 set source_dir=%2
 set source_dir=%source_dir:/=\\%
 set binary_dir=%3
@@ -51,6 +55,10 @@ set install_fq_runtime_libs=%TD_INSTALL_FQ_RUNTIME_LIBS%
 set build_with_odbc=%TD_BUILD_WITH_ODBC%
 set target_dir=C:\\TDengine
 
+if defined TD_STABILITY_INSTALL_DIR (
+    set "target_dir=%TD_STABILITY_INSTALL_DIR%"
+    set "COPYCMD=/Y"
+)
 if not exist %target_dir% (
     mkdir %target_dir%
 )
@@ -63,7 +71,7 @@ if not exist %target_dir%\\include (
 if not exist %target_dir%\\driver (
     mkdir %target_dir%\\driver
 )
-if not exist C:\\TDengine\\cfg\\taos.cfg (
+if not exist %target_dir%\\cfg\\taos.cfg (
     copy %source_dir%\\packaging\\cfg\\taos.cfg %target_dir%\\cfg\\taos.cfg > nul
 )
 
@@ -193,6 +201,9 @@ if exist %binary_dir%\\build\\bin\\taosadapter.exe (
 if exist %binary_dir%\\build\\bin\\taoskeeper.exe (
     copy %binary_dir%\\build\\bin\\taoskeeper.exe %target_dir% > nul
 )
+
+rem The stability installer verifies the copied files and synchronizes System32.
+if defined TD_STABILITY_INSTALL_DIR exit /b 0
 
 mshta vbscript:createobject("shell.application").shellexecute("%~s0",":hasAdmin","","runas",1)(window.close)
 

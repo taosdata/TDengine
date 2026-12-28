@@ -78,6 +78,7 @@ CTEST_HOST = "localhost"
 CTEST_PORT = 6030
 GIT_LOCK_WAIT_SECONDS = 60
 WINDOWS_CMAKE_BUILD_TYPE = "Debug"
+GO_TOOLCHAIN_VERSION = "v0.0.1-go1.26.4.windows-amd64"
 CARGO_GIT_MIRRORS = (
     (
         "https://github.com/taosdata/ring.git",
@@ -624,9 +625,14 @@ def rust_shared_library_path(debug_dir, build_type=WINDOWS_CMAKE_BUILD_TYPE):
     return debug_dir / "build" / "taos-connector-rust" / "target" / profile / "taosws.dll"
 
 
+def ci_cache_dir(source_dir):
+    return source_dir.resolve().parent / "ci-cache"
+
+
 def install_go_toolchain(source_dir, environment):
-    cache_root = Path(os.environ.get("WIN_GO_TOOLCHAIN_CACHE", source_dir.parent / "ci-cache" / "go-toolchains"))
-    version = "v0.0.1-go1.26.4.windows-amd64"
+    cache_dir = ci_cache_dir(source_dir)
+    cache_root = Path(os.environ.get("WIN_GO_TOOLCHAIN_CACHE", cache_dir / "go-toolchains"))
+    version = GO_TOOLCHAIN_VERSION
     destination = cache_root / version
     go_binary = next(destination.glob("**/bin/go.exe"), None)
     if go_binary is None:
@@ -648,6 +654,12 @@ def install_go_toolchain(source_dir, environment):
     environment["GOPROXY"] = "https://nexus.tdengine.net/repository/goproxy/,direct"
     environment["GOSUMDB"] = "sum.golang.org"
     environment["GODEBUG"] = "http2client=0"
+    # Keeper selects its persistent cache only if GOMODCACHE exists at configure time.
+    for name, subdir in (("GOMODCACHE", "go-mod"), ("GOCACHE", "go-build")):
+        path = environment.get(name) or str(cache_dir / subdir)
+        Path(path).mkdir(parents=True, exist_ok=True)
+        environment[name] = path
+        print(f"[windows-ci] {name}={path}", flush=True)
 
 
 def perl_flavour(perl):
@@ -803,7 +815,7 @@ def install_strawberry_perl(source_dir):
     later runs.  Only the perl/ tree of the archive is unpacked, a fifth of
     it; the MinGW toolchain Strawberry ships with is not needed.
     """
-    cache_root = Path(os.environ.get("WIN_STRAWBERRY_PERL_CACHE", source_dir.parent / "ci-cache" / "strawberry-perl"))
+    cache_root = Path(os.environ.get("WIN_STRAWBERRY_PERL_CACHE", ci_cache_dir(source_dir) / "strawberry-perl"))
     destination = cache_root / STRAWBERRY_PERL_VERSION
     perl = destination / "perl" / "bin" / "perl.exe"
     if perl.exists():
@@ -1072,11 +1084,15 @@ def mark_external_build_complete(source_dir):
     (external_dir / EXTERNAL_BUILD_MARKER).write_text("complete\n", encoding="ascii")
 
 
+def connector_cargo_home(source_dir):
+    return ci_cache_dir(source_dir) / "cargo-home"
+
+
 def prefetch_cargo_dependencies(source_dir, debug_dir, environment, cargo, attempts=3):
     connector_dir = source_dir / "source" / "taos-connector-rust"
     manifest = connector_dir / "Cargo.toml"
     rust_base_dir = debug_dir / "build" / "taos-connector-rust"
-    cargo_home = rust_base_dir / "cargo-home"
+    cargo_home = connector_cargo_home(source_dir)
     target_dir = rust_base_dir / "target"
     cargo_home.mkdir(parents=True, exist_ok=True)
     target_dir.mkdir(parents=True, exist_ok=True)
@@ -1164,8 +1180,9 @@ def build(source_dir, debug_dir, artifact_dir):
     # provider plugin; on Windows it is built with the HTTP transport only (no
     # Arrow/gRPC runtime is linked or built), so this adds no Arrow dependency.
     configure = [
-        cmake, "..", "-G", "NMake Makefiles JOM", f"-DCMAKE_MAKE_PROGRAM={jom}",
+        cmake, str(source_dir.resolve()), "-G", "NMake Makefiles JOM", f"-DCMAKE_MAKE_PROGRAM={jom}",
         f"-DCMAKE_BUILD_TYPE={WINDOWS_CMAKE_BUILD_TYPE}",
+        f"-DTD_CONNECTOR_CARGO_HOME:PATH={connector_cargo_home(source_dir).as_posix()}",
         f"-DOPENSSL_PERL_EXECUTABLE={openssl_perl}",
         "-DBUILD_ENTERPRISE=ON", "-DBUILD_TEST=ON", "-DBUILD_TOOLS=ON", "-DBUILD_ADAPTER=ON", "-DBUILD_KEEPER=ON",
         "-DBUILD_RUST=ON", "-DBUILD_WITH_MARIADB=ON", "-DBUILD_WITH_LIBPQ=ON", "-DBUILD_WITH_ODBC=ON",
@@ -2361,6 +2378,22 @@ def prune_windows_logs(root, current, *, apply=False, now=None):
             print(f"[windows-ci] log retention skipped {candidate}: {error}", flush=True)
 
 
+def install_stability_build(debug_dir, install_dir):
+    # The connector build produces taosws.dll outside the install input tree.
+    bin_dir = debug_dir / "build" / "bin"
+    ws = rust_shared_library_path(debug_dir)
+    shutil.copy2(ws, bin_dir / "taosws.dll")
+    environment = visual_studio_environment()
+    environment["TD_STABILITY_INSTALL_DIR"] = str(install_dir)
+    cmake = environment.get("WIN_CMAKE_EXECUTABLE", "cmake")
+    if run([cmake, "--install", str(debug_dir)], cwd=debug_dir, env=environment).returncode:
+        fail("Windows stability installation failed")
+    # The batch installer does not propagate every copy failure.
+    for name in (*BUILD_BINARIES, "taos.dll", "taosnative.dll", "pthreadVC3.dll", "taosws.dll"):
+        if file_sha256(bin_dir / name) != file_sha256(install_dir / name):
+            fail(f"Installed file does not match the current build: {name}")
+
+
 def main():
     # GitLab consumes UTF-8, while redirected Python stdout on Windows may
     # default to GBK. Failure logs can contain Unicode outside that code page.
@@ -2379,6 +2412,7 @@ def main():
     log_name = f"PR-{mr}-{pipeline}" + (f"-job-{job}" if managed_logs else "")
     parser.add_argument("--log-dir", type=Path)
     parser.add_argument("--artifact-dir", type=Path, default=Path(os.environ.get("CI_PROJECT_DIR", REPOSITORY_ROOT)) / "ci-artifacts" / "windows")
+    parser.add_argument("--install-stability", type=Path, help="Build and install for Windows stability tests only")
     parser.add_argument("--skip-build", action="store_true", default=os.environ.get("WIN_SKIP_BUILD", "").lower() in {"1", "true", "yes"})
     parser.add_argument("--skip-ctest", action="store_true", default=os.environ.get("WIN_SKIP_CTEST", "").lower() in {"1", "true", "yes"})
     parser.add_argument("--skip-packaging-tests", action="store_true", default=os.environ.get("WIN_SKIP_PACKAGING_TESTS", "").lower() in {"1", "true", "yes"})
@@ -2397,6 +2431,10 @@ def main():
             except OSError as error:
                 print(f"[windows-ci] log retention unavailable: {error}", flush=True)
     print_host_identity()
+    if arguments.install_stability:
+        build(arguments.source_dir, arguments.debug_dir, arguments.artifact_dir)
+        install_stability_build(arguments.debug_dir, arguments.install_stability)
+        return 0
     result = 1
     ctest_result = 1
     ctest_failures = []
