@@ -53,6 +53,13 @@
 
 #include <stdint.h>
 
+/* C linkage: the variables are defined in tdTestSeam.c (C), and C++ test
+ * translation units reference them directly; MSVC would otherwise mangle the
+ * C++ references and fail to link. */
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 /* utility */
 extern void *gTdSeam_taosArrayAddBatch;
 
@@ -121,6 +128,10 @@ extern void *gTdSeam_qExecTaskOpt;
 extern void *gTdSeam_tDeserializeSUpdateIpWhiteDual;
 extern void *gTdSeam_tDeserializeRetrieveAnalyticAlgoRsp;
 extern void *gTdSeam_tDeserializeSRetrieveDateTimeWhiteListRsp;
+
+#ifdef __cplusplus
+}
+#endif
 
 /* Real entry point for the one function whose replacement still has to free the
  * container.  It lives next to the engine, so a test calls it directly instead
