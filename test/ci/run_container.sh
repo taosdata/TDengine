@@ -674,7 +674,7 @@ if [[ ${#fq_runner[@]} == 0 && "$cmd" == *"/19-FederatedQuery/test_fq_oracle_win
 fi
 
 mock_env=""
-if [[ "${CHILD_PIPELINE_NAME:-}" == "tsdb-ci-linux" && "${cmd}" =~ (cases/[^[:space:]]+\.py) ]]; then
+if [[ "${CHILD_PIPELINE_NAME:-}" == "tsdb-ci-linux" || "${CHILD_PIPELINE_NAME:-}" == "tsdb-coverage" ]] && [[ "${cmd}" =~ (cases/[^[:space:]]+\.py) ]]; then
   case_file="${REPDIR}/test/${BASH_REMATCH[1]}"
   if [[ -f "${case_file}" ]]; then
     mock_mode=$(sed -n 's/^XNODED_CI_MOCK_MODE = "\(syntax\|priv\|busy\)"$/\1/p' "${case_file}")

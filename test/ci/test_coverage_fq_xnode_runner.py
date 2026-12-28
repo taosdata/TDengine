@@ -1,0 +1,63 @@
+# Copyright (c) 2026 TAOS Data, Inc. <jhtao@taosdata.com>
+#
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# This program is free software: you can use, redistribute, and/or modify
+# it under the terms of the GNU Affero General Public License, version 3
+# or later ("AGPL"), as published by the Free Software Foundation.
+#
+# This program is distributed in the hope that it will be useful, but WITHOUT
+# ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+# FITNESS FOR A PARTICULAR PURPOSE.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program. If not, see <http://www.gnu.org/licenses/>.
+
+"""Coverage case containers must follow the current tsdb-ci lease and Xnode mock."""
+
+from pathlib import Path
+import unittest
+
+
+CI_DIR = Path(__file__).resolve().parent
+TEST_DIR = CI_DIR.parent
+COVERAGE_LAUNCHER = CI_DIR / "cov" / "run_coverage_container_internal.sh"
+COVERAGE_FUNC = CI_DIR / "cov" / "run_coverage_func.sh"
+RUN_CONTAINER = CI_DIR / "run_container.sh"
+XNODE_DIR = TEST_DIR / "cases" / "42-Xnode"
+
+
+class CoverageFqXnodeRunnerTests(unittest.TestCase):
+    def test_coverage_launcher_matches_tsdb_ci_case_runtime(self):
+        text = COVERAGE_LAUNCHER.read_text(encoding="utf-8")
+        self.assertIn("docker_cmd=(docker run --privileged=true)", text)
+        self.assertIn("CI_ASAN_BUILD=1", text)
+        self.assertIn("XNODED_TEST_MOCK_MODE", text)
+        self.assertIn("XNODED_CI_MOCK_MODE", text)
+        self.assertIn("FQ_INFLUX_HOST_18", text)
+        self.assertIn("influx18:", text)
+
+    def test_xnode_cases_declare_the_mock_mode_coverage_injects(self):
+        expected = {
+            "test_xnode.py": "syntax",
+            "test_xnode_credential.py": "syntax",
+            "test_xnode_restart.py": "syntax",
+            "test_xnode_sixstar_write.py": "priv",
+            "test_xnode_undrain_busy.py": "busy",
+        }
+        for name, mode in expected.items():
+            text = (XNODE_DIR / name).read_text(encoding="utf-8")
+            self.assertIn(f'XNODED_CI_MOCK_MODE = "{mode}"', text)
+
+    def test_coverage_retries_federated_prepare_failures(self):
+        text = COVERAGE_FUNC.read_text(encoding="utf-8")
+        self.assertIn("did not become queryable in time", text)
+        self.assertIn("prepare_failed_s", text)
+
+    def test_linux_runner_enables_xnode_mock_on_coverage_pipeline(self):
+        text = RUN_CONTAINER.read_text(encoding="utf-8")
+        self.assertIn('CHILD_PIPELINE_NAME:-}" == "tsdb-coverage"', text)
+
+
+if __name__ == "__main__":
+    unittest.main()

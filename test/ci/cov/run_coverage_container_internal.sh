@@ -410,6 +410,17 @@ if fq_ci_needs_databases "$cmd" && [[ "${FQ_CI_CONTAINER_ENV:-1}" == "1" ]]; the
         echo "ERROR: FQ container runner not found. Set FQ_CI_RUNNER to tools/cicd/tsdb-test-pipeline/fq/run-ci.py" >&2
         exit 1
     }
+    # tsdb-ci runs the runner from the current pipeline checkout. Coverage falls
+    # back to the host copy under /root/tsdb, which must speak the same lease
+    # protocol. An older runner publishes InfluxDB 3.0 as host "influx" and
+    # leaves InfluxDB 1.8 on the bare-metal default port 18085, so pytest then
+    # probes influx:18085 and setup fails before any federated SQL runs.
+    fq_runner_dir="$(dirname "${FQ_RUNNER}")"
+    if ! grep -q 'FQ_INFLUX_HOST_18' "${FQ_RUNNER}" || \
+       ! grep -q 'influx18:' "${fq_runner_dir}/compose.yaml"; then
+        echo "ERROR: FQ runner ${FQ_RUNNER} is older than tsdb-ci; InfluxDB 1.8 lease env is missing" >&2
+        exit 1
+    fi
     fq_cert_dir="${REPDIR}/test/cases/09-DataQuerying/19-FederatedQuery/certs"
     if [[ ! -d "${fq_cert_dir}" ]]; then
         echo "ERROR: FQ cert dir missing: ${fq_cert_dir}" >&2
@@ -448,9 +459,37 @@ if fq_ci_needs_databases "$cmd" && [[ "${FQ_CI_CONTAINER_ENV:-1}" == "1" ]]; the
                --cert-dir "${fq_cert_dir}" --)
 fi
 
-docker_cmd=(docker run)
+# Match tsdb-ci run_container.sh: privileged case containers, sanitizer flags,
+# and the xnoded mock selected by XNODED_CI_MOCK_MODE in the pytest file.
+asan_env=(-e CI_NO_ASAN=1)
+if [[ "${buildSan}" == "y" ]]; then
+    asan_env+=(-e CI_ASAN_BUILD=1)
+fi
+mock_env=()
+if [[ "${cmd}" =~ (cases/[^[:space:]]+\.py) ]]; then
+    case_file="${REPDIR}/test/${BASH_REMATCH[1]}"
+    if [[ -f "${case_file}" ]]; then
+        mock_mode=$(sed -n 's/^XNODED_CI_MOCK_MODE = "\(syntax\|priv\|busy\)"$/\1/p' "${case_file}")
+        case "${mock_mode}" in
+            syntax|priv|busy) mock_env=(-e "XNODED_TEST_MOCK_MODE=${mock_mode}") ;;
+        esac
+    fi
+fi
+fq_oracle_shm=()
+if [[ ${#fq_runner[@]} -eq 0 && "$cmd" == *"/19-FederatedQuery/test_fq_oracle_window_order.py"* ]]; then
+    fq_oracle_shm=(--tmpfs=/dev/shm:rw,exec,nosuid,nodev,size=1g)
+fi
+
+docker_cmd=(docker run --privileged=true)
 if [[ ${#fq_default_services[@]} -gt 0 ]]; then
     docker_cmd+=("${fq_default_services[@]}")
+fi
+if [[ ${#fq_oracle_shm[@]} -gt 0 ]]; then
+    docker_cmd+=("${fq_oracle_shm[@]}")
+fi
+docker_cmd+=("${asan_env[@]}")
+if [[ ${#mock_env[@]} -gt 0 ]]; then
+    docker_cmd+=("${mock_env[@]}")
 fi
 docker_cmd+=(
     -e "COVERAGE_LCOV_EVERY=${COVERAGE_LCOV_EVERY}"

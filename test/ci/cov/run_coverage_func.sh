@@ -577,6 +577,15 @@ function run_thread() {
             if grep -q "Unable to establish connection" "$case_log_file"; then
                 redo=1
             fi
+            # tsdb-ci retries a federated case whose database lease never
+            # reached pytest. Coverage talks to the runner directly, so treat
+            # the same prepare failure as retryable.
+            if grep -q "did not become queryable in time" "$case_log_file"; then
+                redo=1
+            fi
+            if grep -q '"prepare_failed_s"' "$case_log_file"; then
+                redo=1
+            fi
             if [ $redo -eq 0 ]; then
                 break
             fi
