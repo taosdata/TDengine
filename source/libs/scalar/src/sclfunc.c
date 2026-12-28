@@ -2031,6 +2031,162 @@ _return:
   return code;
 }
 
+static const int64_t kFactorialTable[21] = {
+    1LL,
+    1LL,
+    2LL,
+    6LL,
+    24LL,
+    120LL,
+    720LL,
+    5040LL,
+    40320LL,
+    362880LL,
+    3628800LL,
+    39916800LL,
+    479001600LL,
+    6227020800LL,
+    87178291200LL,
+    1307674368000LL,
+    20922789888000LL,
+    355687428096000LL,
+    6402373705728000LL,
+    121645100408832000LL,
+    2432902008176640000LL,
+};
+
+static bool factorialResultFromInt64(int64_t value, int64_t *pResult) {
+  if (value < 0 || value > 20) {
+    return false;
+  }
+  *pResult = kFactorialTable[value];
+  return true;
+}
+
+static bool factorialResultFromUInt64(uint64_t value, int64_t *pResult) {
+  if (value > 20) {
+    return false;
+  }
+  *pResult = kFactorialTable[value];
+  return true;
+}
+
+static bool factorialResultFromDouble(double value, int64_t *pResult) {
+  if (isnan(value) || isinf(value)) {
+    return false;
+  }
+  if (value < 0.0 || value >= 21.0) {
+    return false;
+  }
+  return factorialResultFromInt64((int64_t)value, pResult);
+}
+
+static bool factorialResultFromDecimal(const char *text, int64_t *pResult) {
+  const char *p = text;
+  bool        negative = false;
+  if (*p == '-') {
+    negative = true;
+    ++p;
+  } else if (*p == '+') {
+    ++p;
+  }
+
+  uint64_t whole = 0;
+  bool     nonzeroFraction = false;
+  while (*p >= '0' && *p <= '9') {
+    if (whole <= 20) {
+      whole = whole * 10 + (uint64_t)(*p - '0');
+    }
+    ++p;
+  }
+
+  if (*p != '\0') {
+    if (*p != '.') {
+      return false;
+    }
+    ++p;
+    while (*p != '\0') {
+      if (*p != '0') {
+        nonzeroFraction = true;
+      }
+      ++p;
+    }
+  }
+
+  if (negative && (whole != 0 || nonzeroFraction)) {
+    return false;
+  }
+  if (whole > 20) {
+    return false;
+  }
+  *pResult = kFactorialTable[whole];
+  return true;
+}
+
+int32_t factorialFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {
+  SColumnInfoData *pInputData = pInput->columnData;
+  SColumnInfoData *pOutputData = pOutput->columnData;
+  int8_t           type = (int8_t)GET_PARAM_TYPE(pInput);
+  int64_t         *out = (int64_t *)pOutputData->pData;
+
+  if (IS_NULL_TYPE(type)) {
+    for (int32_t i = 0; i < pInput->numOfRows; ++i) {
+      colDataSetNULL(pOutputData, i);
+    }
+    pOutput->numOfRows = pInput->numOfRows;
+    return TSDB_CODE_SUCCESS;
+  }
+
+  int8_t precision = 0;
+  int8_t scale = 0;
+  if (IS_DECIMAL_TYPE(type)) {
+    precision = (int8_t)GET_PARAM_PRECISON(pInput);
+    scale = (int8_t)GET_PARAM_SCALE(pInput);
+    if (precision <= 0 || precision > TSDB_DECIMAL_MAX_PRECISION || scale < 0 || scale > precision) {
+      SCL_ERR_RET(TSDB_CODE_INVALID_PARA);
+    }
+  }
+
+  for (int32_t i = 0; i < pInput->numOfRows; ++i) {
+    if (colDataIsNull_s(pInputData, i)) {
+      colDataSetNULL(pOutputData, i);
+      continue;
+    }
+
+    const char *data = (const char *)colDataGetData(pInputData, i);
+    int64_t     result = 0;
+    bool        valid = false;
+    if (IS_SIGNED_NUMERIC_TYPE(type)) {
+      int64_t value = 0;
+      GET_TYPED_DATA(value, int64_t, type, data, 0);
+      valid = factorialResultFromInt64(value, &result);
+    } else if (IS_UNSIGNED_NUMERIC_TYPE(type)) {
+      uint64_t value = 0;
+      GET_TYPED_DATA(value, uint64_t, type, data, 0);
+      valid = factorialResultFromUInt64(value, &result);
+    } else if (IS_FLOAT_TYPE(type)) {
+      double value = (type == TSDB_DATA_TYPE_FLOAT) ? (double)GET_FLOAT_VAL(data) : GET_DOUBLE_VAL(data);
+      valid = factorialResultFromDouble(value, &result);
+    } else if (IS_DECIMAL_TYPE(type)) {
+      char text[64] = {0};
+      SCL_ERR_RET(decimalToStr((const DecimalType *)data, type, precision, scale, text, (int32_t)sizeof(text)));
+      text[sizeof(text) - 1] = '\0';
+      valid = factorialResultFromDecimal(text, &result);
+    } else {
+      SCL_ERR_RET(TSDB_CODE_FUNC_FUNTION_PARA_TYPE);
+    }
+
+    if (valid) {
+      out[i] = result;
+    } else {
+      colDataSetNULL(pOutputData, i);
+    }
+  }
+
+  pOutput->numOfRows = pInput->numOfRows;
+  return TSDB_CODE_SUCCESS;
+}
+
 int32_t signFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput) {
   SColumnInfoData *pInputData = pInput->columnData;
   SColumnInfoData *pOutputData = pOutput->columnData;

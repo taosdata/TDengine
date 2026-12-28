@@ -12104,7 +12104,28 @@ const SBuiltinFuncDefinition funcMgtBuiltins[] = {
                      MYSQL_TIME_DATE_TYPES, 0),
   MYSQL_TIME_BUILTIN("timestamp", FUNCTION_TYPE_MYSQL_TIMESTAMP, 1, 2,
                      MYSQL_TIME_DATE_TYPES, MYSQL_TIME_STRING_TYPES),
-
+  {
+    .name = "factorial",
+    .type = FUNCTION_TYPE_FACTORIAL,
+    .classification = FUNC_MGT_SCALAR_FUNC,
+    .fqPushCap = FQ_CAP_NONE,
+    .parameters = {.minParamNum = 1,
+                   .maxParamNum = 1,
+                   .paramInfoPattern = 1,
+                   .inputParaInfo[0][0] = {.isLastParam = true,
+                                           .startParam = 1,
+                                           .endParam = 1,
+                                           .validDataType = FUNC_PARAM_SUPPORT_NUMERIC_TYPE | FUNC_PARAM_SUPPORT_DECIMAL_TYPE | FUNC_PARAM_SUPPORT_NULL_TYPE,
+                                           .validNodeType = FUNC_PARAM_SUPPORT_EXPR_NODE,
+                                           .paramAttribute = FUNC_PARAM_NO_SPECIFIC_ATTRIBUTE,
+                                           .valueRangeFlag = FUNC_PARAM_NO_SPECIFIC_VALUE,},
+                   .outputParaInfo = {.validDataType = FUNC_PARAM_SUPPORT_BIGINT_TYPE}},
+    .translateFunc = translateOutBigInt,
+    .getEnvFunc   = NULL,
+    .initFunc     = NULL,
+    .sprocessFunc = factorialFunction,
+    .finalizeFunc = NULL,
+  },
 };
 
 // clang-format on
