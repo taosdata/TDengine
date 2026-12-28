@@ -266,7 +266,8 @@ TEST(IndexFilterUT, andIntersectsInsteadOfUnion) {
   SNode *andCond = makeAnd2(makeEqual("t2", 2, 1), makeEqual("t3", 3, 1));
   ASSERT_NE(andCond, nullptr);
   SArray *result = runDoFilterTag(andCond, &meta, &status);
-  EXPECT_EQ(status, SFLT_COARSE_INDEX);
+  // Same-type INT equality is an exact index match, so AND/OR of these probes is accurate.
+  EXPECT_EQ(status, SFLT_ACCURATE_INDEX);
   EXPECT_EQ(arrayUids(result), (std::vector<uint64_t>{200, 300}));
   EXPECT_EQ(taosArrayGetSize(result), 2u);  // union would be 4 candidates
   taosArrayDestroy(result);
@@ -277,7 +278,7 @@ TEST(IndexFilterUT, andIntersectsInsteadOfUnion) {
   SNode *orCond = makeOr2(makeEqual("t2", 2, 1), makeEqual("t3", 3, 1));
   ASSERT_NE(orCond, nullptr);
   result = runDoFilterTag(orCond, &meta, &status);
-  EXPECT_EQ(status, SFLT_COARSE_INDEX);
+  EXPECT_EQ(status, SFLT_ACCURATE_INDEX);
   EXPECT_EQ(arrayUids(result), (std::vector<uint64_t>{100, 200, 300, 400}));
   taosArrayDestroy(result);
   nodesDestroyNode(orCond);
@@ -291,7 +292,7 @@ TEST(IndexFilterUT, andEmptyBranchReturnsEmptyCandidateSet) {
   SNode *cond = makeAnd2(makeEqual("t2", 2, 99), makeEqual("t3", 3, 1));
   ASSERT_NE(cond, nullptr);
   SArray *result = runDoFilterTag(cond, &meta, &status);
-  EXPECT_EQ(status, SFLT_COARSE_INDEX);
+  EXPECT_EQ(status, SFLT_ACCURATE_INDEX);
   EXPECT_EQ(taosArrayGetSize(result), 0u);
   taosArrayDestroy(result);
   nodesDestroyNode(cond);
@@ -300,7 +301,7 @@ TEST(IndexFilterUT, andEmptyBranchReturnsEmptyCandidateSet) {
   cond = makeAnd2(makeEqual("t3", 3, 1), makeEqual("t2", 2, 99));
   ASSERT_NE(cond, nullptr);
   result = runDoFilterTag(cond, &meta, &status);
-  EXPECT_EQ(status, SFLT_COARSE_INDEX);
+  EXPECT_EQ(status, SFLT_ACCURATE_INDEX);
   EXPECT_EQ(taosArrayGetSize(result), 0u);
   taosArrayDestroy(result);
   nodesDestroyNode(cond);
@@ -309,7 +310,7 @@ TEST(IndexFilterUT, andEmptyBranchReturnsEmptyCandidateSet) {
   cond = makeAnd3(makeEqual("t2", 2, 1), makeEqual("t3", 3, 99), makeEqual("t2", 2, 1));
   ASSERT_NE(cond, nullptr);
   result = runDoFilterTag(cond, &meta, &status);
-  EXPECT_EQ(status, SFLT_COARSE_INDEX);
+  EXPECT_EQ(status, SFLT_ACCURATE_INDEX);
   EXPECT_EQ(taosArrayGetSize(result), 0u);
   taosArrayDestroy(result);
   nodesDestroyNode(cond);
@@ -322,7 +323,7 @@ TEST(IndexFilterUT, andHandlesUnsortedDuplicateProducers) {
   SNode *cond = makeAnd2(makeEqual("t2", 2, 1), makeEqual("t3", 3, 1));
   ASSERT_NE(cond, nullptr);
   SArray *result = runDoFilterTag(cond, &meta, &status);
-  EXPECT_EQ(status, SFLT_COARSE_INDEX);
+  EXPECT_EQ(status, SFLT_ACCURATE_INDEX);
   EXPECT_EQ(arrayUids(result), (std::vector<uint64_t>{200, 300}));
   taosArrayDestroy(result);
   nodesDestroyNode(cond);
@@ -333,7 +334,7 @@ TEST(IndexFilterUT, andHandlesUnsortedDuplicateProducers) {
   cond = makeAnd2(makeInList("t2", 2, t2Values, 3), makeInList("t3", 3, t3Values, 1));
   ASSERT_NE(cond, nullptr);
   result = runDoFilterTag(cond, &meta, &status);
-  EXPECT_EQ(status, SFLT_COARSE_INDEX);
+  EXPECT_EQ(status, SFLT_ACCURATE_INDEX);
   EXPECT_EQ(arrayUids(result), (std::vector<uint64_t>{200, 300}));
   taosArrayDestroy(result);
   nodesDestroyNode(cond);
