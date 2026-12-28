@@ -52,6 +52,7 @@
 #include "filter.h"
 #include "functionMgt.h"
 #include "hashjoin.h"
+#include "index.h"
 #include "interpResultStore.h"
 #include "mergejoin.h"
 #include "libs/new-stream/dataSink.h"
@@ -70,6 +71,7 @@
 #include "storageapi.h"
 #include "stream.h"
 #include "streamMsg.h"
+#include "tdTestSeam.h"
 
 // The vnode test entry links metadata objects without the dnode daemon.
 // C linkage is required: metaEntry2.c references this symbol from C, while MSVC
@@ -11039,6 +11041,501 @@ TEST(execUtilTest, stableTagFilterCacheBypassesNonCanonicalEqualityKeys) {
   }
   tsStableTagFilterCache = oldStable;
   tsTagFilterCache = oldNormal;
+}
+
+// Regression for an empty vnode when a tag index filter matches zero child tables:
+// the index status must survive into doFilterByTagCond so the empty candidate set is
+// kept as the result instead of falling back to getTableTags() full tag scanning.
+struct EmptyTagIndexMock {
+  int32_t indexFilterCalls = 0;
+  int32_t getTableTagsCalls = 0;
+  int32_t getTableTagsByUidCalls = 0;
+  int32_t lastUidCount = -1;
+};
+
+int32_t mockEmptyIndexFilterTableIds(void *pVnode, SMetaFltParam *param, SArray *pUids) {
+  (void)param;
+  (void)pUids;
+  auto *mock = static_cast<EmptyTagIndexMock *>(pVnode);
+  mock->indexFilterCalls += 1;
+  return TSDB_CODE_SUCCESS;
+}
+
+void *mockEmptyIndexGetInvertIndex(void *pVnode) {
+  (void)pVnode;
+  static int32_t dummy = 0;
+  return &dummy;
+}
+
+void *mockEmptyIndexStoreGetIndexInfo(void *pVnode) {
+  (void)pVnode;
+  static int32_t dummy = 0;
+  return &dummy;
+}
+
+int32_t mockEmptyIndexGetTableTagsByUidVersion(void *pVnode, int64_t suid, SArray *uidList, int64_t version,
+                                               int64_t txnId) {
+  (void)suid;
+  (void)version;
+  (void)txnId;
+  auto *mock = static_cast<EmptyTagIndexMock *>(pVnode);
+  mock->getTableTagsByUidCalls += 1;
+  mock->lastUidCount = static_cast<int32_t>(taosArrayGetSize(uidList));
+  return TSDB_CODE_SUCCESS;
+}
+
+int32_t mockEmptyIndexGetTableTags(void *pVnode, uint64_t suid, SArray *uidList, int64_t txnId) {
+  (void)suid;
+  (void)uidList;
+  (void)txnId;
+  auto *mock = static_cast<EmptyTagIndexMock *>(pVnode);
+  mock->getTableTagsCalls += 1;
+  return TSDB_CODE_SUCCESS;
+}
+
+static void setupEmptyIndexApi(SStorageAPI *api) {
+  api->metaFn.getInvertIndex = mockEmptyIndexGetInvertIndex;
+  api->metaFn.storeGetIndexInfo = mockEmptyIndexStoreGetIndexInfo;
+  api->metaFilter.metaFilterTableIds = mockEmptyIndexFilterTableIds;
+  api->metaFn.getTableTagsByUidVersion = mockEmptyIndexGetTableTagsByUidVersion;
+  api->metaFn.getTableTags = mockEmptyIndexGetTableTags;
+}
+
+static SNode *makeIndexableIntCond() {
+  SNode *pValue = makeIntValue(7);
+  reinterpret_cast<SValueNode *>(pValue)->literal = taosStrdup("7");
+  EXPECT_NE(reinterpret_cast<SValueNode *>(pValue)->literal, nullptr);
+  return makeEqualCond(makeTagColumn(3, TSDB_DATA_TYPE_INT, sizeof(int32_t)), pValue);
+}
+
+TEST(execUtilTest, emptyTagIndexResultSkipsFullTagScan) {
+  const char oldStable = tsStableTagFilterCache;
+  const char oldNormal = tsTagFilterCache;
+  tsStableTagFilterCache = 0;
+  tsTagFilterCache = 0;
+
+  EmptyTagIndexMock mock;
+  SStorageAPI       api = {};
+  setupEmptyIndexApi(&api);
+
+  SScanPhysiNode scan = {};
+  scan.suid = 42;
+  scan.uid = 42;
+  scan.tableType = TSDB_SUPER_TABLE;
+
+  STableListInfo tableListInfo = {};
+  tableListInfo.pTableList = taosArrayInit(8, sizeof(STableKeyInfo));
+  ASSERT_NE(tableListInfo.pTableList, nullptr);
+
+  SNode *pTagCond = makeIndexableIntCond();
+  SNode *pTagIndexCond = makeIndexableIntCond();
+
+  ASSERT_EQ(TSDB_CODE_SUCCESS,
+            getTableList(&mock, &scan, pTagCond, pTagIndexCond, &tableListInfo, nullptr, "empty-index-skip-scan", &api,
+                         nullptr, 0));
+  // An accurate tag index result is authoritative: neither per-UID tag fetch nor a full tag scan runs.
+  EXPECT_EQ(1, mock.indexFilterCalls);
+  EXPECT_EQ(0, mock.getTableTagsByUidCalls);
+  EXPECT_EQ(0, mock.getTableTagsCalls);
+  EXPECT_EQ(0, taosArrayGetSize(tableListInfo.pTableList));
+
+  nodesDestroyNode(pTagCond);
+  nodesDestroyNode(pTagIndexCond);
+  taosArrayDestroy(tableListInfo.pTableList);
+  tsStableTagFilterCache = oldStable;
+  tsTagFilterCache = oldNormal;
+}
+
+// Batch meta txn: while a vnode holds pending txn entries the tag index may reflect
+// uncommitted tag changes, so the tag index must not narrow the candidate set at all.
+bool mockEmptyIndexHasPendingTxn(void *pVnode) {
+  (void)pVnode;
+  return true;
+}
+
+// Stream over a virtual stable whose tag condition references a TAG ref: the tag index
+// stores the local (NULL) tag value, so it must not narrow the candidate set either.
+bool mockEmptyIndexIsVirtualSuperTable(void *pVnode, tb_uid_t suid, int64_t txnId) {
+  (void)pVnode;
+  (void)suid;
+  (void)txnId;
+  return true;
+}
+
+bool mockEmptyIndexNoPendingTxn(void *pVnode) {
+  (void)pVnode;
+  return false;
+}
+
+TEST(execUtilTest, pendingTxnBypassesTagIndexResult) {
+  const char oldStable = tsStableTagFilterCache;
+  const char oldNormal = tsTagFilterCache;
+  tsStableTagFilterCache = 0;
+  tsTagFilterCache = 0;
+
+  EmptyTagIndexMock mock;
+  SStorageAPI       api = {};
+  setupEmptyIndexApi(&api);
+  api.metaFn.hasPendingTxnEntries = mockEmptyIndexHasPendingTxn;
+
+  SScanPhysiNode scan = {};
+  scan.suid = 42;
+  scan.uid = 42;
+  scan.tableType = TSDB_SUPER_TABLE;
+
+  STableListInfo tableListInfo = {};
+  tableListInfo.pTableList = taosArrayInit(8, sizeof(STableKeyInfo));
+  ASSERT_NE(tableListInfo.pTableList, nullptr);
+
+  SNode *pTagCond = makeIndexableIntCond();
+  SNode *pTagIndexCond = makeIndexableIntCond();
+
+  ASSERT_EQ(TSDB_CODE_SUCCESS,
+            getTableList(&mock, &scan, pTagCond, pTagIndexCond, &tableListInfo, nullptr, "pending-txn-skip-index",
+                         &api, nullptr, 0));
+  EXPECT_EQ(0, mock.indexFilterCalls);
+  EXPECT_EQ(0, mock.getTableTagsByUidCalls);
+  EXPECT_EQ(1, mock.getTableTagsCalls);
+
+  nodesDestroyNode(pTagCond);
+  nodesDestroyNode(pTagIndexCond);
+  taosArrayDestroy(tableListInfo.pTableList);
+  tsStableTagFilterCache = oldStable;
+  tsTagFilterCache = oldNormal;
+}
+
+TEST(execUtilTest, refTagIndexSkipsTagIndexForVirtualStableStream) {
+  const char oldStable = tsStableTagFilterCache;
+  const char oldNormal = tsTagFilterCache;
+  tsStableTagFilterCache = 0;
+  tsTagFilterCache = 0;
+
+  EmptyTagIndexMock mock;
+  SStorageAPI       api = {};
+  setupEmptyIndexApi(&api);
+  api.metaFn.isVirtualSuperTable = mockEmptyIndexIsVirtualSuperTable;
+  api.metaFn.hasPendingTxnEntries = mockEmptyIndexNoPendingTxn;
+
+  SScanPhysiNode scan = {};
+  scan.suid = 42;
+  scan.uid = 42;
+  scan.tableType = TSDB_SUPER_TABLE;
+  scan.virtualStableScan = true;
+
+  STableListInfo tableListInfo = {};
+  tableListInfo.pTableList = taosArrayInit(8, sizeof(STableKeyInfo));
+  ASSERT_NE(tableListInfo.pTableList, nullptr);
+
+  SNode *pTagCond = makeIndexableIntCond();
+  reinterpret_cast<SColumnNode *>(reinterpret_cast<SOperatorNode *>(pTagCond)->pLeft)->hasRef = true;
+  SNode *pTagIndexCond = makeIndexableIntCond();
+  reinterpret_cast<SColumnNode *>(reinterpret_cast<SOperatorNode *>(pTagIndexCond)->pLeft)->hasRef = true;
+
+  // pStreamInfo != NULL marks the stream reader path (isStream).
+  SStreamRuntimeFuncInfo dummyStreamInfo = {};
+  ASSERT_EQ(TSDB_CODE_SUCCESS,
+            getTableList(&mock, &scan, pTagCond, pTagIndexCond, &tableListInfo, nullptr, "ref-tag-stream-skip-index",
+                         &api, &dummyStreamInfo, 0));
+  EXPECT_EQ(0, mock.indexFilterCalls);
+  EXPECT_EQ(0, mock.getTableTagsByUidCalls);
+  EXPECT_EQ(1, mock.getTableTagsCalls);
+
+  nodesDestroyNode(pTagCond);
+  nodesDestroyNode(pTagIndexCond);
+  taosArrayDestroy(tableListInfo.pTableList);
+  tsStableTagFilterCache = oldStable;
+  tsTagFilterCache = oldNormal;
+}
+
+TEST(execUtilTest, virtualStableTagConditionSkipsTagIndex) {
+  const char oldStable = tsStableTagFilterCache;
+  const char oldNormal = tsTagFilterCache;
+  tsStableTagFilterCache = 0;
+  tsTagFilterCache = 0;
+
+  EmptyTagIndexMock mock;
+  SStorageAPI       api = {};
+  setupEmptyIndexApi(&api);
+  api.metaFn.isVirtualSuperTable = mockEmptyIndexIsVirtualSuperTable;
+  api.metaFn.hasPendingTxnEntries = mockEmptyIndexNoPendingTxn;
+
+  SScanPhysiNode scan = {};
+  scan.suid = 42;
+  scan.uid = 42;
+  scan.tableType = TSDB_SUPER_TABLE;
+  scan.virtualStableScan = true;
+
+  STableListInfo tableListInfo = {};
+  tableListInfo.pTableList = taosArrayInit(8, sizeof(STableKeyInfo));
+  ASSERT_NE(tableListInfo.pTableList, nullptr);
+
+  // Virtual stable tags may be refs that the local tag blob stores as NULL, so the local
+  // tag index must never prune virtual child tables (even without a hasRef flag on the
+  // condition, e.g. a stream pre_filter); the full tag scan resolves the references.
+  SNode *pTagCond = makeIndexableIntCond();
+  SNode *pTagIndexCond = makeIndexableIntCond();
+
+  SStreamRuntimeFuncInfo dummyStreamInfo = {};
+  ASSERT_EQ(TSDB_CODE_SUCCESS,
+            getTableList(&mock, &scan, pTagCond, pTagIndexCond, &tableListInfo, nullptr,
+                         "vtable-skip-tag-index", &api, &dummyStreamInfo, 0));
+  EXPECT_EQ(0, mock.indexFilterCalls);
+  EXPECT_EQ(0, mock.getTableTagsByUidCalls);
+  EXPECT_EQ(1, mock.getTableTagsCalls);
+
+  nodesDestroyNode(pTagCond);
+  nodesDestroyNode(pTagIndexCond);
+  taosArrayDestroy(tableListInfo.pTableList);
+  tsStableTagFilterCache = oldStable;
+  tsTagFilterCache = oldNormal;
+}
+
+// Fault injection: the tag index matches more UIDs than the initial candidate capacity (8)
+// and the final append into the caller's candidate list fails to expand. doFilterTag() has
+// already decided to use the index by then; the resulting empty candidate set must never be
+// treated as an authoritative empty result or written to the tag filter cache.
+//
+// FinalIndexAppendFailure drives the taosArrayAddBatch seam below so only the second copy of
+// the index candidate set fails: sifCalculate() first copies the index output into
+// doFilterTag()'s own candidate list (allowed, its destination buffer is recorded) and
+// doFilterTag() then appends that list to the caller's result array (failed).
+struct FinalIndexAppendFailure {
+  static FinalIndexAppendFailure *active;
+
+  const void *indexOutputData = nullptr;  // buffer filled by metaFilterTableIds
+  const void *candidateData = nullptr;    // doFilterTag()'s own candidate list buffer
+  int32_t     copiedCalls = 0;
+  int32_t     failedCalls = 0;
+
+  FinalIndexAppendFailure() { active = this; }
+  ~FinalIndexAppendFailure() { active = nullptr; }
+  FinalIndexAppendFailure(const FinalIndexAppendFailure &) = delete;
+  FinalIndexAppendFailure &operator=(const FinalIndexAppendFailure &) = delete;
+};
+
+FinalIndexAppendFailure *FinalIndexAppendFailure::active = nullptr;
+
+// Process-global test seam guard: restores the previous seam even when an ASSERT_* aborts
+// the test body midway.
+struct ArrayAddBatchSeamGuard {
+  void **slot;
+  void  *saved;
+
+  explicit ArrayAddBatchSeamGuard(void *handler)
+      : slot(tdtestseam::seamSlot(gTdSeam_taosArrayAddBatch, "gTdSeam_taosArrayAddBatch")), saved(*slot) {
+    *slot = handler;
+  }
+  ~ArrayAddBatchSeamGuard() { *slot = saved; }
+  ArrayAddBatchSeamGuard(const ArrayAddBatchSeamGuard &) = delete;
+  ArrayAddBatchSeamGuard &operator=(const ArrayAddBatchSeamGuard &) = delete;
+};
+
+// Restores the global tag filter cache switches even when an ASSERT_* aborts the test body.
+struct TagFilterCacheFlagGuard {
+  char stable;
+  char normal;
+
+  TagFilterCacheFlagGuard(char stableFlag, char normalFlag)
+      : stable(tsStableTagFilterCache), normal(tsTagFilterCache) {
+    tsStableTagFilterCache = stableFlag;
+    tsTagFilterCache = normalFlag;
+  }
+  ~TagFilterCacheFlagGuard() {
+    tsStableTagFilterCache = stable;
+    tsTagFilterCache = normal;
+  }
+  TagFilterCacheFlagGuard(const TagFilterCacheFlagGuard &) = delete;
+  TagFilterCacheFlagGuard &operator=(const TagFilterCacheFlagGuard &) = delete;
+};
+
+struct IndexAppendFailureMock {
+  int32_t                  indexFilterCalls = 0;
+  int32_t                  getTableTagsCalls = 0;
+  int32_t                  getTableTagsByUidCalls = 0;
+  int32_t                  getCachedCalls = 0;
+  int32_t                  putCachedCalls = 0;
+  int32_t                  uidCount = 12;
+  FinalIndexAppendFailure *failure = nullptr;
+};
+
+int32_t mockIndexAppendFailureFilterTableIds(void *pVnode, SMetaFltParam *param, SArray *pUids) {
+  (void)param;
+  auto *mock = static_cast<IndexAppendFailureMock *>(pVnode);
+  mock->indexFilterCalls += 1;
+  for (int32_t i = 0; i < mock->uidCount; ++i) {
+    uint64_t uid = 1001 + static_cast<uint64_t>(i);
+    if (taosArrayPush(pUids, &uid) == nullptr) {
+      return terrno;
+    }
+  }
+  if (mock->failure != nullptr) {
+    mock->failure->indexOutputData = pUids->pData;
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+void *mockIndexAppendFailureGetInvertIndex(void *pVnode) {
+  (void)pVnode;
+  static int32_t dummy = 0;
+  return &dummy;
+}
+
+void *mockIndexAppendFailureStoreGetIndexInfo(void *pVnode) {
+  (void)pVnode;
+  static int32_t dummy = 0;
+  return &dummy;
+}
+
+int32_t mockIndexAppendFailureGetTableTagsByUidVersion(void *pVnode, int64_t suid, SArray *uidList, int64_t version,
+                                                        int64_t txnId) {
+  (void)suid;
+  (void)uidList;
+  (void)version;
+  (void)txnId;
+  static_cast<IndexAppendFailureMock *>(pVnode)->getTableTagsByUidCalls += 1;
+  return TSDB_CODE_SUCCESS;
+}
+
+int32_t mockIndexAppendFailureGetTableTags(void *pVnode, uint64_t suid, SArray *uidList, int64_t txnId) {
+  (void)suid;
+  (void)uidList;
+  (void)txnId;
+  static_cast<IndexAppendFailureMock *>(pVnode)->getTableTagsCalls += 1;
+  return TSDB_CODE_SUCCESS;
+}
+
+int32_t mockIndexAppendFailureGetCachedTableList(void *pVnode, tb_uid_t suid, const uint8_t *pKey, int32_t keyLen,
+                                                 SArray *pList, bool *acquireRes) {
+  (void)suid;
+  (void)pKey;
+  (void)keyLen;
+  (void)pList;
+  static_cast<IndexAppendFailureMock *>(pVnode)->getCachedCalls += 1;
+  *acquireRes = false;  // cache miss: proceed to the tag index path
+  return TSDB_CODE_SUCCESS;
+}
+
+int32_t mockIndexAppendFailurePutCachedTableList(void *pVnode, uint64_t suid, const void *pKey, int32_t keyLen,
+                                                 void *pPayload, int32_t payloadLen, double selectivityRatio) {
+  (void)suid;
+  (void)pKey;
+  (void)keyLen;
+  (void)pPayload;
+  (void)payloadLen;
+  (void)selectivityRatio;
+  static_cast<IndexAppendFailureMock *>(pVnode)->putCachedCalls += 1;
+  return TSDB_CODE_SUCCESS;
+}
+
+static void *callRealTaosArrayAddBatch(SArray *array, const void *data, int32_t nEles) {
+  void **slot = tdtestseam::seamSlot(gTdSeam_taosArrayAddBatch, "gTdSeam_taosArrayAddBatch");
+  void  *saved = *slot;
+  *slot = nullptr;
+  void *res = taosArrayAddBatch(array, data, nEles);
+  *slot = saved;
+  return res;
+}
+
+extern "C" void *seamIndexAppendFailure(SArray *array, const void *data, int32_t nEles) {
+  FinalIndexAppendFailure *state = FinalIndexAppendFailure::active;
+  if (state != nullptr && data != nullptr) {
+    if (state->candidateData == nullptr && data == state->indexOutputData) {
+      // sifCalculate(): copy the index output into doFilterTag()'s candidate list.
+      void *res = callRealTaosArrayAddBatch(array, data, nEles);
+      if (res != nullptr) {
+        state->candidateData = array->pData;
+        state->copiedCalls += 1;
+      }
+      return res;
+    }
+    if (state->candidateData != nullptr && data == state->candidateData) {
+      // doFilterTag(): appending the candidate list to the caller's result list failed to
+      // grow, as if the capacity expansion ran out of memory.
+      state->candidateData = nullptr;
+      state->failedCalls += 1;
+      terrno = TSDB_CODE_OUT_OF_MEMORY;
+      return nullptr;
+    }
+  }
+  return callRealTaosArrayAddBatch(array, data, nEles);
+}
+
+TEST(execUtilTest, doFilterTagAppendFailureLeavesStatusUnchanged) {
+  FinalIndexAppendFailure failure;
+  IndexAppendFailureMock  mock;
+  mock.failure = &failure;
+
+  SMetaDataFilterAPI filterAPI = {};
+  filterAPI.metaFilterTableIds = mockIndexAppendFailureFilterTableIds;
+  SIndexMetaArg metaArg = {};
+  metaArg.metaEx = &mock;
+  metaArg.suid = 42;
+
+  ArrayAddBatchSeamGuard seamGuard(reinterpret_cast<void *>(&seamIndexAppendFailure));
+
+  SArray *result = taosArrayInit(8, sizeof(uint64_t));
+  ASSERT_NE(result, nullptr);
+  SNode        *pTagIndexCond = makeIndexableIntCond();
+  SIdxFltStatus status = SFLT_NOT_INDEX;
+
+  EXPECT_EQ(TSDB_CODE_OUT_OF_MEMORY, doFilterTag(pTagIndexCond, &metaArg, result, &status, &filterAPI));
+  // A failed candidate append must not report the index as used.
+  EXPECT_EQ(SFLT_NOT_INDEX, status);
+  EXPECT_EQ(0, taosArrayGetSize(result));
+  EXPECT_EQ(1, mock.indexFilterCalls);
+  EXPECT_EQ(1, failure.copiedCalls);
+  EXPECT_EQ(1, failure.failedCalls);
+
+  nodesDestroyNode(pTagIndexCond);
+  taosArrayDestroy(result);
+}
+
+TEST(execUtilTest, tagIndexAppendFailureReturnsErrorAndIsNotCached) {
+  TagFilterCacheFlagGuard cacheGuard(0, 1);
+
+  FinalIndexAppendFailure failure;
+  IndexAppendFailureMock  mock;
+  mock.failure = &failure;
+
+  SStorageAPI api = {};
+  api.metaFn.getInvertIndex = mockIndexAppendFailureGetInvertIndex;
+  api.metaFn.storeGetIndexInfo = mockIndexAppendFailureStoreGetIndexInfo;
+  api.metaFilter.metaFilterTableIds = mockIndexAppendFailureFilterTableIds;
+  api.metaFn.getTableTagsByUidVersion = mockIndexAppendFailureGetTableTagsByUidVersion;
+  api.metaFn.getTableTags = mockIndexAppendFailureGetTableTags;
+  api.metaFn.getCachedTableList = mockIndexAppendFailureGetCachedTableList;
+  api.metaFn.putCachedTableList = mockIndexAppendFailurePutCachedTableList;
+
+  SScanPhysiNode scan = {};
+  scan.suid = 42;
+  scan.uid = 42;
+  scan.tableType = TSDB_SUPER_TABLE;
+
+  STableListInfo tableListInfo = {};
+  tableListInfo.pTableList = taosArrayInit(8, sizeof(STableKeyInfo));
+  ASSERT_NE(tableListInfo.pTableList, nullptr);
+
+  ArrayAddBatchSeamGuard seamGuard(reinterpret_cast<void *>(&seamIndexAppendFailure));
+
+  SNode *pTagCond = makeIndexableIntCond();
+  SNode *pTagIndexCond = makeIndexableIntCond();
+
+  int32_t code = getTableList(&mock, &scan, pTagCond, pTagIndexCond, &tableListInfo, nullptr,
+                              "index-append-oom", &api, nullptr, 0);
+  EXPECT_EQ(TSDB_CODE_OUT_OF_MEMORY, code);
+  EXPECT_EQ(1, mock.indexFilterCalls);
+  EXPECT_EQ(1, failure.copiedCalls);
+  EXPECT_EQ(1, failure.failedCalls);
+  EXPECT_EQ(1, mock.getCachedCalls);
+  // A failed candidate append must neither fall back to a full tag scan nor cache the empty set.
+  EXPECT_EQ(0, mock.getTableTagsCalls);
+  EXPECT_EQ(0, mock.getTableTagsByUidCalls);
+  EXPECT_EQ(0, mock.putCachedCalls);
+  EXPECT_EQ(0, taosArrayGetSize(tableListInfo.pTableList));
+
+  nodesDestroyNode(pTagCond);
+  nodesDestroyNode(pTagIndexCond);
+  taosArrayDestroy(tableListInfo.pTableList);
 }
 
 struct TxnGroupCacheMock {

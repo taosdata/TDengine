@@ -256,6 +256,9 @@ typedef enum { SFLT_NOT_INDEX, SFLT_COARSE_INDEX, SFLT_ACCURATE_INDEX } SIdxFltS
 
 SIdxFltStatus idxGetFltStatus(SNode* pFilterNode, SMetaDataFilterAPI* pAPI);
 
+// On success returns TSDB_CODE_SUCCESS and updates *status. On failure returns a non-zero error
+// code and leaves *status unchanged: the index is never reported as used before its candidate
+// UIDs were appended to result.
 int32_t doFilterTag(SNode* pFilterNode, SIndexMetaArg* metaArg, SArray* result, SIdxFltStatus* status, SMetaDataFilterAPI* pAPI);
 
 /*

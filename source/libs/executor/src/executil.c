@@ -3636,6 +3636,7 @@ static int32_t getTableListImpl(void* pVnode, SScanPhysiNode* pScanNode, SNode* 
       QUERY_CHECK_CODE(code, lino, end);
       qTrace("no tag filter, get all child tables, numOfTables:%d", (int32_t)taosArrayGetSize(pUidList));
     } else {
+      status = SFLT_NOT_INDEX;
       bool refTagIndex = false;
       nodesWalkExpr(pTagCond, queryFilterHasRefTag, &refTagIndex);
       // Pending batch-txn entries are already reflected in the tag index before COMMIT,
@@ -3657,7 +3658,15 @@ static int32_t getTableListImpl(void* pVnode, SScanPhysiNode* pScanNode, SNode* 
         // Evaluate the full tag condition so an accurate result covers every tag predicate,
         // including tag columns or operators that were not pushed down to the index.
         code = doFilterTag(pTagCond, &metaArg, pUidList, &status, &pStorageAPI->metaFilter);
-        if (code != 0 || status == SFLT_NOT_INDEX) {  // temporarily disable it for performance sake
+        if (code != TSDB_CODE_SUCCESS) {
+          // doFilterTag() can fail after deciding to use the index (e.g. appending the candidate
+          // UIDs runs out of memory), leaving pUidList empty or partial. Propagate the error
+          // instead of letting doFilterByTagCond() read that as an authoritative empty result
+          // and, when caching is enabled, write the bogus empty set to the cache.
+          qError("failed to get tableIds from index, suid:%" PRIu64 ", reason:%s", pScanNode->uid, tstrerror(code));
+          QUERY_CHECK_CODE(code, lino, end);
+        }
+        if (status == SFLT_NOT_INDEX) {  // temporarily disable it for performance sake
           qDebug("failed to get tableIds from index, suid:%" PRIu64 ", uidListSize:%d", pScanNode->uid, (int32_t)taosArrayGetSize(pUidList));
         } else {
           qDebug("succ to get filter result, table num: %d", (int)taosArrayGetSize(pUidList));
