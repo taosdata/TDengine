@@ -93,7 +93,7 @@ Query OK, 1 row(s) in set
 
 ### Rebuild the Read Cache After an Upgrade
 
-Historical data written by older versions is not loaded into the current read cache automatically. After an upgrade, queries still return correct results through the raw-data fallback, but with higher latency than a complete cache. Run a database-level rebuild:
+Historical data written by older versions is not loaded into the current read cache automatically. An old-format `last.db` is discarded and rewritten as an empty file when the server starts after an upgrade; queries then return correct results through the raw-data fallback, but with higher latency than a complete cache. Run a database-level rebuild:
 
 ```sql
 REBUILD DATABASE power LAST CACHE;
