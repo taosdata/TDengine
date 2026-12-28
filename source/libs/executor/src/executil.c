@@ -3638,11 +3638,16 @@ static int32_t getTableListImpl(void* pVnode, SScanPhysiNode* pScanNode, SNode* 
     } else {
       bool refTagIndex = false;
       nodesWalkExpr(pTagCond, queryFilterHasRefTag, &refTagIndex);
+      // Pending batch-txn entries are already reflected in the tag index before COMMIT,
+      // so the index must not prune the table list for any session while a txn is open.
+      // doFilterByTagCond re-evaluates the condition with the caller's txn snapshot.
+      bool hasPendingTxn = pStorageAPI->metaFn.hasPendingTxnEntries != NULL &&
+                           pStorageAPI->metaFn.hasPendingTxnEntries(pVnode);
       // A virtual super table may bind a ref TAG per child (`TAGS (... from db.tb.tag)`)
       // while its table-level column nodes carry no hasRef flag, and the local tag index
       // stores the ref TAG as NULL. Never let the local tag index prune virtual tables;
       // doFilterByTagCond resolves the ref chains and evaluates the full condition.
-      if (pTagCond != NULL && pTagIndexCond && !refTagIndex && !isVirtualStable) {
+      if (pTagCond != NULL && pTagIndexCond && !refTagIndex && !isVirtualStable && !hasPendingTxn) {
         void* pIndex = pStorageAPI->metaFn.getInvertIndex(pVnode);
 
         SIndexMetaArg metaArg = {.metaEx = pVnode,
