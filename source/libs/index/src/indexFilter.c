@@ -948,6 +948,166 @@ static FORCE_INLINE bool sifIsIndexStringType(int8_t type) {
          type == TSDB_DATA_TYPE_VARBINARY || type == TSDB_DATA_TYPE_NCHAR;
 }
 
+static int64_t sifReadSignedProbe(const char *pData, int8_t type) {
+  switch (type) {
+    case TSDB_DATA_TYPE_TINYINT: {
+      int8_t v = 0;
+      memcpy(&v, pData, sizeof(v));
+      return v;
+    }
+    case TSDB_DATA_TYPE_SMALLINT: {
+      int16_t v = 0;
+      memcpy(&v, pData, sizeof(v));
+      return v;
+    }
+    case TSDB_DATA_TYPE_INT: {
+      int32_t v = 0;
+      memcpy(&v, pData, sizeof(v));
+      return v;
+    }
+    case TSDB_DATA_TYPE_BIGINT: {
+      int64_t v = 0;
+      memcpy(&v, pData, sizeof(v));
+      return v;
+    }
+    default:
+      return 0;
+  }
+}
+
+static uint64_t sifReadUnsignedProbe(const char *pData, int8_t type) {
+  switch (type) {
+    case TSDB_DATA_TYPE_UTINYINT: {
+      uint8_t v = 0;
+      memcpy(&v, pData, sizeof(v));
+      return v;
+    }
+    case TSDB_DATA_TYPE_USMALLINT: {
+      uint16_t v = 0;
+      memcpy(&v, pData, sizeof(v));
+      return v;
+    }
+    case TSDB_DATA_TYPE_UINT: {
+      uint32_t v = 0;
+      memcpy(&v, pData, sizeof(v));
+      return v;
+    }
+    case TSDB_DATA_TYPE_UBIGINT: {
+      uint64_t v = 0;
+      memcpy(&v, pData, sizeof(v));
+      return v;
+    }
+    default:
+      return 0;
+  }
+}
+
+static bool sifSignedFitsType(int64_t v, int8_t type) {
+  switch (type) {
+    case TSDB_DATA_TYPE_TINYINT:
+      return IS_VALID_TINYINT(v);
+    case TSDB_DATA_TYPE_SMALLINT:
+      return IS_VALID_SMALLINT(v);
+    case TSDB_DATA_TYPE_INT:
+      return IS_VALID_INT(v);
+    case TSDB_DATA_TYPE_BIGINT:
+      return IS_VALID_INT64(v);
+    default:
+      return false;
+  }
+}
+
+static bool sifUnsignedFitsType(uint64_t v, int8_t type) {
+  switch (type) {
+    case TSDB_DATA_TYPE_UTINYINT:
+      return v <= UINT8_MAX;
+    case TSDB_DATA_TYPE_USMALLINT:
+      return v <= UINT16_MAX;
+    case TSDB_DATA_TYPE_UINT:
+      return v <= UINT32_MAX;
+    case TSDB_DATA_TYPE_UBIGINT:
+      return true;
+    default:
+      return false;
+  }
+}
+
+// The tag index result is exact for a comparison only when both operands share
+// the same comparison domain, so the scalar re-check can never reject a row the
+// index returned. String probes must match the column encoding exactly; numeric
+// probes may only widen within the same signed/unsigned domain; other fixed-width
+// types require an identical type.
+static bool sifIsExactCompareType(const SIFParam *left, const SIFParam *right) {
+  int8_t lType = left->colValType;
+  int8_t rType = right->colValType;
+  if (lType == TSDB_DATA_TYPE_JSON || rType == TSDB_DATA_TYPE_JSON) {
+    return false;
+  }
+  if (sifIsIndexStringType(lType) || sifIsIndexStringType(rType)) {
+    return lType == rType;
+  }
+  if (lType == rType) {
+    return true;
+  }
+  // sifShouldUseIndexBasedOnType only allows same-domain signed widening.
+  return IS_SIGNED_NUMERIC_TYPE(lType) && IS_SIGNED_NUMERIC_TYPE(rType);
+}
+
+// An IN probe is exact only if its conversion to the column type is lossless;
+// lossy probes still yield valid candidates but must stay COARSE.
+static bool sifIsInProbeExact(const SIFParam *left, const SInFilterValue *inValue) {
+  int8_t colType = left->colValType;
+  int8_t valType = inValue->valType;
+  if (colType == valType) {
+    return true;
+  }
+  if (sifIsIndexStringType(colType)) {
+    if (colType == TSDB_DATA_TYPE_NCHAR) {
+      return valType == TSDB_DATA_TYPE_NCHAR || valType == TSDB_DATA_TYPE_VARCHAR;
+    }
+    return valType == colType;
+  }
+  if (IS_SIGNED_NUMERIC_TYPE(colType)) {
+    if (IS_SIGNED_NUMERIC_TYPE(valType)) {
+      if (colType >= valType) {
+        return true;
+      }
+      return sifSignedFitsType(sifReadSignedProbe(inValue->data, valType), colType);
+    }
+    if (IS_UNSIGNED_NUMERIC_TYPE(valType)) {
+      uint64_t u = sifReadUnsignedProbe(inValue->data, valType);
+      return u <= (uint64_t)INT64_MAX && sifSignedFitsType((int64_t)u, colType);
+    }
+    return false;
+  }
+  if (IS_UNSIGNED_NUMERIC_TYPE(colType)) {
+    if (IS_UNSIGNED_NUMERIC_TYPE(valType)) {
+      return sifUnsignedFitsType(sifReadUnsignedProbe(inValue->data, valType), colType);
+    }
+    if (IS_SIGNED_NUMERIC_TYPE(valType)) {
+      int64_t v = sifReadSignedProbe(inValue->data, valType);
+      return v >= 0 && sifUnsignedFitsType((uint64_t)v, colType);
+    }
+    return false;
+  }
+  if (colType == TSDB_DATA_TYPE_DOUBLE) {
+    return valType == TSDB_DATA_TYPE_DOUBLE;
+  }
+  return false;
+}
+
+static bool sifInProbesExact(const SIFParam *left, SHashObj *pFilter) {
+  void *pIter = taosHashIterate(pFilter, NULL);
+  while (pIter != NULL) {
+    SInFilterValue *inValue = (SInFilterValue *)pIter;
+    if (!sifIsInProbeExact(left, inValue)) {
+      return false;
+    }
+    pIter = taosHashIterate(pFilter, pIter);
+  }
+  return true;
+}
+
 static int8_t sifShouldUseIndexBasedOnType(SIFParam *left, SIFParam *right) {
   // not compress
   if (left->colValType == TSDB_DATA_TYPE_FLOAT) return 0;
@@ -1059,6 +1219,38 @@ static int8_t sifShouldUseIndexForInOperator(SIFParam *left, SIFParam *right) {
   return 1;  // All values are compatible with column type
 }
 
+// Predict the status that sifDoIndex will produce without touching the meta
+// API, so hint-only walks (idxGetFltStatus) agree with real execution.
+// The hint cannot inspect per-column index flags, so an unindexed same-type tag
+// column is predicted as indexed and sifDoIndex later returns NOT_INDEX; that is
+// harmless because doFilterTag reports the status of the real execution.
+static SIdxFltStatus sifPredictOperStatus(int8_t operType, SIFParam *left, SIFParam *right) {
+  EIndexQueryType qtype = 0;
+  if (sifGetFuncFromSql(operType, &qtype) != 0) {
+    return SFLT_NOT_INDEX;
+  }
+  if (operType == OP_TYPE_IN) {
+    if (right == NULL || right->pFilter == NULL || !sifShouldUseIndexForInOperator(left, right)) {
+      return SFLT_NOT_INDEX;
+    }
+    return sifInProbesExact(left, right->pFilter) ? SFLT_ACCURATE_INDEX : SFLT_COARSE_INDEX;
+  }
+  if (right == NULL || right->condValue == NULL) {
+    return SFLT_NOT_INDEX;
+  }
+  if (left->colValType == TSDB_DATA_TYPE_JSON) {
+    return SFLT_COARSE_INDEX;
+  }
+  if (!sifShouldUseIndexBasedOnType(left, right)) {
+    return SFLT_NOT_INDEX;
+  }
+  bool reverse = false, equal = false;
+  if (sifGetFilterFunc(qtype, &reverse, &equal) == NULL) {
+    return SFLT_NOT_INDEX;
+  }
+  return sifIsExactCompareType(left, right) ? SFLT_ACCURATE_INDEX : SFLT_COARSE_INDEX;
+}
+
 // JSON string values are UCS-4, just like NCHAR. Only VARCHAR probes need
 // decoding with the connection charset; persisted keys never use a locale.
 static int32_t sifJsonNormalizeProbeVal(SIFParam *right) {
@@ -1143,7 +1335,8 @@ static int32_t sifDoIndex(SIFParam *left, SIFParam *right, int8_t operType, SIFP
     }
 
     sifSortUniqueUids(output->result);
-    output->status = SFLT_COARSE_INDEX;
+    output->status =
+        sifInProbesExact(left, right->pFilter) ? SFLT_ACCURATE_INDEX : SFLT_COARSE_INDEX;
     return 0;
   }
 
@@ -1222,7 +1415,7 @@ static int32_t sifDoIndex(SIFParam *left, SIFParam *right, int8_t operType, SIFP
     return sifSetNotIndex(output);
   }
   sifSortUniqueUids(output->result);
-  output->status = SFLT_COARSE_INDEX;
+  output->status = sifIsExactCompareType(left, right) ? SFLT_ACCURATE_INDEX : SFLT_COARSE_INDEX;
   return 0;
 }
 
@@ -1358,11 +1551,11 @@ static FORCE_INLINE int32_t sifGetOperFn(int32_t funcId, sif_func_t *func, SIdxF
       *func = sifNotMatchFunc;
       return 0;
     case OP_TYPE_JSON_CONTAINS:
-      *status = SFLT_ACCURATE_INDEX;
+      *status = SFLT_COARSE_INDEX;
       *func = sifJsonContains;
       return 0;
     case OP_TYPE_JSON_GET_VALUE:
-      *status = SFLT_ACCURATE_INDEX;
+      *status = SFLT_COARSE_INDEX;
       *func = sifJsonGetValue;
       return 0;
     default:
@@ -1448,12 +1641,12 @@ static int32_t sifExecOper(SOperatorNode *node, SIFCtx *ctx, SIFParam *output) {
   }
 
   if (ctx->noExec) {
-    output->status = SFLT_COARSE_INDEX;
+    output->status = sifPredictOperStatus(node->opType, &params[0], nParam > 1 ? &params[1] : NULL);
     code = 0;
     goto _return;
   }
 
-  output->status = SFLT_COARSE_INDEX;
+  output->status = opStatus;
   code = operFn(&params[0], nParam > 1 ? &params[1] : NULL, output);
   if (code != 0) {
     code = sifSetNotIndex(output);
@@ -1489,9 +1682,14 @@ static int32_t sifExecLogic(SLogicConditionNode *node, SIFCtx *ctx, SIFParam *ou
       output->status = SFLT_NOT_INDEX;
     } else if (node->condType == LOGIC_COND_TYPE_AND) {
       bool hasIndex = false;
+      bool allAccurate = true;
       for (int32_t m = 0; m < node->pParameterList->length; m++) {
         if (params[m].status == SFLT_NOT_INDEX || params[m].result == NULL) {
+          allAccurate = false;
           continue;
+        }
+        if (params[m].status != SFLT_ACCURATE_INDEX) {
+          allAccurate = false;
         }
         if (!hasIndex) {
           code = sifAppendUids(output->result, params[m].result);
@@ -1512,17 +1710,21 @@ static int32_t sifExecLogic(SLogicConditionNode *node, SIFCtx *ctx, SIFParam *ou
       }
       if (hasIndex) {
         sifSortUniqueUids(output->result);
-        output->status = SFLT_COARSE_INDEX;
+        output->status = allAccurate ? SFLT_ACCURATE_INDEX : SFLT_COARSE_INDEX;
       } else {
         if (output->result != NULL) taosArrayClear(output->result);
         output->status = SFLT_NOT_INDEX;
       }
     } else if (node->condType == LOGIC_COND_TYPE_OR) {
       bool allIndex = true;
+      bool allAccurate = true;
       for (int32_t m = 0; m < node->pParameterList->length; m++) {
         if (params[m].status == SFLT_NOT_INDEX || params[m].result == NULL) {
           allIndex = false;
           break;
+        }
+        if (params[m].status != SFLT_ACCURATE_INDEX) {
+          allAccurate = false;
         }
       }
       if (!allIndex) {
@@ -1534,7 +1736,7 @@ static int32_t sifExecLogic(SLogicConditionNode *node, SIFCtx *ctx, SIFParam *ou
           if (code != 0) goto _return;
         }
         sifSortUniqueUids(output->result);
-        output->status = SFLT_COARSE_INDEX;
+        output->status = allAccurate ? SFLT_ACCURATE_INDEX : SFLT_COARSE_INDEX;
       }
     } else {
       if (output->result != NULL) taosArrayClear(output->result);
@@ -1543,22 +1745,33 @@ static int32_t sifExecLogic(SLogicConditionNode *node, SIFCtx *ctx, SIFParam *ou
   } else {
     if (node->condType == LOGIC_COND_TYPE_AND) {
       bool hasIndexable = false;
+      bool allAccurate = true;
       for (int32_t m = 0; m < node->pParameterList->length; m++) {
-        if (params[m].status != SFLT_NOT_INDEX && params[m].result != NULL) {
-          hasIndexable = true;
-          break;
+        if (params[m].status == SFLT_NOT_INDEX || params[m].result == NULL) {
+          allAccurate = false;
+          continue;
+        }
+        hasIndexable = true;
+        if (params[m].status != SFLT_ACCURATE_INDEX) {
+          allAccurate = false;
         }
       }
-      output->status = hasIndexable ? SFLT_COARSE_INDEX : SFLT_NOT_INDEX;
+      output->status = !hasIndexable ? SFLT_NOT_INDEX
+                                     : (allAccurate ? SFLT_ACCURATE_INDEX : SFLT_COARSE_INDEX);
     } else if (node->condType == LOGIC_COND_TYPE_OR) {
       bool allIndexable = true;
+      bool allAccurate = true;
       for (int32_t m = 0; m < node->pParameterList->length; m++) {
         if (params[m].status == SFLT_NOT_INDEX || params[m].result == NULL) {
           allIndexable = false;
           break;
         }
+        if (params[m].status != SFLT_ACCURATE_INDEX) {
+          allAccurate = false;
+        }
       }
-      output->status = allIndexable ? SFLT_COARSE_INDEX : SFLT_NOT_INDEX;
+      output->status = !allIndexable ? SFLT_NOT_INDEX
+                                     : (allAccurate ? SFLT_ACCURATE_INDEX : SFLT_COARSE_INDEX);
     } else {
       output->status = SFLT_NOT_INDEX;
     }
@@ -1798,7 +2011,7 @@ int32_t doFilterTag(SNode *pFilterNode, SIndexMetaArg *metaArg, SArray *result, 
     sifFreeParam(&param);
     return TSDB_CODE_SUCCESS;
   } else {
-    *status = st;
+    *status = param.status;
   }
 
   int32_t appendCode = sifAppendUids(result, param.result);
