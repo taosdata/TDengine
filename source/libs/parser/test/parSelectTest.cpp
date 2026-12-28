@@ -1408,6 +1408,18 @@ TEST_F(ParserSelectTest, constant) {
   run("SELECT * FROM t1 WHERE -2");
 }
 
+TEST_F(ParserSelectTest, timestampFunctionCoexistsWithKeyword) {
+  useDb("root", "test");
+
+  // Function calls with one, two and invalid argument counts must parse as function nodes.
+  run("SELECT TIMESTAMP('2003-12-31'), TIMESTAMP('2003-12-31 12:00:00', '12:00:00') FROM t1");
+  run("SELECT TIMESTAMP(), TIMESTAMP('2003-12-31', '12:00:00', 1) FROM t1",
+      TSDB_CODE_FUNC_FUNTION_PARA_NUM, PARSER_STAGE_TRANSLATE);
+
+  // Existing TIMESTAMP keyword positions must remain intact.
+  run("SELECT 123, timestamp '2022-02-09 17:30:20', TIMESTAMP(ts) FROM t1");
+}
+
 TEST_F(ParserSelectTest, expression) {
   useDb("root", "test");
 

@@ -2805,6 +2805,9 @@ function_expression(A) ::= REPLACE(B) NK_LP expression_list(C) NK_RP(D).        
 function_expression(A) ::= LEFT(B) NK_LP expression_list(C) NK_RP(D).                                { A = createRawExprNodeExt(pCxt, &B, &D, createFunctionNode(pCxt, &B, C)); }
 function_expression(A) ::= RIGHT(B) NK_LP expression_list(C) NK_RP(D).                               { A = createRawExprNodeExt(pCxt, &B, &D, createFunctionNode(pCxt, &B, C)); }
 function_expression(A) ::= INSERT(B) NK_LP expression_list(C) NK_RP(D).                              { A = createRawExprNodeExt(pCxt, &B, &D, createFunctionNode(pCxt, &B, C)); }
+/* TIMESTAMP is a type keyword; accept it as a function name only when directly followed by '('. */
+function_expression(A) ::= TIMESTAMP(B) NK_LP expression_list(C) NK_RP(D).                           { A = createRawExprNodeExt(pCxt, &B, &D, createFunctionNode(pCxt, &B, C)); }
+function_expression(A) ::= TIMESTAMP(B) NK_LP NK_RP(C).                                              { A = createRawExprNodeExt(pCxt, &B, &C, createFunctionNode(pCxt, &B, NULL)); }
 function_expression(A) ::= literal_func(B).                                                           { A = B; }
 function_expression(A) ::= LOCALTIME(B).                                                              { A = createRawExprNode(pCxt, &B, createFunctionNode(pCxt, &B, NULL)); }
 function_expression(A) ::= LOCALTIMESTAMP(B).                                                         { A = createRawExprNode(pCxt, &B, createFunctionNode(pCxt, &B, NULL)); }

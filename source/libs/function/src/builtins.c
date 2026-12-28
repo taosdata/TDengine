@@ -4086,6 +4086,7 @@ static int32_t translateMySqlTime(SFunctionNode* pFunc, char* pErrBuf, int32_t l
       textBytes = sizeof("September") - 1;  // Wednesday has the same maximum length.
       break;
     case FUNCTION_TYPE_MYSQL_STR_TO_DATE:
+    case FUNCTION_TYPE_MYSQL_TIMESTAMP:
       textBytes = sizeof("YYYY-MM-DD HH:MM:SS.ffffff") - 1;
       break;
     case FUNCTION_TYPE_MYSQL_CONVERT_TZ:
@@ -12101,6 +12102,9 @@ const SBuiltinFuncDefinition funcMgtBuiltins[] = {
   // Append-only: LAST_DAY(date) returns the last calendar day of the input month as 'YYYY-MM-DD'.
   MYSQL_TIME_BUILTIN("last_day", FUNCTION_TYPE_MYSQL_LAST_DAY, 1, 1,
                      MYSQL_TIME_DATE_TYPES, 0),
+  MYSQL_TIME_BUILTIN("timestamp", FUNCTION_TYPE_MYSQL_TIMESTAMP, 1, 2,
+                     MYSQL_TIME_DATE_TYPES, MYSQL_TIME_STRING_TYPES),
+
 };
 
 // clang-format on

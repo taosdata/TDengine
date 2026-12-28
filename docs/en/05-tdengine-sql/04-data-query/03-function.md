@@ -5384,6 +5384,47 @@ taos> SELECT SUBTIME('2024-01-01 01:00:00', '02:30:00');
  2023-12-31 22:30:00                        |
 ```
 
+### TIMESTAMP
+
+```sql
+TIMESTAMP(expr)
+TIMESTAMP(expr1, expr2)
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: With a single argument, returns the date or datetime expression `expr` as a datetime value. With two arguments, adds the time expression `expr2` to the date or datetime expression `expr1` and returns the result as a datetime value. Compatible with MySQL 8.0 `TIMESTAMP(expr)` / `TIMESTAMP(expr1,expr2)`.
+
+**Version**: `v3.5.0.0`
+
+**Return Type**: `VARCHAR` text in `YYYY-MM-DD HH:MM:SS[.ffffff]` format, with trailing fractional zeros trimmed. TDengine has no separate `DATETIME` type, so the result cannot be used directly as a `TIMESTAMP`.
+
+**Usage**:
+
+- `expr` / `expr1` accepts VARCHAR, NCHAR, or TIMESTAMP values representing a date or datetime. Numeric dates such as `20231231` are rejected with a parameter type error.
+- `expr2` accepts VARCHAR or NCHAR values representing a MySQL `TIME` expression, including `[-]HH:MM:SS[.ffffff]`, `[-]HH:MM`, and `[-]D HH:MM:SS[.ffffff]`. Hours may exceed 24; durations beyond `838:59:59` are clipped to `838:59:59` following MySQL `TIME` rules.
+- Microsecond precision is preserved through addition and subtraction, including day carry and borrow. The result must fall within the MySQL `DATETIME` range `1000-01-01 00:00:00` to `9999-12-31 23:59:59.999999`.
+- If `expr`, `expr1`, or `expr2` is NULL, the function returns NULL. Invalid date or time text, invalid dates (for example, `2024-02-30`), and out-of-range results return NULL for that row. Invalid argument count (0 or more than 2) or invalid argument type raises an error.
+
+**Example**:
+
+```sql
+taos> SELECT timestamp('2003-12-31');
+ timestamp('2003-12-31') |
+==========================
+ 2003-12-31 00:00:00     |
+
+taos> SELECT timestamp('2003-12-31 12:00:00', '12:00:00');
+ timestamp('2003-12-31 12:00:00', '12:00:00') |
+==============================================
+ 2004-01-01 00:00:00                         |
+
+taos> SELECT timestamp('2003-12-31 12:00:00.123456', '12:00:00.000001');
+ timestamp('2003-12-31 12:00:00.123456', '12:00:00.000001') |
+=============================================================
+ 2004-01-01 00:00:00.123457                                 |
+```
+
 ### SYSDATE
 
 ```sql

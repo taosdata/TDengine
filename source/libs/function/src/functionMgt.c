@@ -420,11 +420,14 @@ bool fmIsDateTimeFunc(int32_t funcId) { return isSpecificClassifyFunc(funcId, FU
 bool fmIsMySqlTimeFunc(int32_t funcType) {
   // Keep all contiguous ranges and match appended functions explicitly.
   // All branches must stay in sync with EFunctionType in functionMgt.h.
+  // MYSQL_TIMESTAMP is appended after LAST_DAY; match it explicitly rather than
+  // extending a range upper bound (which would swallow non-time functions).
   return (funcType >= FUNCTION_TYPE_MYSQL_CURDATE && funcType <= FUNCTION_TYPE_MYSQL_YEARWEEK) ||
          (funcType >= FUNCTION_TYPE_MYSQL_TIMESTAMPDIFF && funcType <= FUNCTION_TYPE_MYSQL_SUBTIME) ||
          (funcType >= FUNCTION_TYPE_MYSQL_GET_FORMAT && funcType <= FUNCTION_TYPE_MYSQL_SEC_TO_TIME) ||
          funcType == FUNCTION_TYPE_MYSQL_TIME_TO_SEC || funcType == FUNCTION_TYPE_MYSQL_CONVERT_TZ ||
-         funcType == FUNCTION_TYPE_MYSQL_LAST_DAY;
+         funcType == FUNCTION_TYPE_MYSQL_LAST_DAY ||
+         funcType == FUNCTION_TYPE_MYSQL_TIMESTAMP;
 }
 
 bool fmIsPseudoColumnFunc(int32_t funcId) { return isSpecificClassifyFunc(funcId, FUNC_MGT_PSEUDO_COLUMN_FUNC); }

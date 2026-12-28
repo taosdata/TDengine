@@ -346,6 +346,83 @@ static int32_t mysqlWriteText(SScalarParam* output, int32_t row, const char* tex
   return colDataSetVal(output->columnData, row, data, false);
 }
 
+// Parse a MySQL TIME expression for TIMESTAMP(expr1, expr2). Pure time text only;
+// tMysqlParseCivil clips durations beyond 838:59:59 the same way MySQL does.
+// For NCHAR input, mysqlInputText decodes into scratch->textBuffer and returns a pointer to it;
+// the caller must copy/consume the parsed delta before writing anything into that buffer.
+static bool mysqlTimestampDelta(const SScalarParam* param, int32_t row, int64_t* deltaUs,
+                                SMySqlTimeScratch* scratch, int32_t* code) {
+  const char* text = NULL;
+  int32_t     length = 0;
+  if (!mysqlInputText(param, row, &text, &length, scratch, code)) return false;
+  if (length <= 0) return false;
+  SMySqlCivilTime time = {0};
+  if (tMysqlParseCivil(text, length, true, &time) != MYSQL_TIME_PARSE_OK || time.hasDate) return false;
+  int64_t seconds = (int64_t)time.hour * 3600 + (int64_t)time.minute * 60 + time.second;
+  int64_t micros = seconds * 1000000LL + time.microsecond;
+  *deltaUs = time.negativeTime ? -micros : micros;
+  return true;
+}
+
+// Add microsecond delta to a wall-clock datetime without Unix epoch or timezone conversion.
+// The result must fit the MySQL DATETIME range 1000-01-01 .. 9999-12-31 23:59:59.999999.
+static bool mysqlTimestampResult(const SMySqlCivilTime* expr1, int64_t deltaUs, SMySqlCivilTime* result) {
+  if (!expr1->hasDate || expr1->year < 1000 || expr1->year > 9999 || expr1->month < 1 ||
+      expr1->month > 12 || expr1->day < 1 || expr1->hour < 0 || expr1->hour >= 24 ||
+      expr1->minute < 0 || expr1->minute >= 60 || expr1->second < 0 || expr1->second >= 60 ||
+      expr1->microsecond < 0 || expr1->microsecond >= 1000000) {
+    return false;
+  }
+  int64_t dayNumber = tMysqlDayNumber(expr1->year, expr1->month, expr1->day);
+  if (dayNumber < 0) return false;
+  const int64_t usPerDay = 86400LL * 1000000LL;
+  // MySQL TIME is capped at 838:59:59.999999 (< 35 days); bound deltaUs explicitly so this helper
+  // cannot silently overflow int64_t even if the upstream parser later relaxes that cap.
+  const int64_t maxDeltaUs = 40LL * usPerDay;
+  if (deltaUs > maxDeltaUs || deltaUs < -maxDeltaUs) return false;
+  int64_t       dayUs = ((int64_t)expr1->hour * 3600 + expr1->minute * 60 + expr1->second) * 1000000LL +
+                        expr1->microsecond;
+  int64_t total = dayUs + deltaUs;
+  int64_t carry = total / usPerDay;
+  int64_t rem = total % usPerDay;
+  if (rem < 0) {
+    rem += usPerDay;
+    --carry;
+  }
+  int64_t resultDay = dayNumber + carry;
+  if (resultDay < tMysqlDayNumber(1000, 1, 1) || resultDay > tMysqlDayNumber(9999, 12, 31)) return false;
+  if (!tMysqlFromDayNumber(resultDay, result)) return false;
+  result->hour = (int32_t)(rem / 3600000000LL);
+  rem %= 3600000000LL;
+  result->minute = (int32_t)(rem / 60000000LL);
+  rem %= 60000000LL;
+  result->second = (int32_t)(rem / 1000000LL);
+  result->microsecond = (int32_t)(rem % 1000000LL);
+  result->hasTime = true;
+  return true;
+}
+
+// Format YYYY-MM-DD HH:MM:SS[.ffffff] with trailing fractional zeros trimmed.
+// Uses a local buffer so scratch->textBuffer (which may hold NCHAR expr2 text) is never overwritten.
+static int32_t mysqlWriteTimestamp(SScalarParam* output, int32_t row, const SMySqlCivilTime* civil,
+                                   SMySqlTimeScratch* scratch) {
+  char    buffer[32];
+  int32_t length = snprintf(buffer, sizeof(buffer), "%04d-%02d-%02d %02d:%02d:%02d", civil->year, civil->month,
+                            civil->day, civil->hour, civil->minute, civil->second);
+  // Worst case adds '.' plus 6 fractional digits; reject any truncation or encoding error before indexing buffer.
+  if (length < 0 || length + 8 > (int32_t)sizeof(buffer)) return TSDB_CODE_FUNC_FUNTION_PARA_VALUE;
+  if (civil->microsecond > 0) {
+    char    fraction[8];
+    int32_t digits = 6;
+    snprintf(fraction, sizeof(fraction), "%06d", civil->microsecond);
+    while (digits > 0 && fraction[digits - 1] == '0') --digits;
+    buffer[length++] = '.';
+    memcpy(buffer + length, fraction, (size_t)digits);
+    length += digits;
+  }
+  return mysqlWriteText(output, row, buffer, length, scratch);
+}
+
 static int32_t mysqlWriteFormat(SScalarParam* output, int32_t row, const SMySqlCivilTime* civil, const char* format,
                                 int32_t length, SMySqlTimeScratch* scratch) {
   if (length < 0 || length > MYSQL_TIME_MAX_TEXT_BYTES) return TSDB_CODE_FUNC_FUNTION_PARA_VALUE;
@@ -2569,6 +2646,20 @@ static int32_t mysqlTimeFunctionImpl(SScalarParam* input, int32_t inputNum, SSca
             }
           }
         }
+        break;
+      }
+      case FUNCTION_TYPE_MYSQL_TIMESTAMP: {
+        // Reject time-only expr1; TIMESTAMP columns, DATE/DATETIME text and offsets go through mysqlCivil.
+        valid = mysqlCivil(&input[0], row, false, &civil, scratch, &code, NULL);
+        if (!valid) break;
+        int64_t deltaUs = 0;
+        if (argumentCount == 2) {
+          valid = mysqlTimestampDelta(&input[1], row, &deltaUs, scratch, &code);
+          if (!valid) break;
+        }
+        SMySqlCivilTime result = {0};
+        valid = mysqlTimestampResult(&civil, deltaUs, &result);
+        if (valid) code = mysqlWriteTimestamp(output, row, &result, scratch);
         break;
       }
       default:

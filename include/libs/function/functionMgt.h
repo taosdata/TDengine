@@ -284,6 +284,11 @@ typedef enum EFunctionType {
   // LAST_DAY(date): appended after CONVERT_TZ so existing EFunctionType values (used by serialized plans)
   // do not move. Returns the last calendar day of the month as a 'YYYY-MM-DD' text value.
   FUNCTION_TYPE_MYSQL_LAST_DAY,
+  // Appended after LAST_DAY so that no existing enum value changes
+  // (persisted plans and the check-enum CI job depend on stable values). The op offset
+  // FUNCTION_TYPE_MYSQL_TIMESTAMP - FUNCTION_TYPE_MYSQL_CURDATE still fits in a TINYINT.
+  // fmIsMySqlTimeFunc includes this type explicitly so the same runtime context is injected.
+  FUNCTION_TYPE_MYSQL_TIMESTAMP,
 
   // system function
   FUNCTION_TYPE_DATABASE = 3000,
