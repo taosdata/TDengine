@@ -305,6 +305,17 @@ void generateTestTables(MockCatalogService* mcs, const std::string& db) {
  *         jtag        |        tag         |        json        |    --    |
  * Child Table: st2s1, st2s2
  *
+ * Super Table: st3 -- idxtag carries a tag index, the other tags deliberately do not, so a test
+ * can compare how the same predicate shape classifies with and without one.
+ *        Field        |        Type        |      DataType      |  Bytes   |
+ * ==========================================================================
+ *          ts         |       column       |     TIMESTAMP      |    8     |
+ *          c1         |       column       |        INT         |    4     |
+ *          c2         |       column       |      VARCHAR       |    20    |
+ *        idxtag       |    tag (indexed)   |        INT         |    4     |
+ *        tag2         |        tag         |      VARCHAR       |    20    |
+ * Child Table: st3s1, st3s2
+ *
  * Normal Table: t1
  *        Field        |        Type        |      DataType      |  Bytes   |
  * ==========================================================================
@@ -345,6 +356,18 @@ void generateTestStables(MockCatalogService* mcs, const std::string& db) {
     builder.done();
     mcs->createSubTable(db, "st2", "st2s1", 2);
     mcs->createSubTable(db, "st2", "st2s2", 3);
+  }
+  {
+    ITableBuilder& builder = mcs->createTableBuilder(db, "st3", TSDB_SUPER_TABLE, 3, 2)
+                                 .setPrecision(TSDB_TIME_PRECISION_MILLI)
+                                 .addColumn("ts", TSDB_DATA_TYPE_TIMESTAMP)
+                                 .addColumn("c1", TSDB_DATA_TYPE_INT)
+                                 .addColumn("c2", TSDB_DATA_TYPE_BINARY, 20)
+                                 .addIndexedTag("idxtag", TSDB_DATA_TYPE_INT)
+                                 .addTag("tag2", TSDB_DATA_TYPE_BINARY, 20);
+    builder.done();
+    mcs->createSubTable(db, "st3", "st3s1", 2);
+    mcs->createSubTable(db, "st3", "st3s2", 3);
   }
   {
     ITableBuilder& builder = mcs->createTableBuilder(db, "meters", TSDB_SUPER_TABLE, 3, 1)

@@ -15787,6 +15787,12 @@ static int32_t jsonToShowTableTagsStmt(const SJson* pJson, void* pObj) {
 static const char* jkDeleteStmtFromTable = "FromTable";
 static const char* jkDeleteStmtWhere = "Where";
 static const char* jkDeleteStmtCountFunc = "CountFunc";
+// "TagIndexCond" used to be the key holding pTagCond, back when that was the only tag condition
+// on the statement; it now carries pTagIndexCond and pTagCond moved to a key of its own. Renaming
+// rather than keeping the misleading pairing is safe because no SDeleteStmt is ever persisted:
+// the JSON form of a statement AST only outlives the request for streams, SMAs, topic
+// subscriptions and user table policies, all of which hold queries or expressions, never a DELETE.
+static const char* jkDeleteStmtTagCond = "TagCond";
 static const char* jkDeleteStmtTagIndexCond = "TagIndexCond";
 static const char* jkDeleteStmtTimeRangeStartKey = "TimeRangeStartKey";
 static const char* jkDeleteStmtTimeRangeEndKey = "TimeRangeEndKey";
@@ -15804,7 +15810,10 @@ static int32_t deleteStmtToJson(const void* pObj, SJson* pJson) {
     code = tjsonAddObject(pJson, jkDeleteStmtCountFunc, nodeToJson, pNode->pCountFunc);
   }
   if (TSDB_CODE_SUCCESS == code) {
-    code = tjsonAddObject(pJson, jkDeleteStmtTagIndexCond, nodeToJson, pNode->pTagCond);
+    code = tjsonAddObject(pJson, jkDeleteStmtTagCond, nodeToJson, pNode->pTagCond);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tjsonAddObject(pJson, jkDeleteStmtTagIndexCond, nodeToJson, pNode->pTagIndexCond);
   }
   if (TSDB_CODE_SUCCESS == code) {
     code = tjsonAddIntegerToObject(pJson, jkDeleteStmtTimeRangeStartKey, pNode->timeRange.skey);
@@ -15833,7 +15842,10 @@ static int32_t jsonToDeleteStmt(const SJson* pJson, void* pObj) {
     code = jsonToNodeObject(pJson, jkDeleteStmtCountFunc, &pNode->pCountFunc);
   }
   if (TSDB_CODE_SUCCESS == code) {
-    code = jsonToNodeObject(pJson, jkDeleteStmtTagIndexCond, &pNode->pTagCond);
+    code = jsonToNodeObject(pJson, jkDeleteStmtTagCond, &pNode->pTagCond);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = jsonToNodeObject(pJson, jkDeleteStmtTagIndexCond, &pNode->pTagIndexCond);
   }
   if (TSDB_CODE_SUCCESS == code) {
     code = tjsonGetBigIntValue(pJson, jkDeleteStmtTimeRangeStartKey, &pNode->timeRange.skey);

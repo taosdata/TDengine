@@ -24820,7 +24820,12 @@ static int32_t partitionDeleteWhere(STranslateContext* pCxt, SDeleteStmt* pDelet
   }
   SNode*  pPrimaryKeyCond = NULL;
   SNode*  pOtherCond = NULL;
-  int32_t code = filterPartitionCond(&pDelete->pWhere, &pPrimaryKeyCond, NULL, &pDelete->pTagCond, &pOtherCond);
+  // Collecting pTagIndexCond as well lets the vnode pre-filter the child table list through the
+  // tag index instead of walking every child table's tags, the way a SELECT with the same
+  // condition already does. filterPartitionCond clones an index-eligible condition into both
+  // outputs, so pTagCond still carries the exact filter and the result set is unchanged.
+  int32_t code = filterPartitionCond(&pDelete->pWhere, &pPrimaryKeyCond, &pDelete->pTagIndexCond, &pDelete->pTagCond,
+                                     &pOtherCond);
   if (TSDB_CODE_SUCCESS == code && NULL != pOtherCond) {
     code = validateDeleteColumnFilter(pCxt, pDelete, pOtherCond);
     if (TSDB_CODE_SUCCESS == code) {

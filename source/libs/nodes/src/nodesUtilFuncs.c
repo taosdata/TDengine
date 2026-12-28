@@ -3371,6 +3371,7 @@ void nodesDestroyNode(SNode* pNode) {
       nodesDestroyNode(pStmt->pFirstFunc);
       nodesDestroyNode(pStmt->pLastFunc);
       nodesDestroyNode(pStmt->pTagCond);
+      nodesDestroyNode(pStmt->pTagIndexCond);
       nodesDestroyNode(pStmt->pColumnFilter);
       break;
     }

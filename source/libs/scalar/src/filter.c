@@ -7208,6 +7208,12 @@ static int32_t partitionLogicCond(SNode **pCondition, SNode **pPrimaryKeyCond, S
 
 int32_t filterPartitionCond(SNode **pCondition, SNode **pPrimaryKeyCond, SNode **pTagIndexCond, SNode **pTagCond,
                             SNode **pOtherCond) {
+  // pTagIndexCond is only ever a coarser pre-filter for the exact pTagCond, never a standalone
+  // filter: consumers treat an absent pTagCond as "all candidates qualify", so emitting the
+  // index condition without the exact one would let a coarser predicate decide the result set.
+  if (NULL == pTagCond) {
+    pTagIndexCond = NULL;
+  }
   if (QUERY_NODE_LOGIC_CONDITION == nodeType(*pCondition) &&
       LOGIC_COND_TYPE_AND == ((SLogicConditionNode *)*pCondition)->condType) {
     return partitionLogicCond(pCondition, pPrimaryKeyCond, pTagIndexCond, pTagCond, pOtherCond);
@@ -7230,10 +7236,9 @@ int32_t filterPartitionCond(SNode **pCondition, SNode **pPrimaryKeyCond, SNode *
         }
         break;
       case COND_TYPE_TAG_INDEX:
-        if (NULL != pTagIndexCond) {
-          *pTagIndexCond = *pCondition;
-          needOutput = true;
-        }
+        // Clone for pTagCond before handing the original node to pTagIndexCond: if the clone
+        // fails, neither output may alias *pCondition, or the caller will destroy the same node
+        // twice when it later frees both the output and *pCondition.
         if (NULL != pTagCond) {
           SNode *pTempCond = *pCondition;
           if (NULL != pTagIndexCond) {
@@ -7244,6 +7249,10 @@ int32_t filterPartitionCond(SNode **pCondition, SNode **pPrimaryKeyCond, SNode *
             }
           }
           *pTagCond = pTempCond;
+          needOutput = true;
+        }
+        if (NULL != pTagIndexCond) {
+          *pTagIndexCond = *pCondition;
           needOutput = true;
         }
         break;

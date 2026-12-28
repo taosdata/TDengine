@@ -105,3 +105,49 @@ TEST(NodesArchivePlanTest, insertStmtArchiveJsonRoundTrip) {
   std::unique_ptr<SNode, void (*)(SNode*)> decoded(pDecoded, nodesDestroyNode);
   EXPECT_TRUE(reinterpret_cast<SInsertStmt*>(decoded.get())->archive);
 }
+
+namespace {
+
+SNode* makeBoolValueNode(bool value) {
+  SNode* pNode = nullptr;
+  if (TSDB_CODE_SUCCESS != nodesMakeNode(QUERY_NODE_VALUE, &pNode) || nullptr == pNode) {
+    return nullptr;
+  }
+  auto* pVal = reinterpret_cast<SValueNode*>(pNode);
+  pVal->node.resType.type = TSDB_DATA_TYPE_BOOL;
+  pVal->node.resType.bytes = sizeof(bool);
+  pVal->translate = true;  // datumToJson only serializes translated non-null values
+  pVal->datum.b = value;
+  return pNode;
+}
+
+}  // namespace
+
+TEST(NodesArchivePlanTest, deleteStmtTagConditionsJsonRoundTrip) {
+  SNode* pNode = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesMakeNode(QUERY_NODE_DELETE_STMT, &pNode));
+  std::unique_ptr<SNode, void (*)(SNode*)> stmt(pNode, nodesDestroyNode);
+  auto*                                    pDelete = reinterpret_cast<SDeleteStmt*>(stmt.get());
+  pDelete->pTagCond = makeBoolValueNode(true);
+  pDelete->pTagIndexCond = makeBoolValueNode(false);
+  ASSERT_NE(nullptr, pDelete->pTagCond);
+  ASSERT_NE(nullptr, pDelete->pTagIndexCond);
+
+  char*   pJson = nullptr;
+  int32_t len = 0;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesNodeToString(stmt.get(), false, &pJson, &len));
+  std::unique_ptr<char, void (*)(char*)> jsonGuard(pJson, freeBuf);
+  EXPECT_NE(std::string(pJson).find("\"TagCond\""), std::string::npos);
+  EXPECT_NE(std::string(pJson).find("\"TagIndexCond\""), std::string::npos);
+
+  SNode* pDecoded = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesStringToNode(pJson, &pDecoded));
+  std::unique_ptr<SNode, void (*)(SNode*)> decoded(pDecoded, nodesDestroyNode);
+  ASSERT_EQ(QUERY_NODE_DELETE_STMT, nodeType(decoded.get()));
+  auto* pDecodedDelete = reinterpret_cast<SDeleteStmt*>(decoded.get());
+  ASSERT_NE(nullptr, pDecodedDelete->pTagCond);
+  ASSERT_NE(nullptr, pDecodedDelete->pTagIndexCond);
+  EXPECT_NE(pDecodedDelete->pTagCond, pDecodedDelete->pTagIndexCond);
+  EXPECT_TRUE(reinterpret_cast<SValueNode*>(pDecodedDelete->pTagCond)->datum.b);
+  EXPECT_FALSE(reinterpret_cast<SValueNode*>(pDecodedDelete->pTagIndexCond)->datum.b);
+}

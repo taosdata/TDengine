@@ -45,6 +45,15 @@ class TableBuilder : public ITableBuilder {
     return *this;
   }
 
+  // addColumn has already advanced colId_ past the column it just wrote, so the most recently
+  // added one sits at colId_ - 2.
+  virtual TableBuilder& setIndexOnLastColumn() {
+    TD_ALWAYS_ASSERT(colId_ > 1);
+    SSchema* col = schema()->schema + (colId_ - 2);
+    SSCHMEA_SET_IDX_ON(col);
+    return *this;
+  }
+
   virtual TableBuilder& setVgid(int16_t vgid) {
     schema()->vgId = vgid;
 

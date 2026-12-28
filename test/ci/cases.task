@@ -572,6 +572,7 @@
 ,,y,.,./ci/pytest.sh pytest cases/07-DataDeletion/test_delete_childtable.py
 ,,y,.,./ci/pytest.sh pytest cases/07-DataDeletion/test_delete_secure_delete.py
 ,,y,.,./ci/pytest.sh pytest cases/07-DataDeletion/test_delete_stable.py
+,,y,.,./ci/pytest.sh pytest cases/07-DataDeletion/test_delete_tag_filter.py -N 3 -M 3
 # 08-DataCompression
 ,,y,.,./ci/pytest.sh pytest cases/08-DataCompression/test_compress_alter_option.py
 ,,y,.,./ci/pytest.sh pytest cases/08-DataCompression/test_compress_alter_table.py -N 3

@@ -36,11 +36,20 @@ class ITableBuilder {
 
   ITableBuilder& addTag(const std::string& name, int8_t type, int32_t bytes) { return addColumn(name, type, bytes); }
 
+  // A tag carrying COL_IDX_ON, which is what setColumnInfoBySchema reads to set SColumnNode::hasIndex
+  // and therefore what makes filterClassifyCondition report COND_TYPE_TAG_INDEX for a predicate on
+  // this tag. Plain addTag leaves the flag clear, so conditions on it classify as COND_TYPE_TAG.
+  ITableBuilder& addIndexedTag(const std::string& name, int8_t type) {
+    addColumn(name, type, tDataTypes[type].bytes);
+    return setIndexOnLastColumn();
+  }
+
   ITableBuilder& addColumn(const std::string& name, int8_t type) {
     return addColumn(name, type, tDataTypes[type].bytes);
   }
 
   virtual ITableBuilder& addColumn(const std::string& name, int8_t type, int32_t bytes) = 0;
+  virtual ITableBuilder& setIndexOnLastColumn() = 0;
   virtual ITableBuilder& setVgid(int16_t vgid) = 0;
   virtual ITableBuilder& setPrecision(uint8_t precision) = 0;
   virtual ITableBuilder& setVirtualSuperTable(bool enabled, bool hasInheritors = false) = 0;
