@@ -881,6 +881,10 @@ int32_t xnodeMgmtStartXnoded(SXnode *pXnode) {
     xndInfo("dnode start xnoded already called");
     return atomic_load_32(&pData->spawnErr);
   }
+  if (pXnode->upLen < 0 || pXnode->upLen >= (int32_t)sizeof(pData->userPass)) {
+    xndError("start xnoded: invalid user pass length:%d", pXnode->upLen);
+    return TSDB_CODE_INVALID_MSG;
+  }
   atomic_store_32(&pData->spawnErr, 0);
   atomic_store_32(&pData->isStopped, 0);
   pData->leaderEp = pXnode->ep;

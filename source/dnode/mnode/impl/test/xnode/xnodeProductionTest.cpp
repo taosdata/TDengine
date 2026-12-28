@@ -92,6 +92,8 @@ SSdbRow* mndXnodeUserPassActionDecode(SSdbRaw* pRaw);
 int32_t mndXnodeMergeUpdateTaskSixStar(const SXnodeTaskObj* pOld, const SMUpdateXnodeTaskReq* pUpdate,
                                        char** ppMergedSource, int32_t* pMergedSourceLen, char** ppMergedSink,
                                        int32_t* pMergedSinkLen);
+int32_t xnodeCheckPasswordFmt(const char* pwd);
+int32_t mndStartXnoded(SMnode* pMnode, const char* user, const char* pass, const char* token);
 }
 
 typedef struct {
@@ -5327,4 +5329,119 @@ TEST_F(XnodeProductionTest, MultipleObjects_Sequential) {
   // Cleanup
   for (auto pRaw : rawList) sdbFreeRaw(pRaw);
   for (auto pRow : rowList) taosMemoryFree(pRow);
+}
+
+// Real-path credential validation tests: these call the production decoder and
+// mndXnode.c handlers linked into libmnode instead of restating their logic.
+static SXnodeOpt fakeStartCapturedOption = {};
+static int32_t   fakeStartOpenCalls = 0;
+
+static int32_t fakeStartCaptureOpenXnd(const SXnodeOpt* pOption) {
+  fakeStartCapturedOption = *pOption;
+  ++fakeStartOpenCalls;
+  return TSDB_CODE_SUCCESS;
+}
+
+TEST_F(XnodeCreateHandlerTest, CreateRejectsMalformedCredentialsInProductionDecoder) {
+  // userLen/passLen include the trailing NUL, so TSDB_USER_LEN / TSDB_USER_PASSWORD_LONGLEN
+  // bytes of string content encode to one byte over the accepted limit.
+  char overlongUser[TSDB_USER_LEN + 1] = {};
+  memset(overlongUser, 'u', sizeof(overlongUser) - 1);
+  char overlongPass[TSDB_USER_PASSWORD_LONGLEN + 1] = {};
+  memset(overlongPass, 'p', sizeof(overlongPass) - 1);
+
+  auto expectDecodeReject = [&](SMCreateXnodeReq* create) {
+    create->url = (char*)"http://x:1";
+    create->urlLen = (int32_t)strlen(create->url) + 1;
+    EXPECT_EQ(ProcessControl(TDMT_MND_CREATE_XNODE, create, tSerializeSMCreateXnodeReq),
+              TSDB_CODE_INVALID_MSG);
+  };
+
+  SMCreateXnodeReq userOnly = {};
+  userOnly.user = (char*)"root";
+  userOnly.userLen = (int32_t)strlen(userOnly.user) + 1;
+  expectDecodeReject(&userOnly);
+
+  SMCreateXnodeReq passOnly = {};
+  passOnly.pass = (char*)"taosdata";
+  passOnly.passLen = (int32_t)strlen(passOnly.pass) + 1;
+  expectDecodeReject(&passOnly);
+
+  SMCreateXnodeReq userOverlong = {};
+  userOverlong.user = overlongUser;
+  userOverlong.userLen = (int32_t)strlen(overlongUser) + 1;
+  userOverlong.pass = (char*)"taosdata";
+  userOverlong.passLen = (int32_t)strlen(userOverlong.pass) + 1;
+  expectDecodeReject(&userOverlong);
+
+  SMCreateXnodeReq passOverlong = {};
+  passOverlong.user = (char*)"root";
+  passOverlong.userLen = (int32_t)strlen(passOverlong.user) + 1;
+  passOverlong.pass = overlongPass;
+  passOverlong.passLen = (int32_t)strlen(overlongPass) + 1;
+  expectDecodeReject(&passOverlong);
+}
+
+TEST_F(XnodeCreateHandlerTest, UpdateRejectsMalformedCredentialsInProductionDecoder) {
+  // UPDATE CowStr lengths exclude the trailing NUL: TSDB_USER_LEN /
+  // TSDB_USER_PASSWORD_LONGLEN bytes already hit the rejected boundary.
+  char overlongUser[TSDB_USER_LEN + 1] = {};
+  memset(overlongUser, 'u', sizeof(overlongUser) - 1);
+  char overlongPass[TSDB_USER_PASSWORD_LONGLEN + 1] = {};
+  memset(overlongPass, 'p', sizeof(overlongPass) - 1);
+
+  auto expectDecodeReject = [&](SMUpdateXnodeReq* update) {
+    update->id = 1;
+    EXPECT_EQ(ProcessControl(TDMT_MND_UPDATE_XNODE, update, tSerializeSMUpdateXnodeReq),
+              TSDB_CODE_MND_XNODE_INVALID_MSG);
+  };
+
+  SMUpdateXnodeReq userOnly = {};
+  userOnly.user = xCreateCowStr((int32_t)strlen("root"), (char*)"root", false);
+  expectDecodeReject(&userOnly);
+
+  SMUpdateXnodeReq passOnly = {};
+  passOnly.pass = xCreateCowStr((int32_t)strlen("taosdata"), (char*)"taosdata", false);
+  expectDecodeReject(&passOnly);
+
+  SMUpdateXnodeReq userOverlong = {};
+  userOverlong.user = xCreateCowStr((int32_t)strlen(overlongUser), overlongUser, false);
+  userOverlong.pass = xCreateCowStr((int32_t)strlen("taosdata"), (char*)"taosdata", false);
+  expectDecodeReject(&userOverlong);
+
+  SMUpdateXnodeReq passOverlong = {};
+  passOverlong.user = xCreateCowStr((int32_t)strlen("root"), (char*)"root", false);
+  passOverlong.pass = xCreateCowStr((int32_t)strlen(overlongPass), overlongPass, false);
+  expectDecodeReject(&passOverlong);
+}
+
+TEST_F(XnodeCreateHandlerTest, PasswordFormatRejectsNullPassword) {
+  EXPECT_EQ(xnodeCheckPasswordFmt(nullptr), TSDB_CODE_MND_INVALID_PASS_FORMAT);
+}
+
+TEST_F(XnodeCreateHandlerTest, StartXnodedClampsTruncatedUserPassLength) {
+  Stub st;
+  st.set(mndOpenXnd, fakeStartCaptureOpenXnd);
+
+  fakeStartOpenCalls = 0;
+  fakeStartCapturedOption = {};
+  EXPECT_EQ(mndStartXnoded(&node_, "root", "taosdata", nullptr), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(fakeStartOpenCalls, 1);
+  EXPECT_EQ(fakeStartCapturedOption.upLen, 13);
+  EXPECT_STREQ(fakeStartCapturedOption.userPass, "root:taosdata");
+
+  char user[1001];
+  memset(user, 'u', sizeof(user) - 1);
+  user[sizeof(user) - 1] = '\0';
+  char pass[1001];
+  memset(pass, 'p', sizeof(pass) - 1);
+  pass[sizeof(pass) - 1] = '\0';
+
+  fakeStartOpenCalls = 0;
+  fakeStartCapturedOption = {};
+  EXPECT_EQ(mndStartXnoded(&node_, user, pass, nullptr), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(fakeStartOpenCalls, 1);
+  EXPECT_EQ(fakeStartCapturedOption.upLen, XNODE_USER_PASS_LEN - 1);
+  EXPECT_EQ(strlen(fakeStartCapturedOption.userPass), (size_t)(XNODE_USER_PASS_LEN - 1));
+  EXPECT_EQ(fakeStartCapturedOption.userPass[XNODE_USER_PASS_LEN - 1], '\0');
 }
