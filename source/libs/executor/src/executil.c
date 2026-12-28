@@ -2297,16 +2297,6 @@ static int32_t filterTableInfoCompare(const void* a, const void* b) {
   return p1->uid < p2->uid ? -1 : 1;
 }
 
-static FilterCondType checkTagCond(SNode* cond) {
-  if (nodeType(cond) == QUERY_NODE_OPERATOR) {
-    return FILTER_NO_LOGIC;
-  }
-  if (nodeType(cond) == QUERY_NODE_LOGIC_CONDITION && ((SLogicConditionNode*)cond)->condType == LOGIC_COND_TYPE_AND) {
-    return FILTER_AND;
-  }
-  return FILTER_OTHER;
-}
-
 static int32_t doInWithAnd(SNode* cond, void* pVnode, SArray* list, SStorageAPI* pAPI, uint64_t suid, int64_t txnId) {
   if (nodeType(cond) != QUERY_NODE_LOGIC_CONDITION || ((SLogicConditionNode*)cond)->condType != LOGIC_COND_TYPE_AND) {
     return -1;
@@ -2983,12 +2973,14 @@ int32_t doFilterByTagCond(int64_t suid, SArray* pUidList, int64_t version, SNode
   } else {
     qDebug("pUidTagList size:%d", (int32_t)taosArrayGetSize(pUidTagList));
 
-    FilterCondType condType = checkTagCond(pTagCond);
-    if (((condType == FILTER_NO_LOGIC || condType == FILTER_AND) && status != SFLT_NOT_INDEX) || // (super table) use tagIndex and operator is and
-        (status == SFLT_NOT_INDEX && taosArrayGetSize(pUidTagList) > 0)) {                       // (child table with tagCond)
+    // A non-NOT_INDEX index result is a candidate superset for every logic shape:
+    // AND intersects supersets and OR unions supersets, so the scalar re-check over
+    // the candidate uids stays exact. ACCURATE already returned early above.
+    // The second clause keeps externally supplied candidates (e.g. child table tagCond).
+    if (status != SFLT_NOT_INDEX || taosArrayGetSize(pUidTagList) > 0) {
       code = pAPI->metaFn.getTableTagsByUidVersion(pVnode, suid, pUidTagList, version, txnId);
     } else {
-      taosArrayClearEx(pUidTagList, freeItem);       // clear tablelist if using tagIndex and or condition
+      taosArrayClearEx(pUidTagList, freeItem);  // no candidate uid: evaluate over all child tables
       code = pAPI->metaFn.getTableTags(pVnode, suid, pUidTagList, txnId);
     }
     if (code != TSDB_CODE_SUCCESS) {

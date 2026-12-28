@@ -687,6 +687,11 @@ class TestTagIndexOperators:
         self._count("select count(*) from st where t2 = 1 or not (t2 = 2)", 7)
         self._count("select count(*) from (select * from st where t2 = 1)", 1)
 
+        # OR over an exact and a COARSE indexed branch must still narrow candidates.
+        self._count("select count(*) from st where t2 in (1,3,5) or t2 is null", 5)
+        self._count("select count(*) from st where t2 in (1,3) or t2 is not null", 8)
+        self._count("select count(*) from st where (t2 = 999 and t2 is not null) or (t2 = 5 and t2 is null)", 0)
+
         # tbname predicates are not covered by the tag index result and must still be applied.
         self._count("select count(*) from st where t2 = 1 and tbname = 'ct1'", 1)
         self._count("select count(*) from st where t2 = 1 and tbname = 'ct2'", 0)
