@@ -82,7 +82,7 @@ import ConnectorType from "../08-connectors-reference/resources/_connector_type.
 <TabItem label="Python" value="python">
 
 - **安装前准备**
-  - 安装 Python。新近版本 taospy 包要求 Python 3.6.2+。早期版本 taospy 包要求 Python 3.7+。taos-ws-py 包要求 Python 3.7+。如果系统上还没有 Python 可参考 [Python BeginnersGuide](https://wiki.python.org/moin/BeginnersGuide/Download) 安装。
+  - 安装 Python。`taospy` 2.9.0 要求 Python 3.10 及以上版本。`taos-ws-py` 0.7.2 要求 Python 3.8 及以上版本。如果系统上还没有 Python 可参考 [Python BeginnersGuide](https://wiki.python.org/moin/BeginnersGuide/Download) 安装。
   - 安装 [pip](https://pypi.org/project/pip/)。大部分情况下 Python 的安装包都自带了 pip 工具，如果没有请参考 [pip documentation](https://pip.pypa.io/en/stable/installation/) 安装。
   - 如果使用原生连接，还需 [安装客户端驱动](#安装客户端驱动-taosc)。客户端软件包含 TDengine 客户端动态链接库（`libtaos.so` 或 `taos.dll`）和 `taos` shell。
 

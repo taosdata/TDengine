@@ -53,6 +53,8 @@ The method of establishing a connection with the server using the WebSocket inte
 
 `taospy` 2.9.0 requires Python 3.10 or later.
 
+`taos-ws-py` 0.7.2 requires Python 3.8 or later.
+
 ## Supported Platforms
 
 -The platforms supported by native connections are consistent with those supported by the TDengine client driver.
@@ -92,6 +94,7 @@ WebSocket Connector Historical Versions:
 
 |WebSocket Connector Version | Major Changes                                                                                    | TDengine Version|
 | ----------------------- | -------------------------------------------------------------------------------------------------- | ----------------- |
+|0.7.2 | Fix an issue in taosAdapter HA where the client reports a closed connection even after the standby taosAdapter successfully executes a regular `INSERT` or `SELECT` submitted during reconnection | - |
 |0.7.1 | 1. Release the GIL during synchronous connection establishment, query execution, and result fetching to allow other Python threads to run <br/> 2. Fix memory leaks in the third-party pyo3 library | - |
 |0.7.0 | 1. Support taosAdapter HA <br/> 2. Support setting the application name | - |
 |0.6.9 | Added support for the riscv64 architecture | - |
