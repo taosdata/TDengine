@@ -281,6 +281,9 @@ typedef enum EFunctionType {
   // CONVERT_TZ is a MySQL time function. It is appended after TIME_TO_SEC so existing
   // EFunctionType values (used by serialized plans) do not move.
   FUNCTION_TYPE_MYSQL_CONVERT_TZ,
+  // LAST_DAY(date): appended after CONVERT_TZ so existing EFunctionType values (used by serialized plans)
+  // do not move. Returns the last calendar day of the month as a 'YYYY-MM-DD' text value.
+  FUNCTION_TYPE_MYSQL_LAST_DAY,
 
   // system function
   FUNCTION_TYPE_DATABASE = 3000,

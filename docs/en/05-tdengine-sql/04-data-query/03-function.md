@@ -4920,6 +4920,49 @@ taos> SELECT microsecond('2019-12-31 23:59:59.000010');
                                         10 |
 ```
 
+### LAST_DAY
+
+```sql
+LAST_DAY(date)
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: Returns the last day of the month for the input date.
+
+**Version**: `v3.5.0.0`
+
+**Return Type**: `VARCHAR`, always in the `YYYY-MM-DD` format.
+
+**Applicable Data Types**: TIMESTAMP, or VARCHAR and NCHAR in a date and time format.
+
+**Nested Subquery Support**: Applicable to both inner and outer queries.
+
+**Applicable to**: Tables and supertables.
+
+**Usage**:
+
+- Only the year and month of the input date are used; the day and the hour, minute, and second are ignored.
+- Leap-year February follows the Gregorian calendar rule: a leap year returns day `29`, otherwise day `28`. For example, `LAST_DAY('2024-02-10')` returns `2024-02-29`, and `LAST_DAY('2023-02-10')` returns `2023-02-28`.
+- If `date` is NULL or an invalid calendar date, the function returns NULL.
+- Text arguments accept the `YYYY-MM-DD[ HH:MM:SS[.ffffff]]` format. Text without a timezone is parsed in the current connection timezone. A `TIMESTAMP` input uses the current connection timezone to determine the local date first.
+
+**Example**:
+
+```sql
+taos> SELECT LAST_DAY('2003-02-03');
+ last_day('2003-02-03') |
+=========================
+ 2003-02-28             |
+Query OK, 1 row(s) in set
+
+taos> SELECT LAST_DAY('2004-02-11');
+ last_day('2004-02-11') |
+=========================
+ 2004-02-29             |
+Query OK, 1 row(s) in set
+```
+
 ### MINUTE
 
 ```sql

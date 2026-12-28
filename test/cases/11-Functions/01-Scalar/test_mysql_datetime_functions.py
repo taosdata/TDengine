@@ -144,6 +144,19 @@ class TestMysqlDatetimeFunctions:
             ("microsecond('838:59:59.123456')", 0),
             ("extract(HOUR_SECOND from '-839:00:00')", -8385959),
             ("yearweek('2000-01-01')", 199952),
+            # LAST_DAY(date): last calendar day of the month, returned as 'YYYY-MM-DD' text.
+            ("last_day('2003-01-02')", "2003-01-31"),
+            ("last_day('2003-02-03')", "2003-02-28"),
+            ("last_day('2004-02-11')", "2004-02-29"),
+            ("last_day('2004-01-01')", "2004-01-31"),
+            ("last_day('2023-04-01')", "2023-04-30"),
+            ("last_day('2023-06-15')", "2023-06-30"),
+            ("last_day('2023-12-20')", "2023-12-31"),
+            # Input carrying a time portion must still yield the month's last calendar day.
+            ("last_day('2024-02-10 23:59:59')", "2024-02-29"),
+            # Leap-year edge: year 1900 is NOT a leap year, year 2000 IS a leap year.
+            ("last_day('1900-02-10')", "1900-02-28"),
+            ("last_day('2000-02-10')", "2000-02-29"),
         )
         for sql, expected in samples:
             tdSql.query(f"select {sql}")
@@ -735,6 +748,11 @@ class TestMysqlDatetimeFunctions:
             "str_to_date('2060-11-31', '%Y-%m-%d')",
             "str_to_date('2024-02-30', '%Y-%m-%d')",
             "str_to_date('2024-01-01 24:00:00', '%Y-%m-%d %H:%i:%s')",
+            # LAST_DAY on NULL or an impossible calendar date returns NULL for the row.
+            "last_day(NULL)",
+            "last_day('2023-02-30')",
+            "last_day('2003-04-31')",
+            "last_day('2024-13-01')",
         )
         for expression in invalid_results:
             tdSql.query(f"select {expression}")

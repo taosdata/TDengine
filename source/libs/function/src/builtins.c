@@ -4059,6 +4059,7 @@ static int32_t translateMySqlTime(SFunctionNode* pFunc, char* pErrBuf, int32_t l
     case FUNCTION_TYPE_MYSQL_CURDATE:
     case FUNCTION_TYPE_MYSQL_CURRENT_DATE:
     case FUNCTION_TYPE_MYSQL_FROM_DAYS:
+    case FUNCTION_TYPE_MYSQL_LAST_DAY:
       textBytes = sizeof("YYYY-MM-DD") - 1;
       break;
     case FUNCTION_TYPE_MYSQL_CURTIME:
@@ -12096,6 +12097,9 @@ const SBuiltinFuncDefinition funcMgtBuiltins[] = {
   },
   // Append-only: persisted plans store the registry index as funcId.
   MYSQL_TIME_BUILTIN("time_to_sec", FUNCTION_TYPE_MYSQL_TIME_TO_SEC, 1, 1,
+                     MYSQL_TIME_DATE_TYPES, 0),
+  // Append-only: LAST_DAY(date) returns the last calendar day of the input month as 'YYYY-MM-DD'.
+  MYSQL_TIME_BUILTIN("last_day", FUNCTION_TYPE_MYSQL_LAST_DAY, 1, 1,
                      MYSQL_TIME_DATE_TYPES, 0),
 };
 

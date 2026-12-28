@@ -2612,6 +2612,16 @@ static int32_t mysqlTimeFunctionImpl(SScalarParam* input, int32_t inputNum, SSca
             valid = dayNumber >= 0;
             value = dayNumber - tMysqlDayNumber(civil.year, 1, 1) + 1;
             break;
+          case FUNCTION_TYPE_MYSQL_LAST_DAY: {
+            // Return the last calendar day of the input month as 'YYYY-MM-DD'. mysqlDaysInMonth already
+            // encodes the leap-year rule (year 0 is non-leap). Invalid dates (day > daysInMonth) are
+            // rejected by mysqlCivil above and surface as a row NULL via the !valid path at loop end.
+            char    result[16];
+            int32_t len = snprintf(result, sizeof(result), "%04d-%02d-%02d", civil.year, civil.month,
+                                   mysqlDaysInMonth(civil.year, civil.month));
+            code = mysqlWriteText(output, row, result, len, scratch);
+            break;
+          }
           case FUNCTION_TYPE_MYSQL_HOUR:
             value = civil.hour;
             break;
@@ -2687,7 +2697,8 @@ static int32_t mysqlTimeFunctionImpl(SScalarParam* input, int32_t inputNum, SSca
         }
         if (!valid || code != TSDB_CODE_SUCCESS) break;
         if (op != FUNCTION_TYPE_MYSQL_DATE_FORMAT && op != FUNCTION_TYPE_MYSQL_DAYNAME &&
-            op != FUNCTION_TYPE_MYSQL_MONTHNAME && op != FUNCTION_TYPE_MYSQL_UNIX_TIMESTAMP) {
+            op != FUNCTION_TYPE_MYSQL_MONTHNAME && op != FUNCTION_TYPE_MYSQL_LAST_DAY &&
+            op != FUNCTION_TYPE_MYSQL_UNIX_TIMESTAMP) {
           code = colDataSetVal(output->columnData, row, (char*)&value, false);
         }
         break;
