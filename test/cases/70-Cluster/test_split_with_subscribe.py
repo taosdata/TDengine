@@ -20,7 +20,7 @@ Scenario
 --------
 1. generate data on a single-vgroup database
 2. create a topic over the super table
-3. start a background consumer that keeps polling the topic
+3. start a background consumer and wait for assigned partitions and data
 4. keep writing new rows so the consumer always has something to fetch
 5. trigger ``split vgroup`` on the main thread
 6. record whether the consumer kept polling / committing successfully
@@ -99,7 +99,14 @@ class TestSplitWithSubscribe:
             f"[tmq-writer] stopped, attempts={n}, ok={ok_n}, fail={fail_n}"
         )
 
-    def _consumer_worker(self, results, stop_evt, stats_lock):
+    def _consumer_phase(self, state, stats_lock, phase, **details):
+        timestamp = time.time()
+        with stats_lock:
+            state.update(phase=phase, phase_at=timestamp, **details)
+            state[f"{phase}_at"] = timestamp
+        tdLog.info(f"[tmq-consumer] phase={phase} at={timestamp:.6f} {details}")
+
+    def _consumer_worker(self, results, stop_evt, stats_lock, startup_evt, state):
         """Poll the topic until stopped, recording each poll outcome.
 
         ``results`` is shared with the main thread, which reads it after
@@ -107,12 +114,14 @@ class TestSplitWithSubscribe:
         exited, so every append takes ``stats_lock`` (same reason as the
         writer's ``stats`` updates).
 
-        Every attempt is recorded as ``(round, ok, rows, err, t_start, t_end)``
+        Every attempt is recorded as
+        ``(round, ok, rows, err, t_start, t_end, t_handled)``
         where ``t_start`` / ``t_end`` are ``time.time()`` values taken
-        immediately before and after the poll. The main thread keeps the
+        immediately before and after the poll; ``t_handled`` marks the end
+        of message processing. The main thread keeps the
         polls that OVERLAP the split window -- i.e. any part of the poll ran
-        while the split transaction was in flight. The consumer starts 2s
-        before the split (and keeps polling 2s after), and with 50k rows of
+        while the split transaction was in flight. The consumer must receive
+        data before the split (and keeps polling 2s after), and with 50k rows of
         backlog plus auto.offset.reset=earliest the polls that ran entirely
         outside the window would succeed anyway and mask a real regression
         (same rationale as test_split_with_vtable_query.py).
@@ -127,6 +136,14 @@ class TestSplitWithSubscribe:
         and fetch.max.wait.ms are kept small (200ms) so polls are issued
         several times per second instead of once per second.
         """
+        try:
+            self._consumer_phase(state, stats_lock, "constructing")
+            self._consume(results, stop_evt, stats_lock, startup_evt, state)
+        except Exception as e:  # noqa: BLE001
+            self._consumer_phase(state, stats_lock, "failed", error=str(e))
+            startup_evt.set()
+
+    def _consume(self, results, stop_evt, stats_lock, startup_evt, state):
         consumer = Consumer(
             {
                 "group.id": "cgrp_split",
@@ -138,34 +155,45 @@ class TestSplitWithSubscribe:
                 "auto.offset.reset": "earliest",
                 "td.connect.ip": "localhost",
                 "td.connect.port": "6030",
-                # keep the fetch wait small so each poll returns quickly and
-                # polls are issued several times per second -- with a 1s
-                # timeout a poll that spans the (typically 1-3s) split window
-                # would be counted OUT of the window and the test could
-                # flakily fail with "no poll inside the split window".
+                # Keep polling frequently to observe the split window.
                 "fetch.max.wait.ms": "200",
             }
         )
+        try:
+            self._poll_consumer(consumer, results, stop_evt, stats_lock, startup_evt, state)
+        finally:
+            try:
+                consumer.close()
+            except Exception as e:  # noqa: BLE001
+                tdLog.info(f"[tmq-consumer] close failed: {e}")
+
+    def _poll_consumer(self, consumer, results, stop_evt, stats_lock, startup_evt, state):
+        self._consumer_phase(state, stats_lock, "subscribing")
         consumer.subscribe([self.topic])
+        self._consumer_phase(state, stats_lock, "subscribed")
+        if stop_evt.is_set():
+            return
         rnd = 0
         total_rows = 0
         while not stop_evt.is_set():
             rnd += 1
+            if rnd == 1:
+                self._consumer_phase(state, stats_lock, "polling")
             t0 = time.time()
+            t1 = None
             try:
-                # 200ms poll timeout: keeps poll frequency high so at least
-                # one poll is statistically guaranteed to overlap the split
-                # window even when the split is short (see module docstring).
                 msg = consumer.poll(0.2)
                 t1 = time.time()
                 if msg is None:
                     with stats_lock:
-                        results.append((rnd, True, 0, "empty", t0, t1))
+                        results.append((rnd, True, 0, "empty", t0, t1, time.time()))
+                        state.update(last_round=rnd, last_error="empty")
                     continue
                 err = msg.error()
                 if err is not None:
                     with stats_lock:
-                        results.append((rnd, False, 0, str(err), t0, t1))
+                        results.append((rnd, False, 0, str(err), t0, t1, time.time()))
+                        state.update(last_round=rnd, last_error=str(err))
                     tdLog.info(f"[tmq-consumer] FAIL #{rnd} {err}")
                     continue
                 rows = 0
@@ -173,19 +201,31 @@ class TestSplitWithSubscribe:
                     rows += len(block.fetchall())
                 total_rows += rows
                 with stats_lock:
-                    results.append((rnd, True, rows, "", t0, t1))
+                    results.append((rnd, True, rows, "", t0, t1, time.time()))
+                    state.update(last_round=rnd, last_error="")
             except Exception as e:  # noqa: BLE001
+                if t1 is None:
+                    t1 = time.time()
                 with stats_lock:
-                    results.append((rnd, False, 0, str(e), t0, time.time()))
+                    results.append((rnd, False, 0, str(e), t0, t1, time.time()))
+                    state.update(last_round=rnd, last_error=str(e))
                 tdLog.info(f"[tmq-consumer] EXC  #{rnd} {e}")
-        consumer.close()
+                continue
+            if rows > 0 and not startup_evt.is_set():
+                partitions = consumer.assignment()
+                if partitions:
+                    self._consumer_phase(
+                        state, stats_lock, "ready",
+                        partitions=[str(p) for p in partitions], first_rows=rows,
+                    )
+                    startup_evt.set()
         tdLog.info(f"[tmq-consumer] stopped, total_rows={total_rows}")
 
     def test_split_with_subscribe(self):
         """SPLIT VGROUP 期间进行数据订阅消费
 
         验证在 split vgroup 事务进行过程中，TMQ 消费者是否能够持续正常地
-        poll 到数据。
+        poll 到数据。分裂前必须完成订阅、确认分区分配并首次收到数据。
 
         Since: v3.4.0.0
 
@@ -196,6 +236,9 @@ class TestSplitWithSubscribe:
         History:
             - 2026-06-13 Created
         """
+        self.do_split_with_subscribe()
+
+    def do_split_with_subscribe(self):
         results = []
         stats = {"ok": 0, "fail": 0}
         # Guards the shared stats dict and results list. Both workers write
@@ -205,56 +248,59 @@ class TestSplitWithSubscribe:
         # snapshot before analysing.
         stats_lock = threading.Lock()
         stop_evt = threading.Event()
+        startup_evt = threading.Event()
+        state = {"phase": "starting"}
         writer = threading.Thread(
             target=self._writer_worker, args=(stop_evt, stats, stats_lock),
             daemon=True,
         )
         consumer = threading.Thread(
-            target=self._consumer_worker, args=(results, stop_evt, stats_lock),
+            target=self._consumer_worker,
+            args=(results, stop_evt, stats_lock, startup_evt, state),
             daemon=True,
         )
 
         tdLog.info("[tmq] start writer + consumer workers")
         writer.start()
         consumer.start()
-        time.sleep(2)
-
-        # ------------------------------------------------------------------
-        # main thread performs the split and blocks until it finishes.
-        # split_start / split_end bracket the split window; only poll attempts
-        # that fall completely inside this window are meaningful for the
-        # "can it consume during split?" question.
-        # ------------------------------------------------------------------
-        split_start = time.time()
-        vgid, elapsed = split_first_vgroup(self.dbname)
-        split_end = time.time()
-        tdLog.info(
-            f"[tmq] split of vgroup {vgid} took {elapsed:.1f}s "
-            f"(window {split_start:.3f} .. {split_end:.3f})"
-        )
-
-        # let the consumer poll a bit more after the split completes
-        time.sleep(2)
-        stop_evt.set()
-        writer.join(timeout=30)
-        consumer.join(timeout=30)
-        # join() with a timeout does not guarantee the threads exited: a
-        # still-alive worker keeps holding its connection / consumer object
-        # and may keep appending to results/stats (data used by the asserts
-        # below) until the pytest process exits. daemon threads cannot be
-        # killed, so record the situation in the log and proceed. All further
-        # analysis works on the snapshot below, so a still-running worker
-        # cannot race with the reads (each of its writes holds stats_lock).
-        if writer.is_alive():
-            tdLog.info(
-                "[tmq] writer thread still alive after join timeout; "
-                "it keeps running until the pytest process exits"
+        try:
+            startup_complete = startup_evt.wait(timeout=60)
+            with stats_lock:
+                startup_state = dict(state)
+            assert startup_complete and startup_state["phase"] == "ready", (
+                "consumer startup failed or timed out (60s) before split: "
+                f"{startup_state}"
             )
-        if consumer.is_alive():
+            tdLog.info(f"[tmq] consumer ready before split: {startup_state}")
+
+            # Only polls overlapping this interval test consumption while
+            # the split transaction is in flight.
+            split_start = time.time()
+            vgid, elapsed = split_first_vgroup(self.dbname)
+            split_end = time.time()
             tdLog.info(
-                "[tmq] consumer thread still alive after join timeout; "
-                "it keeps running until the pytest process exits"
+                f"[tmq] split of vgroup {vgid} took {elapsed:.1f}s "
+                f"(window {split_start:.6f} .. {split_end:.6f})"
             )
+
+            # Let the consumer poll a bit more after the split completes.
+            time.sleep(2)
+        finally:
+            stop_evt.set()
+            writer.join(timeout=30)
+            consumer.join(timeout=30)
+            # Native calls cannot be interrupted safely by this thread.
+            # Report blocked workers even when startup or the split failed.
+            if writer.is_alive():
+                tdLog.info(
+                    "[tmq] writer thread still alive after join timeout; "
+                    "it keeps running until the pytest process exits"
+                )
+            if consumer.is_alive():
+                tdLog.info(
+                    "[tmq] consumer thread still alive after join timeout; "
+                    "it keeps running until the pytest process exits"
+                )
 
         # Consistent snapshot: afterwards the worker threads cannot affect
         # the values the assertions and the report below are based on.
@@ -290,15 +336,16 @@ class TestSplitWithSubscribe:
         for r in results_snapshot:
             scope = "IN " if (r[5] >= split_start and r[4] <= split_end) else "OUT"
             tdLog.info(
-                f"[tmq] result: scope={scope} round={r[0]} ok={r[1]} rows={r[2]}"
+                f"[tmq] result: scope={scope} round={r[0]} ok={r[1]} rows={r[2]} "
+                f"poll={r[4]:.6f}..{r[5]:.6f} handled={r[6]:.6f} error={r[3]}"
             )
 
         # We must have actually polled *during* the split, otherwise the test
         # proves nothing and should fail loudly instead of passing on polls
         # made outside the window.
         assert total > 0, (
-            "no consumer poll overlapped the split window; the split likely "
-            "finished too fast for any poll() to run during it"
+            "no consumer poll overlapped the split window "
+            f"{split_start:.6f}..{split_end:.6f}; startup={startup_state}"
         )
         assert ok > 0, (
             "every in-window consumer poll failed during the split "
