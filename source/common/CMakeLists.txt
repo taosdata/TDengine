@@ -74,7 +74,7 @@ target_include_directories(
 )
 
 if(TD_WINDOWS)
-  # This is the Windows Shell32 library, needed by RocksDB
+  # Windows Shell32 library (Shlwapi)
   find_library(SHLWAPI_LIBRARY NAMES shlwapi)
   if(SHLWAPI_LIBRARY)
       message(STATUS "Found Shlwapi library: ${SHLWAPI_LIBRARY}")
@@ -82,7 +82,7 @@ if(TD_WINDOWS)
       message(WARNING "Shlwapi library not found.")
   endif()
 
-  # This is the Windows RPC library, also needed by RocksDB
+  # Windows RPC library (rpcrt4)
   find_library(RPC_LIB rpcrt4 HINTS ${SYSTEM_SYSTEM_PATH})
   if(RPC_LIB)
       message(STATUS "Found rpcrt4 library: ${RPC_LIB}")

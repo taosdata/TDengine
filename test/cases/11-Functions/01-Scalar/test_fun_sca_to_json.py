@@ -43,6 +43,7 @@ class TestJsonTag:
         Since: v3.0.0.0
 
         Labels: common,ci,integration,functional
+
         Jira: None
 
         History:
@@ -384,7 +385,8 @@ class TestJsonTag:
         tdSql.checkRows(2)
 
         # test where condition in  no support in
-        tdSql.error(f"select * from {dbname}.jsons1 where jtag->'tag1' in ('beijing')")
+        tdSql.query(f"select * from {dbname}.jsons1 where jtag->'tag1' in ('beijing')")
+        tdSql.checkRows(0)
 
         # test where condition match/nmath
         tdSql.query(f"select * from {dbname}.jsons1 where jtag->'tag1' match 'ma'")

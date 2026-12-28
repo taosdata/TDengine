@@ -14,7 +14,7 @@ toc_max_heading_level: 4
 
 ## 运行监控面板
 
-在 Grafana 上安装 TDengine 数据源插件后，即可添加 TDengine 数据源，并导入 TDengine 的 Grafana Dashboard: TDengine for 3.x。通过这一操作，用户将能够在不编写任何代码的情况下实现对 TDengine 运行状态的实时监控和告警功能。详情请参考 [运行监控](./05-monitor.md)。
+在 Grafana 上安装 TDengine 数据源插件后，即可添加 TDengine 数据源，并导入 TDengine 的 Grafana Dashboard: TDengine for 3.x。通过这一操作，用户将能够在不编写任何代码的情况下实现对 TDengine 运行状态的实时监控和告警功能。详情请参考 [运行监控](05-monitor.md)。
 
 ## 编程
 

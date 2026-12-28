@@ -435,6 +435,8 @@ class TestForecast:
 
     def do_interval_forecast_recalc(self, input_rows, with_covariates, virtual_source, bounds, history_mode):
         with self.forecast_environment(input_rows, with_covariates, virtual_source, bounds) as db:
+            # Close the two history windows with the first sample of the realtime window.
+            self.insert_window(db, 2, end=1)
             with self.lock:
                 start = len(self.requests)
             self.create_forecast_stream(db, history_mode)
@@ -445,7 +447,7 @@ class TestForecast:
 
             with self.lock:
                 start = len(self.requests)
-            self.insert_window(db, 2)
+            self.insert_window(db, 2, start=1)
             self.insert_window(db, 3, end=1)
             self.wait_output(db, "realtime", windows=(0, 1, 2))
             self.check_requests(start, windows=(2,))
@@ -462,6 +464,7 @@ class TestForecast:
         with self.forecast_environment(10001, False, False, "both") as db:
             for window in (2, 3):
                 self.insert_window(db, window)
+            self.insert_window(db, 4, end=1)
             with self.lock:
                 start = len(self.requests)
             self.create_forecast_stream(db, "fill_history_first")
@@ -477,6 +480,8 @@ class TestForecast:
         excluded = ((1, 5),) if history_mode else ()
         with self.forecast_environment(12, with_covariates, virtual_source, bounds,
                                        excluded_rows=excluded) as db:
+            if history_mode:
+                self.insert_window(db, 2, end=1)
             with self.lock:
                 start = len(self.requests)
             self.create_forecast_stream(db, history_mode, auto_recalc=True)
@@ -494,7 +499,7 @@ class TestForecast:
             late_window = 1 if history_mode else live_window
             with self.lock:
                 start = len(self.requests)
-            self.insert_window(db, live_window, start=0 if history_mode else 1)
+            self.insert_window(db, live_window, start=1)
             self.insert_window(db, live_window + 1, end=1)
             windows = baseline_windows + (live_window,)
             self.wait_output(db, "automatic recalc realtime baseline", windows=windows)

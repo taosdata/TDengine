@@ -78,9 +78,12 @@ static void *dmConfigThreadFp(void *param) {
   return NULL;
 }
 
+#define KEY_FP_CHECK_INTERVAL_MS 30000
+
 static void *dmKeySyncThreadFp(void *param) {
   SDnodeMgmt *pMgmt = param;
   int64_t     lastTime = taosGetTimestampMs();
+  int64_t     lastFpCheckTime = lastTime;
   setThreadName("dnode-keysync");
   taosSetCpuAffinity(THREAD_CAT_MANAGEMENT);
 
@@ -168,6 +171,13 @@ static void *dmKeySyncThreadFp(void *param) {
           }
 #endif
         }
+
+        // Compare the key fingerprint with the cluster; a mismatch is only reported here, the keys of a
+        // running node are replaced by the startup sync only.
+        if (curTime - lastFpCheckTime >= KEY_FP_CHECK_INTERVAL_MS) {
+          dmSendKeySyncReq(pMgmt);
+          lastFpCheckTime = curTime;
+        }
       } else if (tsEncryptKeysStatus == TSDB_ENCRYPT_KEY_STAT_DISABLED) {
         dInfo("encryption keys are disabled, stopping key sync thread");
         break;
@@ -183,8 +193,6 @@ static void *dmKeySyncThreadFp(void *param) {
 static void *dmStatusInfoThreadFp(void *param) {
   SDnodeMgmt *pMgmt = param;
   int64_t     lastTime = taosGetTimestampMs();
-  int64_t     lastRecycleTrimTime = lastTime;
-  blockDataRecycleSetCurrentTime(lastTime);
   setThreadName("dnode-status-info");
   taosSetCpuAffinity(THREAD_CAT_MANAGEMENT);
 
@@ -197,13 +205,6 @@ static void *dmStatusInfoThreadFp(void *param) {
 
     int64_t curTime = taosGetTimestampMs();
     if (curTime < lastTime) lastTime = curTime;
-    if (curTime < lastRecycleTrimTime) lastRecycleTrimTime = curTime;
-    blockDataRecycleSetCurrentTime(curTime);
-
-    if (curTime - lastRecycleTrimTime >= BLOCK_RECYCLE_TIMEOUT_MS) {
-      blockDataRecycleTrimExpired(curTime);
-      lastRecycleTrimTime = curTime;
-    }
 
     float interval = curTime - lastTime;
     if (interval >= tsStatusIntervalMs) {
@@ -333,7 +334,12 @@ static void *dmMonitorThreadFp(void *param) {
   setThreadName("dnode-monitor");
   taosSetCpuAffinity(THREAD_CAT_MANAGEMENT);
 
-  static int32_t TRIM_FREQ = 20;
+  /* Trim free heap back to the OS on every monitor tick (default 30s). Stream
+   * deployment and WAL catch-up create large transient allocations; trimming
+   * every 20 ticks (the old value) let the allocator hold peak RSS for up to
+   * 10 minutes. Trimming every tick is a deliberate CPU-for-RSS tradeoff; keep
+   * TRIM_FREQ=1 unless measurements show the trim itself is too expensive. */
+  static int32_t TRIM_FREQ = 1;
   int32_t        trimCount = 0;
 
   while (1) {
@@ -806,6 +812,9 @@ static void dmProcessMgmtQueue(SQueueInfo *pInfo, SRpcMsg *pMsg) {
       break;
     case TDMT_DND_CREATE_ENCRYPT_KEY:
       code = dmProcessCreateEncryptKeyReq(pMgmt, pMsg);
+      break;
+    case TDMT_DND_KEY_SYNC:
+      code = dmProcessKeySyncReq(pMgmt, pMsg);
       break;
     case TDMT_DND_ALTER_ENCRYPT_KEY:
       code = dmProcessAlterEncryptKeyReq(pMgmt, pMsg);

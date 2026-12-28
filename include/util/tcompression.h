@@ -129,6 +129,18 @@ int32_t tsCompressString(void *pIn, int32_t nIn, int32_t nEle, void *pOut, int32
                          int32_t nBuf);
 int32_t tsDecompressString(void *pIn, int32_t nIn, int32_t nEle, void *pOut, int32_t nOut, uint8_t cmprAlg, void *pBuf,
                            int32_t nBuf);
+/*
+ * Streaming LZ4 frame (the "indicator 2" payload). The caller feeds the source in pieces and
+ * collects the produced bytes in its own buffer; the output is self-describing: the caller writes
+ * the indicator byte 2 first, then appends this stream. tsDecompressStringImp() recognizes it.
+ */
+int64_t tsCompressFrameBound(int64_t srcLen);
+void   *tsCompressFrameCreate(int64_t contentSize);
+/* Returns the bytes written to dst, or a negative error code. The first call emits the frame
+ * header. */
+int32_t tsCompressFrameUpdate(void *ctx, const char *src, int32_t len, char *dst, int32_t dstCap);
+int32_t tsCompressFrameEnd(void *ctx, char *dst, int32_t dstCap);
+void    tsCompressFrameDestroy(void *ctx);
 int32_t tsCompressBool(void *pIn, int32_t nIn, int32_t nEle, void *pOut, int32_t nOut, uint8_t cmprAlg, void *pBuf,
                        int32_t nBuf);
 int32_t tsDecompressBool(void *pIn, int32_t nIn, int32_t nEle, void *pOut, int32_t nOut, uint8_t cmprAlg, void *pBuf,

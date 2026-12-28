@@ -91,44 +91,22 @@ database_option: {
 
 #### CACHEMODEL
 
-表示是否在内存中缓存子表的最近数据。
+表示是否使用读缓存加速子表最近数据的查询。
 
-- `none`：不缓存，默认值。
+- `none`：不使用读缓存，默认值。
 - `last_row`：缓存子表最近一行数据，可以改善 `LAST_ROW` 函数的性能表现。
 - `last_value`：缓存子表每一列最近的非 `NULL` 值，可以改善无 `WHERE`、`ORDER BY`、`GROUP BY`、`INTERVAL` 影响时 `LAST` 函数的性能表现。
 - `both`：同时缓存最近行和最近值。
 
-:::note
-频繁切换 `CACHEMODEL` 可能导致 `LAST`/`LAST_ROW` 的查询结果短期内不准确，请谨慎操作。
-:::
+自 `v3.4.5` 起，读缓存会持久化保存，重启后无需重新预热。详见 [读缓存](../04-data-query/09-cache-query.md)。
 
 #### CACHESIZE
 
-表示每个 `vnode` 中用于缓存子表最近数据的内存大小。默认为 `1`，取值范围为 `[1, 65536]`，单位为 MB。当 `CACHEMODEL` 不为 `none` 时，该值会在 LRU 缓存与持久化 last cache 引擎（基于 RocksDB）的 block cache 之间平均分配（各占 `CACHESIZE / 2`），总占用内存约等于 `CACHESIZE`，不会因为同时存在两级缓存而成倍增加。
+兼容旧版本的保留参数，默认 `1`，取值范围为 `[1, 65536]`，单位为 MB，不再分配内存 LRU 缓存或 RocksDB block cache。
 
 #### CACHESHARDBITS
 
-表示 `last` 缓存（LRU cache）的分片位数，用于控制缓存内部的并发锁粒度。默认为 `-1`（自动推算），取值范围为 `[-1, 19]`。
-
-- 实际分片数为 `2^CACHESHARDBITS`，例如 `CACHESHARDBITS=3` 表示 8 个分片。
-- 取值为 `-1` 时，系统自动根据 `CACHESIZE` 推算合适的分片位数，规则如下：
-  - 每个分片至少 512 KB，即理论最大分片数为 `CACHESIZE / 512 KB`。
-  - 对该值取 `log2`（向下取整）得到分片位数，上限为 6，即最多 64 个分片。
-  - 当 `CACHESIZE < 512 KB` 时，分片位数为 0，即只有 1 个分片。
-  - 自动推算示例：
-
-  | `CACHESIZE` | 理论最大分片数 | 分片位数 | 实际分片数 |
-  | ----------- | --- | --- | --- |
-  | 1 MB        | 2   | 1   | 2  |
-  | 4 MB        | 8   | 3   | 8  |
-  | 32 MB       | 64  | 6   | 64 |
-  | 256 MB      | 512 | 6   | 64 |
-
-- 分片数越多，并发写入缓存时的锁竞争越小，适合高并发场景；但分片数过多会增加内存管理开销。
-
-:::warning
-修改 `CACHESHARDBITS` 会导致该 `vnode` 的全部 `last` 缓存立即失效，已缓存的数据需重新从磁盘加载，短期内可能影响查询性能。
-:::
+兼容旧版本的保留参数，默认 `-1`，取值范围为 `[-1, 19]`，不再影响读缓存或查询行为。
 
 #### COMP
 
@@ -411,47 +389,15 @@ ALTER DATABASE db_name REPLICA 3 PARALLEL 2;
 ALTER DATABASE db_name CACHESHARDBITS value;
 ```
 
-- `value` 取值范围为 `[-1, 19]`，`-1` 表示由系统根据 `CACHESIZE` 自动推算分片位数。
-- 实际分片数为 `2^value`，如 `value=3` 对应 8 个分片，`value=6` 对应 64 个分片。
-- 修改后立即生效，但会导致该数据库所有 `vnode` 的 `last` 缓存（LRU cache）全部失效，已缓存数据将在后续查询时重新从磁盘加载，期间查询延迟可能短暂升高。
+`value` 取值范围为 `[-1, 19]`，仅为兼容旧版本保留，不再影响读缓存或查询行为。
 
 ### 修改 CACHESIZE
 
-修改数据库参数的命令使用简单，难点在于判断是否需要修改以及如何修改。本小节描述如何判断数据库的 `CACHESIZE` 是否够用。
-
-1. 查看 `CACHESIZE`。
-
-   ```sql
-   SELECT *
-   FROM INFORMATION_SCHEMA.INS_DATABASES;
-   ```
-
-   可以查看 `CACHESIZE` 的具体值，单位为 MB。
-
-2. 查看 `cacheload`。
-
-   ```sql
-   SHOW db_name.VGROUPS;
-   ```
-
-   可以查看 `cacheload`，单位为字节。
-
-3. 判断 `CACHESIZE` 是否够用。
-
-- 如果 `cacheload` 非常接近 `CACHESIZE`，则 `CACHESIZE` 可能过小。
-- 如果 `cacheload` 明显小于 `CACHESIZE`，则 `CACHESIZE` 通常够用。
-- 可以根据系统可用内存情况，决定将 `CACHESIZE` 加倍或提高几倍。
-
-`ALTER DATABASE ... CACHESIZE ...` 修改后立即生效，无需重启 `dnode` 或重新打开 `vnode`：内存中的 LRU 缓存容量与持久化 last cache 引擎（RocksDB）的 block cache 容量会同时原地调整，各占新 `CACHESIZE` 的一半。可以通过 [`INS_LAST_CACHE_STATS`](../09-system-info/01-meta.md#ins_last_cache_stats) 系统表的 `block_cache_capacity` 列，按 `vgroup` 立即确认新容量是否已生效（`block_cache_capacity` 约为新 `CACHESIZE` 的一半），例如：
-
 ```sql
-SELECT
-  vgroup_id,
-  block_cache_capacity,
-  block_cache_usage
-FROM INFORMATION_SCHEMA.INS_LAST_CACHE_STATS
-WHERE db_name = 'db_name';
+ALTER DATABASE db_name CACHESIZE value;
 ```
+
+`value` 取值范围为 `[1, 65536]`，单位为 MB，仅为兼容旧版本保留，不再分配内存 LRU 缓存或 RocksDB block cache。
 
 :::note
 其他参数暂不支持修改。
@@ -485,6 +431,25 @@ WHERE NAME = 'db_name' \G;
 会列出指定数据库的配置参数，并且每行只显示一个参数。
 
 ## 运维操作
+
+### 重建 last 缓存
+
+```sql
+REBUILD DATABASE db_name LAST CACHE;
+```
+
+为数据库内所有 vnode 重建读缓存，用于旧版本升级后的缓存预热。若存在旧版本读缓存，会先迁移其中的数据，缺失部分再从原始数据补齐；否则直接从原始数据计算。
+
+重建异步执行，可通过 `SHOW REBUILDS`、`SHOW REBUILD <job_id>` 查看进度，通过 `KILL REBUILD <job_id>` 取消。执行重建需要数据库级 `PRIV_DB_COMPACT` 权限，查看任务需要 `PRIV_SHOW_COMPACTS` 权限。任务仅保存在 mnode 内存中，运行结束（done/failed/cancelled）后自动删除，mnode 重启后列表清空。取消或失败不会破坏已有读缓存；取消后重新执行会从头开始。
+
+```sql
+REBUILD DATABASE power LAST CACHE;
+SHOW REBUILDS;
+SHOW REBUILD 1;
+KILL REBUILD 1;
+```
+
+详细说明见 [读缓存](../04-data-query/09-cache-query.md) 和 [SHOW REBUILDS](../09-system-info/03-show.md#show-rebuilds)。
 
 ### 删除过期数据
 
@@ -585,3 +550,12 @@ SELECT
 FROM information_schema.ins_disk_usage
 WHERE db_name = 'db_name';
 ```
+
+:::warning
+
+1. `disk_info` 每次执行都会遍历磁盘目录并估算全部表，数据量较大（`vnode` 或表较多）时可持续数十秒甚至更久，不建议频繁执行或在业务高峰期执行。
+2. 直接查询 `ins_disk_usage` 时，只要选出 `wal_size` 到 `raw_data` 中任意一列，也会触发上述目录遍历；若同时选出 `raw_data`，还会触发逐表估算。
+3. 只需要总占用时，查询 `SUM(data1 + data2 + data3)` 可跳过逐表估算。
+4. 如果启用了 S3 对象存储，受对象存储延迟影响，该命令通常超时；直接查询 `ins_disk_usage` 同理。
+
+:::

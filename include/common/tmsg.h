@@ -252,6 +252,8 @@ typedef enum _mgmt_table {
   TSDB_MGMT_TABLE_TXN_ORPHANS,
   TSDB_MGMT_TABLE_VSTABLE_INHERITS,
   TSDB_MGMT_TABLE_BACKUP,
+  TSDB_MGMT_TABLE_LAST_CACHE_BUILD,
+  TSDB_MGMT_TABLE_LAST_CACHE_BUILD_DETAIL,
   TSDB_MGMT_TABLE_MAX,
 } EShowType;
 
@@ -395,6 +397,27 @@ typedef struct SExtCapDemoteSpec {
   uint8_t reasonCode;
 } SExtCapDemoteSpec;
 
+// Maximum length of the formatted remote-side error detail carried by the
+// user-visible buffers (executor, qworker, parser, catalog, stream status and
+// the client request buffer).  The raw provider message is capped by the
+// provider ABI field below; this larger buffer keeps the formatted prefix
+// (source/type/code) and diagnostics from squeezing the raw text.
+#define TSDB_EXT_ERR_MSG_LEN 1024
+
+// Historical fixed size of the raw remote message in SExtProvider /
+// SExtConnectorError.  That struct crosses the dynamically loaded InfluxDB
+// Arrow provider boundary, so its trailing array must not grow: a new provider
+// writing more than an old caller's 512-byte array would overrun the caller.
+#define TSDB_EXT_PROVIDER_MSG_LEN 512
+
+// Wire-compatible size of SExtPushdownDiagnostic.remoteMessage.  The encoder
+// writes it as a C string, but older nodes decode it into this fixed-size
+// array; tDecodeCStrToN() rejects a longer string when no NUL falls inside the
+// destination, so growing this field would break mixed-version clusters.
+// The user-visible detail travels in SQueryTableRsp.extErrMsg (heap C string,
+// decoded with tDecodeCStrAlloc and truncated client-side without error).
+#define TSDB_EXT_PUSHDOWN_DIAG_MSG_LEN 512
+
 typedef struct SExtPushdownDiagnostic {
   int32_t          classifiedCode;
   EExtDemoteReason reasonCode;
@@ -408,7 +431,7 @@ typedef struct SExtPushdownDiagnostic {
   char     remoteSqlState[8];
   int32_t  remoteCode;
   int32_t  httpStatus;
-  char     remoteMessage[512];
+  char     remoteMessage[TSDB_EXT_PUSHDOWN_DIAG_MSG_LEN];
   char     generatedSql[2048];
 } SExtPushdownDiagnostic;
 
@@ -982,12 +1005,16 @@ typedef enum ENodeType {
   QUERY_NODE_SHOW_EXT_SOURCES_STMT,     // SHOW EXTERNAL SOURCES
   QUERY_NODE_DESCRIBE_EXT_SOURCE_STMT,  // DESCRIBE EXTERNAL SOURCE <name>
   QUERY_NODE_SHOW_EXT_SOURCE_CAPABILITY_STMT,  // SHOW EXTERNAL SOURCE <name> CAPABILITY
+  QUERY_NODE_REBUILD_LAST_CACHE_STMT,
+  QUERY_NODE_KILL_REBUILD_STMT,
 
   QUERY_NODE_BEGIN_TRANS_STMT = 250,
   QUERY_NODE_COMMIT_TRANS_STMT,
   QUERY_NODE_ROLLBACK_TRANS_STMT,
   QUERY_NODE_CLOSE_VNODE_STMT,
   QUERY_NODE_OPEN_VNODE_STMT,
+  QUERY_NODE_DESCRIBE_STREAM_STMT,
+  QUERY_NODE_RELOAD_STREAM_STMT,
 
   // show statement nodes
   // see 'sysTableShowAdapter', 'SYSTABLE_SHOW_TYPE_OFFSET'
@@ -1063,6 +1090,8 @@ typedef enum ENodeType {
   // VST inheritance (BASE ON): appended at the end to preserve existing enum values.
   QUERY_NODE_SHOW_VSTABLE_INHERITS_STMT,
   QUERY_NODE_SHOW_BACKUPS_STMT,
+  QUERY_NODE_SHOW_REBUILDS_STMT,
+  QUERY_NODE_SHOW_REBUILD_DETAILS_STMT,
 
   // logic plan node
   QUERY_NODE_LOGIC_PLAN_SCAN = 1000,
@@ -1111,6 +1140,11 @@ typedef enum ENodeType {
   QUERY_NODE_PHYSICAL_PLAN_MERGE_INTERVAL,  // INACTIVE
   QUERY_NODE_PHYSICAL_PLAN_MERGE_ALIGNED_INTERVAL,
   QUERY_NODE_PHYSICAL_PLAN_UNUSED_1,
+  // Output-shard sink. A peer of DISPATCH rather than a mode of it: a subplan whose sink has to
+  // split its result across output shards is planned with this node, and every other subplan with
+  // DISPATCH. It takes the value of the reserved UNUSED_1 slot, so every other physical node
+  // number stays unchanged.
+  QUERY_NODE_PHYSICAL_PLAN_SHARDER = QUERY_NODE_PHYSICAL_PLAN_UNUSED_1,
   QUERY_NODE_PHYSICAL_PLAN_UNUSED_2,
   QUERY_NODE_PHYSICAL_PLAN_UNUSED_3,
   QUERY_NODE_PHYSICAL_PLAN_FILL,
@@ -1155,7 +1189,10 @@ typedef enum ENodeType {
   QUERY_NODE_PHYSICAL_PLAN_UNUSED_23,
   QUERY_NODE_PHYSICAL_PLAN_WINDOW_FUNC,
   QUERY_NODE_PHYSICAL_PLAN_VIRTUAL_TABLE_SCAN,
+  // INACTIVE: the planner emits HASH_EXTERNAL or MERGE_ALIGNED_EXTERNAL. Both names of this slot stay so that
+  // the released enum members are preserved.
   QUERY_NODE_PHYSICAL_PLAN_EXTERNAL_WINDOW,
+  QUERY_NODE_PHYSICAL_PLAN_UNUSED_24 = QUERY_NODE_PHYSICAL_PLAN_EXTERNAL_WINDOW,
   QUERY_NODE_PHYSICAL_PLAN_HASH_EXTERNAL,
   QUERY_NODE_PHYSICAL_PLAN_MERGE_ALIGNED_EXTERNAL,
   QUERY_NODE_PHYSICAL_PLAN_STREAM_INSERT,
@@ -1208,6 +1245,11 @@ typedef enum ENodeType {
   QUERY_NODE_CORRELATED_SUBQUERY,
   QUERY_NODE_CORRELATION_TEMPLATE,
   QUERY_NODE_CORRELATION_TIME_RANGE_INIT,
+
+  // xnode undrain (appended to preserve existing enum numeric values)
+  QUERY_NODE_UNDRAIN_XNODE_STMT,
+  // Wire discriminator for binary-safe literal values, not an in-memory node type.
+  QUERY_NODE_BINARY_LITERAL_VALUE_WIRE,
 } ENodeType;
 
 typedef struct {
@@ -1441,6 +1483,7 @@ typedef struct {
   SEpSet referenceEpSet;
   char referenceDbFName[TSDB_DB_FNAME_LEN];
   bool    hasFilterCond;  // saved external-column filter, including resolved leaf refs
+  int8_t  leafPrecision;  // nested external binding's host precision + 1
 } SRefColInfo;
 
 // Compact ref entry stored inside a SVctRefContent block. Names live in the
@@ -1585,6 +1628,7 @@ typedef struct {
   SVtableReferenceExt referenceExt;
   int8_t        secureDelete;
   int8_t        hasInheritors;  // 1 if other VSTs inherit from this STB (non-leaf)
+  int8_t        recordRecvTime;  // 1 if RECORD_RECV_TIME of the table is on (hidden column exists)
 } STableMetaRsp;
 
 typedef struct {
@@ -2094,6 +2138,7 @@ typedef struct {
   int8_t   virtualStb;
   int8_t   secureDelete;
   int8_t   securityLevel;
+  int8_t   recordRecvTime;  // 0 off, 1 on
   // VST inheritance
   int8_t   numParents;
   char     parentStbFNames[TSDB_MAX_VST_PARENTS][TSDB_TABLE_FNAME_LEN];
@@ -2143,6 +2188,7 @@ typedef struct {
   SArray* pTypeMods;
   int8_t  secureDelete;
   int8_t  securityLevel;
+  int8_t  recordRecvTime;  // TSDB_ALTER_TABLE_UPDATE_OPTIONS: -1 not specified in this ALTER, else 0/1
   // VST inheritance: for ADD_BASE_ON / DROP_BASE_ON
   int8_t   numParents;
   char     parentStbFNames[TSDB_MAX_VST_PARENTS][TSDB_TABLE_FNAME_LEN];
@@ -2214,7 +2260,8 @@ typedef struct {
       uint32_t maxSecLevel : 3;  // per-user
       uint32_t sodInitial  : 1;  // cluster-wide: 1 = SoD still in initial phase
       uint32_t macActive   : 1;  // cluster-wide: 1 = MAC mandatory mode activated
-      uint32_t reserved    : 24;
+      uint32_t streamTriggerSourceCols : 1;
+      uint32_t reserved    : 23;
     };
   };
 } SConnectRsp;
@@ -2911,17 +2958,398 @@ typedef struct STbVerInfo {
   int32_t rversion;  // virtual table's column ref's version
 } STbVerInfo;
 
+typedef enum {
+  PARA_EXEC_NONE = 0,
+  PARA_EXEC_GENERIC,
+  PARA_EXEC_TABLE,
+  PARA_EXEC_GROUP,
+  PARA_EXEC_TIME_RANGE,
+  // A fixed exchange-output bucket selected by inputShardId.
+  PARA_EXEC_EXCHANGE,
+  /*
+   * A shard of a scan's data blocks. The block identifier (table uid + first timestamp) is
+   * hashed into 64 bits and each shard owns a contiguous part of that hash space, so any
+   * identifier that names a block works; the scan skips blocks outside its hash range.
+   */
+  PARA_EXEC_BLOCK_RANGE,
+} EParaExecInput;
+
+typedef enum {
+  PARA_METHOD_RANGE = 0,
+  PARA_METHOD_HASH,
+  PARA_METHOD_METADATA,
+} EParaExecMethod;
+
+typedef enum {
+  PARA_FETCH_SINGLE = 0,
+  PARA_FETCH_CONCURRENT,
+  PARA_FETCH_ORDERED,
+} EParaFetchMode;
+
+typedef enum {
+  OUTPUT_SHARD_NONE = 0,
+  OUTPUT_SHARD_KEEP_INPUT,
+  OUTPUT_SHARD_STATIC_ROUTE,
+  // Route each PARTITION BY key group to groupId % maxParaCount.
+  OUTPUT_SHARD_HASH_GROUP,
+  /*
+   * Route each row to the output whose sort-key value range contains it. Shard ids ascend with
+   * the ranges, and the root sink serves its outputs in shard-id order, so fetching the outputs
+   * back to back yields the globally sorted stream without a merging sort stage.
+   */
+  OUTPUT_SHARD_RANGE,
+  /*
+   * Split every input block into outputCount contiguous row slices and give each slice to one
+   * output shard. Any partition of the rows is valid for the consumers this serves (each output
+   * row belongs to its own input row), and unlike hashing the split is exactly balanced.
+   */
+  OUTPUT_SHARD_ROUND_ROBIN,
+} EOutputShardMode;
+
+/*
+ * Output partition object. NONE means "no output-dimension suggestion". The result slots are
+ * plan slot ids (int16_t); they identify the downstream result columns that form the partition
+ * key. A fixed inline array keeps SParaExecDesc trivially copyable and avoids another owned
+ * allocation in every plan clone.
+ */
+typedef enum {
+  OUTPUT_DIM_NONE = 0,
+  OUTPUT_DIM_TABLE,
+  OUTPUT_DIM_COLUMN,
+  OUTPUT_DIM_TAG,
+} EOutputDimType;
+
+#define PARA_OUTPUT_DIM_MAX_COLUMNS 16
+
+typedef struct {
+  EOutputDimType type;
+  int16_t        numColumns;
+  int16_t        columns[PARA_OUTPUT_DIM_MAX_COLUMNS];
+} SOutputDimSuggest;
+
+typedef enum {
+  LOCAL_MERGE_NONE = 0,
+  LOCAL_MERGE_TASK_PARAS,
+  LOCAL_MERGE_DNODE_VNODE_TASKS,
+} ELocalMergeScope;
+
+typedef enum {
+  LOCAL_MERGE_ROLE_NONE = 0,
+  LOCAL_MERGE_ROLE_PRODUCER,
+  LOCAL_MERGE_ROLE_CONSUMER,
+} ELocalMergeRole;
+
+typedef enum {
+  LOCAL_MERGE_REDUCER_NONE = 0,
+  LOCAL_MERGE_REDUCER_EX_INTERVAL,
+} ELocalMergeReducerId;
+
+typedef struct {
+  TSKEY begin;
+  TSKEY endExclusive;
+} SParaTimeRange;
+
+/* Closed hash interval; [0, UINT64_MAX] covers every block. */
+typedef struct {
+  uint64_t begin;
+  uint64_t end;
+} SParaBlockRange;
+
+typedef struct {
+  int32_t ordinal;
+  bool    assigned;
+} SParaOperatorIdentity;
+
+typedef struct {
+  EParaExecInput type;
+  uint64_t       tableListVersion;
+  union {
+    struct {
+      int32_t begin;
+      int32_t end;
+    } ordinal;
+    SParaTimeRange timeRange;
+    SParaBlockRange blockRange;
+  } range;
+} SParaRange;
+
+/* Immutable catalog/table-list view captured while preprocessing one task. */
+typedef struct {
+  uint64_t catalogEpoch;
+  uint64_t tableListVersion;
+  uint64_t taskGeneration;
+  int32_t  nodeId;
+} SParaPreprocessSnapshot;
+
+typedef struct {
+  bool               enabled;
+  bool               force;
+  /*
+   * True when the planner only produced a structural candidate and the executing node may
+   * choose the input dimension from its local metadata. Hinted plans set this false so a user
+   * dimension is never overridden.
+   */
+  bool               serverSelectDimension;
+  /* The executing node may choose the output mode and rebuild the sink before task creation. */
+  bool               serverSelectOutputMode;
+  /*
+   * Subplan-level dynamic concurrency. A flagged subplan starts with one execution shard and
+   * grows further shards at run time: a scan subplan creates a shard when a fetch names one it
+   * does not have yet, and the subplan that owns the decision (the DQC of a virtual stable)
+   * applies its own shard count the same way. Only flagged subplans take this path; every other
+   * subplan keeps the fixed preprocess-time shard set.
+   */
+  bool               dynamicShards;
+  /*
+   * The dynamic consumer side: this subplan's execution shards are created on demand by fetches
+   * that name them, and its own output shards are addressed by those same fetches instead of
+   * being advertised to the scheduler. The dynamic producer side (a DQC fragment growing its own
+   * shards in preprocess order) leaves it false and publishes its shards normally.
+   */
+  bool               dynamicScanSource;
+  EParaExecInput     inputType;
+  EParaExecMethod    inputMethod;
+  int32_t            maxParaCount;
+  bool               allowAdjust;
+  EOutputShardMode   outputMode;
+  /*
+   * Output partition object selected by preprocess. outputDimValid is false for legacy plans and
+   * for a stage that does not publish output shards.
+   */
+  bool               outputDimValid;
+  SOutputDimSuggest  outputDim;
+  /*
+   * Downstream-to-upstream suggestion. The field is on the producer descriptor: the downstream
+   * consumer writes what partition it wants to receive. parentParaSuggestValid distinguishes
+   * "no suggestion" from a valid OUTPUT_DIM_NONE.
+   */
+  bool               parentParaSuggestValid;
+  SOutputDimSuggest  parentParaSuggest;
+  /* True only for the final query root subplan; a subquery root is not a query root. */
+  bool               isRoot;
+  /*
+   * The stage's own published shards, separate from outputMode. For an exchange consumer,
+   * outputMode describes what the upstream published; a stage that must also repartition its
+   * result (a partial aggregate over a co-partitioned join, or an independent sharder stage) sets
+   * these fields instead of overloading outputMode.
+   */
+  bool               selfOutputValid;
+  EOutputShardMode   selfOutputMode;
+  int32_t            selfOutputShardCount;
+  // DURATION dimension: the shards are database file windows of fileDurationMs.
+  bool               durationDimension;
+  // FILE_SET dimension: the shards are physical file ranges (data + STT) of the scanned table.
+  bool               fileSetDimension;
+  /*
+   * TIME windows anchored to the plan's bounded scan range and the database file duration:
+   * the last whole file windows ending at the upper bound run in parallel, and one prefix shard
+   * carries anything older. Every vnode derives the same absolute boundaries from the same plan,
+   * which the cross-vnode merge of a time-partitioned super-table join requires.
+   */
+  bool               alignedTimeWindows;
+  /*
+   * Optional observed primary-timestamp domain (from the catalog column-range sample) for
+   * alignedTimeWindows.  Planner-only values; only valid when alignedTimeDomainValid is set.
+   * The server cuts interior boundaries inside the clipped domain while the first and last
+   * shards still extend to the statement's scan-range edges so no row is dropped.
+   */
+  bool               alignedTimeDomainValid;
+  int64_t            alignedTimeLo;
+  int64_t            alignedTimeHi;
+  /*
+   * A time-partitioned join build/probe pair whose duration block plan has many blocks per
+   * duration window: the server may split each window into block-balanced time shards. Both
+   * sides derive the same boundaries from their shared normalized scan range.
+   */
+  bool               durationTimeSplit;
+  int64_t            fileDurationMs;
+  /*
+   * The output shard is replayed: every consumer of it reads the whole stream from its own
+   * cursor instead of consuming it once. The sharded sink retains the queued blocks until the
+   * task ends (there is no per-consumer release frontier to reach), so a late consumer still
+   * sees the earlier blocks. Used by a single-producer materialisation that several join
+   * clones replay.
+   */
+  bool               replayOutput;
+  EParaFetchMode     fetchMode;
+  // Require the direct downstream subplan to execute on this subplan's node.
+  bool               forceDownstreamSameNode;
+  ELocalMergeScope   localMergeScope;
+  ELocalMergeRole    localMergeRole;
+  int32_t            localMergeFunctionId;
+  int32_t            localMergeReducerId;
+  SParaRange         localMergeRange;
+  /* SArray<int16_t>; input slots used to partition raw rows by GROUP BY key. */
+  SArray*            pGroupKeySlots;
+  /*
+   * Value-range output sharding for a non-pushdown sort (OUTPUT_SHARD_RANGE). Each raw row goes
+   * to the output whose interval contains the sort-key value; the interval bounds ascend with the
+   * output shard id, and when shardOrderedOutput is set the root sink hands the outputs out in
+   * that id order, so the stream comes back globally sorted without a merging stage.
+   *
+   * pRangeBounds holds the rangeShardCount - 1 interior boundaries, each encoded as int64_t by
+   * rangeKeyType (integers/timestamps as themselves; DOUBLE through the order-preserving IEEE
+   * mapping). When rangeBoundsSampled is set the plan carries no bounds and the executing side
+   * samples the sort column's SMA to fill them; the outer shards stay open-ended so a missed
+   * extreme still lands in the correct edge shard.
+   */
+  int16_t            rangeKeySlot;
+  int8_t             rangeKeyType;
+  int32_t            rangeShardCount;
+  bool               rangeBoundsSampled;
+  bool               shardOrderedOutput;
+  /*
+   * A range stage whose consumers are not CPU-bound sorters (a group aggregate over value
+   * ranges) runs one consumer per range: its per-shard work is row-wise aggregation, so the
+   * whole task budget pays off instead of the sort's half.
+   */
+  bool               rangeShardsFull;
+  SArray*            pRangeBounds;
+  /*
+   * The observed value domain of the range key. When the client cannot know the executing
+   * node's final shard count it passes the domain instead of the boundaries; preprocess clamps
+   * the count and then generates the outputShardCount - 1 boundaries evenly over
+   * [rangeDomainLo, rangeDomainHi] (order-preserving integer key encoding). Ignored when
+   * pRangeBounds carries an explicit boundary set.
+   */
+  bool               rangeDomainValid;
+  int64_t            rangeDomainLo;
+  int64_t            rangeDomainHi;
+  /* Locally owned marker: decoded/cloned descriptors own their copied bounds, while a
+   * descriptor borrowed from another owner leaves this false. Not serialized. */
+  bool               pRangeBoundsOwned;
+} SParaExecDesc;
+
+/* Upper bound of interior value-range boundaries a manual rule may spell out. */
+#define PARA_RANGE_HINT_MAX_BOUNDS 64
+
+typedef struct {
+  SParaOperatorIdentity operatorIdentity;
+  SParaExecDesc         para;
+  /*
+   * Planner-only: how the producer stage of a two-phase rewrite (aggregate today) splits its
+   * input. The consumer descriptor above is always EXCHANGE/HASH; this field keeps the chosen
+   * producer dimension from the hint or the stage selector until the rewrite consumes it in the
+   * same planning pass. It is never serialized and never read at execution time.
+   */
+  EParaExecInput producerInputType;
+  EParaExecMethod producerInputMethod;
+  bool           producerDurationDimension;
+  bool           producerFileSetDimension;
+  /*
+   * Planner-only: the operator's own PARA_CONTROL rule asked to split it from its input subtree
+   * (the rule's split argument). Recorded when the rule is applied, consumed by the parallel
+   * aggregate rewrite in the same planning pass; never serialized.
+   */
+  bool           splitFromInput;
+  /*
+   * Planner-only: a grouped aggregate rule spelled its output as group_hash, asking for
+   * shuffle-first execution (raw rows routed to the consumers by the group key) instead of the
+   * default two-phase partial aggregate. Recorded from the matched operator rule and consumed by
+   * the parallel aggregate rewrite in the same planning pass; never serialized.
+   */
+  bool           shuffleFirst;
+  /*
+   * Planner-only: a grouped aggregate rule spelled its output as key_range, asking for the
+   * value-range routing of the shuffle-first shape: raw rows are routed to the consumers by the
+   * group key's value instead of by a hash of the key tuple, so every consumer owns a disjoint
+   * range of groups and its aggregate is final. The rewrite takes the same boundaries the
+   * automatic plan uses (the catalog sample), or the task-creation sample for a single-vgroup
+   * scan. Never serialized.
+   */
+  bool           rangeShuffleFirst;
+  /*
+   * Planner-only: a position rule named this aggregate operator explicitly. Its presence means
+   * the user configured this stage by hand, so the automatic value-range rewrite leaves the
+   * shape alone and only an explicit group_hash / key_range selects shuffle-first. Never
+   * serialized.
+   */
+  bool           ruleSpecifiedAggregate;
+  /*
+   * Planner-only: value-range geometry supplied by the matched operator rule's generic option
+   * text ("lo=..;hi=..;bounds=.."). A lo/hi pair replaces the client sample's domain; bounds
+   * replaces the whole interior boundary set (and the shard count). Consumed by the parallel
+   * aggregate rewrite in the same planning pass; never serialized.
+   */
+  bool           rangeHintValid;
+  int64_t        rangeHintLo;
+  int64_t        rangeHintHi;
+  bool           rangeHintBoundsValid;
+  int32_t        rangeHintBoundCount;
+  int64_t        rangeHintBounds[PARA_RANGE_HINT_MAX_BOUNDS];
+  /*
+   * Planner-only: tag-bucket count for the stable-join parallel cut, taken from the matched
+   * operator rule's generic option text ("buckets=N"). Zero keeps the default. Never
+   * serialized.
+   */
+  int32_t        stbJoinBuckets;
+} SParaOperatorPlanInfo;
+
+/* Planner-only analysis state. The pointed-to containers are owned by one
+ * planning invocation and must not be serialized into physical plans. */
+typedef struct {
+  SHashObj* pNextOrdinalByType;
+  SHashObj* pNumberedNodes;
+  SHashObj* pUnresolvedOrdinals;
+  SHashObj* pPendingAllTargets;
+  SArray*   pSplitAddedNodes;
+  bool      numberingTriggered;
+  bool      userRulePresent;
+} SParaAnalysisContext;
+
+/* Static output-shard contract attached to a downstream exchange node. */
+typedef struct {
+  SParaExecDesc para;
+  bool          outputShardRequired;
+  bool          outputShardCanKeepInput;
+  bool          outputShardCanStaticRoute;
+  bool          dynamicAdjustAllowed;
+  bool          exchangeFetchConcurrent;
+  bool          exchangeFetchOrdered;
+} SExchangeParaContract;
+
+typedef struct {
+  int32_t    outputShardId;
+  int32_t    routeId;
+  uint64_t   routeVersion;
+  SParaRange sourceRange;
+} SOutputShardInfo;
+
+typedef struct {
+  int32_t      paraId;
+  int32_t      inputShardId;
+  SParaRange   range;
+  uint64_t     rangeChecksum;
+} SQueryParaReq;
+
+/**
+ * Calculate and store the canonical checksum for a runtime parallel input
+ * shard. The checksum covers every logical range field and excludes struct
+ * padding and inactive union bytes.
+ */
+int32_t tBuildQueryParaReqChecksum(SQueryParaReq* pReq);
+
+/**
+ * Validate a runtime parallel input shard and its canonical checksum.
+ */
+int32_t tValidateQueryParaReqChecksum(const SQueryParaReq* pReq);
+
 typedef struct {
   int32_t code;
   int64_t affectedRows;
   SArray* tbVerInfo;    // STbVerInfo
   char*   extErrMsg;    // federated query remote-side error string (NULL if no ext error)
   SExtPushdownDiagnostic* extPushdownDiag;  // optional structured pushdown diagnostic (NULL if absent)
+  bool    paraOutputShardsCapable;  // negotiated request/session capability, echoed in response
+  bool    hasOutputShards;
+  uint64_t outputShardVersion;
+  SArray* pOutputShards;  // SArray<SOutputShardInfo>, owned by the response
 } SQueryTableRsp;
 
 int32_t tSerializeSQueryTableRsp(void* buf, int32_t bufLen, SQueryTableRsp* pRsp);
 
 int32_t tDeserializeSQueryTableRsp(void* buf, int32_t bufLen, SQueryTableRsp* pRsp);
+void    tFreeSQueryTableRsp(SQueryTableRsp* pRsp);
 
 typedef struct {
   SMsgHead header;
@@ -2971,6 +3399,7 @@ typedef struct {
   char     parentStbNames[TSDB_MAX_VST_PARENTS][TSDB_TABLE_NAME_LEN];
   int16_t  ownColStart;  // index of first own (non-inherited) column; 0 when no inheritance
   int16_t  ownTagStart;  // index of first own (non-inherited) tag; 0 when no inheritance
+  int8_t   recordRecvTime;  // 0 off, 1 on; a normal table reports 1 when the hidden column exists
 } STableCfg;
 
 typedef STableCfg STableCfgRsp;
@@ -3027,10 +3456,11 @@ void    tDestroySVSubTablesRsp(void* rsp);
 // via tVctRefContentPutStr (sum of strlen+1 per non-empty name).
 SVctRefContent* tVctRefContentAlloc(int32_t numOfColRefs, int32_t numOfTagRefs, uint64_t arenaBytes);
 uint32_t        tVctRefContentPutStr(SVctRefContent* pContent, uint32_t* pArenaPos, const char* str);
-// Dedup pCand against previously kept contents keyed by full content bytes:
-// returns the owning block (pCand itself when new) and frees pCand when an
-// identical block already exists.
-SVctRefContent* vctRefContentDedup(SHashObj* pContentHash, SVctRefContent* pCand);
+// The index borrows immutable blocks owned by the response. Destroy it first.
+SHashObj* tVctRefIndexCreate(void);
+// A duplicate releases its private block and takes the shared pointer.
+// On insertion failure the record retains its private block.
+int32_t tVctRefContentDedup(SHashObj* index, SVCTableRefCols* table);
 SVCTableRefCols* tVctRefRecordNew(uint64_t uid, int32_t numOfSrcTbls, int32_t numOfColRefs,
                                   int32_t numOfTagRefs, SVctRefContent* pContent);
 SVCTableRefCols* tBuildSVCTableRefCols(uint64_t uid, int32_t numOfSrcTbls, const SRefColInfo* pColRefs,
@@ -3045,6 +3475,14 @@ typedef struct {
 int32_t tSerializeSVStbRefDbsReq(void* buf, int32_t bufLen, SVStbRefDbsReq* pReq);
 int32_t tDeserializeSVStbRefDbsReq(void* buf, int32_t bufLen, SVStbRefDbsReq* pReq);
 
+// Keep the first incompatible edge for the parser, before flattening refs.
+typedef struct {
+  col_id_t rootColId;
+  int8_t   src;
+  int8_t   dst;
+  char     source[TSDB_TABLE_FNAME_LEN + TSDB_COL_NAME_LEN + 1];
+} SVtbRefPrecisionError;
+
 typedef struct {
   int32_t vgId;
   SArray* pDbs;         // SArray<char* (db name)>
@@ -3057,6 +3495,7 @@ typedef struct {
   // Tag ref info synthesized from first child (local only, not serialized in vnode wire format)
   int32_t      numOfTagRefs;
   SRefColInfo* pTagRefCols;  // Array[numOfTagRefs]
+  SVtbRefPrecisionError precisionError;
 } SVStbRefDbsRsp;
 
 int32_t tSerializeSVStbRefDbsRsp(void* buf, int32_t bufLen, SVStbRefDbsRsp* pRsp);
@@ -3453,6 +3892,55 @@ typedef struct SQueryNodeAddr {
 } SQueryNodeAddr;
 
 typedef struct {
+  uint64_t       sId;
+  uint64_t       queryId;
+  uint64_t       clientId;
+  uint64_t       taskId;
+  int64_t        refId;
+  int32_t        execId;
+  SQueryNodeAddr addr;
+} SLocalMergeProducerIdentity;
+
+typedef struct {
+  bool                        isTaskPara;
+  int32_t                     paraId;
+  SLocalMergeProducerIdentity producer;
+} SLocalMergeMemberIdentity;
+
+typedef int32_t (*FLocalMergeStateCreate)(const void* pParam, void** ppState);
+typedef int32_t (*FLocalMergeReducePut)(void* pState, const SLocalMergeMemberIdentity* pIdentity,
+                                        const void* pInput);
+typedef int32_t (*FLocalMergeReduceEnd)(void* pState, const SLocalMergeMemberIdentity* pIdentity);
+typedef void (*FLocalMergeStateFree)(void* pState);
+
+// Reducer callbacks are process-local runtime state, not wire data. Keep function pointers naturally aligned.
+#pragma pack(push, 8)
+typedef struct {
+  int32_t                reducerId;
+  FLocalMergeStateCreate fpCreateState;
+  FLocalMergeReducePut   fpReducePut;
+  FLocalMergeReduceEnd   fpReduceEnd;
+  FLocalMergeStateFree   fpFreeState;
+} SLocalMergeReducerOps;
+#pragma pack(pop)
+
+typedef struct {
+  uint64_t queryId;
+  uint64_t clientId;
+  int32_t  functionId;
+} SLocalMergeNodeKey;
+
+typedef struct {
+  SLocalMergeNodeKey registryKey;
+  uint64_t           membershipVersion;
+  SArray*            pProducerIds;  // SArray<SLocalMergeProducerIdentity>, immutable contract ownership
+} SLocalMergeRuntimeContract;
+
+// Builds the stable local-merge membership version from canonical producer
+// identity fields. The value is independent of input order and C struct layout.
+int32_t tBuildLocalMergeMembershipVersion(const SArray* pProducerIds, uint64_t* pVersion);
+
+typedef struct {
   SQueryNodeAddr addr;
   uint64_t       load;
 } SQueryNodeLoad;
@@ -3466,6 +3954,27 @@ int32_t tDeserializeSQnodeListRsp(void* buf, int32_t bufLen, SQnodeListRsp* pRsp
 void    tFreeSQnodeListRsp(SQnodeListRsp* pRsp);
 
 
+/**
+ * How an operator's output block crosses the boundary to its consumer.
+ *
+ * This is a *plan* decision, not a runtime inference. Every physical operator node
+ * (SPhysiNode.blockHandoff) and every downstream source (SDownstreamSourceNode.blockHandoff)
+ * must be assigned one of COPY/TRANSFER by the planner. UNSET means "the planner never
+ * decided" and is rejected by both the planner validator and the executor.
+ *
+ *  - COPY:     the consumer receives a private copy, exactly like the legacy path.
+ *  - TRANSFER: the producer hands the block pointer to the consumer in-process. The
+ *              producer must refill its output block before the next getNext(), and the
+ *              consumer must return the block instead of destroying it.
+ *
+ * TRANSFER is only legal when the producer and the consumer run in the same process.
+ */
+typedef enum EBlockHandoffMode {
+  BLOCK_HANDOFF_UNSET = 0,     // never valid in a finished plan
+  BLOCK_HANDOFF_COPY = 1,      // consumer gets a copy
+  BLOCK_HANDOFF_TRANSFER = 2,  // ownership of the producer block moves to the consumer
+} EBlockHandoffMode;
+
 typedef struct SDownstreamSourceNode {
   ENodeType      type;
   SQueryNodeAddr addr;
@@ -3477,11 +3986,15 @@ typedef struct SDownstreamSourceNode {
   int32_t        fetchMsgType;
   bool           localExec;
   uint64_t       producerQueryId;  // Zero means the legacy same-query producer.
+  int32_t        outputShardId;
+  uint64_t       exchangeId;  /* consumer exchange instance; unique within the sink's consumers */
+  uint64_t       outputShardVersion;
+  int32_t        routeId;
+  uint64_t       routeVersion;
+  SParaRange     sourceRange;
   bool           allowFollowerRead;
+  EBlockHandoffMode blockHandoff;  // how this source's blocks travel from producer to consumer
 } SDownstreamSourceNode;
-
-#define DOWNSTREAM_SOURCE_LOCAL_BLOCK_FLAG (1U << 30)
-#define DOWNSTREAM_SOURCE_FETCH_TYPE(type) ((type) & ~DOWNSTREAM_SOURCE_LOCAL_BLOCK_FLAG)
 
 
 
@@ -3566,6 +4079,91 @@ typedef struct {
 int32_t tSerializeSKillCompactReq(void* buf, int32_t bufLen, SKillCompactReq* pReq);
 int32_t tDeserializeSKillCompactReq(void* buf, int32_t bufLen, SKillCompactReq* pReq);
 void    tFreeSKillCompactReq(SKillCompactReq* pReq);
+
+#define LAST_CACHE_BUILD_SOURCE_AUTO    0
+#define LAST_CACHE_BUILD_SOURCE_ROCKSDB 1
+#define LAST_CACHE_BUILD_SOURCE_RAW     2
+
+#define LAST_CACHE_BUILD_STATUS_IDLE      0
+#define LAST_CACHE_BUILD_STATUS_RUNNING   1
+#define LAST_CACHE_BUILD_STATUS_DONE      2
+#define LAST_CACHE_BUILD_STATUS_CANCELLED 3
+#define LAST_CACHE_BUILD_STATUS_FAILED    4
+
+typedef struct {
+  char   db[TSDB_DB_FNAME_LEN];
+  int8_t source;
+} SRebuildLastCacheReq;
+
+int32_t tSerializeSRebuildLastCacheReq(void* buf, int32_t bufLen, SRebuildLastCacheReq* pReq);
+int32_t tDeserializeSRebuildLastCacheReq(void* buf, int32_t bufLen, SRebuildLastCacheReq* pReq);
+void    tFreeSRebuildLastCacheReq(SRebuildLastCacheReq* pReq);
+
+typedef struct {
+  int32_t jobId;
+} SKillLastCacheReq;
+
+int32_t tSerializeSKillLastCacheReq(void* buf, int32_t bufLen, SKillLastCacheReq* pReq);
+int32_t tDeserializeSKillLastCacheReq(void* buf, int32_t bufLen, SKillLastCacheReq* pReq);
+void    tFreeSKillLastCacheReq(SKillLastCacheReq* pReq);
+
+typedef struct {
+  int32_t jobId;
+  int8_t  source;
+} SVLastCacheBuildReq;
+
+int32_t tSerializeSVLastCacheBuildReq(void* buf, int32_t bufLen, SVLastCacheBuildReq* pReq);
+int32_t tDeserializeSVLastCacheBuildReq(void* buf, int32_t bufLen, SVLastCacheBuildReq* pReq);
+
+typedef struct {
+  int32_t jobId;
+  int32_t vgId;
+  int32_t dnodeId;
+  int8_t  status;
+  int32_t errorCode;
+  char    error[128];
+} SVLastCacheBuildRsp;
+
+int32_t tSerializeSVLastCacheBuildRsp(void* buf, int32_t bufLen, SVLastCacheBuildRsp* pRsp);
+int32_t tDeserializeSVLastCacheBuildRsp(void* buf, int32_t bufLen, SVLastCacheBuildRsp* pRsp);
+
+typedef struct {
+  int32_t jobId;
+  int32_t vgId;
+  int32_t dnodeId;
+} SVLastCacheKillReq;
+
+int32_t tSerializeSVLastCacheKillReq(void* buf, int32_t bufLen, SVLastCacheKillReq* pReq);
+int32_t tDeserializeSVLastCacheKillReq(void* buf, int32_t bufLen, SVLastCacheKillReq* pReq);
+
+typedef struct {
+  int32_t jobId;
+  int32_t vgId;
+  int32_t dnodeId;
+} SVQueryLastCacheProgressReq;
+
+int32_t tSerializeSVQueryLastCacheProgressReq(void* buf, int32_t bufLen, SVQueryLastCacheProgressReq* pReq);
+int32_t tDeserializeSVQueryLastCacheProgressReq(void* buf, int32_t bufLen, SVQueryLastCacheProgressReq* pReq);
+
+typedef struct {
+  int32_t jobId;
+  int32_t vgId;
+  int32_t dnodeId;
+  int8_t  source;
+  int8_t  status;
+  int8_t  pad[2];
+  int32_t progress;
+  int32_t errorCode;
+  int64_t totalTables;
+  int64_t doneTables;
+  int64_t bytesWritten;
+  int64_t startTime;
+  int64_t remainTime;
+  char    error[128];
+} SVQueryLastCacheProgressRsp;
+
+int32_t tSerializeSVQueryLastCacheProgressRsp(void* buf, int32_t bufLen, SVQueryLastCacheProgressRsp* pRsp);
+int32_t tDeserializeSVQueryLastCacheProgressRsp(void* buf, int32_t bufLen, SVQueryLastCacheProgressRsp* pRsp);
 
 // ==================== Cluster-level backup/restore ====================
 // client -> mnode: start a backup. The parser supports cluster-level FULL and
@@ -4048,6 +4646,8 @@ typedef struct {
   SEpSet      auditEpSet;
   int32_t     auditVgId;
   SArray*     pTxnActiveQueries;  // array of STxnActiveQuery, optional (NULL if no idle txns)
+  // Compatibility tail: notification-persistence capability of the reporting dnode. 0 means the
+  // feature is not supported (also what an older dnode leaves behind when it omits the tail).
 } SStatusReq;
 
 int32_t tSerializeSStatusReq(void* buf, int32_t bufLen, SStatusReq* pReq);
@@ -4175,6 +4775,8 @@ void    tFreeSConfigRsp(SConfigRsp* pRsp);
 typedef struct {
   int32_t dnodeId;
   int32_t keyVersion;  // Local key version
+  int8_t  force;       // 1: startup sync, compare fingerprint only (ignore keyVersion)
+  char    fingerprint[KEY_FINGERPRINT_HEX_LEN + 1];  // hex SHA-256 of local keys, empty if unknown
 } SKeySyncReq;
 
 int32_t tSerializeSKeySyncReq(void* buf, int32_t bufLen, SKeySyncReq* pReq);
@@ -4195,10 +4797,15 @@ typedef struct {
   int64_t createTime;        // Key creation time
   int64_t svrKeyUpdateTime;  // Server key update time
   int64_t dbKeyUpdateTime;   // Database key update time
+  int8_t  confirmed;         // 1 if the responder holds a confirmed key marker
+  char    fingerprint[KEY_FINGERPRINT_HEX_LEN + 1];  // hex SHA-256 of responder's keys
 } SKeySyncRsp;
 
 int32_t tSerializeSKeySyncRsp(void* buf, int32_t bufLen, SKeySyncRsp* pRsp);
 int32_t tDeserializeSKeySyncRsp(void* buf, int32_t bufLen, SKeySyncRsp* pRsp);
+
+// Build the answer to a key sync request from this node's keys (implemented in tencrypt.c)
+int32_t taosBuildKeySyncRsp(const SKeySyncReq* req, SKeySyncRsp* rsp);
 
 typedef struct {
   int32_t reserved;
@@ -4560,6 +5167,46 @@ typedef struct {
 int32_t tSerializeSTableInfoReq(void* buf, int32_t bufLen, STableInfoReq* pReq);
 int32_t tDeserializeSTableInfoReq(void* buf, int32_t bufLen, STableInfoReq* pReq);
 
+/*
+ * Optional column-range sample that travels next to a table-meta request/response by appending
+ * its own frame after the table-meta body. The table metadata structures stay untouched, so a
+ * reader that does not know the sample still decodes exactly the bytes it always did. The
+ * sampler is the same one the value-range plan uses (block SMA folded into an observed
+ * [min, max]), and its result feeds the plan-time choice between the value-range and the hash
+ * output routing.
+ */
+#define TABLE_COLUMN_RANGE_VERSION 1
+
+#define TABLE_COLUMN_RANGE_FLAG_DISTINCT ((uint8_t)0x1)
+/* Sort-key sample for multi-vgroup value-range sort; individual vgroups sample at task creation. */
+#define TABLE_COLUMN_RANGE_FLAG_SORT_KEY ((uint8_t)0x2)
+/* Primary timestamp sample for aligned time windows of a super-table merge join. */
+#define TABLE_COLUMN_RANGE_FLAG_TIME_RANGE ((uint8_t)0x4)
+
+typedef struct {
+  int32_t version;
+  uint8_t flags;  // TABLE_COLUMN_RANGE_FLAG_*
+  int8_t  reserved[3];
+  char    colName[TSDB_COL_NAME_LEN];
+} STableColumnRangeReq;
+
+typedef struct {
+  int32_t version;
+  int32_t code;
+  int8_t  have;      // 1 when lo/hi describe an observed domain
+  int8_t  type;      // column type
+  int16_t colId;     // resolved column id, -1 when unresolved
+  int64_t lo;        // raw key bits of the observed minimum
+  int64_t hi;        // raw key bits of the observed maximum
+  int64_t rows;      // rows the sample observed
+  int64_t distinct;  // distinct key values observed, saturating at the sample budget
+} STableColumnRangeRsp;
+
+int32_t tSerializeSTableColumnRangeReq(void* buf, int32_t bufLen, STableColumnRangeReq* pReq);
+int32_t tDeserializeSTableColumnRangeReq(void* buf, int32_t bufLen, STableColumnRangeReq* pReq);
+int32_t tSerializeSTableColumnRangeRsp(void* buf, int32_t bufLen, STableColumnRangeRsp* pRsp);
+int32_t tDeserializeSTableColumnRangeRsp(void* buf, int32_t bufLen, STableColumnRangeRsp* pRsp);
+
 typedef struct {
   int8_t  metaClone;  // create local clone of the cached table meta
   int32_t numOfVgroups;
@@ -4706,6 +5353,7 @@ typedef struct {
 typedef enum {
   XNODE_DSN_OUTPUT_DEFAULT = 0,
   XNODE_DSN_OUTPUT_ENCRYPTED = 1,
+  XNODE_SHOW_CONTROL_VIEW = 0x10,
 } EXnodeDsnOutputMode;
 
 typedef enum {
@@ -4815,11 +5463,36 @@ typedef struct SExplainExecInfo {
   int32_t  vgId;
   uint32_t correlationStatNum;
   SExplainCorrelationStat* pCorrelationStats;
+  /* the number of output blocks this operator handed to a consumer by ownership transfer */
+  uint64_t numOfBlockHandoffs;
+  /* blocks returned to this operator's task pool, and pops that found one there. Together with
+     numOfBlockHandoffs these prove the recycle loop closed instead of only that it started:
+     returns < handoffs means blocks went missing, hits == 0 means nothing was ever reused. */
+  uint64_t numOfBlockReturns;
+  uint64_t numOfBlockPoolHits;
 } SExplainExecInfo;
+
+typedef struct {
+  uint64_t taskId;
+  int32_t  paraId;
+  uint64_t paraGeneration;
+  int32_t  operatorOrdinal;
+  int32_t  operatorType;
+  int32_t  inputShardId;
+  SParaRange inputRange;
+  // Final server-selected dimension of this executor's TIME_RANGE input. Preprocess may
+  // replace the planner's structural candidate, so the plan copy on the coordinator can
+  // be stale; the runtime record is what EXPLAIN must report.
+  bool     durationDimension;
+  bool     fileSetDimension;
+  SExplainExecInfo execInfo;
+} SExplainParaExecInfo;
 
 typedef struct {
   int32_t           numOfPlans;
   SExplainExecInfo* subplanInfo;
+  int32_t           numOfParaExecInfo;
+  SExplainParaExecInfo* paraExecInfo;
 } SExplainRsp;
 
 typedef struct {
@@ -5276,6 +5949,7 @@ typedef struct {
   CowStr      desiredState;
   CowStr      updateName;
   CowStr      labels;
+  CowStr      control;  // Optional xnoded precondition; not part of a Task row.
   int32_t     sqlLen;
   char*       sql;
 } SMUpdateXnodeTaskReq;
@@ -5316,6 +5990,7 @@ typedef struct {
   CowStr  desiredState;
   CowStr  config;
   CowStr  reason;
+  CowStr  control;
   int32_t sqlLen;
   char*   sql;
 } SMCreateXnodeJobReq;
@@ -5717,6 +6392,12 @@ typedef struct SCorrelationExecution {
   char     charsetName[TD_LOCALE_LEN];
 } SCorrelationExecution;
 
+/* Upper bound on the client-declared in-flight fetch depth. The client sizes its prefetch
+ * window to it, the scheduler admits that many outstanding fetch waits, and the qworker and
+ * sink size the result pipeline from the value carried in the query message. One definition
+ * keeps all three sides in agreement. */
+#define TSDB_FETCH_WINDOW_MAX 64
+
 typedef struct SSubQueryMsg {
   SMsgHead header;
   uint64_t sId;
@@ -5746,8 +6427,14 @@ typedef struct SSubQueryMsg {
   uint32_t correlationTimeInitLen;
   char*    pCorrelationTimeInit;     // Owned on decode; borrowed on send.
   SArray*  pCorrelationNodeList;     // SQueryNodeLoad candidates inherited by nested jobs.
+  bool     paraOutputShardsCapable;  // peer supports parallel output-shard responses
+  bool     paraPreprocessEnabled;    // peer requests parallel plan preprocessing
+  /* Number of FETCH messages the peer keeps in flight on one result stream. 0/1 is the legacy
+   * one-at-a-time client; values > 1 ask the server to park that many and answer in order. */
+  int32_t  fetchWindow;
   // Set only by the scheduler for a pure VNode scan eligible for replica execution.
   bool     allowFollowerRead;
+  bool hasSubEndpoints;  // Decode-only, including when endpoint allocation is skipped.
 } SSubQueryMsg;
 
 int32_t tSerializeSSubQueryMsg(void* buf, int32_t bufLen, SSubQueryMsg* pReq);
@@ -5777,6 +6464,8 @@ typedef struct {
   uint64_t taskId;
   int32_t  execId;
   int32_t  taskType;
+  int32_t  paraId;
+  uint64_t paraGeneration;
 } SQueryContinueReq;
 
 typedef struct {
@@ -5922,6 +6611,7 @@ typedef enum {
 typedef enum {
   DYN_TYPE_SCAN_PARAM = 1,
   NOTIFY_TYPE_SCAN_PARAM,
+  TIME_RANGE_SCAN_PARAM,
 } ETableScanGetParamType;
 
 typedef struct STableScanOperatorParam {
@@ -5941,6 +6631,7 @@ typedef struct STableScanOperatorParam {
   TSKEY    notifyTs;           // notify timestamp
   int8_t   notifyPhase;        // EScanPhase of the source scan
   uint64_t notifyScanGroupId;  // source scan group identity
+  bool     includePredecessor;  // Keep the row before window.skey for bit_duration.
 } STableScanOperatorParam;
 
 typedef struct STagScanOperatorParam {
@@ -5969,6 +6660,12 @@ typedef struct SSysTableScanVtbRefReq {
   char    tbName[TSDB_TABLE_NAME_LEN];     // referenced table name
   char    colName[TSDB_COL_NAME_LEN];      // referenced column name on the target table
 } SSysTableScanVtbRefReq;
+
+// Only aligned stream lookups carry the original virtual column through layered reference resolution.
+typedef struct SStreamVtbRefReq {
+  SSysTableScanVtbRefReq req;
+  char                   virtualColName[TSDB_COL_NAME_LEN];
+} SStreamVtbRefReq;
 
 typedef struct SSysTableScanOperatorParam {
   SArray* pVtbRefReqs;  // SArray<SSysTableScanVtbRefReq>
@@ -6077,6 +6774,9 @@ typedef struct {
   bool                           forceFetchCompleted;
   bool                           phase2Rescan;  // vtable two-pass: remote origin reuses reader and rescans
   bool                           reuseReader;
+  int32_t                        outputShardId;
+  uint64_t                       exchangeId;
+  uint64_t                       outputShardVersion;
   bool                           readerGroupMode;
   bool                           readerDimensionBatch;
   bool                           runnerEogBatch;
@@ -6087,7 +6787,12 @@ typedef struct {
   // used for new-stream
 } SResFetchReq;
 
+#define PARA_FETCH_SHARD_FRAME_MAGIC   UINT32_C(0x4e575053)
+#define PARA_FETCH_SHARD_FRAME_VERSION 1
+#define PARA_FETCH_EXCHANGE_FRAME_MAGIC UINT32_C(0x4e575045)
+#define PARA_FETCH_EXCHANGE_FRAME_VERSION 1
 #define SRES_FETCH_FOLLOWER_READ_FRAME_VERSION 1
+#define SRES_FETCH_VTB_REF_COLUMNS_FRAME_MAGIC UINT32_C(0x5652434c)
 #define SRES_FETCH_FOLLOWER_READ_FRAME_MAGIC   UINT32_C(0x46525244)
 
 int32_t tSerializeSResFetchReq(void* buf, int32_t bufLen, SResFetchReq* pReq, bool needStreamRtInfo, bool needStreamGrpInfo);
@@ -6179,6 +6884,10 @@ int32_t tDeserializeSTaskDropReq(void* buf, int32_t bufLen, STaskDropReq* pReq);
 
 typedef enum {
   TASK_NOTIFY_FINISHED = 1,
+  /* Scheduler requests the worker to fence the current local-merge attempt before retry. */
+  TASK_NOTIFY_LOCAL_MERGE_FENCE = 2,
+  /* Scheduler or a local controller changes only unstarted execution paras. */
+  TASK_NOTIFY_PARA_SET_UPDATE = 3,
 } ETaskNotifyType;
 
 typedef struct {
@@ -6190,10 +6899,14 @@ typedef struct {
   int64_t         refId;
   int32_t         execId;
   ETaskNotifyType type;
+  uint64_t        paraSetVersion;
+  SArray*         pNewInputShards;  // SArray<SQueryParaReq>, update notification only
+  SArray*         pRetireParaIds;   // SArray<int32_t>, update notification only
 } STaskNotifyReq;
 
 int32_t tSerializeSTaskNotifyReq(void* buf, int32_t bufLen, STaskNotifyReq* pReq);
 int32_t tDeserializeSTaskNotifyReq(void* buf, int32_t bufLen, STaskNotifyReq* pReq);
+void    tFreeSTaskNotifyReq(STaskNotifyReq* pReq);
 
 int32_t tSerializeSQueryTableRsp(void* buf, int32_t bufLen, SQueryTableRsp* pRsp);
 int32_t tDeserializeSQueryTableRsp(void* buf, int32_t bufLen, SQueryTableRsp* pRsp);
@@ -6441,10 +7154,16 @@ typedef struct SVCreateStbReq {
   // no suid index, and on a cross-cluster replay sees foreign suids) can emit a
   // replayable BASE ON clause without a suid lookup.
   char     parentStbFNames[TSDB_MAX_VST_PARENTS][TSDB_TABLE_FNAME_LEN];
+  bool     preserveTxnAcrossTerms;
 } SVCreateStbReq;
 
 int tEncodeSVCreateStbReq(SEncoder* pCoder, const SVCreateStbReq* pReq);
 int tDecodeSVCreateStbReq(SDecoder* pCoder, SVCreateStbReq* pReq);
+
+// RECORD_RECV_TIME: grow the column arrays from n to n + 1 entries and fill the last one with the hidden receive-time
+// column (reserved column id, always last). ppCmpr and ppExt may be NULL when the caller has no such array. The
+// caller updates its own column counts.
+int32_t tAppendRecvTimeColumn(SSchema** ppCols, SColCmpr** ppCmpr, SExtSchema** ppExt, int32_t n);
 
 // TDMT_VND_DROP_STB ==============
 typedef struct SVDropStbReq {
@@ -6481,6 +7200,8 @@ void    tFreeSVCheckStbAlterNameReq(SVCheckStbAlterNameReq* pReq);
 #define TD_CREATE_IF_NOT_EXISTS       0x1
 #define TD_CREATE_NORMAL_TB_IN_STREAM 0x2
 #define TD_CREATE_SUB_TB_IN_STREAM    0x4
+#define TD_CREATE_PRESERVE_TXN_TERM   0x8
+#define TD_CREATE_SINGLE_TABLE_STATUS 0x10
 
 // Own (extension) column of a virtual child table declared at CREATE VTABLE time
 // (see SVChildOwnSchema in storageapi.h). schema.colId is a placeholder on the wire;
@@ -6544,6 +7265,7 @@ typedef struct SVCreateTbReq {
   int32_t           nOwnTagDefs;
   SVChildOwnTagDef *pOwnTagDefs;
   SVtableReferenceExt referenceExt;
+  int8_t              recordRecvTime;  // 0 off, 1 on; normal table only (a super table uses SMCreateStbReq, a child table follows its super table)
 } SVCreateTbReq;
 
 int  tEncodeSVCreateTbReq(SEncoder* pCoder, const SVCreateTbReq* pReq);
@@ -6598,6 +7320,7 @@ typedef struct {
   int8_t   igNotExists;
   int8_t   isVirtual;
   int64_t  txnId;  // batch meta txn ID (0 = not in txn)
+  int8_t   requireUidMatch;
 } SVDropTbReq;
 
 typedef struct {
@@ -6625,6 +7348,54 @@ typedef struct {
 
 int32_t tEncodeSVDropTbBatchRsp(SEncoder* pCoder, const SVDropTbBatchRsp* pRsp);
 int32_t tDecodeSVDropTbBatchRsp(SDecoder* pCoder, SVDropTbBatchRsp* pRsp);
+
+// TDMT_VND_STREAM_NOTIFY_OBJECT ==============
+// Stream-notification object persistence: the mnode sends this to the vnode
+// (via the write queue) to create/drop the child table backing a stream result
+// object. The request carries the expected object identity so the vnode can
+// implement a strict, idempotent replay protocol (DS 6.4): create replay is
+// accepted only when the expected UID/parent/type/creator match; drop never
+// clobbers a same-name object with a different UID.
+#define STREAM_NOTIFY_OP_CREATE 1
+#define STREAM_NOTIFY_OP_DROP 2
+
+typedef struct SStreamNotifyObjectReq {
+  int8_t    op;         // STREAM_NOTIFY_OP_CREATE / STREAM_NOTIFY_OP_DROP
+  int64_t   txnId;      // stream transaction id (0 = not in a txn)
+  int64_t   dbUid;      // database uid
+  int8_t    type;       // TSDB_CHILD_TABLE
+  int64_t   ctbUid;     // expected child-table uid
+  int64_t   stbUid;     // super-table uid
+  int32_t   schemaVer;  // super-table schema version
+  char*     stbName;    // super-table name (owned)
+  char*     ctbName;    // child-table name (owned)
+  uint8_t   tagNum;     // number of tag values
+  uint8_t*  pTag;       // serialized STag values (owned)
+  int32_t   tagLen;     // byte length of pTag
+  bool      implicitTxn;
+  int64_t   btime;
+} SStreamNotifyObjectReq;
+
+// Action reported back to the mnode. Distinguishes idempotent "no-op skip"
+// (drop of a missing/replaced object) from a real create/drop and from a
+// communication error, so P4 can map TABLE_ALREADY_EXIST to replay success
+// ONLY when the identity matched.
+#define STREAM_NOTIFY_ACT_NONE 0      // error; consult code
+#define STREAM_NOTIFY_ACT_CREATED 1   // create proceeded
+#define STREAM_NOTIFY_ACT_REPLAYED 2  // create was an idempotent replay
+#define STREAM_NOTIFY_ACT_DROPPED 3   // drop proceeded
+#define STREAM_NOTIFY_ACT_SKIPPED 4   // drop skipped (missing/replaced)
+
+typedef struct SStreamNotifyObjectRsp {
+  int8_t  action;  // STREAM_NOTIFY_ACT_*
+  int32_t code;    // 0 = success; else terrno
+} SStreamNotifyObjectRsp;
+
+int32_t tEncodeSStreamNotifyObjectReq(SEncoder* pCoder, const SStreamNotifyObjectReq* pReq);
+int32_t tDecodeSStreamNotifyObjectReq(SDecoder* pCoder, SStreamNotifyObjectReq* pReq);
+void    tdDestroySStreamNotifyObjectReq(SStreamNotifyObjectReq* pReq);
+int32_t tEncodeSStreamNotifyObjectRsp(SEncoder* pCoder, const SStreamNotifyObjectRsp* pRsp);
+int32_t tDecodeSStreamNotifyObjectRsp(SDecoder* pCoder, SStreamNotifyObjectRsp* pRsp);
 
 // TDMT_VND_ALTER_TABLE =====================
 typedef struct SUpdatedTagVal {
@@ -6677,6 +7448,7 @@ typedef struct SVAlterTbReq {
   int32_t  newCommentLen;
   char*    newComment;
   int64_t  ctimeMs;    // fill by vnode
+  int8_t   recordRecvTime;  // -1 not specified in this ALTER, else 0/1
   int8_t   source;     // TD_REQ_FROM_TAOX-taosX or TD_REQ_FROM_APP-taosClient
   uint32_t compress;   // TSDB_ALTER_TABLE_UPDATE_COLUMN_COMPRESS
   SArray*  pMultiTag;  // TSDB_ALTER_TABLE_ADD_MULTI_TAGS and TSDB_ALTER_TABLE_UPDATE_CHILD_TABLE_TAG_VAL
@@ -7216,6 +7988,14 @@ typedef struct {
   int64_t txnId;  // batch meta txn ID (0 = not in txn)
 } SMPauseStreamReq;
 
+typedef struct {
+  char db[TSDB_DB_FNAME_LEN];
+  char stream[TSDB_STREAM_NAME_LEN];  // empty for RELOAD STREAMS IN db
+} SMReloadStreamReq;
+
+int32_t tSerializeSMReloadStreamReq(void* buf, int32_t len, const SMReloadStreamReq* req);
+int32_t tDeserializeSMReloadStreamReq(void* buf, int32_t len, SMReloadStreamReq* req);
+
 int32_t tSerializeSMPauseStreamReq(void* buf, int32_t bufLen, const SMPauseStreamReq* pReq);
 int32_t tDeserializeSMPauseStreamReq(void* buf, int32_t bufLen, SMPauseStreamReq* pReq);
 void    tFreeMPauseStreamReq(SMPauseStreamReq* pReq);
@@ -7235,6 +8015,7 @@ typedef struct {
   char*       name;
   int8_t      calcAll;
   STimeWindow timeRange;
+  int8_t      notifyHistory;
 } SMRecalcStreamReq;
 
 int32_t tSerializeSMRecalcStreamReq(void* buf, int32_t bufLen, const SMRecalcStreamReq* pReq);
@@ -7558,6 +8339,7 @@ typedef struct {
   char   colName[TSDB_COL_NAME_LEN];
   char   idxName[TSDB_INDEX_FNAME_LEN];
   int8_t idxType;
+  int8_t igExists;
 } SCreateTagIndexReq;
 
 int32_t tSerializeSCreateTagIdxReq(void* buf, int32_t bufLen, SCreateTagIndexReq* pReq);
@@ -7828,6 +8610,7 @@ typedef struct {
   SArray*      blockData;
   SArray*      blockTbName;
   SArray*      blockSchema;
+  SArray*      blockExtSchemas;  // One SExtSchema array per result block.
 
   union {
     struct {
@@ -8089,6 +8872,7 @@ void    tDestroySMqHbRsp(SMqHbRsp* pRsp);
 #define SUBMIT_REQ_WITH_BLOB          0x10
 #define SUBMIT_REQ_SCHEMA_RES         0x20
 #define SUBMIT_REQ_ONLY_CREATE_TABLE  0x40
+#define SUBMIT_REQ_STREAM_NOTIFY     0x80
 
 #define TD_REQ_FROM_TAOX_OLD 0x1  // for compatibility
 
@@ -8104,6 +8888,9 @@ typedef struct {
   };
   int64_t   ctimeMs;
   SBlobSet* pBlobSet;
+  // When not NULL the rows of aRowP were carved out of this arena, so they are released with it
+  // instead of one by one. It is never serialized, so a decoded request always has NULL here.
+  STdMemArena* pRowArena;
 } SSubmitTbData;
 
 typedef struct {
@@ -8120,6 +8907,15 @@ typedef struct {
 
 // Accepted only by the admission worker, never by ordinary submit preprocessing or apply.
 #define STREAM_CONDITIONAL_SUBMIT_VERSION INT64_C(0x54415201)
+// ARCHIVE INSERT INTO SELECT. Builds without archive support reject it in preprocess (they accept only version 1);
+// apply decodes it with the v1 body layout. The WAL keeps this version, and stream WAL readers skip records with it.
+#define SUBMIT_REQ_MSG_VERSION_ARCHIVE INT64_C(0x41524301)
+#define IS_ARCHIVE_SUBMIT_MSG(pMsg)    (taosHton64(((const SSubmitReq2Msg*)(pMsg))->version) == SUBMIT_REQ_MSG_VERSION_ARCHIVE)
+
+// Stream submissions to an already bound child table. Add the result timestamp
+// precision (ms/us/ns). Admission normalizes this to version 1 before WAL.
+#define STREAM_BOUND_OUTPUT_SUBMIT_VERSION INT64_C(0x53424f00)
+
 
 int32_t transformRawSSubmitTbData(void* data, int64_t suid, int64_t uid, int32_t sver);
 int32_t tEncodeSubmitReq(SEncoder* pCoder, const SSubmitReq2* pReq);

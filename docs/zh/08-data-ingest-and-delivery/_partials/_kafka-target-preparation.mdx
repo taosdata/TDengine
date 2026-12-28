@@ -1,0 +1,42 @@
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+
+本例中，数据库和超级表由有权限的 TDengine TSDB 管理员提前创建。使用 taosExplorer 的“数据浏览器”时，登录目标集群后直接执行下面的 SQL，无需安装 taos CLI。也可以选择 taos CLI，在安装了它的主机上连接目标集群。
+
+使用 taos CLI 时，按所在平台执行以下登录命令。这些命令只适用于没有修改默认密码的隔离测试环境；生产环境使用获授权的账户，密码通过提示输入，不要写进命令历史。
+
+<Tabs groupId="operating-system">
+<TabItem value="linux" label="Linux">
+
+在 Bash 中执行，要求 taos CLI 已安装并且在 `PATH` 中：
+
+```bash
+taos -h localhost -P 6030 -u root -p
+```
+
+</TabItem>
+<TabItem value="windows" label="Windows">
+
+在 PowerShell 中执行。如果安装目录不是 `C:\TDengine`，换成实际路径：
+
+```powershell
+& 'C:\TDengine\taos.exe' -h localhost -P 6030 -u root -p
+```
+
+</TabItem>
+</Tabs>
+
+在密码提示处输入默认密码 `taosdata`；已经改过密码的，使用实际密码。这里的 `localhost:6030` 指 taos CLI 主机上的目标 taosd；远程连接时换成目标主机和实际端口，并确保能访问集群返回的节点地址。
+
+在 taosExplorer 的“数据浏览器”或 taos CLI 中执行以下 SQL。如果同名对象已经存在，改用新的专用测试名称，并同步修改任务和查询，不要覆盖已有对象：
+
+```sql
+SHOW XNODES;
+CREATE DATABASE taosx_quickstart PRECISION 'ms';
+CREATE STABLE taosx_quickstart.temperatures
+  (ts TIMESTAMP, temperature DOUBLE)
+  TAGS (device VARCHAR(32));
+DESCRIBE taosx_quickstart.temperatures;
+```
+
+确认至少有一个 Xnode 在线，超级表包含 `ts TIMESTAMP`、`temperature DOUBLE` 和标签 `device VARCHAR(32)`。建表失败时先处理权限或对象冲突，不要继续创建采集任务。

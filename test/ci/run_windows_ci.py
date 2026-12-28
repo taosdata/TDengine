@@ -28,6 +28,7 @@ import sys
 import tempfile
 import time
 import urllib.request
+import uuid
 import zipfile
 from pathlib import Path, PurePosixPath
 from xml.etree import ElementTree
@@ -43,6 +44,7 @@ from windows_case_utils import (
     windows_task_manifest,
     windows_fq_task_manifest,
 )
+from windows_sharding import select_windows_shard
 
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[4]
@@ -63,10 +65,53 @@ STRAWBERRY_PERL_VERSION = "5.42.3.1"
 STRAWBERRY_PERL_ARCHIVE = f"strawberry-perl-{STRAWBERRY_PERL_VERSION}-64bit-portable.zip"
 STRAWBERRY_PERL_SHA256 = "6a081a811781c30aca51dbc036afd93092af91e3297901f02c17043795a10690"
 STRAWBERRY_PERL_URL = f"{EXTERNALS_MIRROR_URL}/{STRAWBERRY_PERL_ARCHIVE}"
+INNOEXTRACT_VERSION = "1.9"
+INNOEXTRACT_ARCHIVE = f"innoextract-{INNOEXTRACT_VERSION}-windows.zip"
+INNOEXTRACT_SHA256 = "6989342c9b026a00a72a38f23b62a8e6a22cc5de69805cf47d68ac2fec993065"
+INNOEXTRACT_URL = (
+    f"https://constexpr.org/innoextract/files/innoextract-{INNOEXTRACT_VERSION}/"
+    f"{INNOEXTRACT_ARCHIVE}"
+)
 SERIAL_CTEST_PATTERN = "timerTest|cunit_test|pcre.*|example.*|clientTest|connectOptionsTest|tmqTest|taoscTest|cosTest|tcs_test|osFileTests|idxFstTest"
 CTEST_READY_TIMEOUT_SECONDS = 300
+CTEST_HOST = "localhost"
+CTEST_PORT = 6030
 GIT_LOCK_WAIT_SECONDS = 60
 WINDOWS_CMAKE_BUILD_TYPE = "Debug"
+CARGO_GIT_MIRRORS = (
+    (
+        "https://github.com/taosdata/ring.git",
+        "https://git.tdengine.net/taosdata/rust-deps/ring.git",
+    ),
+    (
+        "https://github.com/taosdata/tungstenite-rs.git",
+        "https://git.tdengine.net/taosdata/rust-deps/tungstenite-rs.git",
+    ),
+    (
+        "https://github.com/taosdata/tokio-tungstenite.git",
+        "https://git.tdengine.net/taosdata/rust-deps/tokio-tungstenite.git",
+    ),
+    (
+        "https://github.com/acerDebugman/multi_index_map.git",
+        "https://git.tdengine.net/taosdata/rust-deps/multi_index_map.git",
+    ),
+    (
+        "https://github.com/polarsignals/rust-jemalloc-pprof.git",
+        "https://git.tdengine.net/taosdata/rust-deps/rust-jemalloc-pprof.git",
+    ),
+    (
+        "https://github.com/bitcapybara/TinyTemplate.git",
+        "https://git.tdengine.net/taosdata/rust-deps/TinyTemplate.git",
+    ),
+    (
+        "https://github.com/georust/geos.git",
+        "https://git.tdengine.net/taosdata/rust-deps/geos.git",
+    ),
+    (
+        "https://github.com/georust/geos",
+        "https://git.tdengine.net/taosdata/rust-deps/geos.git",
+    ),
+)
 
 # The runner console uses a legacy code page (GBK on a Chinese-locale
 # host) while parts of the harness relay text decoded with
@@ -154,14 +199,142 @@ def stop_process_images(names):
         # taskkill returns 128 when no matching process is running.
         print(f"[windows-ci] stop {name}.exe: exit={result.returncode}; {result.stdout.strip()}", flush=True)
         if result.returncode not in (0, 128):
-            errors.append(f"cleanup failed stopping {name}.exe: exit={result.returncode}")
+            import psutil
+
+            remaining = []
+            try:
+                expected = f"{name}.exe".lower()
+                for process in psutil.process_iter(["name"]):
+                    if (process.info.get("name") or "").lower() != expected:
+                        continue
+                    try:
+                        if not process.is_running():
+                            continue
+                    except psutil.NoSuchProcess:
+                        continue
+                    except psutil.Error:
+                        # Keep ambiguous entries so wait_procs can decide; never
+                        # silently drop a process that may still be alive.
+                        pass
+                    remaining.append(process)
+                # At most 15 additional seconds per image, only after taskkill fails.
+                _, alive = psutil.wait_procs(remaining, timeout=15)
+            except psutil.Error as error:
+                errors.append(f"cannot verify {name}.exe cleanup: {error}")
+                continue
+            if alive:
+                errors.append(f"cleanup failed stopping {name}.exe: exit={result.returncode}; "
+                              f"remaining PIDs: {', '.join(str(process.pid) for process in alive)}")
+            else:
+                print(f"[windows-ci] stop {name}.exe: exit={result.returncode} but no matching "
+                      "process remains; continuing", flush=True)
     if errors:
         raise RuntimeError("; ".join(errors))
 
 
+WINDOWS_SERVICE_STOPPED = 1
+WINDOWS_SERVICE_NOT_FOUND = 1060
+
+
+def _query_windows_service(name):
+    result = subprocess.run(
+        ["sc.exe", "queryex", name],
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        text=True, errors="replace", timeout=15, check=False,
+    )
+    if result.returncode != 0:
+        return result.returncode, None, 0
+    state_match = re.search(r"STATE\s*:\s*(\d+)", result.stdout)
+    pid_match = re.search(r"^\s*PID\s*:\s*(\d+)\s*$", result.stdout, re.MULTILINE)
+    state = int(state_match.group(1)) if state_match else None
+    pid = int(pid_match.group(1)) if pid_match else 0
+    return 0, state, pid
+
+
+def _wait_for_windows_process_exit(name, pid, timeout):
+    """Return True when the process has exited, False if it is still alive."""
+    try:
+        import psutil
+    except ImportError as error:
+        print(f"[windows-ci] cannot verify {name}.exe pid {pid} exit: {error}", flush=True)
+        return False
+    try:
+        process = psutil.Process(pid)
+    except psutil.NoSuchProcess:
+        return True
+    except psutil.Error as error:
+        print(f"[windows-ci] unable to open {name}.exe pid {pid}: {error}", flush=True)
+        return False
+    try:
+        _, alive = psutil.wait_procs([process], timeout=max(0.0, timeout))
+    except psutil.Error as error:
+        print(f"[windows-ci] unable to wait for {name}.exe pid {pid}: {error}", flush=True)
+        return False
+    return not alive
+
+
+def stop_windows_service(name, timeout=60):
+    """Stop a Windows service cleanly so SCM does not restart it mid-run.
+
+    SCM can report SERVICE_STOPPED while the service process is still winding
+    down (taosadapter does for several seconds).  taskkill in that window
+    reports exit 255 ("no running instance of the task") while the process is
+    still alive, so wait for the original service PID to exit as well.
+    """
+    try:
+        returncode, state, pid = _query_windows_service(name)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        print(f"[windows-ci] unable to query service {name}: {error}", flush=True)
+        return
+    if returncode != 0:
+        return
+    if state == WINDOWS_SERVICE_STOPPED:
+        if pid > 0 and not _wait_for_windows_process_exit(name, pid, timeout):
+            print(f"[windows-ci] service {name} process {pid} is still exiting after {timeout}s",
+                  flush=True)
+        return
+    print(f"[windows-ci] stopping Windows service {name}", flush=True)
+    try:
+        result = subprocess.run(
+            ["sc.exe", "stop", name],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, errors="replace", timeout=15, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        print(f"[windows-ci] unable to stop service {name}: {error}", flush=True)
+        return
+    print(f"[windows-ci] sc stop {name}: exit={result.returncode}; {result.stdout.strip()}", flush=True)
+    deadline = time.monotonic() + timeout
+    stopped = False
+    while time.monotonic() < deadline:
+        try:
+            returncode, current_state, current_pid = _query_windows_service(name)
+        except (OSError, subprocess.TimeoutExpired) as error:
+            print(f"[windows-ci] unable to query service {name}: {error}", flush=True)
+            return
+        if current_pid > 0:
+            pid = current_pid
+        if returncode == WINDOWS_SERVICE_NOT_FOUND or (
+                returncode == 0 and current_state == WINDOWS_SERVICE_STOPPED):
+            stopped = True
+            break
+        time.sleep(1)
+    if not stopped:
+        print(f"[windows-ci] service {name} did not stop within {timeout}s", flush=True)
+        return
+    if pid > 0 and not _wait_for_windows_process_exit(
+            name, pid, max(0.0, deadline - time.monotonic())):
+        print(f"[windows-ci] service {name} process {pid} is still exiting after {timeout}s",
+              flush=True)
+
+
 def stop_processes():
+    # Stop the installed services before taskkill: killing a service process
+    # makes SCM apply recovery actions and restart taosd on port 6030.
+    stop_windows_service("taosd")
+    stop_windows_service("taosadapter")
     # Kill the server tree first, then catch UDF processes whose parent has exited.
-    stop_process_images(("taosd", "taosudf", "taos", "taosBenchmark", "taosadapter", "taoskeeper"))
+    stop_process_images(("taosd", "xnoded", "taosudf", "taos", "taosBenchmark", "taosadapter", "taoskeeper"))
 
 
 def stop_build_processes():
@@ -377,6 +550,7 @@ def visual_studio_environment():
     for line in reversed(result.stdout.splitlines()):
         if line.startswith("__TSDB_VS_ENV__"):
             environment = json.loads(line[len("__TSDB_VS_ENV__"):])
+            environment["WIN_VCVARS"] = str(vcvars)
             # Windows names are case-insensitive; callers consistently use PATH.
             path_key = next((key for key in environment if key.upper() == "PATH"), None)
             if path_key and path_key != "PATH":
@@ -429,18 +603,6 @@ def require_command(name, environment):
             if candidate.exists():
                 environment["PATH"] = str(candidate.parent) + os.pathsep + environment["PATH"]
                 print(f"[windows-ci] using jom: {candidate}", flush=True)
-                return
-    if name == "gcc":
-        configured = os.environ.get("WIN_GCC")
-        candidates = [Path(configured)] if configured else []
-        candidates.extend((
-            Path(r"C:\ci-tools\windows-ci-runtime\mingw64\bin\gcc.exe"),
-            Path(r"C:\mingw64\bin\gcc.exe"),
-        ))
-        for candidate in candidates:
-            if candidate.exists():
-                environment["PATH"] = str(candidate.parent) + os.pathsep + environment["PATH"]
-                print(f"[windows-ci] using gcc: {candidate}", flush=True)
                 return
     fail(f"{name} is not available after loading Visual Studio environment")
 
@@ -509,6 +671,117 @@ def file_sha256(path):
         for chunk in iter(lambda: handle.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def add_path_entry(environment, directory, *, prepend=False):
+    """Add one directory to a child environment without altering its order elsewhere."""
+    directory = str(directory)
+    entries = environment.get("PATH", "").split(os.pathsep) if environment.get("PATH") else []
+    normalized = {os.path.normcase(os.path.normpath(entry)) for entry in entries if entry}
+    if os.path.normcase(os.path.normpath(directory)) in normalized:
+        return
+    entries.insert(0, directory) if prepend else entries.append(directory)
+    environment["PATH"] = os.pathsep.join(entries)
+
+
+def install_innoextract(source_dir):
+    """Install the pinned portable innoextract used by compatibility-package tests."""
+    cache_root = Path(os.environ.get(
+        "WIN_INNOEXTRACT_CACHE",
+        r"C:\ci-tools\windows-ci-runtime\innoextract",
+    ))
+    destination = cache_root / INNOEXTRACT_VERSION
+    executable = destination / "innoextract.exe"
+    if executable.is_file():
+        return executable
+
+    cache_root.mkdir(parents=True, exist_ok=True)
+    archive = cache_root / INNOEXTRACT_ARCHIVE
+    if not (archive.exists() and file_sha256(archive) == INNOEXTRACT_SHA256):
+        archive.unlink(missing_ok=True)
+        print(f"[windows-ci] downloading innoextract {INNOEXTRACT_VERSION}", flush=True)
+        try:
+            urllib.request.urlretrieve(INNOEXTRACT_URL, archive)
+        except OSError as error:
+            archive.unlink(missing_ok=True)
+            fail(f"cannot download {INNOEXTRACT_URL}: {error}")
+        digest = file_sha256(archive)
+        if digest != INNOEXTRACT_SHA256:
+            archive.unlink(missing_ok=True)
+            fail(f"{INNOEXTRACT_ARCHIVE} has SHA256 {digest}, expected {INNOEXTRACT_SHA256}")
+
+    staging = cache_root / f"{INNOEXTRACT_VERSION}.partial"
+    shutil.rmtree(staging, ignore_errors=True)
+    staging.mkdir(parents=True)
+    with zipfile.ZipFile(archive) as bundle:
+        for member in bundle.infolist():
+            member_path = PurePosixPath(member.filename.replace("\\", "/"))
+            if member_path.is_absolute() or ".." in member_path.parts:
+                fail(f"unsafe path in {INNOEXTRACT_ARCHIVE}: {member.filename}")
+            bundle.extract(member, staging)
+    if not (staging / "innoextract.exe").is_file():
+        fail(f"{INNOEXTRACT_ARCHIVE} does not contain innoextract.exe")
+    shutil.rmtree(destination, ignore_errors=True)
+    staging.rename(destination)
+    print(f"[windows-ci] innoextract ready: {executable}", flush=True)
+    return executable
+
+
+def ensure_openssl_cli(environment):
+    """Make the OpenSSL command-line tool visible without putting all Git tools first."""
+    configured = os.environ.get("WIN_OPENSSL_EXECUTABLE")
+    candidates = [Path(configured)] if configured else []
+    on_path = shutil.which("openssl", path=environment.get("PATH", ""))
+    if on_path:
+        candidates.append(Path(on_path))
+    candidates.extend((
+        Path(r"C:\ci-tools\git\usr\bin\openssl.exe"),
+        Path(r"C:\Program Files\Git\usr\bin\openssl.exe"),
+        Path(r"C:\Program Files (x86)\Git\usr\bin\openssl.exe"),
+    ))
+    for candidate in candidates:
+        if candidate.is_file():
+            add_path_entry(environment, candidate.parent)
+            print(f"[windows-ci] using openssl: {candidate}", flush=True)
+            return candidate
+    fail(
+        "openssl command-line tool is not available. Install Git for Windows "
+        "or set WIN_OPENSSL_EXECUTABLE to openssl.exe."
+    )
+
+
+def ensure_innoextract(source_dir, environment):
+    executable = install_innoextract(source_dir)
+    add_path_entry(environment, executable.parent, prepend=True)
+    return executable
+
+
+def ensure_pyudf_runtime(source_dir, environment):
+    """Expose the CPython SDK linked into taospyudf to taosudf's child process."""
+    install_root = source_dir / ".externals" / "install"
+    candidates = []
+    for package_root in sorted(install_root.glob("ext_cpython_*")):
+        for configuration in ("Debug", "Release"):
+            python_root = package_root / configuration / "python"
+            minor_dlls = [
+                path for path in python_root.glob("python3*.dll")
+                if path.name.lower() != "python3.dll"
+            ]
+            if (
+                (python_root / "python3.dll").is_file()
+                and minor_dlls
+                and (python_root / "Lib" / "encodings").is_dir()
+            ):
+                candidates.append(python_root)
+    if not candidates:
+        fail(
+            "Python UDF runtime is missing under "
+            f"{install_root}; BUILD_PYUDF must provide ext_cpython_*/Debug/python"
+        )
+    runtime = sorted(candidates, key=lambda path: str(path).lower())[-1]
+    add_path_entry(environment, runtime, prepend=True)
+    print(f"[windows-ci] using Python UDF runtime: {runtime}", flush=True)
+    return runtime
 
 
 def install_strawberry_perl(source_dir):
@@ -749,9 +1022,110 @@ def ensure_oracle_client(source_dir, debug_dir):
         fail(f"19c Oracle Instant Client did not stage into {staged}")
 
 
-def build(source_dir, debug_dir):
+def run_logged_build(jom, debug_dir, environment, artifact_dir):
+    build_log = debug_dir / "build.log"
+    log_file = build_log.open("w", encoding="utf-8")
+    try:
+        with log_file:
+            return run([jom, "-j8"], cwd=debug_dir, env=environment, stdout=log_file, stderr=subprocess.STDOUT)
+    finally:
+        try:
+            artifact_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(build_log, artifact_dir / build_log.name)
+        except OSError as error:
+            print(f"[windows-ci] could not preserve build log: {error}", flush=True)
+
+
+EXTERNAL_BUILD_MARKER = ".windows-ci-external-build-complete"
+
+
+def prepare_external_build(source_dir):
+    external_dir = source_dir / ".externals"
+    external_build = external_dir / "build"
+    marker = external_dir / EXTERNAL_BUILD_MARKER
+
+    if marker.is_file() and marker.read_text(encoding="ascii").strip() == "complete":
+        marker.unlink()
+        return
+
+    marker.unlink(missing_ok=True)
+    if external_build.exists():
+        print("[windows-ci] removing external build without a completion marker", flush=True)
+        remove_build_directory(external_build)
+
+
+def mark_external_build_complete(source_dir):
+    external_dir = source_dir / ".externals"
+    external_dir.mkdir(parents=True, exist_ok=True)
+    (external_dir / EXTERNAL_BUILD_MARKER).write_text("complete\n", encoding="ascii")
+
+
+def prefetch_cargo_dependencies(source_dir, debug_dir, environment, cargo, attempts=3):
+    connector_dir = source_dir / "source" / "taos-connector-rust"
+    manifest = connector_dir / "Cargo.toml"
+    rust_base_dir = debug_dir / "build" / "taos-connector-rust"
+    cargo_home = rust_base_dir / "cargo-home"
+    target_dir = rust_base_dir / "target"
+    cargo_home.mkdir(parents=True, exist_ok=True)
+    target_dir.mkdir(parents=True, exist_ok=True)
+
+    builder_config_dir = source_dir / "tools" / "tsdb-builder" / ".cargo"
+    internal_config = builder_config_dir / "config.toml"
+    public_config = builder_config_dir / "config.toml.public"
+    config_source = next(
+        (path for path in (internal_config, public_config) if path.is_file()),
+        None,
+    )
+    config_file = cargo_home / "config.toml"
+    config_file.unlink(missing_ok=True)
+    if config_source is not None:
+        shutil.copy2(config_source, config_file)
+
+    git_config_file = cargo_home / "gitconfig"
+    git_config_file.write_text("", encoding="utf-8")
+    if internal_config.is_file():
+        git = shutil.which("git", path=environment.get("PATH")) or "git"
+        for upstream, mirror in CARGO_GIT_MIRRORS:
+            result = run([
+                git,
+                "config",
+                "--file",
+                str(git_config_file),
+                f"url.{mirror}.insteadOf",
+                upstream,
+            ], cwd=connector_dir, env=environment)
+            if result.returncode:
+                fail(f"unable to configure cargo git mirror for {upstream}")
+
+    prefetch_environment = environment.copy()
+    prefetch_environment.update({
+        "CARGO_HOME": str(cargo_home),
+        "CARGO_TARGET_DIR": str(target_dir),
+        "GIT_CONFIG_GLOBAL": str(git_config_file),
+        "CARGO_HTTP_TIMEOUT": "120",
+        "CARGO_NET_RETRY": "5",
+        "CARGO_HTTP_MULTIPLEXING": "false",
+    })
+    command = [str(cargo), "fetch", "--locked", "--manifest-path", str(manifest)]
+    for attempt in range(1, attempts + 1):
+        result = run(command, cwd=connector_dir, env=prefetch_environment)
+        if result.returncode == 0:
+            return
+        if attempt < attempts:
+            delay = 15 * attempt
+            print(
+                f"[windows-ci] cargo fetch attempt {attempt}/{attempts} failed; retrying in {delay}s",
+                flush=True,
+            )
+            time.sleep(delay)
+    fail(f"cargo dependency prefetch failed after {attempts} attempts")
+
+
+def build(source_dir, debug_dir, artifact_dir):
     require_env("TD_ENTERPRISE_EDITION_SIGNATURE_SALT")
     sync_source(source_dir)
+    prepare_external_build(source_dir)
+    stop_processes()
     remove_build_directory(debug_dir)
     if debug_dir.exists():
         fail(f"unable to remove previous build directory: {debug_dir}")
@@ -765,7 +1139,9 @@ def build(source_dir, debug_dir):
     install_go_toolchain(source_dir, environment)
     require_command("go", environment)
     ensure_rust_toolchain(environment)
-    require_command("gcc", environment)
+    require_command("cargo", environment)
+    cargo = shutil.which("cargo", path=environment["PATH"])
+    prefetch_cargo_dependencies(source_dir, debug_dir, environment, cargo)
     ensure_libpq_runtime(environment)
     openssl_perl = ensure_openssl_perl(environment, source_dir)
 
@@ -789,11 +1165,9 @@ def build(source_dir, debug_dir):
     environment["VSLANG"] = "1033"
     if run(configure, cwd=debug_dir, env=environment).returncode:
         fail("cmake failed")
-    build_log = debug_dir / "build.log"
-    with build_log.open("w", encoding="utf-8") as log_file:
-        build_result = run([jom, "-j8"], cwd=debug_dir, env=environment, stdout=log_file, stderr=subprocess.STDOUT)
+    build_result = run_logged_build(jom, debug_dir, environment, artifact_dir)
     if build_result.returncode:
-        tail(build_log, 300)
+        tail(debug_dir / "build.log", 300)
         fail(f"jom build failed with exit code {build_result.returncode}")
     for binary in BUILD_BINARIES:
         if not (debug_dir / "build" / "bin" / binary).exists():
@@ -807,6 +1181,7 @@ def build(source_dir, debug_dir):
     if not taosws.exists():
         run([jom, "taos_connector_rust"], cwd=debug_dir, env=environment)
         fail("taosws.dll is missing from build output")
+    mark_external_build_complete(source_dir)
     ensure_oracle_client(source_dir, debug_dir)
 
 
@@ -815,6 +1190,25 @@ def write_ctest_failure_junit(path, name, message):
     case = ElementTree.SubElement(suite, "testcase", name=name, classname="windows.ctest")
     ElementTree.SubElement(case, "failure", message=message).text = message
     ElementTree.ElementTree(suite).write(path, encoding="utf-8", xml_declaration=True)
+
+
+def append_ctest_failure_junit(path, name, message):
+    """Keep completed CTest cases when infrastructure fails after the tests."""
+    if not path.exists():
+        write_ctest_failure_junit(path, name, message)
+        return
+    tree = ElementTree.parse(path)
+    root = tree.getroot()
+    suite = root
+    if root.tag == "testsuites":
+        suite = ElementTree.SubElement(root, "testsuite", name=name)
+    case = ElementTree.SubElement(suite, "testcase", name=name, classname="windows.ctest")
+    ElementTree.SubElement(case, "failure", message=message).text = message
+    elements = [suite] if suite is root else [suite, root]
+    for element in elements:
+        for key in ("tests", "failures"):
+            element.set(key, str(int(element.get(key, "0")) + 1))
+    tree.write(path, encoding="utf-8", xml_declaration=True)
 
 
 def run_ctest_command(ctest_dir, debug_dir, group, *, include_pattern=None, exclude_pattern=None, jobs=1, env=None):
@@ -906,34 +1300,209 @@ def print_ctest_failure_logs(debug_dir, failures):
     print("\x1b[31m" + "=" * 80 + "\x1b[0m")
 
 
-def run_ctest(source_dir, debug_dir, ctest_dir, env=None):
-    taosd, taos = (debug_dir / "build" / "bin" / name for name in ("taosd.exe", "taos.exe"))
-    stdout_log, stderr_log, health_log = (debug_dir / name for name in ("taosd-ctest.stdout.log", "taosd-ctest.stderr.log", "taosd-ctest-health.log"))
-    parallel_result = 1
-    with stdout_log.open("w", encoding="utf-8") as stdout_file, stderr_log.open("w", encoding="utf-8") as stderr_file:
-        server = subprocess.Popen([str(taosd)], cwd=source_dir, stdout=stdout_file, stderr=stderr_file)
-        try:
-            with health_log.open("w", encoding="utf-8") as health_file:
-                ready = False
-                deadline = time.monotonic() + CTEST_READY_TIMEOUT_SECONDS
-                while time.monotonic() < deadline and server.poll() is None:
-                    if subprocess.run([str(taos), "-s", "select 1"], stdout=health_file, stderr=subprocess.STDOUT, check=False).returncode == 0:
-                        ready = True
-                        break
-                    time.sleep(2)
-            if not ready:
-                message = f"taosd did not become query-ready within {CTEST_READY_TIMEOUT_SECONDS} seconds"
-                print(f"[windows-ci] {message}")
-                write_ctest_failure_junit(debug_dir / "junit-windows-parallel.xml", "windows-parallel-ctest", message)
-            else:
-                parallel_result = run_ctest_command(
-                    ctest_dir, debug_dir, "parallel", exclude_pattern=SERIAL_CTEST_PATTERN, jobs=4, env=env
-                )
-        finally:
-            stop_processes()
-    serial_result = run_ctest_command(
-        ctest_dir, debug_dir, "serial", include_pattern=SERIAL_CTEST_PATTERN, jobs=1, env=env
+class CTestPortError(RuntimeError):
+    pass
+
+
+def ctest_listener_pids():
+    try:
+        import psutil
+    except ImportError as error:
+        raise CTestPortError("psutil is required to verify CTest TCP port ownership") from error
+    try:
+        return {connection.pid for connection in psutil.net_connections(kind="tcp")
+                if connection.status == psutil.CONN_LISTEN and connection.laddr.port == CTEST_PORT}
+    except (OSError, psutil.Error) as error:
+        raise CTestPortError(f"cannot verify TCP port {CTEST_PORT} ownership: {error}") from error
+
+
+def ctest_port_owned_by(pid=None):
+    owners = ctest_listener_pids()
+    if owners and (pid is None or owners != {pid}):
+        listeners = ", ".join(sorted("unknown" if owner is None else str(owner) for owner in owners))
+        raise CTestPortError(f"TCP port {CTEST_PORT} has an unexpected listener (PID: {listeners})")
+    return bool(owners)
+
+
+def ctest_readiness_error(server, command, health_file, *, cwd, env):
+    database = f"ci_ctest_probe_{uuid.uuid4().hex}"
+    statements = (
+        (f"create database if not exists {database} vgroups 1", "Create OK,"),
+        (f"create table if not exists {database}.probe (ts timestamp, v int)", "Create OK,"),
+        (f"insert into {database}.probe values (now, 42)", "Insert OK,"),
+        (f"select v from {database}.probe limit 1", "Query OK, 1 row(s)"),
+        (f"drop database {database}", "Drop OK,"),
     )
+    deadline = time.monotonic() + CTEST_READY_TIMEOUT_SECONDS
+    while server.poll() is None and time.monotonic() < deadline:
+        for sql, expected in statements:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            if not ctest_port_owned_by(server.pid) or server.poll() is not None:
+                break
+            try:
+                result = subprocess.run(
+                    [*command, "-s", sql], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                    text=True, errors="replace", timeout=min(10, remaining), check=False, cwd=cwd, env=env,
+                )
+            except subprocess.TimeoutExpired:
+                print(f"SQL readiness command timed out: {sql}", file=health_file, flush=True)
+                break
+            print(result.stdout, file=health_file, flush=True)
+            if "0x80000800" in result.stdout.lower():
+                return "TDengine license expired (0x80000800); see taosd-ctest-health.log"
+            if result.returncode or "DB error:" in result.stdout or expected not in result.stdout:
+                break
+            if sql.startswith("select ") and not re.search(r"(?m)^\s*42\s*\|", result.stdout):
+                break
+        else:
+            return None
+        time.sleep(2)
+    if server.returncode is not None:
+        return f"taosd exited before SQL readiness (exit={server.returncode}); see taosd-ctest logs"
+    return f"taosd did not pass the SQL read/write probe within {CTEST_READY_TIMEOUT_SECONDS} seconds; see taosd-ctest-health.log"
+
+
+def stop_ctest_server(server, health_file):
+    descendants = []
+    if server.poll() is None:
+        try:
+            if os.name == "nt":
+                import psutil
+
+                try:
+                    descendants = psutil.Process(server.pid).children(recursive=True)
+                except psutil.NoSuchProcess:
+                    pass
+                if server.poll() is None:
+                    result = subprocess.run(["taskkill", "/f", "/t", "/pid", str(server.pid)],
+                                            stdout=health_file, stderr=subprocess.STDOUT, timeout=15, check=False)
+                    if result.returncode:
+                        print(f"taosd tree taskkill exit={result.returncode}", file=health_file, flush=True)
+        except (OSError, subprocess.TimeoutExpired) as error:
+            print(f"could not stop taosd tree: {error}", file=health_file, flush=True)
+        if server.poll() is None:
+            server.kill()
+    server.wait(timeout=15)
+    if descendants:
+        _, alive = psutil.wait_procs(descendants, timeout=15)
+        if alive:
+            pids = ", ".join(str(process.pid) for process in alive)
+            message = f"CTest taosd descendants did not exit (PIDs: {pids}); preserving runtime"
+            print(message, file=health_file, flush=True)
+            raise RuntimeError(message)
+
+
+def remove_ctest_runtime(runtime, health_log):
+    # Waiting for the process is necessary but does not guarantee that Windows
+    # has released mapped files or completed pending directory deletions. Both
+    # sharing violations and nonempty directories can occur during teardown.
+    retryable_winerrors = {32, 145}
+    attempts = 12
+    for attempt in range(attempts):
+        try:
+            shutil.rmtree(runtime)
+            return
+        except OSError as error:
+            if getattr(error, "winerror", None) not in retryable_winerrors:
+                raise
+            with health_log.open("a", encoding="utf-8") as health_file:
+                print(f"CTest runtime cleanup pending (attempt {attempt + 1}/{attempts}): {error}", file=health_file)
+            if attempt == attempts - 1:
+                with health_log.open("a", encoding="utf-8") as health_file:
+                    for directory, directories, files in os.walk(runtime):
+                        print(f"Retained: {directory}: directories={directories}, files={files}",
+                              file=health_file)
+                raise RuntimeError(f"CTest runtime cleanup incomplete; remaining files retained at {runtime}") from error
+            time.sleep(min(0.5 * (attempt + 1), 2.0))
+
+
+def run_parallel_ctest(debug_dir, ctest_dir, env):
+    taosd, taos = (debug_dir.resolve() / "build" / "bin" / name for name in ("taosd.exe", "taos.exe"))
+    stdout_log, stderr_log, health_log = (debug_dir / name for name in ("taosd-ctest.stdout.log", "taosd-ctest.stderr.log", "taosd-ctest-health.log"))
+    job_id = os.environ.get("CI_JOB_ID", "")
+    job_key = job_id if re.fullmatch(r"[0-9]+", job_id) else "local"
+    runtime = Path(tempfile.mkdtemp(prefix=f"ctest-taosd-{job_key}-", dir=debug_dir.resolve()))
+    print(f"[windows-ci] isolated CTest data directory: {runtime / 'data'}", flush=True)
+    server = None
+    server_stopped = False
+    parallel_result = 1
+    endpoint = f"{CTEST_HOST}:{CTEST_PORT}"
+    isolated_keys = {"datadir", "logdir", "tempdir", "fqdn", "serverport", "firstep", "secondep", "apollourl",
+                     "testconfigdir", "stmt2testcfgdir"}
+    isolated_env = {key: value for key, value in (os.environ if env is None else env).items()
+                    if key.upper() != "TDENGINE_DRIVER"
+                    and not (key.upper().startswith("TAOS_") and key[5:].replace("_", "").lower() in isolated_keys)}
+    try:
+        with (stdout_log.open("w", encoding="utf-8") as stdout_file,
+              stderr_log.open("w", encoding="utf-8") as stderr_file,
+              health_log.open("w", encoding="utf-8") as health_file):
+            ctest_port_owned_by()
+            env_file = runtime / ".env"
+            env_file.touch()
+            (runtime / "taos.cfg").write_text(
+                f"fqdn {CTEST_HOST}\nserverPort {CTEST_PORT}\nfirstEp {endpoint}\nsecondEp {endpoint}\n"
+                f"dataDir @{runtime / 'data'}@\ntempDir @{runtime / 'tmp'}@\nlogDir @{runtime / 'log'}@\n",
+                encoding="utf-8",
+            )
+            server = subprocess.Popen([str(taosd), "-c", str(runtime), "-E", str(env_file)], cwd=runtime,
+                                      env=isolated_env, stdout=stdout_file, stderr=stderr_file)
+            try:
+                probe = [str(taos), "-c", str(runtime), "-h", CTEST_HOST, "-P", str(CTEST_PORT), "-Z", "native"]
+                message = ctest_readiness_error(server, probe, health_file, cwd=runtime, env=isolated_env)
+                if message:
+                    print(f"[windows-ci] {message}")
+                    write_ctest_failure_junit(debug_dir / "junit-windows-parallel.xml", "windows-parallel-ctest", message)
+                    return 1
+                if not ctest_port_owned_by(server.pid) or server.poll() is not None:
+                    raise CTestPortError(f"taosd lost TCP port {CTEST_PORT} before parallel CTest")
+                parallel_env = dict(isolated_env, TDENGINE_DRIVER="native", TAOS_TEST_CONFIG_DIR=str(runtime),
+                                    TAOS_STMT2_TEST_CFG_DIR=str(runtime))
+                parallel_result = run_ctest_command(
+                    ctest_dir, debug_dir, "parallel", exclude_pattern=SERIAL_CTEST_PATTERN, jobs=4, env=parallel_env
+                )
+            finally:
+                stop_ctest_server(server, health_file)
+                server_stopped = True
+    finally:
+        if server is None or server_stopped:
+            try:
+                remove_ctest_runtime(runtime, health_log)
+            except (OSError, RuntimeError) as error:
+                message = f"CTest runtime cleanup failed: {error}"
+                with health_log.open("a", encoding="utf-8") as health_file:
+                    print(message, file=health_file, flush=True)
+                append_ctest_failure_junit(debug_dir / "junit-windows-parallel.xml",
+                                           "windows-ctest-cleanup", message)
+                parallel_result = 1
+    return parallel_result
+
+
+def run_ctest(debug_dir, ctest_dir, env=None):
+    # --skip-build reuses debug_dir: only reports produced by this invocation
+    # may be retained when an infrastructure failure is appended.
+    for report in ("junit-windows-parallel.xml", "junit-windows-serial.xml", "junit-windows.xml"):
+        (debug_dir / report).unlink(missing_ok=True)
+    group = "parallel"
+    try:
+        parallel_result = run_parallel_ctest(debug_dir, ctest_dir, env)
+        group = "serial"
+        ctest_port_owned_by()
+        serial_result = run_ctest_command(
+            ctest_dir, debug_dir, "serial", include_pattern=SERIAL_CTEST_PATTERN, jobs=1, env=env
+        )
+    except Exception as error:
+        with (debug_dir / "taosd-ctest-health.log").open("a", encoding="utf-8") as health_file:
+            print(error, file=health_file)
+        append_ctest_failure_junit(debug_dir / f"junit-windows-{group}.xml",
+                                   f"windows-{group}-infrastructure", str(error))
+        if group == "parallel":
+            write_ctest_failure_junit(debug_dir / "junit-windows-serial.xml", "windows-serial-ctest",
+                                      "serial CTest not run because parallel infrastructure failed")
+        merge_ctest_junit(debug_dir)
+        print_ctest_failure_logs(debug_dir, write_ctest_failure_logs(debug_dir))
+        raise
     merge_ctest_junit(debug_dir)
     failures = write_ctest_failure_logs(debug_dir)
     print(f"[windows-ci] ctest result: parallel={parallel_result}, serial={serial_result}")
@@ -1222,24 +1791,97 @@ def managed_fq_services(source_dir):
                 stop_owned_fq_influx(existing_influx)
 
 
-def run_pytest(source_dir, debug_dir, log_dir, only_fq=False, case_filter="", suite="smoke"):
+def _restore_system_runtime_dll(destination, backup, attempts=10, delay=1.0):
+    for attempt in range(attempts):
+        try:
+            if backup is not None:
+                shutil.copy2(backup, destination)
+            elif destination.exists():
+                destination.unlink()
+            return None
+        except OSError as error:
+            if attempt + 1 == attempts:
+                return error
+            time.sleep(delay)
+    return None
+
+
+@contextmanager
+def staged_system_runtime_dlls(bin_dir, system_dir, taosws):
+    """Stage build runtime DLLs in System32 and restore the installed set."""
+    sources = [
+        (bin_dir / name, system_dir / name)
+        for name in ("taos.dll", "pthreadVC3.dll", "taosnative.dll")
+        if (bin_dir / name).exists()
+    ]
+    if taosws.exists():
+        sources.append((taosws, system_dir / taosws.name))
+    backup_dir = Path(tempfile.mkdtemp(prefix="windows-ci-system32-"))
+    staged = []
+    try:
+        for source, destination in sources:
+            backup = None
+            if destination.exists():
+                backup = backup_dir / destination.name
+                shutil.copy2(destination, backup)
+            staged.append((destination, backup))
+            shutil.copy2(source, destination)
+        yield
+    finally:
+        errors = []
+        for destination, backup in reversed(staged):
+            error = _restore_system_runtime_dll(destination, backup)
+            if error is not None:
+                errors.append(f"{destination}: {error}")
+        if errors:
+            raise RuntimeError(
+                "Unable to restore System32 runtime DLLs; backups kept at "
+                f"{backup_dir}: {'; '.join(errors)}"
+            )
+        shutil.rmtree(backup_dir, ignore_errors=True)
+
+
+def run_pytest(
+    source_dir,
+    debug_dir,
+    log_dir,
+    only_fq=False,
+    case_filter="",
+    suite="smoke",
+    base_environment=None,
+):
     bin_dir = debug_dir / "build" / "bin"
     system_dir = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32"
-    for name in ("taos.dll", "pthreadVC3.dll", "taosnative.dll"):
-        if (bin_dir / name).exists():
-            shutil.copy2(bin_dir / name, system_dir / name)
     taosws = rust_shared_library_path(debug_dir)
-    if taosws.exists():
-        shutil.copy2(taosws, system_dir / taosws.name)
-    stop_processes()
-    time.sleep(3)
-    log_dir.mkdir(parents=True, exist_ok=True)
-    environment = os.environ.copy()
-    environment["PATH"] = f"{bin_dir}{os.pathsep}{environment['PATH']}"
-    require_command("gcc", environment)
-    environment["WIN_TEST_SUITE"] = suite
-    with managed_fq_services(source_dir):
-        return run_pytest_cases(source_dir, environment, log_dir, only_fq, case_filter, suite)
+    with staged_system_runtime_dlls(bin_dir, system_dir, taosws):
+        stop_processes()
+        time.sleep(3)
+        log_dir.mkdir(parents=True, exist_ok=True)
+        environment = (
+            base_environment.copy()
+            if base_environment is not None
+            else visual_studio_environment()
+        )
+        environment["PATH"] = environment.get("PATH", "")
+        ensure_pyudf_runtime(source_dir, environment)
+        ensure_innoextract(source_dir, environment)
+        ensure_openssl_cli(environment)
+        add_path_entry(environment, bin_dir, prepend=True)
+        environment["WIN_TEST_SUITE"] = suite
+        environment["WIN_WS_PROFILE"] = (
+            "debug" if WINDOWS_CMAKE_BUILD_TYPE.lower() == "debug" else "release"
+        )
+        environment["WIN_DEBUG_BIN_DIR"] = str(bin_dir)
+        with managed_fq_services(source_dir):
+            return run_pytest_cases(
+                source_dir,
+                environment,
+                log_dir,
+                only_fq,
+                case_filter,
+                suite,
+                debug_dir=debug_dir,
+            )
 
 
 def federated_query_influx_versions(task_text, environment):
@@ -1268,11 +1910,94 @@ def selected_federated_query_services(contents, environment):
     return services
 
 
-def run_pytest_cases(source_dir, environment, log_dir, only_fq, case_filter, suite="smoke"):
+def build_xnode_mock_binary(source_dir, debug_dir, environment):
+    """Build the Windows xnoded test stand-in used by Xnode pytest cases."""
+    compiler = shutil.which("cl", path=environment.get("PATH", ""))
+    if compiler is None:
+        fail("Windows Xnode tests require cl.exe from the Visual Studio toolchain")
+    source = source_dir / "source" / "taos-community" / "test" / "ci" / "mock_xnoded.c"
+    if not source.is_file():
+        fail(f"Windows Xnode mock source is missing: {source}")
+    ssl_root = source_dir / ".externals" / "install" / "ext_ssl" / WINDOWS_CMAKE_BUILD_TYPE
+    include_dir = ssl_root / "include"
+    crypto_library = ssl_root / "lib" / "libcrypto.lib"
+    if not include_dir.is_dir() or not crypto_library.is_file():
+        fail(f"Windows Xnode mock requires the CMake-built OpenSSL under {ssl_root}")
+    target_dir = debug_dir / "xnode-ci-mock"
+    target_dir.mkdir(parents=True, exist_ok=True)
+    target = target_dir / "xnoded.exe"
+    runtime_flag = "/MDd" if WINDOWS_CMAKE_BUILD_TYPE.lower() == "debug" else "/MD"
+    command = [
+        compiler,
+        "/nologo",
+        "/std:c11",
+        runtime_flag,
+        "/O2",
+        "/W3",
+        "/D_CRT_SECURE_NO_WARNINGS",
+        str(source),
+        f"/I{include_dir}",
+        f"/Fo:{target_dir / 'mock_xnoded.obj'}",
+        f"/Fe:{target}",
+        "/link",
+        str(crypto_library),
+        "ws2_32.lib",
+        "advapi32.lib",
+        "user32.lib",
+        "crypt32.lib",
+        "bcrypt.lib",
+    ]
+    if run(command, cwd=source.parent, env=environment).returncode:
+        fail(f"unable to build Windows Xnode mock xnoded.exe from {source}")
+    return target
+
+
+def run_pytest_cases(
+    source_dir,
+    environment,
+    log_dir,
+    only_fq,
+    case_filter,
+    suite="smoke",
+    debug_dir=None,
+):
     test_dir = source_dir / "source" / "taos-community" / "test"
     task_file = log_dir / "windows-cases.task"
     contents = windows_task_manifest(test_dir / "ci", suite, os.environ.get("WIN_TASK_FILE", ""))
     contents = windows_fq_task_manifest(contents)
+    shard_count_text = os.environ.get("WIN_SHARD_COUNT", "").strip()
+    shard_index_text = os.environ.get("WIN_SHARD_INDEX", "").strip()
+    if bool(shard_count_text) != bool(shard_index_text):
+        raise ValueError("WIN_SHARD_COUNT and WIN_SHARD_INDEX must be set together")
+    if shard_count_text:
+        if suite != "full":
+            raise ValueError("Windows sharding requires --suite full")
+        if (only_fq or case_filter or os.environ.get("WIN_CASE_SUBSET")
+                or os.environ.get("WIN_PYTEST_RESUME_FILE") or os.environ.get("WIN_TASK_FILE")):
+            raise ValueError("Windows sharding cannot be combined with targeted or resumed selections")
+        shard_count = int(shard_count_text)
+        shard_index = int(shard_index_text)
+        weights_file = Path(os.environ.get(
+            "WIN_SHARD_WEIGHTS_FILE",
+            Path(__file__).with_name("windows_case_durations.json"),
+        ))
+        source_manifest_sha256 = hashlib.sha256(contents.encode("utf-8")).hexdigest()
+        shard, plan = select_windows_shard(
+            test_dir / "ci", contents, shard_count, shard_index, weights_file,
+        )
+        contents = shard.manifest()
+        metadata = shard.metadata(plan, source_manifest_sha256)
+        metadata["weights_file"] = weights_file.name
+        (log_dir / "windows-shard.json").write_text(
+            json.dumps(metadata, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        print(
+            f"[windows-ci] selected shard {shard_index + 1}/{shard_count}: "
+            f"{len(shard.cases)} cases, estimated {shard.estimated_seconds:.1f}s; "
+            f"formal plan={len(plan.cases)} unique cases",
+            flush=True,
+        )
     environment = dict(environment)
     # The PERIOD boundary regression uses one-second windows. InfluxDB 3's
     # default one-second WAL flush can make newly written rows visible only
@@ -1322,6 +2047,15 @@ def run_pytest_cases(source_dir, environment, log_dir, only_fq, case_filter, sui
         provision_environment = dict(environment)
         provision_environment["FQ_REQUIRED_SERVICES"] = ",".join(sorted(services))
         provision_federated_query_env(source_dir, provision_environment)
+    if any(
+        not line.lstrip().startswith("#") and "cases/42-Xnode/" in line
+        for line in contents.splitlines()
+    ):
+        if debug_dir is None:
+            debug_dir = Path(os.environ.get("WIN_DEBUG_DIR", source_dir / "debug"))
+        environment["WIN_XNODED_MOCK_BINARY"] = str(
+            build_xnode_mock_binary(source_dir, debug_dir, environment)
+        )
     task_file.write_text(contents, encoding="utf-8")
     result = run([sys.executable, "ci/run_win_cases.py", str(task_file), str(log_dir)], cwd=test_dir, env=environment).returncode
     if prior_failures:
@@ -1455,6 +2189,27 @@ def copy_pytest_archive(source, destination, max_archive_bytes=64 * 1024 * 1024,
         limit = max(128 * 1024, limit // 2)
 
 
+def preserve_taosd_crash_files(bin_dir, log_dir, started_at):
+    """Keep this job's crash files in the runner log directory."""
+    for source in sorted(bin_dir.glob("taosd_*")):
+        if not re.fullmatch(r"taosd_\d{8}_\d{6}(?:_stack\.log|\.dmp)", source.name):
+            continue
+        try:
+            if is_log_link(source) or not source.is_file() or source.stat().st_mtime < started_at:
+                continue
+            log_dir.mkdir(parents=True, exist_ok=True)
+            saved = log_dir / source.name
+            temporary = saved.with_name(saved.name + ".part")
+            try:
+                shutil.copy2(source, temporary)
+                temporary.replace(saved)
+            finally:
+                temporary.unlink(missing_ok=True)
+            print(f"[windows-ci] taosd crash evidence retained on runner: {saved.resolve()}", flush=True)
+        except OSError as error:
+            print(f"[windows-ci] could not preserve taosd crash evidence {source}: {error}", flush=True)
+
+
 def collect_artifacts(debug_dir, log_dir, artifact_dir):
     artifact_dir.mkdir(parents=True, exist_ok=True)
     for name in ("build.log", "CMakeFiles/CMakeOutput.log", "CMakeFiles/CMakeError.log", "taosd-ctest.stdout.log", "taosd-ctest.stderr.log", "taosd-ctest-health.log", "ctest-parallel.log", "ctest-serial.log", "junit-windows-parallel.xml", "junit-windows-serial.xml"):
@@ -1486,6 +2241,9 @@ def collect_artifacts(debug_dir, log_dir, artifact_dir):
     task_file = log_dir / "windows-cases.task"
     if task_file.exists():
         shutil.copy2(task_file, pytest_artifacts / task_file.name)
+    shard_file = log_dir / "windows-shard.json"
+    if shard_file.exists():
+        shutil.copy2(shard_file, pytest_artifacts / shard_file.name)
     checkpoint_file = log_dir / "resume-checkpoint.json"
     if checkpoint_file.exists():
         shutil.copy2(checkpoint_file, pytest_artifacts / checkpoint_file.name)
@@ -1558,6 +2316,38 @@ def print_failure_summary(stage, message, debug_dir):
     print("\x1b[31m" + "=" * 80 + "\x1b[0m", flush=True)
 
 
+def is_log_link(path):
+    metadata = path.lstat()
+    return stat.S_ISLNK(metadata.st_mode) or bool(
+        getattr(metadata, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    )
+
+
+def prune_windows_logs(root, current, *, apply=False, now=None):
+    cutoff = (time.time() if now is None else now) - 7 * 24 * 60 * 60
+    if not root.is_dir() or any(is_log_link(path) for path in (root, *root.parents)):
+        return
+    for candidate in root.iterdir():
+        if candidate == current or not re.fullmatch(r"PR-(?:local|\d+)-\d+-job-\d+", candidate.name):
+            continue
+        try:
+            if is_log_link(candidate) or not candidate.is_dir():
+                continue
+            pending = [candidate]
+            while pending:
+                path = pending.pop()
+                if is_log_link(path) or path.stat().st_mtime >= cutoff:
+                    break
+                if path.is_dir():
+                    pending.extend(path.iterdir())
+            else:
+                print(f"[windows-ci] {'remove' if apply else 'would remove'} expired logs: {candidate}", flush=True)
+                if apply:
+                    shutil.rmtree(candidate)
+        except OSError as error:
+            print(f"[windows-ci] log retention skipped {candidate}: {error}", flush=True)
+
+
 def main():
     # GitLab consumes UTF-8, while redirected Python stdout on Windows may
     # default to GBK. Failure logs can contain Unicode outside that code page.
@@ -1568,10 +2358,17 @@ def main():
     parser.add_argument("--source-dir", type=Path, default=Path(os.environ.get("WIN_TSDB_SRC", REPOSITORY_ROOT)))
     parser.add_argument("--debug-dir", type=Path, default=Path(os.environ.get("WIN_DEBUG_DIR", REPOSITORY_ROOT / "debug")))
     parser.add_argument("--ctest-dir", type=Path, default=Path(os.environ.get("WIN_CTEST_DIR", REPOSITORY_ROOT / "debug" / "source" / "taos-community")))
-    parser.add_argument("--log-dir", type=Path, default=Path(os.environ.get("WIN_LOG_DIR", REPOSITORY_ROOT / "ci-log")) / f"PR-{os.environ.get('PARENT_MR_IID', 'local')}-{os.environ.get('CI_PIPELINE_ID', 'local')}")
+    log_root = Path(os.environ.get("WIN_LOG_DIR", REPOSITORY_ROOT / "ci-log"))
+    pipeline = os.environ.get("CI_PIPELINE_ID", "local")
+    job = os.environ.get("CI_JOB_ID", "")
+    mr = os.environ.get("PARENT_MR_IID") or "local"
+    managed_logs = os.environ.get("GITLAB_CI") == "true" and pipeline.isdecimal() and job.isdecimal()
+    log_name = f"PR-{mr}-{pipeline}" + (f"-job-{job}" if managed_logs else "")
+    parser.add_argument("--log-dir", type=Path)
     parser.add_argument("--artifact-dir", type=Path, default=Path(os.environ.get("CI_PROJECT_DIR", REPOSITORY_ROOT)) / "ci-artifacts" / "windows")
     parser.add_argument("--skip-build", action="store_true", default=os.environ.get("WIN_SKIP_BUILD", "").lower() in {"1", "true", "yes"})
     parser.add_argument("--skip-ctest", action="store_true", default=os.environ.get("WIN_SKIP_CTEST", "").lower() in {"1", "true", "yes"})
+    parser.add_argument("--skip-packaging-tests", action="store_true", default=os.environ.get("WIN_SKIP_PACKAGING_TESTS", "").lower() in {"1", "true", "yes"})
     parser.add_argument("--skip-pytest", action="store_true", default=os.environ.get("WIN_SKIP_PYTEST", "").lower() in {"1", "true", "yes"})
     parser.add_argument("--suite", choices=("smoke", "full"), default=os.environ.get("WIN_TEST_SUITE", "smoke"),
                         help="smoke: representative Windows gate; full: cases.task with Windows exclusions")
@@ -1579,6 +2376,13 @@ def main():
     parser.add_argument("--case-filter", default=os.environ.get("WIN_CASE_FILTER", ""),
                         help="run only task lines containing this substring (diagnostics)")
     arguments = parser.parse_args()
+    if arguments.log_dir is None:
+        arguments.log_dir = log_root / log_name
+        if managed_logs:
+            try:
+                prune_windows_logs(log_root, arguments.log_dir, apply=os.environ.get("WIN_LOG_RETENTION_APPLY") == "1")
+            except OSError as error:
+                print(f"[windows-ci] log retention unavailable: {error}", flush=True)
     print_host_identity()
     result = 1
     ctest_result = 1
@@ -1586,8 +2390,10 @@ def main():
     pytest_result = 1
     pytest_failures = []
     tests_started = False
+    test_started_at = None
     stage = "build"
     failure_message = None
+    preserve_tdengine_processes = False
     try:
         if arguments.skip_build:
             if os.environ.get("CI_COMMIT_SHA") or os.environ.get("WIN_BOOTSTRAP_SOURCE") == "true":
@@ -1595,8 +2401,9 @@ def main():
                 sync_source(arguments.source_dir)
             print("[windows-ci] build is skipped; reusing existing Windows build output")
         else:
-            build(arguments.source_dir, arguments.debug_dir)
+            build(arguments.source_dir, arguments.debug_dir, arguments.artifact_dir)
         tests_started = True
+        test_started_at = time.time()
         stage = "packaging"
         packaging_test = arguments.source_dir / "source/taos-internal/packaging/tests/test_windows_mimalloc.py"
         packaging_env = visual_studio_environment()
@@ -1608,8 +2415,10 @@ def main():
             TD_ALLOCATOR_BIN=str(arguments.debug_dir / "build/bin"),
             TD_ALLOCATOR_CACHE=str(arguments.debug_dir / "CMakeCache.txt"),
         )
-        if run([sys.executable, str(packaging_test), "-v"], cwd=arguments.source_dir,
-               env=packaging_env).returncode:
+        if arguments.skip_packaging_tests:
+            print("[windows-ci] packaging checks skipped for this non-primary shard")
+        elif run([sys.executable, str(packaging_test), "-v"], cwd=arguments.source_dir,
+                 env=packaging_env).returncode:
             fail("Windows mimalloc packaging checks failed")
         if arguments.skip_ctest:
             print("[windows-ci] ctest skipped for this explicit continuation run")
@@ -1617,7 +2426,7 @@ def main():
         else:
             stage = "ctest"
             ctest_result, ctest_failures = run_ctest(
-                arguments.source_dir, arguments.debug_dir, arguments.ctest_dir, env=packaging_env
+                arguments.debug_dir, arguments.ctest_dir, env=packaging_env
             )
         stage = "pytest"
         if arguments.skip_pytest:
@@ -1626,7 +2435,8 @@ def main():
         else:
             pytest_result = run_pytest(arguments.source_dir, arguments.debug_dir, arguments.log_dir,
                                       only_fq=arguments.only_fq,
-                                      case_filter=arguments.case_filter, suite=arguments.suite)
+                                      case_filter=arguments.case_filter, suite=arguments.suite,
+                                      base_environment=packaging_env)
             pytest_failures = print_pytest_failure_logs(arguments.log_dir)
         result = 1 if ctest_result or pytest_result else 0
         print(f"[windows-ci] result: ctest={ctest_result}, pytest={pytest_result}")
@@ -1636,11 +2446,14 @@ def main():
             stage = "tests"
             failure_message = f"ctest={ctest_result}, pytest={pytest_result}; see failure logs above"
     except Exception as error:
+        preserve_tdengine_processes = isinstance(error, CTestPortError)
         failure_message = str(error)
         result = 1
         print(f"\x1b[31m[windows-ci] {stage} failed: {error}\x1b[0m", flush=True)
     finally:
         for name, cleanup in (("stop_processes", stop_processes), ("stop_build_processes", stop_build_processes)):
+            if name == "stop_processes" and preserve_tdengine_processes:
+                continue
             started = time.monotonic()
             print(f"[windows-ci] finalization start: {name}", flush=True)
             try:
@@ -1650,6 +2463,10 @@ def main():
                 result = 1
             print(f"[windows-ci] finalization end: {name} ({time.monotonic() - started:.1f}s)", flush=True)
         if tests_started:
+            if result:
+                preserve_taosd_crash_files(
+                    arguments.debug_dir / "build" / "bin", arguments.log_dir / "crash-dumps",
+                    test_started_at)
             print("[windows-ci] finalization start: collect_artifacts", flush=True)
             try:
                 collect_artifacts(arguments.debug_dir, arguments.log_dir, arguments.artifact_dir)

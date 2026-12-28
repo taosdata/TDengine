@@ -105,42 +105,42 @@ taos> select distinct exists (select f1 from db2.tbx) from st1;
 taos> select distinct 1 < all (select 0 from st1), f1 from st1;
  1 < all (select 0 from st1) |     f1      |
 ============================================
- false                       |           3 |
- false                       |           5 |
- false                       |           4 |
- false                       |           6 |
  false                       |           1 |
  false                       |           2 |
+ false                       |           3 |
+ false                       |           4 |
+ false                       |           5 |
+ false                       |           6 |
 
 taos> select distinct 1 > all (select 0 from st1), f1 from st1;
  1 > all (select 0 from st1) |     f1      |
 ============================================
- true                        |           5 |
- true                        |           3 |
- true                        |           2 |
- true                        |           4 |
- true                        |           6 |
  true                        |           1 |
+ true                        |           2 |
+ true                        |           3 |
+ true                        |           4 |
+ true                        |           5 |
+ true                        |           6 |
 
 taos> select distinct NULL = any (select 2 from st1), f1 from st1;
  null = any (select 2 from st1) |     f1      |
 ===============================================
- NULL                           |           4 |
  NULL                           |           1 |
- NULL                           |           6 |
- NULL                           |           3 |
  NULL                           |           2 |
+ NULL                           |           3 |
+ NULL                           |           4 |
  NULL                           |           5 |
+ NULL                           |           6 |
 
 taos> select distinct exists (select f1 from db2.tbx), f1 from st1;
  exists (select f1 from db2.tbx) |     f1      |
 ================================================
- true                            |           5 |
- true                            |           3 |
- true                            |           2 |
- true                            |           4 |
- true                            |           6 |
  true                            |           1 |
+ true                            |           2 |
+ true                            |           3 |
+ true                            |           4 |
+ true                            |           5 |
+ true                            |           6 |
 
 taos> select distinct tags 1 < all (select 0 from st1) + 1 from st1;
 
@@ -233,42 +233,42 @@ DB error: syntax error near "exists (select f1 from db2.tbx)) from st1;" [0x8000
 taos> select case when 1 < all (select 0 from st1) then 1 else 2 end, sum(f1) from st1 group by f1;
  case when 1 < all (select 0 from st1) then 1 else 2 end |        sum(f1)        |
 ==================================================================================
-                                                       2 |                     6 |
                                                        2 |                     1 |
                                                        2 |                     2 |
-                                                       2 |                     5 |
                                                        2 |                     3 |
                                                        2 |                     4 |
+                                                       2 |                     5 |
+                                                       2 |                     6 |
 
 taos> select case when 1 > all (select 0 from st1) then 1 else 2 end, sum(f1) from st1 group by f1;
  case when 1 > all (select 0 from st1) then 1 else 2 end |        sum(f1)        |
 ==================================================================================
-                                                       1 |                     6 |
                                                        1 |                     1 |
                                                        1 |                     2 |
-                                                       1 |                     5 |
                                                        1 |                     3 |
                                                        1 |                     4 |
+                                                       1 |                     5 |
+                                                       1 |                     6 |
 
 taos> select case when NULL = any (select 2 from st1) then 1 else 2 end, sum(f1) from st1 group by f1;
  case when null = any (select 2 from st1) then 1 else 2 end |        sum(f1)        |
 =====================================================================================
-                                                          2 |                     6 |
                                                           2 |                     1 |
                                                           2 |                     2 |
-                                                          2 |                     5 |
                                                           2 |                     3 |
                                                           2 |                     4 |
+                                                          2 |                     5 |
+                                                          2 |                     6 |
 
 taos> select case when exists (select f1 from db2.tbx) then 1 else 2 end, sum(f1) from st1 group by f1;
  case when exists (select f1 from db2.tbx) then 1 else 2 end |        sum(f1)        |
 ======================================================================================
-                                                           1 |                     6 |
                                                            1 |                     1 |
                                                            1 |                     2 |
-                                                           1 |                     5 |
                                                            1 |                     3 |
                                                            1 |                     4 |
+                                                           1 |                     5 |
+                                                           1 |                     6 |
 
 taos> select case when 1 < all (select 0 from st1) > 0 then 1 else 2 end, sum(f1) from st1 group by f1;
 
@@ -285,82 +285,82 @@ DB error: syntax error near "> 0 then 1 else 2 end, sum(f1) from st1 group by f1
 taos> select case when 1 = 1 then 1 < all (select 0 from st1) else 2 end, sum(f1) from st1 group by f1;
  case when 1 = 1 then 1 < all (select 0 from st1) else 2 end |        sum(f1)        |
 ======================================================================================
-                                                           0 |                     6 |
                                                            0 |                     1 |
                                                            0 |                     2 |
-                                                           0 |                     5 |
                                                            0 |                     3 |
                                                            0 |                     4 |
+                                                           0 |                     5 |
+                                                           0 |                     6 |
 
 taos> select case when 1 = 1 then 1 > all (select 0 from st1) else 2 end, sum(f1) from st1 group by f1;
  case when 1 = 1 then 1 > all (select 0 from st1) else 2 end |        sum(f1)        |
 ======================================================================================
-                                                           1 |                     6 |
                                                            1 |                     1 |
                                                            1 |                     2 |
-                                                           1 |                     5 |
                                                            1 |                     3 |
                                                            1 |                     4 |
+                                                           1 |                     5 |
+                                                           1 |                     6 |
 
 taos> select case when 1 = 1 then NULL = any (select 2 from st1) else 2 end, sum(f1) from st1 group by f1;
  case when 1 = 1 then null = any (select 2 from st1) else 2 end |        sum(f1)        |
 =========================================================================================
- NULL                                                           |                     6 |
  NULL                                                           |                     1 |
  NULL                                                           |                     2 |
- NULL                                                           |                     5 |
  NULL                                                           |                     3 |
  NULL                                                           |                     4 |
+ NULL                                                           |                     5 |
+ NULL                                                           |                     6 |
 
 taos> select case when 1 = 1 then exists (select f1 from db2.tbx) else 2 end, sum(f1) from st1 group by f1;
  case when 1 = 1 then exists (select f1 from db2.tbx) else 2 end |        sum(f1)        |
 ==========================================================================================
-                                                               1 |                     6 |
                                                                1 |                     1 |
                                                                1 |                     2 |
-                                                               1 |                     5 |
                                                                1 |                     3 |
                                                                1 |                     4 |
+                                                               1 |                     5 |
+                                                               1 |                     6 |
 
 taos> select case when 0 = 1 then 1 else 1 < all (select 0 from st1) end, sum(f1) from st1 group by f1;
  case when 0 = 1 then 1 else 1 < all (select 0 from st1) end |        sum(f1)        |
 ======================================================================================
-                                                           0 |                     6 |
                                                            0 |                     1 |
                                                            0 |                     2 |
-                                                           0 |                     5 |
                                                            0 |                     3 |
                                                            0 |                     4 |
+                                                           0 |                     5 |
+                                                           0 |                     6 |
 
 taos> select case when 0 = 1 then 1 else 1 > all (select 0 from st1) end, sum(f1) from st1 group by f1;
  case when 0 = 1 then 1 else 1 > all (select 0 from st1) end |        sum(f1)        |
 ======================================================================================
-                                                           1 |                     6 |
                                                            1 |                     1 |
                                                            1 |                     2 |
-                                                           1 |                     5 |
                                                            1 |                     3 |
                                                            1 |                     4 |
+                                                           1 |                     5 |
+                                                           1 |                     6 |
 
 taos> select case when 0 = 1 then 1 else NULL = any (select 2 from st1) end, sum(f1) from st1 group by f1;
  case when 0 = 1 then 1 else null = any (select 2 from st1) end |        sum(f1)        |
 =========================================================================================
- NULL                                                           |                     6 |
  NULL                                                           |                     1 |
  NULL                                                           |                     2 |
- NULL                                                           |                     5 |
  NULL                                                           |                     3 |
  NULL                                                           |                     4 |
+ NULL                                                           |                     5 |
+ NULL                                                           |                     6 |
 
 taos> select case when 0 = 1 then 1 else exists (select f1 from db2.tbx) end, sum(f1) from st1 group by f1;
  case when 0 = 1 then 1 else exists (select f1 from db2.tbx) end |        sum(f1)        |
 ==========================================================================================
-                                                               1 |                     6 |
                                                                1 |                     1 |
                                                                1 |                     2 |
-                                                               1 |                     5 |
                                                                1 |                     3 |
                                                                1 |                     4 |
+                                                               1 |                     5 |
+                                                               1 |                     6 |
 
 taos> select 1 < all (select 0 from st1) from information_schema.ins_tables limit 3;
  1 < all (select 0 from st1) |
@@ -577,18 +577,18 @@ taos> select a.ts from st1 a right join st1 b on a.ts = b.ts and exists (select 
 taos> select a.ts from st1 a full join st1 b on a.ts = b.ts and 1 < all (select 0 from st1) order by 1;
            ts            |
 ==========================
- NULL                    |
- NULL                    |
- NULL                    |
- NULL                    |
- NULL                    |
- NULL                    |
  2025-12-01 00:00:00.000 |
  2025-12-01 00:00:00.000 |
  2025-12-01 00:00:00.000 |
  2025-12-02 00:00:00.000 |
  2025-12-02 00:00:00.000 |
  2025-12-03 00:00:00.000 |
+ NULL                    |
+ NULL                    |
+ NULL                    |
+ NULL                    |
+ NULL                    |
+ NULL                    |
 
 taos> select a.ts from st1 a full join st1 b on a.ts = b.ts and 1 > all (select 0 from st1) order by 1;
            ts            |
@@ -611,18 +611,18 @@ taos> select a.ts from st1 a full join st1 b on a.ts = b.ts and 1 > all (select 
 taos> select a.ts from st1 a full join st1 b on a.ts = b.ts and NULL = any (select 2 from st1) order by 1;
            ts            |
 ==========================
- NULL                    |
- NULL                    |
- NULL                    |
- NULL                    |
- NULL                    |
- NULL                    |
  2025-12-01 00:00:00.000 |
  2025-12-01 00:00:00.000 |
  2025-12-01 00:00:00.000 |
  2025-12-02 00:00:00.000 |
  2025-12-02 00:00:00.000 |
  2025-12-03 00:00:00.000 |
+ NULL                    |
+ NULL                    |
+ NULL                    |
+ NULL                    |
+ NULL                    |
+ NULL                    |
 
 taos> select a.ts from st1 a full join st1 b on a.ts = b.ts and exists (select f1 from db2.tbx) order by 1;
            ts            |
@@ -1802,18 +1802,18 @@ taos> select f1 from st1 union all select 1 > all (select 0 from st1) from st1 o
 taos> select f1 from st1 union all select NULL = any (select 2 from st1) from st1 order by f1;
      f1      |
 ==============
- NULL        |
- NULL        |
- NULL        |
- NULL        |
- NULL        |
- NULL        |
            1 |
            2 |
            3 |
            4 |
            5 |
            6 |
+ NULL        |
+ NULL        |
+ NULL        |
+ NULL        |
+ NULL        |
+ NULL        |
 
 taos> select f1 from st1 union all select exists (select f1 from db2.tbx) from st1 order by f1;
      f1      |
@@ -1867,7 +1867,7 @@ QUERY_PLAN:    InitPlan 1
 *************************** 5.row ***************************
 QUERY_PLAN:       -> Aggregate (functions=2 width=9 input_order=unknown)
 *************************** 6.row ***************************
-QUERY_PLAN:          -> Data Exchange 2:1 (width=16)
+QUERY_PLAN:          -> Data Exchange 2:1 (width=8)
 *************************** 7.row ***************************
 QUERY_PLAN:             -> Projection (columns=1 width=8 input_order=asc)
 *************************** 8.row ***************************
@@ -1885,7 +1885,7 @@ QUERY_PLAN:    InitPlan 1
 *************************** 5.row ***************************
 QUERY_PLAN:       -> Aggregate (functions=2 width=9 input_order=unknown)
 *************************** 6.row ***************************
-QUERY_PLAN:          -> Data Exchange 2:1 (width=16)
+QUERY_PLAN:          -> Data Exchange 2:1 (width=8)
 *************************** 7.row ***************************
 QUERY_PLAN:             -> Projection (columns=1 width=8 input_order=asc)
 *************************** 8.row ***************************
@@ -1961,9 +1961,9 @@ QUERY_PLAN:             Output: columns=2 width=9 blocking=1
 *************************** 14.row ***************************
 QUERY_PLAN:             Merge ResBlocks: True
 *************************** 15.row ***************************
-QUERY_PLAN:          -> Data Exchange 2:1 (width=16)
+QUERY_PLAN:          -> Data Exchange 2:1 (width=8)
 *************************** 16.row ***************************
-QUERY_PLAN:                Output: columns=2 width=16
+QUERY_PLAN:                Output: columns=1 width=8
 *************************** 17.row ***************************
 QUERY_PLAN:             -> Projection (columns=1 width=8 input_order=asc)
 *************************** 18.row ***************************
@@ -2009,9 +2009,9 @@ QUERY_PLAN:             Output: columns=2 width=9 blocking=1
 *************************** 14.row ***************************
 QUERY_PLAN:             Merge ResBlocks: True
 *************************** 15.row ***************************
-QUERY_PLAN:          -> Data Exchange 2:1 (width=16)
+QUERY_PLAN:          -> Data Exchange 2:1 (width=8)
 *************************** 16.row ***************************
-QUERY_PLAN:                Output: columns=2 width=16
+QUERY_PLAN:                Output: columns=1 width=8
 *************************** 17.row ***************************
 QUERY_PLAN:             -> Projection (columns=1 width=8 input_order=asc)
 *************************** 18.row ***************************
@@ -2095,7 +2095,7 @@ QUERY_PLAN:    InitPlan 1
 *************************** 12.row ***************************
 QUERY_PLAN:       -> Table Scan on tbx (columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
 *************************** 13.row ***************************
-QUERY_PLAN:             Output: columns=1 width=4
+QUERY_PLAN:             Output: columns=1 width=4 limit=1
 *************************** 14.row ***************************
 QUERY_PLAN:             Time Range: [-9223372036854775808, 9223372036854775807]
 
@@ -2105,20 +2105,34 @@ QUERY_PLAN: -> Data Exchange 2:1 ( rows=0 width=4)
 *************************** 2.row ***************************
 QUERY_PLAN:    -> Projection ( rows=0.0(0) columns=1 width=4 input_order=asc)
 *************************** 3.row ***************************
-QUERY_PLAN:       -> Table Scan on st1 ( rows=0.0(0) columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
+QUERY_PLAN:          Block Handoff: handoff=copy:0.0(0)
 *************************** 4.row ***************************
-QUERY_PLAN:    InitPlan 1
+QUERY_PLAN:       -> Table Scan on st1 ( rows=0.0(0) columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
 *************************** 5.row ***************************
-QUERY_PLAN:       -> Aggregate ( rows=1 functions=2 width=9 input_order=unknown)
+QUERY_PLAN:             Block Handoff: handoff=copy:0.0(0)
 *************************** 6.row ***************************
-QUERY_PLAN:          -> Data Exchange 2:1 ( rows=6 width=16)
+QUERY_PLAN:       Block Handoff: handoff=copy:0
 *************************** 7.row ***************************
-QUERY_PLAN:             -> Projection ( rows=3.0(4) columns=1 width=8 input_order=asc)
+QUERY_PLAN:    InitPlan 1
 *************************** 8.row ***************************
-QUERY_PLAN:                -> Table Scan on st1 ( rows=3.0(4) columns=1 width=8 order=[asc|1 desc|0] mode=ts_order data_load=data)
+QUERY_PLAN:       -> Aggregate ( rows=1 functions=2 width=9 input_order=unknown)
 *************************** 9.row ***************************
-QUERY_PLAN: 
+QUERY_PLAN:             Block Handoff: handoff=copy:0
 *************************** 10.row ***************************
+QUERY_PLAN:          -> Data Exchange 2:1 ( rows=6 width=8)
+*************************** 11.row ***************************
+QUERY_PLAN:             -> Projection ( rows=3.0(4) columns=1 width=8 input_order=asc)
+*************************** 12.row ***************************
+QUERY_PLAN:                   Block Handoff: handoff=copy:0.0(0)
+*************************** 13.row ***************************
+QUERY_PLAN:                -> Table Scan on st1 ( rows=3.0(4) columns=1 width=8 order=[asc|1 desc|0] mode=ts_order data_load=data)
+*************************** 14.row ***************************
+QUERY_PLAN:                      Block Handoff: handoff=copy:0.0(0)
+*************************** 15.row ***************************
+QUERY_PLAN:                Block Handoff: handoff=copy:0
+*************************** 16.row ***************************
+QUERY_PLAN: 
+*************************** 17.row ***************************
 QUERY_PLAN: 
 
 taos> explain analyze select f1 from st1 where 1 > all (select 0 from st1)\G;
@@ -2127,20 +2141,34 @@ QUERY_PLAN: -> Data Exchange 2:1 ( rows=6 width=4)
 *************************** 2.row ***************************
 QUERY_PLAN:    -> Projection ( rows=3.0(4) columns=1 width=4 input_order=asc)
 *************************** 3.row ***************************
-QUERY_PLAN:       -> Table Scan on st1 ( rows=3.0(4) columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
+QUERY_PLAN:          Block Handoff: handoff=copy:0.0(0)
 *************************** 4.row ***************************
-QUERY_PLAN:    InitPlan 1
+QUERY_PLAN:       -> Table Scan on st1 ( rows=3.0(4) columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
 *************************** 5.row ***************************
-QUERY_PLAN:       -> Aggregate ( rows=1 functions=2 width=9 input_order=unknown)
+QUERY_PLAN:             Block Handoff: handoff=copy:0.0(0)
 *************************** 6.row ***************************
-QUERY_PLAN:          -> Data Exchange 2:1 ( rows=6 width=16)
+QUERY_PLAN:       Block Handoff: handoff=copy:0
 *************************** 7.row ***************************
-QUERY_PLAN:             -> Projection ( rows=3.0(4) columns=1 width=8 input_order=asc)
+QUERY_PLAN:    InitPlan 1
 *************************** 8.row ***************************
-QUERY_PLAN:                -> Table Scan on st1 ( rows=3.0(4) columns=1 width=8 order=[asc|1 desc|0] mode=ts_order data_load=data)
+QUERY_PLAN:       -> Aggregate ( rows=1 functions=2 width=9 input_order=unknown)
 *************************** 9.row ***************************
-QUERY_PLAN: 
+QUERY_PLAN:             Block Handoff: handoff=copy:0
 *************************** 10.row ***************************
+QUERY_PLAN:          -> Data Exchange 2:1 ( rows=6 width=8)
+*************************** 11.row ***************************
+QUERY_PLAN:             -> Projection ( rows=3.0(4) columns=1 width=8 input_order=asc)
+*************************** 12.row ***************************
+QUERY_PLAN:                   Block Handoff: handoff=copy:0.0(0)
+*************************** 13.row ***************************
+QUERY_PLAN:                -> Table Scan on st1 ( rows=3.0(4) columns=1 width=8 order=[asc|1 desc|0] mode=ts_order data_load=data)
+*************************** 14.row ***************************
+QUERY_PLAN:                      Block Handoff: handoff=copy:0.0(0)
+*************************** 15.row ***************************
+QUERY_PLAN:                Block Handoff: handoff=copy:0
+*************************** 16.row ***************************
+QUERY_PLAN: 
+*************************** 17.row ***************************
 QUERY_PLAN: 
 
 taos> explain analyze select f1 from st1 where NULL = any (select 2 from st1)\G;
@@ -2149,18 +2177,30 @@ QUERY_PLAN: -> Data Exchange 2:1 ( rows=0 width=4)
 *************************** 2.row ***************************
 QUERY_PLAN:    -> Projection ( rows=0.0(0) columns=1 width=4 input_order=asc)
 *************************** 3.row ***************************
-QUERY_PLAN:       -> Table Scan on st1 ( rows=0.0(0) columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
+QUERY_PLAN:          Block Handoff: handoff=copy:0.0(0)
 *************************** 4.row ***************************
-QUERY_PLAN:    InitPlan 1
+QUERY_PLAN:       -> Table Scan on st1 ( rows=0.0(0) columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
 *************************** 5.row ***************************
-QUERY_PLAN:       -> Data Exchange 2:1 ( rows=6 width=8)
+QUERY_PLAN:             Block Handoff: handoff=copy:0.0(0)
 *************************** 6.row ***************************
-QUERY_PLAN:          -> Projection ( rows=3.0(4) columns=1 width=8 input_order=asc)
+QUERY_PLAN:       Block Handoff: handoff=copy:0
 *************************** 7.row ***************************
-QUERY_PLAN:             -> Table Scan on st1 ( rows=3.0(4) columns=1 width=8 order=[asc|1 desc|0] mode=ts_order data_load=data)
+QUERY_PLAN:    InitPlan 1
 *************************** 8.row ***************************
-QUERY_PLAN: 
+QUERY_PLAN:       -> Data Exchange 2:1 ( rows=6 width=8)
 *************************** 9.row ***************************
+QUERY_PLAN:          -> Projection ( rows=3.0(4) columns=1 width=8 input_order=asc)
+*************************** 10.row ***************************
+QUERY_PLAN:                Block Handoff: handoff=copy:0.0(0)
+*************************** 11.row ***************************
+QUERY_PLAN:             -> Table Scan on st1 ( rows=3.0(4) columns=1 width=8 order=[asc|1 desc|0] mode=ts_order data_load=data)
+*************************** 12.row ***************************
+QUERY_PLAN:                   Block Handoff: handoff=copy:0.0(0)
+*************************** 13.row ***************************
+QUERY_PLAN:             Block Handoff: handoff=copy:0
+*************************** 14.row ***************************
+QUERY_PLAN: 
+*************************** 15.row ***************************
 QUERY_PLAN: 
 
 taos> explain analyze select f1 from st1 where exists (select f1 from db2.tbx)\G;
@@ -2169,14 +2209,22 @@ QUERY_PLAN: -> Data Exchange 2:1 ( rows=6 width=4)
 *************************** 2.row ***************************
 QUERY_PLAN:    -> Projection ( rows=3.0(4) columns=1 width=4 input_order=asc)
 *************************** 3.row ***************************
-QUERY_PLAN:       -> Table Scan on st1 ( rows=3.0(4) columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
+QUERY_PLAN:          Block Handoff: handoff=copy:0.0(0)
 *************************** 4.row ***************************
-QUERY_PLAN:    InitPlan 1
+QUERY_PLAN:       -> Table Scan on st1 ( rows=3.0(4) columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
 *************************** 5.row ***************************
-QUERY_PLAN:       -> Table Scan on tbx ( rows=1 columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
+QUERY_PLAN:             Block Handoff: handoff=copy:0.0(0)
 *************************** 6.row ***************************
-QUERY_PLAN: 
+QUERY_PLAN:       Block Handoff: handoff=copy:0
 *************************** 7.row ***************************
+QUERY_PLAN:    InitPlan 1
+*************************** 8.row ***************************
+QUERY_PLAN:       -> Table Scan on tbx ( rows=1 columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
+*************************** 9.row ***************************
+QUERY_PLAN:             Block Handoff: handoff=copy:0
+*************************** 10.row ***************************
+QUERY_PLAN: 
+*************************** 11.row ***************************
 QUERY_PLAN: 
 
 taos> explain analyze verbose true select f1 from st1 where 1 < all (select 0 from st1)\G;
@@ -2197,61 +2245,75 @@ QUERY_PLAN:          Output: Ignore Group Id: true
 QUERY_PLAN:          Merge ResBlocks: False
 *************************** 9.row ***************************
 *************************** 10.row ***************************
-QUERY_PLAN:       -> Table Scan on st1 ( rows=0.0(0) columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
+QUERY_PLAN:          Block Handoff: handoff=copy:0.0(0)
 *************************** 11.row ***************************
-QUERY_PLAN:             Output: columns=2 width=12
+QUERY_PLAN:       -> Table Scan on st1 ( rows=0.0(0) columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
 *************************** 12.row ***************************
-QUERY_PLAN:             Time Range: [-9223372036854775808, 9223372036854775807]
+QUERY_PLAN:             Output: columns=2 width=12
 *************************** 13.row ***************************
-QUERY_PLAN:             Filter: conditions=(1 < $(InitPlan 1)) efficiency=100.0%
+QUERY_PLAN:             Time Range: [-9223372036854775808, 9223372036854775807]
 *************************** 14.row ***************************
+QUERY_PLAN:             Filter: conditions=(1 < $(InitPlan 1)) efficiency=100.0%
 *************************** 15.row ***************************
-QUERY_PLAN:             I/O cost: total_blocks=1.5(2) file_load_blocks=0.0(0) stt_load_blocks=0.0(0) mem_load_blocks=1.5(2) sma_load_blocks=0.0(0) composed_blocks=1.5(2)
 *************************** 16.row ***************************
-QUERY_PLAN:                    
+QUERY_PLAN:             I/O cost: total_blocks=1.0(2) file_load_blocks=0.0(0) stt_load_blocks=0.0(0) mem_load_blocks=1.0(2) sma_load_blocks=0.0(0) composed_blocks=1.0(2)
 *************************** 17.row ***************************
-QUERY_PLAN:                check_rows=3.0(4)    
+QUERY_PLAN:                    
 *************************** 18.row ***************************
-QUERY_PLAN:    InitPlan 1
+QUERY_PLAN:                check_rows=3.0(4)    
 *************************** 19.row ***************************
-QUERY_PLAN:       -> Aggregate ( rows=1 functions=2 width=9 input_order=unknown)
+QUERY_PLAN:             Block Handoff: handoff=copy:0.0(0)
 *************************** 20.row ***************************
-QUERY_PLAN:             Output: columns=2 width=9 blocking=1
+QUERY_PLAN:       Block Handoff: handoff=copy:0
 *************************** 21.row ***************************
-QUERY_PLAN:             Merge ResBlocks: True
+QUERY_PLAN:    InitPlan 1
 *************************** 22.row ***************************
+QUERY_PLAN:       -> Aggregate ( rows=1 functions=2 width=9 input_order=unknown)
 *************************** 23.row ***************************
-QUERY_PLAN:          -> Data Exchange 2:1 ( rows=6 width=16)
+QUERY_PLAN:             Output: columns=2 width=9 blocking=1
 *************************** 24.row ***************************
-QUERY_PLAN:                Output: columns=2 width=16
+QUERY_PLAN:             Merge ResBlocks: True
 *************************** 25.row ***************************
-QUERY_PLAN:                Network: mode=concurrent  fetch_rows=3.0(4) 
 *************************** 26.row ***************************
+QUERY_PLAN:             Block Handoff: handoff=copy:0
 *************************** 27.row ***************************
-QUERY_PLAN:             -> Projection ( rows=3.0(4) columns=1 width=8 input_order=asc)
+QUERY_PLAN:          -> Data Exchange 2:1 ( rows=6 width=8)
 *************************** 28.row ***************************
-QUERY_PLAN:                   Output: columns=1 width=8
+QUERY_PLAN:                Output: columns=1 width=8
 *************************** 29.row ***************************
-QUERY_PLAN:                   Output: Ignore Group Id: true
+QUERY_PLAN:                Network: mode=concurrent  fetch_rows=3.0(4) 
 *************************** 30.row ***************************
-QUERY_PLAN:                   Merge ResBlocks: False
 *************************** 31.row ***************************
+QUERY_PLAN:             -> Projection ( rows=3.0(4) columns=1 width=8 input_order=asc)
 *************************** 32.row ***************************
-QUERY_PLAN:                -> Table Scan on st1 ( rows=3.0(4) columns=1 width=8 order=[asc|1 desc|0] mode=ts_order data_load=data)
+QUERY_PLAN:                   Output: columns=1 width=8
 *************************** 33.row ***************************
-QUERY_PLAN:                      Output: columns=1 width=8
+QUERY_PLAN:                   Output: Ignore Group Id: true
 *************************** 34.row ***************************
-QUERY_PLAN:                      Time Range: [-9223372036854775808, 9223372036854775807]
+QUERY_PLAN:                   Merge ResBlocks: False
 *************************** 35.row ***************************
 *************************** 36.row ***************************
-QUERY_PLAN:                      I/O cost: total_blocks=1.5(2) file_load_blocks=0.0(0) stt_load_blocks=0.0(0) mem_load_blocks=1.5(2) sma_load_blocks=0.0(0) composed_blocks=1.5(2)
+QUERY_PLAN:                   Block Handoff: handoff=copy:0.0(0)
 *************************** 37.row ***************************
-QUERY_PLAN:                             
+QUERY_PLAN:                -> Table Scan on st1 ( rows=3.0(4) columns=1 width=8 order=[asc|1 desc|0] mode=ts_order data_load=data)
 *************************** 38.row ***************************
-QUERY_PLAN:                         check_rows=3.0(4)    
+QUERY_PLAN:                      Output: columns=1 width=8
 *************************** 39.row ***************************
-QUERY_PLAN: 
+QUERY_PLAN:                      Time Range: [-9223372036854775808, 9223372036854775807]
 *************************** 40.row ***************************
+*************************** 41.row ***************************
+QUERY_PLAN:                      I/O cost: total_blocks=1.0(2) file_load_blocks=0.0(0) stt_load_blocks=0.0(0) mem_load_blocks=1.0(2) sma_load_blocks=0.0(0) composed_blocks=1.0(2)
+*************************** 42.row ***************************
+QUERY_PLAN:                             
+*************************** 43.row ***************************
+QUERY_PLAN:                         check_rows=3.0(4)    
+*************************** 44.row ***************************
+QUERY_PLAN:                      Block Handoff: handoff=copy:0.0(0)
+*************************** 45.row ***************************
+QUERY_PLAN:                Block Handoff: handoff=copy:0
+*************************** 46.row ***************************
+QUERY_PLAN: 
+*************************** 47.row ***************************
 QUERY_PLAN: 
 
 taos> explain analyze verbose true select f1 from st1 where 1 > all (select 0 from st1)\G;
@@ -2272,61 +2334,75 @@ QUERY_PLAN:          Output: Ignore Group Id: true
 QUERY_PLAN:          Merge ResBlocks: False
 *************************** 9.row ***************************
 *************************** 10.row ***************************
-QUERY_PLAN:       -> Table Scan on st1 ( rows=3.0(4) columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
+QUERY_PLAN:          Block Handoff: handoff=copy:0.0(0)
 *************************** 11.row ***************************
-QUERY_PLAN:             Output: columns=2 width=12
+QUERY_PLAN:       -> Table Scan on st1 ( rows=3.0(4) columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
 *************************** 12.row ***************************
-QUERY_PLAN:             Time Range: [-9223372036854775808, 9223372036854775807]
+QUERY_PLAN:             Output: columns=2 width=12
 *************************** 13.row ***************************
-QUERY_PLAN:             Filter: conditions=(1 > $(InitPlan 1)) efficiency=100.0%
+QUERY_PLAN:             Time Range: [-9223372036854775808, 9223372036854775807]
 *************************** 14.row ***************************
+QUERY_PLAN:             Filter: conditions=(1 > $(InitPlan 1)) efficiency=100.0%
 *************************** 15.row ***************************
-QUERY_PLAN:             I/O cost: total_blocks=1.5(2) file_load_blocks=0.0(0) stt_load_blocks=0.0(0) mem_load_blocks=1.5(2) sma_load_blocks=0.0(0) composed_blocks=1.5(2)
 *************************** 16.row ***************************
-QUERY_PLAN:                    
+QUERY_PLAN:             I/O cost: total_blocks=1.0(2) file_load_blocks=0.0(0) stt_load_blocks=0.0(0) mem_load_blocks=1.0(2) sma_load_blocks=0.0(0) composed_blocks=1.0(2)
 *************************** 17.row ***************************
-QUERY_PLAN:                check_rows=3.0(4)    
+QUERY_PLAN:                    
 *************************** 18.row ***************************
-QUERY_PLAN:    InitPlan 1
+QUERY_PLAN:                check_rows=3.0(4)    
 *************************** 19.row ***************************
-QUERY_PLAN:       -> Aggregate ( rows=1 functions=2 width=9 input_order=unknown)
+QUERY_PLAN:             Block Handoff: handoff=copy:0.0(0)
 *************************** 20.row ***************************
-QUERY_PLAN:             Output: columns=2 width=9 blocking=1
+QUERY_PLAN:       Block Handoff: handoff=copy:0
 *************************** 21.row ***************************
-QUERY_PLAN:             Merge ResBlocks: True
+QUERY_PLAN:    InitPlan 1
 *************************** 22.row ***************************
+QUERY_PLAN:       -> Aggregate ( rows=1 functions=2 width=9 input_order=unknown)
 *************************** 23.row ***************************
-QUERY_PLAN:          -> Data Exchange 2:1 ( rows=6 width=16)
+QUERY_PLAN:             Output: columns=2 width=9 blocking=1
 *************************** 24.row ***************************
-QUERY_PLAN:                Output: columns=2 width=16
+QUERY_PLAN:             Merge ResBlocks: True
 *************************** 25.row ***************************
-QUERY_PLAN:                Network: mode=concurrent  fetch_rows=3.0(4) 
 *************************** 26.row ***************************
+QUERY_PLAN:             Block Handoff: handoff=copy:0
 *************************** 27.row ***************************
-QUERY_PLAN:             -> Projection ( rows=3.0(4) columns=1 width=8 input_order=asc)
+QUERY_PLAN:          -> Data Exchange 2:1 ( rows=6 width=8)
 *************************** 28.row ***************************
-QUERY_PLAN:                   Output: columns=1 width=8
+QUERY_PLAN:                Output: columns=1 width=8
 *************************** 29.row ***************************
-QUERY_PLAN:                   Output: Ignore Group Id: true
+QUERY_PLAN:                Network: mode=concurrent  fetch_rows=3.0(4) 
 *************************** 30.row ***************************
-QUERY_PLAN:                   Merge ResBlocks: False
 *************************** 31.row ***************************
+QUERY_PLAN:             -> Projection ( rows=3.0(4) columns=1 width=8 input_order=asc)
 *************************** 32.row ***************************
-QUERY_PLAN:                -> Table Scan on st1 ( rows=3.0(4) columns=1 width=8 order=[asc|1 desc|0] mode=ts_order data_load=data)
+QUERY_PLAN:                   Output: columns=1 width=8
 *************************** 33.row ***************************
-QUERY_PLAN:                      Output: columns=1 width=8
+QUERY_PLAN:                   Output: Ignore Group Id: true
 *************************** 34.row ***************************
-QUERY_PLAN:                      Time Range: [-9223372036854775808, 9223372036854775807]
+QUERY_PLAN:                   Merge ResBlocks: False
 *************************** 35.row ***************************
 *************************** 36.row ***************************
-QUERY_PLAN:                      I/O cost: total_blocks=1.5(2) file_load_blocks=0.0(0) stt_load_blocks=0.0(0) mem_load_blocks=1.5(2) sma_load_blocks=0.0(0) composed_blocks=1.5(2)
+QUERY_PLAN:                   Block Handoff: handoff=copy:0.0(0)
 *************************** 37.row ***************************
-QUERY_PLAN:                             
+QUERY_PLAN:                -> Table Scan on st1 ( rows=3.0(4) columns=1 width=8 order=[asc|1 desc|0] mode=ts_order data_load=data)
 *************************** 38.row ***************************
-QUERY_PLAN:                         check_rows=3.0(4)    
+QUERY_PLAN:                      Output: columns=1 width=8
 *************************** 39.row ***************************
-QUERY_PLAN: 
+QUERY_PLAN:                      Time Range: [-9223372036854775808, 9223372036854775807]
 *************************** 40.row ***************************
+*************************** 41.row ***************************
+QUERY_PLAN:                      I/O cost: total_blocks=1.0(2) file_load_blocks=0.0(0) stt_load_blocks=0.0(0) mem_load_blocks=1.0(2) sma_load_blocks=0.0(0) composed_blocks=1.0(2)
+*************************** 42.row ***************************
+QUERY_PLAN:                             
+*************************** 43.row ***************************
+QUERY_PLAN:                         check_rows=3.0(4)    
+*************************** 44.row ***************************
+QUERY_PLAN:                      Block Handoff: handoff=copy:0.0(0)
+*************************** 45.row ***************************
+QUERY_PLAN:                Block Handoff: handoff=copy:0
+*************************** 46.row ***************************
+QUERY_PLAN: 
+*************************** 47.row ***************************
 QUERY_PLAN: 
 
 taos> explain analyze verbose true select f1 from st1 where NULL = any (select 2 from st1)\G;
@@ -2347,54 +2423,66 @@ QUERY_PLAN:          Output: Ignore Group Id: true
 QUERY_PLAN:          Merge ResBlocks: False
 *************************** 9.row ***************************
 *************************** 10.row ***************************
-QUERY_PLAN:       -> Table Scan on st1 ( rows=0.0(0) columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
+QUERY_PLAN:          Block Handoff: handoff=copy:0.0(0)
 *************************** 11.row ***************************
-QUERY_PLAN:             Output: columns=2 width=12
+QUERY_PLAN:       -> Table Scan on st1 ( rows=0.0(0) columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
 *************************** 12.row ***************************
-QUERY_PLAN:             Time Range: [-9223372036854775808, 9223372036854775807]
+QUERY_PLAN:             Output: columns=2 width=12
 *************************** 13.row ***************************
-QUERY_PLAN:             Filter: conditions=(NULL IN $(InitPlan 1)) efficiency=100.0%
+QUERY_PLAN:             Time Range: [-9223372036854775808, 9223372036854775807]
 *************************** 14.row ***************************
+QUERY_PLAN:             Filter: conditions=(NULL IN $(InitPlan 1)) efficiency=100.0%
 *************************** 15.row ***************************
-QUERY_PLAN:             I/O cost: total_blocks=1.5(2) file_load_blocks=0.0(0) stt_load_blocks=0.0(0) mem_load_blocks=1.5(2) sma_load_blocks=0.0(0) composed_blocks=1.5(2)
 *************************** 16.row ***************************
-QUERY_PLAN:                    
+QUERY_PLAN:             I/O cost: total_blocks=1.0(2) file_load_blocks=0.0(0) stt_load_blocks=0.0(0) mem_load_blocks=1.0(2) sma_load_blocks=0.0(0) composed_blocks=1.0(2)
 *************************** 17.row ***************************
-QUERY_PLAN:                check_rows=3.0(4)    
+QUERY_PLAN:                    
 *************************** 18.row ***************************
-QUERY_PLAN:    InitPlan 1
+QUERY_PLAN:                check_rows=3.0(4)    
 *************************** 19.row ***************************
-QUERY_PLAN:       -> Data Exchange 2:1 ( rows=6 width=8)
+QUERY_PLAN:             Block Handoff: handoff=copy:0.0(0)
 *************************** 20.row ***************************
-QUERY_PLAN:             Output: columns=1 width=8
+QUERY_PLAN:       Block Handoff: handoff=copy:0
 *************************** 21.row ***************************
-QUERY_PLAN:             Network: mode=concurrent  fetch_rows=3.0(4) 
+QUERY_PLAN:    InitPlan 1
 *************************** 22.row ***************************
+QUERY_PLAN:       -> Data Exchange 2:1 ( rows=6 width=8)
 *************************** 23.row ***************************
-QUERY_PLAN:          -> Projection ( rows=3.0(4) columns=1 width=8 input_order=asc)
+QUERY_PLAN:             Output: columns=1 width=8
 *************************** 24.row ***************************
-QUERY_PLAN:                Output: columns=1 width=8
+QUERY_PLAN:             Network: mode=concurrent  fetch_rows=3.0(4) 
 *************************** 25.row ***************************
-QUERY_PLAN:                Output: Ignore Group Id: true
 *************************** 26.row ***************************
-QUERY_PLAN:                Merge ResBlocks: False
+QUERY_PLAN:          -> Projection ( rows=3.0(4) columns=1 width=8 input_order=asc)
 *************************** 27.row ***************************
+QUERY_PLAN:                Output: columns=1 width=8
 *************************** 28.row ***************************
-QUERY_PLAN:             -> Table Scan on st1 ( rows=3.0(4) columns=1 width=8 order=[asc|1 desc|0] mode=ts_order data_load=data)
+QUERY_PLAN:                Output: Ignore Group Id: true
 *************************** 29.row ***************************
-QUERY_PLAN:                   Output: columns=1 width=8
+QUERY_PLAN:                Merge ResBlocks: False
 *************************** 30.row ***************************
-QUERY_PLAN:                   Time Range: [-9223372036854775808, 9223372036854775807]
 *************************** 31.row ***************************
+QUERY_PLAN:                Block Handoff: handoff=copy:0.0(0)
 *************************** 32.row ***************************
-QUERY_PLAN:                   I/O cost: total_blocks=1.5(2) file_load_blocks=0.0(0) stt_load_blocks=0.0(0) mem_load_blocks=1.5(2) sma_load_blocks=0.0(0) composed_blocks=1.5(2)
+QUERY_PLAN:             -> Table Scan on st1 ( rows=3.0(4) columns=1 width=8 order=[asc|1 desc|0] mode=ts_order data_load=data)
 *************************** 33.row ***************************
-QUERY_PLAN:                          
+QUERY_PLAN:                   Output: columns=1 width=8
 *************************** 34.row ***************************
-QUERY_PLAN:                      check_rows=3.0(4)    
+QUERY_PLAN:                   Time Range: [-9223372036854775808, 9223372036854775807]
 *************************** 35.row ***************************
-QUERY_PLAN: 
 *************************** 36.row ***************************
+QUERY_PLAN:                   I/O cost: total_blocks=1.0(2) file_load_blocks=0.0(0) stt_load_blocks=0.0(0) mem_load_blocks=1.0(2) sma_load_blocks=0.0(0) composed_blocks=1.0(2)
+*************************** 37.row ***************************
+QUERY_PLAN:                          
+*************************** 38.row ***************************
+QUERY_PLAN:                      check_rows=3.0(4)    
+*************************** 39.row ***************************
+QUERY_PLAN:                   Block Handoff: handoff=copy:0.0(0)
+*************************** 40.row ***************************
+QUERY_PLAN:             Block Handoff: handoff=copy:0
+*************************** 41.row ***************************
+QUERY_PLAN: 
+*************************** 42.row ***************************
 QUERY_PLAN: 
 
 taos> explain analyze verbose true select f1 from st1 where exists (select f1 from db2.tbx)\G;
@@ -2415,38 +2503,46 @@ QUERY_PLAN:          Output: Ignore Group Id: true
 QUERY_PLAN:          Merge ResBlocks: False
 *************************** 9.row ***************************
 *************************** 10.row ***************************
-QUERY_PLAN:       -> Table Scan on st1 ( rows=3.0(4) columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
+QUERY_PLAN:          Block Handoff: handoff=copy:0.0(0)
 *************************** 11.row ***************************
-QUERY_PLAN:             Output: columns=2 width=12
+QUERY_PLAN:       -> Table Scan on st1 ( rows=3.0(4) columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
 *************************** 12.row ***************************
-QUERY_PLAN:             Time Range: [-9223372036854775808, 9223372036854775807]
+QUERY_PLAN:             Output: columns=2 width=12
 *************************** 13.row ***************************
-QUERY_PLAN:             Filter: conditions=($(InitPlan 1) > 0) efficiency=100.0%
-*************************** 14.row ***************************
-*************************** 15.row ***************************
-QUERY_PLAN:             I/O cost: total_blocks=1.5(2) file_load_blocks=0.0(0) stt_load_blocks=0.0(0) mem_load_blocks=1.5(2) sma_load_blocks=0.0(0) composed_blocks=1.5(2)
-*************************** 16.row ***************************
-QUERY_PLAN:                    
-*************************** 17.row ***************************
-QUERY_PLAN:                check_rows=3.0(4)    
-*************************** 18.row ***************************
-QUERY_PLAN:    InitPlan 1
-*************************** 19.row ***************************
-QUERY_PLAN:       -> Table Scan on tbx ( rows=1 columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
-*************************** 20.row ***************************
-QUERY_PLAN:             Output: columns=1 width=4
-*************************** 21.row ***************************
 QUERY_PLAN:             Time Range: [-9223372036854775808, 9223372036854775807]
-*************************** 22.row ***************************
-*************************** 23.row ***************************
-QUERY_PLAN:             I/O cost: total_blocks=1 file_load_blocks=0 stt_load_blocks=0 mem_load_blocks=1 sma_load_blocks=0 composed_blocks=1
-*************************** 24.row ***************************
+*************************** 14.row ***************************
+QUERY_PLAN:             Filter: conditions=($(InitPlan 1) > 0) efficiency=100.0%
+*************************** 15.row ***************************
+*************************** 16.row ***************************
+QUERY_PLAN:             I/O cost: total_blocks=1.0(2) file_load_blocks=0.0(0) stt_load_blocks=0.0(0) mem_load_blocks=1.0(2) sma_load_blocks=0.0(0) composed_blocks=1.0(2)
+*************************** 17.row ***************************
 QUERY_PLAN:                    
+*************************** 18.row ***************************
+QUERY_PLAN:                check_rows=3.0(4)    
+*************************** 19.row ***************************
+QUERY_PLAN:             Block Handoff: handoff=copy:0.0(0)
+*************************** 20.row ***************************
+QUERY_PLAN:       Block Handoff: handoff=copy:0
+*************************** 21.row ***************************
+QUERY_PLAN:    InitPlan 1
+*************************** 22.row ***************************
+QUERY_PLAN:       -> Table Scan on tbx ( rows=1 columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
+*************************** 23.row ***************************
+QUERY_PLAN:             Output: columns=1 width=4 limit=1
+*************************** 24.row ***************************
+QUERY_PLAN:             Time Range: [-9223372036854775808, 9223372036854775807]
 *************************** 25.row ***************************
-QUERY_PLAN:                check_rows=1
 *************************** 26.row ***************************
-QUERY_PLAN: 
+QUERY_PLAN:             I/O cost: total_blocks=1 file_load_blocks=0 stt_load_blocks=0 mem_load_blocks=1 sma_load_blocks=0 composed_blocks=1
 *************************** 27.row ***************************
+QUERY_PLAN:                    
+*************************** 28.row ***************************
+QUERY_PLAN:                check_rows=1
+*************************** 29.row ***************************
+QUERY_PLAN:             Block Handoff: handoff=copy:0
+*************************** 30.row ***************************
+QUERY_PLAN: 
+*************************** 31.row ***************************
 QUERY_PLAN: 
 
 taos> explain select avg(f1), 1 < all (select 0 from st1) from st1 group by f1 having 1 < all (select 0 from st1)\G;
@@ -2465,7 +2561,7 @@ QUERY_PLAN:    InitPlan 1
 *************************** 7.row ***************************
 QUERY_PLAN:       -> Aggregate (functions=2 width=9 input_order=unknown)
 *************************** 8.row ***************************
-QUERY_PLAN:          -> Data Exchange 2:1 (width=16)
+QUERY_PLAN:          -> Data Exchange 2:1 (width=8)
 *************************** 9.row ***************************
 QUERY_PLAN:             -> Projection (columns=1 width=8 input_order=asc)
 *************************** 10.row ***************************
@@ -2487,7 +2583,7 @@ QUERY_PLAN:    InitPlan 1
 *************************** 7.row ***************************
 QUERY_PLAN:       -> Aggregate (functions=2 width=9 input_order=unknown)
 *************************** 8.row ***************************
-QUERY_PLAN:          -> Data Exchange 2:1 (width=16)
+QUERY_PLAN:          -> Data Exchange 2:1 (width=8)
 *************************** 9.row ***************************
 QUERY_PLAN:             -> Projection (columns=1 width=8 input_order=asc)
 *************************** 10.row ***************************
@@ -2579,9 +2675,9 @@ QUERY_PLAN:             Output: columns=2 width=9 blocking=1
 *************************** 20.row ***************************
 QUERY_PLAN:             Merge ResBlocks: True
 *************************** 21.row ***************************
-QUERY_PLAN:          -> Data Exchange 2:1 (width=16)
+QUERY_PLAN:          -> Data Exchange 2:1 (width=8)
 *************************** 22.row ***************************
-QUERY_PLAN:                Output: columns=2 width=16
+QUERY_PLAN:                Output: columns=1 width=8
 *************************** 23.row ***************************
 QUERY_PLAN:             -> Projection (columns=1 width=8 input_order=asc)
 *************************** 24.row ***************************
@@ -2639,9 +2735,9 @@ QUERY_PLAN:             Output: columns=2 width=9 blocking=1
 *************************** 20.row ***************************
 QUERY_PLAN:             Merge ResBlocks: True
 *************************** 21.row ***************************
-QUERY_PLAN:          -> Data Exchange 2:1 (width=16)
+QUERY_PLAN:          -> Data Exchange 2:1 (width=8)
 *************************** 22.row ***************************
-QUERY_PLAN:                Output: columns=2 width=16
+QUERY_PLAN:                Output: columns=1 width=8
 *************************** 23.row ***************************
 QUERY_PLAN:             -> Projection (columns=1 width=8 input_order=asc)
 *************************** 24.row ***************************
@@ -2769,7 +2865,7 @@ QUERY_PLAN:    InitPlan 1
 *************************** 18.row ***************************
 QUERY_PLAN:       -> Table Scan on tbx (columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
 *************************** 19.row ***************************
-QUERY_PLAN:             Output: columns=1 width=4
+QUERY_PLAN:             Output: columns=1 width=4 limit=1
 *************************** 20.row ***************************
 QUERY_PLAN:             Time Range: [-9223372036854775808, 9223372036854775807]
 
@@ -2777,104 +2873,174 @@ taos> explain analyze select avg(f1), 1 < all (select 0 from st1) from st1 group
 *************************** 1.row ***************************
 QUERY_PLAN: -> Projection ( rows=0 columns=2 width=9 input_order=unknown)
 *************************** 2.row ***************************
-QUERY_PLAN:    -> GroupAggregate ( rows=0 functions=1 width=12 groups=1 input_order=asc)
+QUERY_PLAN:       Block Handoff: handoff=copy:0
 *************************** 3.row ***************************
-QUERY_PLAN:       -> Data Exchange 2:1 ( rows=0 width=62)
+QUERY_PLAN:    -> GroupAggregate ( rows=0 functions=1 width=12 groups=1 input_order=asc)
 *************************** 4.row ***************************
-QUERY_PLAN:          -> GroupAggregate ( rows=0.0(0) functions=1 width=62 groups=1 input_order=asc)
+QUERY_PLAN:          Block Handoff: handoff=copy:0
 *************************** 5.row ***************************
-QUERY_PLAN:             -> Table Scan on st1 ( rows=0.0(0) columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
+QUERY_PLAN:       -> Data Exchange 2:1 ( rows=0 width=62)
 *************************** 6.row ***************************
-QUERY_PLAN:    InitPlan 1
+QUERY_PLAN:          -> GroupAggregate ( rows=0.0(0) functions=1 width=62 groups=1 input_order=asc)
 *************************** 7.row ***************************
-QUERY_PLAN:       -> Aggregate ( rows=1 functions=2 width=9 input_order=unknown)
+QUERY_PLAN:                Block Handoff: handoff=copy:0.0(0)
 *************************** 8.row ***************************
-QUERY_PLAN:          -> Data Exchange 2:1 ( rows=6 width=16)
+QUERY_PLAN:             -> Table Scan on st1 ( rows=0.0(0) columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
 *************************** 9.row ***************************
-QUERY_PLAN:             -> Projection ( rows=3.0(4) columns=1 width=8 input_order=asc)
+QUERY_PLAN:                   Block Handoff: handoff=copy:0.0(0)
 *************************** 10.row ***************************
-QUERY_PLAN:                -> Table Scan on st1 ( rows=3.0(4) columns=1 width=8 order=[asc|1 desc|0] mode=ts_order data_load=data)
+QUERY_PLAN:             Block Handoff: handoff=copy:0
 *************************** 11.row ***************************
-QUERY_PLAN: 
+QUERY_PLAN:    InitPlan 1
 *************************** 12.row ***************************
+QUERY_PLAN:       -> Aggregate ( rows=1 functions=2 width=9 input_order=unknown)
+*************************** 13.row ***************************
+QUERY_PLAN:             Block Handoff: handoff=copy:0
+*************************** 14.row ***************************
+QUERY_PLAN:          -> Data Exchange 2:1 ( rows=6 width=8)
+*************************** 15.row ***************************
+QUERY_PLAN:             -> Projection ( rows=3.0(4) columns=1 width=8 input_order=asc)
+*************************** 16.row ***************************
+QUERY_PLAN:                   Block Handoff: handoff=copy:0.0(0)
+*************************** 17.row ***************************
+QUERY_PLAN:                -> Table Scan on st1 ( rows=3.0(4) columns=1 width=8 order=[asc|1 desc|0] mode=ts_order data_load=data)
+*************************** 18.row ***************************
+QUERY_PLAN:                      Block Handoff: handoff=copy:0.0(0)
+*************************** 19.row ***************************
+QUERY_PLAN:                Block Handoff: handoff=copy:0
+*************************** 20.row ***************************
+QUERY_PLAN: 
+*************************** 21.row ***************************
 QUERY_PLAN: 
 
 taos> explain analyze select avg(f1), 1 > all (select 0 from st1) from st1 group by f1 having 1 > all (select 0 from st1)\G;
 *************************** 1.row ***************************
 QUERY_PLAN: -> Projection ( rows=6 columns=2 width=9 input_order=unknown)
 *************************** 2.row ***************************
-QUERY_PLAN:    -> GroupAggregate ( rows=6 functions=1 width=12 groups=1 input_order=asc)
+QUERY_PLAN:       Block Handoff: handoff=copy:0
 *************************** 3.row ***************************
-QUERY_PLAN:       -> Data Exchange 2:1 ( rows=6 width=62)
+QUERY_PLAN:    -> GroupAggregate ( rows=6 functions=1 width=12 groups=1 input_order=asc)
 *************************** 4.row ***************************
-QUERY_PLAN:          -> GroupAggregate ( rows=3.0(4) functions=1 width=62 groups=1 input_order=asc)
+QUERY_PLAN:          Block Handoff: handoff=copy:0
 *************************** 5.row ***************************
-QUERY_PLAN:             -> Table Scan on st1 ( rows=3.0(4) columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
+QUERY_PLAN:       -> Data Exchange 2:1 ( rows=6 width=62)
 *************************** 6.row ***************************
-QUERY_PLAN:    InitPlan 1
+QUERY_PLAN:          -> GroupAggregate ( rows=3.0(4) functions=1 width=62 groups=1 input_order=asc)
 *************************** 7.row ***************************
-QUERY_PLAN:       -> Aggregate ( rows=1 functions=2 width=9 input_order=unknown)
+QUERY_PLAN:                Block Handoff: handoff=copy:0.0(0)
 *************************** 8.row ***************************
-QUERY_PLAN:          -> Data Exchange 2:1 ( rows=6 width=16)
+QUERY_PLAN:             -> Table Scan on st1 ( rows=3.0(4) columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
 *************************** 9.row ***************************
-QUERY_PLAN:             -> Projection ( rows=3.0(4) columns=1 width=8 input_order=asc)
+QUERY_PLAN:                   Block Handoff: handoff=copy:0.0(0)
 *************************** 10.row ***************************
-QUERY_PLAN:                -> Table Scan on st1 ( rows=3.0(4) columns=1 width=8 order=[asc|1 desc|0] mode=ts_order data_load=data)
+QUERY_PLAN:             Block Handoff: handoff=copy:0
 *************************** 11.row ***************************
-QUERY_PLAN: 
+QUERY_PLAN:    InitPlan 1
 *************************** 12.row ***************************
+QUERY_PLAN:       -> Aggregate ( rows=1 functions=2 width=9 input_order=unknown)
+*************************** 13.row ***************************
+QUERY_PLAN:             Block Handoff: handoff=copy:0
+*************************** 14.row ***************************
+QUERY_PLAN:          -> Data Exchange 2:1 ( rows=6 width=8)
+*************************** 15.row ***************************
+QUERY_PLAN:             -> Projection ( rows=3.0(4) columns=1 width=8 input_order=asc)
+*************************** 16.row ***************************
+QUERY_PLAN:                   Block Handoff: handoff=copy:0.0(0)
+*************************** 17.row ***************************
+QUERY_PLAN:                -> Table Scan on st1 ( rows=3.0(4) columns=1 width=8 order=[asc|1 desc|0] mode=ts_order data_load=data)
+*************************** 18.row ***************************
+QUERY_PLAN:                      Block Handoff: handoff=copy:0.0(0)
+*************************** 19.row ***************************
+QUERY_PLAN:                Block Handoff: handoff=copy:0
+*************************** 20.row ***************************
+QUERY_PLAN: 
+*************************** 21.row ***************************
 QUERY_PLAN: 
 
 taos> explain analyze select avg(f1), NULL = any (select 2 from st1) from st1 group by f1 having NULL = any (select 2 from st1)\G;
 *************************** 1.row ***************************
 QUERY_PLAN: -> Projection ( rows=0 columns=2 width=9 input_order=unknown)
 *************************** 2.row ***************************
-QUERY_PLAN:    -> GroupAggregate ( rows=0 functions=1 width=12 groups=1 input_order=asc)
+QUERY_PLAN:       Block Handoff: handoff=copy:0
 *************************** 3.row ***************************
-QUERY_PLAN:       -> Data Exchange 2:1 ( rows=0 width=62)
+QUERY_PLAN:    -> GroupAggregate ( rows=0 functions=1 width=12 groups=1 input_order=asc)
 *************************** 4.row ***************************
-QUERY_PLAN:          -> GroupAggregate ( rows=0.0(0) functions=1 width=62 groups=1 input_order=asc)
+QUERY_PLAN:          Block Handoff: handoff=copy:0
 *************************** 5.row ***************************
-QUERY_PLAN:             -> Table Scan on st1 ( rows=0.0(0) columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
+QUERY_PLAN:       -> Data Exchange 2:1 ( rows=0 width=62)
 *************************** 6.row ***************************
-QUERY_PLAN:    InitPlan 2
+QUERY_PLAN:          -> GroupAggregate ( rows=0.0(0) functions=1 width=62 groups=1 input_order=asc)
 *************************** 7.row ***************************
-QUERY_PLAN:       -> Data Exchange 2:1 ( rows=6 width=8)
+QUERY_PLAN:                Block Handoff: handoff=copy:0.0(0)
 *************************** 8.row ***************************
-QUERY_PLAN:          -> Projection ( rows=3.0(4) columns=1 width=8 input_order=asc)
+QUERY_PLAN:             -> Table Scan on st1 ( rows=0.0(0) columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
 *************************** 9.row ***************************
-QUERY_PLAN:             -> Table Scan on st1 ( rows=3.0(4) columns=1 width=8 order=[asc|1 desc|0] mode=ts_order data_load=data)
+QUERY_PLAN:                   Block Handoff: handoff=copy:0.0(0)
 *************************** 10.row ***************************
-QUERY_PLAN:    InitPlan 1
+QUERY_PLAN:             Block Handoff: handoff=copy:0
 *************************** 11.row ***************************
-QUERY_PLAN:       -> Data Exchange 2:1 ( rows=6 width=8)
+QUERY_PLAN:    InitPlan 2
 *************************** 12.row ***************************
-QUERY_PLAN:          -> Projection ( rows=3.0(4) columns=1 width=8 input_order=asc)
+QUERY_PLAN:       -> Data Exchange 2:1 ( rows=6 width=8)
 *************************** 13.row ***************************
-QUERY_PLAN:             -> Table Scan on st1 ( rows=3.0(4) columns=1 width=8 order=[asc|1 desc|0] mode=ts_order data_load=data)
+QUERY_PLAN:          -> Projection ( rows=3.0(4) columns=1 width=8 input_order=asc)
 *************************** 14.row ***************************
-QUERY_PLAN: 
+QUERY_PLAN:                Block Handoff: handoff=copy:0.0(0)
 *************************** 15.row ***************************
+QUERY_PLAN:             -> Table Scan on st1 ( rows=3.0(4) columns=1 width=8 order=[asc|1 desc|0] mode=ts_order data_load=data)
+*************************** 16.row ***************************
+QUERY_PLAN:                   Block Handoff: handoff=copy:0.0(0)
+*************************** 17.row ***************************
+QUERY_PLAN:             Block Handoff: handoff=copy:0
+*************************** 18.row ***************************
+QUERY_PLAN:    InitPlan 1
+*************************** 19.row ***************************
+QUERY_PLAN:       -> Data Exchange 2:1 ( rows=6 width=8)
+*************************** 20.row ***************************
+QUERY_PLAN:          -> Projection ( rows=3.0(4) columns=1 width=8 input_order=asc)
+*************************** 21.row ***************************
+QUERY_PLAN:                Block Handoff: handoff=copy:0.0(0)
+*************************** 22.row ***************************
+QUERY_PLAN:             -> Table Scan on st1 ( rows=3.0(4) columns=1 width=8 order=[asc|1 desc|0] mode=ts_order data_load=data)
+*************************** 23.row ***************************
+QUERY_PLAN:                   Block Handoff: handoff=copy:0.0(0)
+*************************** 24.row ***************************
+QUERY_PLAN:             Block Handoff: handoff=copy:0
+*************************** 25.row ***************************
+QUERY_PLAN: 
+*************************** 26.row ***************************
 QUERY_PLAN: 
 
 taos> explain analyze select avg(f1), exists (select f1 from db2.tbx) from st1 group by f1 having exists (select f1 from db2.tbx)\G;
 *************************** 1.row ***************************
 QUERY_PLAN: -> Projection ( rows=6 columns=2 width=9 input_order=unknown)
 *************************** 2.row ***************************
-QUERY_PLAN:    -> GroupAggregate ( rows=6 functions=1 width=12 groups=1 input_order=asc)
+QUERY_PLAN:       Block Handoff: handoff=copy:0
 *************************** 3.row ***************************
-QUERY_PLAN:       -> Data Exchange 2:1 ( rows=6 width=62)
+QUERY_PLAN:    -> GroupAggregate ( rows=6 functions=1 width=12 groups=1 input_order=asc)
 *************************** 4.row ***************************
-QUERY_PLAN:          -> GroupAggregate ( rows=3.0(4) functions=1 width=62 groups=1 input_order=asc)
+QUERY_PLAN:          Block Handoff: handoff=copy:0
 *************************** 5.row ***************************
-QUERY_PLAN:             -> Table Scan on st1 ( rows=3.0(4) columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
+QUERY_PLAN:       -> Data Exchange 2:1 ( rows=6 width=62)
 *************************** 6.row ***************************
-QUERY_PLAN:    InitPlan 1
+QUERY_PLAN:          -> GroupAggregate ( rows=3.0(4) functions=1 width=62 groups=1 input_order=asc)
 *************************** 7.row ***************************
-QUERY_PLAN:       -> Table Scan on tbx ( rows=1 columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
+QUERY_PLAN:                Block Handoff: handoff=copy:0.0(0)
 *************************** 8.row ***************************
-QUERY_PLAN: 
+QUERY_PLAN:             -> Table Scan on st1 ( rows=3.0(4) columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
 *************************** 9.row ***************************
+QUERY_PLAN:                   Block Handoff: handoff=copy:0.0(0)
+*************************** 10.row ***************************
+QUERY_PLAN:             Block Handoff: handoff=copy:0
+*************************** 11.row ***************************
+QUERY_PLAN:    InitPlan 1
+*************************** 12.row ***************************
+QUERY_PLAN:       -> Table Scan on tbx ( rows=1 columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
+*************************** 13.row ***************************
+QUERY_PLAN:             Block Handoff: handoff=copy:0
+*************************** 14.row ***************************
+QUERY_PLAN: 
+*************************** 15.row ***************************
 QUERY_PLAN: 
 
 taos> explain analyze verbose true select avg(f1), 1 < all (select 0 from st1) from st1 group by f1 having 1 < all (select 0 from st1)\G;
@@ -2888,82 +3054,100 @@ QUERY_PLAN:       Output: Ignore Group Id: true
 QUERY_PLAN:       Merge ResBlocks: True
 *************************** 5.row ***************************
 *************************** 6.row ***************************
-QUERY_PLAN:    -> GroupAggregate ( rows=0 functions=1 width=12 groups=1 input_order=asc)
+QUERY_PLAN:       Block Handoff: handoff=copy:0
 *************************** 7.row ***************************
-QUERY_PLAN:          Output: columns=1 width=8 blocking=1
+QUERY_PLAN:    -> GroupAggregate ( rows=0 functions=1 width=12 groups=1 input_order=asc)
 *************************** 8.row ***************************
-QUERY_PLAN:          Merge ResBlocks: True
+QUERY_PLAN:          Output: columns=1 width=8 blocking=1
 *************************** 9.row ***************************
+QUERY_PLAN:          Merge ResBlocks: True
 *************************** 10.row ***************************
-QUERY_PLAN:       -> Data Exchange 2:1 ( rows=0 width=62)
 *************************** 11.row ***************************
-QUERY_PLAN:             Output: columns=2 width=62
+QUERY_PLAN:          Block Handoff: handoff=copy:0
 *************************** 12.row ***************************
-QUERY_PLAN:             Network: mode=concurrent  fetch_rows=0.0(0) 
+QUERY_PLAN:       -> Data Exchange 2:1 ( rows=0 width=62)
 *************************** 13.row ***************************
+QUERY_PLAN:             Output: columns=2 width=62
 *************************** 14.row ***************************
-QUERY_PLAN:          -> GroupAggregate ( rows=0.0(0) functions=1 width=62 groups=1 input_order=asc)
+QUERY_PLAN:             Network: mode=concurrent  fetch_rows=0.0(0) 
 *************************** 15.row ***************************
-QUERY_PLAN:                Output: columns=2 width=62 blocking=1
 *************************** 16.row ***************************
-QUERY_PLAN:                Merge ResBlocks: False
+QUERY_PLAN:          -> GroupAggregate ( rows=0.0(0) functions=1 width=62 groups=1 input_order=asc)
 *************************** 17.row ***************************
+QUERY_PLAN:                Output: columns=2 width=62 blocking=1
 *************************** 18.row ***************************
-QUERY_PLAN:             -> Table Scan on st1 ( rows=0.0(0) columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
+QUERY_PLAN:                Merge ResBlocks: False
 *************************** 19.row ***************************
-QUERY_PLAN:                   Output: columns=2 width=12
 *************************** 20.row ***************************
-QUERY_PLAN:                   Time Range: [-9223372036854775808, 9223372036854775807]
+QUERY_PLAN:                Block Handoff: handoff=copy:0.0(0)
 *************************** 21.row ***************************
-QUERY_PLAN:                   Filter: conditions=(1 < $(InitPlan 1)) efficiency=100.0%
+QUERY_PLAN:             -> Table Scan on st1 ( rows=0.0(0) columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
 *************************** 22.row ***************************
+QUERY_PLAN:                   Output: columns=2 width=12
 *************************** 23.row ***************************
-QUERY_PLAN:                   I/O cost: total_blocks=1.5(2) file_load_blocks=0.0(0) stt_load_blocks=0.0(0) mem_load_blocks=1.5(2) sma_load_blocks=0.0(0) composed_blocks=1.5(2)
+QUERY_PLAN:                   Time Range: [-9223372036854775808, 9223372036854775807]
 *************************** 24.row ***************************
-QUERY_PLAN:                          
+QUERY_PLAN:                   Filter: conditions=(1 < $(InitPlan 1)) efficiency=100.0%
 *************************** 25.row ***************************
-QUERY_PLAN:                      check_rows=3.0(4)    
 *************************** 26.row ***************************
-QUERY_PLAN:    InitPlan 1
+QUERY_PLAN:                   I/O cost: total_blocks=1.0(2) file_load_blocks=0.0(0) stt_load_blocks=0.0(0) mem_load_blocks=1.0(2) sma_load_blocks=0.0(0) composed_blocks=1.0(2)
 *************************** 27.row ***************************
-QUERY_PLAN:       -> Aggregate ( rows=1 functions=2 width=9 input_order=unknown)
+QUERY_PLAN:                          
 *************************** 28.row ***************************
-QUERY_PLAN:             Output: columns=2 width=9 blocking=1
+QUERY_PLAN:                      check_rows=3.0(4)    
 *************************** 29.row ***************************
-QUERY_PLAN:             Merge ResBlocks: True
+QUERY_PLAN:                   Block Handoff: handoff=copy:0.0(0)
 *************************** 30.row ***************************
+QUERY_PLAN:             Block Handoff: handoff=copy:0
 *************************** 31.row ***************************
-QUERY_PLAN:          -> Data Exchange 2:1 ( rows=6 width=16)
+QUERY_PLAN:    InitPlan 1
 *************************** 32.row ***************************
-QUERY_PLAN:                Output: columns=2 width=16
+QUERY_PLAN:       -> Aggregate ( rows=1 functions=2 width=9 input_order=unknown)
 *************************** 33.row ***************************
-QUERY_PLAN:                Network: mode=concurrent  fetch_rows=3.0(4) 
+QUERY_PLAN:             Output: columns=2 width=9 blocking=1
 *************************** 34.row ***************************
+QUERY_PLAN:             Merge ResBlocks: True
 *************************** 35.row ***************************
-QUERY_PLAN:             -> Projection ( rows=3.0(4) columns=1 width=8 input_order=asc)
 *************************** 36.row ***************************
-QUERY_PLAN:                   Output: columns=1 width=8
+QUERY_PLAN:             Block Handoff: handoff=copy:0
 *************************** 37.row ***************************
-QUERY_PLAN:                   Output: Ignore Group Id: true
+QUERY_PLAN:          -> Data Exchange 2:1 ( rows=6 width=8)
 *************************** 38.row ***************************
-QUERY_PLAN:                   Merge ResBlocks: False
+QUERY_PLAN:                Output: columns=1 width=8
 *************************** 39.row ***************************
+QUERY_PLAN:                Network: mode=concurrent  fetch_rows=3.0(4) 
 *************************** 40.row ***************************
-QUERY_PLAN:                -> Table Scan on st1 ( rows=3.0(4) columns=1 width=8 order=[asc|1 desc|0] mode=ts_order data_load=data)
 *************************** 41.row ***************************
-QUERY_PLAN:                      Output: columns=1 width=8
+QUERY_PLAN:             -> Projection ( rows=3.0(4) columns=1 width=8 input_order=asc)
 *************************** 42.row ***************************
-QUERY_PLAN:                      Time Range: [-9223372036854775808, 9223372036854775807]
+QUERY_PLAN:                   Output: columns=1 width=8
 *************************** 43.row ***************************
+QUERY_PLAN:                   Output: Ignore Group Id: true
 *************************** 44.row ***************************
-QUERY_PLAN:                      I/O cost: total_blocks=1.5(2) file_load_blocks=0.0(0) stt_load_blocks=0.0(0) mem_load_blocks=1.5(2) sma_load_blocks=0.0(0) composed_blocks=1.5(2)
+QUERY_PLAN:                   Merge ResBlocks: False
 *************************** 45.row ***************************
-QUERY_PLAN:                             
 *************************** 46.row ***************************
-QUERY_PLAN:                         check_rows=3.0(4)    
+QUERY_PLAN:                   Block Handoff: handoff=copy:0.0(0)
 *************************** 47.row ***************************
-QUERY_PLAN: 
+QUERY_PLAN:                -> Table Scan on st1 ( rows=3.0(4) columns=1 width=8 order=[asc|1 desc|0] mode=ts_order data_load=data)
 *************************** 48.row ***************************
+QUERY_PLAN:                      Output: columns=1 width=8
+*************************** 49.row ***************************
+QUERY_PLAN:                      Time Range: [-9223372036854775808, 9223372036854775807]
+*************************** 50.row ***************************
+*************************** 51.row ***************************
+QUERY_PLAN:                      I/O cost: total_blocks=1.0(2) file_load_blocks=0.0(0) stt_load_blocks=0.0(0) mem_load_blocks=1.0(2) sma_load_blocks=0.0(0) composed_blocks=1.0(2)
+*************************** 52.row ***************************
+QUERY_PLAN:                             
+*************************** 53.row ***************************
+QUERY_PLAN:                         check_rows=3.0(4)    
+*************************** 54.row ***************************
+QUERY_PLAN:                      Block Handoff: handoff=copy:0.0(0)
+*************************** 55.row ***************************
+QUERY_PLAN:                Block Handoff: handoff=copy:0
+*************************** 56.row ***************************
+QUERY_PLAN: 
+*************************** 57.row ***************************
 QUERY_PLAN: 
 
 taos> explain analyze verbose true select avg(f1), 1 > all (select 0 from st1) from st1 group by f1 having 1 > all (select 0 from st1)\G;
@@ -2977,82 +3161,100 @@ QUERY_PLAN:       Output: Ignore Group Id: true
 QUERY_PLAN:       Merge ResBlocks: True
 *************************** 5.row ***************************
 *************************** 6.row ***************************
-QUERY_PLAN:    -> GroupAggregate ( rows=6 functions=1 width=12 groups=1 input_order=asc)
+QUERY_PLAN:       Block Handoff: handoff=copy:0
 *************************** 7.row ***************************
-QUERY_PLAN:          Output: columns=1 width=8 blocking=1
+QUERY_PLAN:    -> GroupAggregate ( rows=6 functions=1 width=12 groups=1 input_order=asc)
 *************************** 8.row ***************************
-QUERY_PLAN:          Merge ResBlocks: True
+QUERY_PLAN:          Output: columns=1 width=8 blocking=1
 *************************** 9.row ***************************
+QUERY_PLAN:          Merge ResBlocks: True
 *************************** 10.row ***************************
-QUERY_PLAN:       -> Data Exchange 2:1 ( rows=6 width=62)
 *************************** 11.row ***************************
-QUERY_PLAN:             Output: columns=2 width=62
+QUERY_PLAN:          Block Handoff: handoff=copy:0
 *************************** 12.row ***************************
-QUERY_PLAN:             Network: mode=concurrent  fetch_rows=3.0(4) 
+QUERY_PLAN:       -> Data Exchange 2:1 ( rows=6 width=62)
 *************************** 13.row ***************************
+QUERY_PLAN:             Output: columns=2 width=62
 *************************** 14.row ***************************
-QUERY_PLAN:          -> GroupAggregate ( rows=3.0(4) functions=1 width=62 groups=1 input_order=asc)
+QUERY_PLAN:             Network: mode=concurrent  fetch_rows=3.0(4) 
 *************************** 15.row ***************************
-QUERY_PLAN:                Output: columns=2 width=62 blocking=1
 *************************** 16.row ***************************
-QUERY_PLAN:                Merge ResBlocks: False
+QUERY_PLAN:          -> GroupAggregate ( rows=3.0(4) functions=1 width=62 groups=1 input_order=asc)
 *************************** 17.row ***************************
+QUERY_PLAN:                Output: columns=2 width=62 blocking=1
 *************************** 18.row ***************************
-QUERY_PLAN:             -> Table Scan on st1 ( rows=3.0(4) columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
+QUERY_PLAN:                Merge ResBlocks: False
 *************************** 19.row ***************************
-QUERY_PLAN:                   Output: columns=2 width=12
 *************************** 20.row ***************************
-QUERY_PLAN:                   Time Range: [-9223372036854775808, 9223372036854775807]
+QUERY_PLAN:                Block Handoff: handoff=copy:0.0(0)
 *************************** 21.row ***************************
-QUERY_PLAN:                   Filter: conditions=(1 > $(InitPlan 1)) efficiency=100.0%
+QUERY_PLAN:             -> Table Scan on st1 ( rows=3.0(4) columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
 *************************** 22.row ***************************
+QUERY_PLAN:                   Output: columns=2 width=12
 *************************** 23.row ***************************
-QUERY_PLAN:                   I/O cost: total_blocks=1.5(2) file_load_blocks=0.0(0) stt_load_blocks=0.0(0) mem_load_blocks=1.5(2) sma_load_blocks=0.0(0) composed_blocks=1.5(2)
+QUERY_PLAN:                   Time Range: [-9223372036854775808, 9223372036854775807]
 *************************** 24.row ***************************
-QUERY_PLAN:                          
+QUERY_PLAN:                   Filter: conditions=(1 > $(InitPlan 1)) efficiency=100.0%
 *************************** 25.row ***************************
-QUERY_PLAN:                      check_rows=3.0(4)    
 *************************** 26.row ***************************
-QUERY_PLAN:    InitPlan 1
+QUERY_PLAN:                   I/O cost: total_blocks=1.0(2) file_load_blocks=0.0(0) stt_load_blocks=0.0(0) mem_load_blocks=1.0(2) sma_load_blocks=0.0(0) composed_blocks=1.0(2)
 *************************** 27.row ***************************
-QUERY_PLAN:       -> Aggregate ( rows=1 functions=2 width=9 input_order=unknown)
+QUERY_PLAN:                          
 *************************** 28.row ***************************
-QUERY_PLAN:             Output: columns=2 width=9 blocking=1
+QUERY_PLAN:                      check_rows=3.0(4)    
 *************************** 29.row ***************************
-QUERY_PLAN:             Merge ResBlocks: True
+QUERY_PLAN:                   Block Handoff: handoff=copy:0.0(0)
 *************************** 30.row ***************************
+QUERY_PLAN:             Block Handoff: handoff=copy:0
 *************************** 31.row ***************************
-QUERY_PLAN:          -> Data Exchange 2:1 ( rows=6 width=16)
+QUERY_PLAN:    InitPlan 1
 *************************** 32.row ***************************
-QUERY_PLAN:                Output: columns=2 width=16
+QUERY_PLAN:       -> Aggregate ( rows=1 functions=2 width=9 input_order=unknown)
 *************************** 33.row ***************************
-QUERY_PLAN:                Network: mode=concurrent  fetch_rows=3.0(4) 
+QUERY_PLAN:             Output: columns=2 width=9 blocking=1
 *************************** 34.row ***************************
+QUERY_PLAN:             Merge ResBlocks: True
 *************************** 35.row ***************************
-QUERY_PLAN:             -> Projection ( rows=3.0(4) columns=1 width=8 input_order=asc)
 *************************** 36.row ***************************
-QUERY_PLAN:                   Output: columns=1 width=8
+QUERY_PLAN:             Block Handoff: handoff=copy:0
 *************************** 37.row ***************************
-QUERY_PLAN:                   Output: Ignore Group Id: true
+QUERY_PLAN:          -> Data Exchange 2:1 ( rows=6 width=8)
 *************************** 38.row ***************************
-QUERY_PLAN:                   Merge ResBlocks: False
+QUERY_PLAN:                Output: columns=1 width=8
 *************************** 39.row ***************************
+QUERY_PLAN:                Network: mode=concurrent  fetch_rows=3.0(4) 
 *************************** 40.row ***************************
-QUERY_PLAN:                -> Table Scan on st1 ( rows=3.0(4) columns=1 width=8 order=[asc|1 desc|0] mode=ts_order data_load=data)
 *************************** 41.row ***************************
-QUERY_PLAN:                      Output: columns=1 width=8
+QUERY_PLAN:             -> Projection ( rows=3.0(4) columns=1 width=8 input_order=asc)
 *************************** 42.row ***************************
-QUERY_PLAN:                      Time Range: [-9223372036854775808, 9223372036854775807]
+QUERY_PLAN:                   Output: columns=1 width=8
 *************************** 43.row ***************************
+QUERY_PLAN:                   Output: Ignore Group Id: true
 *************************** 44.row ***************************
-QUERY_PLAN:                      I/O cost: total_blocks=1.5(2) file_load_blocks=0.0(0) stt_load_blocks=0.0(0) mem_load_blocks=1.5(2) sma_load_blocks=0.0(0) composed_blocks=1.5(2)
+QUERY_PLAN:                   Merge ResBlocks: False
 *************************** 45.row ***************************
-QUERY_PLAN:                             
 *************************** 46.row ***************************
-QUERY_PLAN:                         check_rows=3.0(4)    
+QUERY_PLAN:                   Block Handoff: handoff=copy:0.0(0)
 *************************** 47.row ***************************
-QUERY_PLAN: 
+QUERY_PLAN:                -> Table Scan on st1 ( rows=3.0(4) columns=1 width=8 order=[asc|1 desc|0] mode=ts_order data_load=data)
 *************************** 48.row ***************************
+QUERY_PLAN:                      Output: columns=1 width=8
+*************************** 49.row ***************************
+QUERY_PLAN:                      Time Range: [-9223372036854775808, 9223372036854775807]
+*************************** 50.row ***************************
+*************************** 51.row ***************************
+QUERY_PLAN:                      I/O cost: total_blocks=1.0(2) file_load_blocks=0.0(0) stt_load_blocks=0.0(0) mem_load_blocks=1.0(2) sma_load_blocks=0.0(0) composed_blocks=1.0(2)
+*************************** 52.row ***************************
+QUERY_PLAN:                             
+*************************** 53.row ***************************
+QUERY_PLAN:                         check_rows=3.0(4)    
+*************************** 54.row ***************************
+QUERY_PLAN:                      Block Handoff: handoff=copy:0.0(0)
+*************************** 55.row ***************************
+QUERY_PLAN:                Block Handoff: handoff=copy:0
+*************************** 56.row ***************************
+QUERY_PLAN: 
+*************************** 57.row ***************************
 QUERY_PLAN: 
 
 taos> explain analyze verbose true select avg(f1), NULL = any (select 2 from st1) from st1 group by f1 having NULL = any (select 2 from st1)\G;
@@ -3066,106 +3268,128 @@ QUERY_PLAN:       Output: Ignore Group Id: true
 QUERY_PLAN:       Merge ResBlocks: True
 *************************** 5.row ***************************
 *************************** 6.row ***************************
-QUERY_PLAN:    -> GroupAggregate ( rows=0 functions=1 width=12 groups=1 input_order=asc)
+QUERY_PLAN:       Block Handoff: handoff=copy:0
 *************************** 7.row ***************************
-QUERY_PLAN:          Output: columns=1 width=8 blocking=1
+QUERY_PLAN:    -> GroupAggregate ( rows=0 functions=1 width=12 groups=1 input_order=asc)
 *************************** 8.row ***************************
-QUERY_PLAN:          Merge ResBlocks: True
+QUERY_PLAN:          Output: columns=1 width=8 blocking=1
 *************************** 9.row ***************************
+QUERY_PLAN:          Merge ResBlocks: True
 *************************** 10.row ***************************
-QUERY_PLAN:       -> Data Exchange 2:1 ( rows=0 width=62)
 *************************** 11.row ***************************
-QUERY_PLAN:             Output: columns=2 width=62
+QUERY_PLAN:          Block Handoff: handoff=copy:0
 *************************** 12.row ***************************
-QUERY_PLAN:             Network: mode=concurrent  fetch_rows=0.0(0) 
+QUERY_PLAN:       -> Data Exchange 2:1 ( rows=0 width=62)
 *************************** 13.row ***************************
+QUERY_PLAN:             Output: columns=2 width=62
 *************************** 14.row ***************************
-QUERY_PLAN:          -> GroupAggregate ( rows=0.0(0) functions=1 width=62 groups=1 input_order=asc)
+QUERY_PLAN:             Network: mode=concurrent  fetch_rows=0.0(0) 
 *************************** 15.row ***************************
-QUERY_PLAN:                Output: columns=2 width=62 blocking=1
 *************************** 16.row ***************************
-QUERY_PLAN:                Merge ResBlocks: False
+QUERY_PLAN:          -> GroupAggregate ( rows=0.0(0) functions=1 width=62 groups=1 input_order=asc)
 *************************** 17.row ***************************
+QUERY_PLAN:                Output: columns=2 width=62 blocking=1
 *************************** 18.row ***************************
-QUERY_PLAN:             -> Table Scan on st1 ( rows=0.0(0) columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
-*************************** 19.row ***************************
-QUERY_PLAN:                   Output: columns=2 width=12
-*************************** 20.row ***************************
-QUERY_PLAN:                   Time Range: [-9223372036854775808, 9223372036854775807]
-*************************** 21.row ***************************
-QUERY_PLAN:                   Filter: conditions=(NULL IN $(InitPlan 1)) efficiency=100.0%
-*************************** 22.row ***************************
-*************************** 23.row ***************************
-QUERY_PLAN:                   I/O cost: total_blocks=1.5(2) file_load_blocks=0.0(0) stt_load_blocks=0.0(0) mem_load_blocks=1.5(2) sma_load_blocks=0.0(0) composed_blocks=1.5(2)
-*************************** 24.row ***************************
-QUERY_PLAN:                          
-*************************** 25.row ***************************
-QUERY_PLAN:                      check_rows=3.0(4)    
-*************************** 26.row ***************************
-QUERY_PLAN:    InitPlan 2
-*************************** 27.row ***************************
-QUERY_PLAN:       -> Data Exchange 2:1 ( rows=6 width=8)
-*************************** 28.row ***************************
-QUERY_PLAN:             Output: columns=1 width=8
-*************************** 29.row ***************************
-QUERY_PLAN:             Network: mode=concurrent  fetch_rows=3.0(4) 
-*************************** 30.row ***************************
-*************************** 31.row ***************************
-QUERY_PLAN:          -> Projection ( rows=3.0(4) columns=1 width=8 input_order=asc)
-*************************** 32.row ***************************
-QUERY_PLAN:                Output: columns=1 width=8
-*************************** 33.row ***************************
-QUERY_PLAN:                Output: Ignore Group Id: true
-*************************** 34.row ***************************
 QUERY_PLAN:                Merge ResBlocks: False
+*************************** 19.row ***************************
+*************************** 20.row ***************************
+QUERY_PLAN:                Block Handoff: handoff=copy:0.0(0)
+*************************** 21.row ***************************
+QUERY_PLAN:             -> Table Scan on st1 ( rows=0.0(0) columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
+*************************** 22.row ***************************
+QUERY_PLAN:                   Output: columns=2 width=12
+*************************** 23.row ***************************
+QUERY_PLAN:                   Time Range: [-9223372036854775808, 9223372036854775807]
+*************************** 24.row ***************************
+QUERY_PLAN:                   Filter: conditions=(NULL IN $(InitPlan 1)) efficiency=100.0%
+*************************** 25.row ***************************
+*************************** 26.row ***************************
+QUERY_PLAN:                   I/O cost: total_blocks=1.0(2) file_load_blocks=0.0(0) stt_load_blocks=0.0(0) mem_load_blocks=1.0(2) sma_load_blocks=0.0(0) composed_blocks=1.0(2)
+*************************** 27.row ***************************
+QUERY_PLAN:                          
+*************************** 28.row ***************************
+QUERY_PLAN:                      check_rows=3.0(4)    
+*************************** 29.row ***************************
+QUERY_PLAN:                   Block Handoff: handoff=copy:0.0(0)
+*************************** 30.row ***************************
+QUERY_PLAN:             Block Handoff: handoff=copy:0
+*************************** 31.row ***************************
+QUERY_PLAN:    InitPlan 2
+*************************** 32.row ***************************
+QUERY_PLAN:       -> Data Exchange 2:1 ( rows=6 width=8)
+*************************** 33.row ***************************
+QUERY_PLAN:             Output: columns=1 width=8
+*************************** 34.row ***************************
+QUERY_PLAN:             Network: mode=concurrent  fetch_rows=3.0(4) 
 *************************** 35.row ***************************
 *************************** 36.row ***************************
-QUERY_PLAN:             -> Table Scan on st1 ( rows=3.0(4) columns=1 width=8 order=[asc|1 desc|0] mode=ts_order data_load=data)
-*************************** 37.row ***************************
-QUERY_PLAN:                   Output: columns=1 width=8
-*************************** 38.row ***************************
-QUERY_PLAN:                   Time Range: [-9223372036854775808, 9223372036854775807]
-*************************** 39.row ***************************
-*************************** 40.row ***************************
-QUERY_PLAN:                   I/O cost: total_blocks=1.5(2) file_load_blocks=0.0(0) stt_load_blocks=0.0(0) mem_load_blocks=1.5(2) sma_load_blocks=0.0(0) composed_blocks=1.5(2)
-*************************** 41.row ***************************
-QUERY_PLAN:                          
-*************************** 42.row ***************************
-QUERY_PLAN:                      check_rows=3.0(4)    
-*************************** 43.row ***************************
-QUERY_PLAN:    InitPlan 1
-*************************** 44.row ***************************
-QUERY_PLAN:       -> Data Exchange 2:1 ( rows=6 width=8)
-*************************** 45.row ***************************
-QUERY_PLAN:             Output: columns=1 width=8
-*************************** 46.row ***************************
-QUERY_PLAN:             Network: mode=concurrent  fetch_rows=3.0(4) 
-*************************** 47.row ***************************
-*************************** 48.row ***************************
 QUERY_PLAN:          -> Projection ( rows=3.0(4) columns=1 width=8 input_order=asc)
-*************************** 49.row ***************************
+*************************** 37.row ***************************
 QUERY_PLAN:                Output: columns=1 width=8
-*************************** 50.row ***************************
+*************************** 38.row ***************************
 QUERY_PLAN:                Output: Ignore Group Id: true
-*************************** 51.row ***************************
+*************************** 39.row ***************************
 QUERY_PLAN:                Merge ResBlocks: False
-*************************** 52.row ***************************
-*************************** 53.row ***************************
+*************************** 40.row ***************************
+*************************** 41.row ***************************
+QUERY_PLAN:                Block Handoff: handoff=copy:0.0(0)
+*************************** 42.row ***************************
 QUERY_PLAN:             -> Table Scan on st1 ( rows=3.0(4) columns=1 width=8 order=[asc|1 desc|0] mode=ts_order data_load=data)
-*************************** 54.row ***************************
+*************************** 43.row ***************************
 QUERY_PLAN:                   Output: columns=1 width=8
-*************************** 55.row ***************************
+*************************** 44.row ***************************
 QUERY_PLAN:                   Time Range: [-9223372036854775808, 9223372036854775807]
-*************************** 56.row ***************************
-*************************** 57.row ***************************
-QUERY_PLAN:                   I/O cost: total_blocks=1.5(2) file_load_blocks=0.0(0) stt_load_blocks=0.0(0) mem_load_blocks=1.5(2) sma_load_blocks=0.0(0) composed_blocks=1.5(2)
-*************************** 58.row ***************************
+*************************** 45.row ***************************
+*************************** 46.row ***************************
+QUERY_PLAN:                   I/O cost: total_blocks=1.0(2) file_load_blocks=0.0(0) stt_load_blocks=0.0(0) mem_load_blocks=1.0(2) sma_load_blocks=0.0(0) composed_blocks=1.0(2)
+*************************** 47.row ***************************
 QUERY_PLAN:                          
-*************************** 59.row ***************************
+*************************** 48.row ***************************
 QUERY_PLAN:                      check_rows=3.0(4)    
+*************************** 49.row ***************************
+QUERY_PLAN:                   Block Handoff: handoff=copy:0.0(0)
+*************************** 50.row ***************************
+QUERY_PLAN:             Block Handoff: handoff=copy:0
+*************************** 51.row ***************************
+QUERY_PLAN:    InitPlan 1
+*************************** 52.row ***************************
+QUERY_PLAN:       -> Data Exchange 2:1 ( rows=6 width=8)
+*************************** 53.row ***************************
+QUERY_PLAN:             Output: columns=1 width=8
+*************************** 54.row ***************************
+QUERY_PLAN:             Network: mode=concurrent  fetch_rows=3.0(4) 
+*************************** 55.row ***************************
+*************************** 56.row ***************************
+QUERY_PLAN:          -> Projection ( rows=3.0(4) columns=1 width=8 input_order=asc)
+*************************** 57.row ***************************
+QUERY_PLAN:                Output: columns=1 width=8
+*************************** 58.row ***************************
+QUERY_PLAN:                Output: Ignore Group Id: true
+*************************** 59.row ***************************
+QUERY_PLAN:                Merge ResBlocks: False
 *************************** 60.row ***************************
-QUERY_PLAN: 
 *************************** 61.row ***************************
+QUERY_PLAN:                Block Handoff: handoff=copy:0.0(0)
+*************************** 62.row ***************************
+QUERY_PLAN:             -> Table Scan on st1 ( rows=3.0(4) columns=1 width=8 order=[asc|1 desc|0] mode=ts_order data_load=data)
+*************************** 63.row ***************************
+QUERY_PLAN:                   Output: columns=1 width=8
+*************************** 64.row ***************************
+QUERY_PLAN:                   Time Range: [-9223372036854775808, 9223372036854775807]
+*************************** 65.row ***************************
+*************************** 66.row ***************************
+QUERY_PLAN:                   I/O cost: total_blocks=1.0(2) file_load_blocks=0.0(0) stt_load_blocks=0.0(0) mem_load_blocks=1.0(2) sma_load_blocks=0.0(0) composed_blocks=1.0(2)
+*************************** 67.row ***************************
+QUERY_PLAN:                          
+*************************** 68.row ***************************
+QUERY_PLAN:                      check_rows=3.0(4)    
+*************************** 69.row ***************************
+QUERY_PLAN:                   Block Handoff: handoff=copy:0.0(0)
+*************************** 70.row ***************************
+QUERY_PLAN:             Block Handoff: handoff=copy:0
+*************************** 71.row ***************************
+QUERY_PLAN: 
+*************************** 72.row ***************************
 QUERY_PLAN: 
 
 taos> explain analyze verbose true select avg(f1), exists (select f1 from db2.tbx) from st1 group by f1 having exists (select f1 from db2.tbx)\G;
@@ -3179,59 +3403,71 @@ QUERY_PLAN:       Output: Ignore Group Id: true
 QUERY_PLAN:       Merge ResBlocks: True
 *************************** 5.row ***************************
 *************************** 6.row ***************************
-QUERY_PLAN:    -> GroupAggregate ( rows=6 functions=1 width=12 groups=1 input_order=asc)
+QUERY_PLAN:       Block Handoff: handoff=copy:0
 *************************** 7.row ***************************
-QUERY_PLAN:          Output: columns=1 width=8 blocking=1
+QUERY_PLAN:    -> GroupAggregate ( rows=6 functions=1 width=12 groups=1 input_order=asc)
 *************************** 8.row ***************************
-QUERY_PLAN:          Merge ResBlocks: True
+QUERY_PLAN:          Output: columns=1 width=8 blocking=1
 *************************** 9.row ***************************
+QUERY_PLAN:          Merge ResBlocks: True
 *************************** 10.row ***************************
-QUERY_PLAN:       -> Data Exchange 2:1 ( rows=6 width=62)
 *************************** 11.row ***************************
-QUERY_PLAN:             Output: columns=2 width=62
+QUERY_PLAN:          Block Handoff: handoff=copy:0
 *************************** 12.row ***************************
-QUERY_PLAN:             Network: mode=concurrent  fetch_rows=3.0(4) 
+QUERY_PLAN:       -> Data Exchange 2:1 ( rows=6 width=62)
 *************************** 13.row ***************************
+QUERY_PLAN:             Output: columns=2 width=62
 *************************** 14.row ***************************
-QUERY_PLAN:          -> GroupAggregate ( rows=3.0(4) functions=1 width=62 groups=1 input_order=asc)
+QUERY_PLAN:             Network: mode=concurrent  fetch_rows=3.0(4) 
 *************************** 15.row ***************************
-QUERY_PLAN:                Output: columns=2 width=62 blocking=1
 *************************** 16.row ***************************
-QUERY_PLAN:                Merge ResBlocks: False
+QUERY_PLAN:          -> GroupAggregate ( rows=3.0(4) functions=1 width=62 groups=1 input_order=asc)
 *************************** 17.row ***************************
+QUERY_PLAN:                Output: columns=2 width=62 blocking=1
 *************************** 18.row ***************************
-QUERY_PLAN:             -> Table Scan on st1 ( rows=3.0(4) columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
+QUERY_PLAN:                Merge ResBlocks: False
 *************************** 19.row ***************************
-QUERY_PLAN:                   Output: columns=2 width=12
 *************************** 20.row ***************************
-QUERY_PLAN:                   Time Range: [-9223372036854775808, 9223372036854775807]
+QUERY_PLAN:                Block Handoff: handoff=copy:0.0(0)
 *************************** 21.row ***************************
-QUERY_PLAN:                   Filter: conditions=($(InitPlan 1) > 0) efficiency=100.0%
+QUERY_PLAN:             -> Table Scan on st1 ( rows=3.0(4) columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
 *************************** 22.row ***************************
+QUERY_PLAN:                   Output: columns=2 width=12
 *************************** 23.row ***************************
-QUERY_PLAN:                   I/O cost: total_blocks=1.5(2) file_load_blocks=0.0(0) stt_load_blocks=0.0(0) mem_load_blocks=1.5(2) sma_load_blocks=0.0(0) composed_blocks=1.5(2)
+QUERY_PLAN:                   Time Range: [-9223372036854775808, 9223372036854775807]
 *************************** 24.row ***************************
-QUERY_PLAN:                          
+QUERY_PLAN:                   Filter: conditions=($(InitPlan 1) > 0) efficiency=100.0%
 *************************** 25.row ***************************
-QUERY_PLAN:                      check_rows=3.0(4)    
 *************************** 26.row ***************************
-QUERY_PLAN:    InitPlan 1
+QUERY_PLAN:                   I/O cost: total_blocks=1.0(2) file_load_blocks=0.0(0) stt_load_blocks=0.0(0) mem_load_blocks=1.0(2) sma_load_blocks=0.0(0) composed_blocks=1.0(2)
 *************************** 27.row ***************************
-QUERY_PLAN:       -> Table Scan on tbx ( rows=1 columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
+QUERY_PLAN:                          
 *************************** 28.row ***************************
-QUERY_PLAN:             Output: columns=1 width=4
+QUERY_PLAN:                      check_rows=3.0(4)    
 *************************** 29.row ***************************
-QUERY_PLAN:             Time Range: [-9223372036854775808, 9223372036854775807]
+QUERY_PLAN:                   Block Handoff: handoff=copy:0.0(0)
 *************************** 30.row ***************************
+QUERY_PLAN:             Block Handoff: handoff=copy:0
 *************************** 31.row ***************************
-QUERY_PLAN:             I/O cost: total_blocks=1 file_load_blocks=0 stt_load_blocks=0 mem_load_blocks=1 sma_load_blocks=0 composed_blocks=1
+QUERY_PLAN:    InitPlan 1
 *************************** 32.row ***************************
-QUERY_PLAN:                    
+QUERY_PLAN:       -> Table Scan on tbx ( rows=1 columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)
 *************************** 33.row ***************************
-QUERY_PLAN:                check_rows=1
+QUERY_PLAN:             Output: columns=1 width=4 limit=1
 *************************** 34.row ***************************
-QUERY_PLAN: 
+QUERY_PLAN:             Time Range: [-9223372036854775808, 9223372036854775807]
 *************************** 35.row ***************************
+*************************** 36.row ***************************
+QUERY_PLAN:             I/O cost: total_blocks=1 file_load_blocks=0 stt_load_blocks=0 mem_load_blocks=1 sma_load_blocks=0 composed_blocks=1
+*************************** 37.row ***************************
+QUERY_PLAN:                    
+*************************** 38.row ***************************
+QUERY_PLAN:                check_rows=1
+*************************** 39.row ***************************
+QUERY_PLAN:             Block Handoff: handoff=copy:0
+*************************** 40.row ***************************
+QUERY_PLAN: 
+*************************** 41.row ***************************
 QUERY_PLAN: 
 
 taos> select f1 from st1 where f1 = (select * from v1 where 1 < all (select 0 from st1)) order by 1;

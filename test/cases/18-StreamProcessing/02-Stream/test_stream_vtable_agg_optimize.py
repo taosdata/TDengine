@@ -99,6 +99,11 @@ class TestStreamVtableAggOptimize:
         streams.append(self.ReviewRedeployNewVgroup())
         streams.append(self.ReviewPartitionMultipleWindows())
         streams.append(self.ReviewInterleavedColRefs())
+        streams.append(self.ReviewPrimaryTimestampAliasSources())
+        streams.append(self.ReviewCrossPrecisionWindowBound())
+        streams.append(self.ReviewCrossPrecisionSameTickLast())
+        streams.append(self.ReviewWideVarcharLastFallback())
+        streams.append(self.ReviewHeteroVarlenLastFallback())
         streams.append(self.ReviewHavingFilter())
 
         tdStream.checkAll(streams)
@@ -713,6 +718,308 @@ class TestStreamVtableAggOptimize:
                              and tdSql.compareData(1, 1, 91)
                              and tdSql.compareData(1, 2, 91)
                              and tdSql.compareData(1, 3, 1391),
+            )
+
+    # ================================================================== #
+    # Review: ordinary timestamp aliases of source primary timestamps
+    # ================================================================== #
+    class ReviewPrimaryTimestampAliasSources(StreamCheckItem):
+        """Two ordinary TIMESTAMP aliases of source primary timestamps keep both sources.
+
+        The virtual child has `ta FROM srca.cts` and `tb FROM srcb.cts`, where
+        both physical sources live in the same vgroup. Each source mapping has
+        an implicit primary timestamp pair plus the explicit alias pair with
+        the same orgColId. Expression needScan must be computed before physical
+        read columns are deduplicated; otherwise one `_last_partial` context is
+        marked skippable and the second source is pruned after the first source
+        produces aggregate state.
+        """
+
+        def __init__(self):
+            self.db = "rv_ts_alias"
+            self.src_db = "rv_ts_alias_src"
+            self.vstb = "vstb"
+
+        def create(self):
+            p = TestStreamVtableAggOptimize.precision
+            TestStreamVtableAggOptimize._make_dbs([self.db, self.src_db], p)
+            tdSql.execute(f"use {self.db}")
+            tdSql.execute(f"create table if not exists {self.src_db}.srca (cts timestamp, v int)")
+            tdSql.execute(f"create table if not exists {self.src_db}.srcb (cts timestamp, v int)")
+            tdSql.execute(
+                f"create stable if not exists {self.db}.{self.vstb} "
+                f"(cts timestamp, ta timestamp, tb timestamp) tags (t1 int) virtual 1")
+            tdSql.execute(
+                f"create vtable if not exists {self.db}.vct "
+                f"(ta from {self.src_db}.srca.cts, tb from {self.src_db}.srcb.cts) "
+                f"using {self.db}.{self.vstb} tags (1)")
+            tdSql.execute(
+                f"create stream s_rv_ts_alias interval(10s) sliding(10s) "
+                f"from {self.db}.{self.vstb} partition by tbname into res_rv_ts_alias "
+                f"as select _twend+0s ts, last(ta) ta, last(tb) tb from %%tbname "
+                f"where cts >= _twstart and cts < _twend;")
+
+        def insert1(self):
+            tdSql.executes([
+                f"insert into {self.src_db}.srca values "
+                "('2025-01-01 00:00:01', 1) ('2025-01-01 00:00:11', 2);",
+                f"insert into {self.src_db}.srcb values "
+                "('2025-01-01 00:00:02', 1) ('2025-01-01 00:00:12', 2);",
+            ])
+
+        def check1(self):
+            # Window [00:00:00, 00:00:10) closes when the 00:00:11 row arrives.
+            # Both aliases must be present; a stale dedup order drops tb.
+            tdSql.checkResultsByFunc(
+                sql=f"select * from {self.db}.res_rv_ts_alias order by ts",
+                func=lambda: tdSql.getRows() == 1
+                             and tdSql.compareData(0, 0, "2025-01-01 00:00:10.000")
+                             and tdSql.compareData(0, 1, "2025-01-01 00:00:01.000")
+                             and tdSql.compareData(0, 2, "2025-01-01 00:00:02.000"),
+            )
+
+    # ================================================================== #
+    # Review the last source tick before an exclusive virtual window bound.
+    # ================================================================== #
+    class ReviewCrossPrecisionWindowBound(StreamCheckItem):
+        """Include the last microsecond before a nanosecond window closes.
+
+        Recalculate both adjacent windows and check the row at T+9.999999s
+        stays in the first one.
+        """
+
+        def __init__(self):
+            self.db = "rv_vtb_prec"
+            self.src_db = "rv_vtb_prec_src"
+            self.vstb = "vstb"
+            self.srctb = "src"
+
+        def create(self):
+            TestStreamVtableAggOptimize._make_dbs([self.db], "ns")
+            TestStreamVtableAggOptimize._make_dbs([self.src_db], "us")
+            tdSql.execute(f"use {self.db}")
+            tdSql.execute(
+                f"create table if not exists {self.src_db}.{self.srctb} "
+                f"(cts timestamp, v int)")
+            tdSql.execute(
+                f"create stable if not exists {self.db}.{self.vstb} "
+                f"(cts timestamp, c1 int) tags (t1 int) virtual 1")
+            tdSql.execute(
+                f"create vtable if not exists {self.db}.vct "
+                f"(c1 from {self.src_db}.{self.srctb}.v) using {self.db}.{self.vstb} tags (1)")
+            tdSql.execute(
+                f"create stream {self.db}.s_cross_prec interval(10s) sliding(10s) "
+                f"from {self.db}.{self.vstb} partition by tbname into res_cross_prec "
+                f"as select _twend+0s ts, last(c1) c1 from %%tbname "
+                f"where cts >= _twstart and cts < _twend;")
+
+        def insert1(self):
+            tdSql.executes([
+                f"insert into {self.src_db}.{self.srctb} values "
+                "('2025-01-01 00:00:08.000000', 1) "
+                "('2025-01-01 00:00:09.999999', 2) "
+                "('2025-01-01 00:00:12.000000', 3);",
+            ])
+
+        def check1(self):
+            tdSql.execute(
+                f"recalculate stream {self.db}.s_cross_prec "
+                "from '2025-01-01 00:00:00' to '2025-01-01 00:00:20'")
+            first = "2025-01-01 00:00:10.000000000"
+            second = "2025-01-01 00:00:20.000000000"
+            tdSql.checkResultsByFunc(
+                sql=f"select * from {self.db}.res_cross_prec order by ts",
+                func=lambda: tdSql.getRows() == 2
+                             and tdSql.compareData(0, 0, first)
+                             and tdSql.compareData(0, 1, 2)
+                             and tdSql.compareData(1, 0, second)
+                             and tdSql.compareData(1, 1, 3),
+            )
+
+    # ================================================================== #
+    # Review two distinct rows within the same millisecond.
+    # ================================================================== #
+    class ReviewCrossPrecisionSameTickLast(StreamCheckItem):
+        """Preserve both source rows and use the later value for LAST.
+
+        COUNT checks the two microseconds stay distinct in virtual time.
+        """
+
+        def __init__(self):
+            self.db = "rv_vtb_tick"
+            self.src_db = "rv_vtb_tick_src"
+            self.vstb = "vstb"
+            self.srctb = "src"
+
+        def create(self):
+            TestStreamVtableAggOptimize._make_dbs([self.db], "ns")
+            TestStreamVtableAggOptimize._make_dbs([self.src_db], "us")
+            tdSql.execute(f"use {self.db}")
+            tdSql.execute(
+                f"create table if not exists {self.src_db}.{self.srctb} "
+                f"(cts timestamp, v int)")
+            tdSql.execute(
+                f"create stable if not exists {self.db}.{self.vstb} "
+                f"(cts timestamp, c1 int) tags (t1 int) virtual 1")
+            tdSql.execute(
+                f"create vtable if not exists {self.db}.vct "
+                f"(c1 from {self.src_db}.{self.srctb}.v) using {self.db}.{self.vstb} tags (1)")
+            tdSql.execute(
+                f"create stream {self.db}.s_tick_last interval(10s) sliding(10s) "
+                f"from {self.db}.{self.vstb} partition by tbname into res_tick_last "
+                "as select _twend+0s ts, last(c1) c1, count(c1) n "
+                "from %%tbname "
+                f"where cts >= _twstart and cts < _twend;")
+
+        def insert1(self):
+            tdSql.executes([
+                f"insert into {self.src_db}.{self.srctb} values "
+                "('2025-01-01 00:00:08.000100', 1) "
+                "('2025-01-01 00:00:08.000500', 2) "
+                "('2025-01-01 00:00:12.000000', 3);",
+            ])
+
+        def check1(self):
+            tdSql.execute(
+                f"recalculate stream {self.db}.s_tick_last "
+                "from '2025-01-01 00:00:00' to '2025-01-01 00:00:20'")
+            first = "2025-01-01 00:00:10.000000000"
+            second = "2025-01-01 00:00:20.000000000"
+            tdSql.checkResultsByFunc(
+                sql=f"select * from {self.db}.res_tick_last order by ts",
+                func=lambda: tdSql.getRows() == 2
+                             and tdSql.compareData(0, 0, first)
+                             and tdSql.compareData(0, 1, 2)
+                             and tdSql.compareData(0, 2, 2)
+                             and tdSql.compareData(1, 0, second)
+                             and tdSql.compareData(1, 1, 3)
+                             and tdSql.compareData(1, 2, 1),
+            )
+
+    # ================================================================== #
+    # Review: wide VARCHAR fallback keeps the result representable
+    # ================================================================== #
+    class ReviewWideVarcharLastFallback(StreamCheckItem):
+        """VARCHAR(65517) LAST must fall back to ExternalWindow.
+
+        The encoded 65517-byte value is 65519 bytes with its VARCHAR header.
+        Adding SFirstLastRes exceeds VarDataLenT's UINT16_MAX, so the partial
+        aggregate state cannot be serialized. More generally, a virtual child
+        may bind a wider VARCHAR source than the stable declaration, so varlen
+        LAST projections keep the ExternalWindow path and return the complete
+        value.
+        """
+
+        def __init__(self):
+            self.db = "rv_wide_varchar"
+            self.src_db = "rv_wide_varchar_src"
+            self.vstb = "vstb"
+            self.srctb = "src"
+            self.payload = "v" * 65517
+
+        def create(self):
+            TestStreamVtableAggOptimize._make_dbs([self.db, self.src_db], "ms")
+            tdSql.execute(f"use {self.db}")
+            tdSql.execute(
+                f"create table if not exists {self.src_db}.{self.srctb} "
+                f"(cts timestamp, c1 varchar(65517))")
+            tdSql.execute(
+                f"create stable if not exists {self.db}.{self.vstb} "
+                f"(cts timestamp, c1 varchar(65517)) tags (t1 int) virtual 1")
+            tdSql.execute(
+                f"create vtable if not exists {self.db}.vct "
+                f"(c1 from {self.src_db}.{self.srctb}.c1) using {self.db}.{self.vstb} tags (1)")
+            tdSql.execute(
+                f"create stream {self.db}.s_wide_varchar interval(10s) sliding(10s) "
+                f"from {self.db}.{self.vstb} partition by tbname into res_wide_varchar "
+                f"as select _twend+0s ts, last(c1) c1 from %%tbname "
+                f"where cts >= _twstart and cts < _twend;")
+
+        def insert1(self):
+            tdSql.execute(
+                f"insert into {self.src_db}.{self.srctb} values "
+                f"('2025-01-01 00:00:01.000', '{self.payload}') "
+                f"('2025-01-01 00:00:11.000', 'tail');")
+
+        def check1(self):
+            tdSql.checkResultsByFunc(
+                sql=f"select * from {self.db}.res_wide_varchar "
+                    f"where ts='2025-01-01 00:00:10.000'",
+                func=lambda: tdSql.getRows() == 1
+                             and tdSql.compareData(0, 0, "2025-01-01 00:00:10.000")
+                             and tdSql.compareData(0, 1, self.payload),
+            )
+
+    # ================================================================== #
+    # Review: varlen partial state falls back when a child can be wider
+    # ================================================================== #
+    class ReviewHeteroVarlenLastFallback(StreamCheckItem):
+        """Hetero-width child sources must keep the non-partial LAST path.
+
+        The virtual stable declares VARCHAR(4), while child A binds a
+        VARCHAR(8) source carrying 'abcde' and child B carries the shorter final
+        value 'd'. A per-source partial state sized from the declaration cannot
+        hold A's candidate, so the planner must keep ExternalWindow and return
+        the globally last value 'd'.
+        """
+
+        def __init__(self):
+            self.db = "rv_hetero_vchar"
+            self.src_db_a = "rv_hetero_vchar_a"
+            self.src_db_b = "rv_hetero_vchar_b"
+            self.vstb = "vstb"
+
+        def create(self):
+            TestStreamVtableAggOptimize._make_dbs([self.db], "ms")
+            tdSql.execute(
+                f"create database if not exists {self.src_db_a} "
+                "vgroups 1 buffer 8 precision 'ms'")
+            tdSql.execute(
+                f"create database if not exists {self.src_db_b} "
+                "vgroups 2 buffer 8 precision 'ms'")
+            tdSql.execute(f"use {self.db}")
+            tdSql.execute(
+                f"create table if not exists {self.src_db_a}.a "
+                f"(cts timestamp, c1 varchar(8))")
+            tdSql.execute(
+                f"create table if not exists {self.src_db_b}.b "
+                f"(cts timestamp, c1 varchar(4))")
+            tdSql.execute(
+                f"create stable if not exists {self.db}.{self.vstb} "
+                f"(cts timestamp, c1 varchar(4)) tags (t1 int) virtual 1")
+            tdSql.execute(
+                f"create vtable if not exists {self.db}.vcta "
+                f"(c1 from {self.src_db_a}.a.c1) using {self.db}.{self.vstb} tags (1)")
+            tdSql.execute(
+                f"create vtable if not exists {self.db}.vctb "
+                f"(c1 from {self.src_db_b}.b.c1) using {self.db}.{self.vstb} tags (2)")
+            tdSql.execute(
+                f"create stream {self.db}.s_hetero interval(10s) sliding(10s) "
+                f"from {self.db}.{self.vstb} into res_hetero "
+                f"as select _twend+0s ts, last(c1) c1 from {self.db}.{self.vstb} "
+                f"where cts >= _twstart and cts < _twend;")
+
+        def insert1(self):
+            tdSql.executes([
+                f"insert into {self.src_db_a}.a values "
+                "('2025-01-01 00:00:01.001', 'abcde');",
+                f"insert into {self.src_db_b}.b values "
+                "('2025-01-01 00:00:02.000', 'b') "
+                "('2025-01-01 00:00:03.000', 'c') "
+                "('2025-01-01 00:00:04.000', 'd') "
+                "('2025-01-01 00:00:11.000', 'tail');",
+            ])
+
+        def check1(self):
+            tdSql.execute(
+                f"recalculate stream {self.db}.s_hetero "
+                "from '2025-01-01 00:00:00' to '2025-01-01 00:00:20'")
+            tdSql.checkResultsByFunc(
+                sql=f"select * from {self.db}.res_hetero "
+                    f"where ts='2025-01-01 00:00:10.000'",
+                func=lambda: tdSql.getRows() == 1
+                             and tdSql.compareData(0, 0, "2025-01-01 00:00:10.000")
+                             and tdSql.compareData(0, 1, "d"),
             )
 
     # ================================================================== #

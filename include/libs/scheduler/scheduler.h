@@ -50,7 +50,9 @@ typedef struct SQueryProfileSummary {
 } SQueryProfileSummary;
 
 typedef void (*schedulerExecFp)(SExecResult* pResult, void* param, int32_t code);
-typedef void (*schedulerFetchFp)(void* pResult, void* param, int32_t code);
+/* rpcOwned is non-zero when pResult is the transport's message buffer and must be released
+ * with rpcFreeCont instead of taosMemoryFree. */
+typedef void (*schedulerFetchFp)(void* pResult, void* param, int32_t code, int8_t rpcOwned);
 typedef bool (*schedulerChkKillFp)(void* param);
 
 typedef struct SSchedulerReq {
@@ -67,6 +69,7 @@ typedef struct SSchedulerReq {
   schedulerExecFp    execFp;
   schedulerFetchFp   fetchFp;
   void*              cbParam;
+  int32_t            fetchWindow;
   void (*cbParamFreeFp)(void*);
   schedulerChkKillFp chkKillFp;
   void*              chkKillParam;

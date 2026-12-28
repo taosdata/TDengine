@@ -41,6 +41,7 @@ set(
     "src/vnd/vnodeStream.c"
     "src/vnd/vnodeStreamVTable.c"
     "src/vnd/vnodeScan.c"
+    "src/vnd/vnodeLastCache.c"
     "src/vnd/vnodeTxn.c"
     "src/vnd/vnodeTxnWalMgr.c"
     # meta

@@ -15,6 +15,7 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include "blockHandoff.h"
 #include "filter.h"
 #include "function.h"
 #include "nodes.h"
@@ -48,6 +49,8 @@ typedef struct SAggOperatorInfo {
   SGroupResInfo    groupResInfo;
   SExprSupp        scalarExprSup;
   bool             groupKeyOptimized;
+  bool             hasGroupKeys;
+  bool             partialAgg;
   bool             hasValidBlock;
   SSDataBlock*     pNewGroupBlock;
   SSDataBlock*     pMergedRes;
@@ -67,7 +70,7 @@ static void    destroyDataBlockForEmptyInput(bool blockAllocated, SSDataBlock** 
 static int32_t doAggregateImpl(SOperatorInfo* pOperator, SqlFunctionCtx* pCtx);
 static int32_t getAggregateResultNext(SOperatorInfo* pOperator, SSDataBlock** ppRes);
 static int32_t doInitAggInfoSup(SAggSupporter* pAggSup, SqlFunctionCtx* pCtx, int32_t numOfOutput, size_t keyBufSize,
-                                const char* pKey);
+                                const char* pKey, int64_t minInMemBufSize);
 
 // static int32_t addNewResultRowBuf(SResultRow* pWindowRes, SDiskbasedBuf* pResultBuf, uint32_t size);
 
@@ -98,7 +101,7 @@ static int32_t enableConstTagInputs(SOperatorInfo* pScan, SExprSupp* pAggSup, co
   STableScanInfo* pScanInfo = pScan->info;
   const STableScanPhysiNode* pScanNode = pScan->pPhyNode;
   if (pScanNode == NULL || pScanNode->scan.node.dynamicOp || pScan->dynamicTask ||
-      pScan->pTaskInfo->localFetch.directBlock || pScanInfo->virtualStableScan || pScanInfo->pBatchColMap ||
+      optrTransfersResult(pScan->pTaskInfo->pRoot) || pScanInfo->virtualStableScan || pScanInfo->pBatchColMap ||
       pAggNode->pExprs != NULL || pScanNode->scan.node.pLimit != NULL) {
     return TSDB_CODE_SUCCESS;
   }
@@ -214,6 +217,8 @@ int32_t createAggregateOperatorInfo(SOperatorInfo** pDownstreams, int32_t numDow
 
   pInfo->binfo.mergeResultBlock = pAggNode->mergeDataBlock;
   pInfo->groupKeyOptimized = pAggNode->groupKeyOptimized;
+  pInfo->hasGroupKeys = (pAggNode->pGroupKeys != NULL && LIST_LENGTH(pAggNode->pGroupKeys) > 0);
+  pInfo->partialAgg = pAggNode->partialAgg;
   pInfo->groupId = UINT64_MAX;
   setOptrBasicInfoOrder(&pInfo->binfo, &pAggNode->node);
   pInfo->hasCountFunc = pAggNode->hasCountLikeFunc;
@@ -222,13 +227,13 @@ int32_t createAggregateOperatorInfo(SOperatorInfo** pDownstreams, int32_t numDow
 
   setOperatorInfo(pOperator, "TableAggregate", QUERY_NODE_PHYSICAL_PLAN_HASH_AGG,
                   !pAggNode->node.forceCreateNonBlockingOptr, OP_NOT_OPENED, pInfo, pTaskInfo);
-  // Only cache-scan table aggregation opts into cross-group batching. Other
-  // non-blocking aggregates (e.g. window join) keep emitting one group per
-  // block, with the group id still cleared by mergeResultBlock.
-  if (!pOperator->blocking && numDownstreams == 1 &&
-      pDownstreams[0]->operatorType ==
-          QUERY_NODE_PHYSICAL_PLAN_LAST_ROW_SCAN &&
-      pInfo->binfo.mergeResultBlock &&
+  // Cross-group batching is allocated for every non-blocking aggregate that may merge its
+  // result groups; whether a given operator actually batches is decided at run time
+  // (getAggregateResultNext): only the task root and the cache-scan aggregation do, because
+  // nothing downstream of them interprets the block's group id. Without batching a window join
+  // emits one row per block -- one million blocks for a million windows -- and the client pays
+  // a per-block fetch on every one of them.
+  if (!pOperator->blocking && numDownstreams == 1 && pInfo->binfo.mergeResultBlock &&
       pAggNode->node.pLimit == NULL && pAggNode->node.pSlimit == NULL) {
     code = createOneDataBlock(pResBlock, false, &pInfo->pMergedRes);
     TSDB_CHECK_CODE(code, lino, _error);
@@ -243,6 +248,14 @@ int32_t createAggregateOperatorInfo(SOperatorInfo** pDownstreams, int32_t numDow
                                          optrDefaultBufFn, NULL, optrDefaultGetNextExtFn, NULL);
   setOperatorRowStateCleanupFn(pOperator, cleanupAggregateRowState);
   setOperatorResetStateFn(pOperator, resetAggregateOperatorState);
+  // The aggregate operator writes every result block into binfo.pRes and returns it directly.
+  optrRegisterResField(pOperator, &pInfo->binfo.pRes);
+  // A batching root returns its merged block instead; register it too so handoff refills the
+  // field that was actually published rather than leaving the producer writing into a block the
+  // sink already returned to its pool.
+  if (pInfo->pMergedRes != NULL) {
+    optrRegisterResField(pOperator, &pInfo->pMergedRes);
+  }
 
   pOperator->pPhyNode = pAggNode;
 
@@ -327,6 +340,7 @@ static void recycleGroupResultBuf(SOperatorInfo* pOperator) {
 
   // Reset every reference to a page of the cleared buffer.
   pAggInfo->aggSup.currentPageId = -1;
+  pAggInfo->aggSup.currentPage = NULL;
   initResultRowInfo(&pAggInfo->binfo.resultRowInfo);
   for (int32_t i = 0; i < pSup->numOfExprs; ++i) {
     pSup->pCtx[i].resultInfo = NULL;
@@ -510,6 +524,10 @@ static bool nextGroupedResult(SOperatorInfo* pOperator) {
   while (1) {
     bool blockAllocated = false;
     pBlock = getNextBlockFromDownstreamRemainDetach(pOperator, 0);
+    if (pBlock != NULL && pBlock->info.rows == 0) {
+      qDebug("%s agg received zero-row input block, groupId:%" PRIu64 " scanFlag:%d",
+             GET_TASKID(pTaskInfo), pBlock->info.id.groupId, pBlock->info.scanFlag);
+    }
     if (pBlock == NULL) {
       if (!pAggInfo->hasValidBlock) {
         code = createDataBlockForEmptyInput(pOperator, &pBlock);
@@ -576,6 +594,8 @@ static bool nextGroupedResult(SOperatorInfo* pOperator) {
     T_LONG_JMP(pTaskInfo->env, pTaskInfo->code);
   }
 
+  qDebug("%s agg done, result rows:%d hasGroupKeys:%d", GET_TASKID(pTaskInfo),
+         tSimpleHashGetSize(pAggInfo->aggSup.pResultRowHashTable), pAggInfo->hasGroupKeys);
   code = initGroupedResultInfo(&pAggInfo->groupResInfo, pAggInfo->aggSup.pResultRowHashTable, 0);
   QUERY_CHECK_CODE(code, lino, _end);
   pAggInfo->cleanGroupResInfo = true;
@@ -654,7 +674,16 @@ static int32_t getAggregateResultNext(SOperatorInfo* pOperator,
                                     SSDataBlock** ppRes) {
   SAggOperatorInfo* pAggInfo = pOperator->info;
   SSDataBlock*     pMergedRes = pAggInfo->pMergedRes;
-  if (pMergedRes == NULL) {
+  /*
+   * Batch a group's rows into full result blocks only when the consumer does not read the
+   * block's group id: the task root hands them straight to the result sink, and the cache-scan
+   * aggregation consumes them in the same task. Any other consumer keeps one group per block.
+   */
+  bool batchGroups = (pOperator->pTaskInfo->pRoot == pOperator) ||
+                     (pOperator->numOfDownstream == 1 && pOperator->pDownstream != NULL &&
+                      pOperator->pDownstream[0] != NULL &&
+                      pOperator->pDownstream[0]->operatorType == QUERY_NODE_PHYSICAL_PLAN_LAST_ROW_SCAN);
+  if (pMergedRes == NULL || !batchGroups) {
     return getAggregateGroupResultNext(pOperator, ppRes);
   }
 
@@ -753,6 +782,19 @@ static int32_t createDataBlockForEmptyInput(SOperatorInfo* pOperator, SSDataBloc
   if (pAggInfo->groupKeyOptimized) {
     return TSDB_CODE_SUCCESS;
   }
+  /*
+   * The partial half of a two-phase aggregate publishes mergeable group states, not rows: a
+   * producer shard whose time range holds no rows must not invent a NULL-key group for the
+   * final merge to consume. A serial -- or the final half of a two-phase -- grouped aggregate
+   * keeps answering empty input the way the serial plan always did: one row for the
+   * single-group identity that PARTITION BY a constant key and HAVING on it rely on.
+   */
+  if (pAggInfo->partialAgg) {
+    qDebug("%s skip empty-input block, partial aggregate, grouped:%d groupKeyOptimized:%d hasCountFunc:%d downstream:%d",
+           GET_TASKID(pOperator->pTaskInfo), pAggInfo->hasGroupKeys, pAggInfo->groupKeyOptimized,
+           pAggInfo->hasCountFunc, pOperator->pDownstream[0]->operatorType);
+    return TSDB_CODE_SUCCESS;
+  }
 
   SOperatorInfo* downstream = pOperator->pDownstream[0];
   if (downstream->operatorType == QUERY_NODE_PHYSICAL_PLAN_PARTITION ||
@@ -775,6 +817,9 @@ static int32_t createDataBlockForEmptyInput(SOperatorInfo* pOperator, SSDataBloc
 
   pBlock->info.rows = 1;
   pBlock->info.capacity = 0;
+  // The synthetic row carries no input data; mark it blank-fill so constant arguments are
+  // materialized as NULL and row-based aggregates keep returning NULL on empty input.
+  pBlock->info.blankFill = true;
 
   for (int32_t i = 0; i < pOperator->exprSupp.numOfExprs; ++i) {
     SColumnInfoData colInfo = {0};
@@ -802,6 +847,9 @@ static int32_t createDataBlockForEmptyInput(SOperatorInfo* pOperator, SSDataBloc
       }
     }
   }
+
+  qDebug("%s create empty-input block for global aggregate, downstream:%d rows:%" PRId64,
+         GET_TASKID(pOperator->pTaskInfo), pOperator->pDownstream[0]->operatorType, pBlock->info.rows);
 
   code = blockDataEnsureCapacity(pBlock, pBlock->info.rows);
   QUERY_CHECK_CODE(code, lino, _end);
@@ -892,6 +940,10 @@ int32_t addNewResultRowBuf(SResultRow* pWindowRes, SDiskbasedBuf* pResultBuf, ui
     return 0;
   }
 
+  int32_t pageSize = getBufPageSize(pResultBuf);
+  if (!resultRowFitsPage(sizeof(SFilePage), size, pageSize)) {
+    return TSDB_CODE_QRY_NOT_ENOUGH_BUFFER;
+  }
   SFilePage* pData = NULL;
 
   // in the first scan, new space needed for results
@@ -915,7 +967,7 @@ int32_t addNewResultRowBuf(SResultRow* pWindowRes, SDiskbasedBuf* pResultBuf, ui
 
     pageId = getPageId(pi);
 
-    if (pData->num + size > getBufPageSize(pResultBuf)) {
+    if (!resultRowFitsPage(pData->num, size, pageSize)) {
       // release current page first, and prepare the next one
       releaseBufPageInfo(pResultBuf, pi);
 
@@ -944,17 +996,24 @@ int32_t addNewResultRowBuf(SResultRow* pWindowRes, SDiskbasedBuf* pResultBuf, ui
 }
 
 int32_t doInitAggInfoSup(SAggSupporter* pAggSup, SqlFunctionCtx* pCtx, int32_t numOfOutput, size_t keyBufSize,
-                         const char* pKey) {
+                         const char* pKey, int64_t minInMemBufSize) {
   int32_t code = 0;
   //  _hash_fn_t hashFn = taosGetDefaultHashFunction(TSDB_DATA_TYPE_BINARY);
 
   pAggSup->currentPageId = -1;
-  pAggSup->resultRowSize = getResultRowSize(pCtx, numOfOutput);
+  pAggSup->currentPage = NULL;
+  code = getResultRowLayout(pCtx, numOfOutput, NULL, &pAggSup->resultRowSize);
+  if (code != TSDB_CODE_SUCCESS) return code;
   pAggSup->keyBuf = taosMemoryCalloc(1, keyBufSize + POINTER_BYTES + sizeof(int64_t));
-  pAggSup->pResultRowHashTable = tSimpleHashInit(100, taosFastHash);
+  _hash_fn_t hashFn =
+      pAggSup->indexMode == AGG_INDEX_RAW ? taosFastHash : taosPrefixedKeyHash;
+  pAggSup->pResultRowHashTable = tSimpleHashInit(100, hashFn);
 
   if (pAggSup->keyBuf == NULL || pAggSup->pResultRowHashTable == NULL) {
     return terrno;
+  }
+  if (TSDB_CODE_SUCCESS != tSimpleHashEnableArena(pAggSup->pResultRowHashTable, 1 << 18)) {
+    qDebug("group result hash table arena unavailable, falling back to per-node allocation");
   }
 
   uint32_t defaultPgsz = 0;
@@ -971,6 +1030,9 @@ int32_t doInitAggInfoSup(SAggSupporter* pAggSup, SqlFunctionCtx* pCtx, int32_t n
     return code;
   }
 
+  if (minInMemBufSize > defaultBufsz) {
+    defaultBufsz = minInMemBufSize;
+  }
   code = createDiskbasedBuf(&pAggSup->pResultBuf, defaultPgsz, defaultBufsz, pKey, tsTempDir);
   if (code != TSDB_CODE_SUCCESS) {
     qError("Create agg result buf failed since %s, %s", tstrerror(code), pKey);
@@ -1010,11 +1072,44 @@ void cleanupResultInfoInGroupResInfo(SExecTaskInfo* pTaskInfo, SExprSupp* pSup, 
 }
 
 void cleanupResultInfoInHashMap(SExecTaskInfo* pTaskInfo, SExprSupp* pSup, SDiskbasedBuf* pBuf,
-                       SGroupResInfo* pGroupResInfo, SSHashObj* pHashmap) {
+                       SGroupResInfo* pGroupResInfo, SSHashObj* pHashmap, int32_t resultRowSize) {
   if (pHashmap == NULL) {
     return;
   }
   if (!exprSuppNeedCleanup(pSup)) {
+    return;
+  }
+
+  if (pGroupResInfo->pageIterUsed && resultRowSize > 0) {
+    /*
+     * The output pass walked the result pages in allocation order. Every row before the cursor
+     * (pageIndex/pageOffset) was already cleaned when it was emitted; clean only the remaining
+     * rows from the cursor to the end of the buffer.
+     */
+    SArray* pPages = getDataBufPagesIdList(pBuf);
+    int32_t pageCount = pPages != NULL ? (int32_t)taosArrayGetSize(pPages) : 0;
+    for (int32_t pageIdx = pGroupResInfo->pageIndex; pageIdx < pageCount; ++pageIdx) {
+      SPageInfo* pPageInfo = (SPageInfo*)taosArrayGetP(pPages, pageIdx);
+      if (pPageInfo == NULL) {
+        continue;
+      }
+      SFilePage* page = getBufPage(pBuf, getPageId(pPageInfo));
+      if (page == NULL) {
+        qError("failed to get buffer, code:%s, %s", tstrerror(terrno), GET_TASKID(pTaskInfo));
+        continue;
+      }
+      int32_t startOff = (pageIdx == pGroupResInfo->pageIndex && pGroupResInfo->pageOffset > 0)
+                             ? pGroupResInfo->pageOffset
+                             : (int32_t)sizeof(SFilePage);
+      for (int32_t off = startOff; off + resultRowSize <= page->num; off += resultRowSize) {
+        SResultRow* pRow = (SResultRow*)((char*)page + off);
+        cleanupResultRowFunctionState(pSup, pRow);
+      }
+      releaseBufPage(pBuf, page);
+    }
+    for (int32_t i = 0; i < pSup->numOfExprs; ++i) {
+      pSup->pCtx[i].resultInfo = NULL;
+    }
     return;
   }
 
@@ -1049,7 +1144,8 @@ void cleanupResultInfo(SExecTaskInfo* pTaskInfo, SExprSupp* pSup, SGroupResInfo*
   if (cleanGroupResInfo) {
     cleanupResultInfoInGroupResInfo(pTaskInfo, pSup, pAggSup->pResultBuf, pGroupResInfo);
   } else {
-    cleanupResultInfoInHashMap(pTaskInfo, pSup, pAggSup->pResultBuf, pGroupResInfo, pAggSup->pResultRowHashTable);
+    cleanupResultInfoInHashMap(pTaskInfo, pSup, pAggSup->pResultBuf, pGroupResInfo, pAggSup->pResultRowHashTable,
+                               pAggSup->resultRowSize);
   }
 }
 void cleanupAggSup(SAggSupporter* pAggSup) {
@@ -1059,14 +1155,15 @@ void cleanupAggSup(SAggSupporter* pAggSup) {
   memset(pAggSup, 0, sizeof(SAggSupporter));
 }
 
-int32_t initAggSup(SExprSupp* pSup, SAggSupporter* pAggSup, SExprInfo* pExprInfo, int32_t numOfCols, size_t keyBufSize,
-                   const char* pkey, void* pState, SFunctionStateStore* pStore) {
+static int32_t initAggSupImpl(SExprSupp* pSup, SAggSupporter* pAggSup, SExprInfo* pExprInfo, int32_t numOfCols,
+                              size_t keyBufSize, const char* pkey, void* pState, SFunctionStateStore* pStore,
+                              int64_t minInMemBufSize) {
   int32_t code = initExprSupp(pSup, pExprInfo, numOfCols, pStore);
   if (code != TSDB_CODE_SUCCESS) {
     return code;
   }
 
-  code = doInitAggInfoSup(pAggSup, pSup->pCtx, numOfCols, keyBufSize, pkey);
+  code = doInitAggInfoSup(pAggSup, pSup->pCtx, numOfCols, keyBufSize, pkey, minInMemBufSize);
   if (code != TSDB_CODE_SUCCESS) {
     return code;
   }
@@ -1084,6 +1181,17 @@ int32_t initAggSup(SExprSupp* pSup, SAggSupporter* pAggSup, SExprInfo* pExprInfo
   }
 
   return TSDB_CODE_SUCCESS;
+}
+
+int32_t initAggSup(SExprSupp* pSup, SAggSupporter* pAggSup, SExprInfo* pExprInfo, int32_t numOfCols, size_t keyBufSize,
+                   const char* pkey, void* pState, SFunctionStateStore* pStore) {
+  return initAggSupImpl(pSup, pAggSup, pExprInfo, numOfCols, keyBufSize, pkey, pState, pStore, 0);
+}
+
+int32_t initAggSupWithMemBudget(SExprSupp* pSup, SAggSupporter* pAggSup, SExprInfo* pExprInfo, int32_t numOfCols,
+                                size_t keyBufSize, const char* pkey, void* pState, SFunctionStateStore* pStore,
+                                int64_t minInMemBufSize) {
+  return initAggSupImpl(pSup, pAggSup, pExprInfo, numOfCols, keyBufSize, pkey, pState, pStore, minInMemBufSize);
 }
 
 int32_t applyAggFunctionOnPartialTuples(SExecTaskInfo* taskInfo, SqlFunctionCtx* pCtx, SColumnInfoData* pTimeWindowData,

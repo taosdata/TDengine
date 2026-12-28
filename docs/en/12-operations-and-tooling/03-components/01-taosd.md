@@ -330,7 +330,7 @@ Additional Notes:
 | maxShellConns          | Cancelled after 3.x     | Supported, effective after restart                           | Maximum number of connections allowed                        |
 | maxRetryWaitTime       |                         | Supported, effective after restart                           | Maximum timeout for reconnection,calculated from the time of retry,range is 3000-86400000,in milliseconds, default value 20000 |
 | `maxRetryTimes` | | Supported, effective after restart | Base retry count for query scheduling tasks. Integer, range 1-1000, default 12. The scheduler multiplies this value by a fixed factor of 3, then takes the greater of that result and either the count derived from `maxRetryWaitTime` or the number of candidate nodes, depending on the task type. This value is not a total query timeout |
-| shareConnLimit         | Added in 3.3.4.0        | Supported, effective after restart                           | Number of requests a connection can share, range 1-512, default value 10 |
+| shareConnLimit         | Added in 3.3.4.0        | Supported, effective after restart                           | Number of requests a connection can share, range 1-512, default value 16 |
 | readTimeout            | Added in 3.3.4.0        | Supported, effective after restart                           | Minimum timeout for a single request, range 64-604800, in seconds, default value 900 |
 | mqttPort               | After 3.3.6.23          | Not supported                                                | MQTT service listening port, range 1-65056, default value 6057 |
 | enableTLS              | After 3.3.8.4           | Supported, effective immediately                             | Whether to enable TLS connection; 0: disable, 1: enable; default value 0 |
@@ -362,11 +362,13 @@ Additional Notes:
 
 | Parameter Name           | Supported Version | Dynamic Modification               | Description                                                  |
 | ------------------------ | ----------------- | ---------------------------------- | ------------------------------------------------------------ |
-| countAlwaysReturnValue   |                   | Supported, effective immediately   | Whether count/hyperloglog functions return a value when input data is empty or NULL; 0: return empty row, 1: return; default value 1; When this parameter is set to 1, if the query contains an INTERVAL clause or the query uses TSMA, and the corresponding group or window has empty or NULL data, the corresponding group or window will not return a query result; Note that this parameter should be consistent between client and server |
+| countAlwaysReturnValue   |                   | Supported, effective immediately   | Whether count/hyperloglog/bit_and/bit_or/bit_xor functions return a value when input data is empty or NULL; 0: return empty row, 1: return; default value 1; When this parameter is set to 1, if the query contains an INTERVAL clause or the query uses TSMA, and the corresponding group or window has empty or NULL data, the corresponding group or window will not return a query result; Note that this parameter should be consistent between client and server |
 | tagFilterCache           |                   | Supported, effective immediately   | Whether to cache tag filter results                          |
 | stableTagFilterCache     | since 3.3.8.6     | Supported, effective immediately   | In stream computing, whether to cache filter results of equal condition of tags. It will not become invalid due to adding or deleting child tables or updating the tag values or modifying super table tags. |
 | streamVcColsCache        | since v3.4.3.12   | Supported, effective immediately   | Whether to cache the full `ins_virtual_child_columns` scan result used by virtual super table stream calculations; 0: disable, 1: enable; default value 1 |
 | streamVcColsCacheSize    | since v3.4.3.12   | Supported, effective immediately   | Process-wide memory limit per dnode for cached `ins_virtual_child_columns` scan results used by virtual super table stream calculations, in bytes; range 0-9223372036854775807, default value 2147483648; 0 disables the cache and releases cached blocks |
+| streamVtResolveShare     | since v3.4.4.2    | Supported, effective immediately   | Whether to share virtual super table stream readers' resolved vtable column/tag maps (colMap/tagMap) within a vnode; 0: disable, 1: enable; default value 1. Trades CPU for memory; does not reduce resolve RPCs or metadata scans, and streams with different tag filters do not share while still paying the hashing/comparison cost |
+| streamVtResolveShareSize | since v3.4.4.2    | Supported, effective immediately   | Process-wide memory limit per dnode for shared vtable resolve results used by virtual super table stream calculations, in bytes; range 0-9223372036854775807, default value 536870912; 0 disables sharing |
 | metaEntryCacheSize       | since  3.3.6.35   | Supported, effective immediately   | The reserved memory size to cache meta tags                  |
 | queryRspPolicy           |                   | Supported, effective immediately   | Query response strategy                                      |
 | queryUseMemoryPool       |                   | Supported, effective after restart | Whether query will use memory pool to manage memory, default value: 1 (on); 0: off, 1: on |
@@ -410,6 +412,9 @@ The following parameters control server-side federated query behavior. Parameter
 | timezone       |                   | since 3.1.0.0        | Time zone; defaults to dynamically obtaining the current time zone setting from the system |
 | locale         |                   | since 3.1.0.0        | System locale information and encoding format, defaults to obtaining from the system |
 | charset        |                   | since 3.1.0.0        | Character set encoding, defaults to obtaining from the system |
+| charsetCacheSize | `v3.4.5.0` | Supported | Target number of character sets to keep cached for conversion in each taosd server process. Accepts integers from -2147483648 to 1024. Zero or a negative value keeps converter pools resident without a limit on their number. Default: 32. |
+
+A taosd server process can use more than 10 distinct character sets, subject to system support. For example, with `charsetCacheSize` set to 1, you can alternate between UTF-8 and GBK without restarting the process. With a positive limit, a smaller cache can save memory. A larger cache can improve the hit rate when switching frequently between character sets. To change the setting at runtime, use a statement such as `ALTER ALL DNODES 'charsetCacheSize' '64'`.
 
 :::info
 
@@ -417,7 +422,7 @@ The following parameters control server-side federated query behavior. Parameter
 
 1. To address the issue of data writing and querying across multiple time zones, TDengine uses Unix Timestamps to record and store timestamps. The nature of Unix Timestamps ensures that the timestamps generated are consistent at any given moment across any time zone. It is important to note that the conversion to Unix Timestamps is done on the client side. To ensure that other forms of time on the client are correctly converted to Unix Timestamps, it is necessary to set the correct time zone.
 
-The client reads the system timezone at initialization when no timezone is configured. New connections capture the client default. Windows supports IANA names and historical / DST rules from `v3.5.0`. You can also configure the timezone explicitly, for example:
+The client reads the system timezone at initialization when no timezone is configured. New connections capture the client default. Windows supports IANA names and historical / DST rules from `v3.4.5`. You can also configure the timezone explicitly, for example:
 
 ```text
 timezone UTC-8
@@ -498,7 +503,7 @@ The effective value of charset is UTF-8.
 
 | Parameter Name           | Supported Version | Dynamic Modification               | Description                                                  |
 | ------------------------ | ----------------- | ---------------------------------- | ------------------------------------------------------------ |
-| dataDir                  |                   | Not supported                      | Directory for data files, all data files are written to this directory, default value /var/lib/taos |
+| dataDir                  |                   | Not supported                      | Directory for data files, all data files are written to this directory, default value /var/lib/taos. The absolute path length must not exceed 66 bytes, otherwise taosd fails to start |
 | tempDir                  |                   | Not supported                      | Specifies the directory for generating temporary files during system operation, default value /tmp |
 | minimalDataDirGB         |                   | Not supported                      | Minimum space to be reserved in the time-series data storage directory specified by dataDir, in GB, default value 2 |
 | minimalTmpDirGB          |                   | Not supported                      | Minimum space to be reserved in the temporary file directory specified by tempDir, in GB, default value 1 |
@@ -512,17 +517,19 @@ The effective value of charset is UTF-8.
 
 ### Cache Related
 
-When `CACHEMODEL` is not `none`, in addition to the in-memory LRU cache, each `vnode` also opens a dedicated RocksDB instance as a persistent last-cache engine, which serves `last`/`last_row` queries when the in-memory cache misses or after a restart. The following dnode-level parameters tune this engine's behavior. Except for the block-cache capacity, which is controlled by `CACHESIZE` (see [CACHESIZE](../../05-tdengine-sql/02-ddl/01-database.md#cachesize) and takes effect immediately), the parameters below are bound once into RocksDB's `Options` when the `vnode` is opened, so changes require restarting the `dnode` (or reopening the affected `vnode`s) to take effect. This engine's runtime state can be observed per `vgroup` through the [`INS_LAST_CACHE_STATS`](../../05-tdengine-sql/09-system-info/01-meta.md#ins_last_cache_stats) system table.
+Starting with `v3.4.5`, the last/last_row read cache is persisted, and the in-memory LRU and the previous last-cache engine are no longer used. The `sLastCache*` parameters below are retained only for compatibility with existing configuration files; they have no effect and do not require a restart. Do not use them in new deployments.
+
+The database parameter `CACHEMODEL` still controls whether `LAST` / `LAST_ROW` uses the read cache. `CACHESIZE` and `CACHESHARDBITS` are compatibility-only and no longer allocate cache memory. See [CACHEMODEL](../../05-tdengine-sql/02-ddl/01-database.md#cachemodel). The [`INS_LAST_CACHE_STATS`](../../05-tdengine-sql/09-system-info/01-meta.md#ins_last_cache_stats) system table remains queryable, but its legacy statistic fields are fixed at zero.
 
 | Parameter Name                   | Supported Version | Dynamic Modification               | Description                                                  |
 | --------------------------------- | ----------------- | ---------------------------------- | ------------------------------------------------------------ |
-| sLastCacheWriteBufferSize         | After 3.4.2.11     | Supported, effective after restart | Write-buffer size per memtable for the last-cache engine (RocksDB-based), in MB, range 1-1048576, default value 8 |
-| sLastCacheMaxWriteBufferNumber    | After 3.4.2.11     | Supported, effective after restart | Maximum number of memtables that can coexist for the last-cache engine (RocksDB-based), range 1-64, default value 2 |
-| sLastCacheBackgroundThreads       | After 3.4.2.11     | Supported, effective after restart | Number of flush/compaction background threads for the last-cache engine (RocksDB-based); each `vnode` owns its own thread pool of this size, range 1-256, default value 2 |
-| sLastCacheBloomFilterBits         | After 3.4.2.11     | Supported, effective after restart | Bloom-filter bits per key for the last-cache engine (RocksDB-based), reducing unnecessary SST file reads on point lookups; range 0-32, 0 disables it, default value 10 |
-| sLastCacheMaxOpenFiles            | After 3.4.2.11     | Supported, effective after restart | Maximum number of open file descriptors for the last-cache engine (RocksDB-based), range -1-1048576, -1 means unlimited, default value -1 |
-| sLastCacheCompressionType         | After 3.4.2.11     | Supported, effective after restart | Compression algorithm used by the last-cache engine (RocksDB-based); available values depend on the compression libraries linked at build time, default value none |
-| sLastCacheOptionsOverride         | After 3.4.2.11     | Supported, effective after restart | Raw RocksDB options string (format `key1=value1;key2=value2;...`, parsed via RocksDB's `GetOptionsFromString`) overriding the parameters above for the last-cache engine, lowest priority, intended for advanced use, default value empty. Options that overlap with an explicit `sLastCacheXxx` parameter (e.g. `write_buffer_size`, `max_write_buffer_number`, `max_background_jobs`, `filter_policy`, `max_open_files`, `compression`, `block_cache`) are overwritten by that parameter and have no effect — use the corresponding `sLastCacheXxx` parameter instead. For example, to tune the L0 file-count write-stall thresholds, which are not otherwise exposed, use: `level0_slowdown_writes_trigger=32;level0_stop_writes_trigger=48` |
+| sLastCacheWriteBufferSize | After 3.4.2.11 | Deprecated (no effect) | Deprecated. Retained only for compatibility and has no effect. |
+| sLastCacheMaxWriteBufferNumber | After 3.4.2.11 | Deprecated (no effect) | Deprecated. Retained only for compatibility and has no effect. |
+| sLastCacheBackgroundThreads | After 3.4.2.11 | Deprecated (no effect) | Deprecated. Retained only for compatibility and has no effect. |
+| sLastCacheBloomFilterBits | After 3.4.2.11 | Deprecated (no effect) | Deprecated. Retained only for compatibility and has no effect. |
+| sLastCacheMaxOpenFiles | After 3.4.2.11 | Deprecated (no effect) | Deprecated. Retained only for compatibility and has no effect. |
+| sLastCacheCompressionType | After 3.4.2.11 | Deprecated (no effect) | Deprecated. Retained only for compatibility and has no effect. |
+| sLastCacheOptionsOverride | After 3.4.2.11 | Deprecated (no effect) | Deprecated. Retained only for compatibility and has no effect. |
 
 ### Cluster Related
 
@@ -559,6 +566,8 @@ When `CACHEMODEL` is not `none`, in addition to the in-memory LRU cache, each `v
 | <a id="encryptscope"></a>encryptScope               |                   | Not supported                      | Encryption scope; Enterprise parameter. A comma-separated combination of: `tsdb` (TSDB data files), `vnode_wal` (vnode WAL files), `sdb` (mnode SDB files), `mnode_wal` (mnode WAL files), `query_spill` (temp files spilled to disk during query execution, since v3.4.2.0), `all` (all of the above)                            |
 | <a id="encryptextdir"></a>encryptExtDir              | v3.4.0.0           | Not supported                      | User-defined encryption algorithms extensions path; Enterprise parameter                                                                                                                                                                                                                                         |
 | <a id="encryptpassalgorithm"></a>encryptPassAlgorithm       |v3.3.7.0           |Supported, effective immediately    | Switch for saving user password as encrypted string                                                                                                                                                                                                                            |
+| <a id="keysyncbackupkeep"></a>keySyncBackupKeep          | v3.4.5.0          | Not supported                      | Number of key-file backups kept before the startup key sync overwrites the local keys. Backups are written as `master.bin.bak.<yyyyMMddHHmmss>` and `derived.bin.bak.<yyyyMMddHHmmss>` under `<dataDir>/dnode/config/`; the oldest ones beyond this count are removed. Local setting, range 1-100, default 5. Enterprise parameter. See [Cluster Key Sync at Startup](../../11-security-guide/06-data-security.md#key-sync-at-startup). |
+| <a id="keysyncstartuptimeout"></a>keySyncStartupTimeout    | v3.4.5.0          | Not supported                      | Longest time, in seconds, the startup key sync waits for the cluster key authority (dnode 1, the node of `firstEp`). It applies only when this node has no confirmed marker and the authority is unreachable; after the timeout `taosd` exits with `TSDB_CODE_DNODE_KEY_SYNC_TIMEOUT`. 0 means fail immediately without waiting. Local setting, range 0-3600, default 120. Enterprise parameter. See [Cluster Key Sync at Startup](../../11-security-guide/06-data-security.md#key-sync-at-startup). |
 | enableWhiteList            |                   | Supported, effective immediately   | Switch for whitelist feature; Enterprise parameter                                                                                                                                                                                                                             |
 | authServer                 | After 3.4.0.0     | Supported, effective immediately   | Whether to enable authentication server; Enterprise parameter; default value false |
 | authReq                    | After 3.4.0.0     | Supported, effective immediately   | Whether to enable authentication request; Enterprise parameter; default value false |
@@ -646,7 +655,11 @@ When `CACHEMODEL` is not `none`, in addition to the in-memory LRU cache, each `v
 | streamNotifyWorkerNum   | After 3.4.2.0     | Supported, effective after restart | Number of async event notification worker threads per snode; workers compete on a global FIFO queue list, range 1-16, default 4 (auto-set to TRANGE(CPU cores, 1, 8) on first startup if not configured) |
 | streamNotifyBatchIntervalMs | After 3.4.2.0 | Supported, effective after restart | Maximum wait time before flushing an async notification batch; high-frequency writes within this window are merged into one JSON with a combined events[] array, range 0-60000 ms, default 5 |
 | streamNotifyParamPoolSize | After 3.4.2.0 | Supported, effective after restart | Total capacity of the async notification pending-item object pool shared by all streams (KB); when full, oldest pending notifications may be reclaimed or overwritten with WARN logs, range 1-262144 KB, default 10240 (10 MB); internal variable `tsStreamNotifyParamPoolSize` |
-| streamTriggerMaxPendingParams | After 3.4.3.0 | Supported, effective immediately | Upper bound (count, not bytes) of pending calculation parameters a stream trigger can accumulate; when reached, the trigger pauses accumulating new parameters so that realtime/history calculation requests do not pile up and consume excessive memory. Default value is 1048576 |
+| streamTriggerMaxPendingParams | After 3.4.3.0 | Supported, effective immediately | Soft upper bound (count, not bytes) of pending calculation parameters a stream trigger can accumulate; when reached, the trigger normally pauses accumulating new parameters so that realtime/history calculation requests do not pile up and consume excessive memory. A `TIME_ALIGN` `MAX_DELAY` due round is admitted atomically: all of its due windows may be queued before later WAL input, temporarily exceeding the limit. The watermark applies again after the admitted work drains. Default value is 1048576 |
+| `streamTimeAlignCalcMaxWindows` | Since v3.4.4.8 | Supported, effective immediately | Applies to non-`PERIOD` calculation requests whose trigger plan uses `TIME_ALIGN`, including nested-window trigger plans. Maximum number of windows carried by one request. The effective value is capped by the protocol limit `STREAM_CALC_REQ_MAX_WIN_NUM` (40960); default value is 512 |
+| `streamTimeAlignBatchExec` | Since v3.4.5.0 | Supported for new reuse segments | Reuses bounded source scans, alignment cursors, and PREV state across eligible consecutive windows in one Runner request when both Trigger and target Runner enable it. Every window is still calculated, written, and notified independently. Ineligible or older peers use the legacy per-window path; default value is 1, set to 0 to disable reuse |
+| `streamRestartReplaySeconds` | Since v3.4.5.0 | Supported, effective on next stream task start | Can be modified through SQL and persisted to `local.json`. Each stream task reads and fixes a configuration snapshot when it starts; a running task keeps its current activation snapshot, while the next activation after `STOP STREAM` and `START STREAM`, redeployment, or a `taosd` restart uses the latest value. Old and new values are never mixed within one activation. WAL replay lookback window in seconds when restarting stream tasks. Applies only to streams with a WAL checkpoint and no history fill required or with history fill completed; streams with unfinished `FILL_HISTORY` or `FILL_HISTORY_FIRST` keep using `startVer` even when this parameter is `0`. `-1` disables the WAL ingest-time lookup and keeps legacy recovery behavior, `0` uses `savedVer` as the candidate replay start, and a positive value finds the first WAL version in `[startVer, savedVer)` whose WAL-record ingest time is not earlier than the stream task's recovery start time minus this value, or uses `savedVer` when none qualifies, without skipping unprocessed WAL after `savedVer`. Fast history recovery, including skipping legacy state validation and repair, is enabled only if at least one Reader resolves `replayStartVer` greater than `startVer`; if every Reader resolves to `startVer`, recovery results, validation, and repair behavior match `-1`. `STOP STREAM` followed by `START STREAM` uses the same recovery logic as a `taosd` restart. The timestamp is the WAL append time, not source business time. Once a WAL prefix is actually skipped, window results or group state are not guaranteed to match across restarts. During a mixed-version rolling upgrade, new Trigger nodes send extension fields that older VNodes reject; keep the new Trigger nodes at `-1` until every recovery-participating VNode is upgraded, then switch to a non-negative value and restart. Range -1 to 2147483647, default value 86400 (1 day) |
+| `streamPerfLogEnabled` | Since v3.4.5.0 | Supported, effective immediately | Controls structured TIME_ALIGN samples: `time_align_request` for completed top-level, single-group, non-notify-only, non-external-window Runner requests, and `time_align_admission` for Trigger admission or retry completion by round. Calculation-only use of TIME_ALIGN does not guarantee a request sample when these Runner conditions are not met; default value is 0 |
 | adapterFqdn             | After 3.3.6.0     | Not supported                      | Internal parameter, The address of the taosadapter services, default value is localhost |
 | adapterPort             | After 3.3.6.0     | Not supported                      | Internal parameter, The port of the taosadapter services, default value is 6041 |
 | adapterToken            | After 3.3.6.0     | Not supported                      | Internal parameter, The string obtained by Base64-encoding `{username}:{password}`, default value is `cm9vdDp0YW9zZGF0YQ==` |
@@ -950,7 +963,7 @@ The `taosd_vnodes_role` table records virtual node role information.
 | code          | INT32_T   |         | sql return code, 0 success                     |
 | error\_info   | VARCHAR   |         | error info if sql exec failed                  |
 | type          | INT8_T    |         | sql type (1-query, 2-insert, 4-others)        |
-| rows\_num     | INT64_T   |         | sql result rows num                            |
+| rows\_num     | INT64_T   |         | query: rows fetched by the client; insert/delete: affected rows |
 | sql           | VARCHAR   |         | sql sting                                      |
 | process\_name | VARCHAR   |         | process name                                   |
 | process\_id   | VARCHAR   |         | process id                                     |
@@ -958,3 +971,15 @@ The `taosd_vnodes_role` table records virtual node role information.
 | user          | VARCHAR   | TAG     | the user that exec this sql                    |
 | ip            | VARCHAR   | TAG     | the client ip that exec this sql               |
 | cluster\_id   | VARCHAR   | TAG     | cluster id                                     |
+
+:::note
+
+`rows_num` varies by statement type:
+
+- For queries, it is the accumulated number of rows returned by all fetch batches, not the total number of rows in the query result (only rows fetched before the request ends are counted);
+- For insert/delete, it is the affected rows reported by the server;
+- For DDL-like statements that produce no rows, it is 0.
+
+Because slow queries are reported when the request ends, the value for queries may be 0 or smaller if the query ends partway through or the application does not fetch the result.
+
+:::

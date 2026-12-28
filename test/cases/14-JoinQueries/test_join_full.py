@@ -3998,7 +3998,7 @@ class TestJoinFull:
             f"select a.ts from sta a left window join sta b on a.t1 = b.t1 window_offset(-1s, 1s) where (a.col1 < 3 or a.col1 > 4) and b.col1 is not null having(count(a.ts) > 0);"
         )
         tdSql.query(
-            f"select a.ts from sta a left window join sta b on a.t1 = b.t1 window_offset(-1s, 1s) where a.col1 < 3 or a.col1 > 4 having(count(a.ts) > 1);"
+            f"select a.ts from sta a left window join sta b on a.t1 = b.t1 window_offset(-1s, 1s) where a.col1 < 3 or a.col1 > 4 having(count(a.ts) > 1) order by a.ts;"
         )
         tdSql.checkRows(2)
         tdSql.checkData(0, 0, "2023-11-17 16:29:00")
@@ -5264,7 +5264,7 @@ class TestJoinFull:
             f"select a.ts from sta b right window join sta a on a.t1 = b.t1 window_offset(-1s, 1s) where (a.col1 < 3 or a.col1 > 4) and b.col1 is not null having(count(a.ts) > 0);"
         )
         tdSql.query(
-            f"select a.ts from sta b right window join sta a on a.t1 = b.t1 window_offset(-1s, 1s) where a.col1 < 3 or a.col1 > 4 having(count(a.ts) > 1);"
+            f"select a.ts from sta b right window join sta a on a.t1 = b.t1 window_offset(-1s, 1s) where a.col1 < 3 or a.col1 > 4 having(count(a.ts) > 1) order by a.ts;"
         )
         tdSql.checkRows(2)
         tdSql.checkData(0, 0, "2023-11-17 16:29:00")
@@ -5885,14 +5885,9 @@ class TestJoinFull:
             f"select sum(a.col1) c1 from sta a left window join sta b on a.t1 = b.t1 window_offset(-1s, 1s);"
         )
         tdSql.checkRows(8)
-        tdSql.checkData(0, 0, 4)
-        tdSql.checkData(1, 0, 6)
-        tdSql.checkData(2, 0, 5)
-        tdSql.checkData(3, 0, 7)
-        tdSql.checkData(4, 0, 1)
-        tdSql.checkData(5, 0, 6)
-        tdSql.checkData(6, 0, 12)
-        tdSql.checkData(7, 0, 10)
+        # Window order is not promised; verify the per-window sums as a multiset.
+        actual = sorted(row[0] for row in tdSql.queryResult)
+        assert actual == sorted([4, 6, 5, 7, 1, 6, 12, 10]), f"unexpected window sums: {actual}"
 
         tdSql.error(
             f"select diff(a.col1) c1 from sta a left window join sta b on a.t1 = b.t1 window_offset(-1s, 1s);"
@@ -7644,9 +7639,11 @@ class TestJoinFull:
         tdSql.error(
             f"select b.col1 from sta a left window join sta b left window join sta c window_offset(-1s,1s) order by a.ts;"
         )
-        tdSql.error(
-            f"select a.ts from test0.sta a left window join testb.stb1 b window_offset(-1s,1s);"
+        tdSql.query(
+            "select a.ts from test0.sta a left window join testb.stb1 b "
+            "window_offset(-1s,1s);"
         )
+        tdSql.checkRows(8)
         tdSql.query(
             f"select a.ts from testb.stb1 a left window join testb.stb1 b window_offset(-1s,1s);"
         )
@@ -8296,9 +8293,12 @@ class TestJoinFull:
         tdSql.error(
             f"select b.col1 from sta a right window join sta b right window join sta c window_offset(-1s,1s) order by a.ts;"
         )
-        tdSql.error(
-            f"select a.ts from test0.sta a right window join testb.stb1 b window_offset(-1s,1s);"
+        tdSql.query(
+            "select a.ts from test0.sta a right window join testb.stb1 b "
+            "window_offset(-1s,1s);"
         )
+        tdSql.checkRows(4)
+        tdSql.checkData(0, 0, None)
         tdSql.query(
             f"select a.ts from testb.stb1 a right window join testb.stb1 b window_offset(-1s,1s);"
         )
@@ -9229,9 +9229,11 @@ class TestJoinFull:
         tdSql.error(
             f"explain analyze verbose true select b.col1 from sta a left window join sta b left window join sta c window_offset(-1s,1s) order by a.ts;"
         )
-        tdSql.error(
-            f"explain analyze verbose true select a.ts from test0.sta a left window join testb.stb1 b window_offset(-1s,1s);"
+        tdSql.query(
+            "explain analyze verbose true select a.ts from test0.sta a "
+            "left window join testb.stb1 b window_offset(-1s,1s);"
         )
+        assert any("Left Window Join" in row[0] for row in tdSql.queryResult)
         tdSql.query(
             f"explain analyze verbose true select a.ts from testb.stb1 a left window join testb.stb1 b window_offset(-1s,1s);"
         )
@@ -9910,9 +9912,11 @@ class TestJoinFull:
         tdSql.error(
             f"explain analyze verbose true select b.col1 from sta a right window join sta b right window join sta c window_offset(-1s,1s) order by a.ts;"
         )
-        tdSql.error(
-            f"explain analyze verbose true select a.ts from test0.sta a right window join testb.stb1 b window_offset(-1s,1s);"
+        tdSql.query(
+            "explain analyze verbose true select a.ts from test0.sta a "
+            "right window join testb.stb1 b window_offset(-1s,1s);"
         )
+        assert any("Right Window Join" in row[0] for row in tdSql.queryResult)
         tdSql.query(
             f"explain analyze verbose true select a.ts from testb.stb1 a right window join testb.stb1 b window_offset(-1s,1s);"
         )

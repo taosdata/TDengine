@@ -497,6 +497,10 @@ static int32_t saveSuperTableInfoForChildTable(SMetaEntry* me, SHashObj* suidInf
     code = TSDB_CODE_OUT_OF_MEMORY;
     goto END;
   }
+  // RECORD_RECV_TIME: the hidden receive-time column (always last) must not reach subscribers
+  if (HAS_RECV_TIME_COL(dataTmp.schemaRow->pSchema, dataTmp.schemaRow->nCols)) {
+    dataTmp.schemaRow->nCols--;
+  }
   dataTmp.tagRow = tCloneSSchemaWrapper(&me->stbEntry.schemaTag);
   if (dataTmp.tagRow == NULL) {
     code = TSDB_CODE_OUT_OF_MEMORY;
@@ -870,6 +874,11 @@ int32_t getTableInfoFromSnapshot(SSnapContext* ctx, void** pBuf, int32_t* contLe
     req.schemaRow.version = 1;
     req.schemaTag.version = 1;
     req.colCmpr = me.colCmpr;
+    // RECORD_RECV_TIME: drop the hidden receive-time column (always last) from the copies sent to the consumer
+    if (HAS_RECV_TIME_COL(req.schemaRow.pSchema, req.schemaRow.nCols)) {
+      req.schemaRow.nCols--;
+      if (req.colCmpr.nCols > req.schemaRow.nCols) req.colCmpr.nCols = req.schemaRow.nCols;
+    }
     req.pExtSchemas = me.pExtSchemas;
     req.virtualStb = TABLE_IS_VIRTUAL(me.flags);
 
@@ -957,6 +966,11 @@ int32_t getTableInfoFromSnapshot(SSnapContext* ctx, void** pBuf, int32_t* contLe
     req.commentLen = -1;
     req.ntb.schemaRow = me.ntbEntry.schemaRow;
     req.colCmpr = me.colCmpr;
+    // RECORD_RECV_TIME: drop the hidden receive-time column (always last) from the copies sent to the consumer
+    if (me.type == TSDB_NORMAL_TABLE && HAS_RECV_TIME_COL(req.ntb.schemaRow.pSchema, req.ntb.schemaRow.nCols)) {
+      req.ntb.schemaRow.nCols--;
+      if (req.colCmpr.nCols > req.ntb.schemaRow.nCols) req.colCmpr.nCols = req.ntb.schemaRow.nCols;
+    }
     req.pExtSchemas = me.pExtSchemas;
     req.colRef = me.colRef;
     req.series = me.series;
@@ -1033,6 +1047,10 @@ int32_t getMetaTableInfoFromSnapshot(SSnapContext* ctx, SMetaTableInfo* result) 
     } else if (ctx->subType == TOPIC_SUB_TYPE__DB && me.type == TSDB_NORMAL_TABLE) {
       result->suid = 0;
       result->schema = tCloneSSchemaWrapper(&me.ntbEntry.schemaRow);
+      // RECORD_RECV_TIME: the hidden receive-time column (always last) must not reach subscribers
+      if (result->schema != NULL && HAS_RECV_TIME_COL(result->schema->pSchema, result->schema->nCols)) {
+        result->schema->nCols--;
+      }
       if (me.pExtSchemas != NULL) {
         result->pExtSchemas = taosMemoryMalloc(sizeof(SExtSchema) * me.ntbEntry.schemaRow.nCols);
         TSDB_CHECK_NULL(result->pExtSchemas, code, lino, END, terrno);

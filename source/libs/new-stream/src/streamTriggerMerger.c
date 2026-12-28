@@ -70,6 +70,7 @@ typedef struct SSTriggerMetaDataList {
   int64_t      nextTs;
   SSTriggerMetaData *batchSource;
   SSTriggerMetaData  batchMeta;
+  SSTriggerMetaData  remaining;
   bool               batchHasMore;
 } SSTriggerMetaDataList;
 
@@ -161,6 +162,7 @@ void stTimestampSorterReset(SSTriggerTimestampSorter *pSorter) {
   }
 
   pSorter->flags = 0;
+  pSorter->windowPresenceOnly = false;
   pSorter->readRange = (STimeWindow){.skey = INT64_MAX, .ekey = INT64_MIN};
 
   if (pSorter->pMetaNodeBuf != NULL) {
@@ -264,12 +266,13 @@ _end:
 static FORCE_INLINE void stTimestampSorterMetaListMoveForward(SSTriggerMetaDataList *pList) {
   SSTriggerMetaDataNode *pHead = TD_DLIST_HEAD(pList);
   bool                   more = pList->batchHasMore;
+  bool                   resume = pList->batchSource == &pList->remaining;
   if (pList->batchSource) {
     pHead->pMeta = pList->batchSource;
     pList->batchSource = NULL;
     pList->batchHasMore = false;
   }
-  if (pHead != NULL && !more) {
+  if (pHead != NULL && !more && !resume) {
     TD_DLIST_POP(pList, pHead);
   }
   if (pList->pDataBlock != NULL) {
@@ -293,6 +296,9 @@ static int32_t stTimestampLowerBound(const int64_t *times, int32_t start, int32_
   return (int32_t)(before - times) + 1;
 }
 
+static int32_t stTimestampSorterLoadWindowPresence(SSTriggerTimestampSorter *pSorter,
+                                                  SSTriggerMetaDataList *pList);
+
 static int32_t stTimestampSorterMetaListSkip2Ts(SSTriggerTimestampSorter *pSorter, SSTriggerMetaDataList *pList,
                                                 int64_t ts) {
   int32_t             code = TSDB_CODE_SUCCESS;
@@ -310,6 +316,8 @@ static int32_t stTimestampSorterMetaListSkip2Ts(SSTriggerTimestampSorter *pSorte
     goto _end;
   }
 
+  code = stTimestampSorterLoadWindowPresence(pSorter, pList);
+  QUERY_CHECK_CODE(code, lino, _end);
   if (pList->pDataBlock == NULL) {
     pList->nextTs = ts;
   } else {
@@ -408,6 +416,44 @@ _end:
   return code;
 }
 
+static int32_t stTimestampSorterLoadWindowPresence(SSTriggerTimestampSorter *pSorter,
+                                                  SSTriggerMetaDataList *pList) {
+  if (!pSorter->windowPresenceOnly || pList->pDataBlock != NULL) return TSDB_CODE_SUCCESS;
+  const SSTriggerMetaDataNode *pHead = TD_DLIST_HEAD(pList);
+  if (pHead == NULL) return TSDB_CODE_SUCCESS;
+  const SSTriggerMetaData *pMeta = pHead->pMeta;
+  if (pMeta->presenceCount == 0 && pMeta->pPresenceTimes == NULL &&
+      (pMeta->nrows <= 0 || (pMeta->nrows > 2 && pMeta->skey != pMeta->ekey))) {
+    return TSDB_CODE_SUCCESS;
+  }
+  SStreamTriggerTask *pTask = pSorter->pTask;
+  SSDataBlock *pBlock = NULL;
+  int32_t code = createDataBlock(&pBlock);
+  if (code != TSDB_CODE_SUCCESS) return code;
+  SColumnInfoData ts = createColumnInfoData(TSDB_DATA_TYPE_TIMESTAMP, sizeof(TSKEY), PRIMARYKEY_TIMESTAMP_COL_ID);
+  int32_t rows = pMeta->pPresenceTimes != NULL ? pMeta->presenceCount : (pMeta->skey == pMeta->ekey ? 1 : 2);
+  code = blockDataAppendColInfo(pBlock, &ts);
+  if (code == TSDB_CODE_SUCCESS) code = blockDataEnsureCapacity(pBlock, rows);
+  if (code != TSDB_CODE_SUCCESS) {
+    blockDataDestroy(pBlock);
+    return code;
+  }
+  SColumnInfoData *pTs = TARRAY_GET_ELEM(pBlock->pDataBlock, 0);
+  if (pMeta->pPresenceTimes != NULL) {
+    memcpy(pTs->pData, pMeta->pPresenceTimes, rows * sizeof(TSKEY));
+  } else {
+    TSKEY *pTimes = (TSKEY *)pTs->pData;
+    pTimes[0] = pMeta->skey;
+    pTimes[rows - 1] = pMeta->ekey;
+  }
+  pBlock->info.rows = rows;
+  pList->pDataBlock = pBlock;
+  stTrace("stream history uses metadata for window presence, stream:0x%" PRIx64 ", uid:%" PRId64
+          ", range:[%" PRId64 ",%" PRId64 "], rows:%" PRId64,
+          pTask->task.streamId, pSorter->tbUid, pMeta->skey, pMeta->ekey, pMeta->nrows);
+  return TSDB_CODE_SUCCESS;
+}
+
 int32_t stTimestampSorterNextDataBlock(SSTriggerTimestampSorter *pSorter, SSDataBlock **ppDataBlock, int32_t *pStartIdx,
                                        int32_t *pEndIdx) {
   int32_t                code = TSDB_CODE_SUCCESS;
@@ -478,6 +524,9 @@ int32_t stTimestampSorterNextDataBlock(SSTriggerTimestampSorter *pSorter, SSData
       }
     }
     QUERY_CHECK_CONDITION(endTime >= pSorter->readRange.skey, code, lino, _end, TSDB_CODE_INTERNAL_ERROR);
+
+    code = stTimestampSorterLoadWindowPresence(pSorter, pList);
+    QUERY_CHECK_CODE(code, lino, _end);
 
     if (pList->pDataBlock != NULL) {
       int32_t          nrows = blockDataGetNumOfRows(pList->pDataBlock);
@@ -804,6 +853,17 @@ static int32_t stTimestampSorterBindBatch(SSTriggerTimestampSorter *pSorter, SSD
     int64_t skey = pTsData[0];
     int64_t ekey = pTsData[nrows - 1];
     QUERY_CHECK_CONDITION(skey >= pMeta->skey && ekey <= pMeta->ekey, code, lino, _end, TSDB_CODE_INTERNAL_ERROR);
+    if (!bounded && pTask->useVirtualTime && nrows >= STREAM_RETURN_ROWS_NUM &&
+        ekey < pMeta->ekey) {
+      // Ordinary virtual pages finish on a complete tick. Reopen the
+      // remaining range without changing metadata shared by other readers.
+      pList->remaining = *pMeta;
+      pList->remaining.skey = ekey + 1;
+      SET_TRIGGER_META_SKEY_INACCURATE(&pList->remaining);
+      pList->batchSource = &pList->remaining;
+      pList->batchMeta = *pMeta;
+      pMeta = TD_DLIST_HEAD(pList)->pMeta = &pList->batchMeta;
+    }
     pMeta->skey = skey;
     pMeta->ekey = ekey;
     pMeta->nrows = nrows;
@@ -908,6 +968,7 @@ void stVtableMergerDestroy(void *ptr) {
   taosArrayDestroyEx(pMerger->alignBuffers.sourceTimes, (FDelete)colDataDestroy);
   pMerger->alignBuffers.sourceTimes = NULL;
   blockDataDestroy(pMerger->alignBuffers.output);
+  taosArrayDestroy(pMerger->alignBuffers.rowOrigins);
   blockDataDestroy(pMerger->alignBuffers.spare);
   if (pMerger->pDataBlock != NULL) {
     blockDataDestroy(pMerger->pDataBlock);
@@ -946,11 +1007,14 @@ void stVtableMergerReset(SSTriggerVtableMerger *pMerger) {
   }
 
   pMerger->flags = 0;
+  pMerger->windowPresenceOnly = false;
   pMerger->readRange = (STimeWindow){.skey = INT64_MAX, .ekey = INT64_MIN};
   taosArrayDestroyEx(pMerger->alignBuffers.sourceTimes, (FDelete)colDataDestroy);
   pMerger->alignBuffers.sourceTimes = NULL;
   blockDataDestroy(pMerger->alignBuffers.output);
   pMerger->alignBuffers.output = NULL;
+  taosArrayDestroy(pMerger->alignBuffers.rowOrigins);
+  pMerger->alignBuffers.rowOrigins = NULL;
   blockDataEmpty(pMerger->pDataBlock);
 
   if (pMerger->pReaderInfos != NULL) {
@@ -1008,6 +1072,7 @@ int32_t stVtableMergerSetMergeInfo(SSTriggerVtableMerger *pMerger, STimeWindow *
     }
     code = stTimestampSorterSetSortInfo(pReader, pRange, pReaderInfo->pColRef->otbUid, 0, -1);
     QUERY_CHECK_CODE(code, lino, _end);
+    pReader->windowPresenceOnly = pMerger->windowPresenceOnly;
   }
 
   if (pMerger->pDataMerger && pMerger->pDataMerger->numOfSources < nTables) {
@@ -1120,6 +1185,31 @@ static int32_t stVtableMergerCopySourceTimes(SSTriggerAlignBuffers *buffers, con
   return 0;
 }
 
+// In a timestamp-only union the other cursor can supply a shared prefix. Only
+// advance the winner, so at least one copy stays in the merge tree. Stop before
+// any repeated timestamp: physical rows from the same cursor must stay distinct.
+static int32_t stVtableMergerCoveredRows(const SVtableMergerReaderInfo *reader, const SVtableMergerReaderInfo *peer) {
+  if (peer->pDataBlock == NULL || reader->bounded || peer->bounded ||
+      taosArrayGetSize(reader->pColRef->pColMatches) != 0) {
+    return 0;
+  }
+
+  const SColumnInfoData *left = TARRAY_GET_ELEM(reader->pDataBlock->pDataBlock, 0);
+  const SColumnInfoData *right = TARRAY_GET_ELEM(peer->pDataBlock->pDataBlock, 0);
+  if (left->reassigned || right->reassigned) return 0;
+
+  const int64_t *times = (const int64_t *)left->pData;
+  const int64_t *peerTimes = (const int64_t *)right->pData;
+  int32_t        count = 0;
+  for (int32_t i = reader->startIdx, j = peer->startIdx; i < reader->endIdx && j < peer->endIdx; ++i, ++j) {
+    if (colDataIsNull_s(left, i) || colDataIsNull_s(right, j) || times[i] != peerTimes[j]) break;
+    if (i + 1 < reader->endIdx && times[i + 1] == times[i]) break;
+    if (j + 1 < peer->endIdx && peerTimes[j + 1] == peerTimes[j]) break;
+    ++count;
+  }
+  return count;
+}
+
 static int32_t stVtableMergerCopyDataBlock(SSTriggerVtableMerger *pMerger, SVtableMergerReaderInfo *pReaderInfo,
                                            int64_t endTime, bool *pIsFull) {
   int32_t             code = TSDB_CODE_SUCCESS;
@@ -1144,15 +1234,22 @@ static int32_t stVtableMergerCopyDataBlock(SSTriggerVtableMerger *pMerger, SVtab
     --virStartIdx;
   }
 
-  void   *px = taosbsearch(&endTime, pOrigTsData + pReaderInfo->startIdx, pReaderInfo->endIdx - pReaderInfo->startIdx,
-                           sizeof(int64_t), compareInt64Val, TD_GT);
-  int32_t origEndIdx = (px != NULL) ? (POINTER_DISTANCE(px, pOrigTsData) / sizeof(int64_t)) : pReaderInfo->endIdx;
+  // Interleaved readers often contribute just one row before the next reader wins.
+  int32_t origEndIdx = pReaderInfo->endIdx;
+  int32_t next = pReaderInfo->startIdx + 1;
+  if (next < origEndIdx && pOrigTsData[next] > endTime) {
+    origEndIdx = next;
+  } else if (pOrigTsData[origEndIdx - 1] > endTime) {
+    const int64_t *after = taosbsearch(&endTime, pOrigTsData + pReaderInfo->startIdx,
+                                       origEndIdx - pReaderInfo->startIdx, sizeof(int64_t), compareInt64Val, TD_GT);
+    if (after != NULL) origEndIdx = (int32_t)(after - pOrigTsData);
+  }
 
   // copy data from original data block to virtual data block
   int32_t nRowsToCopy = TMIN(pVirDataBlock->info.capacity - virStartIdx, origEndIdx - pReaderInfo->startIdx);
   code = colDataAssignNRows(pVirTsCol, virStartIdx, pOrigTsCol, pReaderInfo->startIdx, nRowsToCopy);
   QUERY_CHECK_CODE(code, lino, _end);
-  int32_t nCols = taosArrayGetSize(pReaderInfo->pColRef->pColMatches);
+  int32_t nCols = pMerger->windowPresenceOnly ? 0 : taosArrayGetSize(pReaderInfo->pColRef->pColMatches);
   const SColumnInfoData *sourceTimes = taosArrayGetLast(pOrigDataBlock->pDataBlock);
   if (!sourceTimes || sourceTimes->info.colId != STREAM_WAL_PHYSICAL_TS_COL_ID) sourceTimes = NULL;
   for (int32_t i = 0; i < nCols; i++) {
@@ -1237,7 +1334,7 @@ _retrieve:
       continue;
     }
 
-    if (pMerger->nVirDataCols < nCols && pMerger->pPseudoCols == NULL) {
+    if (!pMerger->windowPresenceOnly && pMerger->nVirDataCols < nCols && pMerger->pPseudoCols == NULL) {
       // need to fetch pseudo columns
       needFetchDataBlock = true;
       break;
@@ -1268,19 +1365,28 @@ _retrieve:
       QUERY_CHECK_CODE(code, lino, _end);
     } else {
       int64_t endTime = pMerger->readRange.ekey;
+      int32_t covered = 0;
       if (TARRAY_SIZE(pMerger->pReaderInfos) > 1) {
         int32_t idx2 = 0;
         code = stMergeTreeGetSecondIndex(pMerger->pDataMerger, &idx2);
+        QUERY_CHECK_CODE(code, lino, _end);
         SVtableMergerReaderInfo *pReaderInfo2 = TARRAY_GET_ELEM(pMerger->pReaderInfos, idx2);
         if (pReaderInfo->nextTs == pReaderInfo2->nextTs) {
           endTime = TMIN(pReaderInfo->nextTs, endTime);
+          if (pTask->virScanTsOnly && pTask->pTimeAlign == NULL) {
+            covered = stVtableMergerCoveredRows(pReaderInfo, pReaderInfo2);
+          }
         } else {
           endTime = TMIN(pReaderInfo2->nextTs - 1, endTime);
         }
       }
       bool isFull = false;
-      code = stVtableMergerCopyDataBlock(pMerger, pReaderInfo, endTime, &isFull);
-      QUERY_CHECK_CODE(code, lino, _end);
+      if (covered > 0) {
+        pReaderInfo->startIdx += covered;
+      } else {
+        code = stVtableMergerCopyDataBlock(pMerger, pReaderInfo, endTime, &isFull);
+        QUERY_CHECK_CODE(code, lino, _end);
+      }
       SColumnInfoData *pOrigTsCol = taosArrayGet(pReaderInfo->pDataBlock->pDataBlock, 0);
       QUERY_CHECK_NULL(pOrigTsCol, code, lino, _end, terrno);
       int64_t *pOrigTsData = (int64_t *)pOrigTsCol->pData;
@@ -1303,7 +1409,7 @@ _retrieve:
 
   int32_t nrows = blockDataGetNumOfRows(pDataBlock);
   if (!needFetchDataBlock && nrows > 0) {
-    if (pMerger->nVirDataCols < nCols) {
+    if (!pMerger->windowPresenceOnly && pMerger->nVirDataCols < nCols) {
       QUERY_CHECK_NULL(pMerger->pPseudoCols, code, lino, _end, TSDB_CODE_INTERNAL_ERROR);
       int32_t nPseudoCols = blockDataGetNumOfCols(pMerger->pPseudoCols);
       QUERY_CHECK_CONDITION(pMerger->nVirDataCols + nPseudoCols == nCols, code, lino, _end, TSDB_CODE_INTERNAL_ERROR);
@@ -1728,8 +1834,8 @@ typedef struct SNewTimestampSorterSlice {
 typedef TD_DLIST(SNewTimestampSorterSlice) SNewTimestampSorterSliceList;
 
 static int32_t stNewTimestampSorterMetaCompare(const void *pLeft, const void *pRight) {
-  const SSTriggerMetaData *pLeftMeta = *(const SSTriggerMetaData *const *)pLeft;
-  const SSTriggerMetaData *pRightMeta = *(const SSTriggerMetaData *const *)pRight;
+  const SSTriggerWalMeta *pLeftMeta = *(const SSTriggerWalMeta *const *)pLeft;
+  const SSTriggerWalMeta *pRightMeta = *(const SSTriggerWalMeta *const *)pRight;
 
   if (pLeftMeta->skey < pRightMeta->skey) {
     return -1;
@@ -2059,6 +2165,10 @@ int32_t stNewTimestampSorterSetData(SSTriggerNewTimestampSorter *pSorter,
   QUERY_CHECK_CONDITION(!pSorter->inUse, code, lino, _end, TSDB_CODE_INVALID_PARA);
   QUERY_CHECK_NULL(pReaderKey, code, lino, _end, TSDB_CODE_INVALID_PARA);
 
+  QUERY_CHECK_CONDITION(pSlice->pSnapshotCache != NULL ||
+                            (pDataBlock != NULL && pSlice->startIdx >= 0 &&
+                             pSlice->endIdx >= pSlice->startIdx && pSlice->endIdx <= pDataBlock->info.rows),
+                        code, lino, _end, TSDB_CODE_INVALID_PARA);
   pSorter->inUse = true;
   pSorter->pDataBlock = pDataBlock;
   pSorter->tsSlotId = tsSlotId;
@@ -2093,13 +2203,13 @@ int32_t stNewTimestampSorterSetData(SSTriggerNewTimestampSorter *pSorter,
     pVerData = (int64_t *)pVerCol->pData;
   }
 
-  SSTriggerMetaData *pMeta = NULL;
+  SSTriggerWalMeta *pMeta = NULL;
   SObjListIter       iter;
   taosObjListInitIter(pMetas, &iter, TOBJLIST_ITER_FORWARD);
   if (isExtSource) {
-    pSortedMetas = taosArrayInit(0, sizeof(SSTriggerMetaData *));
+    pSortedMetas = taosArrayInit(0, sizeof(SSTriggerWalMeta *));
     QUERY_CHECK_NULL(pSortedMetas, code, lino, _end, terrno);
-    while ((pMeta = (SSTriggerMetaData *)taosObjListIterNext(&iter)) != NULL) {
+    while ((pMeta = (SSTriggerWalMeta *)taosObjListIterNext(&iter)) != NULL) {
       void *px = taosArrayPush(pSortedMetas, &pMeta);
       QUERY_CHECK_NULL(px, code, lino, _end, terrno);
     }
@@ -2119,9 +2229,9 @@ int32_t stNewTimestampSorterSetData(SSTriggerNewTimestampSorter *pSorter,
       if (metaIdx >= TARRAY_SIZE(pSortedMetas)) {
         break;
       }
-      pMeta = *(SSTriggerMetaData **)TARRAY_GET_ELEM(pSortedMetas, metaIdx++);
+      pMeta = *(SSTriggerWalMeta **)TARRAY_GET_ELEM(pSortedMetas, metaIdx++);
     } else {
-      pMeta = (SSTriggerMetaData *)taosObjListIterNext(&iter);
+      pMeta = (SSTriggerWalMeta *)taosObjListIterNext(&iter);
       if (pMeta == NULL) {
         break;
       }
@@ -2464,6 +2574,14 @@ int32_t stNewVtableMergerInit(SSTriggerNewVtableMerger *pMerger, struct SStreamT
   int32_t lino = 0;
 
   pMerger->pTask = pTask;
+  pMerger->trackRowOrigins = pDataBlock == pTask->pVirtTrigBlock &&
+                             pTask->triggerType == STREAM_TRIGGER_STATE &&
+                             (!isTrueForSatisfied(&pTask->stateStartTrueForInfo, 0, 0, 0) ||
+                              !isTrueForSatisfied(&pTask->stateEndTrueForInfo, 0, 0, 0));
+  if (pMerger->trackRowOrigins) {
+    pMerger->pRowOrigins = taosArrayInit(16, sizeof(SSTriggerVtableRowOrigin));
+    QUERY_CHECK_NULL(pMerger->pRowOrigins, code, lino, _end, terrno);
+  }
   pMerger->timeAlignTrigger = pTask->pTimeAlign && pDataBlock == pTask->pVirtTrigBlock;
   code = createOneDataBlock(pDataBlock, false, &pMerger->pDataBlock);
   QUERY_CHECK_CODE(code, lino, _end);
@@ -2517,6 +2635,7 @@ void stNewVtableMergerDestroy(void *ptr) {
   taosArrayDestroyEx(pMerger->alignBuffers.sourceTimes, (FDelete)colDataDestroy);
   pMerger->alignBuffers.sourceTimes = NULL;
   blockDataDestroy(pMerger->alignBuffers.output);
+  taosArrayDestroy(pMerger->alignBuffers.rowOrigins);
   blockDataDestroy(pMerger->alignBuffers.spare);
   if (pMerger->pDataBlock != NULL) {
     blockDataDestroy(pMerger->pDataBlock);
@@ -2536,6 +2655,8 @@ void stNewVtableMergerDestroy(void *ptr) {
     taosArrayDestroyEx(pMerger->pReaderInfos, stNewVtableMergerDestoryReaderInfo);
     pMerger->pReaderInfos = NULL;
   }
+  taosArrayDestroy(pMerger->pRowOrigins);
+  pMerger->pRowOrigins = NULL;
   if (pMerger->pDataMerger != NULL) {
     tMergeTreeDestroy(&pMerger->pDataMerger);
     pMerger->pDataMerger = NULL;
@@ -2553,7 +2674,10 @@ void stNewVtableMergerReset(SSTriggerNewVtableMerger *pMerger) {
   pMerger->alignBuffers.sourceTimes = NULL;
   blockDataDestroy(pMerger->alignBuffers.output);
   pMerger->alignBuffers.output = NULL;
+  taosArrayDestroy(pMerger->alignBuffers.rowOrigins);
+  pMerger->alignBuffers.rowOrigins = NULL;
   blockDataEmpty(pMerger->pDataBlock);
+  taosArrayClear(pMerger->pRowOrigins);
 
   if (pMerger->pPseudoColValues != NULL) {
     blockDataEmpty(pMerger->pPseudoColValues);
@@ -2591,7 +2715,8 @@ static int32_t stNewVtableMergerAddSource(SSTriggerNewVtableMerger *pMerger, int
     code = stNewTimestampSorterInit(pReaderInfo->pReader, pTask, 0);
     QUERY_CHECK_CODE(code, lino, _end);
   }
-  QUERY_CHECK_CONDITION(pMeta != NULL || pSlice->pSnapshotCache != NULL, code, lino, _end, TSDB_CODE_INTERNAL_ERROR);
+  QUERY_CHECK_CONDITION(pMeta != NULL || pSlice->pSnapshotCache != NULL,
+                        code, lino, _end, TSDB_CODE_INTERNAL_ERROR);
   int32_t readerTsSlotId = tsSlotId;
   for (int32_t i = 0; i < TARRAY_SIZE(pColRef->pNewColMatches); ++i) {
     SSTriggerColMatch *pMatch = TARRAY_GET_ELEM(pColRef->pNewColMatches, i);
@@ -2799,6 +2924,67 @@ static int32_t stVtableMergerAssignColRows(SColumnInfoData *pDst, int32_t dstSta
   return TSDB_CODE_SUCCESS;
 }
 
+static int32_t stNewVtableMergerRecordOrigins(SSTriggerNewVtableMerger *pMerger,
+                                               const SNewVtableMergerReaderInfo *pReaderInfo,
+                                               int32_t sourceStart, int32_t outputStart, int32_t count) {
+  if (!pMerger->trackRowOrigins) {
+    return TSDB_CODE_SUCCESS;
+  }
+
+  SSTriggerNewTimestampSorter *pReader = pReaderInfo->pReader;
+  SSDataBlock *pSource = pReader->pDataBlock;
+  SColumnInfoData *pVersion = NULL;
+  if (!stTriggerReaderKindIsExternal(pReader->readerKey.readerKind)) {
+    int32_t versionSlot = blockDataGetNumOfCols(pSource) - 1 - pReader->verColBias;
+    if (versionSlot < 0) {
+      return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+    }
+    pVersion = taosArrayGet(pSource->pDataBlock, versionSlot);
+    if (pVersion == NULL || pVersion->info.type != TSDB_DATA_TYPE_BIGINT || pVersion->pData == NULL) {
+      return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+    }
+  }
+
+  for (int32_t row = 0; row < count; ++row) {
+    int32_t sourceRow = sourceStart + row;
+    if (pVersion != NULL && colDataIsNull_s(pVersion, sourceRow)) {
+      return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+    }
+    SSTriggerVtableRowOrigin origin = {.readerKey = pReader->readerKey,
+                                       .version = pVersion == NULL ? 0 : ((int64_t *)pVersion->pData)[sourceRow],
+                                       .vgId = pReaderInfo->pColRef->otbVgId,
+                                       .rowIndex = outputStart + row};
+    if (taosArrayPush(pMerger->pRowOrigins, &origin) == NULL) {
+      return terrno;
+    }
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+static void stNewVtableMergerFilterOrigins(SSTriggerNewVtableMerger *pMerger, const bool *pSelected,
+                                            int32_t rowCount) {
+  if (!pMerger->trackRowOrigins) {
+    return;
+  }
+  int32_t rowMap[VTABLE_MERGER_NROWS_PER_BLOCK];
+  int32_t next = 0;
+  for (int32_t row = 0; row < rowCount; ++row) {
+    rowMap[row] = pSelected[row] ? next++ : -1;
+  }
+  int32_t kept = 0;
+  for (int32_t index = 0; index < taosArrayGetSize(pMerger->pRowOrigins); ++index) {
+    SSTriggerVtableRowOrigin *pOrigin = taosArrayGet(pMerger->pRowOrigins, index);
+    int32_t outputRow = rowMap[pOrigin->rowIndex];
+    if (outputRow < 0) {
+      continue;
+    }
+    SSTriggerVtableRowOrigin *pDst = taosArrayGet(pMerger->pRowOrigins, kept++);
+    *pDst = *pOrigin;
+    pDst->rowIndex = outputRow;
+  }
+  TARRAY_SIZE(pMerger->pRowOrigins) = kept;
+}
+
 static int32_t stNewVtableMergerDoRetrieve(SSTriggerNewVtableMerger *pMerger, int32_t *pLastReader, bool *filled) {
   int32_t             code = TSDB_CODE_SUCCESS;
   int32_t             lino = 0;
@@ -2859,6 +3045,8 @@ static int32_t stNewVtableMergerDoRetrieve(SSTriggerNewVtableMerger *pMerger, in
     // copy whole data block from the single original table
     int32_t nRowsToCopy =
         TMIN(VTABLE_MERGER_NROWS_PER_BLOCK - virStartIdx, pReaderInfo->endIdx - pReaderInfo->startIdx);
+    code = stNewVtableMergerRecordOrigins(pMerger, pReaderInfo, pReaderInfo->startIdx, virStartIdx, nRowsToCopy);
+    QUERY_CHECK_CODE(code, lino, _end);
     code = colDataAssignNRows(pVirTsCol, virStartIdx, pOrigTsCol, pReaderInfo->startIdx, nRowsToCopy);
     QUERY_CHECK_CODE(code, lino, _end);
     for (int32_t i = 0; i < nCols; i++) {
@@ -2880,6 +3068,8 @@ static int32_t stNewVtableMergerDoRetrieve(SSTriggerNewVtableMerger *pMerger, in
     }
   } else {
     // copy single row from the selected original table
+    code = stNewVtableMergerRecordOrigins(pMerger, pReaderInfo, pReaderInfo->startIdx, virStartIdx, 1);
+    QUERY_CHECK_CODE(code, lino, _end);
     QUERY_CHECK_CONDITION(!colDataIsNull_s(pOrigTsCol, pReaderInfo->startIdx), code, lino, _end,
                           TSDB_CODE_INVALID_PARA);
     char *pData = colDataGetData(pOrigTsCol, pReaderInfo->startIdx);
@@ -2939,6 +3129,7 @@ int32_t stNewVtableMergerNextDataBlock(SSTriggerNewVtableMerger *pMerger, SSData
 
 _retrieve:
   blockDataReset(pMerger->pDataBlock);
+  taosArrayClear(pMerger->pRowOrigins);
   // set all columns to NULL by default
   int32_t ncols = blockDataGetNumOfCols(pMerger->pDataBlock);
   for (int32_t i = 0; i < ncols; i++) {
@@ -2978,6 +3169,11 @@ _retrieve:
       int32_t status = 0;
       code = filterExecute(pMerger->pFilter, pMerger->pDataBlock, &p, NULL, ncols, &status);
       QUERY_CHECK_CODE(code, lino, _end);
+      if (status == FILTER_RESULT_NONE_QUALIFIED) {
+        if (pMerger->pRowOrigins != NULL) taosArrayClear(pMerger->pRowOrigins);
+      } else if (status == FILTER_RESULT_PARTIAL_QUALIFIED) {
+        stNewVtableMergerFilterOrigins(pMerger, (bool *)p->pData, nrows);
+      }
       code = trimDataBlock(pMerger->pDataBlock, nrows, (bool *)p->pData);
       QUERY_CHECK_CODE(code, lino, _end);
       colDataDestroy(p);
@@ -3017,7 +3213,7 @@ _end:
 
 int32_t stVtableMergerAlignBlock(SSTimeAlignState *state, const SArray *slots, uint64_t uid, int32_t tsSlot,
                                  SFilterInfo *filter, SSDataBlock *block, const SArray *sourceTimes,
-                                 int32_t timeOffset) {
+                                 int32_t timeOffset, SArray *rowOrigins) {
   for (int32_t i = 0; i < taosArrayGetSize(slots); ++i) {
     const SSTimeAlignSlot *slot = taosArrayGet(slots, i);
     if (slot->outputSlot != blockDataGetNumOfCols(block)) return TSDB_CODE_INVALID_MSG;
@@ -3029,5 +3225,5 @@ int32_t stVtableMergerAlignBlock(SSTimeAlignState *state, const SArray *slots, u
     SColumnInfoData *out = taosArrayGet(block->pDataBlock, slot->outputSlot);
     TAOS_CHECK_RETURN(colInfoDataEnsureCapacity(out, block->info.capacity, true));
   }
-  return stTimeAlignApplyFiltered(state, uid, slots, tsSlot, block, filter, sourceTimes, timeOffset);
+  return stTimeAlignApplyFiltered(state, uid, slots, tsSlot, block, filter, sourceTimes, timeOffset, rowOrigins);
 }

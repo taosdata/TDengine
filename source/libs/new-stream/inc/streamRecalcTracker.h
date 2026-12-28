@@ -50,7 +50,7 @@ typedef struct SStreamRecalcAttemptRef {
 
 typedef enum EStreamRecalcAttemptDecision {
   STREAM_RECALC_ATTEMPT_NONE = 0,
-  STREAM_RECALC_ATTEMPT_RETRY = 1,
+  STREAM_RECALC_ATTEMPT_RETRY = 1,  // Reserved for compatibility with older enum values.
   STREAM_RECALC_ATTEMPT_EXHAUSTED = 2,
 } EStreamRecalcAttemptDecision;
 
@@ -107,6 +107,8 @@ int32_t stRecalcContributorsAdd(SStreamRecalcTracker *pTracker, SArray **ppContr
 int32_t stRecalcContributorsMerge(SArray **ppDst, const SArray *pSrc);
 int32_t stRecalcTrackerConfirmGroupPrefix(SStreamRecalcTracker *pTracker, int64_t gid, TSKEY confirmedThrough,
                                           const SArray *pContributors);
+int32_t stRecalcTrackerSetGroupDataRange(SStreamRecalcTracker *pTracker, int64_t gid, SStreamProgressRange range,
+                                         const SArray *pContributors);
 typedef struct SStreamRecalcNoDataGroups SStreamRecalcNoDataGroups;
 /*
  * Preparation allocates the confirmation state and normalizes empty groups to
@@ -119,23 +121,24 @@ int32_t stRecalcTrackerPrepareNoDataGroups(SStreamRecalcTracker *pTracker, int64
 int32_t stRecalcTrackerCommitNoDataGroups(SStreamRecalcTracker *pTracker, const SStreamRecalcNoDataGroups *pGroups);
 void    stRecalcTrackerDestroyNoDataGroups(SStreamRecalcNoDataGroups **ppGroups);
 int32_t stRecalcAttemptCreate(size_t contributorCapacity, SStreamRecalcAttemptState **ppAttempt);
+void    stRecalcAttemptLimitProgressToScan(SStreamRecalcAttemptState *pAttempt);
 void    stRecalcAttemptDestroy(SStreamRecalcAttemptState **ppAttempt);
 /*
  * Tracker calls are internally serialized; the tracker owner must prevent
  * destroy while calls are in flight. ActivateAttempt transfers *ppAttempt to
  * the tracker on success and clears it. Completion/failure APIs return the
- * operation status; when they return success, callers must also inspect the
- * supplied outcome decision to distinguish retry from exhaustion. The
- * execution ordinal is bounded by STREAM_RECALC_MAX_ATTEMPT_ORDINAL.
+ * operation status. The outcome reports when a failed attempt has drained
+ * all registered requests and can be retired.
  */
 int32_t stRecalcTrackerActivateAttempt(SStreamRecalcTracker *pTracker, SStreamRecalcAttemptState **ppAttempt,
                                        int64_t gid, SStreamProgressRange scanRange, SStreamProgressRange calcRange,
                                        const SArray *pContributors, SStreamRecalcAttemptRef *pRef);
-int32_t stRecalcTrackerStartRetry(SStreamRecalcTracker *pTracker, uint64_t chainId, SStreamRecalcAttemptRef *pRef);
 int32_t stRecalcTrackerRecordAttemptFailure(SStreamRecalcTracker *pTracker, SStreamRecalcAttemptRef attempt,
                                             int32_t errorCode, SStreamRecalcAttemptOutcome *pOutcome);
 int32_t stRecalcTrackerBeginAttemptStep(SStreamRecalcTracker *pTracker, SStreamRecalcAttemptRef attempt, int64_t gid,
                                         SStreamProgressRange stepRange, const SArray *pContributors, uint64_t *pStepId);
+int32_t stRecalcTrackerSetAttemptStepEnd(SStreamRecalcTracker *pTracker, SStreamRecalcAttemptRef attempt,
+                                         uint64_t stepId, TSKEY end);
 int32_t stRecalcTrackerAddAttemptReader(SStreamRecalcTracker *pTracker, SStreamRecalcAttemptRef attempt,
                                         uint64_t stepId, uint64_t requestToken);
 int32_t stRecalcTrackerCompleteAttemptReader(SStreamRecalcTracker *pTracker, SStreamRecalcAttemptRef attempt,

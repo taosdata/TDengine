@@ -278,6 +278,94 @@ class TestStreamVtableDropUnrelatedDb:
                     raise RuntimeError(message)
         tdLog.info("virtual-child stream survives unrelated database removal [passed]")
 
+    def do_restart_after_unrelated_db_changes(self):
+        tdStream.ensureSnode()
+        created = []
+        stream_created = False
+        try:
+            for database in (self.unrelated_db, self.src_db, self.db):
+                tdSql.execute(f"create database {database} vgroups 1 buffer 8 dnodes '1'")
+                created.append(database)
+            tdSql.execute(
+                f"create stable {self.src_db}.meters "
+                "(ts timestamp, temp double, running int) tags (equipment varchar(32))"
+            )
+            tdSql.execute(f"create table {self.src_db}.m1 using {self.src_db}.meters tags ('machine-1')")
+            tdSql.execute(
+                f"create stable {self.db}.vst (ts timestamp, temp double, running int) "
+                "tags (equipment varchar(32)) virtual 1"
+            )
+            tdSql.execute(
+                f"create vtable {self.db}.v1 (temp from {self.src_db}.m1.temp, "
+                f"running from {self.src_db}.m1.running) using {self.db}.vst "
+                f"tags (from {self.src_db}.m1.equipment)"
+            )
+            tdSql.execute(
+                f"create stream {self.db}.{self.stream} "
+                "event_window(start with running > 0 end with running = 0) "
+                f"from {self.db}.v1 into {self.db}.out_event "
+                "as select _twstart as ts, last(temp) as temperature, last(equipment) as equipment "
+                f"from {self.db}.v1 where ts >= _twstart and ts < _twend"
+            )
+            stream_created = True
+            self.equipment = "machine-1"
+            self.wait_status("Running")
+            stream_query = (
+                "select stream_id from information_schema.ins_streams "
+                f"where db_name='{self.db}' and stream_name='{self.stream}'"
+            )
+            tdSql.query(stream_query)
+            tdSql.checkRows(1)
+            stream_id = tdSql.getData(0, 0)
+            self.insert_window(65)
+            self.check_output([65])
+            tdSql.execute("create database vt_restart_new vgroups 2 buffer 8")
+            created.append("vt_restart_new")
+            tdSql.execute(f"drop database {self.unrelated_db} force")
+            sc.dnodeRestartAll()
+            self.wait_status("Running")
+            tdSql.checkResultsByArray(stream_query, [(stream_id,)], retry=10)
+            self.insert_window(66)
+            self.check_output([65, 66])
+        finally:
+            original_error = sys.exc_info()[1]
+            errors = []
+            cleanup = [f"drop stream if exists {self.db}.{self.stream}"] if stream_created else []
+            cleanup.extend(f"drop database if exists {db} force" for db in reversed(created))
+            for statement in cleanup:
+                try:
+                    tdSql.execute(statement)
+                except Exception as error:
+                    errors.append(f"{statement}: {error}")
+            if errors:
+                message = "cleanup failures: " + "; ".join(errors)
+                if original_error is not None:
+                    tdLog.info(message)
+                else:
+                    raise RuntimeError(message)
+        print("virtual-table stream survives unrelated database changes and restart [passed]")
+
+    def test_stream_vtable_restart_after_unrelated_db_changes(self):
+        """Virtual-table stream recovery after unrelated database changes.
+
+        1. Create an event-window stream and verify an initial output event.
+        2. Create an unrelated database, FORCE drop an older database, and restart all nodes.
+        3. Require the original stream ID, Running status, and a new output event.
+
+        Catalog:
+            - Streams:VirtualTable
+
+        Since: v3.4.4.4
+
+        Labels: common,ci,stream,vtable
+
+        Jira: None
+
+        History:
+            - 2026-12-10 Codex Cover Feishu defect 7205444038.
+        """
+        self.do_restart_after_unrelated_db_changes()
+
     @pytest.mark.parametrize("chain,split", [(False, False), (True, False), (False, True)])
     def test_stream_vtable_drop_unrelated_db(self, chain, split):
         """Virtual-child event streams survive deletion of an unrelated database.

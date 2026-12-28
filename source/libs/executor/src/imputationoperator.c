@@ -192,6 +192,8 @@ int32_t createGenericAnalysisOperatorInfo(SOperatorInfo* downstream, SPhysiNode*
                   pInfo, pTaskInfo);
   pOperator->fpSet = createOperatorFpSet(optrDummyOpenFn, imputationNext, NULL, analysisDestroyOperatorInfo,
                                          optrDefaultBufFn, NULL, optrDefaultGetNextExtFn, NULL);
+  // imputationNext always returns binfo.pRes.
+  optrRegisterResField(pOperator, &pInfo->binfo.pRes);
 
   code = blockDataEnsureCapacity(pInfo->binfo.pRes, pOperator->resultInfo.capacity);
   QUERY_CHECK_CODE(code, lino, _error);
@@ -833,7 +835,7 @@ static int32_t doAnalysis(SAnalysisOperatorInfo* pInfo, SExecTaskInfo* pTaskInfo
   code = doAnalysisImpl(pInfo, pSupp, pRes, id);
   QUERY_CHECK_CODE(code, lino, _end);
 
-  uInfo("%s block:%d, analysis finalize", id, pSupp->numOfBlocks);
+  uDebug("%s block:%d, analysis finalize", id, pSupp->numOfBlocks);
 
 _end:
   pSupp->numOfBlocks = 0;

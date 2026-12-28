@@ -1114,15 +1114,17 @@ static int32_t stIntervalRanges(const SWindowChainLayerState *pLayer, const SWin
       int32_t code = stPushRange(pRanges, start, end);
       if (code != TSDB_CODE_SUCCESS) return code;
     }
-    TSKEY next = getNextTimeWindowStart(&interval, start, TSDB_ORDER_ASC);
+    TSKEY next = taosTimeNextFromEnd(&interval, start, end, TSDB_ORDER_ASC);
     if (next <= start || next > ts) break;
     start = next;
   }
   return TSDB_CODE_SUCCESS;
 }
 
-static int32_t stNextTimeRange(const SWindowChainLayerState *pLayer, const SWindowChainPolicy *pPolicy,
-                               const STimeWindow *pCurrent, STimeWindow *pNext) {
+static int32_t stNextTimeRange(const SWindowChainLayerState *pLayer,
+                               const SWindowChainPolicy *pPolicy,
+                               const STimeWindow *pCurrent, bool complete,
+                               STimeWindow *pNext) {
   const SSlidingTrigger *pSliding = &pLayer->pSpec->trigger.sliding;
   if (pLayer->pureSliding) {
     if (pCurrent->ekey == INT64_MAX) return TSDB_CODE_INVALID_PARA;
@@ -1130,7 +1132,9 @@ static int32_t stNextTimeRange(const SWindowChainLayerState *pLayer, const SWind
     if (code != TSDB_CODE_SUCCESS) return code;
   } else {
     SInterval interval = stBuildInterval(pSliding, false, pPolicy);
-    TSKEY     start = getNextTimeWindowStart(&interval, pCurrent->skey, TSDB_ORDER_ASC);
+    TSKEY end = complete ? pCurrent->ekey : TSKEY_MIN;
+    TSKEY start =
+        taosTimeNextFromEnd(&interval, pCurrent->skey, end, TSDB_ORDER_ASC);
     if (start == INT64_MIN || start == INT64_MAX || start <= pCurrent->skey) return TSDB_CODE_INVALID_PARA;
     *pNext = (STimeWindow){.skey = start, .ekey = taosTimeGetIntervalEnd(start, &interval)};
   }
@@ -1190,7 +1194,8 @@ static int32_t stWindowChainGetTimestamp(const SWindowChainLayerState *pLayer, c
 }
 
 static int32_t stWindowChainStateDatumBytes(const SColumnInfoData *pColumn, const char *pData) {
-  return IS_VAR_DATA_TYPE(pColumn->info.type) ? varDataTLen(pData) : pColumn->info.bytes;
+  return IS_VAR_DATA_TYPE(pColumn->info.type) ? calcStrBytesByType(pColumn->info.type, (char *)pData)
+                                              : pColumn->info.bytes;
 }
 
 static int32_t stWindowChainCountRowMatches(const SArray *pSlots, const SWindowChainRowRef *pRow, bool *pMatches) {
@@ -2252,6 +2257,8 @@ static int32_t stAdvanceTimeLeafRanges(SWindowChainState *pState, TSKEY progress
   SWindowChainLayerState *pLeaf = &pState->layers[pState->numLayers - 1];
   const int32_t           numInstances = taosArrayGetSize(pLeaf->pInstances);
   int32_t                 instanceIndex = 0;
+  // The initial cursor may have come from a checkpoint.
+  bool complete = false;
   while (pLeaf->timeCursorInitialized && stTimeRangeComplete(pLeaf, progress, inputType, includeBoundary)) {
     SWindowChainInstance  empty = {.start = pLeaf->nextTimeRange.skey, .end = pLeaf->nextTimeRange.ekey, .rownum = 0};
     SWindowChainInstance *pInstance = &empty;
@@ -2278,9 +2285,11 @@ static int32_t stAdvanceTimeLeafRanges(SWindowChainState *pState, TSKEY progress
       break;
     }
     STimeWindow next = {0};
-    int32_t     code = stNextTimeRange(pLeaf, &pState->policy, &pLeaf->nextTimeRange, &next);
+    int32_t code = stNextTimeRange(pLeaf, &pState->policy,
+                                   &pLeaf->nextTimeRange, complete, &next);
     if (code != TSDB_CODE_SUCCESS) return code;
     pLeaf->nextTimeRange = next;
+    complete = true;
   }
   for (int32_t i = 0; i < instanceIndex; ++i) {
     int32_t code = stWindowChainRemoveInstance(pState, pState->numLayers - 1, 0);

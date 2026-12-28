@@ -138,7 +138,7 @@ TEST(NodesCodeTest, legacyAndCurrentNodesCanShareOneList) {
 }
 
 TEST(NodesCodeTest, currentSharedNamesPreserveNodeIdentity) {
-  for (ENodeType type : {QUERY_NODE_PHYSICAL_PLAN_EXTERNAL_WINDOW, QUERY_NODE_PHYSICAL_PLAN_HASH_EXTERNAL,
+  for (ENodeType type : {QUERY_NODE_PHYSICAL_PLAN_HASH_EXTERNAL,
                          QUERY_NODE_LOGIC_PLAN_WINDOW_FUNC, QUERY_NODE_PHYSICAL_PLAN_WINDOW_FUNC}) {
     SCOPED_TRACE(type);
     const std::string name = nodesNodeName(type);
@@ -761,8 +761,7 @@ static int8_t* interpModeRef(SNode* pNode) {
   }
 }
 
-// The msg codec only covers physical plan nodes, so logic nodes are checked
-// through clone + JSON only.
+// Check TLV as well when the node type has a message codec.
 template <typename T>
 static void checkNodeFieldRoundTrips(ENodeType type, bool checkMsg,
                                      T expected,
@@ -927,6 +926,16 @@ TEST(NodesPartitionPhasedModeTest, cloneAndSerializationRoundTrips) {
                                      true);
 }
 
+TEST(NodesPartitionFirstAggTest, cloneAndSerializationRoundTrips) {
+  for (bool enabled : {false, true}) {
+    checkNodeFieldRoundTrips<bool>(
+        QUERY_NODE_LOGIC_PLAN_PARTITION, true, enabled, [](SNode* pNode) {
+          auto* partition = reinterpret_cast<SPartitionLogicNode*>(pNode);
+          return &partition->partitionFirstAgg;
+        });
+  }
+}
+
 static bool* partitionExtWinGroupBatchRef(SNode* pNode) {
   switch (nodeType(pNode)) {
     case QUERY_NODE_LOGIC_PLAN_PARTITION:
@@ -1038,6 +1047,538 @@ TEST(NodesMergeOuterGroupPhaseModeTest,
   SMergePhysiNode* pMsgMerge = (SMergePhysiNode*)msgNode.get();
   EXPECT_TRUE(pMsgMerge->inputWithGroupId);
   EXPECT_TRUE(pMsgMerge->outerGroupPhaseMode);
+}
+
+TEST(NodesCodeTest, downstreamSourceJsonRoundTripPreservesOutputShardRoute) {
+  SNode* pNode = NULL;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesMakeNode(QUERY_NODE_DOWNSTREAM_SOURCE, &pNode));
+  std::unique_ptr<SNode, void (*)(SNode*)> sourceGuard(pNode, nodesDestroyNode);
+  SDownstreamSourceNode* pSource = (SDownstreamSourceNode*)pNode;
+  pSource->clientId = 11;
+  pSource->taskId = 22;
+  pSource->sId = 33;
+  pSource->execId = 44;
+  pSource->fetchMsgType = 55;
+  pSource->outputShardId = 3;
+  pSource->outputShardVersion = 8;
+  pSource->routeId = 7;
+  pSource->routeVersion = 9;
+  pSource->sourceRange.type = PARA_EXEC_TABLE;
+  pSource->sourceRange.tableListVersion = 10;
+  pSource->sourceRange.range.ordinal.begin = 4;
+  pSource->sourceRange.range.ordinal.end = 6;
+
+  char* pJson = NULL;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesNodeToString(pNode, false, &pJson, NULL));
+  std::unique_ptr<char, void (*)(char*)> jsonGuard(pJson, freeTestBuffer);
+  ASSERT_NE(nullptr, pJson);
+
+  SNode* pDecodedNode = NULL;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesStringToNode(pJson, &pDecodedNode));
+  std::unique_ptr<SNode, void (*)(SNode*)> decodedGuard(pDecodedNode, nodesDestroyNode);
+  ASSERT_NE(nullptr, pDecodedNode);
+  ASSERT_EQ(QUERY_NODE_DOWNSTREAM_SOURCE, nodeType(pDecodedNode));
+  SDownstreamSourceNode* pDecoded = (SDownstreamSourceNode*)pDecodedNode;
+  EXPECT_EQ(3, pDecoded->outputShardId);
+  EXPECT_EQ(8U, pDecoded->outputShardVersion);
+  EXPECT_EQ(7, pDecoded->routeId);
+  EXPECT_EQ(9U, pDecoded->routeVersion);
+  EXPECT_EQ(PARA_EXEC_TABLE, pDecoded->sourceRange.type);
+  EXPECT_EQ(10U, pDecoded->sourceRange.tableListVersion);
+  EXPECT_EQ(4, pDecoded->sourceRange.range.ordinal.begin);
+  EXPECT_EQ(6, pDecoded->sourceRange.range.ordinal.end);
+}
+
+TEST(NodesCodeTest, physicalParaContractJsonRoundTripPreservesStaticFields) {
+  SProjectPhysiNode* pProject = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesMakeNode(QUERY_NODE_PHYSICAL_PLAN_PROJECT, (SNode**)&pProject));
+  std::unique_ptr<SNode, void (*)(SNode*)> projectGuard((SNode*)pProject, nodesDestroyNode);
+  pProject->node.paraPlan.operatorIdentity.ordinal = 19;
+  pProject->node.paraPlan.operatorIdentity.assigned = true;
+  pProject->node.paraPlan.para.enabled = true;
+  pProject->node.paraPlan.para.force = true;
+  pProject->node.paraPlan.para.inputType = PARA_EXEC_TABLE;
+  pProject->node.paraPlan.para.inputMethod = PARA_METHOD_RANGE;
+  pProject->node.paraPlan.para.maxParaCount = 5;
+  pProject->node.paraPlan.para.allowAdjust = true;
+  pProject->node.paraPlan.para.forceDownstreamSameNode = true;
+  pProject->node.paraPlan.para.outputMode = OUTPUT_SHARD_STATIC_ROUTE;
+  pProject->node.paraPlan.para.fetchMode = PARA_FETCH_CONCURRENT;
+  pProject->node.paraPlan.para.localMergeScope = LOCAL_MERGE_DNODE_VNODE_TASKS;
+  pProject->node.paraPlan.para.localMergeRole = LOCAL_MERGE_ROLE_PRODUCER;
+  pProject->node.paraPlan.para.localMergeFunctionId = 23;
+  pProject->node.paraPlan.para.localMergeReducerId = 29;
+  pProject->node.paraPlan.para.localMergeRange.type = PARA_EXEC_TIME_RANGE;
+  pProject->node.paraPlan.para.localMergeRange.range.timeRange.begin = 100;
+  pProject->node.paraPlan.para.localMergeRange.range.timeRange.endExclusive = 200;
+
+  char* pJson = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesNodeToString((SNode*)pProject, false, &pJson, nullptr));
+  std::unique_ptr<char, void (*)(char*)> jsonGuard(pJson, freeTestBuffer);
+  ASSERT_NE(nullptr, pJson);
+
+  SNode* pDecodedNode = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesStringToNode(pJson, &pDecodedNode));
+  std::unique_ptr<SNode, void (*)(SNode*)> decodedGuard(pDecodedNode, nodesDestroyNode);
+  ASSERT_EQ(QUERY_NODE_PHYSICAL_PLAN_PROJECT, nodeType(pDecodedNode));
+  SProjectPhysiNode* pDecoded = (SProjectPhysiNode*)pDecodedNode;
+  EXPECT_EQ(19, pDecoded->node.paraPlan.operatorIdentity.ordinal);
+  EXPECT_TRUE(pDecoded->node.paraPlan.operatorIdentity.assigned);
+  EXPECT_TRUE(pDecoded->node.paraPlan.para.enabled);
+  EXPECT_TRUE(pDecoded->node.paraPlan.para.force);
+  EXPECT_EQ(PARA_EXEC_TABLE, pDecoded->node.paraPlan.para.inputType);
+  EXPECT_EQ(PARA_METHOD_RANGE, pDecoded->node.paraPlan.para.inputMethod);
+  EXPECT_EQ(5, pDecoded->node.paraPlan.para.maxParaCount);
+  EXPECT_TRUE(pDecoded->node.paraPlan.para.allowAdjust);
+  EXPECT_TRUE(pDecoded->node.paraPlan.para.forceDownstreamSameNode);
+  EXPECT_EQ(OUTPUT_SHARD_STATIC_ROUTE, pDecoded->node.paraPlan.para.outputMode);
+  EXPECT_EQ(PARA_FETCH_CONCURRENT, pDecoded->node.paraPlan.para.fetchMode);
+  EXPECT_EQ(LOCAL_MERGE_DNODE_VNODE_TASKS, pDecoded->node.paraPlan.para.localMergeScope);
+  EXPECT_EQ(LOCAL_MERGE_ROLE_PRODUCER, pDecoded->node.paraPlan.para.localMergeRole);
+  EXPECT_EQ(23, pDecoded->node.paraPlan.para.localMergeFunctionId);
+  EXPECT_EQ(29, pDecoded->node.paraPlan.para.localMergeReducerId);
+  EXPECT_EQ(PARA_EXEC_TIME_RANGE, pDecoded->node.paraPlan.para.localMergeRange.type);
+  EXPECT_EQ(100, pDecoded->node.paraPlan.para.localMergeRange.range.timeRange.begin);
+  EXPECT_EQ(200, pDecoded->node.paraPlan.para.localMergeRange.range.timeRange.endExclusive);
+}
+
+TEST(NodesCodeTest, physicalSortClonePreservesOutputDescriptor) {
+  SSortPhysiNode* pSort = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesMakeNode(QUERY_NODE_PHYSICAL_PLAN_SORT, (SNode**)&pSort));
+  std::unique_ptr<SNode, void (*)(SNode*)> sortGuard((SNode*)pSort, nodesDestroyNode);
+
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesMakeNode(QUERY_NODE_DATABLOCK_DESC, (SNode**)&pSort->node.pOutputDataBlockDesc));
+  pSort->node.pOutputDataBlockDesc->dataBlockId = 41;
+  pSort->calcGroupId = true;
+  pSort->excludePkCol = true;
+
+  SNode* pCloneNode = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesCloneNode((SNode*)pSort, &pCloneNode));
+  std::unique_ptr<SNode, void (*)(SNode*)> cloneGuard(pCloneNode, nodesDestroyNode);
+
+  ASSERT_EQ(QUERY_NODE_PHYSICAL_PLAN_SORT, nodeType(pCloneNode));
+  SSortPhysiNode* pClone = (SSortPhysiNode*)pCloneNode;
+  ASSERT_NE(nullptr, pClone->node.pOutputDataBlockDesc);
+  EXPECT_NE(pSort->node.pOutputDataBlockDesc, pClone->node.pOutputDataBlockDesc);
+  EXPECT_EQ(41, pClone->node.pOutputDataBlockDesc->dataBlockId);
+  EXPECT_TRUE(pClone->calcGroupId);
+  EXPECT_TRUE(pClone->excludePkCol);
+}
+
+TEST(NodesCodeTest, physicalAggClonePreservesOutputDescriptorAndExecutionState) {
+  SAggPhysiNode* pAgg = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesMakeNode(QUERY_NODE_PHYSICAL_PLAN_HASH_AGG, (SNode**)&pAgg));
+  std::unique_ptr<SNode, void (*)(SNode*)> aggGuard((SNode*)pAgg, nodesDestroyNode);
+
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesMakeNode(QUERY_NODE_DATABLOCK_DESC, (SNode**)&pAgg->node.pOutputDataBlockDesc));
+  pAgg->node.pOutputDataBlockDesc->dataBlockId = 73;
+  pAgg->mergeDataBlock = true;
+  pAgg->groupKeyOptimized = true;
+  pAgg->hasCountLikeFunc = true;
+  pAgg->hasMixedDistinct = true;
+  pAgg->numDistinctFuncs = 2;
+
+  SNode* pExpr = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesMakeNode(QUERY_NODE_COLUMN, &pExpr));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesListMakeAppend(&pAgg->pExprs, pExpr));
+  SNode* pGroupKey = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesMakeNode(QUERY_NODE_COLUMN, &pGroupKey));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesListMakeAppend(&pAgg->pGroupKeys, pGroupKey));
+  SNode* pAggFunc = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesMakeNode(QUERY_NODE_FUNCTION, &pAggFunc));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesListMakeAppend(&pAgg->pAggFuncs, pAggFunc));
+
+  SNode* pCloneNode = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesCloneNode((SNode*)pAgg, &pCloneNode));
+  std::unique_ptr<SNode, void (*)(SNode*)> cloneGuard(pCloneNode, nodesDestroyNode);
+
+  ASSERT_EQ(QUERY_NODE_PHYSICAL_PLAN_HASH_AGG, nodeType(pCloneNode));
+  SAggPhysiNode* pClone = (SAggPhysiNode*)pCloneNode;
+  ASSERT_NE(nullptr, pClone->node.pOutputDataBlockDesc);
+  EXPECT_NE(pAgg->node.pOutputDataBlockDesc, pClone->node.pOutputDataBlockDesc);
+  EXPECT_EQ(73, pClone->node.pOutputDataBlockDesc->dataBlockId);
+  ASSERT_NE(nullptr, pClone->pExprs);
+  ASSERT_NE(nullptr, pClone->pGroupKeys);
+  ASSERT_NE(nullptr, pClone->pAggFuncs);
+  EXPECT_NE(pAgg->pExprs, pClone->pExprs);
+  EXPECT_NE(pAgg->pGroupKeys, pClone->pGroupKeys);
+  EXPECT_NE(pAgg->pAggFuncs, pClone->pAggFuncs);
+  EXPECT_EQ(QUERY_NODE_COLUMN, nodeType(nodesListGetNode(pClone->pExprs, 0)));
+  EXPECT_EQ(QUERY_NODE_COLUMN, nodeType(nodesListGetNode(pClone->pGroupKeys, 0)));
+  EXPECT_EQ(QUERY_NODE_FUNCTION, nodeType(nodesListGetNode(pClone->pAggFuncs, 0)));
+  EXPECT_TRUE(pClone->mergeDataBlock);
+  EXPECT_TRUE(pClone->groupKeyOptimized);
+  EXPECT_TRUE(pClone->hasCountLikeFunc);
+  EXPECT_TRUE(pClone->hasMixedDistinct);
+  EXPECT_EQ(2, pClone->numDistinctFuncs);
+}
+
+TEST(NodesCodeTest, physicalMergeClonePreservesRuntimeTopologyAndDescriptors) {
+  SMergePhysiNode* pMerge = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesMakeNode(QUERY_NODE_PHYSICAL_PLAN_MERGE, (SNode**)&pMerge));
+  std::unique_ptr<SNode, void (*)(SNode*)> mergeGuard((SNode*)pMerge, nodesDestroyNode);
+
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesMakeNode(QUERY_NODE_DATABLOCK_DESC, (SNode**)&pMerge->node.pOutputDataBlockDesc));
+  pMerge->node.pOutputDataBlockDesc->dataBlockId = 29;
+  pMerge->type = MERGE_TYPE_SORT;
+  pMerge->numOfChannels = 3;
+  pMerge->numOfSubplans = 2;
+  pMerge->srcGroupId = 7;
+  pMerge->srcEndGroupId = 8;
+  pMerge->groupSort = true;
+  pMerge->ignoreGroupId = true;
+  pMerge->inputWithGroupId = true;
+
+  SNode* pMergeKey = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesMakeNode(QUERY_NODE_COLUMN, &pMergeKey));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesListMakeAppend(&pMerge->pMergeKeys, pMergeKey));
+  SNode* pTarget = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesMakeNode(QUERY_NODE_COLUMN, &pTarget));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesListMakeAppend(&pMerge->pTargets, pTarget));
+
+  SExchangePhysiNode* pExchange = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesMakeNode(QUERY_NODE_PHYSICAL_PLAN_EXCHANGE, (SNode**)&pExchange));
+  ASSERT_EQ(TSDB_CODE_SUCCESS,
+            nodesMakeNode(QUERY_NODE_DATABLOCK_DESC, (SNode**)&pExchange->node.pOutputDataBlockDesc));
+  pExchange->node.pOutputDataBlockDesc->dataBlockId = 30;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesListMakeAppend(&pMerge->node.pChildren, (SNode*)pExchange));
+
+  SNode* pCloneNode = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesCloneNode((SNode*)pMerge, &pCloneNode));
+  std::unique_ptr<SNode, void (*)(SNode*)> cloneGuard(pCloneNode, nodesDestroyNode);
+
+  ASSERT_EQ(QUERY_NODE_PHYSICAL_PLAN_MERGE, nodeType(pCloneNode));
+  SMergePhysiNode* pClone = (SMergePhysiNode*)pCloneNode;
+  ASSERT_NE(nullptr, pClone->node.pOutputDataBlockDesc);
+  EXPECT_NE(pMerge->node.pOutputDataBlockDesc, pClone->node.pOutputDataBlockDesc);
+  EXPECT_EQ(29, pClone->node.pOutputDataBlockDesc->dataBlockId);
+  ASSERT_NE(nullptr, pClone->pMergeKeys);
+  ASSERT_NE(nullptr, pClone->pTargets);
+  EXPECT_NE(pMerge->pMergeKeys, pClone->pMergeKeys);
+  EXPECT_NE(pMerge->pTargets, pClone->pTargets);
+  EXPECT_EQ(QUERY_NODE_COLUMN, nodeType(nodesListGetNode(pClone->pMergeKeys, 0)));
+  EXPECT_EQ(QUERY_NODE_COLUMN, nodeType(nodesListGetNode(pClone->pTargets, 0)));
+  ASSERT_NE(nullptr, pClone->node.pChildren);
+  SExchangePhysiNode* pCloneExchange = (SExchangePhysiNode*)nodesListGetNode(pClone->node.pChildren, 0);
+  ASSERT_NE(nullptr, pCloneExchange);
+  EXPECT_NE(pExchange, pCloneExchange);
+  ASSERT_NE(nullptr, pCloneExchange->node.pOutputDataBlockDesc);
+  EXPECT_EQ(30, pCloneExchange->node.pOutputDataBlockDesc->dataBlockId);
+  EXPECT_EQ(MERGE_TYPE_SORT, pClone->type);
+  EXPECT_EQ(3, pClone->numOfChannels);
+  EXPECT_EQ(2, pClone->numOfSubplans);
+  EXPECT_EQ(7, pClone->srcGroupId);
+  EXPECT_EQ(8, pClone->srcEndGroupId);
+  EXPECT_TRUE(pClone->groupSort);
+  EXPECT_TRUE(pClone->ignoreGroupId);
+  EXPECT_TRUE(pClone->inputWithGroupId);
+}
+
+TEST(NodesCodeTest, physicalMergeJoinClonePreservesRuntimeTopologyAndDescriptors) {
+  SSortMergeJoinPhysiNode* pJoin = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesMakeNode(QUERY_NODE_PHYSICAL_PLAN_MERGE_JOIN, (SNode**)&pJoin));
+  std::unique_ptr<SNode, void (*)(SNode*)> joinGuard((SNode*)pJoin, nodesDestroyNode);
+
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesMakeNode(QUERY_NODE_DATABLOCK_DESC, (SNode**)&pJoin->node.pOutputDataBlockDesc));
+  pJoin->node.pOutputDataBlockDesc->dataBlockId = 97;
+  pJoin->joinType = JOIN_TYPE_INNER;
+  pJoin->subType = JOIN_STYPE_NONE;
+  pJoin->asofOpType = 5;
+  pJoin->leftPrimSlotId = 2;
+  pJoin->rightPrimSlotId = 3;
+  pJoin->inputStat[0].inputRowNum = 101;
+  pJoin->inputStat[0].inputRowSize = 17;
+  pJoin->inputStat[1].inputRowNum = 202;
+  pJoin->inputStat[1].inputRowSize = 19;
+  pJoin->seqWinGroup = true;
+  pJoin->grpJoin = true;
+
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesMakeNode(QUERY_NODE_COLUMN, &pJoin->pWindowOffset));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesMakeNode(QUERY_NODE_LIMIT, &pJoin->pJLimit));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesMakeNode(QUERY_NODE_COLUMN, &pJoin->leftPrimExpr));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesMakeNode(QUERY_NODE_COLUMN, &pJoin->rightPrimExpr));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesMakeNode(QUERY_NODE_COLUMN, &pJoin->pPrimKeyCond));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesMakeNode(QUERY_NODE_COLUMN, &pJoin->pColEqCond));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesMakeNode(QUERY_NODE_COLUMN, &pJoin->pColOnCond));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesMakeNode(QUERY_NODE_COLUMN, &pJoin->pFullOnCond));
+
+  SNode* pEqLeft = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesMakeNode(QUERY_NODE_COLUMN, &pEqLeft));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesListMakeAppend(&pJoin->pEqLeft, pEqLeft));
+  SNode* pEqRight = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesMakeNode(QUERY_NODE_COLUMN, &pEqRight));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesListMakeAppend(&pJoin->pEqRight, pEqRight));
+  SNode* pTarget = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesMakeNode(QUERY_NODE_TARGET, &pTarget));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesListMakeAppend(&pJoin->pTargets, pTarget));
+
+  SExchangePhysiNode* pExchange = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesMakeNode(QUERY_NODE_PHYSICAL_PLAN_EXCHANGE, (SNode**)&pExchange));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesListMakeAppend(&pJoin->node.pChildren, (SNode*)pExchange));
+
+  SNode* pCloneNode = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesCloneNode((SNode*)pJoin, &pCloneNode));
+  std::unique_ptr<SNode, void (*)(SNode*)> cloneGuard(pCloneNode, nodesDestroyNode);
+
+  ASSERT_EQ(QUERY_NODE_PHYSICAL_PLAN_MERGE_JOIN, nodeType(pCloneNode));
+  SSortMergeJoinPhysiNode* pClone = (SSortMergeJoinPhysiNode*)pCloneNode;
+  ASSERT_NE(nullptr, pClone->node.pOutputDataBlockDesc);
+  EXPECT_NE(pJoin->node.pOutputDataBlockDesc, pClone->node.pOutputDataBlockDesc);
+  EXPECT_EQ(97, pClone->node.pOutputDataBlockDesc->dataBlockId);
+  EXPECT_EQ(JOIN_TYPE_INNER, pClone->joinType);
+  EXPECT_EQ(JOIN_STYPE_NONE, pClone->subType);
+  EXPECT_EQ(5, pClone->asofOpType);
+  EXPECT_EQ(2, pClone->leftPrimSlotId);
+  EXPECT_EQ(3, pClone->rightPrimSlotId);
+  EXPECT_EQ(101, pClone->inputStat[0].inputRowNum);
+  EXPECT_EQ(17, pClone->inputStat[0].inputRowSize);
+  EXPECT_EQ(202, pClone->inputStat[1].inputRowNum);
+  EXPECT_EQ(19, pClone->inputStat[1].inputRowSize);
+  EXPECT_TRUE(pClone->seqWinGroup);
+  EXPECT_TRUE(pClone->grpJoin);
+  EXPECT_NE(pJoin->pWindowOffset, pClone->pWindowOffset);
+  EXPECT_NE(pJoin->pJLimit, pClone->pJLimit);
+  EXPECT_NE(pJoin->leftPrimExpr, pClone->leftPrimExpr);
+  EXPECT_NE(pJoin->rightPrimExpr, pClone->rightPrimExpr);
+  EXPECT_NE(pJoin->pPrimKeyCond, pClone->pPrimKeyCond);
+  EXPECT_NE(pJoin->pColEqCond, pClone->pColEqCond);
+  EXPECT_NE(pJoin->pColOnCond, pClone->pColOnCond);
+  EXPECT_NE(pJoin->pFullOnCond, pClone->pFullOnCond);
+  ASSERT_NE(nullptr, pClone->pEqLeft);
+  ASSERT_NE(nullptr, pClone->pEqRight);
+  ASSERT_NE(nullptr, pClone->pTargets);
+  EXPECT_NE(pJoin->pEqLeft, pClone->pEqLeft);
+  EXPECT_NE(pJoin->pEqRight, pClone->pEqRight);
+  EXPECT_NE(pJoin->pTargets, pClone->pTargets);
+  ASSERT_NE(nullptr, pClone->node.pChildren);
+  EXPECT_NE((SNode*)pExchange, nodesListGetNode(pClone->node.pChildren, 0));
+}
+
+TEST(NodesCodeTest, physicalTableScanClonePreservesScanAndExecutionFields) {
+  STableScanPhysiNode* pScan = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesMakeNode(QUERY_NODE_PHYSICAL_PLAN_TABLE_SCAN, (SNode**)&pScan));
+  std::unique_ptr<SNode, void (*)(SNode*)> scanGuard((SNode*)pScan, nodesDestroyNode);
+
+  pScan->scan.virtualStableScan = true;
+  pScan->groupSort = true;
+  pScan->assignBlockUid = true;
+  pScan->igCheckUpdate = 1;
+
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesMakeNode(QUERY_NODE_COLUMN, &pScan->pPrimaryCond));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesMakeNode(QUERY_NODE_COLUMN, &pScan->pSubtable));
+
+  SNode* pTag = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesMakeNode(QUERY_NODE_COLUMN, &pTag));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesListMakeAppend(&pScan->pTags, pTag));
+
+  SNode* pCloneNode = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesCloneNode((SNode*)pScan, &pCloneNode));
+  std::unique_ptr<SNode, void (*)(SNode*)> cloneGuard(pCloneNode, nodesDestroyNode);
+
+  ASSERT_EQ(QUERY_NODE_PHYSICAL_PLAN_TABLE_SCAN, nodeType(pCloneNode));
+  STableScanPhysiNode* pClone = (STableScanPhysiNode*)pCloneNode;
+  EXPECT_TRUE(pClone->scan.virtualStableScan);
+  EXPECT_TRUE(pClone->groupSort);
+  EXPECT_TRUE(pClone->assignBlockUid);
+  EXPECT_EQ(1, pClone->igCheckUpdate);
+  ASSERT_NE(nullptr, pClone->pPrimaryCond);
+  ASSERT_NE(nullptr, pClone->pSubtable);
+  ASSERT_NE(nullptr, pClone->pTags);
+  EXPECT_NE(pScan->pPrimaryCond, pClone->pPrimaryCond);
+  EXPECT_NE(pScan->pSubtable, pClone->pSubtable);
+  EXPECT_NE(pScan->pTags, pClone->pTags);
+  EXPECT_EQ(QUERY_NODE_COLUMN, nodeType(pClone->pPrimaryCond));
+  EXPECT_EQ(QUERY_NODE_COLUMN, nodeType(pClone->pSubtable));
+  EXPECT_EQ(QUERY_NODE_COLUMN, nodeType(nodesListGetNode(pClone->pTags, 0)));
+}
+
+TEST(NodesCodeTest, physicalPlanJsonWithoutParaContractKeepsCompatibilityDefaults) {
+  SProjectPhysiNode* pProject = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesMakeNode(QUERY_NODE_PHYSICAL_PLAN_PROJECT, (SNode**)&pProject));
+  std::unique_ptr<SNode, void (*)(SNode*)> projectGuard((SNode*)pProject, nodesDestroyNode);
+
+  char* pJson = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesNodeToString((SNode*)pProject, false, &pJson, nullptr));
+  std::string legacyJson(pJson);
+  taosMemoryFreeClear(pJson);
+  const char* paraFields[] = {
+      "ParaOrdinal",          "ParaOrdinalAssigned",    "ParaEnabled",        "ParaForce",
+      "ParaInputType",        "ParaInputMethod",         "ParaMaxCount",       "ParaAllowAdjust",
+      "ParaOutputMode",       "ParaFetchMode",           "LocalMergeScope",    "LocalMergeRole",
+      "LocalMergeFunctionId", "LocalMergeReducerId",      "LocalMergeRangeType", "LocalMergeRangeVersion",
+      "LocalMergeRangeBegin", "LocalMergeRangeEnd",
+  };
+  for (const char* pField : paraFields) {
+    eraseJsonField(&legacyJson, pField);
+  }
+
+  SNode* pDecodedNode = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesStringToNode(legacyJson.c_str(), &pDecodedNode));
+  std::unique_ptr<SNode, void (*)(SNode*)> decodedGuard(pDecodedNode, nodesDestroyNode);
+  ASSERT_EQ(QUERY_NODE_PHYSICAL_PLAN_PROJECT, nodeType(pDecodedNode));
+  SProjectPhysiNode* pDecoded = (SProjectPhysiNode*)pDecodedNode;
+  EXPECT_FALSE(pDecoded->node.paraPlan.operatorIdentity.assigned);
+  EXPECT_FALSE(pDecoded->node.paraPlan.para.enabled);
+  EXPECT_EQ(PARA_EXEC_NONE, pDecoded->node.paraPlan.para.inputType);
+  EXPECT_EQ(OUTPUT_SHARD_NONE, pDecoded->node.paraPlan.para.outputMode);
+  EXPECT_EQ(LOCAL_MERGE_NONE, pDecoded->node.paraPlan.para.localMergeScope);
+}
+
+TEST(NodesCodeTest, exchangeParaContractJsonRoundTripPreservesRoutingFields) {
+  SExchangePhysiNode* pExchange = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesMakeNode(QUERY_NODE_PHYSICAL_PLAN_EXCHANGE, (SNode**)&pExchange));
+  std::unique_ptr<SNode, void (*)(SNode*)> exchangeGuard((SNode*)pExchange, nodesDestroyNode);
+  pExchange->paraContract.para.enabled = true;
+  pExchange->paraContract.para.force = true;
+  pExchange->paraContract.para.inputType = PARA_EXEC_GROUP;
+  pExchange->paraContract.para.inputMethod = PARA_METHOD_HASH;
+  pExchange->paraContract.para.maxParaCount = 4;
+  pExchange->paraContract.para.allowAdjust = true;
+  pExchange->paraContract.para.forceDownstreamSameNode = true;
+  pExchange->paraContract.para.outputMode = OUTPUT_SHARD_KEEP_INPUT;
+  pExchange->paraContract.para.fetchMode = PARA_FETCH_ORDERED;
+  pExchange->paraContract.outputShardRequired = true;
+  pExchange->paraContract.outputShardCanKeepInput = true;
+  pExchange->paraContract.dynamicAdjustAllowed = true;
+  pExchange->paraContract.exchangeFetchOrdered = true;
+
+  char* pJson = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesNodeToString((SNode*)pExchange, false, &pJson, nullptr));
+  std::unique_ptr<char, void (*)(char*)> jsonGuard(pJson, freeTestBuffer);
+  SNode* pDecodedNode = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesStringToNode(pJson, &pDecodedNode));
+  std::unique_ptr<SNode, void (*)(SNode*)> decodedGuard(pDecodedNode, nodesDestroyNode);
+  ASSERT_EQ(QUERY_NODE_PHYSICAL_PLAN_EXCHANGE, nodeType(pDecodedNode));
+  SExchangePhysiNode* pDecoded = (SExchangePhysiNode*)pDecodedNode;
+  EXPECT_TRUE(pDecoded->paraContract.para.enabled);
+  EXPECT_TRUE(pDecoded->paraContract.para.force);
+  EXPECT_EQ(PARA_EXEC_GROUP, pDecoded->paraContract.para.inputType);
+  EXPECT_EQ(PARA_METHOD_HASH, pDecoded->paraContract.para.inputMethod);
+  EXPECT_EQ(4, pDecoded->paraContract.para.maxParaCount);
+  EXPECT_TRUE(pDecoded->paraContract.para.allowAdjust);
+  EXPECT_TRUE(pDecoded->paraContract.para.forceDownstreamSameNode);
+  EXPECT_EQ(OUTPUT_SHARD_KEEP_INPUT, pDecoded->paraContract.para.outputMode);
+  EXPECT_EQ(PARA_FETCH_ORDERED, pDecoded->paraContract.para.fetchMode);
+  EXPECT_TRUE(pDecoded->paraContract.outputShardRequired);
+  EXPECT_TRUE(pDecoded->paraContract.outputShardCanKeepInput);
+  EXPECT_TRUE(pDecoded->paraContract.dynamicAdjustAllowed);
+  EXPECT_TRUE(pDecoded->paraContract.exchangeFetchOrdered);
+}
+
+TEST_F(NodesCloneTest, stateWindowTrueForRolePlanRoundTrip) {
+  SNode* raw = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesMakeNode(QUERY_NODE_PHYSICAL_PLAN_MERGE_STATE, &raw));
+  std::unique_ptr<SNode, void (*)(SNode*)> source(raw, nodesDestroyNode);
+  SStateWindowPhysiNode* state = (SStateWindowPhysiNode*)source.get();
+  state->trueForType = TRUE_FOR_COUNT_ONLY;
+  state->trueForCount = 4;
+  state->extendOption = STATE_WIN_EXTEND_OPTION_BACKWARD;
+  state->startTrueForType = TRUE_FOR_COUNT_ONLY;
+  state->startTrueForCount = 2;
+  state->startTrueForDuration = 1000;
+  state->endTrueForType = TRUE_FOR_DURATION_ONLY;
+  state->endTrueForCount = 3;
+  state->endTrueForDuration = 30000;
+  SNode* zeroNode = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesMakeNode(QUERY_NODE_VALUE, &zeroNode));
+  auto* zero = reinterpret_cast<SValueNode*>(zeroNode);
+  zero->node.resType.type = TSDB_DATA_TYPE_INT;
+  zero->node.resType.bytes = sizeof(int32_t);
+  zero->datum.i = 7;
+  zero->translate = true;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesListMakeAppend(&state->pStateZeroths, zeroNode));
+
+  char* encoded = nullptr;
+  int32_t len = 0;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesNodeToString(source.get(), false, &encoded, &len));
+  std::string legacyJson(encoded);
+  eraseJsonField(&legacyJson, "StartTrueForType");
+  eraseJsonField(&legacyJson, "StartTrueForCount");
+  eraseJsonField(&legacyJson, "StartTrueForDuration");
+  eraseJsonField(&legacyJson, "EndTrueForType");
+  eraseJsonField(&legacyJson, "EndTrueForCount");
+  eraseJsonField(&legacyJson, "EndTrueForDuration");
+  SNode* legacy = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesStringToNode(legacyJson.c_str(), &legacy));
+  std::unique_ptr<SNode, void (*)(SNode*)> legacyNode(legacy, nodesDestroyNode);
+  SStateWindowPhysiNode* legacyState = (SStateWindowPhysiNode*)legacyNode.get();
+  EXPECT_EQ(0, legacyState->startTrueForType);
+  EXPECT_EQ(0, legacyState->startTrueForCount);
+  EXPECT_EQ(0, legacyState->startTrueForDuration);
+  EXPECT_EQ(0, legacyState->endTrueForType);
+  EXPECT_EQ(0, legacyState->endTrueForCount);
+  EXPECT_EQ(0, legacyState->endTrueForDuration);
+  SNode* decoded = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesStringToNode(encoded, &decoded));
+  taosMemoryFreeClear(encoded);
+  std::unique_ptr<SNode, void (*)(SNode*)> jsonNode(decoded, nodesDestroyNode);
+  SStateWindowPhysiNode* jsonState = (SStateWindowPhysiNode*)jsonNode.get();
+  EXPECT_EQ(state->startTrueForType, jsonState->startTrueForType);
+  EXPECT_EQ(state->startTrueForCount, jsonState->startTrueForCount);
+  EXPECT_EQ(state->startTrueForDuration, jsonState->startTrueForDuration);
+  EXPECT_EQ(state->endTrueForType, jsonState->endTrueForType);
+  EXPECT_EQ(state->endTrueForCount, jsonState->endTrueForCount);
+  EXPECT_EQ(state->endTrueForDuration, jsonState->endTrueForDuration);
+  ASSERT_EQ(1, LIST_LENGTH(jsonState->pStateZeroths));
+  EXPECT_EQ(7, reinterpret_cast<SValueNode*>(nodesListGetNode(jsonState->pStateZeroths, 0))->datum.i);
+
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesNodeToMsg(source.get(), &encoded, &len));
+  constexpr int32_t tlvHeaderSize = sizeof(int16_t) + sizeof(int32_t);
+  ASSERT_GE(len, tlvHeaderSize);
+  int32_t payloadLen = 0;
+  memcpy(&payloadLen, encoded + sizeof(int16_t), sizeof(payloadLen));
+  payloadLen = ntohl(payloadLen);
+  ASSERT_EQ(len - tlvHeaderSize, payloadLen);
+  std::string legacyMsg(encoded, tlvHeaderSize);
+  int32_t removed = 0;
+  for (int32_t offset = tlvHeaderSize; offset < len;) {
+    ASSERT_LE(tlvHeaderSize, len - offset);
+    int16_t fieldType = 0;
+    int32_t fieldLen = 0;
+    memcpy(&fieldType, encoded + offset, sizeof(fieldType));
+    memcpy(&fieldLen, encoded + offset + sizeof(fieldType), sizeof(fieldLen));
+    fieldType = ntohs(fieldType);
+    fieldLen = ntohl(fieldLen);
+    ASSERT_GE(fieldLen, 0);
+    ASSERT_LE(fieldLen, len - offset - tlvHeaderSize);
+    if (fieldType >= 7 && fieldType <= 12) {
+      ++removed;
+    } else {
+      legacyMsg.append(encoded + offset, tlvHeaderSize + fieldLen);
+    }
+    offset += tlvHeaderSize + fieldLen;
+  }
+  ASSERT_EQ(6, removed);
+  int32_t legacyPayloadLen = htonl(static_cast<int32_t>(legacyMsg.size()) - tlvHeaderSize);
+  memcpy(&legacyMsg[sizeof(int16_t)], &legacyPayloadLen, sizeof(legacyPayloadLen));
+  SNode* legacyMsgDecoded = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS,
+            nodesMsgToNode(legacyMsg.data(), static_cast<int32_t>(legacyMsg.size()), &legacyMsgDecoded));
+  std::unique_ptr<SNode, void (*)(SNode*)> oldMsgNode(legacyMsgDecoded, nodesDestroyNode);
+  ASSERT_NE(nullptr, oldMsgNode.get());
+  SStateWindowPhysiNode* oldMsgState = (SStateWindowPhysiNode*)oldMsgNode.get();
+  EXPECT_EQ(state->trueForType, oldMsgState->trueForType);
+  EXPECT_EQ(state->trueForCount, oldMsgState->trueForCount);
+  EXPECT_EQ(state->extendOption, oldMsgState->extendOption);
+  EXPECT_EQ(0, oldMsgState->startTrueForType);
+  EXPECT_EQ(0, oldMsgState->startTrueForCount);
+  EXPECT_EQ(0, oldMsgState->startTrueForDuration);
+  EXPECT_EQ(0, oldMsgState->endTrueForType);
+  EXPECT_EQ(0, oldMsgState->endTrueForCount);
+  EXPECT_EQ(0, oldMsgState->endTrueForDuration);
+  decoded = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesMsgToNode(encoded, len, &decoded));
+  taosMemoryFreeClear(encoded);
+  std::unique_ptr<SNode, void (*)(SNode*)> msgNode(decoded, nodesDestroyNode);
+  SStateWindowPhysiNode* msgState = (SStateWindowPhysiNode*)msgNode.get();
+  EXPECT_EQ(state->startTrueForType, msgState->startTrueForType);
+  EXPECT_EQ(state->startTrueForCount, msgState->startTrueForCount);
+  EXPECT_EQ(state->startTrueForDuration, msgState->startTrueForDuration);
+  EXPECT_EQ(state->endTrueForType, msgState->endTrueForType);
+  EXPECT_EQ(state->endTrueForCount, msgState->endTrueForCount);
+  EXPECT_EQ(state->endTrueForDuration, msgState->endTrueForDuration);
+  ASSERT_EQ(1, LIST_LENGTH(msgState->pStateZeroths));
+  EXPECT_EQ(7, reinterpret_cast<SValueNode*>(nodesListGetNode(msgState->pStateZeroths, 0))->datum.i);
 }
 
 TEST_F(NodesCloneTest, tempTable) {
@@ -1419,6 +1960,18 @@ TEST_F(NodesCloneTest, selectStmtKeepsParseTimeDefaults) {
   run(srcNode.get());
 }
 
+TEST_F(NodesCloneTest, selectStmtKeepsSampleSelectors) {
+  registerCheckFunc([](const SNode* pSrc, const SNode* pDst) {
+    EXPECT_TRUE(((const SSelectStmt*)pDst)->hasSampleSelectors);
+  });
+
+  SNode* pSelect = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesMakeNode(QUERY_NODE_SELECT_STMT, &pSelect));
+  std::unique_ptr<SNode, void (*)(SNode*)> source(pSelect, nodesDestroyNode);
+  ((SSelectStmt*)pSelect)->hasSampleSelectors = true;
+  run(source.get());
+}
+
 TEST_F(NodesCloneTest, logicSubplan) {
   registerCheckFunc([](const SNode* pSrc, const SNode* pDst) {
     ASSERT_EQ(nodeType(pSrc), nodeType(pDst));
@@ -1543,8 +2096,16 @@ TEST(NodesSubplanTest, subplanFlagsMessageRoundTrip) {
   ASSERT_EQ(TSDB_CODE_SUCCESS, nodesMakeNode(QUERY_NODE_PHYSICAL_SUBPLAN, &pNew));
   subplan.reset(pNew);
   SSubplan* pSubplan = (SSubplan*)subplan.get();
+  pSubplan->subplanType = SUBPLAN_TYPE_SCAN;
   pSubplan->delayFreeTask = true;
   pSubplan->inheritedMultiGroupJoin = true;
+
+  std::unique_ptr<SNode, void (*)(SNode*)> interval(nullptr, nodesDestroyNode);
+  pNew = NULL;
+  ASSERT_EQ(TSDB_CODE_SUCCESS,
+            nodesMakeNode(QUERY_NODE_PHYSICAL_PLAN_HASH_INTERVAL, &pNew));
+  interval.reset(pNew);
+  pSubplan->pNode = (SPhysiNode*)interval.release();
 
   std::unique_ptr<char, void (*)(char*)> msg(nullptr, freeTestBuffer);
   int32_t msgLen = 0;
@@ -1559,6 +2120,123 @@ TEST(NodesSubplanTest, subplanFlagsMessageRoundTrip) {
   decoded.reset(pNew);
   ASSERT_TRUE(((SSubplan*)decoded.get())->delayFreeTask);
   ASSERT_TRUE(((SSubplan*)decoded.get())->inheritedMultiGroupJoin);
+}
+
+TEST(NodesMessageTest, decimalDatumLengthMustMatchResultTypeBytes) {
+  SNode* pNode = NULL;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesMakeNode(QUERY_NODE_VALUE, &pNode));
+  std::unique_ptr<SNode, void (*)(SNode*)> valueNode(pNode, nodesDestroyNode);
+  SValueNode* pValue = (SValueNode*)pNode;
+  pValue->node.resType.type = TSDB_DATA_TYPE_DECIMAL;
+  pValue->node.resType.bytes = DECIMAL128_BYTES;
+  pValue->translate = true;
+  pValue->datum.p = (char*)taosMemoryCalloc(1, DECIMAL128_BYTES);
+  ASSERT_NE(nullptr, pValue->datum.p);
+
+  char*   pMsg = NULL;
+  int32_t msgLen = 0;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesNodeToMsg(pNode, &pMsg, &msgLen));
+  std::unique_ptr<char, void (*)(char*)> msg(pMsg, freeTestBuffer);
+
+  int32_t bytesLen = 0;
+  char*   pBytes = getValueNodeDataTypeBytes(pMsg, msgLen, &bytesLen);
+  ASSERT_NE(nullptr, pBytes);
+  ASSERT_EQ((int32_t)sizeof(int32_t), bytesLen);
+  int32_t malformedBytes = htonl(DECIMAL64_BYTES);
+  memcpy(pBytes, &malformedBytes, sizeof(malformedBytes));
+
+  SNode* pDecoded = NULL;
+  ASSERT_EQ(TSDB_CODE_FAILED, nodesMsgToNode(pMsg, msgLen, &pDecoded));
+  ASSERT_EQ(nullptr, pDecoded);
+}
+
+TEST(NodesSubplanTest, paraExecutionContractCloneAndMessageRoundTrip) {
+  std::unique_ptr<SNode, void (*)(SNode*)> subplan(nullptr, nodesDestroyNode);
+  SNode* pNew = NULL;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesMakeNode(QUERY_NODE_PHYSICAL_SUBPLAN, &pNew));
+  subplan.reset(pNew);
+  SSubplan* pSubplan = (SSubplan*)subplan.get();
+  pSubplan->subplanType = SUBPLAN_TYPE_SCAN;
+  pSubplan->para.enabled = true;
+  pSubplan->para.force = true;
+  pSubplan->para.inputType = PARA_EXEC_TABLE;
+  pSubplan->para.inputMethod = PARA_METHOD_RANGE;
+  pSubplan->para.maxParaCount = 4;
+  pSubplan->para.allowAdjust = true;
+  pSubplan->para.outputMode = OUTPUT_SHARD_KEEP_INPUT;
+  pSubplan->para.fetchMode = PARA_FETCH_CONCURRENT;
+
+  std::unique_ptr<SNode, void (*)(SNode*)> scan(nullptr, nodesDestroyNode);
+  pNew = NULL;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesMakeNode(QUERY_NODE_PHYSICAL_PLAN_TABLE_SCAN, &pNew));
+  scan.reset(pNew);
+  pSubplan->pNode = (SPhysiNode*)scan.release();
+  pSubplan->pNode->paraPlan.para = pSubplan->para;
+
+  std::unique_ptr<SNode, void (*)(SNode*)> clone(nullptr, nodesDestroyNode);
+  pNew = NULL;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesCloneNode((SNode*)pSubplan, &pNew));
+  clone.reset(pNew);
+  const SParaExecDesc* pClonePara = &((SSubplan*)clone.get())->para;
+  ASSERT_TRUE(pClonePara->enabled);
+  ASSERT_TRUE(pClonePara->force);
+  ASSERT_EQ(PARA_EXEC_TABLE, pClonePara->inputType);
+  ASSERT_EQ(4, pClonePara->maxParaCount);
+  ASSERT_EQ(OUTPUT_SHARD_KEEP_INPUT, pClonePara->outputMode);
+
+  std::unique_ptr<char, void (*)(char*)> json(nullptr, freeTestBuffer);
+  char* pJson = NULL;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesNodeToString((SNode*)pSubplan, false, &pJson, NULL));
+  json.reset(pJson);
+  ASSERT_NE(nullptr, json);
+  ASSERT_NE(std::string(json.get()).find("\"ParaExecution\":{\"Enabled\":true"), std::string::npos);
+
+  std::unique_ptr<SNode, void (*)(SNode*)> jsonNode(nullptr, nodesDestroyNode);
+  pNew = NULL;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesStringToNode(json.get(), &pNew));
+  jsonNode.reset(pNew);
+  const SParaExecDesc* pJsonPara = &((SSubplan*)jsonNode.get())->para;
+  ASSERT_TRUE(pJsonPara->enabled);
+  ASSERT_EQ(PARA_EXEC_TABLE, pJsonPara->inputType);
+  ASSERT_EQ(PARA_FETCH_CONCURRENT, pJsonPara->fetchMode);
+
+  std::unique_ptr<char, void (*)(char*)> msg(nullptr, freeTestBuffer);
+  int32_t msgLen = 0;
+  char* pMsg = NULL;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesNodeToMsg((SNode*)pSubplan, &pMsg, &msgLen));
+  msg.reset(pMsg);
+  ASSERT_NE(nullptr, msg);
+  std::unique_ptr<SNode, void (*)(SNode*)> msgNode(nullptr, nodesDestroyNode);
+  pNew = NULL;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesMsgToNode(msg.get(), msgLen, &pNew));
+  msgNode.reset(pNew);
+  const SParaExecDesc* pMsgPara = &((SSubplan*)msgNode.get())->para;
+  ASSERT_TRUE(pMsgPara->enabled);
+  ASSERT_TRUE(pMsgPara->allowAdjust);
+  ASSERT_EQ(OUTPUT_SHARD_KEEP_INPUT, pMsgPara->outputMode);
+}
+
+TEST(NodesSubplanTest, rejectsMismatchedParaExecutionContract) {
+  std::unique_ptr<SNode, void (*)(SNode*)> subplan(nullptr, nodesDestroyNode);
+  SNode* pNew = NULL;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesMakeNode(QUERY_NODE_PHYSICAL_SUBPLAN, &pNew));
+  subplan.reset(pNew);
+  SSubplan* pSubplan = (SSubplan*)subplan.get();
+  pSubplan->para.enabled = true;
+  pSubplan->para.inputType = PARA_EXEC_TABLE;
+  pSubplan->para.inputMethod = PARA_METHOD_RANGE;
+  pSubplan->para.maxParaCount = 2;
+
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesMakeNode(QUERY_NODE_PHYSICAL_PLAN_TABLE_SCAN, &pNew));
+  pSubplan->pNode = (SPhysiNode*)pNew;
+
+  char* pMsg = NULL;
+  int32_t msgLen = 0;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesNodeToMsg((SNode*)pSubplan, &pMsg, &msgLen));
+  std::unique_ptr<char, void (*)(char*)> msg(pMsg, freeTestBuffer);
+  SNode* pDecoded = NULL;
+  ASSERT_EQ(TSDB_CODE_INVALID_MSG, nodesMsgToNode(pMsg, msgLen, &pDecoded));
+  ASSERT_EQ(nullptr, pDecoded);
 }
 
 TEST(NodesSubplanTest, intervalOptimizationFlagsDefaultWhenAbsentFromJson) {
@@ -2406,7 +3084,7 @@ TEST(NodesSysScanCharsetTest, emptyCharsetNameRoundTrips) {
 TEST(NodesBroadcastReuseTest, CloneJsonAndTlvRoundTrip) {
   for (bool reusable : {false, true}) {
     SNode* raw = nullptr;
-    ASSERT_EQ(0, nodesMakeNode(QUERY_NODE_PHYSICAL_PLAN_EXTERNAL_WINDOW, &raw));
+    ASSERT_EQ(0, nodesMakeNode(QUERY_NODE_PHYSICAL_PLAN_HASH_EXTERNAL, &raw));
     std::unique_ptr<SNode, decltype(&nodesDestroyNode)> source(raw, nodesDestroyNode);
     reinterpret_cast<SExternalWindowPhysiNode*>(raw)->broadcastInputReusable = reusable;
     SNode* copy = nullptr;
@@ -2452,7 +3130,7 @@ TEST(NodesBroadcastReuseTest, CloneJsonAndTlvRoundTrip) {
 TEST(NodesBroadcastReuseTest, DimensionBatchCloneJsonAndTlvRoundTrip) {
   for (bool enabled : {false, true}) {
     SNode* raw = nullptr;
-    ASSERT_EQ(0, nodesMakeNode(QUERY_NODE_PHYSICAL_PLAN_EXTERNAL_WINDOW, &raw));
+    ASSERT_EQ(0, nodesMakeNode(QUERY_NODE_PHYSICAL_PLAN_HASH_EXTERNAL, &raw));
     std::unique_ptr<SNode, decltype(&nodesDestroyNode)> source(raw, nodesDestroyNode);
     auto*                                               window = reinterpret_cast<SExternalWindowPhysiNode*>(raw);
     window->broadcastReaderBatch = enabled;

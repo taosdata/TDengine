@@ -31,7 +31,7 @@ struct SExecTaskInfo;
 typedef struct SAlignStageCol {
   int16_t  srcSlotId;
   int16_t  outSlotId;
-  int8_t   method;  // EAlignMethod: 1 = PREV, 2 = NEXT
+  int8_t   method;  // EAlignMethod: 1 = PREV, 2 = NEXT, 3 = LINEAR
   SDataType type;
   char     name[TSDB_COL_NAME_LEN];
   bool     hasSpan;
@@ -52,8 +52,13 @@ typedef struct SAlignStage SAlignStage;
 int32_t alignStageCreate(SAlignStage** ppStage, const SAlignStageCol* pCols, int32_t numOfCols,
                          int32_t tsSlotId, int32_t spanTsSlotId, const char* tzName, bool mono,
                          int8_t order, struct SExecTaskInfo* pTaskInfo);
-void    alignStageSetMaxHeldRows(SAlignStage* pStage, int64_t maxHeldRows);
 bool    alignStageHasNext(const SAlignStage* pStage);
+
+bool alignStageSeriesStarted(const SAlignStage* stage, uint64_t uid, int8_t phase);
+bool alignStageSeriesHasPending(const SAlignStage* stage, uint64_t uid);
+int32_t alignStageCollectPendingUids(const SAlignStage* stage, SArray* uids);
+int32_t alignStageSeedForward(SAlignStage* stage, uint64_t uid, int8_t phase, SSDataBlock* block);
+int32_t alignStageResolvePending(SAlignStage* stage, uint64_t uid, int8_t phase, SSDataBlock* block);
 
 // Feed one input block of the given series/phase.  The input block already
 // carries empty slots for every align output.  *ppReady receives the held block

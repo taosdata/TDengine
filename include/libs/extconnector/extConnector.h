@@ -71,7 +71,7 @@ typedef struct SExtConnectorError {
   int32_t remoteCode;                         // MySQL errno / gRPC status code
   char    remoteSqlstate[8];                  // PG SQLSTATE (5 chars + NUL); empty for others
   int32_t httpStatus;                         // InfluxDB HTTP status; 0 for non-HTTP sources
-  char    remoteMessage[512];                 // raw remote error text
+  char    remoteMessage[TSDB_EXT_PROVIDER_MSG_LEN];  // raw remote error text; provider ABI, keep 512
 } SExtConnectorError;
 
 // ---------------------------------------------------------------------------
@@ -106,6 +106,9 @@ typedef struct SExtSourceCfg {
 // This performs no network access and is also available in community builds.
 // pDialect is optional and receives the selected dialect only on success.
 int32_t extConnectorValidateInfluxOptions(const char *options, const char *schema, EExtSQLDialect *pDialect);
+// Also returns the configured 1.8 retention policy, or an empty string when the source uses its remote default.
+int32_t extConnectorParseInfluxOptions(const char *options, const char *schema, EExtSQLDialect *pDialect,
+                                       char retentionPolicy[TSDB_EXT_INFLUX_RP_LEN]);
 
 // One tag equality of a complete InfluxDB 1.8 series binding.  Both strings are
 // borrowed for the duration of the call; the provider quotes and escapes the
@@ -212,10 +215,28 @@ bool    extConnectorIsSourceTypeAvailable(EExtSourceType sourceType);
 int32_t extConnectorOpen(const SExtSourceCfg *cfg, SExtConnectorHandle **ppHandle);
 void    extConnectorClose(SExtConnectorHandle *pHandle);
 
+// Extended connector entry points: pOutErr (optional) receives the connector
+// error with the remote-side code/sqlstate/message captured while handling the
+// call.  Callers use it to surface the external source's own diagnostics in the
+// client-visible error text.  The legacy entry points above are wrappers that
+// pass NULL (error text is not needed for internal/background calls).
+int32_t extConnectorOpenEx(const SExtSourceCfg *cfg, SExtConnectorHandle **ppHandle,
+                           SExtConnectorError *pOutErr);
+
+// Per-thread snapshot of the detail of the most recent failed connector call.
+// The real entry points above record it; the Ex variants read it.  It is empty
+// when the call succeeded or when a test stub replaced the entry point.
+void    extConnectorClearLastError(void);
+int32_t extConnectorGetLastError(SExtConnectorError *pOutErr);
+
 // Metadata
 int32_t extConnectorGetTableSchema(SExtConnectorHandle *pHandle,
                                    const SExtTableNode  *pTable,
                                    SExtTableMeta       **ppOut);
+int32_t extConnectorGetTableSchemaEx(SExtConnectorHandle *pHandle,
+                                     const SExtTableNode  *pTable,
+                                     SExtTableMeta       **ppOut,
+                                     SExtConnectorError *pOutErr);
 void             extConnectorFreeTableSchema(SExtTableMeta *pMeta);
 SExtTableMeta*   extConnectorCloneTableSchema(const SExtTableMeta *pMeta);
 
@@ -230,6 +251,10 @@ int32_t extConnectorGetCapabilities(SExtConnectorHandle  *pHandle,
 int32_t extConnectorCheckNamespace(SExtConnectorHandle *pHandle,
                                    const char          *dbName,
                                    const char          *schemaName);
+int32_t extConnectorCheckNamespaceEx(SExtConnectorHandle *pHandle,
+                                     const char          *dbName,
+                                     const char          *schemaName,
+                                     SExtConnectorError  *pOutErr);
 
 // Check whether the current remote connection can apply the named timezone
 // while converting a timezone-naive value. Providers that do not implement

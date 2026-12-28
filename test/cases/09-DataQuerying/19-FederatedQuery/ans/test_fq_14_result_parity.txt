@@ -477,20 +477,20 @@ RESULT
 ### arith-01 POS
 SQL: SELECT id, val * 2 + 1 FROM {tbl} ORDER BY time
 RESULT
-1|21.0
-2|41.0
-3|61.0
-4|81.0
-5|101.0
+1|21
+2|41
+3|61
+4|81
+5|101
 ---
 ### arith-02 POS
 SQL: SELECT id, val * 3 FROM {tbl} ORDER BY time
 RESULT
-1|30.0
-2|60.0
-3|90.0
-4|120.0
-5|150.0
+1|30
+2|60
+3|90
+4|120
+5|150
 ---
 ### arith-03 POS
 SQL: SELECT id, val / 4.0 FROM {tbl} ORDER BY time
@@ -504,11 +504,11 @@ RESULT
 ### arith-04 POS
 SQL: SELECT id, val % 3 FROM {tbl} ORDER BY time
 RESULT
-1|1.0
-2|2.0
-3|0.0
-4|1.0
-5|2.0
+1|1
+2|2
+3|0
+4|1
+5|2
 ---
 ### arith-05 POS
 SQL: SELECT id, val & 3 FROM {tbl} ORDER BY time
@@ -531,20 +531,20 @@ RESULT
 ### arith-07 POS
 SQL: SELECT id, val * 2 AS dbl FROM {tbl} ORDER BY dbl
 RESULT
-1|20.0
-2|40.0
-3|60.0
-4|80.0
-5|100.0
+1|20
+2|40
+3|60
+4|80
+5|100
 ---
 ### arith-08 POS
 SQL: SELECT val, val+1, val-1, val*2, val%3 FROM {tbl} ORDER BY val
 RESULT
-10|11.0|9.0|20.0|1.0
-20|21.0|19.0|40.0|2.0
-30|31.0|29.0|60.0|0.0
-40|41.0|39.0|80.0|1.0
-50|51.0|49.0|100.0|2.0
+10|11|9|20|1
+20|21|19|40|2
+30|31|29|60|0
+40|41|39|80|1
+50|51|49|100|2
 ---
 ### arith-09 POS
 SQL: SELECT val, val / 2.0 FROM {tbl} ORDER BY val
@@ -558,11 +558,11 @@ RESULT
 ### arith-10 POS
 SQL: SELECT val, val * 2 AS doubled FROM {tbl} ORDER BY val
 RESULT
-10|20.0
-20|40.0
-30|60.0
-40|80.0
-50|100.0
+10|20
+20|40
+30|60
+40|80
+50|100
 ---
 ### arith-11 POS
 SQL: SELECT val, val & 3 FROM {tbl} WHERE val = 50 ORDER BY time
@@ -577,11 +577,11 @@ RESULT
 ### arith-13 POS
 SQL: SELECT id, val + 1, val / NULLIF(0, 0), CAST(val AS BIGINT) FROM {tbl} ORDER BY time
 RESULT
-1|11.0|NULL|10
-2|21.0|NULL|20
-3|31.0|NULL|30
-4|41.0|NULL|40
-5|51.0|NULL|50
+1|11|NULL|10
+2|21|NULL|20
+3|31|NULL|30
+4|41|NULL|40
+5|51|NULL|50
 ---
 ### math-01 POS
 SQL: SELECT id, GREATEST(id, val) FROM {tbl} ORDER BY time
@@ -613,11 +613,11 @@ RESULT
 ### math-04 POS
 SQL: SELECT id, ABS(20 - val) FROM {tbl} ORDER BY time
 RESULT
-1|10.0
-2|-0.0
-3|10.0
-4|20.0
-5|30.0
+1|10
+2|0
+3|10
+4|20
+5|30
 ---
 ### math-05 POS
 SQL: SELECT id, CEIL(score) FROM {tbl} ORDER BY time
@@ -685,11 +685,11 @@ RESULT
 ### math-12 POS
 SQL: SELECT id, SIGN(val - 25) FROM {tbl} ORDER BY time
 RESULT
-1|-1.0
-2|-1.0
-3|1.0
-4|1.0
-5|1.0
+1|-1
+2|-1
+3|1
+4|1
+5|1
 ---
 ### math-13 POS
 SQL: SELECT id, EXP(id) FROM {tbl} ORDER BY time
@@ -757,7 +757,7 @@ RESULT
 ### math-20 POS
 SQL: SELECT ABS(val - 30) FROM {tbl} WHERE val = 10 ORDER BY time
 RESULT
-20.0
+20
 ---
 ### math-21 POS
 SQL: SELECT CEIL(score) FROM {tbl} WHERE val = 10 ORDER BY time
@@ -1536,11 +1536,11 @@ RESULT
 ### sort-01 POS
 SQL: SELECT id, val - 5 FROM {tbl} ORDER BY time
 RESULT
-1|5.0
-2|15.0
-3|25.0
-4|35.0
-5|45.0
+1|5
+2|15
+3|25
+4|35
+5|45
 ---
 ### sort-02 POS
 SQL: SELECT id, val, score, label FROM {tbl} ORDER BY time
@@ -1577,11 +1577,11 @@ RESULT
 ### sort-06 POS
 SQL: SELECT id, -val FROM {tbl} ORDER BY time
 RESULT
-1|-10.0
-2|-20.0
-3|-30.0
-4|-40.0
-5|-50.0
+1|-10
+2|-20
+3|-30
+4|-40
+5|-50
 ---
 ### sort-07 POS
 SQL: SELECT id, label, val FROM {tbl} ORDER BY label, val
@@ -1805,11 +1805,11 @@ RESULT
 ### sub-11 POS
 SQL: SELECT id, doubled FROM (SELECT id, val * 2 AS doubled FROM {tbl}) sub ORDER BY id
 RESULT
-1|20.0
-2|40.0
-3|60.0
-4|80.0
-5|100.0
+1|20
+2|40
+3|60
+4|80
+5|100
 ---
 ### sub-12 POS
 SQL: SELECT id FROM {tbl} WHERE id IN (SELECT id FROM {tbl} WHERE val > 30) ORDER BY id
@@ -1930,11 +1930,11 @@ RESULT
 ### sub-28 POS
 SQL: SELECT id, val - (SELECT MIN(val) FROM {tbl}) AS diff FROM {tbl} ORDER BY time
 RESULT
-1|0.0
-2|10.0
-3|20.0
-4|30.0
-5|40.0
+1|0
+2|10
+3|20
+4|30
+5|40
 ---
 ### sub-29 POS
 SQL: SELECT id FROM {tbl} WHERE val IN (SELECT val FROM {tbl} WHERE id = 1 UNION SELECT val FROM {tbl} WHERE id = 5) ORDER BY time
@@ -2354,11 +2354,11 @@ RESULT
 ### join-41 POS
 SQL: SELECT a.id, b.doubled FROM (SELECT id FROM {tbl}) a INNER JOIN (SELECT id, val * 2 AS doubled FROM {tbl}) b ON a.id = b.id ORDER BY a.id
 RESULT
-1|20.0
-2|40.0
-3|60.0
-4|80.0
-5|100.0
+1|20
+2|40
+3|60
+4|80
+5|100
 ---
 ### asof-01 POS
 SQL: SELECT a.id, a.val, b.val AS b_val FROM {tbl} a LEFT ASOF JOIN {tbl} b ON a.time >= b.time ORDER BY a.time

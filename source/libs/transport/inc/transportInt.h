@@ -114,6 +114,12 @@ typedef struct {
   // int8_t tlsLoading;
   int8_t isToken;
   void *pTlsMgt;
+
+  TdThreadMutex crcMutex;
+  TdThreadCond  crcCond;
+  int32_t       crcPending;
+  int8_t        crcClosing;
+  int8_t        crcInited;
 } SRpcInfo;
 #else
 void* taosInitClient(uint32_t ip, uint32_t port, char* label, int numOfThreads, void* fp, void* shandle);
@@ -174,6 +180,12 @@ typedef struct {
   int64_t       seq;
   SHashObj*     seqTable;
   int8_t        shareConnLimit;
+
+  TdThreadMutex crcMutex;
+  TdThreadCond  crcCond;
+  int32_t       crcPending;
+  int8_t        crcClosing;
+  int8_t        crcInited;
 } SRpcInfo;
 #endif
 

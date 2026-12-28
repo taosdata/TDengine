@@ -122,8 +122,10 @@ class WalKeepEnv : public ::testing::Test {
   }
 
   void TearDown() override {
-    walClose(pWal);
-    pWal = NULL;
+    if (pWal != NULL) {
+      walClose(pWal);
+      pWal = NULL;
+    }
   }
 
   SWal*       pWal = NULL;
@@ -495,6 +497,60 @@ TEST_F(WalCleanEnv, readResetRestoresSameVersionAfterCursorAdvance) {
   walCloseReader(pRead);
 }
 
+TEST_F(WalKeepEnv, recreateMissingTailLogResetsIdx) {
+  walResetEnv();
+  pWal->cfg.level = TAOS_WAL_WRITE;
+
+  for (int64_t ver = 0; ver < 3; ++ver) {
+    ASSERT_EQ(walAppendLog(pWal, ver, 0, syncMeta, ranStr, ranStrLen, 0, NULL), 0);
+  }
+  ASSERT_EQ(walRollImpl(pWal), 0);
+  for (int64_t ver = 3; ver < 6; ++ver) {
+    ASSERT_EQ(walAppendLog(pWal, ver, 0, syncMeta, ranStr, ranStrLen, 0, NULL), 0);
+  }
+
+  char logName[WAL_FILE_LEN];
+  char idxName[WAL_FILE_LEN];
+  walBuildLogName(pWal, 3, logName);
+  walBuildIdxName(pWal, 3, idxName);
+  SWalCfg cfg = pWal->cfg;
+  walClose(pWal);
+  pWal = NULL;
+  ASSERT_EQ(taosRemoveFile(logName), 0);
+
+  int64_t idxSize = 0;
+  ASSERT_EQ(taosStatFile(idxName, &idxSize, NULL, NULL), 0);
+  ASSERT_EQ(idxSize, 3 * (int64_t)sizeof(SWalIdxEntry));
+
+  pWal = walOpen(pathName, &cfg);
+  ASSERT_NE(pWal, nullptr);
+  ASSERT_EQ(pWal->vers.lastVer, 2);
+  // Reuse the missing tail's first version, as Raft does during catch-up.
+  ASSERT_EQ(walRollImpl(pWal), 0);
+  ASSERT_EQ(taosStatFile(idxName, &idxSize, NULL, NULL), 0);
+  ASSERT_EQ(idxSize, 0);
+  for (int64_t ver = 3; ver < 6; ++ver) {
+    ASSERT_EQ(walAppendLog(pWal, ver, 0, syncMeta, ranStr, ranStrLen, 0, NULL), 0);
+  }
+  ASSERT_EQ(taosStatFile(idxName, &idxSize, NULL, NULL), 0);
+  ASSERT_EQ(idxSize, 3 * (int64_t)sizeof(SWalIdxEntry));
+  ASSERT_EQ(walCommit(pWal, 5), 0);
+  walClose(pWal);
+  pWal = walOpen(pathName, &cfg);
+  ASSERT_NE(pWal, nullptr);
+  ASSERT_EQ(pWal->vers.lastVer, 5);
+
+  SWalReader* reader = walOpenReader(pWal, 0);
+  ASSERT_NE(reader, nullptr);
+  for (int64_t ver = 0; ver < 6; ++ver) {
+    ASSERT_EQ(walReadVer(reader, ver), 0);
+    EXPECT_EQ(reader->pHead->head.version, ver);
+    ASSERT_EQ(reader->pHead->head.bodyLen, ranStrLen);
+    EXPECT_EQ(memcmp(reader->pHead->head.body, ranStr, ranStrLen), 0);
+  }
+  walCloseReader(reader);
+}
+
 TEST_F(WalKeepEnv, walLogExist) {
   walResetEnv();
   int         code;
@@ -613,6 +669,139 @@ TEST_F(WalKeepEnv, walCheckAndRepairIdxFile) {
   pFileInfo->lastVer = 99;
   code = walCheckAndRepairIdx(pWal);
   ASSERT_EQ(code, 0);
+}
+
+// Zero the idx slot at slotOffset, keeping the file length unchanged. The handle is
+// always closed (even on failure) so an ASSERT on the result cannot leak it.
+static bool zeroIdxSlot(const char* idxName, int64_t slotOffset) {
+  TdFilePtr pIdx = taosOpenFile(idxName, TD_FILE_READ | TD_FILE_WRITE);
+  if (pIdx == NULL) return false;
+
+  SWalIdxEntry zero = {0};
+  if (taosLSeekFile(pIdx, slotOffset, SEEK_SET) != slotOffset) {
+    (void)taosCloseFile(&pIdx);
+    return false;
+  }
+  if (taosWriteFile(pIdx, &zero, sizeof(zero)) != (int64_t)sizeof(zero)) {
+    (void)taosCloseFile(&pIdx);
+    return false;
+  }
+  return taosCloseFile(&pIdx) == 0;
+}
+
+// Regression for the Windows mnode failover failure: a same-size idx file whose last
+// slot is a zero-filled hole (stale write position after walRollback, or a partially
+// flushed write) must be detected and rebuilt from the durable log on restart. Before
+// the fix the size check alone accepted it, so raftLogLastTerm() returned
+// SYNC_TERM_INVALID and the node refused every RequestVote.
+TEST_F(WalKeepEnv, repairIdxWhenTailSlotIsZeroed) {
+  walResetEnv();
+
+  const int n = 100;
+  for (int i = 0; i < n; ++i) {
+    char body[100];
+    snprintf(body, sizeof(body), "%s-%d", ranStr, i);
+    ASSERT_EQ(walAppendLog(pWal, i, 0, syncMeta, body, (int32_t)strlen(body), 0, NULL), 0);
+  }
+  ASSERT_EQ(walCommit(pWal, n - 1), 0);
+
+  int64_t firstVer = walGetCurFileFirstVer(pWal);
+  ASSERT_EQ(firstVer, 0);
+  char idxName[WAL_FILE_LEN];
+  walBuildIdxName(pWal, firstVer, idxName);
+
+  // Close the WAL so the idx file below is flushed and no longer held open; reopening
+  // then runs the restart-time repair pass. Use walClose directly (not TearDown) so a
+  // later ASSERT failure cannot leave the fixture for a second TearDown with pWal NULL.
+  walClose(pWal);
+  pWal = NULL;
+
+  // Keep the file length exactly as the recovery size check expects, but erase the slot
+  // raft reads for its last term. This is what a mispositioned/partially flushed write
+  // leaves behind on Windows.
+  //
+  // The idx file is a bare array of SWalIdxEntry (no header/alignment): the slot for
+  // ver v lives at (v - firstVer) * sizeof(SWalIdxEntry).
+  ASSERT_TRUE(zeroIdxSlot(idxName, (int64_t)(n - 1) * (int64_t)sizeof(SWalIdxEntry)));
+
+  SetUp();
+
+  ASSERT_EQ(pWal->vers.lastVer, (int64_t)(n - 1));
+
+  // The size check alone cannot tell a zeroed tail from a valid one, so the repair must
+  // have rebuilt the WHOLE idx file from offset 0, not just re-anchored the tail. Read
+  // the rebuilt slots directly and check the ones just before the zeroed tail too.
+  {
+    TdFilePtr pIdx = taosOpenFile(idxName, TD_FILE_READ);
+    ASSERT_NE(pIdx, nullptr);
+    SWalIdxEntry entries[3];
+    int64_t      slotOffset = (int64_t)(n - 3) * (int64_t)sizeof(SWalIdxEntry);
+    ASSERT_EQ(taosLSeekFile(pIdx, slotOffset, SEEK_SET), slotOffset);
+    ASSERT_EQ(taosReadFile(pIdx, entries, sizeof(entries)), (int64_t)sizeof(entries));
+    for (int32_t k = 0; k < 3; ++k) {
+      ASSERT_EQ(entries[k].ver, (int64_t)(n - 3 + k));
+      ASSERT_GT(entries[k].offset, 0);
+    }
+    ASSERT_EQ(taosCloseFile(&pIdx), 0);
+  }
+
+  SWalReader* pRead = walOpenReader(pWal, 0);
+  ASSERT_NE(pRead, nullptr);
+
+  ASSERT_EQ(walReadVer(pRead, n - 1), 0);
+  ASSERT_EQ(pRead->pHead->head.version, (int64_t)(n - 1));
+  char expected[100];
+  snprintf(expected, sizeof(expected), "%s-%d", ranStr, n - 1);
+  ASSERT_EQ(pRead->pHead->head.bodyLen, (int32_t)strlen(expected));
+  ASSERT_EQ(0, memcmp(pRead->pHead->head.body, expected, strlen(expected)));
+
+  walCloseReader(pRead);
+}
+
+// A raft log truncation followed by a re-append at the same index is routine during a
+// leader switch. The re-appended record and its idx slot must land at the truncated end,
+// not at the write handle's stale position (Windows TD_FILE_APPEND is pointer-based).
+TEST_F(WalKeepEnv, rollbackThenReappendKeepsIdxConsistent) {
+  walResetEnv();
+
+  const int n = 20;
+  for (int i = 0; i < n; ++i) {
+    char body[100];
+    snprintf(body, sizeof(body), "%s-%d", ranStr, i);
+    ASSERT_EQ(walAppendLog(pWal, i, 0, syncMeta, body, (int32_t)strlen(body), 0, NULL), 0);
+  }
+  ASSERT_EQ(walCommit(pWal, 9), 0);
+
+  // walRollback(pWal, ver) truncates to BEFORE ver: entries >= ver are discarded,
+  // so lastVer becomes ver - 1.
+  ASSERT_EQ(walRollback(pWal, 15), 0);
+  ASSERT_EQ(pWal->vers.lastVer, 14);
+
+  for (int i = 15; i < n; ++i) {
+    char body[100];
+    snprintf(body, sizeof(body), "%s-%d", ranStr, i);
+    ASSERT_EQ(walAppendLog(pWal, i, 0, syncMeta, body, (int32_t)strlen(body), 0, NULL), 0);
+  }
+  ASSERT_EQ(walCommit(pWal, n - 1), 0);
+
+  // Reopen so the restart-time idx consistency check runs against the on-disk state;
+  // this is the Windows failover path (commit/fsync, then recovery from the idx file).
+  walClose(pWal);
+  pWal = NULL;
+  SetUp();
+  ASSERT_EQ(pWal->vers.lastVer, (int64_t)(n - 1));
+
+  SWalReader* pRead = walOpenReader(pWal, 0);
+  ASSERT_NE(pRead, nullptr);
+  for (int i = 0; i < n; ++i) {
+    ASSERT_EQ(walReadVer(pRead, i), 0) << "index " << i;
+    ASSERT_EQ(pRead->pHead->head.version, (int64_t)i);
+    char expected[100];
+    snprintf(expected, sizeof(expected), "%s-%d", ranStr, i);
+    ASSERT_EQ(pRead->pHead->head.bodyLen, (int32_t)strlen(expected));
+    ASSERT_EQ(0, memcmp(pRead->pHead->head.body, expected, strlen(expected)));
+  }
+  walCloseReader(pRead);
 }
 
 TEST_F(WalKeepEnv, walRestoreFromSnapshot1) {
@@ -1792,4 +1981,73 @@ TEST_F(WalKeepEnv, walScanTerminatesOnLongGarbageTail) {
   pFileInfo = walGetCurFileInfo(pWal);
   ASSERT_NE(pFileInfo, nullptr);
   ASSERT_EQ(pFileInfo->fileSize, realFileSize);
+}
+
+TEST_F(WalKeepEnv, walReaderFindVerByIngestTsUsesHeaderLowerBound) {
+  walResetEnv();
+  for (int i = 0; i < 6; ++i) {
+    taosMsleep(2);
+    char body[64];
+    snprintf(body, sizeof(body), "%s-%d", ranStr, i);
+    ASSERT_EQ(walAppendLog(pWal, i, 0, syncMeta, body, (int32_t)strlen(body), 0, NULL), 0);
+  }
+  ASSERT_EQ(walCommit(pWal, 5), 0);
+
+  SWalReader* reader = walOpenReader(pWal, 0);
+  ASSERT_NE(reader, nullptr);
+
+  int64_t ingestTs[6] = {0};
+  for (int i = 0; i < 6; ++i) {
+    ASSERT_EQ(walReadVer(reader, i), 0);
+    ingestTs[i] = reader->pHead->head.ingestTs;
+    if (i > 0) ASSERT_LE(ingestTs[i - 1], ingestTs[i]);
+  }
+
+  auto expectedStart = [&](int64_t beginVer, int64_t endVer, int64_t cutoffUs) {
+    for (int64_t ver = beginVer; ver < endVer; ++ver) {
+      if (ingestTs[ver] >= cutoffUs) return ver;
+    }
+    return endVer;
+  };
+
+  struct Case {
+    int64_t beginVer;
+    int64_t endVer;
+    int64_t cutoffUs;
+  };
+  const Case cases[] = {
+      {0, 6, INT64_MIN},
+      {0, 6, ingestTs[2]},
+      {0, 6, ingestTs[4] + 1},
+      {0, 6, INT64_MAX},
+      {2, 5, ingestTs[1]},
+      {2, 5, ingestTs[4]},
+      {2, 5, ingestTs[4] + 1},
+  };
+  for (const Case& testCase : cases) {
+    SWalIngestTsLookupResult result = {};
+    ASSERT_EQ(walReaderFindVerByIngestTs(reader, testCase.beginVer, testCase.endVer,
+                                         testCase.cutoffUs, &result),
+              0);
+    EXPECT_EQ(expectedStart(testCase.beginVer, testCase.endVer, testCase.cutoffUs), result.ver);
+    EXPECT_FALSE(result.requiredPrefixMissing);
+  }
+
+  SWalIngestTsLookupResult result = {};
+  ASSERT_EQ(walReaderFindVerByIngestTs(reader, 3, 3, INT64_MAX, &result), 0);
+  EXPECT_EQ(3, result.ver);
+  ASSERT_EQ(walReaderFindVerByIngestTs(reader, 6, 10, INT64_MIN, &result), 0);
+  EXPECT_EQ(6, result.ver);
+
+  // Reusing the reader after a lookup must not continue from the header cursor
+  // left by the binary search. Repeat a single-version lookup and then seek/read
+  // the returned record through the normal body path.
+  ASSERT_EQ(walReaderFindVerByIngestTs(reader, 2, 3, ingestTs[2], &result), 0);
+  EXPECT_EQ(2, result.ver);
+  ASSERT_EQ(walReaderFindVerByIngestTs(reader, 2, 3, ingestTs[2], &result), 0);
+  EXPECT_EQ(2, result.ver);
+  ASSERT_EQ(walReaderSeekVer(reader, 2), 0);
+  ASSERT_EQ(walReadVer(reader, 2), 0);
+  EXPECT_EQ(ingestTs[2], reader->pHead->head.ingestTs);
+  walCloseReader(reader);
 }

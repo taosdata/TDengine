@@ -149,17 +149,109 @@ typedef struct {
 // Return MND_TRANS_CONFLICT while this txn has a pending internal CREATE_STREAM transaction.
 int32_t mndTxnCheckPendingStreamCreate(SMnode* pMnode, txn_id_t txnId);
 
+// Server-owned operation behind a notification-persisting stream create/drop, and behind dropping
+// the database such a stream lives in. The user has no explicit transaction for these, so mnode
+// runs an implicit one; this record is what survives a leader switchover, so recovery continues the
+// operation instead of depending on the client's connection or the in-stack request (DS Sec.6.5).
+typedef enum {
+  STREAM_NOTIFY_OPK_CREATE = 1,
+  STREAM_NOTIFY_OPK_DROP = 2,
+  STREAM_NOTIFY_OPK_DROP_DATABASE = 3,
+} EStreamNotifyOpKind;
+
+// PREPARING -> COMMIT_DECIDED -> EXTERNAL_COMMITTED -> DB_DROPPING -> DONE, and
+// PREPARING -> ABORTING -> ABORTED. A formed commit decision can never turn back into a rollback,
+// so ABORTING is reachable from PREPARING only (DS Sec.6.5).
+typedef enum {
+  STREAM_NOTIFY_PHASE_PREPARING = 1,
+  STREAM_NOTIFY_PHASE_ABORTING = 2,
+  STREAM_NOTIFY_PHASE_ABORTED = 3,
+  STREAM_NOTIFY_PHASE_COMMIT_DECIDED = 4,
+  STREAM_NOTIFY_PHASE_EXTERNAL_COMMITTED = 5,
+  STREAM_NOTIFY_PHASE_DB_DROPPING = 6,
+  STREAM_NOTIFY_PHASE_DONE = 7,
+} EStreamNotifyOpPhase;
+
+// One affected stream and the notification child table that belongs to it. notifyDbFName is the
+// external database holding that child table - the same db as the stream's own in most cases, a
+// different one when the user pointed notifyDb elsewhere.
+typedef struct {
+  int64_t  streamId;
+  char     streamName[TSDB_STREAM_FNAME_LEN];
+  char     notifyDbFName[TSDB_DB_FNAME_LEN];
+  int64_t  notifyDbUid;
+  uint64_t notifyCtbUid;
+  int32_t  notifyVgId;
+} SStreamNotifyOpTarget;
+
+#define STREAM_NOTIFY_OP_VERSION 1
+
+typedef struct {
+  int8_t              version;
+  int8_t              op;         // EStreamNotifyOpKind
+  int8_t              phase;      // EStreamNotifyOpPhase
+  int32_t             numOfTargets;
+  txn_id_t            txnId;      // implicit coordinator identity (STxnObj id), never an STrans id
+  int64_t             dbUid;      // target database uid; re-checked so a same-name replacement is not the target
+  int32_t             childTransId;  // linked drop transaction, 0 until it exists; reused on every replay
+  char                dbFName[TSDB_DB_FNAME_LEN];
+  SStreamNotifyOpTarget* pTargets;  // heap; owned by the record
+} SStreamNotifyTxnOp;
+
+// Codec for the record. Encode returns the byte length, decode heap-allocates pTargets.
+int32_t tEncodeSStreamNotifyTxnOp(SEncoder* pEncoder, const SStreamNotifyTxnOp* pOp);
+int32_t tDecodeSStreamNotifyTxnOp(SDecoder* pDecoder, SStreamNotifyTxnOp* pOp);
+void    tDestroySStreamNotifyTxnOp(SStreamNotifyTxnOp* pOp);
+
+// True when `to` is a legal successor of `from` in the phase machine.
+bool mndStreamNotifyOpPhaseAllowed(int8_t from, int8_t to);
+
+// Advance the record in place; TSDB_CODE_INVALID_PARA when the transition is not allowed, so a
+// replayed step can never walk the operation backwards or resurrect an aborted one.
+int32_t mndStreamNotifyOpAdvance(SStreamNotifyTxnOp* pOp, int8_t to);
+
+// Create the changeless marker transaction that carries this record. The caller prepares it, the
+// same way the stream markers do; nothing is published before that prepare succeeds.
+int32_t mndStreamNotifyOpStart(SMnode* pMnode, SRpcMsg* pReq, const SStreamNotifyTxnOp* pOp, STrans** ppTrans);
+
+// Read the record back out of a marker transaction. TSDB_CODE_NOT_FOUND when this transaction is
+// not a notification-persisting operation marker.
+int32_t mndStreamNotifyOpFromTrans(STrans* pTrans, SStreamNotifyTxnOp* pOp);
+
+// What a recovery or timer pass must do with a persisted operation, given the database the record's
+// name currently resolves to (NULL when it does not exist any more).
+typedef enum {
+  STREAM_NOTIFY_OP_RESUME_NONE = 0,    // target unchanged: whoever owns it is still driving the operation
+  STREAM_NOTIFY_OP_RESUME_FORWARD = 1, // a decided operation continues to its next phase
+  STREAM_NOTIFY_OP_RESUME_RETIRE = 2,  // nothing left to protect: the record can be removed
+} EStreamNotifyOpResumeAction;
+
+typedef struct {
+  int8_t action;     // EStreamNotifyOpResumeAction
+  int8_t nextPhase;  // valid when action is FORWARD
+} SStreamNotifyOpResumeStep;
+
+// Decide the next step for one record. The uid is checked, not just the name: a database recreated
+// under the same name is a different target and must never be the thing this record protects.
+int32_t mndStreamNotifyOpDecide(const SStreamNotifyTxnOp* pOp, const SDbObj* pDb, SStreamNotifyOpResumeStep* pStep);
+
+// Child-transaction linkage. A resumed operation must converge on the transaction it already
+// created instead of starting a second drop of the same objects.
+int32_t mndStreamNotifyOpChildTransId(const SStreamNotifyTxnOp* pOp);
+int32_t mndStreamNotifyOpSetChildTransId(SStreamNotifyTxnOp* pOp, int32_t childTransId);
+
 // Drop the runtime shadow ops of ACTIVE txns when this mnode becomes leader; the restore of
 // the new term rebuilds them from SDB.
 void mndTxnHandleBecomeLeader(SMnode* pMnode);
 
 // Merge a single vgId into the txn's participant set, so it receives TDMT_VND_TXN_COMMIT /
 // TDMT_VND_TXN_ROLLBACK at the end of the txn. Needed when the mnode issues a vnode DDL on
-// the client's behalf: the client's pTxnVgSet only accumulates vgIds it routed itself, and
-// mndCollectTxnVgroupIds cannot derive this one from pVgList / shadow ops / pDbList either.
-// Without it the vnode never hears the outcome and the shadow entry stays uncommitted forever.
-// Idempotent: registering the same vgId twice is a no-op.
+// the client's behalf. The client's pTxnVgSet only accumulates vgIds it routed itself.
+// Stream markers also allow recovery from SDB. Registering the same vgId twice is a no-op.
 int32_t mndTxnAddVgId(SMnode* pMnode, txn_id_t txnId, int32_t vgId);
+int32_t mndTxnAddStreamParticipant(SMnode *pMnode, STrans *pTrans, txn_id_t txnId, SVgObj *pVgroup);
+// Collect and deduplicate participants. The caller releases the returned hash.
+SHashObj* mndCollectTxnVgroupIds(SMnode* pMnode, STxnObj* pTxn);
 
 // Get ALTER STB shadow ops for a specific STB in a given txn.
 // Returns 0 on success; *ppOps is an SArray of SMndShadowOp (caller destroys SArray, not contents).

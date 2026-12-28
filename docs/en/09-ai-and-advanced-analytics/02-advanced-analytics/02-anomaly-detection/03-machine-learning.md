@@ -3,41 +3,26 @@ title: Machine Learning Algorithms
 sidebar_label: Machine Learning Algorithms
 ---
 
-TDgpt includes a deep learning model for anomaly detection that is built with an autoencoder. This model has been pretrained on the [art_daily_small_noise dataset](https://raw.githubusercontent.com/numenta/NAB/master/data/artificialNoAnomaly/art_daily_small_noise.csv) from NAB. For more information about training models, see [Preparing Models](../../01-tdgpt/06-dev/02-ml/index.md).
+TDgpt supports custom machine and deep learning models for anomaly detection. You can integrate any model developed with PyTorch or Keras by writing a small adapter class and deploying it to the Anode. For a step-by-step guide, see [Add Machine Learning Models to TDgpt](../../01-tdgpt/06-dev/02-ml/index.md).
 
-The sample model and its adapter are not loaded by default. To use them:
+## IForest
 
-1. Download the files from [sample-ad-autoencoder](https://github.com/taosdata/TDengine/tree/main/tools/tdgpt/model/sample-ad-autoencoder/) to `/var/lib/taos/taosanode/model/sample-ad-autoencoder/`.
-2. Copy the sample adapter [misc/autoencoder.py](https://github.com/taosdata/TDengine/blob/main/tools/tdgpt/taosanalytics/misc/autoencoder.py) to `taosanalytics/algo/ad/`.
-3. Restart taosanode and run `UPDATE ALL ANODES`.
+Isolation Forest is an unsupervised ensemble anomaly detection algorithm based on isolation trees. It builds multiple trees by randomly selecting features and split values, then measures how quickly a data point is isolated. Points that are isolated in fewer steps receive a higher anomaly score. IForest does not require a pretrained model file; TDgpt fits the detector from the input data on each call.
 
-For details, see [Add Machine Learning Models to TDgpt](../../01-tdgpt/06-dev/02-ml/index.md).
-
-The `model` directory structure is as follows:
-
-```bash
-.
-└── model
-    └── sample-ad-autoencoder
-        ├── sample-ad-autoencoder.keras
-        └── sample-ad-autoencoder.info
-```
+| Parameter | Description | Required | Default |
+| --- | --- | --- | --- |
+| `contamination` | Expected proportion of anomalies; range `(0, 0.5]` | No | `0.1` |
+| `n_estimators` | Number of isolation trees; must be greater than `0` | No | `100` |
+| `random_state` | Random seed | No | `42` |
 
 ```sql
---- In the anomaly window, set the algorithm to `sample_ad_model` and the model to `sample-ad-autoencoder`.
+--- Multivariate anomaly detection with IForest
 SELECT
-  _wstart,
+  _WSTART,
   COUNT(*)
-FROM foo anomaly_window(val, 'algo=sample_ad_model,model=sample-ad-autoencoder');
+FROM foo ANOMALY_WINDOW(foo.i32, foo.i64, 'algo=iforest,contamination=0.1,n_estimators=100,random_state=42')
 ```
 
-Note that this model works well only when it is pretrained. Using it with datasets on which it has not been trained will likely produce poor results.
+## Algorithms in Development
 
-The following algorithms are in development:
-
-- Isolation Forest
 - One-Class Support Vector Machines (SVM)
-
-### References
-
-1. [Autoencoder](https://en.wikipedia.org/wiki/Autoencoder)

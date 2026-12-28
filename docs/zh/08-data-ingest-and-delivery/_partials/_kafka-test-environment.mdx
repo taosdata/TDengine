@@ -1,0 +1,41 @@
+import Tabs from '@theme/Tabs';
+import TabItem from '@theme/TabItem';
+
+已有 Kafka 时跳过本节，使用 Kafka 管理员提供的地址、主题和认证配置。本节只为隔离练习准备单节点、无认证的 Kafka，不是生产部署方案。taosX 和 Docker 必须运行在同一台主机上；如果 taosX 在其他主机或容器中，不能直接使用这里的回环地址。
+
+<Tabs groupId="operating-system">
+<TabItem value="linux" label="Linux">
+
+下面的命令在运行 taosX 的 Linux 主机的 Bash 中执行。要求 Docker Engine 已启动，执行账户已获准使用 Docker；需要提升权限时按组织策略操作，不要通过修改 Docker 套接字权限绕过授权。
+
+```bash
+docker version
+```
+
+</TabItem>
+<TabItem value="windows" label="Windows">
+
+下面的命令在 Windows PowerShell 中执行，要求 Docker Desktop 已启动。taosX 运行在这台 Windows 主机上，不在 Docker 容器或 WSL 中。
+
+```powershell
+docker version
+```
+
+</TabItem>
+</Tabs>
+
+`docker version` 应同时返回 Client 和 Server 信息。只返回 Client，或提示无法连接 Docker 服务时，先解决 Docker 环境问题。
+
+确认容器名 `taosx-kafka-demo` 和主机端口 `19092` 没有被占用，再依次执行下面的命令。每条命令都是完整的一行，适用于 PowerShell 和 Bash：
+
+```shell
+docker pull apache/kafka:3.9.1
+docker run -d --name taosx-kafka-demo -p 127.0.0.1:19092:9092 -e KAFKA_NODE_ID=1 -e KAFKA_PROCESS_ROLES=broker,controller -e KAFKA_LISTENERS=HOST://:9092,INTERNAL://:29092,CONTROLLER://:9093 -e KAFKA_ADVERTISED_LISTENERS=HOST://localhost:19092,INTERNAL://localhost:29092 -e KAFKA_LISTENER_SECURITY_PROTOCOL_MAP=HOST:PLAINTEXT,INTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT -e KAFKA_INTER_BROKER_LISTENER_NAME=INTERNAL -e KAFKA_CONTROLLER_LISTENER_NAMES=CONTROLLER -e KAFKA_CONTROLLER_QUORUM_VOTERS=1@localhost:9093 -e KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR=1 -e KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR=1 -e KAFKA_TRANSACTION_STATE_LOG_MIN_ISR=1 -e KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS=0 apache/kafka:3.9.1
+docker logs --tail 30 taosx-kafka-demo
+docker exec taosx-kafka-demo /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:29092 --create --topic taosx_quickstart --partitions 1 --replication-factor 1
+docker exec taosx-kafka-demo /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:29092 --describe --topic taosx_quickstart
+```
+
+等日志确认 Kafka 启动后再创建主题；没有就绪时查看日志并重试创建。最后一条命令应显示主题 `taosx_quickstart`、一个分区和一个副本。提示主题已存在时，不要删除旧主题，也不要假定它没有历史消息，先确认是不是此前保留的练习环境。镜像拉取失败时检查网络，或使用组织认可的镜像源，不要关闭 TLS 校验。
+
+taosX 使用 `localhost:19092`；下文容器内的生产者使用 `localhost:29092`。这两个地址在不同的运行层，不能互换。对外端口只绑定到 Docker 主机的 `127.0.0.1`，没有认证，也没有配置长期保存数据的卷；练习结束后先停止接入任务，再用 `docker stop taosx-kafka-demo` 停止容器。需要保留进度时，不要删除容器、消费组或目标库。

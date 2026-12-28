@@ -26,6 +26,8 @@
 static bool overlapWithDelSkylineWithoutVer(STableBlockScanInfo* pBlockScanInfo, const SBrinRecord* pRecord,
                                             int32_t order);
 
+void clearBlockScanInfo(STableBlockScanInfo* p);
+
 static int32_t initBlockScanInfoBuf(SBlockInfoBuf* pBuf, int32_t numOfTables) {
   int32_t              code = TSDB_CODE_SUCCESS;
   int32_t              lino = 0;
@@ -107,6 +109,9 @@ int32_t ensureBlockScanInfoBuf(SBlockInfoBuf* pBuf, int32_t numOfTables) {
     px = taosArrayPop(pBuf->pData);
     TSDB_CHECK_NULL(px, code, lino, _end, TSDB_CODE_INVALID_PARA);
     p = *(STableBlockScanInfo**)px;
+    for (int32_t i = 0; i < remainder; ++i) {
+      clearBlockScanInfo(p + i);
+    }
     taosMemoryFreeClear(p);
     pBuf->numOfTables -= remainder;
   }
@@ -152,9 +157,25 @@ _end:
 void clearBlockScanInfoBuf(SBlockInfoBuf* pBuf) {
   if (pBuf == NULL) return;
   if (pBuf->pData != NULL) {
+    int32_t numBuckets = (int32_t)taosArrayGetSize(pBuf->pData);
+    for (int32_t b = 0; b < numBuckets; ++b) {
+      STableBlockScanInfo** pBucket = taosArrayGet(pBuf->pData, b);
+      if (pBucket == NULL || *pBucket == NULL) {
+        continue;
+      }
+      int32_t start = b * pBuf->numPerBucket;
+      int32_t count = pBuf->numPerBucket;
+      if (start + count > pBuf->numOfTables) {
+        count = pBuf->numOfTables - start;
+      }
+      for (int32_t i = 0; i < count; ++i) {
+        clearBlockScanInfo(*pBucket + i);
+      }
+    }
     taosArrayDestroyP(pBuf->pData, NULL);
     pBuf->pData = NULL;
   }
+  pBuf->numOfTables = 0;
 }
 
 int32_t getPosInBlockInfoBuf(SBlockInfoBuf* pBuf, int32_t index, STableBlockScanInfo** pInfo) {
@@ -182,6 +203,81 @@ _end:
   return code;
 }
 
+static int32_t initLastProcKey(STableBlockScanInfo* pScanInfo, const STsdbReader* pReader);
+static int32_t resetBlockScanInfoState(STableBlockScanInfo* pInfo, int64_t ts, int32_t step,
+                                       const SBlockLoadSuppInfo* pSupp);
+
+static int32_t createLazyBlockScanInfo(SSHashObj* pTableMap, STsdbReader* pReader, uint64_t uid,
+                                       STableBlockScanInfo** pInfo, const char* id) {
+  int32_t        code = TSDB_CODE_SUCCESS;
+  int32_t        lino = 0;
+  STableUidList* pList = &pReader->status.uidList;
+  int32_t        lo = 0;
+  int32_t        hi = pList->numOfTables;
+  STableBlockScanInfo* pScanInfo = NULL;
+
+  while (lo < hi) {
+    int32_t mid = lo + ((hi - lo) >> 1);
+    if (pList->tableUidList[mid] < uid) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  if (lo >= pList->numOfTables || pList->tableUidList[lo] != uid) {
+    tsdbError("failed to locate the uid:%" PRIu64 " in query table uid list, total tables:%d, %s", uid,
+              pList->numOfTables, id == NULL ? "" : id);
+    return TSDB_CODE_INVALID_PARA;
+  }
+  if (pList->tableScanInfoList != NULL && pList->tableScanInfoList[lo] != NULL) {
+    *pInfo = pList->tableScanInfoList[lo];
+    return TSDB_CODE_SUCCESS;
+  }
+
+  pScanInfo = taosMemoryCalloc(1, sizeof(*pScanInfo));
+  TSDB_CHECK_NULL(pScanInfo, code, lino, _end, terrno);
+
+  pScanInfo->uid = uid;
+  pScanInfo->hasTableRange = false;
+  INIT_KEYRANGE(&pScanInfo->sttRange);
+  INIT_TIMEWINDOW(&pScanInfo->filesetWindow);
+  pScanInfo->cleanSttBlocks = false;
+  pScanInfo->sttBlockReturned = false;
+  pScanInfo->sttKeyInfo.status = STT_FILE_READER_UNINIT;
+  code = initLastProcKey(pScanInfo, pReader);
+  if (code != TSDB_CODE_SUCCESS) {
+    clearBlockScanInfo(pScanInfo);
+    taosMemoryFree(pScanInfo);
+    TSDB_CHECK_CODE(code, lino, _end);
+  }
+  if (pReader->lazyResetValid) {
+    code = resetBlockScanInfoState(pScanInfo, pReader->lazyResetTs, pReader->lazyResetStep, &pReader->suppInfo);
+    if (code != TSDB_CODE_SUCCESS) {
+      clearBlockScanInfo(pScanInfo);
+      taosMemoryFree(pScanInfo);
+      TSDB_CHECK_CODE(code, lino, _end);
+    }
+  }
+
+  code = tSimpleHashPut(pTableMap, &pScanInfo->uid, sizeof(uint64_t), &pScanInfo, POINTER_BYTES);
+  if (code != TSDB_CODE_SUCCESS) {
+    clearBlockScanInfo(pScanInfo);
+    taosMemoryFree(pScanInfo);
+    TSDB_CHECK_CODE(code, lino, _end);
+  }
+  if (pList->tableScanInfoList != NULL) {
+    pList->tableScanInfoList[lo] = pScanInfo;
+  }
+  *pInfo = pScanInfo;
+  return TSDB_CODE_SUCCESS;
+
+_end:
+  if (code != TSDB_CODE_SUCCESS) {
+    tsdbError("%s failed at line %d since %s", __func__, lino, tstrerror(code));
+  }
+  return code;
+}
+
 int32_t getTableBlockScanInfo(SSHashObj* pTableMap, uint64_t uid, STableBlockScanInfo** pInfo, const char* id) {
   int32_t               code = TSDB_CODE_SUCCESS;
   int32_t               lino = 0;
@@ -192,6 +288,10 @@ int32_t getTableBlockScanInfo(SSHashObj* pTableMap, uint64_t uid, STableBlockSca
 
   pVal = (STableBlockScanInfo**)tSimpleHashGet(pTableMap, &uid, sizeof(uid));
   if (pVal == NULL) {
+    STsdbReader* pReader = (STsdbReader*)tSimpleHashGetUserData(pTableMap);
+    if (pReader != NULL && pReader->lazyScanInfo) {
+      return createLazyBlockScanInfo(pTableMap, pReader, uid, pInfo, id);
+    }
     int32_t size = tSimpleHashGetSize(pTableMap);
     tsdbError("failed to locate the uid:%" PRIu64 " in query table uid list, total tables:%d, %s", uid, size, id);
     code = TSDB_CODE_INVALID_PARA;
@@ -335,6 +435,28 @@ static int32_t initLastProcKey(STableBlockScanInfo* pScanInfo, const STsdbReader
   bytes = pReader->suppInfo.pk.bytes;
 
   pRowKey = &pScanInfo->lastProcKey;
+  if (numOfPks == 0) {
+    if (asc) {
+      int64_t skey = tableScanWindow(pReader, pScanInfo)->skey;
+      int64_t ts = (skey > INT64_MIN) ? (skey - 1) : skey;
+      pRowKey->numOfPKs = 0;
+      pRowKey->ts = ts;
+      pScanInfo->sttKeyInfo.nextProcKey.numOfPKs = 0;
+      pScanInfo->sttKeyInfo.nextProcKey.ts = skey;
+    } else {
+      int64_t ekey = tableScanWindow(pReader, pScanInfo)->ekey;
+      int64_t ts = (ekey < INT64_MAX) ? (ekey + 1) : ekey;
+      pRowKey->numOfPKs = 0;
+      pRowKey->ts = ts;
+      pScanInfo->sttKeyInfo.nextProcKey.numOfPKs = 0;
+      pScanInfo->sttKeyInfo.nextProcKey.ts = ekey;
+    }
+    pScanInfo->sttRange.skey.numOfPKs = 0;
+    pScanInfo->sttRange.skey.ts = INT64_MAX;
+    pScanInfo->sttRange.ekey.numOfPKs = 0;
+    pScanInfo->sttRange.ekey.ts = INT64_MIN;
+    return TSDB_CODE_SUCCESS;
+  }
   if (asc) {
     int64_t skey = tableScanWindow(pReader, pScanInfo)->skey;
     int64_t ts = (skey > INT64_MIN) ? (skey - 1) : skey;
@@ -389,6 +511,8 @@ int32_t initTableBlockScanInfo(STableBlockScanInfo* pScanInfo, uint64_t uid, SSH
 
   pScanInfo->cleanSttBlocks = false;
   pScanInfo->sttBlockReturned = false;
+  /* A reused buffer slot must not inherit the dirty flag of its previous tenant. */
+  pScanInfo->filesetDirty = false;
 
   code = initLastProcKey(pScanInfo, pReader);
   TSDB_CHECK_CODE(code, lino, _end);
@@ -413,9 +537,69 @@ _end:
 }
 
 // NOTE: speedup the whole processing by preparing the buffer for STableBlockScanInfo in batch model
+typedef struct SScanInfoSortItem {
+  uint64_t             uid;
+  STableBlockScanInfo* pInfo;
+} SScanInfoSortItem;
+
+static int32_t scanInfoSortItemCompar(const void* p1, const void* p2) {
+  const SScanInfoSortItem* a = (const SScanInfoSortItem*)p1;
+  const SScanInfoSortItem* b = (const SScanInfoSortItem*)p2;
+  if (a->uid < b->uid) return -1;
+  if (a->uid > b->uid) return 1;
+  return 0;
+}
+
+static void sortUidListAsc(uint64_t* uids, int32_t num) {
+  if (num <= 1) {
+    return;
+  }
+  bool sorted = true;
+  for (int32_t i = 1; i < num; ++i) {
+    if (uids[i] < uids[i - 1]) {
+      sorted = false;
+      break;
+    }
+  }
+  if (sorted) {
+    return;
+  }
+  uint64_t* tmp = taosMemoryMalloc((size_t)num * sizeof(uint64_t));
+  if (tmp == NULL) {
+    taosSort(uids, num, sizeof(uint64_t), uidComparFunc);
+    return;
+  }
+  uint32_t count[256];
+  uint64_t* src = uids;
+  uint64_t* dst = tmp;
+  for (int32_t shift = 0; shift < 64; shift += 8) {
+    memset(count, 0, sizeof(count));
+    for (int32_t i = 0; i < num; ++i) {
+      count[(src[i] >> shift) & 0xFF]++;
+    }
+    uint32_t sum = 0;
+    for (int32_t b = 0; b < 256; ++b) {
+      uint32_t c = count[b];
+      count[b] = sum;
+      sum += c;
+    }
+    for (int32_t i = 0; i < num; ++i) {
+      uint64_t v = src[i];
+      dst[count[(v >> shift) & 0xFF]++] = v;
+    }
+    uint64_t* t = src;
+    src = dst;
+    dst = t;
+  }
+  if (src != uids) {
+    memcpy(uids, src, (size_t)num * sizeof(uint64_t));
+  }
+  taosMemoryFree(tmp);
+}
+
 int32_t createDataBlockScanInfo(STsdbReader* pTsdbReader, SBlockInfoBuf* pBuf, const STableKeyInfo* idList,
                                 STableUidList* pUidList, int32_t numOfTables, SSHashObj** pHashObj,
-                                const STableScanRange* ranges) {
+                                const STableScanRange* ranges, bool allowLazy) {
   int32_t    code = TSDB_CODE_SUCCESS;
   int32_t    lino = 0;
   SSHashObj* pTableMap = NULL;
@@ -426,10 +610,41 @@ int32_t createDataBlockScanInfo(STsdbReader* pTsdbReader, SBlockInfoBuf* pBuf, c
 
   *pHashObj = NULL;
 
+  if (allowLazy && ranges == NULL && numOfTables >= 4096) {
+    pTableMap = tSimpleHashInit(1024, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT));
+    TSDB_CHECK_NULL(pTableMap, code, lino, _end, terrno);
+    (void)tSimpleHashEnableArena(pTableMap, 1 << 16);
+    tSimpleHashSetUserData(pTableMap, pTsdbReader);
+
+    pUidList->tableUidList = taosMemoryMalloc(numOfTables * sizeof(uint64_t));
+    TSDB_CHECK_NULL(pUidList->tableUidList, code, lino, _end, terrno);
+    pUidList->tableScanInfoList = taosMemoryCalloc(numOfTables, sizeof(STableBlockScanInfo*));
+    TSDB_CHECK_NULL(pUidList->tableScanInfoList, code, lino, _end, terrno);
+
+    for (int32_t j = 0; j < numOfTables; ++j) {
+      pUidList->tableUidList[j] = idList[j].uid;
+    }
+    sortUidListAsc(pUidList->tableUidList, numOfTables);
+    pUidList->currentIndex = 0;
+    pUidList->numOfTables = numOfTables;
+    pTsdbReader->lazyScanInfo = true;
+    pTsdbReader->lazyResetValid = false;
+    pTsdbReader->cost.createScanInfoList = (taosGetTimestampUs() - st) / 1000.0;
+    *pHashObj = pTableMap;
+    return TSDB_CODE_SUCCESS;
+  }
+
   // allocate buffer in order to load data blocks from file
   // todo use simple hash instead, optimize the memory consumption
-  pTableMap = tSimpleHashInit(numOfTables, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT));
+  pTableMap = tSimpleHashInit((size_t)numOfTables * 4 / 3 + 1, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT));
   TSDB_CHECK_NULL(pTableMap, code, lino, _end, terrno);
+  /*
+   * One node per table: bump-allocate the nodes from arena pages instead of
+   * 125k individual mallocs/frees per reader (and per time-range shard).
+   */
+  if (numOfTables >= 4096) {
+    (void)tSimpleHashEnableArena(pTableMap, 1 << 20);
+  }
 
   st = taosGetTimestampUs();
   code = initBlockScanInfoBuf(pBuf, numOfTables);
@@ -443,12 +658,29 @@ int32_t createDataBlockScanInfo(STsdbReader* pTsdbReader, SBlockInfoBuf* pBuf, c
     tSimpleHashCleanup(pTableMap);
     TSDB_CHECK_NULL(pUidList->tableUidList, code, lino, _end, terrno);
   }
+  pUidList->tableScanInfoList = taosMemoryMalloc(numOfTables * sizeof(STableBlockScanInfo*));
+  if (pUidList->tableScanInfoList == NULL) {
+    taosMemoryFree(pUidList->tableUidList);
+    pUidList->tableUidList = NULL;
+    tSimpleHashCleanup(pTableMap);
+    TSDB_CHECK_NULL(pUidList->tableScanInfoList, code, lino, _end, terrno);
+  }
+
+  SScanInfoSortItem* sortItems = NULL;
+  if (numOfTables > 0) {
+    sortItems = taosMemoryMalloc(numOfTables * sizeof(SScanInfoSortItem));
+    if (sortItems == NULL) {
+      code = terrno;
+      lino = __LINE__;
+      goto _end;
+    }
+  }
 
   pUidList->currentIndex = 0;
+  pUidList->numOfTables = numOfTables;
 
   for (int32_t j = 0; j < numOfTables; ++j) {
-    pUidList->tableUidList[j] = (ranges != NULL ? ranges[j].table.uid : idList[j].uid);
-
+    uint64_t uid = (ranges != NULL ? ranges[j].table.uid : idList[j].uid);
     STableBlockScanInfo* pScanInfo = NULL;
     code = getPosInBlockInfoBuf(pBuf, j, &pScanInfo);
     if (code != TSDB_CODE_SUCCESS) {
@@ -456,15 +688,23 @@ int32_t createDataBlockScanInfo(STsdbReader* pTsdbReader, SBlockInfoBuf* pBuf, c
       break;
     }
 
-    code = initTableBlockScanInfo(pScanInfo, (ranges != NULL ? ranges[j].table.uid : idList[j].uid), pTableMap,
-                                  pTsdbReader, ranges != NULL ? &ranges[j] : NULL);
+    code = initTableBlockScanInfo(pScanInfo, uid, pTableMap, pTsdbReader, ranges != NULL ? &ranges[j] : NULL);
     if (code != TSDB_CODE_SUCCESS) {
       lino = __LINE__;
       break;
     }
+    sortItems[j].uid = uid;
+    sortItems[j].pInfo = pScanInfo;
   }
 
-  taosSort(pUidList->tableUidList, numOfTables, sizeof(uint64_t), uidComparFunc);
+  if (code == TSDB_CODE_SUCCESS && numOfTables > 1) {
+    taosSort(sortItems, numOfTables, sizeof(SScanInfoSortItem), scanInfoSortItemCompar);
+  }
+  for (int32_t j = 0; code == TSDB_CODE_SUCCESS && j < numOfTables; ++j) {
+    pUidList->tableUidList[j] = sortItems[j].uid;
+    pUidList->tableScanInfoList[j] = sortItems[j].pInfo;
+  }
+  taosMemoryFreeClear(sortItems);
 
   pTsdbReader->cost.createScanInfoList = (taosGetTimestampUs() - st) / 1000.0;
   tsdbDebug("%p create %d tables scan-info, size:%.2f Kb, elapsed time:%.2f ms, %s", pTsdbReader, numOfTables,
@@ -480,53 +720,53 @@ _end:
   return code;
 }
 
-int32_t resetAllDataBlockScanInfo(SSHashObj* pTableMap, int64_t ts,
-                                  int32_t step,
-                                  const SBlockLoadSuppInfo* pSupp) {
-  int32_t               code = TSDB_CODE_SUCCESS;
-  int32_t               lino = 0;
-  STableBlockScanInfo** p = NULL;
-  int32_t               iter = 0;
-  bool                  asc = step > 0;
+static int32_t resetBlockScanInfoState(STableBlockScanInfo* pInfo, int64_t ts, int32_t step,
+                                       const SBlockLoadSuppInfo* pSupp) {
+  int32_t code = TSDB_CODE_SUCCESS;
+  int32_t lino = 0;
+  bool    asc = step > 0;
 
-  TSDB_CHECK_NULL(pTableMap, code, lino, _end, TSDB_CODE_INVALID_PARA);
+  TSDB_CHECK_NULL(pInfo, code, lino, _end, TSDB_CODE_INVALID_PARA);
   TSDB_CHECK_NULL(pSupp, code, lino, _end, TSDB_CODE_INVALID_PARA);
 
-  while ((p = tSimpleHashIterate(pTableMap, p, &iter)) != NULL) {
-    STableBlockScanInfo* pInfo = *p;
-    if (pInfo == NULL) {
-      continue;
-    }
+  int64_t tableTs = ts;
+  if (pInfo->hasTableRange) {
+    clearBlockScanInfoLoadInfo(pInfo);
+    pInfo->cleanSttBlocks = false;
+    pInfo->sttBlockReturned = false;
+    INIT_KEYRANGE(&pInfo->sttRange);
+    INIT_TIMEWINDOW(&pInfo->filesetWindow);
+    tableTs = asc ? pInfo->window.skey : pInfo->window.ekey;
+    if (asc && tableTs > INT64_MIN) --tableTs;
+    if (!asc && tableTs < INT64_MAX) ++tableTs;
+  }
+  pInfo->iterInit = false;
+  pInfo->iter.hasVal = false;
+  pInfo->iiter.hasVal = false;
 
-    int64_t tableTs = ts;
-    if (pInfo->hasTableRange) {
-      clearBlockScanInfoLoadInfo(pInfo);
-      pInfo->cleanSttBlocks = false;
-      pInfo->sttBlockReturned = false;
-      INIT_KEYRANGE(&pInfo->sttRange);
-      INIT_TIMEWINDOW(&pInfo->filesetWindow);
-      tableTs = asc ? pInfo->window.skey : pInfo->window.ekey;
-      if (asc && tableTs > INT64_MIN) --tableTs;
-      if (!asc && tableTs < INT64_MAX) ++tableTs;
-    }
-    pInfo->iterInit = false;
-    pInfo->iter.hasVal = false;
-    pInfo->iiter.hasVal = false;
+  if (pInfo->iter.iter != NULL) {
+    pInfo->iter.iter = tsdbTbDataIterDestroy(pInfo->iter.iter);
+  }
 
-    if (pInfo->iter.iter != NULL) {
-      pInfo->iter.iter = tsdbTbDataIterDestroy(pInfo->iter.iter);
-    }
+  if (pInfo->iiter.iter != NULL) {
+    pInfo->iiter.iter = tsdbTbDataIterDestroy(pInfo->iiter.iter);
+  }
 
-    if (pInfo->iiter.iter != NULL) {
-      pInfo->iiter.iter = tsdbTbDataIterDestroy(pInfo->iiter.iter);
+  taosArrayDestroy(pInfo->delSkyline);
+  pInfo->delSkyline = NULL;
+  if (pSupp->numOfPks == 0) {
+    pInfo->lastProcKey.numOfPKs = 0;
+    pInfo->lastProcKey.ts = tableTs;
+    if ((tableTs == INT64_MAX && step > 0) || (tableTs == INT64_MIN && step < 0)) {
+      tsdbError("%s nextProcKey ts overflow, ts:%" PRId64 ", step:%" PRId32, __func__, tableTs, step);
+    } else {
+      pInfo->sttKeyInfo.nextProcKey.numOfPKs = 0;
+      pInfo->sttKeyInfo.nextProcKey.ts = tableTs + step;
     }
-
-    taosArrayDestroy(pInfo->delSkyline);
-    pInfo->delSkyline = NULL;
+  } else {
     code = initRowKey(&pInfo->lastProcKey, tableTs, pSupp->numOfPks, pSupp->pk.type, pSupp->pk.bytes, asc);
     TSDB_CHECK_CODE(code, lino, _end);
 
-    // todo check the nextProcKey info
     if ((tableTs == INT64_MAX && step > 0) || (tableTs == INT64_MIN && step < 0)) {
       tsdbError("%s nextProcKey ts overflow, ts:%" PRId64 ", step:%" PRId32, __func__, tableTs, step);
     } else {
@@ -534,6 +774,40 @@ int32_t resetAllDataBlockScanInfo(SSHashObj* pTableMap, int64_t ts,
                         pSupp->pk.bytes, asc);
       TSDB_CHECK_CODE(code, lino, _end);
     }
+  }
+
+_end:
+  if (code != TSDB_CODE_SUCCESS) {
+    tsdbError("%s failed at line %d since %s", __func__, lino, tstrerror(code));
+  }
+  return code;
+}
+
+int32_t resetAllDataBlockScanInfo(SSHashObj* pTableMap, int64_t ts,
+                                  int32_t step,
+                                  const SBlockLoadSuppInfo* pSupp) {
+  int32_t               code = TSDB_CODE_SUCCESS;
+  int32_t               lino = 0;
+  STableBlockScanInfo** p = NULL;
+  int32_t               iter = 0;
+
+  TSDB_CHECK_NULL(pTableMap, code, lino, _end, TSDB_CODE_INVALID_PARA);
+  TSDB_CHECK_NULL(pSupp, code, lino, _end, TSDB_CODE_INVALID_PARA);
+
+  STsdbReader* pReader = (STsdbReader*)tSimpleHashGetUserData(pTableMap);
+  if (pReader != NULL && pReader->lazyScanInfo) {
+    pReader->lazyResetValid = true;
+    pReader->lazyResetTs = ts;
+    pReader->lazyResetStep = step;
+  }
+
+  while ((p = tSimpleHashIterate(pTableMap, p, &iter)) != NULL) {
+    STableBlockScanInfo* pInfo = *p;
+    if (pInfo == NULL) {
+      continue;
+    }
+    code = resetBlockScanInfoState(pInfo, ts, step, pSupp);
+    TSDB_CHECK_CODE(code, lino, _end);
   }
 
 _end:
@@ -554,6 +828,15 @@ void clearBlockScanInfoLoadInfo(STableBlockScanInfo* p) {
   p->iter.hasVal = false;
   p->iiter.hasVal = false;
   p->sttKeyInfo.status = STT_FILE_READER_UNINIT;
+  /*
+   * The per-fileset state this scan info carried is gone, so its dirty-set
+   * registration is gone with it. Callers that drop the reader's dirty array
+   * without clearing the entries (installReaderTables) rely on this flag to
+   * decide whether the scan info still has to be registered; leaving it set
+   * makes markTableDirtyForNextFileset skip the table forever, and its block
+   * index list then accumulates across filesets.
+   */
+  p->filesetDirty = false;
 
   if (p->iter.iter != NULL) {
     p->iter.iter = tsdbTbDataIterDestroy(p->iter.iter);
@@ -563,16 +846,26 @@ void clearBlockScanInfoLoadInfo(STableBlockScanInfo* p) {
     p->iiter.iter = tsdbTbDataIterDestroy(p->iiter.iter);
   }
 
-  taosArrayDestroy(p->delSkyline);
-  p->delSkyline = NULL;
-  taosArrayDestroy(p->pBlockList);
-  p->pBlockList = NULL;
-  taosArrayDestroy(p->pBlockIdxList);
-  p->pBlockIdxList = NULL;
-  taosArrayDestroy(p->pMemDelData);
-  p->pMemDelData = NULL;
-  taosArrayDestroy(p->pFileDelData);
-  p->pFileDelData = NULL;
+  if (p->delSkyline != NULL) {
+    taosArrayDestroy(p->delSkyline);
+    p->delSkyline = NULL;
+  }
+  if (p->pBlockList != NULL) {
+    taosArrayDestroy(p->pBlockList);
+    p->pBlockList = NULL;
+  }
+  if (p->pBlockIdxList != NULL) {
+    taosArrayDestroy(p->pBlockIdxList);
+    p->pBlockIdxList = NULL;
+  }
+  if (p->pMemDelData != NULL) {
+    taosArrayDestroy(p->pMemDelData);
+    p->pMemDelData = NULL;
+  }
+  if (p->pFileDelData != NULL) {
+    taosArrayDestroy(p->pFileDelData);
+    p->pFileDelData = NULL;
+  }
 }
 
 void clearBlockScanInfo(STableBlockScanInfo* p) {
@@ -582,10 +875,12 @@ void clearBlockScanInfo(STableBlockScanInfo* p) {
 
   clearBlockScanInfoLoadInfo(p);
 
-  clearRowKey(&p->lastProcKey);
-  clearRowKey(&p->sttRange.skey);
-  clearRowKey(&p->sttRange.ekey);
-  clearRowKey(&p->sttKeyInfo.nextProcKey);
+  if (p->lastProcKey.numOfPKs > 0 && IS_VAR_DATA_TYPE(p->lastProcKey.pks[0].type)) {
+    clearRowKey(&p->lastProcKey);
+    clearRowKey(&p->sttRange.skey);
+    clearRowKey(&p->sttRange.ekey);
+    clearRowKey(&p->sttKeyInfo.nextProcKey);
+  }
 }
 
 void destroyAllBlockScanInfo(SSHashObj** pTableMap) {
@@ -596,10 +891,18 @@ void destroyAllBlockScanInfo(SSHashObj** pTableMap) {
     return;
   }
 
+  STsdbReader* pReader = (STsdbReader*)tSimpleHashGetUserData(*pTableMap);
+  bool         lazy = (pReader != NULL && pReader->lazyScanInfo);
   while ((p = tSimpleHashIterate(*pTableMap, p, &iter)) != NULL) {
-    clearBlockScanInfo(*p);
+    if (p != NULL && *p != NULL) {
+      clearBlockScanInfo(*p);
+      if (lazy) {
+        taosMemoryFree(*p);
+        *p = NULL;
+      }
+    }
   }
-
+  tSimpleHashSetUserData(*pTableMap, NULL);
   tSimpleHashCleanup(*pTableMap);
   *pTableMap = NULL;
 }
@@ -615,6 +918,7 @@ static void doCleanupInfoForNextFileset(STableBlockScanInfo* pScanInfo) {
   pScanInfo->cleanSttBlocks = false;
   pScanInfo->numOfRowsInStt = 0;
   pScanInfo->sttBlockReturned = false;
+  pScanInfo->filesetDirty = false;
   INIT_KEYRANGE(&pScanInfo->sttRange);
   INIT_TIMEWINDOW(&pScanInfo->filesetWindow);
   pScanInfo->sttKeyInfo.status = STT_FILE_READER_UNINIT;
@@ -627,6 +931,45 @@ void cleanupInfoForNextFileset(SSHashObj* pTableMap) {
   while ((p = tSimpleHashIterate(pTableMap, p, &iter)) != NULL) {
     doCleanupInfoForNextFileset(*p);
   }
+}
+
+int32_t markTableDirtyForNextFileset(STsdbReader* pReader, STableBlockScanInfo* pScanInfo) {
+  if (pReader == NULL || pScanInfo == NULL) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  if (pScanInfo->filesetDirty) {
+    return TSDB_CODE_SUCCESS;
+  }
+  /*
+   * This table just started holding per-fileset state (a block record, delete data). Record
+   * it once so the next fileset transition resets it without walking the whole table map,
+   * which is O(tables x filesets) on a super table.
+   */
+  if (pReader->status.pFilesetDirty == NULL) {
+    pReader->status.pFilesetDirty = taosArrayInit(64, POINTER_BYTES);
+    if (NULL == pReader->status.pFilesetDirty) {
+      return terrno;
+    }
+  }
+  if (NULL == taosArrayPush(pReader->status.pFilesetDirty, &pScanInfo)) {
+    return terrno;
+  }
+  pScanInfo->filesetDirty = true;
+  return TSDB_CODE_SUCCESS;
+}
+
+void cleanupDirtyTablesForNextFileset(STsdbReader* pReader) {
+  if (pReader == NULL || pReader->status.pFilesetDirty == NULL) {
+    return;
+  }
+  int32_t num = (int32_t)taosArrayGetSize(pReader->status.pFilesetDirty);
+  for (int32_t i = 0; i < num; ++i) {
+    STableBlockScanInfo** pp = taosArrayGet(pReader->status.pFilesetDirty, i);
+    if (pp != NULL && *pp != NULL) {
+      doCleanupInfoForNextFileset(*pp);
+    }
+  }
+  taosArrayClear(pReader->status.pFilesetDirty);
 }
 
 void clearBrinTimeSummary(STsdbReader* pReader) {
@@ -1028,8 +1371,9 @@ int32_t initBlockIterator(STsdbReader* pReader, SDataBlockIter* pBlockIter, int3
     px = taosArrayAddAll(pBlockIter->blockList, pTableScanInfo->pBlockList);
     TSDB_CHECK_NULL(px, code, lino, _end, terrno);
 
-    taosArrayDestroy(pTableScanInfo->pBlockList);
-    pTableScanInfo->pBlockList = NULL;
+    /* Keep the array for the next fileset instead of freeing and reallocating it. The entries
+     * were copied out above, so clearing loses nothing. */
+    taosArrayClear(pTableScanInfo->pBlockList);
 
     et = taosGetTimestampUs();
     tsdbDebug("%p create blocks info struct completed for one table, %d blocks not sorted, elapsed time:%.2f ms %s",
@@ -1071,8 +1415,8 @@ int32_t initBlockIterator(STsdbReader* pReader, SDataBlockIter* pBlockIter, int3
 
   for (int32_t i = 0; i < numOfTables; ++i) {
     pTableScanInfo = taosArrayGetP(pTableList, i);
-    taosArrayDestroy(pTableScanInfo->pBlockList);
-    pTableScanInfo->pBlockList = NULL;
+    /* Reuse the array for the next fileset instead of freeing and reallocating it. */
+    taosArrayClear(pTableScanInfo->pBlockList);
   }
 
   et = taosGetTimestampUs();
@@ -1136,6 +1480,9 @@ static int32_t doCheckTombBlock(STombBlock* pBlock, STsdbReader* pReader, int32_
     pScanInfo->pFileDelData = taosArrayInit(4, sizeof(SDelData));
     TSDB_CHECK_NULL(pScanInfo->pFileDelData, code, lino, _end, terrno);
   }
+  pReader->status.hasDelData = true;
+  code = markTableDirtyForNextFileset(pReader, pScanInfo);
+  TSDB_CHECK_CODE(code, lino, _end);
 
   for (int32_t k = 0; k < pBlock->numOfRecords; ++k) {
     code = tTombBlockGet(pBlock, k, &record);
@@ -1168,6 +1515,8 @@ static int32_t doCheckTombBlock(STombBlock* pBlock, STsdbReader* pReader, int32_
         pScanInfo->pFileDelData = taosArrayInit(4, sizeof(SDelData));
         TSDB_CHECK_NULL(pScanInfo->pFileDelData, code, lino, _end, terrno);
       }
+      code = markTableDirtyForNextFileset(pReader, pScanInfo);
+      TSDB_CHECK_CODE(code, lino, _end);
     }
 
     if (record.uid < uid) {
@@ -1205,7 +1554,7 @@ static int32_t doLoadTombDataFromTombBlk(const TTombBlkArray* pTombBlkArray, STs
   TSDB_CHECK_NULL(pReader, code, lino, _end, TSDB_CODE_INVALID_PARA);
 
   pList = &pReader->status.uidList;
-  numOfTables = tSimpleHashGetSize(pReader->status.pTableMap);
+  numOfTables = pReader->status.uidList.numOfTables;
 
   int32_t i = 0, j = 0;
   while (i < pTombBlkArray->size && j < numOfTables) {
@@ -1618,7 +1967,7 @@ int32_t tsdbGetRowsInSttFiles(STFileSet* pFileSet, SArray* pSttFileBlockIterArra
 
       // extract rows from each stt file one-by-one
       STsdbReader* pReader = pConf->pReader;
-      int32_t      numOfTables = tSimpleHashGetSize(pReader->status.pTableMap);
+      int32_t      numOfTables = pReader->status.uidList.numOfTables;
       uint64_t*    pUidList = pReader->status.uidList.tableUidList;
       int32_t      n = 0;
       code = getNumOfRowsInSttBlock(pIter->pReader, pIter->pBlockLoadInfo, pStatisBlkArray, pConf->suid, pUidList,

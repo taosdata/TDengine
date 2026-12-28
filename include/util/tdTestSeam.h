@@ -60,6 +60,8 @@ extern void *gTdSeam_taosArrayAddBatch;
 extern void *gTdSeam_tdbTbcNext;
 extern void *gTdSeam_tdbTbcMoveTo;
 extern void *gTdSeam_tdbTbcMoveToNext;
+extern void *gTdSeam_tdbTbcMoveToPrev;
+extern void *gTdSeam_tdbTbcGet;
 
 /* meta */
 extern void *gTdSeam_metaFetchEntryByUid;
@@ -74,10 +76,14 @@ extern void *gTdSeam_metaTxnMetaGet;
 extern void *gTdSeam_metaTxnMetaUpsert;
 extern void *gTdSeam_metaMarkTableTxnStatus;
 extern void *gTdSeam_metaBumpVtableGen;
+extern void *gTdSeam_metaBumpVtableSuidGen;
 extern void *gTdSeam_metaTagFilterCachesClearAll;
 extern void *gTdSeam_metaTagFilterCachesClearSuid;
 extern void *gTdSeam_metaRLock;
 extern void *gTdSeam_metaULock;
+extern void *gTdSeam_metaGetNameIdxUid;
+extern void *gTdSeam_metaCreateTable2;
+extern void *gTdSeam_metaTxnIdxUpsert;
 
 /* vnode */
 extern void *gTdSeam_vnodeAsync;
@@ -106,6 +112,7 @@ extern void *gTdSeam_qNeedReset;
 extern void *gTdSeam_qResetTableScan;
 extern void *gTdSeam_qFinishReaderGroupRead;
 extern void *gTdSeam_qSetTaskId;
+extern void *gTdSeam_asyncSendMsgToServer;
 extern void *gTdSeam_qEnableReaderGroupOutput;
 extern void *gTdSeam_qUpdateOperatorParam;
 extern void *gTdSeam_qSetStreamGen;

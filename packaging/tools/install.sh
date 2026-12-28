@@ -1924,7 +1924,7 @@ vercomp() {
 
 function is_version_compatible() {
 
-  curr_version=$(ls ${script_dir}/driver/libtaos.so* | awk -F 'libtaos.so.' '{print $2}')
+  curr_version=$(ls ${script_dir}/driver/libtaos.so.[0-9]* | awk -F 'libtaos.so.' '{print $2}' | head -n 1)
 
   if [ -f ${script_dir}/driver/vercomp.txt ]; then
     min_compatible_version=$(cat ${script_dir}/driver/vercomp.txt)
@@ -1948,6 +1948,33 @@ function is_version_compatible() {
   1) return 0 ;;
   2) return 1 ;;
   esac
+}
+
+function warn_legacy_stream_upgrade() {
+  if [[ "$1" != 3.3.6 && "$1" != 3.3.6.* ]] ||
+     [[ ! "$2" =~ ^([0-9]+\.[0-9]+\.[0-9]+)([.+-]|$) ]]; then
+    return 0
+  fi
+
+  local comparison=0
+  vercomp "${BASH_REMATCH[1]}" 3.3.8 || comparison=$?
+  if (( comparison == 2 )); then
+    return 0
+  fi
+
+  log warn_bold "WARNING: ${productName} server upgrade from $1 to $2 requires legacy stream cleanup and recreation." >&2
+  log warn "Before upgrading, back up mnode metadata and complete all cleanup steps in the compatibility instructions: https://docs.tdengine.com/stream-processing/instructions/#compatibility-notes" >&2
+  log warn "If legacy stream metadata remains, ${serverName} may fail to start." >&2
+
+  if [ "$silent_mode" -eq 0 ]; then
+    local confirm=""
+    read -r -p "Do you want to continue the upgrade? [Y/n]: " confirm || confirm=""
+    confirm=${confirm:-Y}
+    if [[ ! "$confirm" =~ ^[Yy]([Ee][Ss])?$ ]]; then
+      return 1
+    fi
+  fi
+  return 0
 }
 
 function deb_erase() {
@@ -2109,6 +2136,13 @@ function updateProduct() {
   if ! is_version_compatible; then
     echo -e "${RED}Version incompatible${NC}"
     return 1
+  fi
+
+  if [ -z "$1" ] && [ "$imageBuild" -eq 0 ]; then
+    if ! warn_legacy_stream_upgrade "$exist_version" "$curr_version"; then
+      echo "Upgrade cancelled."
+      exit 0
+    fi
   fi
 
   # Start to update

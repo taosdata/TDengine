@@ -271,9 +271,7 @@ def build_frame(shape, referenced_cols, output_raw):
     """Per-row raw and PREV-aligned values for every child of a shape."""
     frame = []
     for child in shape["children"]:
-        used = child["columns"] if output_raw else [
-            column for column in child["columns"] if column[0] in referenced_cols
-        ]
+        used = [column for column in child["columns"] if column[0] in referenced_cols]
         offsets = sorted({offset for _, source, _ in used for offset in SOURCE_ROWS[source]})
         aligned = {}
         for vcol in referenced_cols:
@@ -298,13 +296,13 @@ def build_frame(shape, referenced_cols, output_raw):
 
 
 def natural_rows(shape, entries, output_raw):
-    referenced = set(shape["columns"]) if output_raw else {src for src, _ in entries}
+    referenced = {src for src, _ in entries}
     frame = build_frame(shape, referenced, output_raw)
     rows = []
     for row in frame:
         out = [row["ts"]]
         if output_raw:
-            out.extend(row["raw"][col] for col in shape["columns"])
+            out.extend(row["raw"][col] for col in shape["columns"] if col in referenced)
         out.extend(row["align"][src] for src, _ in entries)
         if output_raw and shape["kind"] == "vstable":
             out.append(row["site"])
@@ -495,14 +493,15 @@ class TestTimeAlign:
         tdSql.execute("create stable vst_vchar_w (ts timestamp, v varchar(4)) tags (loc varchar(8)) virtual 1")
         tdSql.execute("create vtable vc_vchar_w (v from t_vchar_w.v) using vst_vchar_w tags ('l1')")
 
-        # cross-database + cross-precision source: ns source -> ms vtable
+        # Cross-database precision promotion from ms to ns.
         tdSql.execute("drop database if exists ta_align_x")
         tdSql.execute("create database ta_align_x precision 'ns'")
-        tdSql.execute("create table ta_align_x.t_x (ts timestamp, v double)")
+        tdSql.execute("create table t_x (ts timestamp, v double)")
         tdSql.execute(
-            "insert into ta_align_x.t_x values "
-            "(1767225600123456789, 10) (1767225601123456789, NULL) (1767225602123456789, 30)")
-        tdSql.execute("create vtable vt_x (ts timestamp, v double from ta_align_x.t_x.v)")
+            f"insert into t_x values ({ts(123)}, 10) ({ts(1123)}, NULL) "
+            f"({ts(2123)}, 30)")
+        tdSql.execute("create vtable ta_align_x.vt_x (ts timestamp, "
+                      f"v double from {DB}.t_x.v)")
 
         # Negative-case fixtures for final output-name conflicts (FS 4.4.3).
         # Two sources that can produce the same final name: a::_b and a_b.
@@ -1191,7 +1190,7 @@ class TestTimeAlign:
     def test_source_variant_matrix(self):
         """Cross-db / ns precision / nested vtable / wide source column.
 
-        Cross-database naming, nanosecond-to-millisecond conversion, nested
+        Cross-database naming, millisecond-to-nanosecond conversion, nested
         virtual tables, a view over the table function and variable-length
         values wider than the declared virtual column are all model-checked.
 
@@ -1215,24 +1214,26 @@ class TestTimeAlign:
         finally:
             tdSql.execute(f"use {DB}")
 
-        # 2. ns source -> ms vtable: timestamps are converted, values aligned.
+        # 2. Check promoted timestamps and the aligned values.
         expected = [
-            [BASE_TS + 123, 10],
-            [BASE_TS + 1123, 10],
-            [BASE_TS + 2123, 30],
+            [ts(123) * 1_000_000, 10],
+            [ts(1123) * 1_000_000, 10],
+            [ts(2123) * 1_000_000, 30],
         ]
         _assert_query(
-            "select ts, v_a from table(time_align(table vt_x, 'v:PREV:_a')) order by ts",
+            "select cast(ts as bigint), v_a from "
+            "table(time_align(table ta_align_x.vt_x, 'v:PREV:_a')) order by ts",
             expected,
         )
         expected = [
-            [BASE_TS + 0, 1, 10],
-            [BASE_TS + 1000, 1, 10],
-            [BASE_TS + 2000, 1, 30],
+            [ts(0) * 1_000_000, 1, 10],
+            [ts(1000) * 1_000_000, 1, 10],
+            [ts(2000) * 1_000_000, 1, 30],
         ]
         _assert_query(
-            "select _wstart, count(*), sum(v_a) from "
-            "table(time_align(table vt_x, 'v:PREV:_a')) interval(1s) order by _wstart",
+            "select cast(_wstart as bigint), count(*), sum(v_a) from "
+            "table(time_align(table ta_align_x.vt_x, 'v:PREV:_a')) "
+            "interval(1s) order by _wstart",
             expected,
         )
 
@@ -1333,7 +1334,7 @@ class TestTimeAlign:
                 expected = natural_rows(shape, entries, output_raw)
                 expected_cols = (
                     1
-                    + (len(shape["columns"]) if output_raw else 0)
+                    + (len({src for src, _ in entries}) if output_raw else 0)
                     + len(entries)
                     + (1 if output_raw and shape["kind"] == "vstable" else 0)
                 )
@@ -2551,7 +2552,7 @@ class TestTimeAlign:
         for i, value in enumerate([1, 1, 1, 1, 9, 9, 9]):
             tdSql.checkData(i, 0, value)
         expect_second_col(
-            "select ts, v_p from table(time_align(table tr_vw, TRUE, 'v:PREV(2s):_p')) order by ts",
+            "select ts, v_p from table(time_align(table tr_vw, TRUE, 'ts:PREV:_raw_ts;v:PREV(2s):_p')) order by ts",
             [1, 1, 1, 1, 9, 9, 9])
 
         # A view without a TIMESTAMP data column also accepts the range

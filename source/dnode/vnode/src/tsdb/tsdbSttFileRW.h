@@ -53,6 +53,17 @@ int32_t tsdbSttFileReadTombBlk(SSttFileReader *reader, const TTombBlkArray **del
 int32_t tsdbSttFileReadBlockData(SSttFileReader *reader, const SSttBlk *sttBlk, SBlockData *bData);
 int32_t tsdbSttFileReadBlockDataByColumn(SSttFileReader *reader, const SSttBlk *sttBlk, SBlockData *bData,
                                          STSchema *pTSchema, int16_t cids[], int32_t ncid);
+int32_t tsdbSttFileLoadScanBlock(SSttFileReader *reader, const SSttBlk *sttBlk, SBlockDataInfo *pSlot,
+                                STSchema *pSchema, int16_t cids[], int32_t ncid, bool shareData, bool *pCacheHit);
+void    tsdbSttFileReleaseScanBlock(SBlockDataInfo *pSlot);
+SBlockData *tsdbScanBlockCacheLookup(STsdb *pTsdb, const void *key, size_t keyLen, LRUHandle **ppHandle);
+SLRUCache *tsdbGetScanBlockCache(STsdb *pTsdb);
+bool    tsdbReservePendingScanCache(STsdb *pTsdb, int64_t bytes);
+void    tsdbReleasePendingScanCache(STsdb *pTsdb, int64_t bytes);
+SBlockData *tsdbScanBlockCacheStore(STsdb *pTsdb, const void *key, size_t keyLen, SBlockData *pData,
+                                   LRUHandle **ppHandle);
+void    tsdbScanBlockCacheRelease(STsdb *pTsdb, LRUHandle *pHandle);
+void    tsdbDisableScanBlockCache(STsdb *pTsdb);
 int32_t tsdbSttFileReadStatisBlock(SSttFileReader *reader, const SStatisBlk *statisBlk, STbStatisBlock *sData);
 int32_t tsdbSttFileReadTombBlock(SSttFileReader *reader, const STombBlk *delBlk, STombBlock *dData);
 

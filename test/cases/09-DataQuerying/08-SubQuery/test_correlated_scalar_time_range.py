@@ -193,6 +193,41 @@ class TestCorrelatedScalarTimeRange:
         )
         print("time, tag and tbname predicates .......... [ passed ]")
 
+    def do_derived_bounds(self):
+        tdSql.execute("create stable run (ts timestamp, power double) tags (turbine_id int)")
+        tdSql.execute("create stable fault (ts timestamp, code int) tags (turbine_id int)")
+        tdSql.execute(
+            "insert into run_1 using run tags(1) values "
+            "('2026-01-01 08:00:00', 3) ('2026-01-01 08:02:00', 12) "
+            "('2026-01-01 08:03:00', 15) ('2026-01-01 08:05:00', 4) ('2026-01-01 08:06:00', 8) "
+            "run_2 using run tags(2) values ('2026-01-01 08:01:00', 11) ('2026-01-01 08:04:00', 3) "
+            "run_3 using run tags(3) values ('2026-01-01 08:00:00', 12) ('2026-01-01 08:02:00', 3)"
+        )
+        tdSql.execute(
+            "insert into fault_1 using fault tags(1) values "
+            "('2026-01-01 08:00:00', 1) ('2026-01-01 08:06:00', 1) ('2026-01-01 08:08:00', 1) "
+            "fault_2 using fault tags(2) values ('2026-01-01 08:02:00', 1) ('2026-01-01 08:06:00', 1)"
+        )
+        self.check_result(
+            "select w.device, w.s, w.e, "
+            "(select avg(r.power) from run r where r.turbine_id = w.device and r.ts >= w.s and r.ts <= w.e), "
+            "(select count(*) from fault f where f.turbine_id = w.device and f.ts between w.s and w.e) "
+            "from (select _wstart - 2m as s, _wend + 3m as e, turbine_id as device "
+            "from run partition by turbine_id event_window start with power > 10 end with power < 5) w "
+            "order by w.device",
+            [
+                (1, "2026-01-01 08:00:00", "2026-01-01 08:08:00", 8.4, 3),
+                (2, "2026-01-01 07:59:00", "2026-01-01 08:07:00", 7, 2),
+                (3, "2026-01-01 07:58:00", "2026-01-01 08:05:00", 7.5, 0),
+            ],
+        )
+        self.check_result(
+            "select w.lo, (select count(*) from history h where h.v between w.lo and w.hi) "
+            "from (select v as lo, v + 10 as hi from readings) w order by w.lo",
+            [(10, 1), (20, 2), (50, 1)],
+        )
+        print("distinct bounds from derived tables ..... [ passed ]")
+
     def do_ranges(self):
         database = f"correlated_scalar_e3_{uuid.uuid4().hex[:8]}"
         tdSql.execute(f"create database {database} precision 'ms'")
@@ -219,6 +254,7 @@ class TestCorrelatedScalarTimeRange:
             self.do_auto_interval_and_fill()
             self.do_invalid_fill_range()
             self.do_tag_and_tbname_predicates()
+            self.do_derived_bounds()
         finally:
             tdSql.execute(f"drop database {database}")
 
@@ -261,6 +297,7 @@ class TestCorrelatedScalarTimeRange:
         2. Time, tag and tbname AND/OR branches remain in the query.
         3. Range pseudocolumns, AUTO offset and FILL match literal controls,
            including an invalid range after per-row parameter binding.
+        4. Derived time and numeric bounds bind independently in correlated aggregates.
 
         Catalog:
             - Query:SubQuery
@@ -273,6 +310,7 @@ class TestCorrelatedScalarTimeRange:
 
         History:
             - 2026-09-17 Codex Add dependent time range checks.
+            - 2026-12-21 Joey Sima Cover derived bounds from EVENT_WINDOW and ordinary projections.
 
         """
         self.do_ranges()

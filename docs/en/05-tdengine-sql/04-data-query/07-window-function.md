@@ -84,7 +84,9 @@ When no frame is specified explicitly, the default frame is determined by the fo
 |----------|---------------|
 | No `ORDER BY` | The entire partition (`ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING`) |
 | With `ORDER BY`, aggregate-class window functions | `RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW` (from the partition start to the current row and its peer rows) |
-| With `ORDER BY`, ranking/distribution/value-class window functions | These functions do not depend on a frame; they are computed over the ordered result of the entire partition |
+| With `ORDER BY`, `CSUM` | `ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW` (also the only supported frame) |
+| With `ORDER BY`, `FIRST_VALUE` / `LAST_VALUE` / `NTH_VALUE` | The current implementation uses `ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW`, without automatically including subsequent peer rows |
+| With `ORDER BY`, ranking/distribution functions and `LAG` / `LEAD` | These functions do not depend on a frame; they are computed over the ordered result of the entire partition |
 
 ### RANGE Frame Constraints
 
@@ -186,6 +188,21 @@ Parameter notes for `lag`/`lead`:
 :::note
 `lag`/`lead` can also be used **without** an `OVER` clause, in which case they are evaluated on the row order of the input result set. See [Sequential Analysis Functions](./03-function.md#lag). The parameter rules differ slightly: without `OVER`, `offset` must be an integer greater than 0; with `OVER`, `offset` may be 0.
 :::
+
+## Comparison with Other Grouping and Window Methods
+
+`OVER` performs expression-level partition and frame calculation and does not change the number of rows in the result; `GROUP BY`, `PARTITION BY`, and `COUNT_WINDOW` are statement-level grouping or window methods.
+
+| Method | Scope | Partition basis | Produces result groups/partitions | Input/output rows |
+| --- | --- | --- | --- | --- |
+| `GROUP BY` | Statement | Column values | Yes (groups) | N:1 |
+| `PARTITION BY` | Statement | Column values | Yes (partitions) | N:M |
+| `OVER` | Expression | Row-order or time range | No | N:N |
+| `COUNT_WINDOW` | Statement | Row count on the timeline | No | N:M |
+
+`OVER` can appear in multiple expressions in the same query, each with its own partition, ordering, and frame; `GROUP BY`, `PARTITION BY`, and `COUNT_WINDOW` are limited to one per query block.
+
+In the current implementation, `OVER` cannot be used with `SLIMIT`; `SLIMIT` applies only to `PARTITION BY`, `GROUP BY`, and implicit partitions produced by `HAVING`.
 
 ## Usage Restrictions
 

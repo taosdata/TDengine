@@ -20,6 +20,7 @@
 #include "planner.h"
 #include "query.h"
 #include "qwInt.h"
+#include "qwSubQPreproc.h"
 #include "qwMsg.h"
 #include "qworker.h"
 #include "tcommon.h"
@@ -258,8 +259,24 @@ int32_t qwAddTaskCtxImpl(QW_FPARAMS_DEF, bool acquire, SQWTaskCtx **ctx) {
 
   SQWTaskCtx nctx = {0};
 
+  /* The ctx lives in a hash and may be byte-copied when the hash grows, so the mutex is owned by
+   * the heap and only its pointer travels with the struct. */
+  nctx.fetchSvcLock = taosMemoryMalloc(sizeof(TdThreadMutex));
+  if (NULL == nctx.fetchSvcLock) {
+    QW_ERR_RET(terrno);
+  }
+  if (taosThreadMutexInit(nctx.fetchSvcLock, NULL) != 0) {
+    taosMemoryFree(nctx.fetchSvcLock);
+    QW_ERR_RET(terrno);
+  }
+
   int32_t code = taosHashPut(mgmt->ctxHash, id, sizeof(id), &nctx, sizeof(SQWTaskCtx));
+  if (0 == code) {
+    (void)qwCtxRegPut(id, sizeof(id), mgmt->refId);
+  }
   if (0 != code) {
+    (void)taosThreadMutexDestroy(nctx.fetchSvcLock);
+    taosMemoryFree(nctx.fetchSvcLock);
     if (HASH_NODE_EXIST(code)) {
       if (acquire && ctx) {
         QW_RET(qwAcquireTaskCtx(QW_FPARAMS(), ctx));
@@ -292,18 +309,67 @@ int32_t qwAddAcquireTaskCtx(QW_FPARAMS_DEF, SQWTaskCtx **ctx) { return qwAddTask
 
 void qwReleaseTaskCtx(SQWorker *mgmt, void *ctx) { taosHashRelease(mgmt->ctxHash, ctx); }
 
-void qwFreeTaskHandle(SQWTaskCtx *ctx) {
+static void qwClearParaTaskHandle(SQWTaskCtx* ctx, qTaskInfo_t taskHandle) {
+  if (NULL == ctx || NULL == taskHandle || NULL == ctx->pParas) {
+    return;
+  }
+
+  void* pIter = taosHashIterate(ctx->pParas, NULL);
+  while (NULL != pIter) {
+    SQWParaCtx* pPara = *(SQWParaCtx**)pIter;
+    if (NULL != pPara) {
+      QW_LOCK(QW_WRITE, &pPara->lock);
+      if (pPara->taskHandle == taskHandle) {
+        pPara->taskHandle = NULL;
+      }
+      QW_UNLOCK(QW_WRITE, &pPara->lock);
+    }
+    pIter = taosHashIterate(ctx->pParas, pIter);
+  }
+}
+
+static void qwDetachSubQScope(SQWTaskCtx *ctx) {
+  SSubQQueryScope *pScope = atomic_load_ptr(&ctx->pSubQScope);
+  if (pScope && pScope == atomic_val_compare_exchange_ptr(&ctx->pSubQScope, pScope, NULL)) {
+    qSubQCacheDetachQueryScope(pScope);
+  }
+}
+
+/*
+ * Clear and destroy the task handle. The caller must hold ctx->blockReturnLock for write.
+ *
+ * The clear and the destroy belong together: once the handle is cleared under that latch, no block
+ * return can find this task any more, so nothing can put a block into a pool that is about to be
+ * freed. A return that got in before the clear finished its pool put before this section started,
+ * which is exactly what the latch is for.
+ */
+void qwFreeTaskHandleLocked(SQWTaskCtx *ctx) {
   // Note: free/kill may in RC
   qTaskInfo_t otaskHandle = atomic_load_ptr(&ctx->taskHandle);
   if (otaskHandle && otaskHandle == atomic_val_compare_exchange_ptr(&ctx->taskHandle, otaskHandle, NULL)) {
+    // The compatibility para keeps a non-owning alias of the primary task.
+    // Clear it before releasing the task so context cleanup cannot destroy it twice.
+    qwClearParaTaskHandle(ctx, otaskHandle);
     taosEnableMemPoolUsage(ctx->memPoolSession);
     qDestroyTask(otaskHandle);
     taosDisableMemPoolUsage();
+
+    qwDetachSubQScope(ctx);
 
     (void)atomic_add_fetch_64(&gQueryMgmt.stat.taskExecDestroyNum, 1);
 
     qDebug("task handle destroyed");
   }
+}
+
+void qwFreeTaskHandle(SQWTaskCtx *ctx) {
+  if (NULL == ctx) {
+    return;
+  }
+
+  QW_LOCK(QW_WRITE, &ctx->blockReturnLock);
+  qwFreeTaskHandleLocked(ctx);
+  QW_UNLOCK(QW_WRITE, &ctx->blockReturnLock);
 }
 
 void qwFreeSinkHandle(SQWTaskCtx *ctx) {
@@ -339,6 +405,53 @@ int32_t qwKillTaskHandle(SQWorker *mgmt, SQWTaskCtx *ctx, int32_t rspCode) {
     atomic_store_ptr(&ctx->taskHandle, taskHandle);
   }
 
+  /*
+   * A parallel task owns one executor per para. Cancel them as well: otherwise a para blocked
+   * inside a single operator call keeps running until that call returns, and drop/retire -- the
+   * very paths that want the machine back -- stall behind it. The compatibility para aliases the
+   * primary handle, so compare pointers instead of para ids.
+   *
+   * While the query handler is still building the para set (phase PRE_QUERY, primary handle not
+   * published yet), another thread may be inserting into ctx->pParas without the context lock, so
+   * walking the map here would race with taosHashPut. None of those executors can be running yet,
+   * so there is nothing to cancel in that window.
+   */
+  bool creatingParas = (QW_GET_PHASE(ctx) == QW_PHASE_PRE_QUERY && NULL == taskHandle && ctx->pParas != NULL);
+  if (ctx->pParas != NULL && !creatingParas) {
+    void* pIter = taosHashIterate(ctx->pParas, NULL);
+    while (NULL != pIter) {
+      SQWParaCtx* pPara = *(SQWParaCtx**)pIter;
+      if (NULL != pPara) {
+        bool         killed = false;
+        int32_t      killCode = TSDB_CODE_SUCCESS;
+        int32_t      paraId = 0;
+        EQWParaPhase phase = QW_PARA_NEW;
+        // The kill happens under the para lock: a concurrent retire (qwFinalizeRetiredPara) clears
+        // and destroys the executor under the same lock, so reading the handle here and using it
+        // after unlocking could race with that destroy.
+        QW_LOCK(QW_WRITE, &pPara->lock);
+        qTaskInfo_t paraTask = pPara->taskHandle;
+        phase = pPara->phase;
+        paraId = pPara->paraId;
+        if (NULL != paraTask && paraTask != taskHandle && phase != QW_PARA_FINISHED && phase != QW_PARA_FAILED &&
+            phase != QW_PARA_DROPPED) {
+          killCode = qAsyncKillTask(paraTask, rspCode);
+          killed = true;
+        }
+        QW_UNLOCK(QW_WRITE, &pPara->lock);
+
+        if (killed) {
+          qDebug("kill parallel executor, paraId:%d, phase:%d, code:%x - %s", paraId, phase, killCode,
+                 tstrerror(killCode));
+          if (TSDB_CODE_SUCCESS == code) {
+            code = killCode;
+          }
+        }
+      }
+      pIter = taosHashIterate(ctx->pParas, pIter);
+    }
+  }
+
   QW_RET(code);
 }
 
@@ -351,7 +464,53 @@ void qwFreeFetchRspItem(void* param) {
   qwFreeFetchRsp(NULL, pItem->rsp);
 }
 
+int32_t qwCompleteNodeLocalMergeMember(SQWTaskCtx* ctx) {
+  if (NULL == ctx) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+
+  if (!ctx->nodeLocalMergeProducer || !ctx->nodeLocalMergeRegistered ||
+      atomic_val_compare_exchange_8((int8_t*)&ctx->nodeLocalMergeTerminal, false, true)) {
+    return TSDB_CODE_SUCCESS;
+  }
+  int32_t code = qCompleteNodeLocalMergeProducer(ctx->nodeLocalMergeHeader, &ctx->nodeLocalMergeMember);
+  if (TSDB_CODE_SUCCESS != code) {
+    atomic_store_8((int8_t*)&ctx->nodeLocalMergeTerminal, false);
+  }
+  return code;
+}
+
+void qwFailNodeLocalMergeMember(SQWTaskCtx* ctx, int32_t code) {
+  if (NULL == ctx || TSDB_CODE_SUCCESS == code) {
+    return;
+  }
+
+  if (ctx->nodeLocalMergeProducer && ctx->nodeLocalMergeRegistered &&
+      !atomic_val_compare_exchange_8((int8_t*)&ctx->nodeLocalMergeTerminal, false, true)) {
+    qFailNodeLocalMergeProducer(ctx->nodeLocalMergeHeader, &ctx->nodeLocalMergeMember, code);
+  }
+}
+
+/*
+ * Tear down everything the context owns. The caller must hold ctx->blockReturnLock for write: that
+ * is what keeps a block return from putting into a pool this function is about to destroy.
+ */
 void qwFreeTaskCtx(QW_FPARAMS_DEF, SQWTaskCtx *ctx) {
+  if (getenv("TSDB_TRACE_TASK_TIME") != NULL && (ctx->dbgFetchCalls > 0 || ctx->dbgSinkPutUs > 0)) {
+    qDebug("handoff-time task:%p, fetchCalls:%" PRId64 ", sync:%" PRId64 ", deferred:%" PRId64
+          ", find:%" PRId64 "us, acquire:%" PRId64 "us, code:%" PRId64 "us, read:%" PRId64
+          "us, deliver:%" PRId64 "us, sinkPut:%" PRId64 "us, serve:%" PRId64 "us, ret:%" PRId64 "us",
+          ctx, ctx->dbgFetchCalls, ctx->dbgFetchSync, ctx->dbgFetchDeferred, ctx->dbgFetchFindUs,
+          ctx->dbgFetchAcquireUs, ctx->dbgFetchCodeUs, ctx->dbgFetchReadUs, ctx->dbgFetchDeliverUs,
+          ctx->dbgSinkPutUs, ctx->dbgServeUs, ctx->dbgReturnUs);
+  }
+
+  if (ctx->fetchSvcLock != NULL) {
+    (void)taosThreadMutexDestroy(ctx->fetchSvcLock);
+    taosMemoryFree(ctx->fetchSvcLock);
+    ctx->fetchSvcLock = NULL;
+  }
+
   if (ctx->ctrlConnInfo.handle) {
     tmsgReleaseHandle(&ctx->ctrlConnInfo, TAOS_CONN_SERVER, ctx->rspCode);
   }
@@ -361,11 +520,104 @@ void qwFreeTaskCtx(QW_FPARAMS_DEF, SQWTaskCtx *ctx) {
 
   // NO need to release dataConnInfo
 
-  qwFreeTaskHandle(ctx);
+  if (ctx->pPendingShardFetches != NULL) {
+    taosArrayDestroy(ctx->pPendingShardFetches);
+    ctx->pPendingShardFetches = NULL;
+  }
+
+  if (ctx->pPendingClientFetches != NULL) {
+    taosArrayDestroy(ctx->pPendingClientFetches);
+    ctx->pPendingClientFetches = NULL;
+  }
+
+  if (ctx->pLocalFetchReady != NULL) {
+    int32_t code = tsem_destroy(ctx->pLocalFetchReady);
+    if (TSDB_CODE_SUCCESS != code) {
+      QW_TASK_ELOG("destroy local fetch semaphore failed, code:%s", tstrerror(code));
+    }
+    taosMemoryFreeClear(ctx->pLocalFetchReady);
+  }
+
+  qTaskInfo_t primaryTask = atomic_load_ptr(&ctx->taskHandle);
+  qwFreeTaskHandleLocked(ctx);
+
+  void* pIter = taosHashIterate(ctx->pParas, NULL);
+  while (NULL != pIter) {
+    SQWParaCtx* pPara = *(SQWParaCtx**)pIter;
+    if (NULL != pPara && NULL != pPara->taskHandle && pPara->taskHandle != primaryTask) {
+      qDestroyTask(pPara->taskHandle);
+      pPara->taskHandle = NULL;
+    }
+    if (NULL != pPara && NULL != pPara->producer) {
+      dsReleaseProducer(pPara->producer);
+      pPara->producer = NULL;
+    }
+    pIter = taosHashIterate(ctx->pParas, pIter);
+  }
 
   qwFreeSinkHandle(ctx);
+  qwSubQPreprocDestroy(&ctx->pSubQPreproc);
+
+  taosHashCleanup(ctx->pParas);
+  ctx->pParas = NULL;
+  taosArrayDestroy(ctx->pParaOrder);
+  ctx->pParaOrder = NULL;
+  taosArrayDestroy(ctx->pExplainParaSet);
+  ctx->pExplainParaSet = NULL;
+  taosArrayDestroy(ctx->pExplainCompletionSet);
+  ctx->pExplainCompletionSet = NULL;
+  if (ctx->pStagedParaMsgs != NULL) {
+    for (int32_t i = 0; i < (int32_t)taosArrayGetSize(ctx->pStagedParaMsgs); ++i) {
+      SRpcMsg* pMsg = taosArrayGet(ctx->pStagedParaMsgs, i);
+      if (pMsg != NULL) {
+        rpcFreeCont(pMsg->pCont);
+        pMsg->pCont = NULL;
+      }
+    }
+    taosArrayDestroy(ctx->pStagedParaMsgs);
+    ctx->pStagedParaMsgs = NULL;
+  }
+
+  taosMemoryFree(ctx->pExtWinWindows);
+  ctx->pExtWinWindows = NULL;
+  ctx->extWinWindowNum = 0;
+
+  taosHashCleanup(ctx->pReadyParas);
+  ctx->pReadyParas = NULL;
+  taosArrayDestroy(ctx->pOutputShards);
+  ctx->pOutputShards = NULL;
+
+  nodesDestroyNode((SNode*)ctx->pPreprocessedPlan);
+  ctx->pPreprocessedPlan = NULL;
+  taosMemoryFreeClear(ctx->pParaPlanMsg);
+  if (NULL != ctx->pDynamicPlan) {
+    nodesDestroyNode((SNode*)ctx->pDynamicPlan);
+    ctx->pDynamicPlan = NULL;
+  }
+  ctx->paraPlanMsgLen = 0;
+  /* Owned copies: task teardown frees the array it was given, so each kept entry is a value copy. */
+  taosArrayDestroyP(ctx->paraSubEndPoints, NULL);
+  ctx->paraSubEndPoints = NULL;
+  qReleaseParaTableListSnapshot(ctx->pParaTableList);
+  ctx->pParaTableList = NULL;
 
   taosArrayDestroy(ctx->tbInfo);
+
+  qwReleaseParaLeases(mgmt, ctx->admissionQueryId, ctx->admissionLeases);
+  ctx->admissionQueryId = 0;
+  ctx->admissionLeases = 0;
+  if (ctx->localMergeHeader != NULL) {
+    qReleaseTaskParaLocalMerge(ctx->localMergeHeader, true);
+    ctx->localMergeHeader = NULL;
+  }
+  if (ctx->nodeLocalMergeHeader != NULL) {
+    qwFailNodeLocalMergeMember(ctx, TSDB_CODE_TSC_QUERY_CANCELLED);
+    /* The scheduler fence is the only operation allowed to cancel a shared
+     * node-scope header.  Releasing this task's borrowed reference must not
+     * invalidate producers or consumers that are still running. */
+    qReleaseNodeLocalMergeState(ctx->nodeLocalMergeHeader, false);
+    ctx->nodeLocalMergeHeader = NULL;
+  }
 
   if (QW_IS_SUBQ(ctx)) {
     if (QW_IS_SCALAR_SUBQ(ctx)) {
@@ -381,11 +633,271 @@ void qwFreeTaskCtx(QW_FPARAMS_DEF, SQWTaskCtx *ctx) {
     mgmt->msgCb.pCorrelationOps->releaseTaskSession(ctx->pCorrelationSession);
     ctx->pCorrelationSession = NULL;
   }
+  qwDetachSubQScope(ctx);
   
   if (gMemPoolHandle && ctx->memPoolSession) {
     qwDestroySession(QW_FPARAMS(), ctx->pJobInfo, ctx->memPoolSession, true);
     ctx->memPoolSession = NULL;
   }
+}
+
+int32_t qwRegisterPendingShardFetch(SQWTaskCtx *ctx, const SQWPendingShardFetch *fetch, bool *duplicate) {
+  if (NULL == ctx || NULL == fetch || NULL == duplicate) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+
+  *duplicate = false;
+  QW_LOCK(QW_WRITE, &ctx->lock);
+  if (ctx->pPendingShardFetches == NULL) {
+    ctx->pPendingShardFetches = taosArrayInit(2, sizeof(SQWPendingShardFetch));
+    if (ctx->pPendingShardFetches == NULL) {
+      int32_t code = terrno;
+      QW_UNLOCK(QW_WRITE, &ctx->lock);
+      return code;
+    }
+  }
+
+  for (int32_t i = 0; i < (int32_t)taosArrayGetSize(ctx->pPendingShardFetches); ++i) {
+    SQWPendingShardFetch *pending = taosArrayGet(ctx->pPendingShardFetches, i);
+    if (pending != NULL && pending->outputShardId == fetch->outputShardId &&
+        pending->exchangeId == fetch->exchangeId &&
+        pending->outputShardVersion == fetch->outputShardVersion && fetch->localDeliver == NULL) {
+      /* One outstanding encoded fetch per shard. An in-process fetch is the exception: the
+       * consumer may keep several fetch requests in flight for one source, and each carries its
+       * own delivery context, so the queue holds them until the producer publishes blocks. */
+      *duplicate = true;
+      break;
+    }
+  }
+
+  if (!*duplicate && taosArrayPush(ctx->pPendingShardFetches, fetch) == NULL) {
+    int32_t code = terrno;
+    QW_UNLOCK(QW_WRITE, &ctx->lock);
+    return code;
+  }
+  if (!*duplicate) {
+    (void)atomic_add_fetch_32(&ctx->pendingShardFetchCount, 1);
+  }
+  QW_UNLOCK(QW_WRITE, &ctx->lock);
+  return TSDB_CODE_SUCCESS;
+}
+
+int32_t qwGetPendingShardFetches(SQWTaskCtx *ctx, SArray **fetches) {
+  if (NULL == ctx || NULL == fetches) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+
+  *fetches = NULL;
+  /*
+   * Fast path: a producer put calls this after every handed-over block, and the common case is
+   * that no consumer is parked. Reading the counter without the task lock keeps a producing
+   * thread off the same latch every exec and fetch takes.
+   */
+  if (atomic_load_32(&ctx->pendingShardFetchCount) <= 0) {
+    return TSDB_CODE_SUCCESS;
+  }
+  QW_LOCK(QW_READ, &ctx->lock);
+  int32_t count = ctx->pPendingShardFetches == NULL ? 0 : taosArrayGetSize(ctx->pPendingShardFetches);
+  if (count > 0) {
+    *fetches = taosArrayInit(count, sizeof(SQWPendingShardFetch));
+    if (*fetches == NULL) {
+      int32_t code = terrno;
+      QW_UNLOCK(QW_READ, &ctx->lock);
+      return code;
+    }
+    for (int32_t i = 0; i < count; ++i) {
+      SQWPendingShardFetch *pending = taosArrayGet(ctx->pPendingShardFetches, i);
+      if (pending == NULL || taosArrayPush(*fetches, pending) == NULL) {
+        taosArrayDestroy(*fetches);
+        *fetches = NULL;
+        QW_UNLOCK(QW_READ, &ctx->lock);
+        return pending == NULL ? TSDB_CODE_QRY_INVALID_INPUT : terrno;
+      }
+    }
+  }
+  QW_UNLOCK(QW_READ, &ctx->lock);
+  return TSDB_CODE_SUCCESS;
+}
+
+int32_t qwRemovePendingShardFetch(SQWTaskCtx *ctx, int32_t outputShardId, uint64_t exchangeId,
+                                  uint64_t outputShardVersion, SQWPendingShardFetch *fetch) {
+  if (NULL == ctx) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+
+  QW_LOCK(QW_WRITE, &ctx->lock);
+  if (ctx->pPendingShardFetches != NULL) {
+    for (int32_t i = 0; i < (int32_t)taosArrayGetSize(ctx->pPendingShardFetches); ++i) {
+      SQWPendingShardFetch *pending = taosArrayGet(ctx->pPendingShardFetches, i);
+      if (pending != NULL && pending->outputShardId == outputShardId &&
+          pending->exchangeId == exchangeId && pending->outputShardVersion == outputShardVersion) {
+        if (fetch != NULL) {
+          *fetch = *pending;
+        }
+        taosArrayRemove(ctx->pPendingShardFetches, i);
+        (void)atomic_sub_fetch_32(&ctx->pendingShardFetchCount, 1);
+        QW_UNLOCK(QW_WRITE, &ctx->lock);
+        return TSDB_CODE_SUCCESS;
+      }
+    }
+  }
+  QW_UNLOCK(QW_WRITE, &ctx->lock);
+  return TSDB_CODE_QRY_TASK_CTX_NOT_EXIST;
+}
+
+int32_t qwFailPendingShardFetches(QW_FPARAMS_DEF, SQWTaskCtx *ctx, int32_t code) {
+  if (NULL == ctx) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+
+  SArray *pendingFetches = NULL;
+  QW_LOCK(QW_WRITE, &ctx->lock);
+  pendingFetches = ctx->pPendingShardFetches;
+  ctx->pPendingShardFetches = NULL;
+  atomic_store_32(&ctx->pendingShardFetchCount, 0);
+  QW_UNLOCK(QW_WRITE, &ctx->lock);
+  if (pendingFetches == NULL) {
+    return TSDB_CODE_SUCCESS;
+  }
+
+  int32_t result = TSDB_CODE_SUCCESS;
+  for (int32_t i = 0; i < (int32_t)taosArrayGetSize(pendingFetches); ++i) {
+    SQWPendingShardFetch *pending = taosArrayGet(pendingFetches, i);
+    if (pending == NULL) {
+      result = TSDB_CODE_QRY_INVALID_INPUT;
+      continue;
+    }
+    if (pending->localDeliver != NULL) {
+      /* An in-process consumer hears about the failure through its own callback and has no
+       * connection to answer. */
+      pending->localDeliver(pending->localDeliverParam, NULL, 0, code);
+      if (pending->localFreeParam != NULL) {
+        pending->localFreeParam(pending->localDeliverParam);
+      }
+      continue;
+    }
+    int32_t sendCode = qwBuildAndSendFetchRsp(ctx, pending->fetchMsgType + 1, &pending->connInfo, NULL, 0, code);
+    if (TSDB_CODE_SUCCESS == result && TSDB_CODE_SUCCESS != sendCode) {
+      result = sendCode;
+    }
+  }
+  taosArrayDestroy(pendingFetches);
+  return result;
+}
+
+/*
+ * The queued client fetches. The window belongs to the stream: a fetch queued here is answered
+ * only after every earlier one, so the responses still describe the same result in order.
+ * Registration is refused when the queue is full so the caller can tell the client to retry
+ * instead of growing server memory without bound.
+ */
+int32_t qwRegisterPendingClientFetch(SQWTaskCtx *ctx, const SQWPendingClientFetch *fetch) {
+  if (NULL == ctx || NULL == fetch) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+
+  QW_LOCK(QW_WRITE, &ctx->lock);
+  if (ctx->pPendingClientFetches == NULL) {
+    ctx->pPendingClientFetches = taosArrayInit(2, sizeof(SQWPendingClientFetch));
+    if (ctx->pPendingClientFetches == NULL) {
+      int32_t code = terrno;
+      QW_UNLOCK(QW_WRITE, &ctx->lock);
+      return code;
+    }
+  }
+
+  int32_t window = ctx->fetchWindow > 1 ? ctx->fetchWindow : 1;
+  int32_t queued = (int32_t)taosArrayGetSize(ctx->pPendingClientFetches);
+  /* One fetch is already owned by the context (dataConnInfo); the queue holds the rest. */
+  if (queued + 1 >= window) {
+    QW_UNLOCK(QW_WRITE, &ctx->lock);
+    return TSDB_CODE_QRY_DUPLICATED_OPERATION;
+  }
+
+  if (taosArrayPush(ctx->pPendingClientFetches, fetch) == NULL) {
+    int32_t code = terrno;
+    QW_UNLOCK(QW_WRITE, &ctx->lock);
+    return code;
+  }
+  QW_UNLOCK(QW_WRITE, &ctx->lock);
+  return TSDB_CODE_SUCCESS;
+}
+
+int32_t qwPopPendingClientFetch(SQWTaskCtx *ctx, SQWPendingClientFetch *fetch) {
+  if (NULL == ctx || NULL == fetch) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+
+  QW_LOCK(QW_WRITE, &ctx->lock);
+  if (ctx->pPendingClientFetches == NULL || taosArrayGetSize(ctx->pPendingClientFetches) == 0) {
+    QW_UNLOCK(QW_WRITE, &ctx->lock);
+    return TSDB_CODE_QRY_TASK_CTX_NOT_EXIST;
+  }
+  SQWPendingClientFetch *head = taosArrayGet(ctx->pPendingClientFetches, 0);
+  if (head == NULL) {
+    QW_UNLOCK(QW_WRITE, &ctx->lock);
+    return TSDB_CODE_QRY_INVALID_INPUT;
+  }
+  *fetch = *head;
+  taosArrayRemove(ctx->pPendingClientFetches, 0);
+  QW_UNLOCK(QW_WRITE, &ctx->lock);
+  return TSDB_CODE_SUCCESS;
+}
+
+int32_t qwPendingClientFetchCount(SQWTaskCtx *ctx) {
+  if (NULL == ctx) {
+    return 0;
+  }
+  QW_LOCK(QW_READ, &ctx->lock);
+  int32_t count = ctx->pPendingClientFetches == NULL ? 0 : (int32_t)taosArrayGetSize(ctx->pPendingClientFetches);
+  QW_UNLOCK(QW_READ, &ctx->lock);
+  return count;
+}
+
+int32_t qwFailPendingClientFetches(QW_FPARAMS_DEF, SQWTaskCtx *ctx, int32_t code, bool queryEnd) {
+  if (NULL == ctx) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+
+  SArray *pendingFetches = NULL;
+  QW_LOCK(QW_WRITE, &ctx->lock);
+  pendingFetches = ctx->pPendingClientFetches;
+  ctx->pPendingClientFetches = NULL;
+  QW_UNLOCK(QW_WRITE, &ctx->lock);
+  if (pendingFetches == NULL) {
+    return TSDB_CODE_SUCCESS;
+  }
+
+  int32_t result = TSDB_CODE_SUCCESS;
+  for (int32_t i = 0; i < (int32_t)taosArrayGetSize(pendingFetches); ++i) {
+    SQWPendingClientFetch *pending = taosArrayGet(pendingFetches, i);
+    if (pending == NULL) {
+      result = TSDB_CODE_QRY_INVALID_INPUT;
+      continue;
+    }
+    int32_t sendCode = TSDB_CODE_SUCCESS;
+    if (queryEnd) {
+      /* The client is still waiting for these fetches, and a completed empty response is how the
+       * stream tells it there is nothing more to ask for. An error response here would turn a
+       * normal end into a query failure. */
+      SRetrieveTableRsp *pRsp = (SRetrieveTableRsp *)rpcMallocCont(sizeof(SRetrieveTableRsp));
+      if (pRsp == NULL) {
+        sendCode = terrno;
+      } else {
+        memset(pRsp, 0, sizeof(*pRsp));
+        pRsp->completed = 1;
+        sendCode = qwBuildAndSendFetchRsp(ctx, pending->fetchMsgType + 1, &pending->connInfo, pRsp, 0,
+                                          TSDB_CODE_SUCCESS);
+      }
+    } else {
+      sendCode = qwBuildAndSendFetchRsp(ctx, pending->fetchMsgType + 1, &pending->connInfo, NULL, 0, code);
+    }
+    if (TSDB_CODE_SUCCESS == result && TSDB_CODE_SUCCESS != sendCode) {
+      result = sendCode;
+    }
+  }
+  taosArrayDestroy(pendingFetches);
+  return result;
 }
 
 static void freeExplainExecItem(void *param) {
@@ -394,11 +906,96 @@ static void freeExplainExecItem(void *param) {
   taosMemoryFree(pInfo->pCorrelationStats);
 }
 
+static void freeParaExplainExecItem(void* param) {
+  SExplainParaExecInfo* pInfo = param;
+  taosMemoryFree(pInfo->execInfo.verboseInfo);
+  taosMemoryFree(pInfo->execInfo.pCorrelationStats);
+}
+
+static int32_t qwCloneExplainExecInfo(const SExplainExecInfo* pSource, SExplainExecInfo* pTarget) {
+  if (NULL == pSource || NULL == pTarget) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+
+  *pTarget = *pSource;
+  pTarget->verboseInfo = NULL;
+  pTarget->pCorrelationStats = NULL;
+  if (pSource->correlationStatNum > 0) {
+    if (NULL == pSource->pCorrelationStats) {
+      return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+    }
+    pTarget->pCorrelationStats = taosMemoryMalloc((size_t)pSource->correlationStatNum * sizeof(SExplainCorrelationStat));
+    if (NULL == pTarget->pCorrelationStats) {
+      return terrno;
+    }
+    TAOS_MEMCPY(pTarget->pCorrelationStats, pSource->pCorrelationStats,
+                (size_t)pSource->correlationStatNum * sizeof(SExplainCorrelationStat));
+  }
+  if (0 == pSource->verboseLen) {
+    return TSDB_CODE_SUCCESS;
+  }
+  if (NULL == pSource->verboseInfo) {
+    return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+  }
+
+  pTarget->verboseInfo = taosMemoryMalloc(pSource->verboseLen);
+  if (NULL == pTarget->verboseInfo) {
+    return terrno;
+  }
+  TAOS_MEMCPY(pTarget->verboseInfo, pSource->verboseInfo, pSource->verboseLen);
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t qwCloneParaExplainExecInfo(const SExplainParaExecInfo* pSource, SExplainParaExecInfo* pTarget) {
+  if (NULL == pSource || NULL == pTarget) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+
+  *pTarget = *pSource;
+  return qwCloneExplainExecInfo(&pSource->execInfo, &pTarget->execInfo);
+}
+
+static int32_t qwCompareParaExplainExecInfo(const void* pLeft, const void* pRight) {
+  const SExplainParaExecInfo* pL = pLeft;
+  const SExplainParaExecInfo* pR = pRight;
+  if (pL->taskId != pR->taskId) return pL->taskId < pR->taskId ? -1 : 1;
+  if (pL->paraId != pR->paraId) return pL->paraId < pR->paraId ? -1 : 1;
+  if (pL->paraGeneration != pR->paraGeneration) return pL->paraGeneration < pR->paraGeneration ? -1 : 1;
+  if (pL->operatorOrdinal != pR->operatorOrdinal) return pL->operatorOrdinal < pR->operatorOrdinal ? -1 : 1;
+  return 0;
+}
+
 int32_t qwSendExplainResponse(QW_FPARAMS_DEF, SQWTaskCtx *ctx) {
   int32_t     code = TSDB_CODE_SUCCESS;
   qTaskInfo_t taskHandle = ctx->taskHandle;
+  SArray*     pExplainSetSnapshot = NULL;
+  bool        claimed = false;
 
-  ctx->explainRsped = true;
+  /* The last para, task completion, and TASK_NOTIFY_FINISHED can all try to report the explain
+   * stats. Only one of them may send the response for this group. */
+  QW_LOCK(QW_WRITE, &ctx->lock);
+  if (ctx->explainRsped || ctx->explainSending) {
+    QW_UNLOCK(QW_WRITE, &ctx->lock);
+    return TSDB_CODE_SUCCESS;
+  }
+  if (ctx->paraSetVersion > 0) {
+    if (ctx->explainCompletionVersion != ctx->paraSetVersion || NULL == ctx->pExplainCompletionSet) {
+      QW_TASK_ELOG("explain para-set is incomplete, current:%" PRIu64 ", completion:%" PRIu64,
+                   ctx->paraSetVersion, ctx->explainCompletionVersion);
+      QW_UNLOCK(QW_WRITE, &ctx->lock);
+      return TSDB_CODE_ACTION_IN_PROGRESS;
+    }
+    pExplainSetSnapshot = taosArrayDup(ctx->pExplainCompletionSet, NULL);
+    if (NULL == pExplainSetSnapshot) {
+      code = terrno;
+    }
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    ctx->explainSending = true;
+    claimed = true;
+  }
+  QW_UNLOCK(QW_WRITE, &ctx->lock);
+  QW_ERR_JRET(code);
 
   SArray *execInfoList = taosArrayInit(4, sizeof(SExplainExecInfo));
   if (NULL == execInfoList) {
@@ -406,40 +1003,114 @@ int32_t qwSendExplainResponse(QW_FPARAMS_DEF, SQWTaskCtx *ctx) {
   }
 
   QW_ERR_JRET(qGetExplainExecInfo(taskHandle, execInfoList));
+  SArray* paraExecInfoList = taosArrayInit(4, sizeof(SExplainParaExecInfo));
+  if (paraExecInfoList == NULL) {
+    QW_ERR_JRET(terrno);
+  }
+  SArray* pExplainParaSet = NULL != pExplainSetSnapshot ? pExplainSetSnapshot : ctx->pParaOrder;
+  if (ctx->pParas == NULL || pExplainParaSet == NULL || taosArrayGetSize(pExplainParaSet) <= 1) {
+    QW_ERR_JRET(qGetParaExplainExecInfo(taskHandle, paraExecInfoList));
+  } else {
+    for (int32_t i = 0; i < (int32_t)taosArrayGetSize(pExplainParaSet); ++i) {
+      SQWExplainParaIdentity* expected = NULL != pExplainSetSnapshot ? taosArrayGet(pExplainParaSet, i) : NULL;
+      int32_t* paraId = NULL == pExplainSetSnapshot ? taosArrayGet(pExplainParaSet, i) : &expected->paraId;
+      SQWParaCtx** para = paraId == NULL ? NULL : taosHashGet(ctx->pParas, paraId, sizeof(*paraId));
+      if (para == NULL || *para == NULL) {
+        QW_TASK_ELOG("missing explain para executor, index:%d", i);
+        QW_ERR_JRET(TSDB_CODE_QRY_TASK_CTX_NOT_EXIST);
+      }
+      if ((*para)->taskHandle == NULL) {
+        /* The para never started, or was retired before it ran; it contributes no stats. */
+        continue;
+      }
+      if (expected != NULL && (*para)->generation != expected->generation) {
+        QW_TASK_ELOG("explain para generation changed after para-set freeze, paraId:%d, expected:%" PRIu64
+                     ", actual:%" PRIu64, expected->paraId, expected->generation, (*para)->generation);
+        QW_ERR_JRET(TSDB_CODE_QRY_TASK_STATUS_ERROR);
+      }
+      QW_ERR_JRET(qGetParaExplainExecInfo((*para)->taskHandle, paraExecInfoList));
+    }
+  }
+  taosArraySort(paraExecInfoList, qwCompareParaExplainExecInfo);
 
   if (ctx->localExec) {
     SExplainLocalRsp localRsp = {0};
     localRsp.rsp.numOfPlans = taosArrayGetSize(execInfoList);
-    SExplainExecInfo *pExec = taosMemoryCalloc(localRsp.rsp.numOfPlans, sizeof(SExplainExecInfo));
-    if (NULL == pExec) {
-      QW_ERR_JRET(terrno);
+    if (localRsp.rsp.numOfPlans > 0) {
+      localRsp.rsp.subplanInfo = taosMemoryCalloc(localRsp.rsp.numOfPlans, sizeof(SExplainExecInfo));
+      if (NULL == localRsp.rsp.subplanInfo) {
+        QW_ERR_JRET(terrno);
+      }
+      for (int32_t i = 0; i < localRsp.rsp.numOfPlans; ++i) {
+        SExplainExecInfo* pExec = taosArrayGet(execInfoList, i);
+        code = qwCloneExplainExecInfo(pExec, &localRsp.rsp.subplanInfo[i]);
+        if (TSDB_CODE_SUCCESS != code) {
+          tFreeSExplainRsp(&localRsp.rsp);
+          QW_ERR_JRET(code);
+        }
+      }
     }
-    (void)memcpy(pExec, taosArrayGet(execInfoList, 0), localRsp.rsp.numOfPlans * sizeof(SExplainExecInfo));
-    localRsp.rsp.subplanInfo = pExec;
+    localRsp.rsp.numOfParaExecInfo = taosArrayGetSize(paraExecInfoList);
+    if (localRsp.rsp.numOfParaExecInfo > 0) {
+      localRsp.rsp.paraExecInfo = taosMemoryCalloc(localRsp.rsp.numOfParaExecInfo, sizeof(SExplainParaExecInfo));
+      if (localRsp.rsp.paraExecInfo == NULL) {
+        tFreeSExplainRsp(&localRsp.rsp);
+        QW_ERR_JRET(terrno);
+      }
+      for (int32_t i = 0; i < localRsp.rsp.numOfParaExecInfo; ++i) {
+        SExplainParaExecInfo* pExec = taosArrayGet(paraExecInfoList, i);
+        code = qwCloneParaExplainExecInfo(pExec, &localRsp.rsp.paraExecInfo[i]);
+        if (TSDB_CODE_SUCCESS != code) {
+          tFreeSExplainRsp(&localRsp.rsp);
+          QW_ERR_JRET(code);
+        }
+      }
+    }
     localRsp.qId = qId;
     localRsp.cId = cId;
     localRsp.tId = tId;
     localRsp.rId = rId;
     localRsp.eId = eId;
     if (NULL == taosArrayPush(ctx->explainRes, &localRsp)) {
+      tFreeSExplainRsp(&localRsp.rsp);
       QW_ERR_JRET(terrno);
     }
 
-    taosArrayDestroy(execInfoList);
+    /* The response owns deep copies of both lists; the collected items own their verbose
+     * payloads and correlation stats, so release them through their free hooks. */
+    taosArrayDestroyEx(execInfoList, freeExplainExecItem);
     execInfoList = NULL;
+    taosArrayDestroyEx(paraExecInfoList, freeParaExplainExecItem);
+    paraExecInfoList = NULL;
   } else {
     SRpcHandleInfo connInfo = ctx->ctrlConnInfo;
     connInfo.ahandle = NULL;
-    int32_t code = qwBuildAndSendExplainRsp(&connInfo, execInfoList);
+    QW_TASK_DLOG("send explain response, plans:%d, paraPlans:%d", (int32_t)taosArrayGetSize(execInfoList),
+                 (int32_t)taosArrayGetSize(paraExecInfoList));
+    int32_t code = qwBuildAndSendExplainRsp(&connInfo, execInfoList, paraExecInfoList);
     taosArrayDestroyEx(execInfoList, freeExplainExecItem);
     execInfoList = NULL;
+    taosArrayDestroyEx(paraExecInfoList, freeParaExplainExecItem);
+    paraExecInfoList = NULL;
 
-    QW_ERR_RET(code);
+    QW_ERR_JRET(code);
   }
 
 _return:
 
   taosArrayDestroyEx(execInfoList, freeExplainExecItem);
+  taosArrayDestroyEx(paraExecInfoList, freeParaExplainExecItem);
+  taosArrayDestroy(pExplainSetSnapshot);
+  if (TSDB_CODE_SUCCESS == code) {
+    QW_LOCK(QW_WRITE, &ctx->lock);
+    ctx->explainRsped = true;
+    ctx->explainSending = false;
+    QW_UNLOCK(QW_WRITE, &ctx->lock);
+  } else if (claimed) {
+    QW_LOCK(QW_WRITE, &ctx->lock);
+    ctx->explainSending = false;
+    QW_UNLOCK(QW_WRITE, &ctx->lock);
+  }
 
   return code;
 }
@@ -450,37 +1121,111 @@ int32_t qwDropTaskCtx(QW_FPARAMS_DEF) {
   SQWTaskCtx octx;
   int32_t code = TSDB_CODE_SUCCESS;
 
-  SQWTaskCtx *ctx = taosHashGet(mgmt->ctxHash, id, sizeof(id));
+  // Acquired rather than looked up: the teardown below holds blockReturnLock, which lives in the
+  // context, and the context must stay allocated across taosHashRemove for that to be meaningful.
+  SQWTaskCtx *ctx = taosHashAcquire(mgmt->ctxHash, id, sizeof(id));
   if (NULL == ctx) {
     QW_TASK_DLOG_E("drop task ctx does not exist, may be dropped");
     QW_ERR_RET(QW_CTX_NOT_EXISTS_ERR_CODE(mgmt));
   }
 
-  octx = *ctx;
+  if (atomic_load_32(&ctx->refCount) > 0) {
+    QW_TASK_DLOG("defer task ctx drop while handlers are still running, refCount:%d",
+                 atomic_load_32(&ctx->refCount));
+    /* The last handler to leave sees the event and finishes the drop. */
+    QW_SET_EVENT_RECEIVED(ctx, QW_EVENT_DROP);
+    qwReleaseTaskCtx(mgmt, ctx);
+    return TSDB_CODE_SUCCESS;
+  }
+
+  SArray* pendingShardFetches = ctx->pPendingShardFetches;
+  ctx->pPendingShardFetches = NULL;
+  SArray* pendingClientFetches = ctx->pPendingClientFetches;
+  ctx->pPendingClientFetches = NULL;
 
   if (ctx->pJobInfo && TSDB_CODE_SUCCESS != ctx->pJobInfo->errCode) {
     QW_UPDATE_RSP_CODE(ctx, ctx->pJobInfo->errCode);
   } else {
     QW_UPDATE_RSP_CODE(ctx, TSDB_CODE_TSC_QUERY_CANCELLED);
   }
+  int32_t pendingRspCode = ctx->rspCode;
+  if (TSDB_CODE_SUCCESS == pendingRspCode) {
+    pendingRspCode = TSDB_CODE_TSC_QUERY_CANCELLED;
+    QW_SET_RSP_CODE(ctx, pendingRspCode);
+  }
+  // From here to the end of the teardown the context keeps blockReturnLock for write. Clearing the
+  // task handles is what tells a late block return that its producer is gone: it will find nothing
+  // and release the block itself instead of putting it into a pool this teardown is destroying.
+  QW_LOCK(QW_WRITE, &ctx->blockReturnLock);
+
+  octx = *ctx;
 
   atomic_store_ptr(&ctx->taskHandle, NULL);
   atomic_store_ptr(&ctx->sinkHandle, NULL);
   atomic_store_ptr(&ctx->pJobInfo, NULL);
   atomic_store_ptr(&ctx->memPoolSession, NULL);
   atomic_store_ptr(&ctx->tbInfo, NULL);
+  SSubQQueryScope *pScope = atomic_load_ptr(&ctx->pSubQScope);
+  if (pScope && pScope == atomic_val_compare_exchange_ptr(&ctx->pSubQScope, pScope, NULL)) {
+    octx.pSubQScope = pScope;
+  } else {
+    octx.pSubQScope = NULL;
+  }
 
   QW_SET_EVENT_PROCESSED(ctx, QW_EVENT_DROP);
 
   if (taosHashRemove(mgmt->ctxHash, id, sizeof(id))) {
+    QW_UNLOCK(QW_WRITE, &ctx->blockReturnLock);
     QW_TASK_ELOG("taosHashRemove from ctx hash failed, ctx:%p, memPoolSession:%p, job:%p, taskHandle:%p, "
                  "sinkHandle:%p, ctxHash:%p, ctxHashSize:%d, thread:%" PRId64,
                  ctx, octx.memPoolSession, octx.pJobInfo, octx.taskHandle, octx.sinkHandle, mgmt->ctxHash,
                  taosHashGetSize(mgmt->ctxHash), taosGetSelfPthreadId());
+    qwReleaseTaskCtx(mgmt, ctx);
     return QW_CTX_NOT_EXISTS_ERR_CODE(mgmt);
   }
 
+  qwCtxRegRemove(id, sizeof(id));
   qwFreeTaskCtx(QW_FPARAMS(), &octx);
+
+  QW_UNLOCK(QW_WRITE, &ctx->blockReturnLock);
+  qwReleaseTaskCtx(mgmt, ctx);
+
+  if (pendingShardFetches != NULL) {
+    for (int32_t i = 0; i < (int32_t)taosArrayGetSize(pendingShardFetches); ++i) {
+      SQWPendingShardFetch* pending = taosArrayGet(pendingShardFetches, i);
+      if (pending != NULL) {
+        if (pending->localDeliver != NULL) {
+          /* In-process consumer: no connection to reply on; release its wait through the callback. */
+          pending->localDeliver(pending->localDeliverParam, NULL, 0, pendingRspCode);
+          if (pending->localFreeParam != NULL) {
+            pending->localFreeParam(pending->localDeliverParam);
+          }
+          continue;
+        }
+        int32_t sendCode = qwBuildAndSendFetchRsp(NULL, pending->fetchMsgType + 1, &pending->connInfo, NULL, 0,
+                                                  pendingRspCode);
+        if (TSDB_CODE_SUCCESS != sendCode) {
+          QW_TASK_ELOG("failed to reply pending output shard fetch while dropping, shard:%d, code:%s",
+                       pending->outputShardId, tstrerror(sendCode));
+        }
+      }
+    }
+    taosArrayDestroy(pendingShardFetches);
+  }
+
+  if (pendingClientFetches != NULL) {
+    for (int32_t i = 0; i < (int32_t)taosArrayGetSize(pendingClientFetches); ++i) {
+      SQWPendingClientFetch* pending = taosArrayGet(pendingClientFetches, i);
+      if (pending != NULL) {
+        int32_t sendCode = qwBuildAndSendFetchRsp(NULL, pending->fetchMsgType + 1, &pending->connInfo, NULL, 0,
+                                                  pendingRspCode);
+        if (TSDB_CODE_SUCCESS != sendCode) {
+          QW_TASK_ELOG("failed to reply pending client fetch while dropping, code:%s", tstrerror(sendCode));
+        }
+      }
+    }
+    taosArrayDestroy(pendingClientFetches);
+  }
 
   QW_TASK_DLOG_E("task ctx dropped");
   
@@ -685,7 +1430,11 @@ void qwDestroyImpl(void *pMgmt) {
     QW_GET_QTID(key, qId, cId, tId, eId);
     sId = ctx->sId;
 
+    // The iterator holds a reference on this context, so it stays allocated while the teardown
+    // holds its block-return latch.
+    QW_LOCK(QW_WRITE, &ctx->blockReturnLock);
     qwFreeTaskCtx(QW_FPARAMS(), ctx);
+    QW_UNLOCK(QW_WRITE, &ctx->blockReturnLock);
     QW_TASK_DLOG_E("task ctx freed");
     pIter = taosHashIterate(mgmt->ctxHash, pIter);
     taskCount++;
@@ -701,6 +1450,12 @@ void qwDestroyImpl(void *pMgmt) {
     schStatusCount++;
   }
   taosHashCleanup(mgmt->schHash);
+  taosHashCleanup(mgmt->paraQueryLeases);
+  mgmt->paraQueryLeases = NULL;
+  taosHashCleanup(mgmt->fileSetExtentCache);
+  mgmt->fileSetExtentCache = NULL;
+  (void)taosThreadMutexDestroy(&mgmt->fileSetExtentLock);
+  (void)taosThreadMutexDestroy(&mgmt->paraAdmissionLock);
 
   *mgmt->destroyed = 1;
 
@@ -724,8 +1479,45 @@ int32_t qwOpenRef(void) {
       QW_RET(gQwMgmt.qwRef);
     }
   }
+  if (gQwMgmt.ctxReg == NULL) {
+    gQwMgmt.ctxReg =
+        taosHashInit(1024, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BINARY), false, HASH_ENTRY_LOCK);
+    if (gQwMgmt.ctxReg == NULL) {
+      taosWUnLockLatch(&gQwMgmt.lock);
+      qError("init qworker task ctx index failed");
+      QW_RET(terrno);
+    }
+  }
   taosWUnLockLatch(&gQwMgmt.lock);
 
+  return TSDB_CODE_SUCCESS;
+}
+
+int32_t qwCtxRegPut(const void *id, int32_t len, int64_t refId) {
+  if (NULL == id || len <= 0 || NULL == gQwMgmt.ctxReg) {
+    return TSDB_CODE_QRY_TASK_CTX_NOT_EXIST;
+  }
+  if (taosHashPut(gQwMgmt.ctxReg, id, len, &refId, sizeof(refId))) {
+    return HASH_NODE_EXIST(terrno) ? TSDB_CODE_SUCCESS : terrno;
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+void qwCtxRegRemove(const void *id, int32_t len) {
+  if (NULL != id && len > 0 && NULL != gQwMgmt.ctxReg) {
+    TAOS_UNUSED(taosHashRemove(gQwMgmt.ctxReg, id, len));
+  }
+}
+
+int32_t qwCtxRegGet(const void *id, int32_t len, int64_t *pRefId) {
+  if (NULL == id || len <= 0 || NULL == pRefId || NULL == gQwMgmt.ctxReg) {
+    return TSDB_CODE_QRY_TASK_CTX_NOT_EXIST;
+  }
+  const int64_t *p = taosHashGet(gQwMgmt.ctxReg, id, len);
+  if (NULL == p) {
+    return TSDB_CODE_QRY_TASK_CTX_NOT_EXIST;
+  }
+  *pRefId = *p;
   return TSDB_CODE_SUCCESS;
 }
 
@@ -808,6 +1600,78 @@ void qwDestroyJobInfo(void *job) {
   pJob->pSessions = NULL;
 }
 
+/*
+ * Release what the paras of a parallel task own, without destroying the task context itself.
+ *
+ * The context stays registered (retire keeps it so later messages are answered with the job
+ * error), so this is the point where such a task actually gives its memory back: one executor per
+ * para, their producer handles, and -- because a sink is destroyed by its last producer release --
+ * the sink's cached blocks. Producers go first, the sink last; qwFreeTaskCtx() later sees NULL
+ * handles and does nothing, so the two paths cannot free twice.
+ *
+ * The caller holds ctx->lock and has established that no CQUERY handler is still using the paras.
+ */
+static void qwFreeParaResourcesLocked(SQWTaskCtx* ctx, int32_t code) {
+  if (NULL == ctx || NULL == ctx->pParas) {
+    return;
+  }
+
+  qTaskInfo_t primaryTask = atomic_load_ptr(&ctx->taskHandle);
+  void*       pIter = taosHashIterate(ctx->pParas, NULL);
+  while (NULL != pIter) {
+    SQWParaCtx* pPara = *(SQWParaCtx**)pIter;
+    if (NULL != pPara) {
+      QW_LOCK(QW_WRITE, &pPara->lock);
+      qTaskInfo_t            task = pPara->taskHandle;
+      DataSinkProducerHandle producer = pPara->producer;
+      int32_t                paraId = pPara->paraId;
+      pPara->taskHandle = NULL;
+      pPara->producer = NULL;
+      if (pPara->phase < QW_PARA_FINISHED) {
+        pPara->phase = QW_PARA_DROPPED;
+        pPara->queryInQueue = false;
+      }
+      QW_UNLOCK(QW_WRITE, &pPara->lock);
+
+      if (NULL != producer) {
+        (void)dsFailProducer(producer, code);
+        dsReleaseProducer(producer);
+      }
+      if (NULL != task && task != primaryTask) {
+        qDestroyTask(task);
+      }
+      qDebug("released parallel executor, paraId:%d, task:%p", paraId, task);
+    }
+    pIter = taosHashIterate(ctx->pParas, pIter);
+  }
+}
+
+/*
+ * Finish the resource release a retire deferred because query handlers were still running.
+ * The caller holds ctx->lock and refCount has dropped to zero. The order matches qwStopTask():
+ * executors and producers first, the shared sink last.
+ */
+void qwFinishDeferredParaTeardown(QW_FPARAMS_DEF, SQWTaskCtx *ctx) {
+  if (NULL == ctx || !ctx->paraTeardownPending) {
+    return;
+  }
+
+  int32_t teardownCode = ctx->paraTeardownCode;
+  ctx->paraTeardownPending = false;
+  ctx->paraTeardownCode = TSDB_CODE_SUCCESS;
+  /*
+   * Hold blockReturnLock for write across the whole teardown: a consumer may still be returning a
+   * handed-over block into one of the para pools, and it resolves that pool under the read side of
+   * this latch. Clearing a task handle and destroying its pool must be atomic against that lookup.
+   */
+  QW_LOCK(QW_WRITE, &ctx->blockReturnLock);
+  qwFreeTaskHandleLocked(ctx);
+  qwFreeParaResourcesLocked(ctx, teardownCode);
+  qwFreeSinkHandle(ctx);
+  QW_UNLOCK(QW_WRITE, &ctx->blockReturnLock);
+  QW_TASK_DLOG_E("deferred parallel task resources freed");
+}
+
 bool qwStopTask(QW_FPARAMS_DEF, SQWTaskCtx    *ctx, bool forceStop, int32_t errCode) {
   int32_t code = TSDB_CODE_SUCCESS;
   bool resFreed = false;
@@ -832,6 +1696,13 @@ bool qwStopTask(QW_FPARAMS_DEF, SQWTaskCtx    *ctx, bool forceStop, int32_t errC
     } else {
       QW_TASK_DLOG_E("task running, async killed");
     }
+    /*
+     * Publish the error as well. qwKillTaskHandle cancels every executor (the primary and each
+     * para), but a para keeps producing until it observes the task-level status at the end of its
+     * execution loop -- and that status is exactly what this sets. Without it, retire would cancel
+     * one executor and let the other paras run to completion.
+     */
+    QW_UPDATE_RSP_CODE(ctx, errCode);
   } else if (QW_FETCH_RUNNING(ctx) || QW_QUICK_FETCH_RUNNING(ctx)) {
     QW_TASK_DLOG_E("task fetching");
     QW_UPDATE_RSP_CODE(ctx, errCode);
@@ -841,6 +1712,7 @@ bool qwStopTask(QW_FPARAMS_DEF, SQWTaskCtx    *ctx, bool forceStop, int32_t errC
     }
   } else if (forceStop) {
     QW_UPDATE_RSP_CODE(ctx, errCode);
+    QW_SET_EVENT_RECEIVED(ctx, QW_EVENT_DROP);
     code = qwDropTask(QW_FPARAMS());
     if (TSDB_CODE_SUCCESS != code) {
       QW_TASK_ELOG("task drop failed, error: %x", code);
@@ -850,13 +1722,33 @@ bool qwStopTask(QW_FPARAMS_DEF, SQWTaskCtx    *ctx, bool forceStop, int32_t errC
     }
   } else {
     QW_UPDATE_RSP_CODE(ctx, errCode);
-    
-    qwFreeTaskHandle(ctx);
-    qwFreeSinkHandle(ctx);
+
+    /*
+     * A parallel task also owns one executor and one producer handle per para. Releasing them here
+     * is what makes retire actually reclaim memory: the sink is destroyed by the last producer
+     * release, so the order has to be producers (and their executors) first, sink last.
+     *
+     * A query/CQUERY handler that is still running has direct access to the primary handle, the
+     * para executors and the shared sink, so the whole teardown has to wait until the last handler
+     * has released its reference. qwFinishDeferredParaTeardown() runs it when refCount reaches
+     * zero; freeing the sink in this window would hand a live producer a destroyed sink.
+     */
+    if (atomic_load_32(&ctx->refCount) > 0) {
+      QW_TASK_DLOG("defer parallel teardown while handlers are still running, refCount:%d",
+                   atomic_load_32(&ctx->refCount));
+      ctx->paraTeardownPending = true;
+      ctx->paraTeardownCode = errCode;
+    } else {
+      /* See qwFinishDeferredParaTeardown(): pool teardown and block returns serialize here. */
+      QW_LOCK(QW_WRITE, &ctx->blockReturnLock);
+      qwFreeTaskHandleLocked(ctx);
+      qwFreeParaResourcesLocked(ctx, errCode);
+      qwFreeSinkHandle(ctx);
+      QW_UNLOCK(QW_WRITE, &ctx->blockReturnLock);
+      QW_TASK_DLOG_E("task resources freed");
+    }
 
     resFreed = true;
-    
-    QW_TASK_DLOG_E("task resources freed");
   }
 
   QW_UNLOCK(QW_WRITE, &ctx->lock);

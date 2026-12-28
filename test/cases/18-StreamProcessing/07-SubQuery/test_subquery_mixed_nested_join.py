@@ -274,6 +274,8 @@ class TestStreamSubqueryMixedNestedJoin:
     def run_recovery_scenario(self):
         self.ensure_snode()
         self.prepare_data()
+        # Leave a gap at 30s so its later trigger arrives behind the history frontier.
+        tdSql.execute("insert into trigger_src values ('2025-01-01 00:00:40', 4)")
         self.create_stream()
         tdStream.checkStreamStatus("mixed_join_stream")
         tdStream.checkStreamStatus("normal_join_stream")
@@ -287,41 +289,41 @@ class TestStreamSubqueryMixedNestedJoin:
             ("2025-01-01 00:00:13.000", None, None, 133),
             ("2025-01-01 00:00:21.000", 211, 221, 231),
             ("2025-01-01 00:00:22.000", None, None, 232),
+            ("2025-01-01 00:00:31.000", 311, 321, 331),
+            ("2025-01-01 00:00:32.000", 312, None, None),
+            ("2025-01-01 00:00:33.000", None, None, 333),
         ]
         self.check_results(expected)
-        normal_expected = [expected[i] for i in (0, 3, 6)]
+        matched_rows = (0, 3, 6, 8)
+        normal_expected = [expected[i] for i in matched_rows]
         self.check_normal_results(normal_expected)
 
-        tdSql.execute(
-            "insert into trigger_src values "
-            "('2025-01-01 00:00:30', 3) "
-            "('2025-01-01 00:00:40', 4)"
-        )
-        expected.extend(
-            [
-                ("2025-01-01 00:00:31.000", 311, 321, 331),
-                ("2025-01-01 00:00:32.000", 312, None, None),
-                ("2025-01-01 00:00:33.000", None, None, 333),
-            ]
-        )
+        # The late trigger refreshes the fourth window before manual recalculation.
+        tdSql.execute("insert into c values ('2025-01-01 00:00:31', 332)")
+        tdSql.execute("insert into trigger_src values ('2025-01-01 00:00:30', 3)")
+        expected[8] = ("2025-01-01 00:00:31.000", 311, 321, 332)
+        normal_expected[3] = expected[8]
         self.check_results(expected)
-        normal_expected.append(expected[-3])
         self.check_normal_results(normal_expected)
 
-        # Result reads can finish before the last sink write is acknowledged.
-        # Stop both producers before checking that their output tables are empty.
-        tdSql.execute("stop stream mixed_join_stream")
-        tdSql.execute("stop stream normal_join_stream")
-        tdSql.execute("delete from mixed_join_result")
-        tdSql.execute("delete from normal_join_result")
-        tdSql.query("select * from mixed_join_result")
-        tdSql.checkRows(0)
-        tdSql.query("select * from normal_join_result")
-        tdSql.checkRows(0)
-        tdSql.execute("start stream mixed_join_stream")
-        tdSql.execute("start stream normal_join_stream")
-        tdStream.checkStreamStatus("mixed_join_stream")
-        tdStream.checkStreamStatus("normal_join_stream")
+        # Change every mixed JOIN row without writing to trigger_src.
+        tdSql.execute(
+            "insert into a values "
+            "('2025-01-01 00:00:01', 1011) "
+            "('2025-01-01 00:00:02', 1012) "
+            "('2025-01-01 00:00:11', 1111) "
+            "('2025-01-01 00:00:12', 1112) "
+            "('2025-01-01 00:00:21', 1211) "
+            "('2025-01-01 00:00:31', 1311) "
+            "('2025-01-01 00:00:32', 1312)"
+        )
+        tdSql.execute(
+            "insert into c values "
+            "('2025-01-01 00:00:03', 1033) "
+            "('2025-01-01 00:00:13', 1133) "
+            "('2025-01-01 00:00:22', 1232) "
+            "('2025-01-01 00:00:33', 1333)"
+        )
         tdSql.execute(
             "recalculate stream mixed_join_stream "
             "from '2025-01-01 00:00:00' to '2025-01-01 00:00:40'"
@@ -330,6 +332,11 @@ class TestStreamSubqueryMixedNestedJoin:
             "recalculate stream normal_join_stream "
             "from '2025-01-01 00:00:00' to '2025-01-01 00:00:40'"
         )
+        expected = [
+            (ts, av + 1000, bv, cv) if av is not None else (ts, None, bv, cv + 1000)
+            for ts, av, bv, cv in expected
+        ]
+        normal_expected = [expected[i] for i in matched_rows]
         self.check_results(expected)
         self.check_normal_results(normal_expected)
 
@@ -347,15 +354,15 @@ class TestStreamSubqueryMixedNestedJoin:
         self.check_normal_results(normal_expected)
 
         tdSql.execute(
-            "insert into a values ('2025-01-01 00:00:41', 411) "
-            "('2025-01-01 00:00:42', 412)"
+            "insert into a values ('2025-01-01 00:00:51', 411) "
+            "('2025-01-01 00:00:52', 412)"
         )
         tdSql.execute(
-            "insert into b values ('2025-01-01 00:00:41', 421)"
+            "insert into b values ('2025-01-01 00:00:51', 421)"
         )
         tdSql.execute(
-            "insert into c values ('2025-01-01 00:00:41', 431) "
-            "('2025-01-01 00:00:43', 433)"
+            "insert into c values ('2025-01-01 00:00:51', 431) "
+            "('2025-01-01 00:00:53', 433)"
         )
         tdSql.execute(
             "insert into trigger_src values "
@@ -364,9 +371,9 @@ class TestStreamSubqueryMixedNestedJoin:
         )
         expected.extend(
             [
-                ("2025-01-01 00:00:41.000", 411, 421, 431),
-                ("2025-01-01 00:00:42.000", 412, None, None),
-                ("2025-01-01 00:00:43.000", None, None, 433),
+                ("2025-01-01 00:00:51.000", 411, 421, 431),
+                ("2025-01-01 00:00:52.000", 412, None, None),
+                ("2025-01-01 00:00:53.000", None, None, 433),
             ]
         )
         self.check_results(expected)

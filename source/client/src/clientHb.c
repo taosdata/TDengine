@@ -38,6 +38,23 @@ typedef struct {
 
 SClientHbMgr clientHbMgr = {0};
 
+SMonitorParas clientGetMonitorParas(SAppInstInfo* pAppInfo) {
+  taosRLockLatch(&pAppInfo->monitorLatch);
+  SMonitorParas paras = pAppInfo->serverCfg.monitorParas;
+  taosRUnLockLatch(&pAppInfo->monitorLatch);
+  return paras;
+}
+
+void clientSetMonitorParas(SAppInstInfo* pAppInfo, const SMonitorParas* pParas) {
+  taosWLockLatch(&pAppInfo->monitorLatch);
+  pAppInfo->serverCfg.monitorParas = *pParas;
+  taosWUnLockLatch(&pAppInfo->monitorLatch);
+}
+
+bool clientMonitorEnabled(SAppInstInfo* pAppInfo) {
+  return clientGetMonitorParas(pAppInfo).tsEnableMonitor;
+}
+
 static int32_t hbCreateThread();
 static void    hbStopThread();
 static int32_t hbUpdateUserSessMertric(const char *user, SUserSessCfg *pCfg);
@@ -925,7 +942,7 @@ static int32_t hbAsyncCallBack(void *param, SDataBuf *pMsg, int32_t code) {
     return code;
   }
 
-  pInst->serverCfg.monitorParas = pRsp.monitorParas;
+  clientSetMonitorParas(pInst, &pRsp.monitorParas);
   pInst->serverCfg.enableAuditDelete = pRsp.enableAuditDelete;
   pInst->serverCfg.enableAuditSelect = pRsp.enableAuditSelect;
   pInst->serverCfg.enableAuditInsert = pRsp.enableAuditInsert;
@@ -988,7 +1005,6 @@ _return:
 }
 
 int32_t hbBuildQueryDesc(SQueryHbReqBasic *hbBasic, STscObj *pObj) {
-  int64_t    now = taosGetTimestampUs();
   SQueryDesc desc = {0};
   int32_t    code = 0;
 
@@ -1008,9 +1024,11 @@ int32_t hbBuildQueryDesc(SQueryHbReqBasic *hbBasic, STscObj *pObj) {
     }
 
     tstrncpy(desc.sql, pRequest->sqlstr, sizeof(desc.sql));
-    desc.stime = pRequest->metric.start / 1000;
+    int64_t start = atomic_load_64(&pRequest->metric.start);
+    int64_t now = taosGetTimestampUs();
+    desc.stime = start / 1000;
     desc.queryId = pRequest->requestId;
-    desc.useconds = now - pRequest->metric.start;
+    desc.useconds = TMAX(now - start, 0);
     desc.reqRid = pRequest->self;
     desc.stableQuery = pRequest->stableQuery;
     desc.isSubQuery = pRequest->isSubReq;
@@ -1798,13 +1816,13 @@ static void *hbThreadFunc(void *param) {
     if (sz > 0) {
       if (TSDB_CODE_SUCCESS != hbGatherAppInfo()) {
         tscError("hbGatherAppInfo failed");
-        return NULL;
+        goto _unlock;
       }
       if (sz > 1 && !clientHbMgr.appHbHash) {
         clientHbMgr.appHbHash = taosHashInit(0, taosGetDefaultHashFunction(TSDB_DATA_TYPE_UBIGINT), true, HASH_NO_LOCK);
         if (NULL == clientHbMgr.appHbHash) {
           tscError("taosHashInit failed");
-          return NULL;
+          goto _unlock;
         }
       }
       taosHashClear(clientHbMgr.appHbHash);
@@ -1879,6 +1897,7 @@ static void *hbThreadFunc(void *param) {
       (void)atomic_add_fetch_32(&pAppHbMgr->reportCnt, 1);
     }
 
+_unlock:
     if (TSDB_CODE_SUCCESS != taosThreadMutexUnlock(&clientHbMgr.lock)) {
       tscError("taosThreadMutexLock failed");
       return NULL;

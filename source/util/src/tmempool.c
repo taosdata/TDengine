@@ -19,6 +19,7 @@
 #include "osMemPool.h"
 #include "tmempoolInt.h"
 #include "tlog.h"
+#include "tRealloc.h"
 #include "tutil.h"
 #include "taos.h"
 #include "tglobal.h"
@@ -915,6 +916,9 @@ void mpLogStat(SMemPool* pPool, SMPSession* pSession, EMPStatLogItem item, SMPSt
       if (MP_GET_FLAG(gMPMgmt.ctrl.statFlags, MP_LOG_FLAG_ALL_MEM)) {
         mpLogDetailStat(&pPool->stat.statDetail, item, pInput);
       }
+      if (item == E_MP_STAT_LOG_MEM_REALLOC && MP_GET_FLAG(pInput->procFlags, MP_STAT_PROC_FLAG_RES_FAIL)) {
+        break;
+      }
       if (pSession && MP_GET_FLAG(pSession->ctrl.statFlags, MP_LOG_FLAG_ALL_POS)) {
         taosSaveDisableMemPoolUsage(enablePool, randErr);
         mpLogPosStat(&pSession->stat.posStat, item, pInput, true);
@@ -1336,6 +1340,40 @@ _return:
   return input.pMem;
 }
 
+static bool mpCanGrowCache(int64_t size) {
+  if (!threadPoolEnabled || threadPoolSession == NULL) {
+    return true;
+  }
+
+  // A rejected normal allocation can retire the query. Only the direct
+  // allocator without a job quota can grow an uncharged cache.
+  SMemPool* pool = gMemPoolHandle;
+  if (tsMemPoolFullFunc || pool == NULL ||
+      taosMemPoolTryLockPool(pool, true) != 0) {
+    return false;
+  }
+
+  int64_t available = atomic_load_64(&tsCurrentAvailMemorySize);
+  int64_t reserve = pool->cfg.reserveSize;
+  bool allowed = atomic_load_32(pool->cfg.jobQuota) == 0 &&
+                 available > reserve && available - reserve > size &&
+                 available - reserve - size >= MP_MIN_FREE_SIZE_AFTER_RESERVE;
+  taosMemPoolUnLockPool(pool, true);
+  return allowed;
+}
+
+void* taosTryReallocCache(void* ptr, int64_t size) {
+  int32_t savedCode = terrno;
+  int32_t savedErrno = errno;
+  void*   result = NULL;
+  if (size > 0 && mpCanGrowCache(size)) {
+    result = taosMemRealloc(ptr, size);
+  }
+  terrno = savedCode;
+  errno = savedErrno;
+  return result;
+}
+
 void *taosMemPoolRealloc(void* poolHandle, void* session, void *ptr, int64_t size, char* fileName, int32_t lineNo) {
   if (0 == tsMemPoolFullFunc) {
     return mpDirectRealloc(poolHandle, ((SMPSession*)session)->pJob, ptr, size);
@@ -1355,10 +1393,10 @@ void *taosMemPoolRealloc(void* poolHandle, void* session, void *ptr, int64_t siz
 
   code = mpRealloc(pPool, pSession, &input.pMem, &input.size, &input.origSize);
 
-  if (NULL != input.pMem) {
+  if (TSDB_CODE_SUCCESS == code && NULL != input.pMem) {
     MP_SET_FLAG(input.procFlags, MP_STAT_PROC_FLAG_RES_SUCC);
     mpLogStat(pPool, pSession, E_MP_STAT_LOG_MEM_REALLOC, &input);
-  } else if (0 == size){
+  } else if (TSDB_CODE_SUCCESS == code && 0 == size){
     input.pMem = input.pOrigMem;
     input.pOrigMem = NULL;
     input.size = input.origSize;
@@ -1369,12 +1407,6 @@ void *taosMemPoolRealloc(void* poolHandle, void* session, void *ptr, int64_t siz
     MP_SET_FLAG(input.procFlags, MP_STAT_PROC_FLAG_RES_FAIL);
     mpLogStat(pPool, pSession, E_MP_STAT_LOG_MEM_REALLOC, &input);
 
-    input.pMem = input.pOrigMem;
-    input.pOrigMem = NULL;
-    input.size = input.origSize;
-    input.procFlags = MP_STAT_PROC_FLAG_EXEC;
-    MP_SET_FLAG(input.procFlags, MP_STAT_PROC_FLAG_RES_SUCC);
-    mpLogStat(pPool, pSession, E_MP_STAT_LOG_MEM_FREE, &input);
     input.pMem = NULL;
   }
 

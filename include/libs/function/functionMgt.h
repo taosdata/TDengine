@@ -66,6 +66,9 @@ typedef enum EFunctionType {
   FUNCTION_TYPE_VALUE_CHANGES,
   FUNCTION_TYPE_BIT_CHANGES,
   FUNCTION_TYPE_BIT_DURATION,
+  FUNCTION_TYPE_BIT_AND,
+  FUNCTION_TYPE_BIT_OR,
+  FUNCTION_TYPE_BIT_XOR,
 
   // nonstandard SQL function
   FUNCTION_TYPE_BOTTOM = 500,
@@ -101,6 +104,7 @@ typedef enum EFunctionType {
   FUNCTION_TYPE_FIRST_VALUE,
   FUNCTION_TYPE_LAST_VALUE,
   FUNCTION_TYPE_NTH_VALUE,
+  FUNCTION_TYPE_SAMPLE_M4,
 
   // math function
   FUNCTION_TYPE_ABS = 1000,
@@ -130,6 +134,7 @@ typedef enum EFunctionType {
   FUNCTION_TYPE_LEAST,
   FUNCTION_TYPE_CRC32,
   FUNCTION_TYPE_BIT_COUNT,
+  FUNCTION_TYPE_COT,
 
   // string function
   FUNCTION_TYPE_LENGTH = 1500,
@@ -167,6 +172,22 @@ typedef enum EFunctionType {
   FUNCTION_TYPE_SM4_DECRYPT,
   FUNCTION_TYPE_REGEXP_EXTRACT,
   FUNCTION_TYPE_STRCMP,
+  FUNCTION_TYPE_BIT_LENGTH,
+  FUNCTION_TYPE_EXPORT_SET,
+  FUNCTION_TYPE_HEX,
+  FUNCTION_TYPE_UNHEX,
+  FUNCTION_TYPE_SPACE,
+  FUNCTION_TYPE_REVERSE,
+  FUNCTION_TYPE_QUOTE,
+  FUNCTION_TYPE_RPAD,
+  FUNCTION_TYPE_LPAD,
+  FUNCTION_TYPE_LOCATE,
+  FUNCTION_TYPE_RIGHT,
+  FUNCTION_TYPE_LEFT,
+  FUNCTION_TYPE_INSERT,
+  FUNCTION_TYPE_FIELD,
+  FUNCTION_TYPE_ELT,
+  FUNCTION_TYPE_INSTR,  // INSTR(str, substr): argument order is the reverse of POSITION, so it has its own type
 
   // conversion function
   FUNCTION_TYPE_CAST = 2000,
@@ -215,6 +236,48 @@ typedef enum EFunctionType {
   FUNCTION_TYPE_MYSQL_UNIX_TIMESTAMP,
   FUNCTION_TYPE_MYSQL_YEAR,
   FUNCTION_TYPE_MYSQL_YEARWEEK,
+  // Reads the clock on every evaluation instead of the statement clock; kept outside the
+  // MySQL time function range on purpose.
+  FUNCTION_TYPE_SYSDATE,
+  // FORMAT is not a MySQL time function: it must stay outside the
+  // [FUNCTION_TYPE_MYSQL_CURDATE, FUNCTION_TYPE_MYSQL_YEARWEEK] range checked by
+  // fmValidateFuncNode / fmValidateFuncInputTypes / parTranslater, which require
+  // the trailing (TINYINT, TINYINT, BIGINT) runtime context of time functions.
+  FUNCTION_TYPE_MYSQL_FORMAT,
+  // MySQL TIMESTAMPDIFF family. The date-time group (TIMESTAMPDIFF..SUBTIME, contiguous) is an explicit
+  // member of the MySQL time function set (see fmIsMySqlTimeFunc) although it lies outside the
+  // [CURDATE, YEARWEEK] range. Appended after FORMAT (the last existing entry of this block) so serialized plans keep
+  // existing enum values.
+  FUNCTION_TYPE_MYSQL_TIMESTAMPDIFF,
+  FUNCTION_TYPE_MYSQL_TIMESTAMPADD,
+  FUNCTION_TYPE_MYSQL_ADDTIME,
+  FUNCTION_TYPE_MYSQL_SUBTIME,
+  // Period group: plain integer functions, no hidden runtime context parameters.
+  FUNCTION_TYPE_MYSQL_PERIOD_ADD,
+  FUNCTION_TYPE_MYSQL_PERIOD_DIFF,
+  // MySQL date/time functions (part 3). Appended after MYSQL_FORMAT so existing
+  // EFunctionType values stay unchanged; fmIsMySqlTimeFunc matches this range
+  // explicitly as well.
+  FUNCTION_TYPE_MYSQL_GET_FORMAT,
+  FUNCTION_TYPE_MYSQL_MAKEDATE,
+  FUNCTION_TYPE_MYSQL_MAKETIME,
+  FUNCTION_TYPE_MYSQL_TIME_FORMAT,
+  FUNCTION_TYPE_MYSQL_DATE_ADD,
+  FUNCTION_TYPE_MYSQL_DATE_SUB,
+  FUNCTION_TYPE_MYSQL_SUBDATE,
+  // SEC_TO_TIME: appended after SUBDATE so existing EFunctionType values (used by serialized plans) do not move.
+  FUNCTION_TYPE_MYSQL_SEC_TO_TIME,
+  // MySQL regular expression functions (RLIKE related); appended after the existing entries so serialized plans keep
+  // existing enum values, and kept outside the MySQL time range.
+  FUNCTION_TYPE_REGEXP_LIKE,
+  FUNCTION_TYPE_REGEXP_SUBSTR,
+  FUNCTION_TYPE_REGEXP_INSTR,
+  FUNCTION_TYPE_REGEXP_REPLACE,
+
+  // TIME_TO_SEC is a MySQL time function. It is appended after the existing entries
+  // (instead of inserted into the CURDATE-YEARWEEK block) because funcType is
+  // serialized into query plans; changing any existing value would break persisted plans.
+  FUNCTION_TYPE_MYSQL_TIME_TO_SEC,
 
   // system function
   FUNCTION_TYPE_DATABASE = 3000,
@@ -344,6 +407,7 @@ typedef enum EFunctionType {
 
   // internal functions (not user-callable)
   FUNCTION_TYPE_TIMESTAMP_SCALE = 4400,
+  FUNCTION_TYPE_TIMESTAMP_JOIN_KEY,
 
   // FQ-internal functions (not user-callable; used to carry interval metadata
   // through the logic-plan->physical-plan->remote-SQL pipeline)
@@ -358,8 +422,27 @@ typedef enum EFunctionType {
   //   PG:       DATE_BIN('N unit', ts, '1970-01-01 00:00:00')
   //   InfluxDB: DATE_BIN(INTERVAL 'N unit', time, '1970-01-01T00:00:00Z')
   FUNCTION_TYPE_FQ_TIME_BUCKET = 4500,
+
   // TIME_ALIGN forward fill (NEXT); not user-facing, injected by the planner.
   FUNCTION_TYPE_FILL_NEXT = 4600,
+  // TIME_ALIGN linear interpolation (LINEAR); not user-facing, injected by the planner.
+  FUNCTION_TYPE_FILL_LINEAR = 4601,
+  FUNCTION_TYPE_LOG10 = 4700,
+  // Explicit ID keeps every pre-existing function ID stable; parser golden
+  // plans embed those IDs and must not change when a new function is added.
+  FUNCTION_TYPE_BIN = 4701,
+  // 4601 is FILL_LINEAR. LOG2 moves to the unused slot after BIN.
+  FUNCTION_TYPE_LOG2 = 4702,
+  // MySQL-compatible OCT(N): unsigned 64-bit octal string, equivalent to CONV(N,10,8).
+  // 4800 (not 4701) keeps the enum's 100-wide segmentation, leaving room in this
+  // segment for further same-family functions.
+  FUNCTION_TYPE_OCT = 4800,
+  FUNCTION_TYPE_ATAN2,
+  // MySQL-compatible CONV(N,from_base,to_base): base conversion with 64-bit precision.
+  FUNCTION_TYPE_CONV,
+  // TIME(expr): append at the tail of EFunctionType so all pre-existing enum
+  // values stay unchanged (check-enum enforces append-only enum evolution).
+  FUNCTION_TYPE_TIME,
   // user defined funcion
   FUNCTION_TYPE_UDF = 10000
 } EFunctionType;
@@ -384,6 +467,10 @@ int32_t fmFuncMgtInit();
 // an invalid count or type.
 int32_t fmValidateFuncInputTypes(int32_t funcId, const int8_t* pTypes, int32_t numOfParams);
 
+// TSDB_DATA_TYPE_MAX marks a binary literal that can be resolved as VARBINARY or UBIGINT.
+int32_t fmResolveBinaryLiteralInputTypes(int32_t funcId, const int8_t* pTypes, int8_t* pResolved,
+                                         int32_t numOfParams);
+
 void fmFuncMgtDestroy();
 
 int32_t fmGetFuncInfo(SFunctionNode* pFunc, char* pMsg, int32_t msgLen);
@@ -402,6 +489,7 @@ bool fmIsStreamVectorFunc(int32_t funcId);
 bool fmIsIndefiniteRowsFunc(int32_t funcId);
 bool fmIsStringFunc(int32_t funcId);
 bool fmIsDateTimeFunc(int32_t funcId);
+bool fmIsMySqlTimeFunc(int32_t funcType);
 bool fmIsSelectFunc(int32_t funcId);
 bool fmIsTimelineFunc(int32_t funcId);
 bool fmSupportsNoTimelineRowOrder(int32_t funcId);
@@ -418,6 +506,7 @@ bool fmIsMultiResFunc(int32_t funcId);
 bool fmIsRepeatScanFunc(int32_t funcId);
 bool fmIsUserDefinedFunc(int32_t funcId);
 bool fmIsDistExecFunc(int32_t funcId);
+bool fmSupportsPartitionFirstAgg(int32_t funcId);
 bool fmIsForbidFillFunc(int32_t funcId);
 bool fmIsForbidSysTableFunc(int32_t funcId);
 bool fmIsIntervalInterpoFunc(int32_t funcId);
@@ -432,6 +521,17 @@ bool fmIsSystemInfoFunc(int32_t funcId);
 bool fmIsImplicitTsFunc(int32_t funcId);
 bool fmIsClientPseudoColumnFunc(int32_t funcId);
 bool fmIsMultiRowsFunc(int32_t funcId);
+enum {
+  SAMPLE_SELECT_INVALID = -1,
+  SAMPLE_SELECT_FIRST = 1,
+  SAMPLE_SELECT_LAST = 2,
+  SAMPLE_SELECT_MIN = 4,
+  SAMPLE_SELECT_MAX = 8,
+  SAMPLE_SELECT_M4 = 15
+};
+
+int32_t fmSampleSelectors(const char* value);
+bool fmIsSampleM4(const SFunctionNode* pFunc);
 bool fmIsKeepOrderFunc(SFunctionNode* pFunc);
 bool fmIsCumulativeFunc(int32_t funcId);
 bool fmIsCumulativeSqlWindowFunc(int32_t funcId);
@@ -497,6 +597,58 @@ int32_t fmSetNormalFunc(int32_t funcId, SFuncExecFuncs* pFpSet);
 #endif
 
 const char* fmGetFuncName(int32_t funcId);
+
+// MySQL-compatible bitwise aggregates (BIT_AND, BIT_OR, BIT_XOR) must agree on four pieces of
+// semantics: which function types are bitwise aggregates at all, the value an empty group returns,
+// how two 64-bit operands are combined and the name used in error messages. The vectorized
+// aggregate path (function library) and the constant-input scalar path (scalar library) both need
+// them, so they live here instead of being duplicated.
+static FORCE_INLINE bool fmBitsAggIsSupported(EFunctionType funcType) {
+  return funcType == FUNCTION_TYPE_BIT_AND || funcType == FUNCTION_TYPE_BIT_OR ||
+         funcType == FUNCTION_TYPE_BIT_XOR;
+}
+
+static FORCE_INLINE uint64_t fmBitsAggNeutralValue(EFunctionType funcType) {
+  switch (funcType) {
+    case FUNCTION_TYPE_BIT_AND:
+      return UINT64_MAX;
+    case FUNCTION_TYPE_BIT_OR:
+    case FUNCTION_TYPE_BIT_XOR:
+      return 0;
+    default:
+      // Callers reject unsupported function types with fmBitsAggIsSupported() before aggregating,
+      // so this branch is not reachable; return a defined value instead of guessing an operation.
+      return 0;
+  }
+}
+
+static FORCE_INLINE uint64_t fmBitsAggCombine(uint64_t lhs, uint64_t rhs, EFunctionType funcType) {
+  switch (funcType) {
+    case FUNCTION_TYPE_BIT_AND:
+      return lhs & rhs;
+    case FUNCTION_TYPE_BIT_OR:
+      return lhs | rhs;
+    case FUNCTION_TYPE_BIT_XOR:
+      return lhs ^ rhs;
+    default:
+      // Unreachable (see fmBitsAggIsSupported()); leave the accumulator untouched rather than
+      // silently applying a different bitwise operation.
+      return lhs;
+  }
+}
+
+static FORCE_INLINE const char* fmBitsAggFuncName(EFunctionType funcType) {
+  switch (funcType) {
+    case FUNCTION_TYPE_BIT_AND:
+      return "bit_and";
+    case FUNCTION_TYPE_BIT_OR:
+      return "bit_or";
+    case FUNCTION_TYPE_BIT_XOR:
+      return "bit_xor";
+    default:
+      return "bit_agg";
+  }
+}
 
 bool    fmIsTSMASupportedFunc(func_id_t funcId);
 bool    fmIsRsmaSupportedFunc(func_id_t funcId);

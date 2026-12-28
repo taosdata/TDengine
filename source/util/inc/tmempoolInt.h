@@ -469,15 +469,26 @@ enum {
     }                                \
   } while (0)
 
-#define MP_CHECK_QUOTA(_pool, _job, _size)                                                                             \
+/*
+ * _charged is an out-parameter: it reports whether this check took a charge on
+ * job.allocMemSize. The quota is configurable at runtime, so a caller that has to
+ * give the charge back after a later allocation failure must roll back from this
+ * decision instead of re-reading cfg.jobQuota, which may have changed meanwhile.
+ */
+#define MP_CHECK_QUOTA(_pool, _job, _size, _charged)                                                                   \
   do {                                                                                                                 \
-    if (*(_pool)->cfg.jobQuota > 0) {                                                                                  \
+    /* the quota is configurable at runtime, so decide on one snapshot of it */                                        \
+    int64_t _quota = atomic_load_32((_pool)->cfg.jobQuota);                                                            \
+    (_charged) = (_quota > 0);                                                                                         \
+    if (_charged) {                                                                                                    \
       int64_t cAllocSize = atomic_add_fetch_64_relax(&(_job)->job.allocMemSize, (_size));                              \
-      if (UNLIKELY(cAllocSize > (*(_pool)->cfg.jobQuota * 1048576L))) {                                                \
-        uWarn("job 0x%" PRIx64 " remainSession:%d allocSize %" PRId64 " is over than quota %dMB", (_job)->job.jobId,   \
-              (_job)->job.remainSession, cAllocSize, *(_pool)->cfg.jobQuota);                                          \
+      if (UNLIKELY(cAllocSize > (_quota * 1048576L))) {                                                                \
+        uWarn("job 0x%" PRIx64 " remainSession:%d allocSize %" PRId64 " is over than quota %" PRId64 "MB",             \
+              (_job)->job.jobId, (_job)->job.remainSession, cAllocSize, _quota);                                       \
         (_pool)->cfg.cb.reachFp(pJob->job.jobId, (_job)->job.clientId, TSDB_CODE_QRY_REACH_QMEM_THRESHOLD);            \
         mpSchedTrim(NULL);                                                                                             \
+        /* no memory was taken by this request, so give the charged size back */                                      \
+        (void)atomic_sub_fetch_64(&(_job)->job.allocMemSize, (_size));                                                \
         terrno = TSDB_CODE_QRY_REACH_QMEM_THRESHOLD;                                                                   \
         return NULL;                                                                                                   \
       }                                                                                                                \
@@ -487,6 +498,10 @@ enum {
             (_pool)->name, atomic_load_64(&tsCurrentAvailMemorySize), (_size), (_pool)->cfg.reserveSize);              \
       (_pool)->cfg.cb.reachFp((_job)->job.jobId, (_job)->job.clientId, TSDB_CODE_QRY_QUERY_MEM_EXHAUSTED);             \
       mpSchedTrim(NULL);                                                                                               \
+      /* the job charge above was taken only when the snapshot had a quota */                                          \
+      if (_charged) {                                                                                                  \
+        (void)atomic_sub_fetch_64(&(_job)->job.allocMemSize, (_size));                                                \
+      }                                                                                                                \
       terrno = TSDB_CODE_QRY_QUERY_MEM_EXHAUSTED;                                                                      \
       return NULL;                                                                                                     \
     }                                                                                                                  \

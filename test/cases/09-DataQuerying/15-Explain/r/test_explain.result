@@ -3701,21 +3701,13 @@ QUERY_PLAN: -> Data Exchange 2:1 (width=22)
 *************************** 2.row ***************************
 QUERY_PLAN:       Output: columns=4 width=22
 *************************** 3.row ***************************
-QUERY_PLAN:    -> Projection (columns=4 width=22 input_order=asc)
+QUERY_PLAN:    -> Table Scan on meters (columns=2 pseudo_columns=2 width=22 order=[asc|1 desc|0] mode=ts_order data_load=data)
 *************************** 4.row ***************************
 QUERY_PLAN:          Output: columns=4 width=22
 *************************** 5.row ***************************
-QUERY_PLAN:          Output: Ignore Group Id: true
+QUERY_PLAN:          Time Range: [-9223372036854775808, 9223372036854775807]
 *************************** 6.row ***************************
-QUERY_PLAN:          Merge ResBlocks: False
-*************************** 7.row ***************************
-QUERY_PLAN:       -> Table Scan on meters (columns=2 pseudo_columns=2 width=22 order=[asc|1 desc|0] mode=ts_order data_load=data)
-*************************** 8.row ***************************
-QUERY_PLAN:             Output: columns=4 width=22
-*************************** 9.row ***************************
-QUERY_PLAN:             Time Range: [-9223372036854775808, 9223372036854775807]
-*************************** 10.row ***************************
-QUERY_PLAN:             Tag Index Filter: conditions=(`test`.`meters`.`cc` = 'a')
+QUERY_PLAN:          Tag Index Filter: conditions=(`test`.`meters`.`cc` = 'a')
 
 taos> explain verbose true select * from meters where cc != 'a'\G;
 *************************** 1.row ***************************
@@ -3723,19 +3715,11 @@ QUERY_PLAN: -> Data Exchange 2:1 (width=22)
 *************************** 2.row ***************************
 QUERY_PLAN:       Output: columns=4 width=22
 *************************** 3.row ***************************
-QUERY_PLAN:    -> Projection (columns=4 width=22 input_order=asc)
+QUERY_PLAN:    -> Table Scan on meters (columns=2 pseudo_columns=2 width=22 order=[asc|1 desc|0] mode=ts_order data_load=data)
 *************************** 4.row ***************************
 QUERY_PLAN:          Output: columns=4 width=22
 *************************** 5.row ***************************
-QUERY_PLAN:          Output: Ignore Group Id: true
-*************************** 6.row ***************************
-QUERY_PLAN:          Merge ResBlocks: False
-*************************** 7.row ***************************
-QUERY_PLAN:       -> Table Scan on meters (columns=2 pseudo_columns=2 width=22 order=[asc|1 desc|0] mode=ts_order data_load=data)
-*************************** 8.row ***************************
-QUERY_PLAN:             Output: columns=4 width=22
-*************************** 9.row ***************************
-QUERY_PLAN:             Time Range: [-9223372036854775808, 9223372036854775807]
+QUERY_PLAN:          Time Range: [-9223372036854775808, 9223372036854775807]
 
 taos> explain verbose true select * from meters where cc >= 'a'\G;
 *************************** 1.row ***************************
@@ -3743,21 +3727,13 @@ QUERY_PLAN: -> Data Exchange 2:1 (width=22)
 *************************** 2.row ***************************
 QUERY_PLAN:       Output: columns=4 width=22
 *************************** 3.row ***************************
-QUERY_PLAN:    -> Projection (columns=4 width=22 input_order=asc)
+QUERY_PLAN:    -> Table Scan on meters (columns=2 pseudo_columns=2 width=22 order=[asc|1 desc|0] mode=ts_order data_load=data)
 *************************** 4.row ***************************
 QUERY_PLAN:          Output: columns=4 width=22
 *************************** 5.row ***************************
-QUERY_PLAN:          Output: Ignore Group Id: true
+QUERY_PLAN:          Time Range: [-9223372036854775808, 9223372036854775807]
 *************************** 6.row ***************************
-QUERY_PLAN:          Merge ResBlocks: False
-*************************** 7.row ***************************
-QUERY_PLAN:       -> Table Scan on meters (columns=2 pseudo_columns=2 width=22 order=[asc|1 desc|0] mode=ts_order data_load=data)
-*************************** 8.row ***************************
-QUERY_PLAN:             Output: columns=4 width=22
-*************************** 9.row ***************************
-QUERY_PLAN:             Time Range: [-9223372036854775808, 9223372036854775807]
-*************************** 10.row ***************************
-QUERY_PLAN:             Tag Index Filter: conditions=(`test`.`meters`.`cc` >= 'a')
+QUERY_PLAN:          Tag Index Filter: conditions=(`test`.`meters`.`cc` >= 'a')
 
 taos> explain verbose true select * from meters where cc <= 'a'\G;
 *************************** 1.row ***************************
@@ -3765,21 +3741,13 @@ QUERY_PLAN: -> Data Exchange 2:1 (width=22)
 *************************** 2.row ***************************
 QUERY_PLAN:       Output: columns=4 width=22
 *************************** 3.row ***************************
-QUERY_PLAN:    -> Projection (columns=4 width=22 input_order=asc)
+QUERY_PLAN:    -> Table Scan on meters (columns=2 pseudo_columns=2 width=22 order=[asc|1 desc|0] mode=ts_order data_load=data)
 *************************** 4.row ***************************
 QUERY_PLAN:          Output: columns=4 width=22
 *************************** 5.row ***************************
-QUERY_PLAN:          Output: Ignore Group Id: true
+QUERY_PLAN:          Time Range: [-9223372036854775808, 9223372036854775807]
 *************************** 6.row ***************************
-QUERY_PLAN:          Merge ResBlocks: False
-*************************** 7.row ***************************
-QUERY_PLAN:       -> Table Scan on meters (columns=2 pseudo_columns=2 width=22 order=[asc|1 desc|0] mode=ts_order data_load=data)
-*************************** 8.row ***************************
-QUERY_PLAN:             Output: columns=4 width=22
-*************************** 9.row ***************************
-QUERY_PLAN:             Time Range: [-9223372036854775808, 9223372036854775807]
-*************************** 10.row ***************************
-QUERY_PLAN:             Tag Index Filter: conditions=(`test`.`meters`.`cc` <= 'a')
+QUERY_PLAN:          Tag Index Filter: conditions=(`test`.`meters`.`cc` <= 'a')
 
 taos> explain verbose true select * from meters where cc > 'a'\G;
 *************************** 1.row ***************************
@@ -3787,21 +3755,13 @@ QUERY_PLAN: -> Data Exchange 2:1 (width=22)
 *************************** 2.row ***************************
 QUERY_PLAN:       Output: columns=4 width=22
 *************************** 3.row ***************************
-QUERY_PLAN:    -> Projection (columns=4 width=22 input_order=asc)
+QUERY_PLAN:    -> Table Scan on meters (columns=2 pseudo_columns=2 width=22 order=[asc|1 desc|0] mode=ts_order data_load=data)
 *************************** 4.row ***************************
 QUERY_PLAN:          Output: columns=4 width=22
 *************************** 5.row ***************************
-QUERY_PLAN:          Output: Ignore Group Id: true
+QUERY_PLAN:          Time Range: [-9223372036854775808, 9223372036854775807]
 *************************** 6.row ***************************
-QUERY_PLAN:          Merge ResBlocks: False
-*************************** 7.row ***************************
-QUERY_PLAN:       -> Table Scan on meters (columns=2 pseudo_columns=2 width=22 order=[asc|1 desc|0] mode=ts_order data_load=data)
-*************************** 8.row ***************************
-QUERY_PLAN:             Output: columns=4 width=22
-*************************** 9.row ***************************
-QUERY_PLAN:             Time Range: [-9223372036854775808, 9223372036854775807]
-*************************** 10.row ***************************
-QUERY_PLAN:             Tag Index Filter: conditions=(`test`.`meters`.`cc` > 'a')
+QUERY_PLAN:          Tag Index Filter: conditions=(`test`.`meters`.`cc` > 'a')
 
 taos> explain verbose true select * from meters where cc < 'a'\G;
 *************************** 1.row ***************************
@@ -3809,21 +3769,13 @@ QUERY_PLAN: -> Data Exchange 2:1 (width=22)
 *************************** 2.row ***************************
 QUERY_PLAN:       Output: columns=4 width=22
 *************************** 3.row ***************************
-QUERY_PLAN:    -> Projection (columns=4 width=22 input_order=asc)
+QUERY_PLAN:    -> Table Scan on meters (columns=2 pseudo_columns=2 width=22 order=[asc|1 desc|0] mode=ts_order data_load=data)
 *************************** 4.row ***************************
 QUERY_PLAN:          Output: columns=4 width=22
 *************************** 5.row ***************************
-QUERY_PLAN:          Output: Ignore Group Id: true
+QUERY_PLAN:          Time Range: [-9223372036854775808, 9223372036854775807]
 *************************** 6.row ***************************
-QUERY_PLAN:          Merge ResBlocks: False
-*************************** 7.row ***************************
-QUERY_PLAN:       -> Table Scan on meters (columns=2 pseudo_columns=2 width=22 order=[asc|1 desc|0] mode=ts_order data_load=data)
-*************************** 8.row ***************************
-QUERY_PLAN:             Output: columns=4 width=22
-*************************** 9.row ***************************
-QUERY_PLAN:             Time Range: [-9223372036854775808, 9223372036854775807]
-*************************** 10.row ***************************
-QUERY_PLAN:             Tag Index Filter: conditions=(`test`.`meters`.`cc` < 'a')
+QUERY_PLAN:          Tag Index Filter: conditions=(`test`.`meters`.`cc` < 'a')
 
 taos> explain verbose true select * from meters where cc like 'a'\G;
 *************************** 1.row ***************************
@@ -3831,19 +3783,11 @@ QUERY_PLAN: -> Data Exchange 2:1 (width=22)
 *************************** 2.row ***************************
 QUERY_PLAN:       Output: columns=4 width=22
 *************************** 3.row ***************************
-QUERY_PLAN:    -> Projection (columns=4 width=22 input_order=asc)
+QUERY_PLAN:    -> Table Scan on meters (columns=2 pseudo_columns=2 width=22 order=[asc|1 desc|0] mode=ts_order data_load=data)
 *************************** 4.row ***************************
 QUERY_PLAN:          Output: columns=4 width=22
 *************************** 5.row ***************************
-QUERY_PLAN:          Output: Ignore Group Id: true
-*************************** 6.row ***************************
-QUERY_PLAN:          Merge ResBlocks: False
-*************************** 7.row ***************************
-QUERY_PLAN:       -> Table Scan on meters (columns=2 pseudo_columns=2 width=22 order=[asc|1 desc|0] mode=ts_order data_load=data)
-*************************** 8.row ***************************
-QUERY_PLAN:             Output: columns=4 width=22
-*************************** 9.row ***************************
-QUERY_PLAN:             Time Range: [-9223372036854775808, 9223372036854775807]
+QUERY_PLAN:          Time Range: [-9223372036854775808, 9223372036854775807]
 
 taos> explain verbose true select * from meters where cc not like 'a'\G;
 *************************** 1.row ***************************
@@ -3851,19 +3795,11 @@ QUERY_PLAN: -> Data Exchange 2:1 (width=22)
 *************************** 2.row ***************************
 QUERY_PLAN:       Output: columns=4 width=22
 *************************** 3.row ***************************
-QUERY_PLAN:    -> Projection (columns=4 width=22 input_order=asc)
+QUERY_PLAN:    -> Table Scan on meters (columns=2 pseudo_columns=2 width=22 order=[asc|1 desc|0] mode=ts_order data_load=data)
 *************************** 4.row ***************************
 QUERY_PLAN:          Output: columns=4 width=22
 *************************** 5.row ***************************
-QUERY_PLAN:          Output: Ignore Group Id: true
-*************************** 6.row ***************************
-QUERY_PLAN:          Merge ResBlocks: False
-*************************** 7.row ***************************
-QUERY_PLAN:       -> Table Scan on meters (columns=2 pseudo_columns=2 width=22 order=[asc|1 desc|0] mode=ts_order data_load=data)
-*************************** 8.row ***************************
-QUERY_PLAN:             Output: columns=4 width=22
-*************************** 9.row ***************************
-QUERY_PLAN:             Time Range: [-9223372036854775808, 9223372036854775807]
+QUERY_PLAN:          Time Range: [-9223372036854775808, 9223372036854775807]
 
 taos> explain verbose true select * from meters where cc in ('a')\G;
 *************************** 1.row ***************************
@@ -3871,21 +3807,13 @@ QUERY_PLAN: -> Data Exchange 2:1 (width=22)
 *************************** 2.row ***************************
 QUERY_PLAN:       Output: columns=4 width=22
 *************************** 3.row ***************************
-QUERY_PLAN:    -> Projection (columns=4 width=22 input_order=asc)
+QUERY_PLAN:    -> Table Scan on meters (columns=2 pseudo_columns=2 width=22 order=[asc|1 desc|0] mode=ts_order data_load=data)
 *************************** 4.row ***************************
 QUERY_PLAN:          Output: columns=4 width=22
 *************************** 5.row ***************************
-QUERY_PLAN:          Output: Ignore Group Id: true
+QUERY_PLAN:          Time Range: [-9223372036854775808, 9223372036854775807]
 *************************** 6.row ***************************
-QUERY_PLAN:          Merge ResBlocks: False
-*************************** 7.row ***************************
-QUERY_PLAN:       -> Table Scan on meters (columns=2 pseudo_columns=2 width=22 order=[asc|1 desc|0] mode=ts_order data_load=data)
-*************************** 8.row ***************************
-QUERY_PLAN:             Output: columns=4 width=22
-*************************** 9.row ***************************
-QUERY_PLAN:             Time Range: [-9223372036854775808, 9223372036854775807]
-*************************** 10.row ***************************
-QUERY_PLAN:             Tag Index Filter: conditions=(`test`.`meters`.`cc` IN ('a'))
+QUERY_PLAN:          Tag Index Filter: conditions=(`test`.`meters`.`cc` IN ('a'))
 
 taos> explain verbose true select * from meters where cc not in ('a')\G;
 *************************** 1.row ***************************
@@ -3893,19 +3821,11 @@ QUERY_PLAN: -> Data Exchange 2:1 (width=22)
 *************************** 2.row ***************************
 QUERY_PLAN:       Output: columns=4 width=22
 *************************** 3.row ***************************
-QUERY_PLAN:    -> Projection (columns=4 width=22 input_order=asc)
+QUERY_PLAN:    -> Table Scan on meters (columns=2 pseudo_columns=2 width=22 order=[asc|1 desc|0] mode=ts_order data_load=data)
 *************************** 4.row ***************************
 QUERY_PLAN:          Output: columns=4 width=22
 *************************** 5.row ***************************
-QUERY_PLAN:          Output: Ignore Group Id: true
-*************************** 6.row ***************************
-QUERY_PLAN:          Merge ResBlocks: False
-*************************** 7.row ***************************
-QUERY_PLAN:       -> Table Scan on meters (columns=2 pseudo_columns=2 width=22 order=[asc|1 desc|0] mode=ts_order data_load=data)
-*************************** 8.row ***************************
-QUERY_PLAN:             Output: columns=4 width=22
-*************************** 9.row ***************************
-QUERY_PLAN:             Time Range: [-9223372036854775808, 9223372036854775807]
+QUERY_PLAN:          Time Range: [-9223372036854775808, 9223372036854775807]
 
 taos> explain verbose true select * from meters where cc = abs(-1)\G;
 *************************** 1.row ***************************
@@ -3913,21 +3833,11 @@ QUERY_PLAN: -> Data Exchange 2:1 (width=22)
 *************************** 2.row ***************************
 QUERY_PLAN:       Output: columns=4 width=22
 *************************** 3.row ***************************
-QUERY_PLAN:    -> Projection (columns=4 width=22 input_order=asc)
+QUERY_PLAN:    -> Table Scan on meters (columns=2 pseudo_columns=2 width=22 order=[asc|1 desc|0] mode=ts_order data_load=data)
 *************************** 4.row ***************************
 QUERY_PLAN:          Output: columns=4 width=22
 *************************** 5.row ***************************
-QUERY_PLAN:          Output: Ignore Group Id: true
-*************************** 6.row ***************************
-QUERY_PLAN:          Merge ResBlocks: False
-*************************** 7.row ***************************
-QUERY_PLAN:       -> Table Scan on meters (columns=2 pseudo_columns=2 width=22 order=[asc|1 desc|0] mode=ts_order data_load=data)
-*************************** 8.row ***************************
-QUERY_PLAN:             Output: columns=4 width=22
-*************************** 9.row ***************************
-QUERY_PLAN:             Time Range: [-9223372036854775808, 9223372036854775807]
-*************************** 10.row ***************************
-QUERY_PLAN:             Tag Index Filter: conditions=(`test`.`meters`.`cc` = 1)
+QUERY_PLAN:          Time Range: [-9223372036854775808, 9223372036854775807]
 
 taos> explain verbose true select * from meters where cc = concat(cc, 'a')\G;
 *************************** 1.row ***************************
@@ -3935,19 +3845,11 @@ QUERY_PLAN: -> Data Exchange 2:1 (width=22)
 *************************** 2.row ***************************
 QUERY_PLAN:       Output: columns=4 width=22
 *************************** 3.row ***************************
-QUERY_PLAN:    -> Projection (columns=4 width=22 input_order=asc)
+QUERY_PLAN:    -> Table Scan on meters (columns=2 pseudo_columns=2 width=22 order=[asc|1 desc|0] mode=ts_order data_load=data)
 *************************** 4.row ***************************
 QUERY_PLAN:          Output: columns=4 width=22
 *************************** 5.row ***************************
-QUERY_PLAN:          Output: Ignore Group Id: true
-*************************** 6.row ***************************
-QUERY_PLAN:          Merge ResBlocks: False
-*************************** 7.row ***************************
-QUERY_PLAN:       -> Table Scan on meters (columns=2 pseudo_columns=2 width=22 order=[asc|1 desc|0] mode=ts_order data_load=data)
-*************************** 8.row ***************************
-QUERY_PLAN:             Output: columns=4 width=22
-*************************** 9.row ***************************
-QUERY_PLAN:             Time Range: [-9223372036854775808, 9223372036854775807]
+QUERY_PLAN:          Time Range: [-9223372036854775808, 9223372036854775807]
 
 taos> explain verbose true select * from meters where case when cc > 'a' then 'a' else 'b' end > 'a'\G;
 *************************** 1.row ***************************
@@ -3955,21 +3857,13 @@ QUERY_PLAN: -> Data Exchange 2:1 (width=22)
 *************************** 2.row ***************************
 QUERY_PLAN:       Output: columns=4 width=22
 *************************** 3.row ***************************
-QUERY_PLAN:    -> Projection (columns=4 width=22 input_order=asc)
+QUERY_PLAN:    -> Table Scan on meters (columns=2 pseudo_columns=2 width=22 order=[asc|1 desc|0] mode=ts_order data_load=data)
 *************************** 4.row ***************************
 QUERY_PLAN:          Output: columns=4 width=22
 *************************** 5.row ***************************
-QUERY_PLAN:          Output: Ignore Group Id: true
+QUERY_PLAN:          Time Range: [-9223372036854775808, 9223372036854775807]
 *************************** 6.row ***************************
-QUERY_PLAN:          Merge ResBlocks: False
-*************************** 7.row ***************************
-QUERY_PLAN:       -> Table Scan on meters (columns=2 pseudo_columns=2 width=22 order=[asc|1 desc|0] mode=ts_order data_load=data)
-*************************** 8.row ***************************
-QUERY_PLAN:             Output: columns=4 width=22
-*************************** 9.row ***************************
-QUERY_PLAN:             Time Range: [-9223372036854775808, 9223372036854775807]
-*************************** 10.row ***************************
-QUERY_PLAN:             Filter: conditions=(CASE WHEN (`test`.`meters`.`cc` > 'a') THEN 'a' ELSE 'b' END > 'a')
+QUERY_PLAN:          Filter: conditions=(CASE WHEN (`test`.`meters`.`cc` > 'a') THEN 'a' ELSE 'b' END > 'a')
 
 taos> explain verbose true select * from meters where cc + 'a' = 'a'\G;
 *************************** 1.row ***************************
@@ -3977,19 +3871,11 @@ QUERY_PLAN: -> Data Exchange 2:1 (width=22)
 *************************** 2.row ***************************
 QUERY_PLAN:       Output: columns=4 width=22
 *************************** 3.row ***************************
-QUERY_PLAN:    -> Projection (columns=4 width=22 input_order=asc)
+QUERY_PLAN:    -> Table Scan on meters (columns=2 pseudo_columns=2 width=22 order=[asc|1 desc|0] mode=ts_order data_load=data)
 *************************** 4.row ***************************
 QUERY_PLAN:          Output: columns=4 width=22
 *************************** 5.row ***************************
-QUERY_PLAN:          Output: Ignore Group Id: true
-*************************** 6.row ***************************
-QUERY_PLAN:          Merge ResBlocks: False
-*************************** 7.row ***************************
-QUERY_PLAN:       -> Table Scan on meters (columns=2 pseudo_columns=2 width=22 order=[asc|1 desc|0] mode=ts_order data_load=data)
-*************************** 8.row ***************************
-QUERY_PLAN:             Output: columns=4 width=22
-*************************** 9.row ***************************
-QUERY_PLAN:             Time Range: [-9223372036854775808, 9223372036854775807]
+QUERY_PLAN:          Time Range: [-9223372036854775808, 9223372036854775807]
 
 taos> explain verbose true select * from meters where cc2 = 'a'\G;
 *************************** 1.row ***************************
@@ -3997,19 +3883,11 @@ QUERY_PLAN: -> Data Exchange 2:1 (width=22)
 *************************** 2.row ***************************
 QUERY_PLAN:       Output: columns=4 width=22
 *************************** 3.row ***************************
-QUERY_PLAN:    -> Projection (columns=4 width=22 input_order=asc)
+QUERY_PLAN:    -> Table Scan on meters (columns=2 pseudo_columns=2 width=22 order=[asc|1 desc|0] mode=ts_order data_load=data)
 *************************** 4.row ***************************
 QUERY_PLAN:          Output: columns=4 width=22
 *************************** 5.row ***************************
-QUERY_PLAN:          Output: Ignore Group Id: true
-*************************** 6.row ***************************
-QUERY_PLAN:          Merge ResBlocks: False
-*************************** 7.row ***************************
-QUERY_PLAN:       -> Table Scan on meters (columns=2 pseudo_columns=2 width=22 order=[asc|1 desc|0] mode=ts_order data_load=data)
-*************************** 8.row ***************************
-QUERY_PLAN:             Output: columns=4 width=22
-*************************** 9.row ***************************
-QUERY_PLAN:             Time Range: [-9223372036854775808, 9223372036854775807]
+QUERY_PLAN:          Time Range: [-9223372036854775808, 9223372036854775807]
 
 taos> explain verbose true select * from meters where cc2 != 'a'\G;
 *************************** 1.row ***************************
@@ -4017,19 +3895,11 @@ QUERY_PLAN: -> Data Exchange 2:1 (width=22)
 *************************** 2.row ***************************
 QUERY_PLAN:       Output: columns=4 width=22
 *************************** 3.row ***************************
-QUERY_PLAN:    -> Projection (columns=4 width=22 input_order=asc)
+QUERY_PLAN:    -> Table Scan on meters (columns=2 pseudo_columns=2 width=22 order=[asc|1 desc|0] mode=ts_order data_load=data)
 *************************** 4.row ***************************
 QUERY_PLAN:          Output: columns=4 width=22
 *************************** 5.row ***************************
-QUERY_PLAN:          Output: Ignore Group Id: true
-*************************** 6.row ***************************
-QUERY_PLAN:          Merge ResBlocks: False
-*************************** 7.row ***************************
-QUERY_PLAN:       -> Table Scan on meters (columns=2 pseudo_columns=2 width=22 order=[asc|1 desc|0] mode=ts_order data_load=data)
-*************************** 8.row ***************************
-QUERY_PLAN:             Output: columns=4 width=22
-*************************** 9.row ***************************
-QUERY_PLAN:             Time Range: [-9223372036854775808, 9223372036854775807]
+QUERY_PLAN:          Time Range: [-9223372036854775808, 9223372036854775807]
 
 taos> explain verbose true select * from meters where cc2 >= 'a'\G;
 *************************** 1.row ***************************
@@ -4037,19 +3907,11 @@ QUERY_PLAN: -> Data Exchange 2:1 (width=22)
 *************************** 2.row ***************************
 QUERY_PLAN:       Output: columns=4 width=22
 *************************** 3.row ***************************
-QUERY_PLAN:    -> Projection (columns=4 width=22 input_order=asc)
+QUERY_PLAN:    -> Table Scan on meters (columns=2 pseudo_columns=2 width=22 order=[asc|1 desc|0] mode=ts_order data_load=data)
 *************************** 4.row ***************************
 QUERY_PLAN:          Output: columns=4 width=22
 *************************** 5.row ***************************
-QUERY_PLAN:          Output: Ignore Group Id: true
-*************************** 6.row ***************************
-QUERY_PLAN:          Merge ResBlocks: False
-*************************** 7.row ***************************
-QUERY_PLAN:       -> Table Scan on meters (columns=2 pseudo_columns=2 width=22 order=[asc|1 desc|0] mode=ts_order data_load=data)
-*************************** 8.row ***************************
-QUERY_PLAN:             Output: columns=4 width=22
-*************************** 9.row ***************************
-QUERY_PLAN:             Time Range: [-9223372036854775808, 9223372036854775807]
+QUERY_PLAN:          Time Range: [-9223372036854775808, 9223372036854775807]
 
 taos> explain verbose true select * from meters where cc2 <= 'a'\G;
 *************************** 1.row ***************************
@@ -4057,19 +3919,11 @@ QUERY_PLAN: -> Data Exchange 2:1 (width=22)
 *************************** 2.row ***************************
 QUERY_PLAN:       Output: columns=4 width=22
 *************************** 3.row ***************************
-QUERY_PLAN:    -> Projection (columns=4 width=22 input_order=asc)
+QUERY_PLAN:    -> Table Scan on meters (columns=2 pseudo_columns=2 width=22 order=[asc|1 desc|0] mode=ts_order data_load=data)
 *************************** 4.row ***************************
 QUERY_PLAN:          Output: columns=4 width=22
 *************************** 5.row ***************************
-QUERY_PLAN:          Output: Ignore Group Id: true
-*************************** 6.row ***************************
-QUERY_PLAN:          Merge ResBlocks: False
-*************************** 7.row ***************************
-QUERY_PLAN:       -> Table Scan on meters (columns=2 pseudo_columns=2 width=22 order=[asc|1 desc|0] mode=ts_order data_load=data)
-*************************** 8.row ***************************
-QUERY_PLAN:             Output: columns=4 width=22
-*************************** 9.row ***************************
-QUERY_PLAN:             Time Range: [-9223372036854775808, 9223372036854775807]
+QUERY_PLAN:          Time Range: [-9223372036854775808, 9223372036854775807]
 
 taos> explain verbose true select * from meters where cc2 > 'a'\G;
 *************************** 1.row ***************************
@@ -4077,19 +3931,11 @@ QUERY_PLAN: -> Data Exchange 2:1 (width=22)
 *************************** 2.row ***************************
 QUERY_PLAN:       Output: columns=4 width=22
 *************************** 3.row ***************************
-QUERY_PLAN:    -> Projection (columns=4 width=22 input_order=asc)
+QUERY_PLAN:    -> Table Scan on meters (columns=2 pseudo_columns=2 width=22 order=[asc|1 desc|0] mode=ts_order data_load=data)
 *************************** 4.row ***************************
 QUERY_PLAN:          Output: columns=4 width=22
 *************************** 5.row ***************************
-QUERY_PLAN:          Output: Ignore Group Id: true
-*************************** 6.row ***************************
-QUERY_PLAN:          Merge ResBlocks: False
-*************************** 7.row ***************************
-QUERY_PLAN:       -> Table Scan on meters (columns=2 pseudo_columns=2 width=22 order=[asc|1 desc|0] mode=ts_order data_load=data)
-*************************** 8.row ***************************
-QUERY_PLAN:             Output: columns=4 width=22
-*************************** 9.row ***************************
-QUERY_PLAN:             Time Range: [-9223372036854775808, 9223372036854775807]
+QUERY_PLAN:          Time Range: [-9223372036854775808, 9223372036854775807]
 
 taos> explain verbose true select * from meters where cc2 < 'a'\G;
 *************************** 1.row ***************************
@@ -4097,19 +3943,11 @@ QUERY_PLAN: -> Data Exchange 2:1 (width=22)
 *************************** 2.row ***************************
 QUERY_PLAN:       Output: columns=4 width=22
 *************************** 3.row ***************************
-QUERY_PLAN:    -> Projection (columns=4 width=22 input_order=asc)
+QUERY_PLAN:    -> Table Scan on meters (columns=2 pseudo_columns=2 width=22 order=[asc|1 desc|0] mode=ts_order data_load=data)
 *************************** 4.row ***************************
 QUERY_PLAN:          Output: columns=4 width=22
 *************************** 5.row ***************************
-QUERY_PLAN:          Output: Ignore Group Id: true
-*************************** 6.row ***************************
-QUERY_PLAN:          Merge ResBlocks: False
-*************************** 7.row ***************************
-QUERY_PLAN:       -> Table Scan on meters (columns=2 pseudo_columns=2 width=22 order=[asc|1 desc|0] mode=ts_order data_load=data)
-*************************** 8.row ***************************
-QUERY_PLAN:             Output: columns=4 width=22
-*************************** 9.row ***************************
-QUERY_PLAN:             Time Range: [-9223372036854775808, 9223372036854775807]
+QUERY_PLAN:          Time Range: [-9223372036854775808, 9223372036854775807]
 
 taos> explain verbose true select * from meters where cc2 like 'a'\G;
 *************************** 1.row ***************************
@@ -4117,19 +3955,11 @@ QUERY_PLAN: -> Data Exchange 2:1 (width=22)
 *************************** 2.row ***************************
 QUERY_PLAN:       Output: columns=4 width=22
 *************************** 3.row ***************************
-QUERY_PLAN:    -> Projection (columns=4 width=22 input_order=asc)
+QUERY_PLAN:    -> Table Scan on meters (columns=2 pseudo_columns=2 width=22 order=[asc|1 desc|0] mode=ts_order data_load=data)
 *************************** 4.row ***************************
 QUERY_PLAN:          Output: columns=4 width=22
 *************************** 5.row ***************************
-QUERY_PLAN:          Output: Ignore Group Id: true
-*************************** 6.row ***************************
-QUERY_PLAN:          Merge ResBlocks: False
-*************************** 7.row ***************************
-QUERY_PLAN:       -> Table Scan on meters (columns=2 pseudo_columns=2 width=22 order=[asc|1 desc|0] mode=ts_order data_load=data)
-*************************** 8.row ***************************
-QUERY_PLAN:             Output: columns=4 width=22
-*************************** 9.row ***************************
-QUERY_PLAN:             Time Range: [-9223372036854775808, 9223372036854775807]
+QUERY_PLAN:          Time Range: [-9223372036854775808, 9223372036854775807]
 
 taos> explain verbose true select * from meters where cc2 not like 'a'\G;
 *************************** 1.row ***************************
@@ -4137,19 +3967,11 @@ QUERY_PLAN: -> Data Exchange 2:1 (width=22)
 *************************** 2.row ***************************
 QUERY_PLAN:       Output: columns=4 width=22
 *************************** 3.row ***************************
-QUERY_PLAN:    -> Projection (columns=4 width=22 input_order=asc)
+QUERY_PLAN:    -> Table Scan on meters (columns=2 pseudo_columns=2 width=22 order=[asc|1 desc|0] mode=ts_order data_load=data)
 *************************** 4.row ***************************
 QUERY_PLAN:          Output: columns=4 width=22
 *************************** 5.row ***************************
-QUERY_PLAN:          Output: Ignore Group Id: true
-*************************** 6.row ***************************
-QUERY_PLAN:          Merge ResBlocks: False
-*************************** 7.row ***************************
-QUERY_PLAN:       -> Table Scan on meters (columns=2 pseudo_columns=2 width=22 order=[asc|1 desc|0] mode=ts_order data_load=data)
-*************************** 8.row ***************************
-QUERY_PLAN:             Output: columns=4 width=22
-*************************** 9.row ***************************
-QUERY_PLAN:             Time Range: [-9223372036854775808, 9223372036854775807]
+QUERY_PLAN:          Time Range: [-9223372036854775808, 9223372036854775807]
 
 taos> explain verbose true select * from meters where cc2 in ('a')\G;
 *************************** 1.row ***************************
@@ -4157,19 +3979,11 @@ QUERY_PLAN: -> Data Exchange 2:1 (width=22)
 *************************** 2.row ***************************
 QUERY_PLAN:       Output: columns=4 width=22
 *************************** 3.row ***************************
-QUERY_PLAN:    -> Projection (columns=4 width=22 input_order=asc)
+QUERY_PLAN:    -> Table Scan on meters (columns=2 pseudo_columns=2 width=22 order=[asc|1 desc|0] mode=ts_order data_load=data)
 *************************** 4.row ***************************
 QUERY_PLAN:          Output: columns=4 width=22
 *************************** 5.row ***************************
-QUERY_PLAN:          Output: Ignore Group Id: true
-*************************** 6.row ***************************
-QUERY_PLAN:          Merge ResBlocks: False
-*************************** 7.row ***************************
-QUERY_PLAN:       -> Table Scan on meters (columns=2 pseudo_columns=2 width=22 order=[asc|1 desc|0] mode=ts_order data_load=data)
-*************************** 8.row ***************************
-QUERY_PLAN:             Output: columns=4 width=22
-*************************** 9.row ***************************
-QUERY_PLAN:             Time Range: [-9223372036854775808, 9223372036854775807]
+QUERY_PLAN:          Time Range: [-9223372036854775808, 9223372036854775807]
 
 taos> explain verbose true select * from meters where cc2 not in ('a')\G;
 *************************** 1.row ***************************
@@ -4177,19 +3991,11 @@ QUERY_PLAN: -> Data Exchange 2:1 (width=22)
 *************************** 2.row ***************************
 QUERY_PLAN:       Output: columns=4 width=22
 *************************** 3.row ***************************
-QUERY_PLAN:    -> Projection (columns=4 width=22 input_order=asc)
+QUERY_PLAN:    -> Table Scan on meters (columns=2 pseudo_columns=2 width=22 order=[asc|1 desc|0] mode=ts_order data_load=data)
 *************************** 4.row ***************************
 QUERY_PLAN:          Output: columns=4 width=22
 *************************** 5.row ***************************
-QUERY_PLAN:          Output: Ignore Group Id: true
-*************************** 6.row ***************************
-QUERY_PLAN:          Merge ResBlocks: False
-*************************** 7.row ***************************
-QUERY_PLAN:       -> Table Scan on meters (columns=2 pseudo_columns=2 width=22 order=[asc|1 desc|0] mode=ts_order data_load=data)
-*************************** 8.row ***************************
-QUERY_PLAN:             Output: columns=4 width=22
-*************************** 9.row ***************************
-QUERY_PLAN:             Time Range: [-9223372036854775808, 9223372036854775807]
+QUERY_PLAN:          Time Range: [-9223372036854775808, 9223372036854775807]
 
 taos> explain verbose true select * from meters where cc2 = abs(-1)\G;
 *************************** 1.row ***************************
@@ -4197,19 +4003,11 @@ QUERY_PLAN: -> Data Exchange 2:1 (width=22)
 *************************** 2.row ***************************
 QUERY_PLAN:       Output: columns=4 width=22
 *************************** 3.row ***************************
-QUERY_PLAN:    -> Projection (columns=4 width=22 input_order=asc)
+QUERY_PLAN:    -> Table Scan on meters (columns=2 pseudo_columns=2 width=22 order=[asc|1 desc|0] mode=ts_order data_load=data)
 *************************** 4.row ***************************
 QUERY_PLAN:          Output: columns=4 width=22
 *************************** 5.row ***************************
-QUERY_PLAN:          Output: Ignore Group Id: true
-*************************** 6.row ***************************
-QUERY_PLAN:          Merge ResBlocks: False
-*************************** 7.row ***************************
-QUERY_PLAN:       -> Table Scan on meters (columns=2 pseudo_columns=2 width=22 order=[asc|1 desc|0] mode=ts_order data_load=data)
-*************************** 8.row ***************************
-QUERY_PLAN:             Output: columns=4 width=22
-*************************** 9.row ***************************
-QUERY_PLAN:             Time Range: [-9223372036854775808, 9223372036854775807]
+QUERY_PLAN:          Time Range: [-9223372036854775808, 9223372036854775807]
 
 taos> explain verbose true select * from meters where cc2 = concat(cc, 'a')\G;
 *************************** 1.row ***************************
@@ -4217,19 +4015,11 @@ QUERY_PLAN: -> Data Exchange 2:1 (width=22)
 *************************** 2.row ***************************
 QUERY_PLAN:       Output: columns=4 width=22
 *************************** 3.row ***************************
-QUERY_PLAN:    -> Projection (columns=4 width=22 input_order=asc)
+QUERY_PLAN:    -> Table Scan on meters (columns=2 pseudo_columns=2 width=22 order=[asc|1 desc|0] mode=ts_order data_load=data)
 *************************** 4.row ***************************
 QUERY_PLAN:          Output: columns=4 width=22
 *************************** 5.row ***************************
-QUERY_PLAN:          Output: Ignore Group Id: true
-*************************** 6.row ***************************
-QUERY_PLAN:          Merge ResBlocks: False
-*************************** 7.row ***************************
-QUERY_PLAN:       -> Table Scan on meters (columns=2 pseudo_columns=2 width=22 order=[asc|1 desc|0] mode=ts_order data_load=data)
-*************************** 8.row ***************************
-QUERY_PLAN:             Output: columns=4 width=22
-*************************** 9.row ***************************
-QUERY_PLAN:             Time Range: [-9223372036854775808, 9223372036854775807]
+QUERY_PLAN:          Time Range: [-9223372036854775808, 9223372036854775807]
 
 taos> explain verbose true select * from meters where case when cc2 > 'a' then 'a' else 'b' end > 'a'\G;
 *************************** 1.row ***************************
@@ -4237,21 +4027,13 @@ QUERY_PLAN: -> Data Exchange 2:1 (width=22)
 *************************** 2.row ***************************
 QUERY_PLAN:       Output: columns=4 width=22
 *************************** 3.row ***************************
-QUERY_PLAN:    -> Projection (columns=4 width=22 input_order=asc)
+QUERY_PLAN:    -> Table Scan on meters (columns=2 pseudo_columns=2 width=22 order=[asc|1 desc|0] mode=ts_order data_load=data)
 *************************** 4.row ***************************
 QUERY_PLAN:          Output: columns=4 width=22
 *************************** 5.row ***************************
-QUERY_PLAN:          Output: Ignore Group Id: true
+QUERY_PLAN:          Time Range: [-9223372036854775808, 9223372036854775807]
 *************************** 6.row ***************************
-QUERY_PLAN:          Merge ResBlocks: False
-*************************** 7.row ***************************
-QUERY_PLAN:       -> Table Scan on meters (columns=2 pseudo_columns=2 width=22 order=[asc|1 desc|0] mode=ts_order data_load=data)
-*************************** 8.row ***************************
-QUERY_PLAN:             Output: columns=4 width=22
-*************************** 9.row ***************************
-QUERY_PLAN:             Time Range: [-9223372036854775808, 9223372036854775807]
-*************************** 10.row ***************************
-QUERY_PLAN:             Filter: conditions=(CASE WHEN (`test`.`meters`.`cc2` > 'a') THEN 'a' ELSE 'b' END > 'a')
+QUERY_PLAN:          Filter: conditions=(CASE WHEN (`test`.`meters`.`cc2` > 'a') THEN 'a' ELSE 'b' END > 'a')
 
 taos> explain verbose true select * from meters where cc2 + 'a' = 'a'\G;
 *************************** 1.row ***************************
@@ -4259,19 +4041,11 @@ QUERY_PLAN: -> Data Exchange 2:1 (width=22)
 *************************** 2.row ***************************
 QUERY_PLAN:       Output: columns=4 width=22
 *************************** 3.row ***************************
-QUERY_PLAN:    -> Projection (columns=4 width=22 input_order=asc)
+QUERY_PLAN:    -> Table Scan on meters (columns=2 pseudo_columns=2 width=22 order=[asc|1 desc|0] mode=ts_order data_load=data)
 *************************** 4.row ***************************
 QUERY_PLAN:          Output: columns=4 width=22
 *************************** 5.row ***************************
-QUERY_PLAN:          Output: Ignore Group Id: true
-*************************** 6.row ***************************
-QUERY_PLAN:          Merge ResBlocks: False
-*************************** 7.row ***************************
-QUERY_PLAN:       -> Table Scan on meters (columns=2 pseudo_columns=2 width=22 order=[asc|1 desc|0] mode=ts_order data_load=data)
-*************************** 8.row ***************************
-QUERY_PLAN:             Output: columns=4 width=22
-*************************** 9.row ***************************
-QUERY_PLAN:             Time Range: [-9223372036854775808, 9223372036854775807]
+QUERY_PLAN:          Time Range: [-9223372036854775808, 9223372036854775807]
 
 taos> explain verbose true select * from meters where cc = 'a' or cc = 'b'\G;
 *************************** 1.row ***************************
@@ -4279,21 +4053,13 @@ QUERY_PLAN: -> Data Exchange 2:1 (width=22)
 *************************** 2.row ***************************
 QUERY_PLAN:       Output: columns=4 width=22
 *************************** 3.row ***************************
-QUERY_PLAN:    -> Projection (columns=4 width=22 input_order=asc)
+QUERY_PLAN:    -> Table Scan on meters (columns=2 pseudo_columns=2 width=22 order=[asc|1 desc|0] mode=ts_order data_load=data)
 *************************** 4.row ***************************
 QUERY_PLAN:          Output: columns=4 width=22
 *************************** 5.row ***************************
-QUERY_PLAN:          Output: Ignore Group Id: true
+QUERY_PLAN:          Time Range: [-9223372036854775808, 9223372036854775807]
 *************************** 6.row ***************************
-QUERY_PLAN:          Merge ResBlocks: False
-*************************** 7.row ***************************
-QUERY_PLAN:       -> Table Scan on meters (columns=2 pseudo_columns=2 width=22 order=[asc|1 desc|0] mode=ts_order data_load=data)
-*************************** 8.row ***************************
-QUERY_PLAN:             Output: columns=4 width=22
-*************************** 9.row ***************************
-QUERY_PLAN:             Time Range: [-9223372036854775808, 9223372036854775807]
-*************************** 10.row ***************************
-QUERY_PLAN:             Tag Index Filter: conditions=((`test`.`meters`.`cc` = 'a') OR (`test`.`meters`.`cc` = 'b'))
+QUERY_PLAN:          Tag Index Filter: conditions=((`test`.`meters`.`cc` = 'a') OR (`test`.`meters`.`cc` = 'b'))
 
 taos> explain verbose true select * from meters where cc = 'a' and cc = 'b'\G;
 *************************** 1.row ***************************
@@ -4301,21 +4067,13 @@ QUERY_PLAN: -> Data Exchange 2:1 (width=22)
 *************************** 2.row ***************************
 QUERY_PLAN:       Output: columns=4 width=22
 *************************** 3.row ***************************
-QUERY_PLAN:    -> Projection (columns=4 width=22 input_order=asc)
+QUERY_PLAN:    -> Table Scan on meters (columns=2 pseudo_columns=2 width=22 order=[asc|1 desc|0] mode=ts_order data_load=data)
 *************************** 4.row ***************************
 QUERY_PLAN:          Output: columns=4 width=22
 *************************** 5.row ***************************
-QUERY_PLAN:          Output: Ignore Group Id: true
+QUERY_PLAN:          Time Range: [-9223372036854775808, 9223372036854775807]
 *************************** 6.row ***************************
-QUERY_PLAN:          Merge ResBlocks: False
-*************************** 7.row ***************************
-QUERY_PLAN:       -> Table Scan on meters (columns=2 pseudo_columns=2 width=22 order=[asc|1 desc|0] mode=ts_order data_load=data)
-*************************** 8.row ***************************
-QUERY_PLAN:             Output: columns=4 width=22
-*************************** 9.row ***************************
-QUERY_PLAN:             Time Range: [-9223372036854775808, 9223372036854775807]
-*************************** 10.row ***************************
-QUERY_PLAN:             Tag Index Filter: conditions=((`test`.`meters`.`cc` = 'a') AND (`test`.`meters`.`cc` = 'b'))
+QUERY_PLAN:          Tag Index Filter: conditions=((`test`.`meters`.`cc` = 'a') AND (`test`.`meters`.`cc` = 'b'))
 
 taos> explain verbose true select * from meters where cc = 'a' and cc != 'b'\G;
 *************************** 1.row ***************************
@@ -4323,19 +4081,13 @@ QUERY_PLAN: -> Data Exchange 2:1 (width=22)
 *************************** 2.row ***************************
 QUERY_PLAN:       Output: columns=4 width=22
 *************************** 3.row ***************************
-QUERY_PLAN:    -> Projection (columns=4 width=22 input_order=asc)
+QUERY_PLAN:    -> Table Scan on meters (columns=2 pseudo_columns=2 width=22 order=[asc|1 desc|0] mode=ts_order data_load=data)
 *************************** 4.row ***************************
 QUERY_PLAN:          Output: columns=4 width=22
 *************************** 5.row ***************************
-QUERY_PLAN:          Output: Ignore Group Id: true
+QUERY_PLAN:          Time Range: [-9223372036854775808, 9223372036854775807]
 *************************** 6.row ***************************
-QUERY_PLAN:          Merge ResBlocks: False
-*************************** 7.row ***************************
-QUERY_PLAN:       -> Table Scan on meters (columns=2 pseudo_columns=2 width=22 order=[asc|1 desc|0] mode=ts_order data_load=data)
-*************************** 8.row ***************************
-QUERY_PLAN:             Output: columns=4 width=22
-*************************** 9.row ***************************
-QUERY_PLAN:             Time Range: [-9223372036854775808, 9223372036854775807]
+QUERY_PLAN:          Tag Index Filter: conditions=((`test`.`meters`.`cc` = 'a') AND (`test`.`meters`.`cc` <> 'b'))
 
 taos> explain verbose true select * from meters where cc = 'a' and cc2 = 'b'\G;
 *************************** 1.row ***************************
@@ -4343,21 +4095,13 @@ QUERY_PLAN: -> Data Exchange 2:1 (width=22)
 *************************** 2.row ***************************
 QUERY_PLAN:       Output: columns=4 width=22
 *************************** 3.row ***************************
-QUERY_PLAN:    -> Projection (columns=4 width=22 input_order=asc)
+QUERY_PLAN:    -> Table Scan on meters (columns=2 pseudo_columns=2 width=22 order=[asc|1 desc|0] mode=ts_order data_load=data)
 *************************** 4.row ***************************
 QUERY_PLAN:          Output: columns=4 width=22
 *************************** 5.row ***************************
-QUERY_PLAN:          Output: Ignore Group Id: true
+QUERY_PLAN:          Time Range: [-9223372036854775808, 9223372036854775807]
 *************************** 6.row ***************************
-QUERY_PLAN:          Merge ResBlocks: False
-*************************** 7.row ***************************
-QUERY_PLAN:       -> Table Scan on meters (columns=2 pseudo_columns=2 width=22 order=[asc|1 desc|0] mode=ts_order data_load=data)
-*************************** 8.row ***************************
-QUERY_PLAN:             Output: columns=4 width=22
-*************************** 9.row ***************************
-QUERY_PLAN:             Time Range: [-9223372036854775808, 9223372036854775807]
-*************************** 10.row ***************************
-QUERY_PLAN:             Tag Index Filter: conditions=(`test`.`meters`.`cc` = 'a')
+QUERY_PLAN:          Tag Index Filter: conditions=(`test`.`meters`.`cc` = 'a')
 
 taos> explain verbose true select * from meters where cc = 'a' and cc2 != 'b'\G;
 *************************** 1.row ***************************
@@ -4365,21 +4109,13 @@ QUERY_PLAN: -> Data Exchange 2:1 (width=22)
 *************************** 2.row ***************************
 QUERY_PLAN:       Output: columns=4 width=22
 *************************** 3.row ***************************
-QUERY_PLAN:    -> Projection (columns=4 width=22 input_order=asc)
+QUERY_PLAN:    -> Table Scan on meters (columns=2 pseudo_columns=2 width=22 order=[asc|1 desc|0] mode=ts_order data_load=data)
 *************************** 4.row ***************************
 QUERY_PLAN:          Output: columns=4 width=22
 *************************** 5.row ***************************
-QUERY_PLAN:          Output: Ignore Group Id: true
+QUERY_PLAN:          Time Range: [-9223372036854775808, 9223372036854775807]
 *************************** 6.row ***************************
-QUERY_PLAN:          Merge ResBlocks: False
-*************************** 7.row ***************************
-QUERY_PLAN:       -> Table Scan on meters (columns=2 pseudo_columns=2 width=22 order=[asc|1 desc|0] mode=ts_order data_load=data)
-*************************** 8.row ***************************
-QUERY_PLAN:             Output: columns=4 width=22
-*************************** 9.row ***************************
-QUERY_PLAN:             Time Range: [-9223372036854775808, 9223372036854775807]
-*************************** 10.row ***************************
-QUERY_PLAN:             Tag Index Filter: conditions=(`test`.`meters`.`cc` = 'a')
+QUERY_PLAN:          Tag Index Filter: conditions=(`test`.`meters`.`cc` = 'a')
 
 taos> explain verbose true select ts, c2 from (select _rowts ts, c2 from d1 where _rowts >= '2022-05-16 00:01:08.000' and _rowts <= '2022-05-22 00:01:08.000' union all select _rowts ts, c2 from d2 where _rowts >= '2022-05-17 00:01:08.000' and _rowts <= '2022-05-23 00:01:08.000') where ts >= '2022-05-18 00:01:08.000' and ts <= '2022-05-21 00:01:08.000'\G;
 *************************** 1.row ***************************

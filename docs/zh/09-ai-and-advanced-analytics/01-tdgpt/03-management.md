@@ -132,81 +132,79 @@ Windows 关键日志如下：
 <Tabs>
 <TabItem label="Linux 系统" value="linux-config">
 
-配置文件 `taosanode.config.py` 默认位于 `/etc/taos/` 目录下。Anode 的服务使用 Gunicorn 驱动运行，在配置文件中同时具有 Anode 和 Gunicorn 的配置信息。
+配置文件 `taosanode.config.py` 默认位于 `/etc/taos/` 目录下。`v3.4.1.0` 及之后版本由 Gunicorn 驱动运行，此前版本使用 uWSGI 和 `taosanode.ini`。
 
-`v3.4.1.0` 及之后版本的配置文件示例：
+同一个文件被两个进程读取：Gunicorn 通过启动参数 `-c` 直接加载，Anode 应用通过环境变量 `TDGPT_CONF` 读取。修改配置后需要重启 `taosanoded` 才会生效。文件内按使用方分为五段，便于判断配置项归属：
 
-具体内容及配置项说明如下：
+| 分段 | 读取方 | 主要内容 |
+| --- | --- | --- |
+| 平台与安装路径 | 所有进程 | `base_dir`、`log_dir`、`data_dir` |
+| HTTP 服务端 | Gunicorn，Windows 为 Waitress | 监听地址、进程与线程数、请求准入控制、超时、日志、`waitress_config` |
+| 应用 | Anode 应用 | 应用日志、模型目录、日志级别、`draw_result` |
+| 服务管理 | 服务管理脚本 | `timeouts` 中的启动、模型就绪与关闭超时 |
+| 时序基础模型 | 模型服务 | `models`、模型虚拟环境目录、模型相关超时 |
+
+主要配置项如下：
+
+| 配置项 | 默认值 | 说明 |
+| --- | --- | --- |
+| `bind` | `0.0.0.0:6035` | 服务监听地址与端口 |
+| `workers` | `2` | Gunicorn 工作进程数，Windows 不生效 |
+| `worker_class` | `sync` | `threads` 大于 1 时 Gunicorn 自动使用 `gthread` 工作模式 |
+| `threads` | 由准入控制参数推导 | 每个进程的线程数，Windows 的 `waitress_config['threads']` 复用同一数值 |
+| `max_requests` | `1000` | 单个工作进程处理的请求数上限，达到后自动重启以回收内存 |
+| `max_requests_jitter` | `50` | 重启阈值的随机抖动，避免多个工作进程同时重启 |
+| `timeout` | `1200` | Gunicorn 工作进程存活检测时间，不是单个请求的超时时间 |
+| `keepalive` | `1200` | 空闲长连接的保持时间 |
+| `app_log` | `/var/log/taos/taosanode/taosanode.app.log` | Anode 应用日志路径 |
+| `model_dir` | `/usr/local/taos/taosanode/model/` | 模型存储目录 |
+| `log_level` | `DEBUG` | 应用日志级别，可选 `DEBUG`、`INFO`、`CRITICAL`、`ERROR`、`WARN` |
+| `draw_result` | `False` | 是否绘制分析结果 |
+
+##### 请求准入控制
+
+Anode 的分析接口支持并发准入控制，默认关闭。开启后，同一进程内同时执行的分析请求数不超过 `max_concurrent_requests`，超出的请求按先入先出顺序排队，队列深度上限为 `max_queued_requests`。
+
+| 配置项 | 默认值 | 说明 |
+| --- | --- | --- |
+| `request_limiter_enabled` | `False` | 是否开启准入控制 |
+| `max_concurrent_requests` | `8` | 每个进程同时执行的分析请求上限 |
+| `max_queued_requests` | `32` | 等待队列深度，每个排队请求占用一个线程及其请求体 |
+| `queue_wait_ratio` | `0.9` | 排队等待时间占调用方超时时间的比例 |
+| `queue_wait_min` | `5` | 排队等待时间下限，单位秒 |
+| `caller_default_timeout` | `60` | 调用方未指定 `timeout` 时采用的超时时间，单位秒，需与 `taosd` 侧的 `ANALY_DEFAULT_TIMEOUT` 一致 |
+| `limit_reserve_threads` | `2` | 在并发上限与队列容量之外预留的线程数 |
+
+排队等待时间由调用方自身的超时时间推导：请求选项中的 `timeout`（未指定时使用 `caller_default_timeout`）乘以 `queue_wait_ratio`。等待上限同样由调用方决定，最多为 1200 × `queue_wait_ratio`（默认 0.9 时为 1080 秒），因此无需单独设置上限。`timeout` 超出 1–1200 秒范围或无法解析时，同样使用 `caller_default_timeout`。调用方超时时间不大于 `queue_wait_min` 时请求不进入队列：有空闲槽位则立即执行，所有槽位都在执行时才返回 `BUDGET_TOO_SMALL`。`timeout` 的用法参见 [常见问题](./07-faq.md)。
+
+线程数按下列规则推导，Windows 复用同一结果：
 
 ```python
-# gunicorn_config.py
-import multiprocessing
-
-# list address and port
-bind = '0.0.0.0:6035'
-
-# Number of worker processes (typically recommended 2 * CPU cores + 1)
-workers = 2
-
-# Specify worker type, using default sync worker here
-# For IO-intensive applications, consider eventlet or gevent
-worker_class = 'sync'
-
-# Number of threads per process (recommended for model deployment)
-threads = max(multiprocessing.cpu_count() // 4 + 1, 2)
-
-# Maximum number of requests, worker will restart after reaching limit, helps release memory
-max_requests = 1000
-
-# Random jitter added to max_requests to avoid all workers restarting simultaneously
-max_requests_jitter = 50
-
-# Timeout settings
-timeout = 1200
-
-# keep-alive time
-keepalive = 1200
-
-# Log Setting
-accesslog = '/var/log/taos/taosanode/access.log'
-errorlog = '/var/log/taos/taosanode/error.log'
-
-# log level: debug, info, warning, error, critical
-loglevel = 'debug'
-
-# Set process name
-proc_name = 'tdgpt_taosanode_app'
-
-# Preload application before forking worker processes. This can improve startup time and save memory
-preload_app = True
-
-# [taosanode]
-# default app log file
-app_log = '/var/log/taos/taosanode/taosanode.app.log'
-
-# model storage directory
-model_dir = '/usr/local/taos/taosanode/model/'
-
-# default log level
-log_level = 'DEBUG'
-
-# draw the query results
-draw_result = False
-
-# moe default service host
-tdtsfm_1 = 'http://127.0.0.1:6061/tdtsfm'
-timemoe_fc = 'http://127.0.0.1:6062/ds_predict'
+# 开启准入控制：线程数需覆盖并发上限、队列容量与预留线程
+threads = max_concurrent_requests + max_queued_requests + limit_reserve_threads
+# 关闭准入控制：回退到按 CPU 核数计算的线程数
+threads = max(multiprocessing.cpu_count() // 8 + 1, 2)
 ```
+
+线程池跟随实际生效的开关值，包括 `TDGPT_REQUEST_LIMITER` 覆盖：Gunicorn 在启动时读取配置文件，因此由该文件自行解析这个环境变量。若线程池按关闭状态推导，其值会小于 `max_concurrent_requests`，此时准入控制将无法拒绝任何请求。升级安装后，请先将 `taosanode.config.py.new` 合并到 `/etc/taos/taosanode.config.py`：安装脚本在已有配置文件时不会覆盖它，只会把新文件写成 `.new`，合并之前配置文件不会解析 `TDGPT_REQUEST_LIMITER`，线程池仍按关闭状态推导。
+
+由于 Gunicorn 以多个工作进程运行，服务级并发上限为 `workers × max_concurrent_requests`，服务级队列容量为 `workers × max_queued_requests`。
+
+准入控制拒绝请求时返回 HTTP `503`，响应体包含 `msg`、`rows` 和 `reason` 字段，响应头带有 `Retry-After`：
+
+| `reason` | 触发条件 | `Retry-After` |
+| --- | --- | --- |
+| `QUEUE_FULL` | 等待队列已满，未进入排队 | `5` |
+| `QUEUE_TIMEOUT` | 排队时间达到等待上限 | 等待上限的秒数，最多 `60` |
+| `BUDGET_TOO_SMALL` | 调用方超时时间不大于 `queue_wait_min`，且所有槽位都在执行 | `5` |
+
+需要临时关闭准入控制而不修改配置文件时，可在启动 `taosanoded` 前设置环境变量 `TDGPT_REQUEST_LIMITER=off`；设置为 `on` 则在配置文件关闭时强制开启，并按准入控制规模重新计算线程数。服务启动日志会记录准入控制是否开启，关闭时还会列出不再生效的准入控制配置项。
 
 #### 提示
 
-上面的配置文件 `taosanode.config.py` 只包含了基础配置参数，其他的设置及其说明请参考 [Gunicorn 官方文档](https://gunicorn.org/reference/settings/)。
+配置文件中的其余 Gunicorn 设置请参考 [Gunicorn 官方文档](https://gunicorn.org/reference/settings/)。
 
-Anode 运行配置主要是以下：
-
-- `app_log`：Anode 服务运行产生的日志，用户可以调整其到需要的位置
-- `model_dir`：针对已有数据集运行完成生成的模型存储位置
-- `log_level`：`app_log` 文件的日志级别。可选的配置选项：`DEBUG`，`INFO`，`CRITICAL`，`ERROR`，`WARN`；当前默认值为 `DEBUG`
+关闭准入控制后，超出线程数的请求会进入 Gunicorn 自身的等待队列，该队列没有长度上限、没有等待超时，也无法通过日志观察，因此生产环境建议开启准入控制。
 
 </TabItem>
 <TabItem label="Windows 系统" value="windows-config">
@@ -217,20 +215,21 @@ Windows 配置文件默认位于：
 C:\TDengine\taosanode\cfg\taosanode.config.py
 ```
 
-Windows 主服务使用 Waitress 运行，常见配置项如下：
+Windows 主服务使用 Waitress 运行，配置项与 Linux 相同，仅默认路径不同。线程数由 `threads` 统一推导，`waitress_config` 直接复用该值：
 
 ```python
-bind = '0.0.0.0:6035'
-workers = 2
+threads = max(multiprocessing.cpu_count() // 8 + 1, _queue_threads)
 
 waitress_config = {
-    'threads': 4,
+    'threads': threads,
     'channel_timeout': 1200,
     'connection_limit': 1000,
     'cleanup_interval': 30,
     'log_socket_errors': True,
 }
 ```
+
+Waitress 以单进程运行，同一台机器上不存在多个工作进程，因此服务级并发上限即为 `max_concurrent_requests`，服务级队列容量即为 `max_queued_requests`。
 
 </TabItem>
 </Tabs>

@@ -77,6 +77,9 @@ SToken tStrGetToken(const char *str, int32_t *i, bool isPrevOptr, bool *pIgnoreC
  */
 bool taosIsKeyWordToken(const char *z, int32_t len);
 
+// ARCHIVE is a contextual word, not a keyword: it is lexed as an unquoted TK_NK_ID.
+bool isArchiveToken(const SToken *pToken);
+
 /**
  * check if it is a token or not
  * @param   pToken

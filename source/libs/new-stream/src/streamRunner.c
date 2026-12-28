@@ -29,9 +29,20 @@
 #include "tarray.h"
 #include "tcommon.h"
 #include "tdatablock.h"
+#include "tglobal.h"
 #include "ttime.h"
 
 #define STREAM_RUNNER_MEMORY_SAMPLE_INTERVAL_US 1000000LL
+
+// All Runner tasks share one recycle timer and a queue linking nodes embedded in their execution slots.
+// Enqueue with execMgr.lock held before acquiring the queue lock. The timer copies only the slot identity
+// for lookup and releases the queue lock before looking up the task or acquiring execMgr.lock.
+static SRWLatch                         gRunnerFetchAbortLock;
+static TD_DLIST(SStreamRunnerFetchAbort) gRunnerPendingFetchAborts;
+
+static void stRunnerRetryPendingFetchAborts(int64_t startMonoUs);
+static int32_t stRunnerFinishFetchAbort(SStreamRunnerTask* pTask, SStreamRunnerTaskExecution* pExec, int32_t code,
+                                       bool reuseExec);
 
 static void stRunnerRecordInput(void* param, uint64_t rows, uint64_t blocks) {
   stTaskStatsRecordRunnerInput(param, rows, blocks, streamTaskGetMonotonicUs());
@@ -82,6 +93,11 @@ struct SStreamRunnerResultState {
   bool                        createTable;
   bool                        failureClassified;
   uint64_t                    calcDurationUs;
+  uint64_t                    completedCalcDurationUs;
+  uint64_t                    currentWindowCalcDurationUs;
+  uint64_t                    windowCalcMaxUs;
+  int32_t                     calcWindowIdx;
+  int32_t                     firstWinIdx;
   SSDataBlock*                forceBlock;
   SSDataBlock*                block;
   bool                        finished;
@@ -103,6 +119,9 @@ struct SStreamRunnerResultState {
   bool                        writing;
   bool                        retryCreate;
   SStreamDataInserterInfo     insert;
+  int32_t                     timeAlignBatchEnd;
+  int32_t                     timeAlignBatchChecked;
+  bool                        timeAlignBatchBlocked;
 };
 
 typedef enum {
@@ -110,6 +129,8 @@ typedef enum {
   STREAM_RUNNER_ACQUIRE_RETAINED_CONTINUATION,
   STREAM_RUNNER_ACQUIRE_LEGACY_FREE_REUSE,
   STREAM_RUNNER_ACQUIRE_OBSERVER,
+  // Appended: inserting above would renumber the members dev already has.
+  STREAM_RUNNER_ACQUIRE_ABORT_FETCH,
 } EStreamRunnerAcquireMode;
 
 static void stRunnerRecordBlocking(void* param, bool blocking) {
@@ -129,6 +150,23 @@ static void stRunnerRecordBlocking(void* param, bool blocking) {
       pStats->durationUs = UINT64_MAX - pStats->durationUs < durationUs ? UINT64_MAX : pStats->durationUs + durationUs;
     }
     pStats->active = false;
+  }
+}
+
+static void stRunnerTimeAlignStatAdd(uint64_t* pValue, uint64_t delta) {
+  *pValue = UINT64_MAX - *pValue < delta ? UINT64_MAX : *pValue + delta;
+}
+
+static int64_t stRunnerTimeAlignSinkNotifyStart(const SStreamRunnerTask* pTask) {
+  return BIT_FLAG_TEST_MASK(pTask->addOptions, STREAM_OPTION_TIME_ALIGN) ? streamTaskGetMonotonicUs() : 0;
+}
+
+static void stRunnerRecordTimeAlignSinkNotify(SStreamRunnerTaskExecution* pExec, int64_t startMonoUs) {
+  if (startMonoUs == 0) return;
+  int64_t endMonoUs = streamTaskGetMonotonicUs();
+  if (endMonoUs >= startMonoUs) {
+    stRunnerTimeAlignStatAdd(&pExec->runtimeInfo.timeAlignStats.sinkNotifyDurationUs,
+                             (uint64_t)(endMonoUs - startMonoUs));
   }
 }
 
@@ -479,8 +517,38 @@ static void stRunnerDestroyRuntimeInfo(SStreamRuntimeInfo* pRuntime) {
   pRuntime->vtableDeployInfo.addedVgInfo = NULL;
 }
 
+static void stRunnerRemovePendingFetchAbort(SStreamRunnerTaskExecution* pExec) {
+  if (!pExec->fetchAbortPending) return;
+  taosWLockLatch(&gRunnerFetchAbortLock);
+  if (pExec->fetchAbort.queued) {
+    TD_DLIST_POP(&gRunnerPendingFetchAborts, &pExec->fetchAbort);
+    pExec->fetchAbort.queued = false;
+  }
+  taosWUnLockLatch(&gRunnerFetchAbortLock);
+  pExec->fetchAbortPending = false;
+}
+
+// Drop a retry token whose owning stream/task is gone. The slot may already be unreachable,
+// so locate the node by identity and let the slot destructor clear fetchAbortPending later.
+static void stRunnerDropPendingFetchAbort(const SStreamRunnerFetchAbort* pKey) {
+  taosWLockLatch(&gRunnerFetchAbortLock);
+  for (SStreamRunnerFetchAbort* pNode = TD_DLIST_TAIL(&gRunnerPendingFetchAborts);
+       pNode != NULL; pNode = TD_DLIST_NODE_PREV(pNode)) {
+    if (pNode->streamId != pKey->streamId || pNode->taskId != pKey->taskId ||
+        pNode->seriousId != pKey->seriousId || pNode->execId != pKey->execId) {
+      continue;
+    }
+
+    TD_DLIST_POP(&gRunnerPendingFetchAborts, pNode);
+    pNode->queued = false;
+    break;
+  }
+  taosWUnLockLatch(&gRunnerFetchAbortLock);
+}
+
 static void stRunnerDestroyTaskExecution(void* pExec) {
   SStreamRunnerTaskExecution* pExecution = pExec;
+  stRunnerRemovePendingFetchAbort(pExecution);
   pExecution->pPlan = NULL;
   streamDestroyExecTask(pExecution->pExecutor);
   dsDestroyDataSinker(pExecution->pSinkHandle);
@@ -512,18 +580,34 @@ static int32_t stRunnerTaskAcquireExec(SStreamRunnerTask* pTask, int32_t execId,
         pNode = tdListPopNode(pMgr->pFreeExecs, pNode);
         tdListAppendNode(pMgr->pRunningExecs, pNode);
         *ppExec = (SStreamRunnerTaskExecution*)pNode->data;
+        (*ppExec)->idleSinceMonoUs = 0;
         goto _exit;
       }
       pNode = pNode->dl_next_;
     }
-  } else if (mode == STREAM_RUNNER_ACQUIRE_RETAINED_CONTINUATION) {
+  }
+  const bool recoverPendingAbort = mode == STREAM_RUNNER_ACQUIRE_BRAND_NEW && execId != -1;
+  if (recoverPendingAbort || mode == STREAM_RUNNER_ACQUIRE_RETAINED_CONTINUATION ||
+      mode == STREAM_RUNNER_ACQUIRE_ABORT_FETCH) {
     SListNode* pNode = tdListGetHead(pMgr->pRunningExecs);
     while (pNode) {
       SStreamRunnerTaskExecution* pExec = (SStreamRunnerTaskExecution*)pNode->data;
       if (pExec->runtimeInfo.execId == execId) {
-        SStreamRunnerGroupedContinuation* pContinuation = pExec->pGroupedContinuation;
-        if (pContinuation == NULL || !pContinuation->retained || pContinuation->inUse) {
+        // An active calculation can publish its continuation outside the execution manager lock.
+        if (recoverPendingAbort && !pExec->fetchAbortPending) {
           code = TSDB_CODE_STREAM_TASK_IVLD_STATUS;
+          ST_TASK_DLOG("new runner calculation cannot reuse active execution, execId:%d", execId);
+          goto _exit;
+        }
+        SStreamRunnerGroupedContinuation* pContinuation = pExec->pGroupedContinuation;
+        if (recoverPendingAbort &&
+            (pContinuation == NULL || pContinuation->inUse || qTaskIsExecuting(pExec->pExecutor))) {
+          code = TSDB_CODE_QRY_IN_EXEC;
+        } else if (pContinuation == NULL || !pContinuation->retained || pContinuation->inUse) {
+          code = TSDB_CODE_STREAM_TASK_IVLD_STATUS;
+        } else if (mode == STREAM_RUNNER_ACQUIRE_RETAINED_CONTINUATION &&
+                   (pExec->fetchAbortPending || qTaskIsExecuting(pExec->pExecutor))) {
+          code = TSDB_CODE_QRY_IN_EXEC;
         } else {
           pContinuation->inUse = true;
           *ppExec = pExec;
@@ -532,7 +616,6 @@ static int32_t stRunnerTaskAcquireExec(SStreamRunnerTask* pTask, int32_t execId,
       }
       pNode = pNode->dl_next_;
     }
-
   } else if (mode == STREAM_RUNNER_ACQUIRE_OBSERVER) {
     SListNode* pNode = tdListGetHead(pMgr->pFreeExecs);
     while (pNode) {
@@ -565,6 +648,8 @@ _exit:
   return code;
 }
 
+static void stRunnerTaskDestroyIdleExecutor(SStreamRunnerTask* pTask, SStreamRunnerTaskExecution* pExec);
+
 static void stRunnerTaskReleaseExec(SStreamRunnerTask* pTask, SStreamRunnerTaskExecution* pExec) {
   SStreamRunnerTaskExecMgr* pMgr = &pTask->execMgr;
   int32_t code = (taosThreadMutexLock(&pMgr->lock));
@@ -572,11 +657,174 @@ static void stRunnerTaskReleaseExec(SStreamRunnerTask* pTask, SStreamRunnerTaskE
     ST_TASK_ELOG("failed to lock stream runner task exec mgr mutex, code:%s", tstrerror(code));
     return;
   }
+  stRunnerRemovePendingFetchAbort(pExec);
+  if (pExec->resetFailed && pExec->everBuilt) stRunnerTaskDestroyIdleExecutor(pTask, pExec);
   stRunnerRefreshMemorySnapshot(pTask, pExec);
+  pExec->idleSinceMonoUs = pExec->pExecutor != NULL ? streamTaskGetMonotonicUs() : 0;
   SListNode* pNode = listNode(pExec);
   pNode = tdListPopNode(pMgr->pRunningExecs, pNode);
   tdListPrependNode(pMgr->pFreeExecs, pNode);
   TAOS_UNUSED(taosThreadMutexUnlock(&pMgr->lock));
+}
+
+/*
+ * Idle executor recycling.
+ *
+ * A built executor keeps its operator state and buffers (most notably the sys-table scan result
+ * buffers) until undeploy. On a node with hundreds of streams and several execution slots per
+ * runner task, that is several GB of idle memory. Once a slot has been idle for
+ * streamRunnerExecIdleTtlSec, destroy only the heavyweight executor-side objects; the slot, the
+ * serialized plan (pTask->pPlan), the output parameters and the runtime identity stay local, so
+ * the next request rebuilds the executor in stRunnerBuildTask() without contacting mnode.
+ *
+ * A slot is skipped while it still owns pending vtable deploy requests/responses: those arrays are
+ * consumed asynchronously by heartbeat and must survive.
+ */
+static bool stRunnerExecRecycleAllowed(SStreamRunnerTaskExecution* pExec) {
+  if (pExec->pExecutor == NULL || pExec->pGroupedContinuation != NULL) return false;
+  if (atomic_load_ptr(&pExec->runtimeInfo.vtableDeployInfo.addVgIds) != NULL) return false;
+  if (atomic_load_ptr(&pExec->runtimeInfo.vtableDeployInfo.addedVgInfo) != NULL) return false;
+  return true;
+}
+
+static void stRunnerTaskDestroyIdleExecutor(SStreamRunnerTask* pTask, SStreamRunnerTaskExecution* pExec) {
+  if (pExec->pExecutor != NULL) {
+    streamDestroyExecTask(pExec->pExecutor);
+    pExec->pExecutor = NULL;
+  }
+  if (pExec->pSinkHandle != NULL) {
+    dsDestroyDataSinker(pExec->pSinkHandle);
+    pExec->pSinkHandle = NULL;
+  }
+  if (pExec->pOutBlock != NULL) {
+    blockDataDestroy(pExec->pOutBlock);
+    pExec->pOutBlock = NULL;
+  }
+  stRunnerCleanupCalcRequestRuntime(&pExec->runtimeInfo);
+  tDestroyStRtFuncInfo(&pExec->runtimeInfo.funcInfo);
+  // Mirror stRunnerResetTaskExec(): a reused super-table slot must derive its output table from
+  // the next group instead of inheriting the previous group's tbname.
+  if (pTask->output.outTblType != TSDB_NORMAL_TABLE) pExec->tbname[0] = '\0';
+  stRunnerInvalidateExecutorMemorySnapshot(pExec);
+  pExec->resetFailed = false;
+  pExec->idleSinceMonoUs = 0;
+}
+
+#define STREAM_RUNNER_EXEC_RECYCLE_INTERVAL_MS 5000
+#define STREAM_RUNNER_EXEC_RECYCLE_BUDGET_US   5000
+
+void stRunnerTaskRecycleIdleExecs(SStreamRunnerTask* pTask) {
+  if (pTask == NULL) return;
+
+  int32_t ttlSec = atomic_load_32(&tsStreamRunnerExecIdleTtlSec);
+  if (ttlSec <= 0) return;
+
+  SStreamRunnerTaskExecMgr* pMgr = &pTask->execMgr;
+  if (!pMgr->lockInited || pMgr->pFreeExecs == NULL) return;
+
+  // stateLock serializes access to the exec lists with undeploy, which frees the lists without
+  // taking execMgr.lock (see stRunnerExecuteRequest). Take it in the same order as the request path.
+  bool stateLockHeld = false;
+  if (pMgr->stateLockInited) {
+    if (taosThreadMutexLock(&pMgr->stateLock) != TSDB_CODE_SUCCESS) return;
+    stateLockHeld = true;
+  }
+  if (taosThreadMutexLock(&pMgr->lock) != 0) {
+    if (stateLockHeld) TAOS_UNUSED(taosThreadMutexUnlock(&pMgr->stateLock));
+    return;
+  }
+
+  int64_t now = streamTaskGetMonotonicUs();
+  int64_t ttlUs = (int64_t)ttlSec * 1000000LL;
+  // Bounded work per tick: destroying an executor may release a large operator tree, so spread
+  // several idle slots over several timer ticks instead of stalling one sweep.
+  const int32_t budget = 2;
+  int32_t       recycled = 0;
+  int64_t       recycleStartMonoUs = streamTaskGetMonotonicUs();
+
+  SListNode* pNode = tdListGetHead(pMgr->pFreeExecs);
+  while (pNode != NULL && recycled < budget) {
+    if (streamTaskGetMonotonicUs() - recycleStartMonoUs >= STREAM_RUNNER_EXEC_RECYCLE_BUDGET_US) break;
+    SListNode*                    next = pNode->dl_next_;
+    SStreamRunnerTaskExecution*   pExec = (SStreamRunnerTaskExecution*)pNode->data;
+    if (pExec->idleSinceMonoUs > 0 && now >= pExec->idleSinceMonoUs &&
+        now - pExec->idleSinceMonoUs >= ttlUs && stRunnerExecRecycleAllowed(pExec)) {
+      stRunnerTaskDestroyIdleExecutor(pTask, pExec);
+      ++recycled;
+    }
+    pNode = next;
+  }
+  TAOS_UNUSED(taosThreadMutexUnlock(&pMgr->lock));
+  if (stateLockHeld) TAOS_UNUSED(taosThreadMutexUnlock(&pMgr->stateLock));
+
+  if (recycled > 0) {
+    ST_TASK_ILOG("recycled %d idle runner executor(s), ttl:%ds", recycled, ttlSec);
+  }
+}
+
+/*
+ * Periodic sweeper for idle executors. Runs on the stream timer thread (not the heartbeat status
+ * builder, which holds every stream lock) and spends at most ~5 ms per tick destroying executors,
+ * so a large backlog of newly-idle slots is drained over several ticks without stalling heartbeats.
+ */
+static tmr_h        gRunnerExecRecycleTmr = NULL;
+static TdThreadOnce gRunnerExecRecycleTmrOnce = PTHREAD_ONCE_INIT;
+
+static void stRunnerRecycleIdleExecTmr(void* param, void* tmrId) {
+  STREAM_TMR_CB_ENTER("runner-exec-recycle");
+
+  int64_t startMonoUs = streamTaskGetMonotonicUs();
+  stRunnerRetryPendingFetchAborts(startMonoUs);
+
+  if (atomic_load_32(&tsStreamRunnerExecIdleTtlSec) > 0) {
+    for (int32_t gid = 0; gid < STREAM_MAX_GROUP_NUM; ++gid) {
+      if (streamTaskGetMonotonicUs() - startMonoUs >= STREAM_RUNNER_EXEC_RECYCLE_BUDGET_US) break;
+
+      SHashObj* pHash = atomic_load_ptr(&gStreamMgmt.stmGrp[gid]);
+      if (pHash == NULL) continue;
+
+      void*        pIter = NULL;
+      SStreamInfo* pStream = NULL;
+      while ((pIter = taosHashIterate(pHash, pIter)) != NULL) {
+        if (streamTaskGetMonotonicUs() - startMonoUs >= STREAM_RUNNER_EXEC_RECYCLE_BUDGET_US) {
+          taosHashCancelIterate(pHash, pIter);
+          break;
+        }
+        pStream = (SStreamInfo*)pIter;
+        if (pStream->runnerList == NULL) continue;
+        // Best effort: deployment/undeploy owns the stream lock; try again next tick.
+        if (taosWTryLockLatch(&pStream->lock) != 0) continue;
+
+        SListIter  iter = {0};
+        SListNode* listNode = NULL;
+        tdListInitIter(pStream->runnerList, &iter, TD_LIST_FORWARD);
+        while ((listNode = tdListNext(&iter)) != NULL) {
+          SStreamRunnerTask* pRunner = (SStreamRunnerTask*)listNode->data;
+          SStreamTask*       pOwner = NULL;
+          void*              taskAddr = NULL;
+          // The stream latch protects the list node. Pin the task through the task map
+          // so undeploy cannot destroy its executor locks during recycling.
+          if (streamAcquireTask(pRunner->task.streamId, pRunner->task.taskId, &pOwner, &taskAddr) == TSDB_CODE_SUCCESS) {
+            if (pOwner == &pRunner->task) stRunnerTaskRecycleIdleExecs(pRunner);
+            streamReleaseTask(taskAddr);
+          }
+          if (streamTaskGetMonotonicUs() - startMonoUs >= STREAM_RUNNER_EXEC_RECYCLE_BUDGET_US) break;
+        }
+        taosWUnLockLatch(&pStream->lock);
+      }
+    }
+  }
+
+  // Self re-arm before LEAVE: the timer protocol requires STREAM_TMR_CB_LEAVE
+  // to be the last statement. streamTmrStart refuses after cleanup was signalled.
+  streamTmrStart(stRunnerRecycleIdleExecTmr, STREAM_RUNNER_EXEC_RECYCLE_INTERVAL_MS, NULL, gStreamMgmt.timer,
+                 &gRunnerExecRecycleTmr, "runner-exec-recycle");
+  STREAM_TMR_CB_LEAVE();
+}
+
+static void stRunnerRecycleIdleExecTmrInit(void) {
+  streamTmrStart(stRunnerRecycleIdleExecTmr, STREAM_RUNNER_EXEC_RECYCLE_INTERVAL_MS, NULL, gStreamMgmt.timer,
+                 &gRunnerExecRecycleTmr, "runner-exec-recycle");
 }
 
 static int32_t stRunnerCreateGroupedContinuation(SStreamRunnerTaskExecution* pExec) {
@@ -701,6 +949,10 @@ int32_t stRunnerTaskDeploy(SStreamRunnerTask* pTask, SStreamRunnerDeployMsg* pMs
   }
 
   pTask->task.status = STREAM_STATUS_INIT;
+  int32_t tmrCode = taosThreadOnce(&gRunnerExecRecycleTmrOnce, stRunnerRecycleIdleExecTmrInit);
+  if (tmrCode != TSDB_CODE_SUCCESS) {
+    ST_TASK_WLOG("failed to start the idle executor recycler, code:%d", tmrCode);
+  }
   return 0;
 }
 
@@ -714,6 +966,16 @@ int32_t stRunnerTaskUndeployImpl(SStreamRunnerTask** ppTask, const SStreamUndepl
       return code;
     }
   }
+
+  int32_t code = smCloseTaskNotifyPersist(&pTask->task, pMsg->doCleanup);
+  if (code != TSDB_CODE_SUCCESS) {
+    ST_TASK_ELOG("failed to close notify persistence before runner task undeploy, error:%s", tstrerror(code));
+    if (pMgr->stateLockInited) {
+      TAOS_UNUSED(taosThreadMutexUnlock(&pMgr->stateLock));
+    }
+    return code;
+  }
+
   tdListFreeP(pMgr->pRunningExecs, stRunnerDestroyTaskExecution);
   tdListFreeP(pMgr->pFreeExecs, stRunnerDestroyTaskExecution);
   if (pMgr->stateLockInited) {
@@ -721,7 +983,10 @@ int32_t stRunnerTaskUndeployImpl(SStreamRunnerTask** ppTask, const SStreamUndepl
     TAOS_UNUSED(taosThreadMutexDestroy(&pMgr->stateLock));
     pMgr->stateLockInited = false;
   }
-  TAOS_UNUSED(taosThreadMutexDestroy(&pMgr->lock));
+  if (pMgr->lockInited) {
+    TAOS_UNUSED(taosThreadMutexDestroy(&pMgr->lock));
+    pMgr->lockInited = false;
+  }
   NODES_DESTORY_NODE(pTask->pSubTableExpr);
   NODES_DESTORY_LIST(pTask->output.pTagValExprs);
   taosArrayDestroy(pTask->output.outCols);
@@ -800,9 +1065,18 @@ static bool stRunnerTaskWaitQuit(SStreamRunnerTask* pTask) { return taosHasRWWFl
 
 static int32_t stRunnerResetTaskExec(SStreamRunnerTask* pTask, SStreamRunnerTaskExecution* pExec, bool ignoreTbName) {
   int32_t code = 0;
+  bool measure = pTask != NULL && BIT_FLAG_TEST_MASK(pTask->addOptions, STREAM_OPTION_TIME_ALIGN) &&
+                 atomic_load_8((int8_t volatile*)&tsStreamPerfLogEnabled) != 0;
+  int64_t startMonoUs = measure ? streamTaskGetMonotonicUs() : 0;
   if (!ignoreTbName) pExec->tbname[0] = '\0';
   ST_TASK_DLOG("streamResetTaskExec:%p, execId:%d exec finished, ignoreTbName:%d tbname: %s", pExec, pExec->runtimeInfo.execId, ignoreTbName, pExec->tbname);
   code = streamClearStatesForOperators(pExec->pExecutor);
+  if (code != TSDB_CODE_SUCCESS) pExec->resetFailed = true;
+  int64_t endMonoUs = measure ? streamTaskGetMonotonicUs() : 0;
+  if (measure && endMonoUs >= startMonoUs) {
+    stRunnerTimeAlignStatAdd(&pExec->runtimeInfo.timeAlignStats.resetDurationUs,
+                             (uint64_t)(endMonoUs - startMonoUs));
+  }
   return code;
 }
 
@@ -927,12 +1201,25 @@ static int32_t stRunnerGetNotifyTbName(SStreamRunnerTask* pTask, SStreamRunnerTa
                                        const char** ppTbName) {
   if (pExec->tbname[0] == '\0') {
     if (pTask->notification.calcNotifyOnly && pTask->pSubTableExpr == NULL) {
-      const char* pStreamName = pTask->streamName;
-      const char* pos = strstr(pStreamName, TS_PATH_DELIMITER);
-      *ppTbName = pos ? pos + 1 : pStreamName;
+      *ppTbName = NULL;
       return TSDB_CODE_SUCCESS;
     } else {
-      int32_t code = streamCalcOutputTbName(pTask->pSubTableExpr, pExec->tbname, &pExec->runtimeInfo.funcInfo);
+      int32_t code = TSDB_CODE_SUCCESS;
+      if (pTask->output.outTblType != TSDB_NORMAL_TABLE) {
+        // An empty window no longer enters the sink, so it cannot repopulate
+        // pExec->tbname from the stream-insert cache. Recover the already
+        // created output subtable name for this stream group before falling
+        // back to evaluating the OUTPUT_SUBTABLE expression.
+        code = streamGetInsertTableName(pTask->task.streamId, pExec->runtimeInfo.funcInfo.groupId,
+                                        pTask->output.outTblType, pExec->tbname, sizeof(pExec->tbname));
+        if (code == TSDB_CODE_SUCCESS) {
+          ST_TASK_ILOG("%s table name is blank, recovered %s from stream insert cache.", __FUNCTION__,
+                       pExec->tbname);
+          *ppTbName = pExec->tbname;
+          return TSDB_CODE_SUCCESS;
+        }
+      }
+      code = streamCalcOutputTbName(pTask->pSubTableExpr, pExec->tbname, &pExec->runtimeInfo.funcInfo);
       if (code != 0) {
         ST_TASK_ELOG("%s failed to calc output tbname for notification: %s", __FUNCTION__, tstrerror(code));
         return code;
@@ -954,6 +1241,13 @@ static void stRunnerRecordFailure(SStreamRunnerTask* pTask, EStreamRunnerFailure
 
 static void stRunnerRecordOutput(SStreamRunnerTask* pTask, uint64_t rows, uint64_t blocks) {
   stTaskStatsRecordRunnerOutput(pTask->pStats, rows, blocks, streamTaskGetMonotonicUs(), taosGetTimestampMs());
+}
+
+void streamRecordNotifyRunnerOutput(void* pParam, uint64_t rows) {
+  SStreamRunnerTask* pTask = pParam;
+  if (pTask->notification.calcNotifyOnly && rows > 0) {
+    stRunnerRecordOutput(pTask, rows, 1);
+  }
 }
 
 static void stRunnerRecordReadyWindow(SStreamRunnerTask* pTask, int64_t requestStartMonoUs, bool hasResult) {
@@ -1013,6 +1307,8 @@ static int32_t stRunnerOutputBlock(SStreamRunnerTask* pTask, SStreamRunnerTaskEx
   }
   *insert =
       (SStreamDataInserterInfo){.tbName = pExec->tbname,
+                                .triggerPrecision = pExec->runtimeInfo.funcInfo.precision + 1,
+                                .affectedRows = -1,
                                 .resultAdmission = pExec->resultAdmission.roundId ? &pExec->resultAdmission : NULL,
                                 .resultWait = state ? state->wait : NULL,
                                 .streamId = pTask->task.streamId,
@@ -1028,7 +1324,9 @@ static int32_t stRunnerOutputBlock(SStreamRunnerTask* pTask, SStreamRunnerTaskEx
   }
 put: {
   SInputData input = {.pData = pBlock, .pStreamDataInserterInfo = insert, .pTask = pTask};
+  int64_t sinkStartMonoUs = stRunnerTimeAlignSinkNotifyStart(pTask);
   code = dsPutDataBlock(pExec->pSinkHandle, &input, &cont);
+  stRunnerRecordTimeAlignSinkNotify(pExec, sinkStartMonoUs);
   if (state && code == TSDB_CODE_ACTION_IN_PROGRESS) return code;
   if (!(state ? state->retryCreate : retryCreate) && !*createTb && code == TSDB_CODE_STREAM_INSERT_TBINFO_NOT_FOUND &&
       pTask->output.outTblType == TSDB_NORMAL_TABLE) {
@@ -1043,7 +1341,8 @@ put: {
   printDataBlock(pBlock, "output block to sink", "runner", pTask->task.streamId, pTask->task.charsetCxt);
   if (code == TSDB_CODE_SUCCESS) {
     *createTb = false;
-    if (pBlock && pBlock->info.rows > 0) stRunnerRecordOutput(pTask, pBlock->info.rows, 1);
+    int64_t rows = insert->affectedRows >= 0 ? insert->affectedRows : (pBlock ? pBlock->info.rows : 0);
+    if (rows > 0) stRunnerRecordOutput(pTask, rows, 1);
   } else {
     stRunnerRecordFailure(pTask, STREAM_RUNNER_FAILURE_SINK, pFailureClassified);
   }
@@ -1055,8 +1354,37 @@ done:
   return code;
 }
 
+static bool stRunnerEmptyOutputNeedsRoundValidation(const SStreamRunnerTask* pTask,
+                                                    const SStreamRunnerTaskExecution* pExec) {
+  if (pExec->resultAdmission.roundId == 0 || pTask->notification.pNotifyAddrUrls == NULL ||
+      pTask->notification.pNotifyAddrUrls->size == 0) {
+    return false;
+  }
+  const SArray* pParams = pExec->runtimeInfo.funcInfo.pStreamPesudoFuncVals;
+  int32_t       nParams = pParams != NULL ? (int32_t)taosArrayGetSize(pParams) : 0;
+  if (nParams <= 0) {
+    return false;
+  }
+  if (!pExec->runtimeInfo.funcInfo.withExternalWindow) {
+    int32_t idx = pExec->runtimeInfo.funcInfo.curOutIdx;
+    if (idx < 0 || idx >= nParams) {
+      return false;
+    }
+    const SSTriggerCalcParam* pParam = taosArrayGet(pParams, idx);
+    return pParam != NULL && pParam->notifyType != STRIGGER_EVENT_WINDOW_NONE;
+  }
+  for (int32_t i = 0; i < nParams; ++i) {
+    const SSTriggerCalcParam* pParam = taosArrayGet(pParams, i);
+    if (pParam != NULL && pParam->notifyType != STRIGGER_EVENT_WINDOW_NONE) {
+      return true;
+    }
+  }
+  return false;
+}
+
 static int32_t stRunnerMergeOutputBlock(SStreamRunnerTask* pTask, SStreamRunnerTaskExecution* pExec,
-                                        SSDataBlock* pBlock, bool finished, bool* createTb, bool* pFailureClassified) {
+                                        SSDataBlock* pBlock, bool finished, bool* createTb, bool* pFailureClassified,
+                                        bool* inputWritten) {
   int32_t code = 0, lino = 0;
   const bool                lowLatencyCalc = pTask->lowLatencyCalc || (tsStreamBatchRequestWaitMs < 1000);
   SSDataBlock* pOutput = pExec->pOutBlock;
@@ -1088,9 +1416,13 @@ static int32_t stRunnerMergeOutputBlock(SStreamRunnerTask* pTask, SStreamRunnerT
       state->mergeBlock = pOutput;
     }
   writeEmpty:
-    code = stRunnerOutputBlock(pTask, pExec, NULL, createTb, pFailureClassified);
-    if (state && code == TSDB_CODE_ACTION_IN_PROGRESS) return code;
-    TAOS_CHECK_EXIT(code);
+    // A TIME_ALIGN sink submit also validates the calculation round. Keep it
+    // when the empty window still needs to emit a notification.
+    if ((createTb && *createTb) || stRunnerEmptyOutputNeedsRoundValidation(pTask, pExec)) {
+      code = stRunnerOutputBlock(pTask, pExec, NULL, createTb, pFailureClassified);
+      if (state && code == TSDB_CODE_ACTION_IN_PROGRESS) return code;
+      TAOS_CHECK_EXIT(code);
+    }
   }
 
   if (pOutput && pOutput->info.rows > 0) {
@@ -1104,7 +1436,12 @@ static int32_t stRunnerMergeOutputBlock(SStreamRunnerTask* pTask, SStreamRunnerT
       code = stRunnerOutputBlock(pTask, pExec, pOutput, createTb, pFailureClassified);
       if (state && code == TSDB_CODE_ACTION_IN_PROGRESS) return code;
       TAOS_CHECK_EXIT(code);
-      blockDataCleanup(pOutput);
+      if (inputWritten != NULL && pOutput == pBlock) {
+        *inputWritten = true;
+        ST_TASK_DLOG("preserving written result block for notification, rows:%" PRId64, pBlock->info.rows);
+      } else {
+        blockDataCleanup(pOutput);
+      }
     }
   }
 
@@ -1118,12 +1455,28 @@ _exit:
   return code;
 }
 
+// A task produces notifications for its configured WebSocket URLs, its persistence target, or both.
+// A persist-only stream has no URL yet must still run the notification pipeline so its events reach
+// the sink, hence the persistence check alongside the URL check.
+static bool stRunnerHasNotifySink(const SStreamRunnerTask* pTask) {
+  return (pTask->notification.pNotifyAddrUrls != NULL && pTask->notification.pNotifyAddrUrls->size > 0) ||
+         pTask->task.persistNotify != NULL;
+}
+
+static bool stRunnerPersistsNoticesOnly(const SStreamRunnerTask* pTask) {
+  return pTask->task.persistNotify != NULL && !streamHasNotifyDestination(pTask->notification.pNotifyAddrUrls);
+}
+
+static int32_t streamDoNotification(SStreamRunnerTask* pTask, SStreamRunnerTaskExecution* pExec, int32_t startWinIdx,
+                                    int32_t endWinIdx, const char* tbname, uint64_t notifyRows,
+                                    bool* pFailureClassified);
+
 static int32_t streamPrepareNotification(SStreamRunnerTask* pTask, SStreamRunnerTaskExecution* pExec,
                                          const SSDataBlock* pBlock, const int32_t curWinIdx, const int32_t startRow,
                                          const int32_t endRow, uint64_t* pNotifyRows, bool* pFailureClassified) {
   int32_t code = 0;
   bool    empty = (!pBlock || pBlock->info.rows <= 0);
-  if (pTask->notification.pNotifyAddrUrls == NULL || pTask->notification.pNotifyAddrUrls->size == 0) {
+  if (!stRunnerHasNotifySink(pTask)) {
     return code;
   }
   char* pContent = NULL;
@@ -1131,7 +1484,7 @@ static int32_t streamPrepareNotification(SStreamRunnerTask* pTask, SStreamRunner
   code = streamBuildBlockResultNotifyContent(pTask, pBlock, &pContent, pTask->output.outCols, startRow, endRow,
                                              &hasNotifyRows);
   if (code == 0 && hasNotifyRows) {
-    ST_TASK_DLOG("prepare notify:%s", pContent);
+    ST_TASK_DLOG("prepare notification, bytes:%zu", strlen(pContent));
     SSTriggerCalcParam* pTriggerCalcParams = taosArrayGet(pExec->runtimeInfo.funcInfo.pStreamPesudoFuncVals, curWinIdx);
     if (pTriggerCalcParams == NULL) {
       ST_TASK_ELOG("%s failed to get trigger calc params for win index:%d, size:%d", __FUNCTION__, curWinIdx,
@@ -1141,8 +1494,12 @@ static int32_t streamPrepareNotification(SStreamRunnerTask* pTask, SStreamRunner
       goto _exit;
     }
     pTriggerCalcParams->resultNotifyContent = pContent;
+    pTriggerCalcParams->notifyResultRows = stRunnerCountNotificationRows(pTask, pBlock, startRow, endRow);
+    if (stRunnerPersistsNoticesOnly(pTask)) {
+      return streamDoNotification(pTask, pExec, curWinIdx, curWinIdx + 1, pExec->tbname, 0, pFailureClassified);
+    }
     if (pNotifyRows != NULL) {
-      uint64_t rows = stRunnerCountNotificationRows(pTask, pBlock, startRow, endRow);
+      uint64_t rows = pTriggerCalcParams->notifyResultRows;
       *pNotifyRows = UINT64_MAX - *pNotifyRows < rows ? UINT64_MAX : *pNotifyRows + rows;
     }
   } else if (code == 0) {
@@ -1154,7 +1511,7 @@ _exit:
     stRunnerRecordFailure(pTask, STREAM_RUNNER_FAILURE_NOTIFY, pClassified);
     ST_TASK_ELOG("failed to prepare notification for task:%" PRIx64 ", code:%s", pTask->task.streamId, tstrerror(code));
     if (pContent) taosMemoryFreeClear(pContent);
-    if ((pTask->addOptions & NOTIFY_ON_FAILURE_PAUSE) ==  0) {
+    if (code == TSDB_CODE_STREAM_INVALID_NOTIFY || (pTask->addOptions & NOTIFY_ON_FAILURE_PAUSE) == 0) {
       code = TSDB_CODE_SUCCESS;
     }
   }
@@ -1168,6 +1525,7 @@ static void clearNotifyParamHeapFields(SSTriggerCalcParam* pParam) {
   taosMemoryFreeClear(pParam->eventConditionPath);
   taosMemoryFreeClear(pParam->extraNotifyContent);
   taosMemoryFreeClear(pParam->resultNotifyContent);
+  pParam->notifyResultRows = 0;
 }
 
 static void clearNotifyContent(SStreamRunnerTaskExecution* pExec, int32_t startWinIdx, int32_t endWinIdx) {
@@ -1244,7 +1602,8 @@ static int32_t streamDoNotificationCurrentWins(SStreamRunnerTask* pTask, SStream
   char*               pTriggerIdStorage = NULL;
   const char**        pTriggerIds = NULL;
   const bool          nested = BIT_FLAG_TEST_MASK(pTask->addOptions, STREAM_OPTION_NESTED_WINDOW_PLAN);
-  if (pTask->notification.pNotifyAddrUrls == NULL || pTask->notification.pNotifyAddrUrls->size == 0) {
+  const bool          persistOnly = stRunnerPersistsNoticesOnly(pTask);
+  if (!stRunnerHasNotifySink(pTask)) {
     return TSDB_CODE_SUCCESS;
   }
 
@@ -1288,25 +1647,30 @@ static int32_t streamDoNotificationCurrentWins(SStreamRunnerTask* pTask, SStream
     }
     if (nested && stRunnerNotifyUsesNestedLeafId(pTriggerCalcParams->notifyType)) {
       char* pTriggerId = pTriggerIdStorage + (size_t)nParam * STREAM_NESTED_TRIGGER_ID_LEN;
-      TAOS_CHECK_EXIT(stRunnerBuildResultTriggerId(pTask, pExec, i, pTriggerId));
-      pTriggerIds[nParam] = pTriggerId;
+      int32_t idCode = stRunnerBuildResultTriggerId(pTask, pExec, i, pTriggerId);
+      if (!persistOnly) TAOS_CHECK_EXIT(idCode);
+      if (idCode == TSDB_CODE_SUCCESS) pTriggerIds[nParam] = pTriggerId;
     }
     params[nParam] = *pTriggerCalcParams;
     ++nParam;
   }
 
   if (nested) {
-    attempted = nParam > 0;
-    code = streamSendNestedResultNotifyContent(&pTask->task, pTask->streamName, tbname, triggerTableName,
+    int64_t notifyStartMonoUs = stRunnerTimeAlignSinkNotifyStart(pTask);
+    code = streamSendNestedResultNotifyInRound(&pTask->task, &pExec->pNotifyRound, pTask->streamName, tbname,
+                                               triggerTableName,
                                                pExec->runtimeInfo.funcInfo.triggerType,
                                                pExec->runtimeInfo.funcInfo.groupId, pTask->notification.pNotifyAddrUrls,
-                                               pTask->addOptions, params, pTriggerIds, nParam);
-    accepted = attempted && code == TSDB_CODE_SUCCESS;
+                                               pTask->addOptions, params, pTriggerIds, nParam, &attempted, &accepted);
+    stRunnerRecordTimeAlignSinkNotify(pExec, notifyStartMonoUs);
   } else {
-    code = streamSendNotifyContentWithResult(
-        &pTask->task, pTask->streamName, tbname, triggerTableName, pExec->runtimeInfo.funcInfo.triggerType,
+    int64_t notifyStartMonoUs = stRunnerTimeAlignSinkNotifyStart(pTask);
+    code = streamSendNotifyContentInRound(
+        &pTask->task, &pExec->pNotifyRound, pTask->streamName, tbname, triggerTableName,
+        pExec->runtimeInfo.funcInfo.triggerType,
         pExec->runtimeInfo.funcInfo.groupId, pExec->runtimeInfo.funcInfo.precision, pTask->notification.pNotifyAddrUrls,
         pTask->addOptions, params, nParam, &attempted, &accepted);
+    stRunnerRecordTimeAlignSinkNotify(pExec, notifyStartMonoUs);
   }
   TAOS_CHECK_EXIT(code);
 
@@ -1323,11 +1687,12 @@ _exit:
     }
   } else {
     ST_TASK_DLOG("send notification for task:%" PRIx64 ", win count:%d", pTask->task.streamId, nParam);
-    if (pTask->notification.calcNotifyOnly && accepted && notifyRows > 0) {
+    if (pTask->notification.calcNotifyOnly && pTask->task.persistNotify == NULL &&
+        accepted && notifyRows > 0) {
       stRunnerRecordOutput(pTask, notifyRows, 1);
     }
   }
-  if (!nested && (pTask->addOptions & NOTIFY_ON_FAILURE_PAUSE) == 0) {
+  if (persistOnly || (!nested && (pTask->addOptions & NOTIFY_ON_FAILURE_PAUSE) == 0)) {
     code = TSDB_CODE_SUCCESS;  // if notify error handle is 0, then ignore the error
   }
   clearNotifyContent(pExec, 0, winSize);
@@ -1349,7 +1714,8 @@ static int32_t streamDoNotification(SStreamRunnerTask* pTask, SStreamRunnerTaskE
   char*               pTriggerIdStorage = NULL;
   const char**        pTriggerIds = NULL;
   const bool          nested = BIT_FLAG_TEST_MASK(pTask->addOptions, STREAM_OPTION_NESTED_WINDOW_PLAN);
-  if (pTask->notification.pNotifyAddrUrls == NULL || pTask->notification.pNotifyAddrUrls->size == 0) {
+  const bool          persistOnly = stRunnerPersistsNoticesOnly(pTask);
+  if (!stRunnerHasNotifySink(pTask)) {
     return TSDB_CODE_SUCCESS;
   }
 
@@ -1394,25 +1760,30 @@ static int32_t streamDoNotification(SStreamRunnerTask* pTask, SStreamRunnerTaskE
     }
     if (nested && stRunnerNotifyUsesNestedLeafId(pTriggerCalcParams->notifyType)) {
       char* pTriggerId = pTriggerIdStorage + (size_t)nParam * STREAM_NESTED_TRIGGER_ID_LEN;
-      TAOS_CHECK_EXIT(stRunnerBuildResultTriggerId(pTask, pExec, i, pTriggerId));
-      pTriggerIds[nParam] = pTriggerId;
+      int32_t idCode = stRunnerBuildResultTriggerId(pTask, pExec, i, pTriggerId);
+      if (!persistOnly) TAOS_CHECK_EXIT(idCode);
+      if (idCode == TSDB_CODE_SUCCESS) pTriggerIds[nParam] = pTriggerId;
     }
     params[nParam] = *pTriggerCalcParams;
     ++nParam;
   }
 
   if (nested) {
-    attempted = nParam > 0;
-    code = streamSendNestedResultNotifyContent(&pTask->task, pTask->streamName, tbname, triggerTableName,
+    int64_t notifyStartMonoUs = stRunnerTimeAlignSinkNotifyStart(pTask);
+    code = streamSendNestedResultNotifyInRound(&pTask->task, &pExec->pNotifyRound, pTask->streamName, tbname,
+                                               triggerTableName,
                                                pExec->runtimeInfo.funcInfo.triggerType,
                                                pExec->runtimeInfo.funcInfo.groupId, pTask->notification.pNotifyAddrUrls,
-                                               pTask->addOptions, params, pTriggerIds, nParam);
-    accepted = attempted && code == TSDB_CODE_SUCCESS;
+                                               pTask->addOptions, params, pTriggerIds, nParam, &attempted, &accepted);
+    stRunnerRecordTimeAlignSinkNotify(pExec, notifyStartMonoUs);
   } else {
-    code = streamSendNotifyContentWithResult(
-        &pTask->task, pTask->streamName, tbname, triggerTableName, pExec->runtimeInfo.funcInfo.triggerType,
+    int64_t notifyStartMonoUs = stRunnerTimeAlignSinkNotifyStart(pTask);
+    code = streamSendNotifyContentInRound(
+        &pTask->task, &pExec->pNotifyRound, pTask->streamName, tbname, triggerTableName,
+        pExec->runtimeInfo.funcInfo.triggerType,
         pExec->runtimeInfo.funcInfo.groupId, pExec->runtimeInfo.funcInfo.precision, pTask->notification.pNotifyAddrUrls,
         pTask->addOptions, params, nParam, &attempted, &accepted);
+    stRunnerRecordTimeAlignSinkNotify(pExec, notifyStartMonoUs);
   }
 
 _exit:
@@ -1427,11 +1798,12 @@ _exit:
     }
   } else {
     ST_TASK_DLOG("send notification for task:%" PRIx64 ", win count:%d", pTask->task.streamId, nParam);
-    if (pTask->notification.calcNotifyOnly && accepted && notifyRows > 0) {
+    if (pTask->notification.calcNotifyOnly && pTask->task.persistNotify == NULL &&
+        accepted && notifyRows > 0) {
       stRunnerRecordOutput(pTask, notifyRows, 1);
     }
   }
-  if (!nested && (pTask->addOptions & NOTIFY_ON_FAILURE_PAUSE) == 0) {
+  if (persistOnly || (!nested && (pTask->addOptions & NOTIFY_ON_FAILURE_PAUSE) == 0)) {
     code = TSDB_CODE_SUCCESS;  // if notify error handle is 0, then ignore the error
   }
   clearNotifyContent(pExec, startWinIdx, endWinIdx);
@@ -1446,6 +1818,7 @@ static int32_t streamDoNotification1For1(SStreamRunnerTask* pTask, SStreamRunner
   int32_t    code = 0;
   int32_t    lino = 0;
   const bool nested = BIT_FLAG_TEST_MASK(pTask->addOptions, STREAM_OPTION_NESTED_WINDOW_PLAN);
+  const bool persistOnly = stRunnerPersistsNoticesOnly(pTask);
 
   char triggerTableName[TSDB_TABLE_NAME_LEN] = {0};
   TAOS_CHECK_GOTO(streamGetNotifyTriggerTableName(true, pExec->runtimeInfo.funcInfo.pStreamPartColVals,
@@ -1463,7 +1836,7 @@ static int32_t streamDoNotification1For1(SStreamRunnerTask* pTask, SStreamRunner
   code = streamBuildBlockResultNotifyContent(pTask, pBlock, &pContent, pTask->output.outCols, 0,
                                              empty ? 0 : pBlock->info.rows - 1, &hasNotifyRows);
   if (code == 0 && hasNotifyRows) {
-    ST_TASK_DLOG("start to send notify:%s", pContent);
+    ST_TASK_DLOG("start to send notification, bytes:%zu", strlen(pContent));
     int32_t             index = pExec->runtimeInfo.funcInfo.curOutIdx;
     SSTriggerCalcParam* pTriggerCalcParams = taosArrayGet(pExec->runtimeInfo.funcInfo.pStreamPesudoFuncVals, index);
     if (pTriggerCalcParams == NULL) {
@@ -1476,26 +1849,32 @@ static int32_t streamDoNotification1For1(SStreamRunnerTask* pTask, SStreamRunner
     }
     pTriggerCalcParams->resultNotifyContent = pContent;
 
+    pTriggerCalcParams->notifyResultRows =
+        stRunnerCountNotificationRows(pTask, pBlock, 0, empty ? 0 : pBlock->info.rows - 1);
     if (nested) {
       char        triggerId[STREAM_NESTED_TRIGGER_ID_LEN] = {0};
       const char* pTriggerIds[1] = {NULL};
       if (stRunnerNotifyUsesNestedLeafId(pTriggerCalcParams->notifyType)) {
         code = stRunnerBuildResultTriggerId(pTask, pExec, index, triggerId);
-        pTriggerIds[0] = triggerId;
+        if (code == TSDB_CODE_SUCCESS) pTriggerIds[0] = triggerId;
       }
-      if (code == TSDB_CODE_SUCCESS) {
-        attempted = pTriggerCalcParams->notifyType != STRIGGER_EVENT_WINDOW_NONE;
-        code = streamSendNestedResultNotifyContent(
-            &pTask->task, pTask->streamName, tbname, triggerTableName, pExec->runtimeInfo.funcInfo.triggerType,
+      if (code == TSDB_CODE_SUCCESS || persistOnly) {
+        int64_t notifyStartMonoUs = stRunnerTimeAlignSinkNotifyStart(pTask);
+        code = streamSendNestedResultNotifyInRound(
+            &pTask->task, &pExec->pNotifyRound, pTask->streamName, tbname, triggerTableName,
+            pExec->runtimeInfo.funcInfo.triggerType,
             pExec->runtimeInfo.funcInfo.groupId, pTask->notification.pNotifyAddrUrls, pTask->addOptions,
-            pTriggerCalcParams, pTriggerIds, 1);
-        accepted = attempted && code == TSDB_CODE_SUCCESS;
+            pTriggerCalcParams, pTriggerIds, 1, &attempted, &accepted);
+        stRunnerRecordTimeAlignSinkNotify(pExec, notifyStartMonoUs);
       }
     } else {
-      code = streamSendNotifyContentWithResult(
-          &pTask->task, pTask->streamName, tbname, triggerTableName, pExec->runtimeInfo.funcInfo.triggerType,
+      int64_t notifyStartMonoUs = stRunnerTimeAlignSinkNotifyStart(pTask);
+      code = streamSendNotifyContentInRound(
+          &pTask->task, &pExec->pNotifyRound, pTask->streamName, tbname, triggerTableName,
+          pExec->runtimeInfo.funcInfo.triggerType,
           pExec->runtimeInfo.funcInfo.groupId, pExec->runtimeInfo.funcInfo.precision,
           pTask->notification.pNotifyAddrUrls, pTask->addOptions, pTriggerCalcParams, 1, &attempted, &accepted);
+      stRunnerRecordTimeAlignSinkNotify(pExec, notifyStartMonoUs);
     }
     clearNotifyParamHeapFields(pTriggerCalcParams);
   } else if (code == 0) {
@@ -1511,20 +1890,22 @@ _exit:
     } else {
       ST_TASK_ELOG("notification delivery failed for task:%" PRIx64, pTask->task.streamId);
     }
-  } else if (pTask->notification.calcNotifyOnly && accepted && hasNotifyRows) {
+  } else if (pTask->notification.calcNotifyOnly && pTask->task.persistNotify == NULL && accepted && hasNotifyRows) {
     uint64_t rows = stRunnerCountNotificationRows(pTask, pBlock, 0, empty ? 0 : (int32_t)pBlock->info.rows - 1);
     if (rows > 0) {
       stRunnerRecordOutput(pTask, rows, 1);
     }
   }
-  return code;
+  return persistOnly || code == TSDB_CODE_STREAM_INVALID_NOTIFY ? TSDB_CODE_SUCCESS : code;
 }
 
 static int32_t stRunnerHandleSingleWinResultBlock(SStreamRunnerTask* pTask, SStreamRunnerTaskExecution* pExec,
                                                   SSDataBlock* pBlock, bool* pCreateTb, bool* pFailureClassified) {
-  int32_t code = stRunnerMergeOutputBlock(pTask, pExec, pBlock, false, pCreateTb, pFailureClassified);
-  if (code == TSDB_CODE_SUCCESS && pTask->notification.pNotifyAddrUrls &&
-      pTask->notification.pNotifyAddrUrls->size > 0) {
+  bool hasNotifySink = stRunnerHasNotifySink(pTask);
+  bool inputWritten = false;
+  int32_t code = stRunnerMergeOutputBlock(pTask, pExec, pBlock, false, pCreateTb, pFailureClassified,
+                                          hasNotifySink ? &inputWritten : NULL);
+  if (code == TSDB_CODE_SUCCESS && hasNotifySink) {
     code = streamDoNotification1For1(pTask, pExec, pBlock, pExec->tbname, pFailureClassified);
     if (code != TSDB_CODE_SUCCESS) {
       ST_TASK_ELOG("failed to send notification for block, code:%s", tstrerror(code));
@@ -1534,6 +1915,7 @@ static int32_t stRunnerHandleSingleWinResultBlock(SStreamRunnerTask* pTask, SStr
       code = TSDB_CODE_SUCCESS;  // ignore the notify error
     }
   }
+  if (inputWritten) blockDataCleanup(pBlock);
   return code;
 }
 
@@ -1625,7 +2007,7 @@ static int32_t stRunnerMergeExternalWinOutput(SStreamRunnerTask* pTask, SStreamR
                                               SSDataBlock** ppForceOutBlock, bool finished, bool* createTable,
                                               bool* pFailureClassified) {
   if (finished || ((*ppForceOutBlock) && (*ppForceOutBlock)->info.rows > 0)) {
-    int32_t code = stRunnerMergeOutputBlock(pTask, pExec, *ppForceOutBlock, false, createTable, pFailureClassified);
+    int32_t code = stRunnerMergeOutputBlock(pTask, pExec, *ppForceOutBlock, false, createTable, pFailureClassified, NULL);
     if (code != TSDB_CODE_SUCCESS) {
       return code;
     }
@@ -1657,7 +2039,7 @@ static int32_t stRunnerTopTaskHandleExternalWinOutputBlock(SStreamRunnerTask* pT
   }
   if (*ppForceOutBlock) blockDataCleanup(*ppForceOutBlock);
 
-  if ((pTask->notification.pNotifyAddrUrls != NULL && pTask->notification.pNotifyAddrUrls->size > 0) ||
+  if (stRunnerHasNotifySink(pTask) ||
       (taosArrayGetSize(pExec->runtimeInfo.pForceOutputCols) > 0)) {
     if (pBlock == NULL || pBlock->info.rows == 0) {
       // no data in current block, force output all windows between last output window and current window
@@ -1675,14 +2057,16 @@ static int32_t stRunnerTopTaskHandleExternalWinOutputBlock(SStreamRunnerTask* pT
         if (!pExec->runtimeInfo.funcInfo.isMultiGroupCalc || *createTable ||
             (*ppForceOutBlock != NULL && (*ppForceOutBlock)->info.rows > 0)) {
         emptyOutput:
-          code = stRunnerMergeOutputBlock(pTask, pExec, *ppForceOutBlock, false, createTable, pFailureClassified);
+          code = stRunnerMergeOutputBlock(pTask, pExec, *ppForceOutBlock, false, createTable, pFailureClassified, NULL);
           if (state) state->externalStep = code == TSDB_CODE_ACTION_IN_PROGRESS ? 1 : 0;
           TAOS_CHECK_GOTO(code, &lino, _exit);
         }
-        endWinIdx = *pNextOutIdx;
-        TAOS_CHECK_GOTO(
-            streamDoNotification(pTask, pExec, startWinIdx, endWinIdx, pExec->tbname, notifyRows, pFailureClassified),
-            &lino, _exit);
+        if (!stRunnerPersistsNoticesOnly(pTask)) {
+          endWinIdx = *pNextOutIdx;
+          TAOS_CHECK_GOTO(
+              streamDoNotification(pTask, pExec, startWinIdx, endWinIdx, pExec->tbname, notifyRows, pFailureClassified),
+              &lino, _exit);
+        }
       }
       return TSDB_CODE_SUCCESS;
     }
@@ -1764,12 +2148,12 @@ static int32_t stRunnerTopTaskHandleExternalWinOutputBlock(SStreamRunnerTask* pT
 
   if (pBlock != NULL && (!pExec->runtimeInfo.funcInfo.isMultiGroupCalc || pBlock->info.rows > 0 || *createTable)) {
   dataOutput:
-    code = stRunnerMergeOutputBlock(pTask, pExec, pBlock, finished, createTable, pFailureClassified);
+    code = stRunnerMergeOutputBlock(pTask, pExec, pBlock, finished, createTable, pFailureClassified, NULL);
     if (state) state->externalStep = code == TSDB_CODE_ACTION_IN_PROGRESS ? 3 : 0;
     TAOS_CHECK_GOTO(code, &lino, _exit);
   }
   endWinIdx = *pNextOutIdx;
-  if (endWinIdx > startWinIdx) {
+  if (endWinIdx > startWinIdx && !stRunnerPersistsNoticesOnly(pTask)) {
     TAOS_CHECK_GOTO(
         streamDoNotification(pTask, pExec, startWinIdx, endWinIdx, pExec->tbname, notifyRows, pFailureClassified),
         &lino, _exit);
@@ -1837,8 +2221,17 @@ static int32_t stRunnerBuildTask(SStreamRunnerTask* pTask, SStreamRunnerTaskExec
     return code;
   }
 
-  double el = (taosGetTimestampMs() - st) / 1000.0;
-  ST_TASK_DLOG("expand stream task completed, elapsed time:%.2fsec", el);
+  int64_t elapsedMs = taosGetTimestampMs() - st;
+  double  el = elapsedMs / 1000.0;
+  if (pExec->everBuilt) {
+    // The slot was idle long enough for the recycler to destroy the executor; the plan and
+    // output parameters stayed on the task, so this rebuild is local (no mnode round-trip).
+    ST_TASK_ILOG("[runner exec]rebuilt recycled executor, execId:%d, elapsed:%" PRId64 "ms",
+                 pExec->runtimeInfo.execId, elapsedMs);
+  } else {
+    pExec->everBuilt = true;
+    ST_TASK_DLOG("expand stream task completed, elapsed time:%.2fsec", el);
+  }
 
   stRunnerInvalidateExecutorMemorySnapshot(pExec);
   return code;
@@ -2222,6 +2615,127 @@ _exit:
   return code;
 }
 
+static bool stRunnerVtableRetryRequest(const SStreamRunnerTask* pTask, const SSTriggerCalcRequest* pReq) {
+  return pTask != NULL && pReq != NULL && pReq->brandNew && pTask->topTask &&
+         pTask->notification.calcNotifyOnly && !pReq->isMultiGroupCalc;
+}
+
+static bool stRunnerVtableRetryActive(const SStreamRunnerTask* pTask, const SStreamRunnerTaskExecution* pExec,
+                                      const SSTriggerCalcRequest* pReq, int32_t winNum) {
+  return pExec != NULL && winNum > 1 && stRunnerVtableRetryRequest(pTask, pReq) &&
+         !pExec->runtimeInfo.funcInfo.withExternalWindow && qTaskMayNeedVtableRedeploy(pExec->pExecutor);
+}
+
+static bool stRunnerTimeAlignBatchParamEligible(const SSTriggerCalcParam* pParam) {
+  return pParam != NULL && pParam->wstart == pParam->wend && !pParam->hasPrevWindow &&
+         pParam->pExternalWindowData == NULL && pParam->stateEndKey == NULL;
+}
+
+static int64_t stRunnerTimeAlignBatchMaxGapTicks(int8_t precision) {
+  if (precision < TSDB_TIME_PRECISION_MILLI || precision > TSDB_TIME_PRECISION_NANO) return 1;
+  int64_t gap = convertTimePrecision(STREAM_TIME_ALIGN_BATCH_MAX_GAP_MS, TSDB_TIME_PRECISION_MILLI, precision);
+  return TMAX(1, gap);
+}
+
+enum { STREAM_TIME_ALIGN_BATCH_SPARSE_GAP_RATIO = 4 };
+
+static int32_t stRunnerSelectTimeAlignBatchEnd(const SStreamRunnerTask* pTask, const SSTriggerCalcRequest* pReq,
+                                               SStreamRunnerTaskExecution* pExec, int32_t startWinIdx,
+                                               int32_t winNum, bool carryBlocked) {
+  if (carryBlocked) return 0;
+  if (pTask == NULL || !BIT_FLAG_TEST_MASK(pTask->addOptions, STREAM_OPTION_TIME_ALIGN)) return 0;
+  if (pExec != NULL && atomic_load_8((int8_t volatile*)&tsStreamTimeAlignBatchExec) == 0) {
+    stRunnerTimeAlignStatAdd(&pExec->runtimeInfo.timeAlignStats.batchFallbackDisabled, 1);
+    return 0;
+  }
+  if (pTask == NULL || pReq == NULL || pExec == NULL ||
+      !pTask->topTask || pTask->notification.calcNotifyOnly || pReq->isMultiGroupCalc ||
+      BIT_FLAG_TEST_MASK(pTask->addOptions, STREAM_OPTION_NESTED_WINDOW_PLAN) ||
+      pReq->triggerType != STREAM_TRIGGER_COUNT || pReq->countWindowSize != 1 || !pReq->stbPartByTbname ||
+      pReq->manualAttempt.chainId != 0 ||
+      pReq->pContextPolicy != NULL || pReq->pAncestorContext != NULL ||
+      (pReq->sessionId != STREAM_TRIGGER_REALTIME_SESSIONID && pReq->sessionId != STREAM_TRIGGER_HISTORY_SESSIONID) ||
+      pExec->pExecutor == NULL || pExec->runtimeInfo.funcInfo.withExternalWindow ||
+      pExec->runtimeInfo.funcInfo.pStreamPesudoFuncVals == NULL || startWinIdx < 0 || startWinIdx >= winNum) {
+    if (pExec != NULL) stRunnerTimeAlignStatAdd(&pExec->runtimeInfo.timeAlignStats.batchFallbackRequest, 1);
+    return 0;
+  }
+  if (!qStreamTimeAlignBatchSupported(pExec->pExecutor)) {
+    stRunnerTimeAlignStatAdd(&pExec->runtimeInfo.timeAlignStats.batchFallbackPlan, 1);
+    return 0;
+  }
+
+  const SArray* pParams = pExec->runtimeInfo.funcInfo.pStreamPesudoFuncVals;
+  const SSTriggerCalcParam* pFirst = taosArrayGet(pParams, startWinIdx);
+  const SSTriggerCalcParam* pDensityFirst = taosArrayGet(pParams, 0);
+  if (!stRunnerTimeAlignBatchParamEligible(pFirst)) {
+    stRunnerTimeAlignStatAdd(&pExec->runtimeInfo.timeAlignStats.batchFallbackParam, 1);
+    return 0;
+  }
+
+  // The Trigger already bounds this wire request. A second Runner-local limit
+  // would split a monotonic sequence into fresh Reader/seed scans even though
+  // input remains streamed and carry has its own memory budget.
+  int32_t end = startWinIdx;
+  int64_t maxGap = stRunnerTimeAlignBatchMaxGapTicks(pExec->runtimeInfo.funcInfo.precision);
+  while (end < winNum) {
+    const SSTriggerCalcParam* pParam = taosArrayGet(pParams, end);
+    if (!stRunnerTimeAlignBatchParamEligible(pParam)) break;
+    if (end > startWinIdx) {
+      const SSTriggerCalcParam* pPrev = taosArrayGet(pParams, end - 1);
+      if (pPrev == NULL || pParam->wstart <= pPrev->wstart) {
+        if (end - startWinIdx >= 2) {
+          stRunnerTimeAlignStatAdd(&pExec->runtimeInfo.timeAlignStats.batchFallbackParam, 1);
+        }
+        break;
+      }
+      uint64_t gap = (uint64_t)pParam->wstart - (uint64_t)pPrev->wstart;
+      if (gap > (uint64_t)maxGap) {
+        // Without source-density statistics, bound each sparse gap as a
+        // conservative proxy for the cost of merging and aligning unused rows.
+        stRunnerTimeAlignStatAdd(&pExec->runtimeInfo.timeAlignStats.batchFallbackSpan, 1);
+        break;
+      }
+      uint64_t span = (uint64_t)pParam->wstart - (uint64_t)pFirst->wstart;
+      if (span > INT64_MAX) {
+        // The synthetic envelope stores this span in a signed wduration.
+        stRunnerTimeAlignStatAdd(&pExec->runtimeInfo.timeAlignStats.batchFallbackSpan, 1);
+        break;
+      }
+      bool densityActive = span > (uint64_t)maxGap;
+      if (!densityActive && startWinIdx > 0 && stRunnerTimeAlignBatchParamEligible(pDensityFirst) &&
+          pParam->wstart >= pDensityFirst->wstart) {
+        uint64_t requestSpan = (uint64_t)pParam->wstart - (uint64_t)pDensityFirst->wstart;
+        densityActive = requestSpan > (uint64_t)maxGap;
+      }
+      if (end > startWinIdx + 1 && densityActive) {
+        const SSTriggerCalcParam* pPrevPrev = taosArrayGet(pParams, end - 2);
+        uint64_t prevGap = (uint64_t)pPrev->wstart - (uint64_t)pPrevPrev->wstart;
+        bool densityJump = prevGap > 0 && gap / prevGap >= STREAM_TIME_ALIGN_BATCH_SPARSE_GAP_RATIO;
+        if (!densityJump && end + 1 < winNum) {
+          const SSTriggerCalcParam* pNext = taosArrayGet(pParams, end + 1);
+          if (stRunnerTimeAlignBatchParamEligible(pNext) && pNext->wstart > pParam->wstart) {
+            uint64_t nextGap = (uint64_t)pNext->wstart - (uint64_t)pParam->wstart;
+            densityJump = nextGap > 0 && gap / nextGap >= STREAM_TIME_ALIGN_BATCH_SPARSE_GAP_RATIO;
+          }
+        }
+        if (densityJump) {
+          // The request-level span keeps density checks active after an early
+          // split; compare both neighbors to protect a following dense cluster.
+          stRunnerTimeAlignStatAdd(&pExec->runtimeInfo.timeAlignStats.batchFallbackSpan, 1);
+          break;
+        }
+      }
+    }
+    ++end;
+  }
+  if (end - startWinIdx < 2) {
+    stRunnerTimeAlignStatAdd(&pExec->runtimeInfo.timeAlignStats.batchFallbackParam, 1);
+    return 0;
+  }
+  return end;
+}
+
 static int32_t stRunnerExecuteRequest(SStreamRunnerTask* pTask, SSTriggerCalcRequest* pReq, int64_t requestStartMonoUs,
                                       SStreamRunnerResultState* frame) {
   int32_t                     code = 0;
@@ -2232,6 +2746,7 @@ static int32_t stRunnerExecuteRequest(SStreamRunnerTask* pTask, SSTriggerCalcReq
   int64_t                     statsNowMonoUs = 0;
   SStreamRunnerTaskExecution* pExec = NULL;
   EStreamRunnerAcquireMode    acquireMode = STREAM_RUNNER_ACQUIRE_BRAND_NEW;
+  bool                        recoveredFetchAbort = false;
   if (pTask == NULL || pReq == NULL) return TSDB_CODE_INVALID_PARA;
   if (frame->step != RESULT_NEW) {
     pExec = frame->exec;
@@ -2265,6 +2780,7 @@ static int32_t stRunnerExecuteRequest(SStreamRunnerTask* pTask, SSTriggerCalcReq
   tDestroySStreamRunnerFetchFrame(&pReq->outFrame);
   tDestroySStreamRunnerFetchBatch(&pReq->outBatch);
   pReq->outFinished = true;
+  pReq->vtableRetryStartWins = pReq->vtableCompletedWins;
   const bool legacyCreateOnly = stRunnerIsLegacyCreateOnlyRequest(pReq);
   const bool canonicalCreateOnly = stRunnerIsCanonicalCreateOnlyRequest(pReq);
   ST_TASK_DLOG("[runner calc]start, gid:%" PRId64 ", topTask: %d, brandNew:%d", pReq->gid, pTask->topTask, pReq->brandNew);
@@ -2303,14 +2819,23 @@ static int32_t stRunnerExecuteRequest(SStreamRunnerTask* pTask, SSTriggerCalcReq
     acquireMode = STREAM_RUNNER_ACQUIRE_LEGACY_FREE_REUSE;
     code = stRunnerTaskAcquireExec(pTask, pReq->execId, acquireMode, &pExec);
   }
+  if (stateLockHeld) TAOS_UNUSED(taosThreadMutexUnlock(&pTask->execMgr.stateLock));
+  if (code == TSDB_CODE_SUCCESS && pReq->brandNew && pExec->fetchAbortPending) {
+    ST_TASK_DLOG("new runner calculation recovering pending fetch abort, execId:%d", pReq->execId);
+    code = stRunnerResetTaskExec(pTask, pExec, true);
+    code = stRunnerFinishFetchAbort(pTask, pExec, code, true);
+    if (code == TSDB_CODE_SUCCESS) {
+      recoveredFetchAbort = true;
+      if (pTask->output.outTblType != TSDB_NORMAL_TABLE) pExec->tbname[0] = '\0';
+    }
+  }
   if (code != 0) {
     ST_TASK_ELOG("failed to get task exec for stream code:%s", tstrerror(code));
     stRunnerRecordFailure(pTask, STREAM_RUNNER_FAILURE_CALC, NULL);
     stTaskStatsRecordRunnerCalcDuration(pTask->pStats, 0, streamTaskGetMonotonicUs(), taosGetTimestampMs());
-    if (stateLockHeld) TAOS_UNUSED(taosThreadMutexUnlock(&pTask->execMgr.stateLock));
     return code;
   }
-  if (stateLockHeld) TAOS_UNUSED(taosThreadMutexUnlock(&pTask->execMgr.stateLock));
+  if (pReq->brandNew) memset(&pExec->runtimeInfo.timeAlignStats, 0, sizeof(pExec->runtimeInfo.timeAlignStats));
   frame->exec = pExec;
   pExec->pResultState = frame->wait ? frame : NULL;
   if (pReq->brandNew) pExec->resultAdmission = pReq->resultAdmission;
@@ -2318,7 +2843,7 @@ static int32_t stRunnerExecuteRequest(SStreamRunnerTask* pTask, SSTriggerCalcReq
   pExec->runtimeInfo.inputStatsFp = stRunnerRecordInput;
   pTask->task.status = STREAM_STATUS_RUNNING;
   pTask->task.sessionId = pReq->sessionId;
-  if (pReq->brandNew && pExec->pExecutor != NULL) {
+  if (pReq->brandNew && pExec->pExecutor != NULL && !recoveredFetchAbort) {
     STREAM_CHECK_RET_GOTO(stRunnerResetTaskExec(pTask, pExec, pTask->output.outTblType == TSDB_NORMAL_TABLE));
   }
   if (pReq->brandNew && pReq->isMultiGroupCalc && !pTask->topTask) {
@@ -2382,11 +2907,36 @@ static int32_t stRunnerExecuteRequest(SStreamRunnerTask* pTask, SSTriggerCalcReq
   strictMultiGroupProtocol = pReq->isMultiGroupCalc && qTaskUsesMultiGroupJoinProtocol(pExec->pExecutor);
 
   if (pReq->brandNew || !pReq->isMultiGroupCalc) {
-    pExec->runtimeInfo.funcInfo.curIdx = pReq->curWinIdx;
-    pExec->runtimeInfo.funcInfo.curOutIdx = pReq->curWinIdx;
+    const bool vtableRetryActive = stRunnerVtableRetryActive(pTask, pExec, pReq, frame->winNum);
+    if (vtableRetryActive && pReq->vtableRetryRspRetain && pReq->pVtableRetryRsp == NULL) {
+      SSTriggerCalcResponse probe = {};
+      probe.vtableCompletedWins = 1;
+      int32_t rspLen = tSerializeSTriggerCalcResponse(NULL, 0, &probe);
+      if (rspLen <= 0) {
+        code = rspLen < 0 ? rspLen : TSDB_CODE_INTERNAL_ERROR;
+        lino = __LINE__;
+        goto _cleanup;
+      }
+      pReq->pVtableRetryRsp = rpcMallocCont(rspLen);
+      if (pReq->pVtableRetryRsp == NULL) {
+        code = terrno != TSDB_CODE_SUCCESS ? terrno : TSDB_CODE_OUT_OF_MEMORY;
+        lino = __LINE__;
+        goto _cleanup;
+      }
+      pReq->vtableRetryRspLen = rspLen;
+    }
+    int32_t startWinIdx = pReq->curWinIdx;
+    if (vtableRetryActive && pReq->vtableCompletedWins > startWinIdx) {
+      startWinIdx = TMIN(pReq->vtableCompletedWins, frame->winNum);
+    }
+    pExec->runtimeInfo.funcInfo.curIdx = startWinIdx;
+    pExec->runtimeInfo.funcInfo.curOutIdx = startWinIdx;
   }
   frame->createTable = !pReq->isMultiGroupCalc && (pReq->createTable != 0);
   frame->nextOutIdx = pExec->runtimeInfo.funcInfo.curOutIdx;
+  frame->timeAlignBatchChecked = -1;
+  frame->calcWindowIdx = -1;
+  frame->firstWinIdx = pExec->runtimeInfo.funcInfo.curOutIdx;
 
   ST_TASK_DLOG("[runner calc]start to loop, winNum:%d, extWindow:%d, nextOutIdx:%d, gid:%" PRId64, frame->winNum,
                pExec->runtimeInfo.funcInfo.withExternalWindow, frame->nextOutIdx, pReq->gid);
@@ -2852,13 +3402,37 @@ static int32_t stRunnerExecuteRequest(SStreamRunnerTask* pTask, SSTriggerCalcReq
       ST_TASK_ILOG("[runner calc]quit, skip calc. gid:%" PRId64 ", status:%d", pReq->gid, pTask->task.status);
       break;
     }
+    if (pTask->topTask && !pExec->runtimeInfo.funcInfo.withExternalWindow && frame->timeAlignBatchEnd == 0 &&
+        frame->timeAlignBatchChecked != pExec->runtimeInfo.funcInfo.curOutIdx) {
+      frame->timeAlignBatchChecked = pExec->runtimeInfo.funcInfo.curOutIdx;
+      int32_t batchEnd = stRunnerSelectTimeAlignBatchEnd(pTask, pReq, pExec,
+                                                         pExec->runtimeInfo.funcInfo.curOutIdx, frame->winNum,
+                                                         frame->timeAlignBatchBlocked);
+      if (batchEnd > 0) {
+        code = qStreamTimeAlignBatchBegin(pExec->pExecutor, pExec->runtimeInfo.funcInfo.curOutIdx, batchEnd);
+        if (code != TSDB_CODE_SUCCESS) {
+          lino = __LINE__;
+          goto end;
+        }
+        frame->timeAlignBatchEnd = batchEnd;
+      }
+    }
     frame->finished = false;
     frame->block = NULL;
+    if (frame->calcWindowIdx != pExec->runtimeInfo.funcInfo.curOutIdx) {
+      frame->calcWindowIdx = pExec->runtimeInfo.funcInfo.curOutIdx;
+      frame->currentWindowCalcDurationUs = 0;
+    }
     SRunnerBlockingStats blockingStats = {0};
     pExec->runtimeInfo.pBlockingStatsParam = &blockingStats;
     pExec->runtimeInfo.blockingStatsFp = stRunnerRecordBlocking;
     int64_t calcStartMonoUs = streamTaskGetMonotonicUs();
-    code = streamExecuteTask(pExec->pExecutor, &frame->block, &frame->finished);
+    const bool scalarSubquery = !pTask->topTask && streamTaskIsScalarSubquery(pExec->pExecutor);
+    if (scalarSubquery) {
+      code = streamExecuteScalarTask(pExec->pExecutor, (SSDataBlock**)&pReq->pOutBlock, &frame->finished);
+    } else {
+      code = streamExecuteTask(pExec->pExecutor, &frame->block, &frame->finished);
+    }
     pExec->runtimeInfo.pBlockingStatsParam = NULL;
     pExec->runtimeInfo.blockingStatsFp = NULL;
     int64_t calcEndMonoUs = streamTaskGetMonotonicUs();
@@ -2867,6 +3441,10 @@ static int32_t stRunnerExecuteRequest(SStreamRunnerTask* pTask, SSTriggerCalcReq
       durationUs -= TMIN(durationUs, blockingStats.durationUs);
       frame->calcDurationUs =
           UINT64_MAX - frame->calcDurationUs < durationUs ? UINT64_MAX : frame->calcDurationUs + durationUs;
+      frame->currentWindowCalcDurationUs =
+          UINT64_MAX - frame->currentWindowCalcDurationUs < durationUs
+              ? UINT64_MAX
+              : frame->currentWindowCalcDurationUs + durationUs;
     }
     if (code != TSDB_CODE_SUCCESS) {
       lino = __LINE__;
@@ -2925,20 +3503,56 @@ static int32_t stRunnerExecuteRequest(SStreamRunnerTask* pTask, SSTriggerCalcReq
         }
       }
     } else {
-      // Scalar subquery (non-topTask): return one block per call, then release immediately.
-      // The scalar subQ result is small enough to fit in one response (e.g. 50 groupids).
-      if (frame->block && frame->block->info.rows > 0) {
+      // The scalar collector returns an owned block. Other Runners fetch one block per call.
+      if (scalarSubquery && pReq->pOutBlock) {
+        stRunnerRecordReadyWindow(pTask, requestStartMonoUs, true);
+        stRunnerRecordOutput(pTask, 1, 1);
+      } else if (frame->block && frame->block->info.rows > 0) {
         STREAM_CHECK_RET_GOTO(createOneDataBlock(frame->block, true, (SSDataBlock**)&pReq->pOutBlock));
         stRunnerRecordReadyWindow(pTask, requestStartMonoUs, true);
         stRunnerRecordOutput(pTask, frame->block->info.rows, 1);
       } else {
         stRunnerRecordReadyWindow(pTask, requestStartMonoUs, false);
       }
+      if (pReq->forceFetchCompleted || frame->finished) {
+        streamDiscardSubqueryFetchResults(pExec->pExecutor);
+      }
       pReq->execId = pExec->runtimeInfo.execId;
       break;
     }
     if (frame->finished && code == TSDB_CODE_SUCCESS) {
+      stRunnerTimeAlignStatAdd(&frame->completedCalcDurationUs, frame->currentWindowCalcDurationUs);
+      frame->windowCalcMaxUs = TMAX(frame->windowCalcMaxUs, frame->currentWindowCalcDurationUs);
+      if (frame->timeAlignBatchEnd > 0 && pExec->runtimeInfo.funcInfo.curOutIdx < frame->timeAlignBatchEnd &&
+          !qStreamTimeAlignBatchStopRequested(pExec->pExecutor)) {
+        int64_t resetStartMonoUs = streamTaskGetMonotonicUs();
+        code = qStreamTimeAlignBatchAdvance(pExec->pExecutor, pExec->runtimeInfo.funcInfo.curOutIdx);
+        int64_t resetEndMonoUs = streamTaskGetMonotonicUs();
+        if (resetEndMonoUs >= resetStartMonoUs) {
+          stRunnerTimeAlignStatAdd(&pExec->runtimeInfo.timeAlignStats.resetDurationUs,
+                                   (uint64_t)(resetEndMonoUs - resetStartMonoUs));
+        }
+        if (code != TSDB_CODE_SUCCESS) {
+          lino = __LINE__;
+          break;
+        }
+        frame->nextOutIdx = pExec->runtimeInfo.funcInfo.curOutIdx;
+        continue;
+      }
+      if (frame->timeAlignBatchEnd > 0 && qStreamTimeAlignBatchStopRequested(pExec->pExecutor)) {
+        stRunnerTimeAlignStatAdd(&pExec->runtimeInfo.timeAlignStats.batchFallbackCarry, 1);
+        frame->timeAlignBatchBlocked = true;
+      }
+      if (frame->timeAlignBatchEnd > 0) {
+        qStreamTimeAlignBatchEnd(pExec->pExecutor);
+        frame->timeAlignBatchEnd = 0;
+      }
+      SStreamRuntimeInfo* pRuntime = &pExec->runtimeInfo;
+      pRuntime->keepVtableRootRefsOnReset =
+          pTask->topTask && !pReq->isMultiGroupCalc && !pRuntime->funcInfo.withExternalWindow &&
+          pRuntime->funcInfo.curOutIdx < frame->winNum;
       code = stRunnerResetTaskExec(pTask, pExec, true);
+      pRuntime->keepVtableRootRefsOnReset = false;
       if (code != 0) {
         ST_TASK_ELOG("failed to reset task exec, code:%s", tstrerror(code));
         break;
@@ -2973,6 +3587,28 @@ end:
 
 _cleanup:
   if (frame->wait && code == TSDB_CODE_ACTION_IN_PROGRESS && frame->writing) return code;
+  streamFinishNotifyRound(&pTask->task, &pExec->pNotifyRound);
+
+  if (frame->timeAlignBatchEnd > 0) {
+    if (pExec->pExecutor != NULL) qStreamTimeAlignBatchEnd(pExec->pExecutor);
+    frame->timeAlignBatchEnd = 0;
+    if (pExec->pExecutor != NULL) {
+      int32_t resetCode = stRunnerResetTaskExec(pTask, pExec, true);
+      if (code == TSDB_CODE_SUCCESS && resetCode != TSDB_CODE_SUCCESS) {
+        code = resetCode;
+        lino = __LINE__;
+      }
+    }
+  }
+
+  if (code != TSDB_CODE_SUCCESS && !pTask->topTask && !pReq->isMultiGroupCalc &&
+      streamTaskIsSubquery(pExec->pExecutor)) {
+    // An error can leave Fetch requests in flight. Reset before releasing the execution slot.
+    int32_t resetCode = stRunnerResetTaskExec(pTask, pExec, true);
+    if (resetCode != TSDB_CODE_SUCCESS) {
+      ST_TASK_ELOG("failed to clean up stream subquery, code:%s", tstrerror(resetCode));
+    }
+  }
 
   if (!retainMultiGroupRuntime &&
       (acquireMode == STREAM_RUNNER_ACQUIRE_RETAINED_CONTINUATION || pExec->pGroupedContinuation != NULL ||
@@ -3003,12 +3639,72 @@ _cleanup:
   }
   if (frame->settledGids != NULL) tSimpleHashCleanup(frame->settledGids);
   statsNowMonoUs = streamTaskGetMonotonicUs();
+  if (atomic_load_8((int8_t volatile*)&tsStreamPerfLogEnabled) != 0 && pTask->topTask && !pReq->isMultiGroupCalc &&
+      !pTask->notification.calcNotifyOnly && !pExec->runtimeInfo.funcInfo.withExternalWindow &&
+      BIT_FLAG_TEST_MASK(pTask->addOptions, STREAM_OPTION_TIME_ALIGN)) {
+    const SStreamTimeAlignRequestStats* pStats = &pExec->runtimeInfo.timeAlignStats;
+    int32_t completed = TMAX(0, TMIN(pExec->runtimeInfo.funcInfo.curOutIdx, frame->winNum) - frame->firstWinIdx);
+    uint64_t avgCalcUs = completed > 0 ? frame->completedCalcDurationUs / (uint64_t)completed : 0;
+    int64_t requestWallStartUs = pReq->timeAlignStartMonoUs > 0 ? pReq->timeAlignStartMonoUs : requestStartMonoUs;
+    ST_TASK_ILOG(
+        "record=time_align_request stream_id=%" PRIx64 " task_id=%" PRIx64 " session_id=%" PRId64
+        " gid=%" PRId64 " round_id=%" PRIu64 " code=%d window_count=%d source_reset_count=%" PRIu64
+        " source_fetch_count=%" PRIu64
+        " source_rows=%" PRIu64 " source_rsp_bytes=%" PRIu64 " runner_calc_us=%" PRIu64
+        " completed_calc_us=%" PRIu64
+        " window_calc_avg_us=%" PRIu64 " window_calc_max_us=%" PRIu64 " runner_reset_us=%" PRIu64
+        " sink_notify_us=%" PRIu64 " request_wall_us=%" PRIu64
+        " batch_segment_count=%" PRIu64 " batch_selected_window_count=%" PRIu64
+        " batch_fallback_request=%" PRIu64 " batch_fallback_disabled=%" PRIu64
+        " batch_fallback_limit=%" PRIu64 " batch_fallback_span=%" PRIu64 " batch_fallback_plan=%" PRIu64
+        " batch_fallback_param=%" PRIu64 " batch_fallback_carry=%" PRIu64 " batch_carry_peak_bytes=%" PRIu64,
+        pTask->task.streamId, pTask->task.taskId, pReq->sessionId, pReq->gid, pReq->resultAdmission.roundId, code,
+        completed,
+        pStats->sourceResetCount, pStats->sourceFetchCount, pStats->sourceRows, pStats->sourceRspBytes,
+        frame->calcDurationUs, frame->completedCalcDurationUs, avgCalcUs, frame->windowCalcMaxUs,
+        pStats->resetDurationUs, pStats->sinkNotifyDurationUs,
+        statsNowMonoUs >= requestWallStartUs ? (uint64_t)(statsNowMonoUs - requestWallStartUs) : 0,
+        pStats->batchSegmentCount, pStats->batchSelectedWindowCount, pStats->batchFallbackRequest,
+        pStats->batchFallbackDisabled, pStats->batchFallbackLimit, pStats->batchFallbackSpan,
+        pStats->batchFallbackPlan, pStats->batchFallbackParam, pStats->batchFallbackCarry,
+        pStats->batchCarryPeakBytes);
+  }
   stTaskStatsRecordRunnerCalcDuration(pTask->pStats, frame->calcDurationUs, statsNowMonoUs, taosGetTimestampMs());
   if (code != TSDB_CODE_SUCCESS && code != TSDB_CODE_MND_STREAM_TABLE_NOT_CREATE && !frame->failureClassified) {
     stRunnerRecordFailure(pTask, STREAM_RUNNER_FAILURE_CALC, &frame->failureClassified);
   }
 
   ST_TASK_DLOG("execId %d stop to run, gid:%" PRId64, pExec->runtimeInfo.execId, pReq->gid);
+
+  bool keepVtableRetryRsp = false;
+  if (stRunnerVtableRetryActive(pTask, pExec, pReq, frame->winNum)) {
+    if (code == TSDB_CODE_STREAM_VTABLE_NEED_REDEPLOY) {
+      int32_t completedWins = TMAX(0, TMIN(pExec->runtimeInfo.funcInfo.curOutIdx, frame->winNum));
+      if (completedWins > pReq->vtableCompletedWins) {
+        pReq->vtableCompletedWins = completedWins;
+      }
+      if (pReq->vtableRetryRspRetain && pReq->vtableCompletedWins > pReq->vtableRetryStartWins &&
+          pReq->pVtableRetryRsp != NULL) {
+        SSTriggerCalcResponse calcRsp = {};
+        calcRsp.vtableCompletedWins = pReq->vtableCompletedWins;
+        int32_t rspLen =
+            tSerializeSTriggerCalcResponse(pReq->pVtableRetryRsp, pReq->vtableRetryRspLen, &calcRsp);
+        if (rspLen > 0) {
+          pReq->vtableRetryRspLen = rspLen;
+          keepVtableRetryRsp = true;
+        } else {
+          ST_TASK_ELOG("failed to encode vtable retry progress response, code:%s", tstrerror(rspLen));
+        }
+      }
+    }
+  }
+  if (!keepVtableRetryRsp) {
+    if (pReq->pVtableRetryRsp != NULL) {
+      rpcFreeCont(pReq->pVtableRetryRsp);
+      pReq->pVtableRetryRsp = NULL;
+    }
+    pReq->vtableRetryRspLen = 0;
+  }
 
   pExec->pResultState = NULL;
   if (!retainMultiGroupRuntime) stRunnerTaskReleaseExec(pTask, pExec);
@@ -3068,15 +3764,153 @@ int32_t stRunnerTaskExecuteResumable(SStreamRunnerTask* task, SSTriggerCalcReque
   return code;
 }
 
+static int32_t stRunnerFinishFetchAbort(SStreamRunnerTask* pTask, SStreamRunnerTaskExecution* pExec, int32_t code,
+                                       bool reuseExec) {
+  int32_t execId = pExec->runtimeInfo.execId;
+  int32_t lockCode = taosThreadMutexLock(&pTask->execMgr.lock);
+  if (lockCode != TSDB_CODE_SUCCESS) {
+    ST_TASK_ELOG("failed to finish runner fetch abort, execId:%d, code:%s", execId, tstrerror(lockCode));
+    return lockCode;
+  }
+  if (code == TSDB_CODE_QRY_IN_EXEC) {
+    if (!pExec->fetchAbortPending) {
+      pExec->fetchAbort = (SStreamRunnerFetchAbort){
+          .streamId = pTask->task.streamId,
+          .taskId = pTask->task.taskId,
+          .seriousId = pTask->task.seriousId,
+          .execId = execId,
+      };
+      pExec->fetchAbortPending = true;
+      taosWLockLatch(&gRunnerFetchAbortLock);
+      TD_DLIST_APPEND(&gRunnerPendingFetchAborts, &pExec->fetchAbort);
+      pExec->fetchAbort.queued = true;
+      taosWUnLockLatch(&gRunnerFetchAbortLock);
+      ST_TASK_DLOG("runner fetch abort deferred while executor is busy, execId:%d", execId);
+    }
+    pExec->pGroupedContinuation->inUse = false;
+    TAOS_UNUSED(taosThreadMutexUnlock(&pTask->execMgr.lock));
+    return code;
+  }
+  stRunnerDestroyGroupedContinuation(pExec);
+  bool keepRunning = reuseExec && code == TSDB_CODE_SUCCESS;
+  if (keepRunning) stRunnerRemovePendingFetchAbort(pExec);
+  TAOS_UNUSED(taosThreadMutexUnlock(&pTask->execMgr.lock));
+  stRunnerCleanupCalcRequestRuntime(&pExec->runtimeInfo);
+  if (!keepRunning) stRunnerTaskReleaseExec(pTask, pExec);
+  ST_TASK_DLOG("runner fetch abort finished, execId:%d, reuse:%d, code:%s", execId, keepRunning, tstrerror(code));
+  return code;
+}
+
+static void stRunnerTaskRetryFetchAbort(SStreamRunnerTask* pTask, int32_t execId) {
+  SStreamRunnerTaskExecMgr* pMgr = &pTask->execMgr;
+  if (taosThreadMutexTryLock(&pMgr->lock) != TSDB_CODE_SUCCESS) {
+    ST_TASK_DLOG("retry runner fetch abort on a later tick, execId:%d", execId);
+    return;
+  }
+
+  SStreamRunnerTaskExecution* pPending = NULL;
+  for (SListNode* pNode = tdListGetHead(pMgr->pRunningExecs); pNode != NULL; pNode = pNode->dl_next_) {
+    SStreamRunnerTaskExecution* pExec = (SStreamRunnerTaskExecution*)pNode->data;
+    if (pExec->runtimeInfo.execId != execId || !pExec->fetchAbortPending) continue;
+    SStreamRunnerGroupedContinuation* pContinuation = pExec->pGroupedContinuation;
+    if (pContinuation != NULL && !pContinuation->inUse && !qTaskIsExecuting(pExec->pExecutor)) {
+      pContinuation->inUse = true;
+      pPending = pExec;
+      break;
+    }
+  }
+  TAOS_UNUSED(taosThreadMutexUnlock(&pMgr->lock));
+
+  if (pPending != NULL) {
+    int32_t code = stRunnerResetTaskExec(pTask, pPending, true);
+    code = stRunnerFinishFetchAbort(pTask, pPending, code, false);
+    if (code != TSDB_CODE_SUCCESS && code != TSDB_CODE_QRY_IN_EXEC) {
+      ST_TASK_ELOG("failed to finish pending runner fetch abort, code:%s", tstrerror(code));
+    }
+  }
+}
+
+static void stRunnerRetryPendingFetchAborts(int64_t startMonoUs) {
+  // Bound each pass by the initial queue size as well as the timer budget.
+  int32_t remaining = -1;
+  while (remaining != 0 && streamTaskGetMonotonicUs() - startMonoUs < STREAM_RUNNER_EXEC_RECYCLE_BUDGET_US) {
+    if (taosWTryLockLatch(&gRunnerFetchAbortLock) != 0) break;
+    SStreamRunnerFetchAbort* pHead = TD_DLIST_HEAD(&gRunnerPendingFetchAborts);
+    if (pHead == NULL) {
+      taosWUnLockLatch(&gRunnerFetchAbortLock);
+      break;
+    }
+    if (remaining < 0) remaining = TD_DLIST_NELES(&gRunnerPendingFetchAborts);
+    --remaining;
+    // The slot may be destroyed after unlocking. Keep only its identity for the task lookup.
+    SStreamRunnerFetchAbort key = {
+        .streamId = pHead->streamId,
+        .taskId = pHead->taskId,
+        .seriousId = pHead->seriousId,
+        .execId = pHead->execId,
+    };
+    TD_DLIST_POP(&gRunnerPendingFetchAborts, pHead);
+    TD_DLIST_APPEND(&gRunnerPendingFetchAborts, pHead);
+    taosWUnLockLatch(&gRunnerFetchAbortLock);
+
+    SHashObj* pGrp = atomic_load_ptr(&gStreamMgmt.stmGrp[STREAM_GID(key.streamId)]);
+    if (pGrp == NULL) {
+      stRunnerDropPendingFetchAbort(&key);
+      continue;
+    }
+
+    SStreamInfo* pStream = taosHashAcquire(pGrp, &key.streamId, sizeof(key.streamId));
+    if (pStream == NULL) {
+      stRunnerDropPendingFetchAbort(&key);
+      continue;
+    }
+
+    SStreamTask* pTask = NULL;
+    void*        taskAddr = NULL;
+    bool         drop = false;
+    if (taosRTryLockLatch(&pStream->lock) == 0) {
+      if (!streamTaskExists(key.streamId, key.taskId)) {
+        drop = true;
+      } else if (streamAcquireTask(key.streamId, key.taskId, &pTask, &taskAddr) != TSDB_CODE_SUCCESS) {
+        // entryLock being write-held means the task is dropping. Keep the retry token only while
+        // the taskMap identity still exists; a missing key is permanently stale.
+        drop = !streamTaskExists(key.streamId, key.taskId);
+      }
+      taosRUnLockLatch(&pStream->lock);
+    }
+    taosHashRelease(pGrp, pStream);
+
+    if (pTask != NULL) {
+      if (pTask->type == STREAM_RUNNER_TASK && pTask->seriousId == key.seriousId) {
+        SStreamRunnerTask* pRunner = (SStreamRunnerTask*)pTask;
+        if (pRunner->execMgr.lockInited) stRunnerTaskRetryFetchAbort(pRunner, key.execId);
+      } else {
+        drop = true;
+      }
+      streamReleaseTask(taskAddr);
+    }
+    if (drop) {
+      stRunnerDropPendingFetchAbort(&key);
+    }
+  }
+}
+
+#if defined(BUILD_TEST)
+void stRunnerTestRetryPendingFetchAborts(int64_t startMonoUs) { stRunnerRetryPendingFetchAborts(startMonoUs); }
+int32_t stRunnerTestPendingFetchAbortCount(void) {
+  taosRLockLatch(&gRunnerFetchAbortLock);
+  int32_t count = TD_DLIST_NELES(&gRunnerPendingFetchAborts);
+  taosRUnLockLatch(&gRunnerFetchAbortLock);
+  return count;
+}
+#endif
+
 int32_t stRunnerTaskAbortFetch(SStreamRunnerTask* pTask, int32_t execId) {
   SStreamRunnerTaskExecution* pExec = NULL;
-  int32_t code = stRunnerTaskAcquireExec(pTask, execId, STREAM_RUNNER_ACQUIRE_RETAINED_CONTINUATION, &pExec);
+  int32_t code = stRunnerTaskAcquireExec(pTask, execId, STREAM_RUNNER_ACQUIRE_ABORT_FETCH, &pExec);
   if (code != TSDB_CODE_SUCCESS) return code;
   code = stRunnerResetTaskExec(pTask, pExec, true);
-  stRunnerDestroyGroupedContinuation(pExec);
-  stRunnerCleanupCalcRequestRuntime(&pExec->runtimeInfo);
-  stRunnerTaskReleaseExec(pTask, pExec);
-  return code;
+  return stRunnerFinishFetchAbort(pTask, pExec, code, false);
 }
 
 static int32_t streamBuildTask(SStreamRunnerTask* pTask, SStreamRunnerTaskExecution* pExec) {
@@ -3341,6 +4175,10 @@ _exit:
 
 #if defined(BUILD_TEST)
 int32_t stRunnerTestBuildTaskMgmtReq(SStreamRunnerTask* pTask) { return stRunnerBuildTaskMgmtReq(pTask); }
+int32_t stRunnerTestSelectTimeAlignBatchEnd(const SStreamRunnerTask* pTask, const SSTriggerCalcRequest* pReq,
+                                            SStreamRunnerTaskExecution* pExec, int32_t startWinIdx, int32_t winNum) {
+  return stRunnerSelectTimeAlignBatchEnd(pTask, pReq, pExec, startWinIdx, winNum, false);
+}
 #endif
 
 int32_t stRunnerSetMgmtRsp(SStreamRunnerTask* pTask, SArray* pRspList, int32_t rspCode) {

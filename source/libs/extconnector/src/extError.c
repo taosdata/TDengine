@@ -18,6 +18,7 @@
 #include "extError.h"
 
 #include <ctype.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -572,6 +573,146 @@ int32_t extFormatPushdownDiagnosticHint(const SExtPushdownDiagnostic* pDiag, cha
       break;
     default:
       break;
+  }
+
+  return TSDB_CODE_SUCCESS;
+}
+
+// ---------------------------------------------------------------------------
+// User-visible remote error detail
+// ---------------------------------------------------------------------------
+
+static const char* extErrorSourceTypeName(int8_t srcType) {
+  switch ((EExtSourceType)srcType) {
+    case EXT_SOURCE_MYSQL:      return "mysql";
+    case EXT_SOURCE_POSTGRESQL: return "postgresql";
+    case EXT_SOURCE_INFLUXDB:   return "influxdb";
+    case EXT_SOURCE_SQLSERVER:  return "sqlserver";
+    case EXT_SOURCE_ORACLE:     return "oracle";
+    default:                    return "unknown";
+  }
+}
+
+// Copy a remote message into pDst, replacing control characters that would
+// break the single-line client error output with spaces.
+static void extSanitizeRemoteMessage(const char* pSrc, char* pDst, int32_t dstLen) {
+  if (NULL == pDst || dstLen <= 0) {
+    return;
+  }
+  pDst[0] = '\0';
+  if (NULL == pSrc) {
+    return;
+  }
+
+  int32_t i = 0;
+  for (; pSrc[i] != '\0' && i < dstLen - 1; ++i) {
+    char c = pSrc[i];
+    if ('\r' == c || '\n' == c || '\t' == c) {
+      pDst[i] = ' ';
+    } else {
+      pDst[i] = c;
+    }
+  }
+  pDst[i] = '\0';
+}
+
+static void extAppendf(char* pBuf, int32_t bufLen, int32_t* pOffset, const char* pFormat, ...) {
+  if (NULL == pBuf || NULL == pOffset || NULL == pFormat || bufLen <= 1) {
+    return;
+  }
+  if (*pOffset < 0) {
+    *pOffset = 0;
+  }
+  if (*pOffset >= bufLen - 1) {
+    return;
+  }
+
+  va_list vArgList;
+  va_start(vArgList, pFormat);
+  int32_t n = vsnprintf(pBuf + *pOffset, (size_t)(bufLen - *pOffset), pFormat, vArgList);
+  va_end(vArgList);
+
+  if (n < 0) {
+    return;
+  }
+  if (n >= bufLen - *pOffset) {
+    *pOffset = bufLen - 1;  // truncated; the buffer is already NUL-terminated
+  } else {
+    *pOffset += n;
+  }
+}
+
+int32_t extFormatErrorDetail(const SExtConnectorError* pErr, char* pBuf, int32_t bufLen) {
+  if (NULL == pBuf || bufLen <= 0) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  pBuf[0] = '\0';
+
+  if (NULL == pErr) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+
+  EExtSourceType srcType = (EExtSourceType)pErr->sourceType;
+  const char*    typeName = extErrorSourceTypeName(pErr->sourceType);
+  char           msg[TSDB_EXT_ERR_MSG_LEN] = {0};
+  extSanitizeRemoteMessage(pErr->remoteMessage, msg, (int32_t)sizeof(msg));
+
+  bool hasRemote =
+      pErr->remoteCode != 0 || pErr->remoteSqlstate[0] != '\0' || pErr->httpStatus != 0 || msg[0] != '\0';
+  if (pErr->sourceName[0] == '\0' && !hasRemote) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+
+  int32_t offset = 0;
+  extAppendf(pBuf, bufLen, &offset, "[source=%s, type=%s", pErr->sourceName, typeName);
+
+  // Keep the per-source field selection identical to the executor-side
+  // fedScanFormatError() so both error paths read the same way to users.
+  bool printCode = false;
+  bool printSqlstate = false;
+  bool printHttpStatus = false;
+  switch (srcType) {
+    case EXT_SOURCE_MYSQL:
+      printCode = true;
+      break;
+    case EXT_SOURCE_POSTGRESQL:
+      printSqlstate = true;
+      break;
+    case EXT_SOURCE_SQLSERVER:
+    case EXT_SOURCE_ORACLE:
+      printCode = true;
+      printSqlstate = true;
+      break;
+    case EXT_SOURCE_INFLUXDB:
+      printHttpStatus = true;
+      break;
+    default:
+      printCode = true;
+      printSqlstate = true;
+      printHttpStatus = true;
+      break;
+  }
+
+  if (printCode && pErr->remoteCode != 0) {
+    extAppendf(pBuf, bufLen, &offset, ", remote_code=%d", pErr->remoteCode);
+  }
+  if (printSqlstate && pErr->remoteSqlstate[0] != '\0') {
+    extAppendf(pBuf, bufLen, &offset, ", remote_sqlstate=%s", pErr->remoteSqlstate);
+  }
+  if (printHttpStatus && pErr->httpStatus != 0) {
+    extAppendf(pBuf, bufLen, &offset, ", http_status=%d", pErr->httpStatus);
+  }
+  if (msg[0] != '\0') {
+    extAppendf(pBuf, bufLen, &offset, ", remote_message=%s", msg);
+  }
+
+  if (offset < bufLen - 1) {
+    pBuf[offset++] = ']';
+    pBuf[offset] = '\0';
+  } else {
+    // Truncated: replace the last visible character with the closing bracket.
+    pBuf[bufLen - 2] = ']';
+    pBuf[bufLen - 1] = '\0';
   }
 
   return TSDB_CODE_SUCCESS;

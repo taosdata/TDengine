@@ -1,0 +1,27 @@
+### {props.sectionNumber}.{props.startNumber + 1} 质量接续 {#propssectionnumberpropsstartnumber--1-质量接续}
+
+OPC DA 的原始质量码和 PI 的数字状态编号不是同一种编码。例如 OPC DA 的 Good 原始质量常见为 `192`，PI 历史模型可能用 `0` 表示有效值。不能把实时的 `192` 直接当成历史的状态编号。
+
+需要 PI 接续转换时，在点表中配置 `quality_mode=pi_compatible_v1`，并把 `quality_col` 明确填写为已有的质量列。没有配置这个模式时，不执行这项转换。这个模式按 OPC 的质量类别转换，行为如下：
+
+| 源质量或数据情况 | 值列 | 质量列结果 |
+| --- | --- | --- |
+| Good 类别且值有效，例如原始码 `192` | 保留数值，或按已配置的 Digital 字典转换 | `0` |
+| Bad 类别，例如原始码 `0`、`4`、`8`、`24` | `NULL` | `307` |
+| Uncertain 类别，例如原始码 `64`、`68`、`80` | `NULL` | `308` |
+| 质量缺失或保留类别 | `NULL` | `-1` |
+| Good 但值缺失，或 Digital 代码不能匹配字典 | `NULL` | `-1` |
+
+:::warning
+`pi_compatible_v1` 不是原 PI Interface 全部状态转换的复刻。它不会把不同的 Bad 子状态分别转换成 Configure、Not Connect、Comm Fail 等历史编号，也不会根据原接口的 `/SQ`、`/SG` 参数改变上面的规则。现场历史模型需要保留这些细分语义时，必须先确认合适的接续方案，不要把这个模式当成完全兼容。
+:::
+
+请 PI 管理员提供历史状态集和原接口配置，由业务方确认上面的分类是否满足查询、告警和报表要求。原 PI Interface 或服务器自身产生的 I/O Timeout、Intf Shut、Shutdown 等状态，也不能从 OPC 当前值凭空重建。接续测试中要开启 **上报异常值**，否则源端的异常值可能在到达目标前被排除；使用获准的测试点分别验证 Good、Bad、Uncertain 和缺失值，不要在生产设备上人为制造故障。
+
+### {props.sectionNumber}.{props.startNumber + 2} Digital 字典与数值换算 {#propssectionnumberpropsstartnumber--2-digital-字典与数值换算}
+
+历史的 Digital 值是 `Idle`、`Charge` 等状态名，而 OPC 返回布尔或整数代码时，可以在 CSV 的 `value_map` 中配置经业务确认的 JSON 字典。例如 `{"0":"Idle","1":"Charge"}` 表示代码 `0`、`1` 对应的目标文本。目标的 `type` 必须明确写成 `NCHAR` 或 `VARCHAR`；字典的值必须是非空字符串，不能和同一个点的 `value_transform` 同时使用。
+
+布尔键 `false/true` 和整数键 `0/1` 对应同样的代码，不能重复配置。字典里没有的代码不会默认为 `0` 或某个有效状态：值写为 `NULL`，质量为 `-1`，并记录诊断信息。配置质量转换时，Bad 和 Uncertain 先按上表处理，不会再通过 Digital 字典生成一个看似有效的状态值。
+
+普通数值点需要按原 PI 链路恢复缩放或偏移时，使用已确认的系数配置 `value_transform`，例如目标值列名为 `value` 时，`value * 0.1` 表示按十分之一缩放。点表表达式直接填写，不套用其他映射入口的 `${...}` 包装。系数必须来自原点表或现场业务约定，不根据点名或数值相近程度猜测。先比较输入值、换算后的值和历史单位，再放行该批点位。

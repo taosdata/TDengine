@@ -636,7 +636,7 @@ class TestFunScalarBitCount:
 
         1. Reject zero and multiple parameters with 0x80002801.
         2. Reject JSON and GEOMETRY with 0x80002802.
-        3. Reject the b'...' bit literal and verify the error messages.
+        3. Verify the error messages.
 
         Catalog:
             - Function:Scalar
@@ -680,7 +680,6 @@ class TestFunScalarBitCount:
             expectErrInfo=type_message,
             fullMatched=False,
         )
-        tdSql.error("select bit_count(b'1011')")
 
     def test_bit_count_mysql_samples(self):
         """Scalar: bit_count MySQL 8.0 fixed sample comparison
@@ -731,13 +730,13 @@ class TestFunScalarBitCount:
             ("bit_count(-2.9)", 63),
             ("bit_count(cast(2.9 as decimal(5,1)))", 2),
             ("bit_count(cast('ABCD' as varbinary))", 9),
+            ("bit_count(b'1011')", 3),
         )
         for sql, expected in samples:
             self._check_scalar(sql, expected)
 
         # FS section 7 accepted differences: NaN/Inf and out-of-range values
-        # return NULL, text overflow saturates to the signed 64-bit boundary,
-        # and the b'...' bit literal is not supported.
+        # return NULL and text overflow saturates to the signed 64-bit boundary.
         accepted = (
             ("bit_count(cast(1e308 as float))", None),
             ("bit_count(1e308)", None),
@@ -745,7 +744,6 @@ class TestFunScalarBitCount:
         )
         for sql, expected in accepted:
             self._check_scalar(sql, expected)
-        tdSql.error("select bit_count(b'1011')")
 
     def test_bit_count_privilege(self):
         """Scalar: bit_count privilege requirements

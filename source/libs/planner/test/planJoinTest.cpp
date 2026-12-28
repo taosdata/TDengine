@@ -26,6 +26,7 @@
 #include "mockCatalogService.h"
 #include "planner.h"
 #include "streamMsg.h"
+#include "systable.h"
 #include "taosdef.h"
 #include "tglobal.h"
 #include "stub.h"
@@ -482,6 +483,7 @@ TEST_F(PlanJoinTest, orderedInnerJoinKeepsMergeWithSecondaryKey) {
 
   checkAlgo("SELECT a.ts, b.ts" + tables + joinCond, JOIN_ALGO_MERGE);
   checkAlgo("SELECT /*+ JOIN_ALGO(HASH) */ a.ts, b.ts" + tables + joinCond, JOIN_ALGO_HASH);
+  // Integer addition yields BIGINT, so the secondary key is exact and hashable.
   checkAlgo("SELECT a.ts, b.ts FROM st1s1 a JOIN st1s2 b"
             " ON a.ts = b.ts AND a.c1 + 1 = b.c1", JOIN_ALGO_HASH);
   checkAlgo("SELECT a.ts, b.ts FROM st1s1 a LEFT JOIN st1s2 b" + joinCond, JOIN_ALGO_HASH);
@@ -513,7 +515,7 @@ TEST_F(PlanJoinTest, hashJoinDoesNotMaterializeInputs) {
   }
   run("SELECT a.c1, b.c1 FROM st1s1 a JOIN st1s2 b ON a.tag1 = b.tag1");
   run("SELECT a.c1, b.c1 FROM st1 a JOIN st2 b ON a.c1 = b.c1");
-  run("SELECT a.c1, b.c1 FROM st1s1 a JOIN st1s2 b ON a.c1 + 1 = b.c1");
+  run("SELECT a.c1, b.c1 FROM st1s1 a JOIN st1s2 b ON CAST(a.c1 + 1 AS BIGINT) = b.c1");
   run("SELECT a.c1, b.c1, c.c1 FROM st1s1 a JOIN st1s2 b ON a.c1 = b.c1 "
       "JOIN st1s3 c ON b.c1 = c.c1");
 }
@@ -824,7 +826,7 @@ TEST_F(PlanJoinTest, nestedHashInputDoesNotInheritLeafOrder) {
       "(SELECT /*+ HASH_JOIN() */ a.ts, a.c1 FROM "
       "(SELECT * FROM stream_t2 ORDER BY ts DESC LIMIT 10) a JOIN "
       "(SELECT * FROM stream_t2 ORDER BY ts DESC LIMIT 10) b "
-      "ON a.c1 = 2 - b.c1) q";
+      "ON a.c1 = CAST(2 - b.c1 AS BIGINT)) q";
   const string peer =
       "(SELECT * FROM stream_t2 ORDER BY ts DESC LIMIT 10) c";
   for (bool right : {false, true}) {
@@ -871,7 +873,7 @@ TEST_F(PlanJoinTest, nestedHashInputBlocksStoredOrderFallback) {
     expectPhysiJoinDirectChildContract(pPlan);
   });
   for (const string order : {"ASC", "DESC"}) {
-    for (const string condition : {"a.ts = b.ts", "a.c1 = 2 - b.c1"}) {
+    for (const string condition : {"a.ts = b.ts", "a.c1 = CAST(2 - b.c1 AS BIGINT)"}) {
       const string input =
           "(SELECT /*+ HASH_JOIN() */ a.ts, a.c1 FROM "
           "(SELECT * FROM stream_t2 ORDER BY ts " + order +
@@ -891,7 +893,7 @@ TEST_F(PlanJoinTest, nestedHashInputBlocksStoredOrderFallback) {
       "q.c1, c.c1 FROM (SELECT /*+ HASH_JOIN() */ a.ts, a.c1 "
       "FROM ((SELECT * FROM stream_t2 ORDER BY ts ASC LIMIT 10) a "
       "LEFT ASOF JOIN stream_t2 b ON a.ts >= b.ts) "
-      "JOIN stream_t2 d ON a.c1 = 2 - d.c1) q "
+      "JOIN stream_t2 d ON a.c1 = CAST(2 - d.c1 AS BIGINT)) q "
       "LEFT JOIN stream_t2 c ON q.ts = c.ts";
   run("SELECT " + mixedInput);
   setLogicPlanCheck([](const SLogicNode* pRoot, bool optimized) {
@@ -1217,11 +1219,24 @@ TEST_F(PlanJoinTest, temporalJoinFederatedPrecision) {
     if (optimized) return;
     auto* join = findNode(root, QUERY_NODE_LOGIC_PLAN_JOIN);
     ASSERT_NE(join, nullptr);
-    auto* condition = (SOperatorNode*)((SJoinLogicNode*)join)->addPrimEqCond;
+    auto* temporal = (const SJoinLogicNode*)join;
+    auto* condition = (const SOperatorNode*)temporal->addPrimEqCond;
     ASSERT_NE(condition, nullptr);
-    ASSERT_EQ(nodeType(condition->pLeft), QUERY_NODE_FUNCTION);
-    EXPECT_STREQ(((SFunctionNode*)condition->pLeft)->functionName,
-                 "__timestamp_scale");
+    ASSERT_EQ(nodeType(condition->pLeft), QUERY_NODE_COLUMN);
+    EXPECT_EQ(((const SExprNode*)condition->pLeft)->resType.precision,
+              TSDB_TIME_PRECISION_MILLI);
+    if (IS_WINDOW_JOIN(temporal->subType)) {
+      auto* offset = (const SWindowOffsetNode*)temporal->pWindowOffset;
+      ASSERT_NE(offset, nullptr);
+      for (auto* bound : {offset->pStartOffset, offset->pEndOffset}) {
+        ASSERT_EQ(nodeType(bound), QUERY_NODE_VALUE);
+        EXPECT_EQ(((const SValueNode*)bound)->node.resType.precision,
+                  TSDB_TIME_PRECISION_MICRO);
+      }
+    }
+    ASSERT_EQ(nodeType(condition->pRight), QUERY_NODE_COLUMN);
+    EXPECT_EQ(((const SExprNode*)condition->pRight)->resType.precision,
+              TSDB_TIME_PRECISION_MICRO);
     auto* left = (SLogicNode*)nodesListGetNode(join->pChildren, 0);
     ASSERT_EQ(nodeType(left), QUERY_NODE_LOGIC_PLAN_SCAN);
     EXPECT_EQ(left->pConditions, nullptr);
@@ -1267,11 +1282,13 @@ TEST_F(PlanJoinTest, temporalJoinFederatedPrecision) {
     auto* condition = (const SOperatorNode*)(
         (const SJoinLogicNode*)join)->addPrimEqCond;
     ASSERT_NE(condition, nullptr);
-    ASSERT_EQ(QUERY_NODE_FUNCTION, nodeType(condition->pLeft));
-    auto* scale = (const SFunctionNode*)condition->pLeft;
-    EXPECT_EQ(FUNCTION_TYPE_TIMESTAMP_SCALE, scale->funcType);
-    EXPECT_EQ(QUERY_NODE_OPERATOR,
-              nodeType(nodesListGetNode(scale->pParameterList, 0)));
+    ASSERT_EQ(QUERY_NODE_OPERATOR, nodeType(condition->pLeft));
+    auto* key = (const SOperatorNode*)condition->pLeft;
+    EXPECT_EQ(OP_TYPE_ADD, key->opType);
+    EXPECT_EQ(TSDB_TIME_PRECISION_MILLI, key->node.resType.precision);
+    ASSERT_EQ(QUERY_NODE_COLUMN, nodeType(condition->pRight));
+    EXPECT_EQ(TSDB_TIME_PRECISION_MICRO,
+              ((const SExprNode*)condition->pRight)->resType.precision);
   });
   setPhysiPlanCheck([](const SQueryPlan* pPlan) {
     bool found = false;
@@ -1294,6 +1311,75 @@ TEST_F(PlanJoinTest, temporalJoinFederatedPrecision) {
   run("SELECT l.c1, r.c1 FROM stream_t2 l LEFT WINDOW JOIN "
       "join_remote.metrics r WINDOW_TIME(l.ts + 1s, r.ts) "
       "WINDOW_OFFSET(0u, 0u)");
+#endif
+}
+
+#ifdef TD_ENTERPRISE
+TEST_F(PlanJoinTest, federatedFloatingJoinRetainsOnOnlyColumn) {
+  struct RestoreFlag {
+    bool value;
+    ~RestoreFlag() { tsFederatedQueryEnable = value; }
+  } restore{tsFederatedQueryEnable};
+  tsFederatedQueryEnable = true;
+  g_mockCatalogService->createExtSource("float_remote", EXT_SOURCE_MYSQL, "127.0.0.1", 1, "user", "db", "");
+  g_mockCatalogService->createExtTable("float_remote", "", "", "metrics",
+                                       {{"ts", TSDB_DATA_TYPE_TIMESTAMP, true, false, false, "datetime"},
+                                        {"f", TSDB_DATA_TYPE_DOUBLE, false, true, false, "double"}},
+                                       TSDB_TIME_PRECISION_MILLI);
+  useDb("root", "test");
+  for (const string suffix : {"", " WHERE l.c1 > 0"}) {
+    run("SELECT l.c1 FROM t1 l JOIN float_remote.metrics r ON l.c4 = r.f" + suffix);
+    EXPECT_EQ(1, countPlanNode("PhysiThetaJoin"));
+  }
+}
+#endif
+
+TEST_F(PlanJoinTest, mixedPrecisionFederatedJoinAlgorithms) {
+#ifndef TD_ENTERPRISE
+  GTEST_SKIP() << "Federated query requires TD_ENTERPRISE";
+#else
+  struct RestoreFlag {
+    bool value;
+    ~RestoreFlag() { tsFederatedQueryEnable = value; }
+  } restore{tsFederatedQueryEnable};
+  tsFederatedQueryEnable = true;
+  useDb("root", "test");
+  for (bool nano : {false, true}) {
+    string name = nano ? "join_ns" : "join_us";
+    auto source = nano ? EXT_SOURCE_INFLUXDB : EXT_SOURCE_MYSQL;
+    g_mockCatalogService->createExtSource(name, source, "127.0.0.1", 1, "user",
+                                          "db", "");
+    vector<MockCatalogService::MockExtColDef> columns = {
+        {"ts", TSDB_DATA_TYPE_TIMESTAMP, true, false, false,
+         nano ? "Timestamp" : "datetime"},
+        {"region", TSDB_DATA_TYPE_INT, false, true, false,
+         nano ? "Int32" : "int"},
+        {"voltage", TSDB_DATA_TYPE_DOUBLE, false, true, false,
+         nano ? "Float64" : "double"},
+        {"current", TSDB_DATA_TYPE_DOUBLE, false, true, false,
+         nano ? "Float64" : "double"}};
+    auto precision =
+        nano ? TSDB_TIME_PRECISION_NANO : TSDB_TIME_PRECISION_MICRO;
+    g_mockCatalogService->createExtTable(name, "", "", "sensor", columns,
+                                         precision);
+  }
+  for (string left : {"join_ns", "join_us"}) {
+    string right = left == "join_ns" ? "join_us" : "join_ns";
+    string from = " FROM " + left + ".sensor m JOIN " + right +
+                  ".sensor p ON m.ts = p.ts AND m.region = p.region";
+    for (string sql : {"SELECT m.ts, m.voltage, p.current" + from,
+                       "SELECT abs(m.voltage - 220.0), p.current" + from,
+                       "SELECT csum(m.voltage), p.current" + from,
+                       "SELECT m.voltage, p.current" + from +
+                           " WHERE m.voltage > 219.0 AND p.current > 1.0"}) {
+      SCOPED_TRACE(sql);
+      run(sql);
+      EXPECT_EQ(1, countPlanNode("PhysiHashJoin"));
+      sql.insert(sizeof("SELECT ") - 1, "/*+ MERGE_JOIN() */ ");
+      run(sql);
+      EXPECT_EQ(1, countPlanNode("PhysiMergeJoin"));
+    }
+  }
 #endif
 }
 
@@ -1944,6 +2030,33 @@ TEST_F(PlanJoinTest, asofExplicitTimePrecedesInputOrdering) {
   }
 }
 
+TEST_F(PlanJoinTest, asofUsesSingleTimeEquality) {
+  useDb("root", "test");
+  for (const string side : {"LEFT", "RIGHT"}) {
+    for (const string leftKey : {"ts", "c3"}) {
+      for (const string rightKey : {"ts", "c3"}) {
+        SCOPED_TRACE(side + " l." + leftKey + " = r." + rightKey);
+        setLogicPlanCheck([=](const SLogicNode* root, bool optimized) {
+          auto* join = (const SJoinLogicNode*)findNode(
+              root, QUERY_NODE_LOGIC_PLAN_JOIN);
+          ASSERT_NE(join, nullptr);
+          auto* cond = (const SOperatorNode*)join->pPrimKeyEqCond;
+          ASSERT_NE(cond, nullptr);
+          EXPECT_EQ(cond->opType, OP_TYPE_EQUAL);
+          EXPECT_EQ(join->addPrimEqCond, nullptr);
+          ASSERT_EQ(nodeType(cond->pLeft), QUERY_NODE_COLUMN);
+          ASSERT_EQ(nodeType(cond->pRight), QUERY_NODE_COLUMN);
+          EXPECT_EQ(((const SColumnNode*)cond->pLeft)->colName, leftKey);
+          EXPECT_EQ(((const SColumnNode*)cond->pRight)->colName, rightKey);
+        });
+        run("SELECT l.c1, r.c1 FROM stream_t2 l " + side +
+            " ASOF JOIN stream_t2 r ON l.c1 = r.c1 AND r." + rightKey +
+            " = l." + leftKey);
+      }
+    }
+  }
+}
+
 TEST_F(PlanJoinTest, temporalJoinTagGroupsWithCorrectiveSort) {
   useDb("root", "test");
   for (const string side : {"LEFT", "RIGHT"}) {
@@ -2522,9 +2635,9 @@ TEST_F(PlanJoinTest, tbnameKeysStayOnJoinInputs) {
 TEST_F(PlanJoinTest, hashJoinExpressionSlotsKeepEvaluationType) {
   useDb("root", "test");
   runFullPlan("SELECT a.c1, b.c1 FROM st1 a JOIN st2 b "
-              "ON cast(a.c1 as bigint) = b.c1 + 1", checkPlanHashJoinInputs);
+              "ON a.c1 = cast(b.c1 + 1 as bigint)", checkPlanHashJoinInputs);
   runFullPlan("SELECT a.c1, b.c1 FROM st1 a JOIN st2 b "
-              "ON b.c1 + 1 = cast(a.c1 as bigint)", checkPlanHashJoinInputs);
+              "ON cast(b.c1 + 1 as bigint) = a.c1", checkPlanHashJoinInputs);
   runFullPlan("SELECT a.c1, b.c1 FROM (SELECT c1 FROM st1) a "
               "JOIN (SELECT c1 FROM st1) b ON b.c1 = a.c1", checkPlanHashJoinInputs);
 }
@@ -2591,6 +2704,48 @@ TEST_F(PlanJoinTest, StreamNestedOnOnlyColumnsBecomeCompositeKeys) {
   }
 }
 
+TEST_F(PlanJoinTest, rewrittenOuterJoinUsesOnlyTheExactHashKey) {
+  useDb("root", "test");
+  run("select l.c1,r.c1 from t1 l left join t1 r on l.c4=r.c5 where l.c1=r.c1");
+  ASSERT_EQ(1, countPlanNode("PhysiHashJoin"));
+  checkHashJoins([](const SHashJoinPhysiNode& join) {
+    EXPECT_EQ(JOIN_TYPE_INNER, join.joinType);
+    for (auto* keys : {join.pOnLeft, join.pOnRight}) {
+      ASSERT_EQ(1, LIST_LENGTH(keys));
+      auto* key = nodesListGetNode(keys, 0);
+      ASSERT_EQ(QUERY_NODE_COLUMN, nodeType(key));
+      EXPECT_STREQ("c1", reinterpret_cast<const SColumnNode*>(key)->colName);
+    }
+    ASSERT_NE(nullptr, join.pFullOnCond);
+    ASSERT_EQ(QUERY_NODE_OPERATOR, nodeType(join.pFullOnCond));
+    auto* residual = reinterpret_cast<const SOperatorNode*>(join.pFullOnCond);
+    EXPECT_EQ(OP_TYPE_EQUAL, residual->opType);
+    EXPECT_EQ(TSDB_DATA_TYPE_DOUBLE, reinterpret_cast<const SExprNode*>(residual->pLeft)->resType.type);
+    EXPECT_EQ(TSDB_DATA_TYPE_DOUBLE, reinterpret_cast<const SExprNode*>(residual->pRight)->resType.type);
+  });
+}
+
+TEST_F(PlanJoinTest, StreamFloatingEqualityRetainsWindowTimeKey) {
+  useDb("root", "stream_streamdb");
+  runCreateStream("create stream stream_streamdb.s_float interval(1s) sliding(1s) "
+                  "from stream_triggerdb.st1 partition by tbname into stream_outdb.stream_out as "
+                  "select a.ts, a.f from (select _twend ts, c4 f from stream_querydb.t1) a "
+                  "join (select _twend ts, c5 f from stream_querydb.t1) b "
+                  "on a.ts=b.ts and a.f=b.f");
+  int joins = 0;
+  checkHashJoins([&](const SHashJoinPhysiNode& join) {
+    ++joins;
+    EXPECT_TRUE(join.multiGroupJoin);
+    EXPECT_NE(nullptr, join.pFullOnCond);
+    for (auto* keys : {join.pOnLeft, join.pOnRight}) {
+      ASSERT_EQ(1, LIST_LENGTH(keys));
+      auto* key = reinterpret_cast<SExprNode*>(nodesListGetNode(keys, 0));
+      EXPECT_EQ(TSDB_DATA_TYPE_TIMESTAMP, key->resType.type);
+    }
+  });
+  EXPECT_EQ(1, joins);
+}
+
 TEST_F(PlanJoinTest, NestedOnOnlyTagAndColumnBecomeCompositeKeys) {
   useDb("root", "test");
   run("select /*+ hash_join() */ a.ts, a.c1 from st1 a join st1 b on a.ts=b.ts "
@@ -2621,7 +2776,7 @@ class PlanBroadcastReuseTest : public testing::Test {
 
   void SetUp() override {
     runner = make<SSubplan>(QUERY_NODE_PHYSICAL_SUBPLAN);
-    window = make<SExternalWindowPhysiNode>(QUERY_NODE_PHYSICAL_PLAN_EXTERNAL_WINDOW);
+    window = make<SExternalWindowPhysiNode>(QUERY_NODE_PHYSICAL_PLAN_HASH_EXTERNAL);
     exchange = make<SExchangePhysiNode>(QUERY_NODE_PHYSICAL_PLAN_EXCHANGE);
     runner->pNode = &window->window.node;
     runner->inheritedMultiGroupJoin = true;
@@ -2853,8 +3008,7 @@ TEST(PlanBroadcastReuseFixtureTest, PersistedCustomerPlan) {
   ASSERT_EQ(20, LIST_LENGTH(readers));
   int32_t                          accepted = 0, dependent = 0;
   std::function<void(SPhysiNode*)> check = [&](SPhysiNode* node) {
-    if (nodeType(node) == QUERY_NODE_PHYSICAL_PLAN_EXTERNAL_WINDOW ||
-        nodeType(node) == QUERY_NODE_PHYSICAL_PLAN_HASH_EXTERNAL) {
+    if (nodeType(node) == QUERY_NODE_PHYSICAL_PLAN_HASH_EXTERNAL) {
       auto* window = reinterpret_cast<SExternalWindowPhysiNode*>(node);
       auto* child = nodesListGetNode(node->pChildren, 0);
       if (child && nodeType(child) == QUERY_NODE_PHYSICAL_PLAN_EXCHANGE) {
@@ -3040,14 +3194,39 @@ TEST_F(PlanBroadcastReuseTest, FixedReuseRemainsIndependent) {
 
 TEST_F(PlanJoinTest, BroadcastScalarPlaceholderFamilies) {
   useDb("root", "stream_streamdb");
-  for (const char* projection : {"_tgrpid", "%%1", "%%tbname", "_tlocaltime, _tgrpid", "c1, _tgrpid, %%1, %%tbname"}) {
+  auto checkBroadcast = [&](const string& db, const string& projection) {
     SCOPED_TRACE(projection);
-    runCreateStream(string("create stream stream_streamdb.s_broadcast interval(1s) sliding(1s) ") +
-                    "from stream_triggerdb.st1 partition by tbname into stream_outdb.stream_out as select " +
-                    (string(projection) == "_tlocaltime, _tgrpid" ? "" : "ts, ") + projection +
-                    " from stream_querydb.stream_t2");
+    runCreateStream(
+        "create stream stream_streamdb.s_broadcast interval(1s) sliding(1s) "
+        "from stream_triggerdb.st1 partition by tbname into " +
+        db + ".stream_out as select " + projection +
+        " from stream_querydb.stream_t2");
     EXPECT_TRUE(findPlanNode("ExternalWindow"));
     EXPECT_TRUE(planContains("\"ExtWinInputMode\":\"1\""));
+  };
+  checkBroadcast("stream_outdb", "ts, _tgrpid");
+  checkBroadcast("stream_outdb", "ts, %%1");
+  checkBroadcast("stream_outdb", "ts, %%tbname");
+  checkBroadcast("clock_out_db", "_tlocaltime, _tgrpid");
+  checkBroadcast("stream_outdb", "ts, c1, _tgrpid, %%1, %%tbname");
+}
+
+TEST_F(PlanJoinTest, BroadcastExcludesOffsetAndPartitionedInput) {
+  useDb("root", "stream_streamdb");
+  const string query =
+      "create stream stream_streamdb.s_broadcast interval(1s) sliding(1s) "
+      "from stream_triggerdb.st1 partition by tbname into "
+      "stream_outdb.stream_out as select ts, c2, _tgrpid "
+      "from stream_querydb.stream_t2";
+  runCreateStream(query);
+  ASSERT_TRUE(planContains("\"ExtWinInputMode\":\"1\""));
+
+  for (const char* suffix : {" offset 1", " limit 1 offset 1",
+                             " partition by c2",
+                             " partition by c2 limit 1 offset 1"}) {
+    SCOPED_TRACE(suffix);
+    runCreateStream(query + suffix);
+    EXPECT_FALSE(planContains("\"ExtWinInputMode\":\"1\""));
   }
 }
 
@@ -3065,7 +3244,8 @@ TEST_F(PlanJoinTest, BroadcastIdlePlaceholders) {
   runCreateStream(
       "create stream stream_streamdb.s_broadcast interval(1s) sliding(1s) "
       "from stream_triggerdb.stream_t1 stream_options(idle_timeout(5s) | event_type(idle)) "
-      "into stream_outdb.stream_out as select _tidlestart, _tidleend, c1 from stream_querydb.stream_t2");
+      "into clock_out_db.stream_out as select _tidlestart, _tidleend, c1 "
+      "from stream_querydb.stream_t2");
   EXPECT_TRUE(findPlanNode("ExternalWindow"));
 }
 
@@ -3117,7 +3297,7 @@ TEST_F(PlanJoinTest, BroadcastPeriodPlaceholders) {
   useDb("root", "stream_streamdb");
   runCreateStream(
       "create stream stream_streamdb.s_broadcast period(1s) "
-      "from stream_triggerdb.stream_t1 into stream_outdb.stream_out as "
+      "from stream_triggerdb.stream_t1 into clock_out_db.stream_out as "
       "select _tprev_localtime, _tnext_localtime, _tlocaltime, c1 from stream_querydb.stream_t2");
   EXPECT_TRUE(findPlanNode("ExternalWindow"));
 }
@@ -3413,6 +3593,279 @@ TEST_F(PlanJoinTest, StreamLocalWindowJoinKeepsDynamicSource) {
         }
         EXPECT_EQ(2, filteredReaders);
       });
+}
+
+TEST_F(PlanJoinTest, StreamPureLastVirtualStableUsesVtbAggWithoutExternalWindow) {
+  useDb("root", "stream_streamdb");
+  const auto* vcolsMeta = getSysTableMeta(TSDB_INFORMATION_SCHEMA_DB, TSDB_INS_TABLE_VC_COLS);
+  ASSERT_NE(nullptr, vcolsMeta);
+  auto& vcolsBuilder = g_mockCatalogService->createTableBuilder(
+      TSDB_INFORMATION_SCHEMA_DB, TSDB_INS_TABLE_VC_COLS, TSDB_SYSTEM_TABLE, vcolsMeta->colNum);
+  for (int32_t i = 0; i < vcolsMeta->colNum; ++i) {
+    vcolsBuilder.addColumn(vcolsMeta->schema[i].name, vcolsMeta->schema[i].type, vcolsMeta->schema[i].bytes);
+  }
+  vcolsBuilder.done();
+  g_mockCatalogService
+      ->createTableBuilder("stream_triggerdb", "vst_h3002_last", TSDB_SUPER_TABLE, 4, 0)
+      .setPrecision(TSDB_TIME_PRECISION_MILLI)
+      .setVgid(1)
+      .setVirtualSuperTable(true, false)
+      .addColumn("ts", TSDB_DATA_TYPE_TIMESTAMP)
+      .addColumn("c1", TSDB_DATA_TYPE_INT)
+      .addColumn("c2", TSDB_DATA_TYPE_INT)
+      .addColumn("c3", TSDB_DATA_TYPE_INT)
+      .done();
+
+  const string prefix =
+      "create stream stream_streamdb.s_h3002_last interval(1s) sliding(1s) "
+      "from stream_triggerdb.vst_h3002_last partition by tbname into stream_outdb.stream_out as ";
+  const string lookback2d = " from %%tbname where ts > _twend - 2d and ts <= _twend";
+  const string lookbackStart = " from %%tbname where ts > _twstart - 1h and ts <= _twend";
+  const string windowRange = " from %%tbname where ts >= _twstart and ts < _twend";
+
+  auto checkStream = [&](const string& query, const string& range, bool expectVtbAgg,
+                         bool expectExternalWindow) {
+    SCOPED_TRACE(query);
+    runCreateStream(prefix + query + range);
+    EXPECT_EQ(expectVtbAgg, planContains("\"QueryType\":\"4\""));
+    EXPECT_EQ(expectExternalWindow, findPlanNode("ExternalWindow"));
+  };
+
+  checkStream(
+      "select _twend+0s as output_timestamp, last(c1) as c1, last(c2) as c2",
+      lookback2d, true, false);
+  checkStream(
+      "select _twend+0s as output_timestamp, last(c1) as c1, last(c1) as c1_dup, 1 as marker",
+      lookback2d, true, false);
+  checkStream(
+      "select _twstart+0s as output_timestamp, last(c1) as c1, last(c3) as c3",
+      lookbackStart, true, false);
+  checkStream(
+      "select _twend+0s as output_timestamp, last(c1) as c1, last(c2) as c2",
+      windowRange, true, false);
+  checkStream(
+      "select _twend+0s as output_timestamp, last(c1)+0 as c1",
+      lookback2d, false, true);
+  checkStream(
+      "select _twend+0s as output_timestamp, last(c1) as c1, avg(c2) as c2",
+      lookback2d, false, true);
+  checkStream(
+      "select _twend+0s as output_timestamp, first(c1) as c1",
+      lookback2d, false, true);
+  checkStream(
+      "select _twend+0s as output_timestamp, last(c1) as c1",
+      lookback2d, true, false);
+  checkStream(
+      "select cast(_tlocaltime/1000000 as timestamp)+0s as output_timestamp, last(c1) as c1",
+      windowRange, false, true);
+  runCreateStream(
+      prefix + "select _twend+0s as output_timestamp, last(c1) as c1 from %%tbname "
+               "where ts > _twend - 2d and ts <= _twend and c1 > 0");
+  EXPECT_FALSE(planContains("\"QueryType\":\"4\""));
+  EXPECT_TRUE(findPlanNode("ExternalWindow"));
+  runCreateStream(
+      "create stream stream_streamdb.s_h3002_real interval(1s) sliding(1s) "
+      "from stream_triggerdb.stream_t1 into stream_outdb.stream_out as "
+      "select _twend+0s as output_timestamp, last(c1) as c1 "
+      "from stream_querydb.stream_t1 where ts > _twend - 2d and ts <= _twend");
+  EXPECT_FALSE(planContains("\"QueryType\":\"4\""));
+  EXPECT_TRUE(findPlanNode("ExternalWindow"));
+  runCreateStream(
+      "create stream stream_streamdb.s_h3002_state state_window(c1) extend(1) "
+      "from stream_triggerdb.vst_h3002_last partition by tbname into stream_outdb.stream_out as "
+      "select _twend+0s as output_timestamp, last(c1) as c1 from %%tbname "
+      "where ts > _twend - 2d and ts <= _twend");
+  EXPECT_FALSE(planContains("\"QueryType\":\"4\""));
+  EXPECT_TRUE(findPlanNode("ExternalWindow"));
+  runCreateStream(
+      "create stream stream_streamdb.s_h3002_nested window("
+      "state_window(c1) extend(1) as w_outer, count_window(2,1)) "
+      "from stream_triggerdb.vst_h3002_last partition by tbname into stream_outdb.stream_out as "
+      "select w_outer._twstart as output_timestamp, last(c1) as c1 from %%tbname "
+      "where ts > _twend - 2d and ts <= _twend");
+  EXPECT_FALSE(planContains("\"QueryType\":\"4\""));
+  EXPECT_TRUE(findPlanNode("ExternalWindow"));
+
+  g_mockCatalogService
+      ->createTableBuilder("stream_triggerdb", "vst_h3002_last_us", TSDB_SUPER_TABLE, 2, 0)
+      .setPrecision(TSDB_TIME_PRECISION_MICRO)
+      .setVgid(1)
+      .setVirtualSuperTable(true, false)
+      .addColumn("ts", TSDB_DATA_TYPE_TIMESTAMP)
+      .addColumn("c1", TSDB_DATA_TYPE_INT)
+      .done();
+  runCreateStream(
+      "create stream stream_streamdb.s_h3002_micro interval(1s) sliding(1s) "
+      "from stream_triggerdb.vst_h3002_last_us partition by tbname "
+      "into out_us.stream_out as "
+      "select _twend+0s as output_timestamp, last(c1) as c1 from %%tbname "
+      "where ts > _twend - 2d and ts <= _twend");
+  EXPECT_FALSE(planContains("\"QueryType\":\"4\""));
+  EXPECT_TRUE(findPlanNode("ExternalWindow"));
+
+  runCreateStream(
+      "create stream stream_streamdb.s_h3002_low_latency interval(1s) sliding(1s) "
+      "from stream_triggerdb.vst_h3002_last partition by tbname "
+      "stream_options(low_latency_calc) notify('ws://localhost:6042/eventReceive') on(window_close) "
+      "into stream_outdb.stream_out as "
+      "select _twend+0s as output_timestamp, last(c1) as c1 from %%tbname "
+      "where ts > _twend - 2d and ts <= _twend");
+  EXPECT_FALSE(planContains("\"QueryType\":\"4\""));
+  EXPECT_TRUE(findPlanNode("ExternalWindow"));
+
+  runCreateStream(
+      "create stream stream_streamdb.s_h3002_notify_only interval(1s) sliding(1s) "
+      "from stream_triggerdb.vst_h3002_last partition by tbname "
+      "stream_options(calc_notify_only) notify('ws://localhost:6042/eventReceive') on(window_close) "
+      "as select _twend+0s as output_timestamp, last(c1) as c1 from %%tbname "
+      "where ts > _twend - 2d and ts <= _twend");
+  EXPECT_TRUE(planContains("\"QueryType\":\"4\""));
+  EXPECT_FALSE(findPlanNode("ExternalWindow"));
+
+  runCreateStream(
+      "create stream stream_streamdb.s_h3002_nested_interval window("
+      "count_window(2,2) as w_outer, interval(1m) sliding(1m)) "
+      "from stream_triggerdb.vst_h3002_last partition by tbname into stream_outdb.stream_out as "
+      "select _twend+0s as output_timestamp, last(c1) as c1 from %%tbname "
+      "where ts >= _twstart and ts < _twend");
+  EXPECT_FALSE(planContains("\"QueryType\":\"4\""));
+  EXPECT_TRUE(findPlanNode("ExternalWindow"));
+
+  g_mockCatalogService
+      ->createTableBuilder("stream_triggerdb", "vst_h3002_last_varchar_max", TSDB_SUPER_TABLE, 2, 0)
+      .setPrecision(TSDB_TIME_PRECISION_MILLI)
+      .setVgid(1)
+      .setVirtualSuperTable(true, false)
+      .addColumn("ts", TSDB_DATA_TYPE_TIMESTAMP)
+      // Even a declaration small enough for SFirstLastRes must fall back:
+      // a virtual child can bind a wider VARCHAR source than the stable
+      // declaration, so the planner cannot bound each per-source partial state.
+      .addColumn("c1", TSDB_DATA_TYPE_VARCHAR, 65447)
+      .done();
+  runCreateStream(
+      "create stream stream_streamdb.s_h3002_varchar_max interval(1s) sliding(1s) "
+      "from stream_triggerdb.vst_h3002_last_varchar_max partition by tbname into stream_outdb.stream_out as "
+      "select _twend+0s as output_timestamp, last(c1) as c1 from %%tbname "
+      "where ts > _twend - 2d and ts <= _twend");
+  // A child vtable can bind a wider varlen source than the stable declaration,
+  // so no varlen LAST projection can guarantee its per-source partial state fits.
+  EXPECT_FALSE(planContains("\"QueryType\":\"4\""));
+  EXPECT_TRUE(findPlanNode("ExternalWindow"));
+
+  g_mockCatalogService
+      ->createTableBuilder("stream_triggerdb", "vst_h3002_last_varchar_over", TSDB_SUPER_TABLE, 2, 0)
+      .setPrecision(TSDB_TIME_PRECISION_MILLI)
+      .setVgid(1)
+      .setVirtualSuperTable(true, false)
+      .addColumn("ts", TSDB_DATA_TYPE_TIMESTAMP)
+      .addColumn("c1", TSDB_DATA_TYPE_VARCHAR, 65448)
+      .done();
+  runCreateStream(
+      "create stream stream_streamdb.s_h3002_varchar_over interval(1s) sliding(1s) "
+      "from stream_triggerdb.vst_h3002_last_varchar_over partition by tbname into stream_outdb.stream_out as "
+      "select _twend+0s as output_timestamp, last(c1) as c1 from %%tbname "
+      "where ts > _twend - 2d and ts <= _twend");
+  EXPECT_FALSE(planContains("\"QueryType\":\"4\""));
+  EXPECT_TRUE(findPlanNode("ExternalWindow"));
+
+  // VARCHAR(65517) is stored as 65519 column bytes, matching the review case.
+  g_mockCatalogService
+      ->createTableBuilder("stream_triggerdb", "vst_h3002_last_varchar_wide", TSDB_SUPER_TABLE, 2, 0)
+      .setPrecision(TSDB_TIME_PRECISION_MILLI)
+      .setVgid(1)
+      .setVirtualSuperTable(true, false)
+      .addColumn("ts", TSDB_DATA_TYPE_TIMESTAMP)
+      .addColumn("c1", TSDB_DATA_TYPE_VARCHAR, 65519)
+      .done();
+  runCreateStream(
+      "create stream stream_streamdb.s_h3002_varchar_wide interval(1s) sliding(1s) "
+      "from stream_triggerdb.vst_h3002_last_varchar_wide partition by tbname into stream_outdb.stream_out as "
+      "select _twend+0s as output_timestamp, last(c1) as c1 from %%tbname "
+      "where ts > _twend - 2d and ts <= _twend");
+  EXPECT_FALSE(planContains("\"QueryType\":\"4\""));
+  EXPECT_TRUE(findPlanNode("ExternalWindow"));
+}
+
+TEST_F(PlanJoinTest, crossPrecisionStateWindowKeepsVirtualScan) {
+  useDb("root", "test");
+  g_mockCatalogService
+      ->createTableBuilder("test", "state_src_us", TSDB_NORMAL_TABLE, 2)
+      .setPrecision(TSDB_TIME_PRECISION_MICRO)
+      .setVgid(1)
+      .addColumn("ts", TSDB_DATA_TYPE_TIMESTAMP)
+      .addColumn("status", TSDB_DATA_TYPE_INT)
+      .done();
+  g_mockCatalogService
+      ->createTableBuilder("test", "state_src_ms_a", TSDB_NORMAL_TABLE, 2)
+      .setPrecision(TSDB_TIME_PRECISION_MILLI)
+      .setVgid(1)
+      .addColumn("ts", TSDB_DATA_TYPE_TIMESTAMP)
+      .addColumn("status", TSDB_DATA_TYPE_INT)
+      .done();
+  g_mockCatalogService
+      ->createTableBuilder("test", "state_src_ms_b", TSDB_NORMAL_TABLE, 2)
+      .setPrecision(TSDB_TIME_PRECISION_MILLI)
+      .setVgid(1)
+      .addColumn("ts", TSDB_DATA_TYPE_TIMESTAMP)
+      .addColumn("v", TSDB_DATA_TYPE_INT)
+      .done();
+  g_mockCatalogService
+      ->createTableBuilder("test", "state_vt_ns_single",
+                           TSDB_VIRTUAL_NORMAL_TABLE, 2)
+      .setPrecision(TSDB_TIME_PRECISION_NANO)
+      .setVgid(1)
+      .addColumn("ts", TSDB_DATA_TYPE_TIMESTAMP)
+      .addColumn("status", TSDB_DATA_TYPE_INT)
+      .done();
+  g_mockCatalogService
+      ->createTableBuilder("test", "state_vt_ns_multi",
+                           TSDB_VIRTUAL_NORMAL_TABLE, 3)
+      .setPrecision(TSDB_TIME_PRECISION_NANO)
+      .setVgid(1)
+      .addColumn("ts", TSDB_DATA_TYPE_TIMESTAMP)
+      .addColumn("s", TSDB_DATA_TYPE_INT)
+      .addColumn("v", TSDB_DATA_TYPE_INT)
+      .done();
+  g_mockCatalogService
+      ->createTableBuilder("test", "state_vt_ms_same", TSDB_VIRTUAL_NORMAL_TABLE, 3)
+      .setPrecision(TSDB_TIME_PRECISION_MILLI)
+      .setVgid(1)
+      .addColumn("ts", TSDB_DATA_TYPE_TIMESTAMP)
+      .addColumn("s", TSDB_DATA_TYPE_INT)
+      .addColumn("v", TSDB_DATA_TYPE_INT)
+      .done();
+
+  auto makeRef = [](int32_t id, const char* refTable, const char* refCol) {
+    SColRef ref = {};
+    ref.id = id;
+    ref.hasRef = true;
+    tstrncpy(ref.refDbName, "test", sizeof(ref.refDbName));
+    tstrncpy(ref.refTableName, refTable, sizeof(ref.refTableName));
+    tstrncpy(ref.refColName, refCol, sizeof(ref.refColName));
+    return ref;
+  };
+  g_mockCatalogService->setTableRefs("test", "state_vt_ns_single",
+                                     {makeRef(2, "state_src_us", "status")}, {});
+  g_mockCatalogService->setTableRefs("test", "state_vt_ns_multi",
+                                     {makeRef(2, "state_src_us", "status"),
+                                      makeRef(3, "state_src_ms_b", "v")},
+                                     {});
+  g_mockCatalogService->setTableRefs("test", "state_vt_ms_same",
+                                     {makeRef(2, "state_src_ms_a", "status"),
+                                      makeRef(3, "state_src_ms_b", "v")},
+                                     {});
+
+  run("SELECT _wstart, _wend, SUM(status) FROM state_vt_ns_single "
+      "WHERE ts = 1704067201000000000 AND status = 8 STATE_WINDOW(status)");
+  EXPECT_TRUE(findPlanNode("VirtualTableScan"));
+
+  run("SELECT _wstart, _wend, SUM(v) FROM state_vt_ns_multi "
+      "WHERE ts = 1704067201000000000 AND s = 8 STATE_WINDOW(s)");
+  EXPECT_TRUE(findPlanNode("VirtualTableScan"));
+
+  run("SELECT _wstart, _wend, SUM(v) FROM state_vt_ms_same "
+      "WHERE ts = 1704067201000 AND s = 8 STATE_WINDOW(s)");
+  EXPECT_FALSE(findPlanNode("VirtualTableScan"));
 }
 
 namespace {
@@ -4298,9 +4751,6 @@ TEST_F(PlanJoinTest, nestedTemporalValidatesSelectedPrecision) {
       .done();
   const vector<pair<string, int32_t>> invalid = {
       {"SELECT a.c1 FROM st1s1 a LEFT WINDOW JOIN "
-       "(testus.nested_nano b JOIN testus.nested_nano c ON b.ts = c.ts) "
-       "WINDOW_OFFSET(-1s, 1s)", TSDB_CODE_PAR_NOT_SUPPORT_JOIN},
-      {"SELECT a.c1 FROM st1s1 a LEFT WINDOW JOIN "
        "(st1s2 b JOIN st1s3 c ON b.ts = c.ts) WINDOW_OFFSET(-1u, 1u)",
        TSDB_CODE_PAR_INVALID_WIN_OFFSET_UNIT},
       {"SELECT a.c1 FROM (st1s1 a JOIN st1s2 b ON a.ts = b.ts) "
@@ -4319,6 +4769,9 @@ TEST_F(PlanJoinTest, nestedTemporalValidatesSelectedPrecision) {
   setPhysiPlanCheck([](const SQueryPlan* pPlan) {
     expectPhysiJoinDirectChildContract(pPlan);
   });
+  run("SELECT a.c1 FROM st1s1 a LEFT WINDOW JOIN "
+      "(testus.nested_nano b JOIN testus.nested_nano c ON b.ts = c.ts) "
+      "WINDOW_OFFSET(-1b, 1b)");
   run("SELECT a.c1 FROM st1s1 a LEFT ASOF JOIN "
       "(testus.nested_nano b JOIN testus.nested_nano c ON b.ts = c.ts)");
 }
@@ -4640,4 +5093,437 @@ TEST_F(PlanJoinTest, nestedTemporalOverSubqueryJoin) {
   run("SELECT a.c1 FROM stream_t2 a LEFT WINDOW JOIN "
       "(SELECT b.ts, b.c1 FROM stream_t2 b JOIN stream_t2 c "
       "ON b.ts = c.ts) q WINDOW_TIME(a.c3, q.ts) WINDOW_OFFSET(-1s, 1s)");
+}
+
+TEST_F(PlanJoinTest, thetaFloatSortWindowSelection) {
+  useDb("root", "test");
+
+  auto checkThetaSortKeys = [&](const string& sql, bool expectTheta, bool expectSortKeys, uint8_t expectLeftType = 0,
+                                uint8_t expectRightType = 0, bool expectRewrittenInner = false) {
+    SCOPED_TRACE(sql);
+    int thetaCount = 0;
+    int hashCount = 0;
+    setPhysiPlanCheck([&](const SQueryPlan* pPlan) {
+      SNode* pLevel = nullptr;
+      FOREACH(pLevel, pPlan->pSubplans) {
+        SNode* pSub = nullptr;
+        FOREACH(pSub, reinterpret_cast<const SNodeListNode*>(pLevel)->pNodeList) {
+          const auto* pSubplan = reinterpret_cast<const SSubplan*>(pSub);
+          std::function<void(const SPhysiNode*)> visit = [&](const SPhysiNode* pNode) {
+            if (pNode == nullptr) return;
+            if (nodeType(pNode) == QUERY_NODE_PHYSICAL_PLAN_HASH_JOIN) {
+              ++hashCount;
+            } else if (nodeType(pNode) == QUERY_NODE_PHYSICAL_PLAN_THETA_JOIN) {
+              ++thetaCount;
+              const auto* pJoin = reinterpret_cast<const SThetaJoinPhysiNode*>(pNode);
+              if (expectRewrittenInner) EXPECT_EQ(JOIN_TYPE_INNER, pJoin->joinType);
+              if (expectSortKeys) {
+                ASSERT_EQ(1, LIST_LENGTH(pJoin->pOnLeft));
+                ASSERT_EQ(1, LIST_LENGTH(pJoin->pOnRight));
+                const auto* pLeftKey = reinterpret_cast<const SColumnNode*>(nodesListGetNode(pJoin->pOnLeft, 0));
+                const auto* pRightKey = reinterpret_cast<const SColumnNode*>(nodesListGetNode(pJoin->pOnRight, 0));
+                EXPECT_EQ(pJoin->leftPrimSlotId, pLeftKey->dataBlockId);
+                EXPECT_EQ(pJoin->rightPrimSlotId, pRightKey->dataBlockId);
+                if (expectLeftType != 0) EXPECT_EQ(expectLeftType, pLeftKey->node.resType.type);
+                if (expectRightType != 0) EXPECT_EQ(expectRightType, pRightKey->node.resType.type);
+              } else {
+                EXPECT_EQ(0, LIST_LENGTH(pJoin->pOnLeft));
+                EXPECT_EQ(0, LIST_LENGTH(pJoin->pOnRight));
+              }
+            }
+            SNode* pChild = nullptr;
+            FOREACH(pChild, pNode->pChildren) { visit(reinterpret_cast<const SPhysiNode*>(pChild)); }
+          };
+          visit(pSubplan->pNode);
+        }
+      }
+    });
+    run(sql);
+    EXPECT_EQ(expectTheta ? 1 : 0, thetaCount);
+    if (!expectTheta) EXPECT_GT(hashCount, 0);
+  };
+
+  // Direct float/double equality combinations and operand order (t1.c4 is DOUBLE).
+  checkThetaSortKeys("SELECT a.f, b.f FROM (SELECT CAST(c4 AS FLOAT) f FROM t1) a "
+                     "JOIN (SELECT CAST(c4 AS FLOAT) f FROM t1) b ON a.f = b.f",
+                     true, true, TSDB_DATA_TYPE_FLOAT, TSDB_DATA_TYPE_FLOAT);
+  checkThetaSortKeys("SELECT a.c1, b.c1 FROM t1 a JOIN t1 b ON a.c4 = b.c4", true, true, TSDB_DATA_TYPE_DOUBLE,
+                     TSDB_DATA_TYPE_DOUBLE);
+  checkThetaSortKeys("SELECT a.f, b.c1 FROM (SELECT CAST(c4 AS FLOAT) f FROM t1) a JOIN t1 b ON a.f = b.c4", true, true,
+                     TSDB_DATA_TYPE_FLOAT, TSDB_DATA_TYPE_DOUBLE);
+  checkThetaSortKeys("SELECT a.c1, b.f FROM t1 a JOIN (SELECT CAST(c4 AS FLOAT) f FROM t1) b ON a.c4 = b.f", true, true,
+                     TSDB_DATA_TYPE_DOUBLE, TSDB_DATA_TYPE_FLOAT);
+  checkThetaSortKeys("SELECT a.f, b.c1 FROM (SELECT CAST(c4 AS FLOAT) f FROM t1) a JOIN t1 b ON b.c4 = a.f", true, true,
+                     TSDB_DATA_TYPE_FLOAT, TSDB_DATA_TYPE_DOUBLE);
+
+  // Join types: outer, semi, anti, and implicit INNER via WHERE.
+  checkThetaSortKeys("SELECT a.c1, b.c1 FROM t1 a LEFT JOIN t1 b ON a.c4 = b.c4", true, true);
+  checkThetaSortKeys("SELECT a.c1, b.c1 FROM t1 a RIGHT JOIN t1 b ON a.c4 = b.c4", true, true);
+  checkThetaSortKeys("SELECT a.c1, b.c1 FROM t1 a FULL JOIN t1 b ON a.c4 = b.c4", true, true);
+  checkThetaSortKeys("SELECT a.c1 FROM t1 a LEFT SEMI JOIN t1 b ON a.c4 = b.c4", true, true);
+  checkThetaSortKeys("SELECT b.c1 FROM t1 a RIGHT SEMI JOIN t1 b ON a.c4 = b.c4", true, true);
+  checkThetaSortKeys("SELECT a.c1 FROM t1 a LEFT ANTI JOIN t1 b ON a.c4 = b.c4", true, true);
+  checkThetaSortKeys("SELECT b.c1 FROM t1 a RIGHT ANTI JOIN t1 b ON a.c4 = b.c4", true, true);
+  checkThetaSortKeys("SELECT a.c1, b.c1 FROM t1 a, t1 b WHERE a.c4 = b.c5", true, true, TSDB_DATA_TYPE_DOUBLE,
+                     TSDB_DATA_TYPE_DOUBLE);
+
+  checkThetaSortKeys("SELECT a.c1, b.c1 FROM t1 a JOIN t1 b ON a.c4 = b.c4 AND a.c5 = b.c5", true, true);
+  checkThetaSortKeys("SELECT a.c1, b.c1 FROM t1 a JOIN t1 b ON a.c1 > b.c1 AND a.c4 = b.c4", true, true);
+
+  // Equalities inside a disjunction cannot bound the candidate rows.
+  checkThetaSortKeys("SELECT a.c1, b.c1 FROM t1 a JOIN t1 b ON (a.c4 = b.c4 OR a.c5 = b.c5) AND a.c1 > b.c1",
+                     true, false);
+  checkThetaSortKeys("SELECT /*+ JOIN_ALGO(THETA) */ a.c1, b.c1 FROM t1 a JOIN t1 b ON a.c4 = b.c4", true, false);
+  checkThetaSortKeys("SELECT a.c1, b.c1 FROM t1 a JOIN t1 b ON a.c4 = b.c4 AND a.c1 > b.c1", true, true);
+  checkThetaSortKeys("SELECT a.c1, b.c1 FROM t1 a JOIN t1 b ON a.c4 = b.c4 OR a.c5 = b.c5", true, false);
+  // The null-rejecting WHERE equality becomes a conjunct after rewriting LEFT to INNER.
+  checkThetaSortKeys("SELECT a.c1, b.c1 FROM t1 a LEFT JOIN t1 b ON a.c1 > b.c1 WHERE a.c4 = b.c4",
+                     true, true, 0, 0, true);
+  checkThetaSortKeys("SELECT a.c1, b.c1 FROM t1 a LEFT JOIN t1 b ON a.c1 > b.c1 "
+                     "WHERE a.c4 = b.c4 OR b.c4 IS NULL", true, false);
+  checkThetaSortKeys("SELECT a.c1, b.c1 FROM t1 a JOIN t1 b ON a.c4 = b.c1", true, false);
+  checkThetaSortKeys("SELECT a.c1, b.c1 FROM t1 a JOIN t1 b ON a.c4 + 1.0 = b.c4", true, false);
+  checkThetaSortKeys("SELECT a.c1, b.c1 FROM t1 a JOIN t1 b ON a.c1 = b.c1 AND a.c4 = b.c4", false, false);
+}
+
+TEST_F(PlanJoinTest, StreamSingleGroupFloatJoinSkipsThetaSortWindow) {
+  useDb("root", "stream_streamdb");
+  int thetaJoins = 0;
+  runCreateStream("create stream stream_streamdb.s_theta_float interval(1s) sliding(1s) "
+                  "from stream_triggerdb.t1 into stream_outdb.stream_out as "
+                  "select _twend ts, a.c1 from stream_querydb.t1 a "
+                  "join stream_querydb.t1 b on a.c4 = b.c4",
+                  [&](const SQueryPlan& plan, const SArray*) {
+                    visitCalcSubplans(plan, [&](const SSubplan& sub) {
+                      std::function<void(const SPhysiNode*)> visit = [&](const SPhysiNode* pNode) {
+                        if (pNode == nullptr) return;
+                        if (nodeType(pNode) == QUERY_NODE_PHYSICAL_PLAN_THETA_JOIN) {
+                          ++thetaJoins;
+                          const auto* pJoin = reinterpret_cast<const SThetaJoinPhysiNode*>(pNode);
+                          EXPECT_EQ(0, LIST_LENGTH(pJoin->pOnLeft));
+                          EXPECT_EQ(0, LIST_LENGTH(pJoin->pOnRight));
+                        }
+                        SNode* pChild = nullptr;
+                        FOREACH(pChild, pNode->pChildren) { visit(reinterpret_cast<const SPhysiNode*>(pChild)); }
+                      };
+                      visit(sub.pNode);
+                    });
+                  });
+  EXPECT_EQ(1, thetaJoins);
+}
+
+#ifdef BUILD_TEST_SEAM
+extern "C" int32_t planTestExternalWindowTimeRangeTarget(const SExternalWindowPhysiNode*, const SNodeList*);
+
+namespace {
+struct ExtWinPlanList {
+  SListCell cell = {};
+  SNodeList list = {1, &cell, &cell};
+  explicit ExtWinPlanList(void* node) { cell.pNode = static_cast<SNode*>(node); }
+};
+}
+
+TEST(ExternalWindowTimeRangePlanTest, FollowPrimaryTimestampAcrossUnaryOperators) {
+  SExternalWindowPhysiNode window = {};
+  SRemoteTableNode subquery = {};
+  SColumnNode ts = {}, input = {}, passthrough = {};
+  STargetNode scanTarget = {}, target = {};
+  STableScanPhysiNode scan = {};
+  SProjectPhysiNode project = {};
+  SPartitionPhysiNode partition = {};
+  SSortPhysiNode sort = {};
+  SDataBlockDescNode scanDesc = {}, middleDesc = {};
+  SNode expression = {};
+
+  window.window.node.type = QUERY_NODE_PHYSICAL_PLAN_HASH_EXTERNAL;
+  window.pSubquery = reinterpret_cast<SNode*>(&subquery);
+  subquery.type = QUERY_NODE_REMOTE_TABLE;
+  ts.node.type = QUERY_NODE_COLUMN;
+  window.window.pTspk = reinterpret_cast<SNode*>(&ts);
+  scan.scan.node.type = QUERY_NODE_PHYSICAL_PLAN_TABLE_SCAN;
+  scan.scan.outputTsPrecision = UINT8_MAX;
+  scan.scan.node.pOutputDataBlockDesc = &scanDesc;
+  scanDesc.dataBlockId = 3;
+  input.node.type = QUERY_NODE_COLUMN;
+  input.node.resType.type = TSDB_DATA_TYPE_TIMESTAMP;
+  input.colType = COLUMN_TYPE_COLUMN;
+  input.colId = PRIMARYKEY_TIMESTAMP_COL_ID;
+  scanTarget.type = QUERY_NODE_TARGET;
+  scanTarget.slotId = 4;
+  scanTarget.pExpr = reinterpret_cast<SNode*>(&input);
+  ExtWinPlanList scanCols(&scanTarget), scanChild(&scan);
+  scan.scan.pScanCols = &scanCols.list;
+  ts.dataBlockId = scanDesc.dataBlockId;
+  ts.slotId = scanTarget.slotId;
+  auto check = [&](SNodeList* children) { return planTestExternalWindowTimeRangeTarget(&window, children); };
+  EXPECT_EQ(QUERY_NODE_PHYSICAL_PLAN_TABLE_SCAN, check(&scanChild.list));
+  scan.scan.node.type = QUERY_NODE_PHYSICAL_PLAN_TABLE_MERGE_SCAN;
+  EXPECT_EQ(QUERY_NODE_PHYSICAL_PLAN_TABLE_MERGE_SCAN, check(&scanChild.list));
+  scan.scan.node.type = QUERY_NODE_PHYSICAL_PLAN_TABLE_SCAN;
+
+  for (bool* flag : {&scan.scan.virtualStableScan, &scan.scan.useTriggerTableList, &scan.alignSourceRange,
+                     &scan.twoPassRescanSource, &scan.scan.node.dynamicOp, &window.window.node.dynamicOp}) {
+    *flag = true;
+    EXPECT_EQ(0, check(&scanChild.list));
+    *flag = false;
+  }
+  scan.scan.outputTsPrecision = 0;
+  EXPECT_EQ(0, check(&scanChild.list));
+  scan.scan.outputTsPrecision = UINT8_MAX;
+  scan.alignSeedMode = ALIGN_SEED_PREV;
+  EXPECT_EQ(0, check(&scanChild.list));
+  scan.alignSeedMode = ALIGN_SEED_NONE;
+  scan.pAlignCols = &scanCols.list;
+  EXPECT_EQ(0, check(&scanChild.list));
+  scan.pAlignCols = nullptr;
+  scan.scan.node.pLimit = &expression;
+  EXPECT_EQ(0, check(&scanChild.list));
+  scan.scan.node.pLimit = nullptr;
+  window.window.node.type = QUERY_NODE_PHYSICAL_PLAN_MERGE_ALIGNED_EXTERNAL;
+  EXPECT_EQ(0, check(&scanChild.list));
+  window.window.node.type = QUERY_NODE_PHYSICAL_PLAN_HASH_EXTERNAL;
+  window.pSubquery = nullptr;
+  EXPECT_EQ(0, check(&scanChild.list));
+  window.pSubquery = reinterpret_cast<SNode*>(&subquery);
+  input.colId++;
+  EXPECT_EQ(0, check(&scanChild.list));
+  input.colId = PRIMARYKEY_TIMESTAMP_COL_ID;
+
+  project.node.type = QUERY_NODE_PHYSICAL_PLAN_PROJECT;
+  project.node.pChildren = &scanChild.list;
+  project.node.pOutputDataBlockDesc = &middleDesc;
+  middleDesc.dataBlockId = 5;
+  target.type = QUERY_NODE_TARGET;
+  target.slotId = 8;
+  passthrough = ts;
+  target.pExpr = reinterpret_cast<SNode*>(&passthrough);
+  ExtWinPlanList targets(&target), projectChild(&project);
+  project.pProjections = &targets.list;
+  ts.dataBlockId = middleDesc.dataBlockId;
+  ts.slotId = target.slotId;
+  EXPECT_EQ(QUERY_NODE_PHYSICAL_PLAN_TABLE_SCAN, check(&projectChild.list));
+  expression.type = QUERY_NODE_OPERATOR;
+  target.pExpr = &expression;
+  EXPECT_EQ(0, check(&projectChild.list));
+  target.pExpr = reinterpret_cast<SNode*>(&passthrough);
+  project.node.pSlimit = &expression;
+  EXPECT_EQ(0, check(&projectChild.list));
+  project.node.pSlimit = nullptr;
+  project.node.type = QUERY_NODE_PHYSICAL_PLAN_EXCHANGE;
+  EXPECT_EQ(0, check(&projectChild.list));
+
+  sort.node.pChildren = &scanChild.list;
+  sort.node.pOutputDataBlockDesc = &middleDesc;
+  sort.pTargets = &targets.list;
+  ExtWinPlanList sortChild(&sort), partitionChild(&partition);
+  SDataBlockDescNode partDesc = {};
+  SColumnNode partCol = ts;
+  STargetNode partTarget = target;
+  ExtWinPlanList partTargets(&partTarget);
+  partDesc.dataBlockId = 9;
+  partTarget.slotId = 1;
+  partTarget.pExpr = reinterpret_cast<SNode*>(&partCol);
+  partition.node.type = QUERY_NODE_PHYSICAL_PLAN_PARTITION;
+  partition.node.pChildren = &sortChild.list;
+  partition.node.pOutputDataBlockDesc = &partDesc;
+  partition.pTargets = &partTargets.list;
+  ts.dataBlockId = partDesc.dataBlockId;
+  ts.slotId = partTarget.slotId;
+  for (auto kind : {QUERY_NODE_PHYSICAL_PLAN_SORT, QUERY_NODE_PHYSICAL_PLAN_GROUP_SORT}) {
+    sort.node.type = kind;
+    EXPECT_EQ(QUERY_NODE_PHYSICAL_PLAN_TABLE_SCAN, check(&partitionChild.list));
+  }
+}
+#endif
+
+TEST_F(PlanJoinTest, SingleVgroupMultiScanKeepsPerScanTagCond) {
+  useDb("root", "test");
+  auto isScanType = [](ENodeType type) {
+    switch (type) {
+      case QUERY_NODE_PHYSICAL_PLAN_TAG_SCAN:
+      case QUERY_NODE_PHYSICAL_PLAN_TABLE_SCAN:
+      case QUERY_NODE_PHYSICAL_PLAN_TABLE_SEQ_SCAN:
+      case QUERY_NODE_PHYSICAL_PLAN_TABLE_MERGE_SCAN:
+      case QUERY_NODE_PHYSICAL_PLAN_STREAM_SCAN:
+      case QUERY_NODE_PHYSICAL_PLAN_SYSTABLE_SCAN:
+      case QUERY_NODE_PHYSICAL_PLAN_BLOCK_DIST_SCAN:
+      case QUERY_NODE_PHYSICAL_PLAN_LAST_ROW_SCAN:
+      case QUERY_NODE_PHYSICAL_PLAN_TABLE_COUNT_SCAN:
+      case QUERY_NODE_PHYSICAL_PLAN_TABLE_COUNT_SCAN_BY_TYPE:
+      case QUERY_NODE_PHYSICAL_PLAN_VIRTUAL_TABLE_SCAN:
+        return true;
+      default:
+        return false;
+    }
+  };
+  auto condText = [](const SNode* pCond) {
+    if (pCond == nullptr) return string();
+    char    buf[2048] = {};
+    int32_t len = 0;
+    if (nodesNodeToSQL(const_cast<SNode*>(pCond), buf, sizeof(buf), &len) != TSDB_CODE_SUCCESS) return string();
+    return string(buf, len);
+  };
+  int32_t multiScanSubplans = 0;
+  int32_t leftFilteredScans = 0;
+  auto    checkPlan = [&](const SQueryPlan* pPlan) {
+    function<void(const SQueryPlan*)> walkPlan = [&](const SQueryPlan* pCurPlan) {
+      SNode* pLevel = nullptr;
+      FOREACH(pLevel, pCurPlan->pSubplans) {
+        SNode* pSub = nullptr;
+        FOREACH(pSub, reinterpret_cast<const SNodeListNode*>(pLevel)->pNodeList) {
+          const auto* pSubplan = reinterpret_cast<const SSubplan*>(pSub);
+          vector<const SScanPhysiNode*> scans;
+          function<void(const SPhysiNode*)> collect = [&](const SPhysiNode* pNode) {
+            if (pNode == nullptr) return;
+            if (isScanType(nodeType(pNode))) {
+              scans.push_back(reinterpret_cast<const SScanPhysiNode*>(pNode));
+            }
+            SNode* pChild = nullptr;
+            FOREACH(pChild, pNode->pChildren) { collect(reinterpret_cast<const SPhysiNode*>(pChild)); }
+          };
+          collect(pSubplan->pNode);
+          if (scans.size() <= 1) continue;
+          ++multiScanSubplans;
+          int32_t filtered = 0;
+          for (const auto* pScan : scans) {
+            EXPECT_TRUE(pScan->tagCondOnScans);
+            string cond = condText(pScan->pTagCond) + condText(pScan->pTagIndexCond);
+            if (cond.find("tag1") != string::npos && cond.find("= 1") != string::npos) {
+              ++filtered;
+              ++leftFilteredScans;
+            }
+          }
+          EXPECT_EQ(1, filtered) << "the left scan's tag filter must not be shared with other scans";
+        }
+      }
+      SNode* pChildPlan = nullptr;
+      FOREACH(pChildPlan, pCurPlan->pChildren) { walkPlan(reinterpret_cast<const SQueryPlan*>(pChildPlan)); }
+    };
+    walkPlan(pPlan);
+  };
+
+  const string sql =
+      "SELECT a.c1, b.c1 FROM interp_single_vg.interp_st_single a "
+      "LEFT ASOF JOIN interp_single_vg.interp_st_single b "
+      "ON a.ts > b.ts AND a.tag1 = b.tag1 WHERE a.tag1 = 1";
+  runFullPlan(sql, [&](const SQueryPlan* pPlan) {
+    checkPlan(pPlan);
+    EXPECT_EQ(1, multiScanSubplans);
+    EXPECT_EQ(1, leftFilteredScans);
+    for (bool json : {false, true}) {
+      SCOPED_TRACE(json ? "JSON" : "TLV");
+      char*   wire = nullptr;
+      int32_t len = 0;
+      ASSERT_EQ(TSDB_CODE_SUCCESS, json ? nodesNodeToString(reinterpret_cast<const SNode*>(pPlan), false, &wire, &len)
+                                        : nodesNodeToMsg(reinterpret_cast<const SNode*>(pPlan), &wire, &len));
+      SNode* decoded = nullptr;
+      int32_t code = json ? nodesStringToNode(wire, &decoded) : nodesMsgToNode(wire, len, &decoded);
+      taosMemoryFree(wire);
+      ASSERT_EQ(TSDB_CODE_SUCCESS, code);
+      unique_ptr<SNode, decltype(&nodesDestroyNode)> guard(decoded, nodesDestroyNode);
+      multiScanSubplans = 0;
+      leftFilteredScans = 0;
+      checkPlan(reinterpret_cast<const SQueryPlan*>(decoded));
+      EXPECT_EQ(1, multiScanSubplans);
+      EXPECT_EQ(1, leftFilteredScans);
+    }
+  });
+}
+
+TEST_F(PlanJoinTest, SingleVgroupStableHashJoinKeepsPerScanTagCond) {
+  useDb("root", "test");
+  auto isScanType = [](ENodeType type) {
+    switch (type) {
+      case QUERY_NODE_PHYSICAL_PLAN_TAG_SCAN:
+      case QUERY_NODE_PHYSICAL_PLAN_TABLE_SCAN:
+      case QUERY_NODE_PHYSICAL_PLAN_TABLE_SEQ_SCAN:
+      case QUERY_NODE_PHYSICAL_PLAN_TABLE_MERGE_SCAN:
+      case QUERY_NODE_PHYSICAL_PLAN_STREAM_SCAN:
+      case QUERY_NODE_PHYSICAL_PLAN_SYSTABLE_SCAN:
+      case QUERY_NODE_PHYSICAL_PLAN_BLOCK_DIST_SCAN:
+      case QUERY_NODE_PHYSICAL_PLAN_LAST_ROW_SCAN:
+      case QUERY_NODE_PHYSICAL_PLAN_TABLE_COUNT_SCAN:
+      case QUERY_NODE_PHYSICAL_PLAN_TABLE_COUNT_SCAN_BY_TYPE:
+      case QUERY_NODE_PHYSICAL_PLAN_VIRTUAL_TABLE_SCAN:
+        return true;
+      default:
+        return false;
+    }
+  };
+  auto condText = [](const SNode* pCond) {
+    if (pCond == nullptr) return string();
+    char    buf[2048] = {};
+    int32_t len = 0;
+    if (nodesNodeToSQL(const_cast<SNode*>(pCond), buf, sizeof(buf), &len) != TSDB_CODE_SUCCESS) return string();
+    return string(buf, len);
+  };
+  int32_t multiScanSubplans = 0;
+  int32_t leftFilteredScans = 0;
+  int32_t rightFilteredScans = 0;
+  auto    checkPlan = [&](const SQueryPlan* pPlan) {
+    function<void(const SQueryPlan*)> walkPlan = [&](const SQueryPlan* pCurPlan) {
+      SNode* pLevel = nullptr;
+      FOREACH(pLevel, pCurPlan->pSubplans) {
+        SNode* pSub = nullptr;
+        FOREACH(pSub, reinterpret_cast<const SNodeListNode*>(pLevel)->pNodeList) {
+          const auto* pSubplan = reinterpret_cast<const SSubplan*>(pSub);
+          vector<const SScanPhysiNode*> scans;
+          function<void(const SPhysiNode*)> collect = [&](const SPhysiNode* pNode) {
+            if (pNode == nullptr) return;
+            if (isScanType(nodeType(pNode))) {
+              scans.push_back(reinterpret_cast<const SScanPhysiNode*>(pNode));
+            }
+            SNode* pChild = nullptr;
+            FOREACH(pChild, pNode->pChildren) { collect(reinterpret_cast<const SPhysiNode*>(pChild)); }
+          };
+          collect(pSubplan->pNode);
+          if (scans.size() <= 1) continue;
+          ++multiScanSubplans;
+          for (const auto* pScan : scans) {
+            EXPECT_TRUE(pScan->tagCondOnScans);
+            string cond = condText(pScan->pTagCond) + condText(pScan->pTagIndexCond);
+            if (cond.find("`a`.`tag1`") != string::npos && cond.find("= 1") != string::npos) {
+              ++leftFilteredScans;
+            }
+            if (cond.find("`b`.`tag1`") != string::npos && cond.find("= 2") != string::npos) {
+              ++rightFilteredScans;
+            }
+          }
+        }
+      }
+      SNode* pChildPlan = nullptr;
+      FOREACH(pChildPlan, pCurPlan->pChildren) { walkPlan(reinterpret_cast<const SQueryPlan*>(pChildPlan)); }
+    };
+    walkPlan(pPlan);
+  };
+
+  const string sql =
+      "SELECT a.c1, b.c1 FROM interp_single_vg.interp_st_single a "
+      "JOIN interp_single_vg.interp_st_single b "
+      "ON a.ts = b.ts AND a.tag1 = b.tag1 WHERE a.tag1 = 1 AND b.tag1 = 2";
+  runFullPlan(sql, [&](const SQueryPlan* pPlan) {
+    checkPlan(pPlan);
+    EXPECT_EQ(1, multiScanSubplans);
+    EXPECT_EQ(2, leftFilteredScans);
+    EXPECT_EQ(2, rightFilteredScans);
+    for (bool json : {false, true}) {
+      SCOPED_TRACE(json ? "JSON" : "TLV");
+      char*   wire = nullptr;
+      int32_t len = 0;
+      ASSERT_EQ(TSDB_CODE_SUCCESS, json ? nodesNodeToString(reinterpret_cast<const SNode*>(pPlan), false, &wire, &len)
+                                        : nodesNodeToMsg(reinterpret_cast<const SNode*>(pPlan), &wire, &len));
+      SNode* decoded = nullptr;
+      int32_t code = json ? nodesStringToNode(wire, &decoded) : nodesMsgToNode(wire, len, &decoded);
+      taosMemoryFree(wire);
+      ASSERT_EQ(TSDB_CODE_SUCCESS, code);
+      unique_ptr<SNode, decltype(&nodesDestroyNode)> guard(decoded, nodesDestroyNode);
+      multiScanSubplans = 0;
+      leftFilteredScans = 0;
+      rightFilteredScans = 0;
+      checkPlan(reinterpret_cast<const SQueryPlan*>(decoded));
+      EXPECT_EQ(1, multiScanSubplans);
+      EXPECT_EQ(2, leftFilteredScans);
+      EXPECT_EQ(2, rightFilteredScans);
+    }
+  });
 }

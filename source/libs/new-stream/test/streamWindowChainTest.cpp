@@ -1602,6 +1602,39 @@ TEST(StreamWindowChainTimeTest, naturalMonthRangeMatchesSingleWindowSemantics) {
   EXPECT_TRUE(found);
 }
 
+#ifndef TD_ASTRA
+TEST(StreamWindowChainTimeTest, CalendarLeafClosesEmptyDaysAcrossDst) {
+  using Zone = std::remove_pointer<timezone_t>::type;
+  std::unique_ptr<Zone, decltype(&tzfree)> ny(tzalloc("America/New_York"),
+                                              tzfree);
+  ASSERT_NE(ny.get(), nullptr);
+  const TSKEY day = 86400000;
+  const TSKEY midnight[] = {1741410000000LL, 1741496400000LL, 1741579200000LL,
+                            1741665600000LL};
+  Plan plan({intervalLayer(1, 1, 0, 'n', 'n'),
+             intervalLayer(day, day, 0, 'd', 'd')});
+  Chain chain = createChain(plan, STRIGGER_EVENT_WINDOW_CLOSE, 0, false,
+                            INT64_MIN, nullptr, nullptr, ny.get(), 1);
+  ASSERT_NE(chain.get(), nullptr);
+  std::vector<Block> blocks;
+  SubmitResult row = submit(chain.get(), midnight[0], {7}, 10, &blocks);
+  ASSERT_EQ(1, taosArrayGetSize(row.value().pAcceptedBatches));
+
+  CandidateArray events;
+  ASSERT_EQ(0, stWindowChainAdvanceFrontier(chain.get(), midnight[3], 20,
+                                            events.get()));
+  ASSERT_EQ(3, events.size());
+  for (int i = 0; i < 3; ++i) {
+    const auto* event = events.at(i);
+    ASSERT_NE(nullptr, event);
+    EXPECT_EQ(STRIGGER_EVENT_WINDOW_CLOSE, event->eventType);
+    EXPECT_EQ(midnight[i], event->leafParam.wstart);
+    EXPECT_EQ(midnight[i + 1] - 1, event->leafParam.wend);
+    EXPECT_EQ(i == 0 ? 1 : 0, event->rowCount);
+  }
+}
+#endif
+
 TEST(StreamWindowChainTimeTest, NestedIntervalUsesPolicyTimezone) {
   constexpr int64_t                                                         day = 24LL * 60 * 60 * 1000;
   std::unique_ptr<std::remove_pointer<timezone_t>::type, decltype(&tzfree)> timezoneGuard(tzalloc("America/New_York"),

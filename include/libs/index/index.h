@@ -225,6 +225,12 @@ typedef struct SIndexMetaArg {
  * @param results
  * @return
  */
+typedef enum {
+  SMETA_FLT_MATCH_CMP = 0,
+  SMETA_FLT_MATCH_IS_NULL,
+  SMETA_FLT_MATCH_IS_NOT_NULL,
+} SMetaFltMatchType;
+
 typedef struct SMetaFltParam {
   uint64_t suid;
   int16_t  cid;
@@ -233,6 +239,7 @@ typedef struct SMetaFltParam {
   bool     reverse;
   bool     equal;
   int (*filterFunc)(void *a, void *b, int16_t type);
+  uint8_t matchType;  // SMetaFltMatchType; non-CMP modes do not use val/filterFunc
 } SMetaFltParam;
 
 typedef struct SMetaDataFilterAPI {
@@ -240,6 +247,9 @@ typedef struct SMetaDataFilterAPI {
   int32_t (*metaFilterCreateTime)(void *pVnode, SMetaFltParam *arg, SArray *pUids);
   int32_t (*metaFilterTableName)(void *pVnode, SMetaFltParam *arg, SArray *pUids);
   int32_t (*metaFilterTtl)(void *pVnode, SMetaFltParam *arg, SArray *pUids);
+  // Search the JSON tag inverted index of the vnode under the meta lock. Optional: when NULL, SIndexMetaArg.ivtIdx is
+  // searched directly, which is only safe for a caller that keeps the meta storage from being replaced.
+  int32_t (*metaJsonIndexSearch)(void *pVnode, SIndexJsonMultiTermQuery *pQuery, SArray *pUids);
 } SMetaDataFilterAPI;
 
 typedef enum { SFLT_NOT_INDEX, SFLT_COARSE_INDEX, SFLT_ACCURATE_INDEX } SIdxFltStatus;

@@ -164,7 +164,18 @@ static void vmProcessFetchQueue(SQueueInfo *pInfo, STaosQall *qall, int32_t numO
     dGTrace("vgId:%d, msg:%p, get from vnode-fetch queue", pVnode->vgId, pMsg);
 
     terrno = 0;
+    bool fwTrace = (getenv("TSDB_FETCH_LAT") != NULL && pMsg->msgType == TDMT_SCH_FETCH);
+    int64_t fwT0 = fwTrace ? taosGetTimestampUs() : 0;
+    if (fwTrace) {
+      dGDebug("FWIN ts=%" PRId64 " tid=%" PRId64 " msgId=%" PRId64, fwT0, (int64_t)taosGetSelfPthreadId(),
+             (int64_t)pMsg->info.traceId.msgId);
+    }
     int32_t code = vnodeProcessFetchMsg(pVnode->pImpl, pMsg, pInfo);
+    if (fwTrace) {
+      int64_t fwT1 = taosGetTimestampUs();
+      dGDebug("FWOUT ts=%" PRId64 " tid=%" PRId64 " msgId=%" PRId64 " usec=%" PRId64 " code=%d", fwT1,
+             (int64_t)taosGetSelfPthreadId(), (int64_t)pMsg->info.traceId.msgId, fwT1 - fwT0, (int32_t)code);
+    }
     if (code != 0) {
       if (code == -1 && terrno != 0) {
         code = terrno;
@@ -541,19 +552,19 @@ int32_t vmAllocQueue(SVnodeMgmt *pMgmt, SVnodeObj *pVnode) {
     return TSDB_CODE_OUT_OF_MEMORY;
   }
 
-  dInfo("vgId:%d, write-queue:%p is allocated, thread:%08" PRId64, pVnode->vgId, pVnode->pWriteW.queue,
+  dDebug("vgId:%d, write-queue:%p is allocated, thread:%08" PRId64, pVnode->vgId, pVnode->pWriteW.queue,
         taosQueueGetThreadId(pVnode->pWriteW.queue));
-  dInfo("vgId:%d, sync-queue:%p is allocated, thread:%08" PRId64, pVnode->vgId, pVnode->pSyncW.queue,
+  dDebug("vgId:%d, sync-queue:%p is allocated, thread:%08" PRId64, pVnode->vgId, pVnode->pSyncW.queue,
         taosQueueGetThreadId(pVnode->pSyncW.queue));
-  dInfo("vgId:%d, sync-rd-queue:%p is allocated, thread:%08" PRId64, pVnode->vgId, pVnode->pSyncRdW.queue,
+  dDebug("vgId:%d, sync-rd-queue:%p is allocated, thread:%08" PRId64, pVnode->vgId, pVnode->pSyncRdW.queue,
         taosQueueGetThreadId(pVnode->pSyncRdW.queue));
-  dInfo("vgId:%d, apply-queue:%p is allocated, thread:%08" PRId64, pVnode->vgId, pVnode->pApplyW.queue,
+  dDebug("vgId:%d, apply-queue:%p is allocated, thread:%08" PRId64, pVnode->vgId, pVnode->pApplyW.queue,
         taosQueueGetThreadId(pVnode->pApplyW.queue));
-  dInfo("vgId:%d, query-queue:%p is allocated", pVnode->vgId, pVnode->pQueryQ);
-  dInfo("vgId:%d, stream-reader-queue:%p is allocated", pVnode->vgId, pVnode->pStreamReaderQ);
-  dInfo("vgId:%d, fetch-queue:%p is allocated, thread:%08" PRId64, pVnode->vgId, pVnode->pFetchQ,
+  dDebug("vgId:%d, query-queue:%p is allocated", pVnode->vgId, pVnode->pQueryQ);
+  dDebug("vgId:%d, stream-reader-queue:%p is allocated", pVnode->vgId, pVnode->pStreamReaderQ);
+  dDebug("vgId:%d, fetch-queue:%p is allocated, thread:%08" PRId64, pVnode->vgId, pVnode->pFetchQ,
         taosQueueGetThreadId(pVnode->pFetchQ));
-  dInfo("vgId:%d, backup-queue:%p is alloced, thread:%08" PRId64, pVnode->vgId, pVnode->pBackupQ,
+  dDebug("vgId:%d, backup-queue:%p is alloced, thread:%08" PRId64, pVnode->vgId, pVnode->pBackupQ,
     taosQueueGetThreadId(pVnode->pBackupQ));
   return 0;
 }
@@ -578,6 +589,7 @@ int32_t vmStartWorker(SVnodeMgmt *pMgmt) {
   pQPool->name = "vnode-query";
   pQPool->min = tsNumOfVnodeQueryThreads;
   pQPool->max = tsNumOfVnodeQueryThreads;
+  pQPool->preferContinuousQuery = true;
   pQPool->threadCategory = THREAD_CAT_READ;
   if ((code = tQueryAutoQWorkerInit(pQPool)) != 0) return code;
 

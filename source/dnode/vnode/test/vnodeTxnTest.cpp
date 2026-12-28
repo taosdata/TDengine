@@ -40,10 +40,14 @@ using tdtestseam::seamSlot;
 
 }  // namespace
 
+#include "meta.h"
 #include "thash.h"
 #include "tmsg.h"
+#include "trpc.h"
 #include "vnd.h"
 #include "vnodeInt.h"
+
+int32_t vnodePreProcessDropTbMsg(SVnode* pVnode, SRpcMsg* pMsg);
 }
 
 SDmNotifyHandle dmNotifyHdl = {};  // zero-initialize: state=0, sem=zeroed
@@ -58,6 +62,12 @@ struct MockMetaEntrySpec {
   int8_t      type;
   int64_t     suid;
   const char* name;
+  const STag* tags;
+
+  MockMetaEntrySpec(tb_uid_t uid, txn_id_t txnId, uint8_t txnStatus, int64_t txnOrigVer, int8_t type, int64_t suid,
+                    const char* name, const STag* tags = nullptr)
+      : uid(uid), txnId(txnId), txnStatus(txnStatus), txnOrigVer(txnOrigVer), type(type), suid(suid), name(name),
+        tags(tags) {}
 };
 
 struct MockMetaContext {
@@ -78,6 +88,13 @@ struct MockMetaContext {
   int32_t                        vnodeAsyncCalls = 0;
   int32_t                        markTxnStatusCalls = 0;
   bool                           failNextArrayAddBatch = false;
+  int32_t                        nameIdxUidCode = TSDB_CODE_SUCCESS;
+  tb_uid_t                       nameIdxUid = 0;
+  int32_t                        getUidCalls = 0;
+  int32_t                        createTableCode = TSDB_CODE_SUCCESS;
+  int32_t                        createTableCalls = 0;
+  int32_t                        txnIdxUpsertCode = TSDB_CODE_SUCCESS;
+  int32_t                        txnIdxUpsertCalls = 0;
 };
 
 MockMetaContext g_ctx;
@@ -101,6 +118,7 @@ SMetaEntry* cloneMetaEntry(const MockMetaEntrySpec& spec) {
   pEntry->type = spec.type;
   pEntry->name = spec.name == nullptr ? nullptr : taosStrdup(spec.name);
   pEntry->ctbEntry.suid = spec.suid;
+  pEntry->ctbEntry.pTags = reinterpret_cast<uint8_t*>(const_cast<STag*>(spec.tags));
   return pEntry;
 }
 
@@ -169,6 +187,39 @@ int32_t seamMetaDropTable2(SMeta* pMeta, int64_t version, SVDropTbReq* pReq) {
   (void)pReq;
   ++g_ctx.dropCalls;
   return g_ctx.dropCode;
+}
+
+// Mock metaGetNameIdxUid: resolves name -> uid from the configured context instead
+// of reading pNameIdx (which is absent in the unit-test dummy pMeta).
+int32_t seamMetaGetNameIdxUid(SMeta* pMeta, const char* name, tb_uid_t* pUid) {
+  (void)pMeta;
+  (void)name;
+  ++g_ctx.getUidCalls;
+  if (g_ctx.nameIdxUidCode == TSDB_CODE_SUCCESS && pUid != nullptr) {
+    *pUid = g_ctx.nameIdxUid;
+  }
+  return g_ctx.nameIdxUidCode;
+}
+
+// Mock metaCreateTable2: tracks create calls without touching real meta.
+int32_t seamMetaCreateTable2(SMeta* pMeta, int64_t version, SVCreateTbReq* pReq, STableMetaRsp** ppRsp) {
+  (void)pMeta;
+  (void)version;
+  (void)pReq;
+  (void)ppRsp;
+  ++g_ctx.createTableCalls;
+  return g_ctx.createTableCode;
+}
+
+// Mock metaTxnIdxUpsert: tracks txn index upsert calls.
+int32_t seamMetaTxnIdxUpsert(SMeta* pMeta, tb_uid_t uid, int64_t txnId, int8_t txnStatus, int64_t txnOrigVer) {
+  (void)pMeta;
+  (void)uid;
+  (void)txnId;
+  (void)txnStatus;
+  (void)txnOrigVer;
+  ++g_ctx.txnIdxUpsertCalls;
+  return g_ctx.txnIdxUpsertCode;
 }
 
 // Mock metaRollbackAlterTable: tracks rollback call count for ALTER undo verification
@@ -295,6 +346,10 @@ void seamMetaULock(SMeta* pMeta) { (void)pMeta; }
 // Mock metaBumpVtableGen: the vtable-generation bump is a plain function and
 // the dummy pMeta pointer (0x1) must never be dereferenced.
 void seamMetaBumpVtableGen(SMeta* pMeta) { (void)pMeta; }
+void seamMetaBumpVtableSuidGen(SMeta* pMeta, int64_t suid) {
+  (void)pMeta;
+  (void)suid;
+}
 
 // Mock tag filter cache clears (called when a txn is finalized / its entries promoted or undone): they walk the real
 // caches of pMeta, which the dummy pMeta does not have. The calls are counted so a test can check they happen.
@@ -323,6 +378,9 @@ struct SeamInstaller {
     *seamSlot(gTdSeam_metaFetchEntryByUid, "gTdSeam_metaFetchEntryByUid") = reinterpret_cast<void*>(&seamMetaFetchEntryByUid);
     *seamSlot(gTdSeam_metaFetchEntryFree, "gTdSeam_metaFetchEntryFree") = reinterpret_cast<void*>(&seamMetaFetchEntryFree);
     *seamSlot(gTdSeam_metaDropTable2, "gTdSeam_metaDropTable2") = reinterpret_cast<void*>(&seamMetaDropTable2);
+    *seamSlot(gTdSeam_metaGetNameIdxUid, "gTdSeam_metaGetNameIdxUid") = reinterpret_cast<void*>(&seamMetaGetNameIdxUid);
+    *seamSlot(gTdSeam_metaCreateTable2, "gTdSeam_metaCreateTable2") = reinterpret_cast<void*>(&seamMetaCreateTable2);
+    *seamSlot(gTdSeam_metaTxnIdxUpsert, "gTdSeam_metaTxnIdxUpsert") = reinterpret_cast<void*>(&seamMetaTxnIdxUpsert);
     *seamSlot(gTdSeam_metaRollbackAlterTable, "gTdSeam_metaRollbackAlterTable") = reinterpret_cast<void*>(&seamMetaRollbackAlterTable);
     *seamSlot(gTdSeam_metaTxnIdxDelete, "gTdSeam_metaTxnIdxDelete") = reinterpret_cast<void*>(&seamMetaTxnIdxDelete);
     *seamSlot(gTdSeam_metaScanTxnEntries, "gTdSeam_metaScanTxnEntries") = reinterpret_cast<void*>(&seamMetaScanTxnEntries);
@@ -332,6 +390,8 @@ struct SeamInstaller {
     *seamSlot(gTdSeam_metaTxnMetaUpsert, "gTdSeam_metaTxnMetaUpsert") = reinterpret_cast<void*>(&seamMetaTxnMetaUpsert);
     *seamSlot(gTdSeam_metaMarkTableTxnStatus, "gTdSeam_metaMarkTableTxnStatus") = reinterpret_cast<void*>(&seamMetaMarkTableTxnStatus);
     *seamSlot(gTdSeam_metaBumpVtableGen, "gTdSeam_metaBumpVtableGen") = reinterpret_cast<void*>(&seamMetaBumpVtableGen);
+    *seamSlot(gTdSeam_metaBumpVtableSuidGen, "gTdSeam_metaBumpVtableSuidGen") =
+        reinterpret_cast<void*>(&seamMetaBumpVtableSuidGen);
     *seamSlot(gTdSeam_metaTagFilterCachesClearAll, "gTdSeam_metaTagFilterCachesClearAll") =
         reinterpret_cast<void*>(&seamMetaTagFilterCachesClearAll);
     *seamSlot(gTdSeam_metaTagFilterCachesClearSuid, "gTdSeam_metaTagFilterCachesClearSuid") =
@@ -346,6 +406,9 @@ struct SeamInstaller {
     *seamSlot(gTdSeam_metaFetchEntryByUid, "gTdSeam_metaFetchEntryByUid") = nullptr;
     *seamSlot(gTdSeam_metaFetchEntryFree, "gTdSeam_metaFetchEntryFree") = nullptr;
     *seamSlot(gTdSeam_metaDropTable2, "gTdSeam_metaDropTable2") = nullptr;
+    *seamSlot(gTdSeam_metaGetNameIdxUid, "gTdSeam_metaGetNameIdxUid") = nullptr;
+    *seamSlot(gTdSeam_metaCreateTable2, "gTdSeam_metaCreateTable2") = nullptr;
+    *seamSlot(gTdSeam_metaTxnIdxUpsert, "gTdSeam_metaTxnIdxUpsert") = nullptr;
     *seamSlot(gTdSeam_metaRollbackAlterTable, "gTdSeam_metaRollbackAlterTable") = nullptr;
     *seamSlot(gTdSeam_metaTxnIdxDelete, "gTdSeam_metaTxnIdxDelete") = nullptr;
     *seamSlot(gTdSeam_metaScanTxnEntries, "gTdSeam_metaScanTxnEntries") = nullptr;
@@ -355,6 +418,7 @@ struct SeamInstaller {
     *seamSlot(gTdSeam_metaTxnMetaUpsert, "gTdSeam_metaTxnMetaUpsert") = nullptr;
     *seamSlot(gTdSeam_metaMarkTableTxnStatus, "gTdSeam_metaMarkTableTxnStatus") = nullptr;
     *seamSlot(gTdSeam_metaBumpVtableGen, "gTdSeam_metaBumpVtableGen") = nullptr;
+    *seamSlot(gTdSeam_metaBumpVtableSuidGen, "gTdSeam_metaBumpVtableSuidGen") = nullptr;
     *seamSlot(gTdSeam_metaTagFilterCachesClearAll, "gTdSeam_metaTagFilterCachesClearAll") = nullptr;
     *seamSlot(gTdSeam_metaTagFilterCachesClearSuid, "gTdSeam_metaTagFilterCachesClearSuid") = nullptr;
     *seamSlot(gTdSeam_metaRLock, "gTdSeam_metaRLock") = nullptr;
@@ -863,6 +927,393 @@ TEST(vnodeTxnCase, vacuumFailureMidwayStopsAtFailedUid) {
   // After full vacuum, vnodeTxnVacuumBatch removes the entry from hashes.
   EXPECT_EQ(taosHashGetSize(vnode.pTxnHash), 0);
   EXPECT_EQ(taosHashGetSize(vnode.pTxnMetaCache), 0);
+
+  vnodeTxnCleanup(&vnode);
+}
+
+// =========================================================================
+// Stream-notification object persistence (P3): strict create/drop protocol.
+// These tests enter through the message handler (vnodeProcessStreamNotifyObjectReq)
+// so the strict identity checks, the idempotent action mapping, and the
+// delegation into the existing txn machinery are all exercised end-to-end.
+// =========================================================================
+std::vector<char> serializeStreamNotifyReq(int8_t op, int64_t txnId, int8_t type, int64_t ctbUid, int64_t stbUid,
+                                           bool implicitTxn = false, STag* tags = nullptr) {
+  SStreamNotifyObjectReq req = {0};
+  req.op = op;
+  req.txnId = txnId;
+  req.implicitTxn = implicitTxn;
+  req.type = type;
+  req.ctbUid = ctbUid;
+  req.stbUid = stbUid;
+  req.stbName = const_cast<char*>("stb");
+  req.ctbName = const_cast<char*>("ctb");
+  req.tagNum = tags == nullptr ? 0 : tags->nTag;
+  req.pTag = reinterpret_cast<uint8_t*>(tags);
+  req.tagLen = tags == nullptr ? 0 : tags->len;
+
+  std::vector<char> buf(256);
+  SEncoder          encoder = {0};
+  tEncoderInit(&encoder, reinterpret_cast<uint8_t*>(buf.data()), static_cast<uint32_t>(buf.size()));
+  int32_t rc = tEncodeSStreamNotifyObjectReq(&encoder, &req);
+  EXPECT_EQ(rc, 0);
+  buf.resize(encoder.pos);
+  tEncoderClear(&encoder);
+  return buf;
+}
+
+TEST(VnodeTxnTest, OutputTableUndoPreservesUidThroughWalPreprocessing) {
+  SVnode vnode = {};
+  vnode.config.vgId = 1;
+  vnode.pMeta = reinterpret_cast<SMeta*>(0x1);
+  SVDropTbReq drop = {};
+  drop.name = const_cast<char*>("output");
+  drop.uid = 123;
+  drop.igNotExists = 1;
+  drop.requireUidMatch = 1;
+
+  SVDropTbBatchReq batch = {};
+  batch.pArray = taosArrayInit(1, sizeof(SVDropTbReq));
+  ASSERT_NE(nullptr, batch.pArray);
+  ASSERT_NE(nullptr, taosArrayPush(batch.pArray, &drop));
+  int32_t bodyLen = 0;
+  int32_t code = 0;
+  tEncodeSize(tEncodeSVDropTbBatchReq, &batch, bodyLen, code);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, code);
+
+  for (tb_uid_t resolvedUid : {drop.uid, drop.uid + 1}) {
+    g_ctx = MockMetaContext{};
+    g_ctx.nameIdxUid = resolvedUid;
+    SRpcMsg message = {};
+    message.contLen = sizeof(SMsgHead) + bodyLen;
+    message.pCont = rpcMallocCont(message.contLen);
+    ASSERT_NE(nullptr, message.pCont);
+    auto* body = static_cast<uint8_t*>(message.pCont) + sizeof(SMsgHead);
+    SEncoder encoder = {};
+    tEncoderInit(&encoder, body, bodyLen);
+    ASSERT_EQ(TSDB_CODE_SUCCESS, tEncodeSVDropTbBatchReq(&encoder, &batch));
+    tEncoderClear(&encoder);
+
+    EXPECT_EQ(TSDB_CODE_SUCCESS, vnodePreProcessDropTbMsg(&vnode, &message));
+    SVDropTbBatchReq walBatch = {};
+    SDecoder decoder = {};
+    body = static_cast<uint8_t*>(message.pCont) + sizeof(SMsgHead);
+    tDecoderInit(&decoder, body, message.contLen - sizeof(SMsgHead));
+    EXPECT_EQ(TSDB_CODE_SUCCESS, tDecodeSVDropTbBatchReq(&decoder, &walBatch));
+    EXPECT_EQ(resolvedUid == drop.uid ? 1 : 0, walBatch.nReqs);
+    if (walBatch.nReqs == 1) {
+      EXPECT_EQ(drop.uid, walBatch.pReqs[0].uid);
+      EXPECT_EQ(1, walBatch.pReqs[0].requireUidMatch);
+    }
+    tDecoderClear(&decoder);
+    rpcFreeCont(message.pCont);
+  }
+  taosArrayDestroy(batch.pArray);
+}
+
+SStreamNotifyObjectRsp decodeStreamNotifyRsp(const SRpcMsg* pRsp) {
+  SStreamNotifyObjectRsp decoded = {0};
+  SDecoder              decoder = {0};
+  tDecoderInit(&decoder, reinterpret_cast<uint8_t*>(pRsp->pCont), pRsp->contLen);
+  int32_t rc = tDecodeSStreamNotifyObjectRsp(&decoder, &decoded);
+  EXPECT_EQ(rc, 0);
+  tDecoderClear(&decoder);
+  return decoded;
+}
+
+int32_t invokeStreamNotifyReq(SVnode* pVnode, int8_t op, int64_t txnId, int8_t type, int64_t ctbUid, int64_t stbUid,
+                              SStreamNotifyObjectRsp* pOutRsp, bool implicitTxn = false, STag* tags = nullptr) {
+  std::vector<char> buf = serializeStreamNotifyReq(op, txnId, type, ctbUid, stbUid, implicitTxn, tags);
+  SRpcMsg           rsp = {0};
+  int32_t           code =
+      vnodeProcessStreamNotifyObjectReq(pVnode, 0, buf.data(), static_cast<int32_t>(buf.size()), &rsp, nullptr);
+  *pOutRsp = decodeStreamNotifyRsp(&rsp);
+  rpcFreeCont(rsp.pCont);
+  return code;
+}
+
+TEST(vnodeTxnCase, NotifyPrepareSurvivesTermAdvance) {
+  for (bool implicitTxn : {false, true}) {
+    SCOPED_TRACE(implicitTxn);
+    resetMockContext();
+
+    constexpr int64_t txnId = 503;
+    constexpr int64_t uid = 9033;
+    constexpr int64_t stbUid = 200;
+
+    SVnode vnode;
+    initTestVnode(&vnode, 3);
+    if (!implicitTxn) {
+      ASSERT_EQ(TSDB_CODE_SUCCESS, vnodeTxnEnsureEntry(&vnode, txnId, 0));
+    }
+    g_ctx.nameIdxUidCode = TSDB_CODE_NOT_FOUND;
+    SStreamNotifyObjectRsp rsp = {};
+    EXPECT_EQ(invokeStreamNotifyReq(&vnode, STREAM_NOTIFY_OP_CREATE, txnId, TSDB_CHILD_TABLE, uid, stbUid, &rsp,
+                                   implicitTxn), TSDB_CODE_SUCCESS);
+    EXPECT_EQ(rsp.action, STREAM_NOTIFY_ACT_CREATED);
+    g_ctx.fetchEntries.push_back({uid, txnId, META_TXN_PRE_CREATE, -1, TSDB_CHILD_TABLE, stbUid, "d0.ctb"});
+
+    EXPECT_EQ(vnodeTxnFencing(&vnode, 4, txnId + 1), TSDB_CODE_SUCCESS);
+    EXPECT_EQ(taosHashGetSize(vnode.pTxnHash), 1);
+    EXPECT_EQ(g_ctx.dropCalls, 0);
+
+    std::vector<char> reqBuf = serializeCommitReq(txnId, 4);
+    EXPECT_EQ(vnodeProcessTxnCommitReq(&vnode, 0, reqBuf.data(), static_cast<int32_t>(reqBuf.size()), nullptr),
+              TSDB_CODE_SUCCESS);
+    EXPECT_EQ(g_ctx.markTxnStatusCalls, 1);
+    EXPECT_EQ(taosHashGetSize(vnode.pTxnHash), 0);
+
+    vnodeTxnCleanup(&vnode);
+  }
+}
+
+TEST(vnodeTxnCase, NotifyPersistStrictCreateReplay) {
+  resetMockContext();
+
+  constexpr int64_t ctbUid = 100;
+  constexpr int64_t stbUid = 200;
+
+  SArray* values = taosArrayInit(2, sizeof(STagVal));
+  ASSERT_NE(nullptr, values);
+  STagVal name = {};
+  name.cid = 4;
+  name.type = TSDB_DATA_TYPE_VARCHAR;
+  name.pData = reinterpret_cast<uint8_t*>(const_cast<char*>("stream"));
+  name.nData = 6;
+  STagVal id = {};
+  id.cid = 5;
+  id.type = TSDB_DATA_TYPE_BIGINT;
+  id.i64 = 31;
+  ASSERT_NE(nullptr, taosArrayPush(values, &name));
+  ASSERT_NE(nullptr, taosArrayPush(values, &id));
+  STag* tags = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, tTagNew(values, 1, 0, &tags));
+  taosArrayClear(values);
+  ++id.i64;
+  ASSERT_NE(nullptr, taosArrayPush(values, &name));
+  ASSERT_NE(nullptr, taosArrayPush(values, &id));
+  STag* differentTags = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, tTagNew(values, 1, 0, &differentTags));
+  taosArrayDestroy(values);
+
+  g_ctx.nameIdxUidCode = TSDB_CODE_SUCCESS;
+  g_ctx.nameIdxUid = ctbUid;  // name -> uid matches the expected child uid
+  g_ctx.fetchEntries.push_back({ctbUid, 0, META_TXN_NORMAL, -1, TSDB_CHILD_TABLE, stbUid, "d0.t_replay", tags});
+
+  SVnode vnode;
+  initTestVnode(&vnode);
+
+  SStreamNotifyObjectRsp rsp;
+  int32_t code = invokeStreamNotifyReq(&vnode, STREAM_NOTIFY_OP_CREATE, 0, TSDB_CHILD_TABLE, ctbUid, stbUid, &rsp,
+                                       false, tags);
+
+  EXPECT_EQ(code, 0);
+  EXPECT_EQ(rsp.action, STREAM_NOTIFY_ACT_REPLAYED);
+  EXPECT_EQ(rsp.code, TSDB_CODE_SUCCESS);
+  EXPECT_EQ(g_ctx.getUidCalls, 1);
+  EXPECT_EQ(g_ctx.createTableCalls, 0);  // replay must not create again
+
+  g_ctx.fetchIndex = 0;
+  code = invokeStreamNotifyReq(&vnode, STREAM_NOTIFY_OP_CREATE, 0, TSDB_CHILD_TABLE, ctbUid, stbUid, &rsp, false,
+                               differentTags);
+  EXPECT_EQ(TSDB_CODE_TDB_TABLE_ALREADY_EXIST, code);
+  EXPECT_EQ(STREAM_NOTIFY_ACT_NONE, rsp.action);
+  EXPECT_EQ(0, g_ctx.createTableCalls);
+
+  tTagFree(differentTags);
+  tTagFree(tags);
+  vnodeTxnCleanup(&vnode);
+}
+
+TEST(vnodeTxnCase, NotifyPersistRejectOccupiedName) {
+  resetMockContext();
+
+  constexpr int64_t ctbUid = 100;
+  constexpr int64_t stbUid = 200;
+
+  g_ctx.nameIdxUidCode = TSDB_CODE_SUCCESS;
+  g_ctx.nameIdxUid = ctbUid + 1;  // name is now owned by a different uid
+
+  SVnode vnode;
+  initTestVnode(&vnode);
+
+  SStreamNotifyObjectRsp rsp;
+  int32_t code = invokeStreamNotifyReq(&vnode, STREAM_NOTIFY_OP_CREATE, 0, TSDB_CHILD_TABLE, ctbUid, stbUid, &rsp);
+
+  EXPECT_EQ(code, TSDB_CODE_TDB_TABLE_ALREADY_EXIST);
+  EXPECT_EQ(rsp.action, STREAM_NOTIFY_ACT_NONE);
+  EXPECT_EQ(rsp.code, TSDB_CODE_TDB_TABLE_ALREADY_EXIST);
+  EXPECT_EQ(g_ctx.getUidCalls, 1);
+  EXPECT_EQ(g_ctx.createTableCalls, 0);
+
+  vnodeTxnCleanup(&vnode);
+}
+
+TEST(vnodeTxnCase, NotifyPersistConditionalDropReplacement) {
+  resetMockContext();
+
+  constexpr int64_t ctbUid = 100;
+
+  g_ctx.nameIdxUidCode = TSDB_CODE_SUCCESS;
+  g_ctx.nameIdxUid = ctbUid + 1;  // name reclaimed by a newer object
+
+  SVnode vnode;
+  initTestVnode(&vnode);
+
+  SStreamNotifyObjectRsp rsp;
+  int32_t code = invokeStreamNotifyReq(&vnode, STREAM_NOTIFY_OP_DROP, 0, TSDB_CHILD_TABLE, ctbUid, 0, &rsp);
+
+  EXPECT_EQ(code, 0);  // idempotent skip is not an error
+  EXPECT_EQ(rsp.action, STREAM_NOTIFY_ACT_SKIPPED);
+  EXPECT_EQ(rsp.code, TSDB_CODE_SUCCESS);
+  EXPECT_EQ(g_ctx.getUidCalls, 1);
+  EXPECT_EQ(g_ctx.dropCalls, 0);  // never clobber a replaced name
+
+  vnodeTxnCleanup(&vnode);
+}
+
+TEST(vnodeTxnCase, NotifyPersistPreDropRollbackKeepsHistory) {
+  resetMockContext();
+
+  constexpr int64_t txnId = 500;
+  constexpr int64_t uid = 9030;
+
+  g_ctx.nameIdxUidCode = TSDB_CODE_SUCCESS;
+  g_ctx.nameIdxUid = uid;
+
+  SVnode vnode;
+  initTestVnode(&vnode);
+
+  SStreamNotifyObjectRsp rsp;
+  int32_t code = invokeStreamNotifyReq(&vnode, STREAM_NOTIFY_OP_DROP, txnId, TSDB_CHILD_TABLE, uid, 0, &rsp);
+  EXPECT_EQ(code, 0);
+  EXPECT_EQ(rsp.action, STREAM_NOTIFY_ACT_DROPPED);
+  EXPECT_EQ(rsp.code, TSDB_CODE_SUCCESS);
+  EXPECT_EQ(g_ctx.dropCalls, 1);  // PRE_DROP marking (not a physical delete)
+
+  // ROLLBACK of a PRE_DROP must restore the table (clear markers), never
+  // physically delete it. The undo pass fetches the entry and sees PRE_DROP.
+  g_ctx.fetchEntries.push_back(
+      {uid, txnId, META_TXN_PRE_DROP, -1, TSDB_CHILD_TABLE, 0, const_cast<char*>("d0.t_predrop")});
+
+  std::vector<char> reqBuf = serializeRollbackReq(txnId, 1, 0);
+  code = vnodeProcessTxnRollbackReq(&vnode, 0, reqBuf.data(), static_cast<int32_t>(reqBuf.size()), nullptr);
+  EXPECT_EQ(code, TSDB_CODE_SUCCESS);
+  EXPECT_EQ(g_ctx.markTxnStatusCalls, 1);  // restored, not dropped
+  EXPECT_EQ(g_ctx.dropCalls, 1);           // no second physical delete on rollback
+  EXPECT_EQ(taosHashGetSize(vnode.pTxnHash), 0);
+
+  vnodeTxnCleanup(&vnode);
+}
+
+TEST(vnodeTxnCase, NotifyPersistCreateDropSameTxn) {
+  resetMockContext();
+
+  constexpr int64_t txnId = 501;
+  constexpr int64_t uid = 9031;
+  constexpr int64_t stbUid = 200;
+
+  SVnode vnode;
+  initTestVnode(&vnode);
+
+  // CREATE: name is free, so the strict check proceeds into the txn create path.
+  g_ctx.nameIdxUidCode = TSDB_CODE_NOT_FOUND;
+  SStreamNotifyObjectRsp rsp;
+  int32_t code = invokeStreamNotifyReq(&vnode, STREAM_NOTIFY_OP_CREATE, txnId, TSDB_CHILD_TABLE, uid, stbUid, &rsp);
+  EXPECT_EQ(code, 0);
+  EXPECT_EQ(rsp.action, STREAM_NOTIFY_ACT_CREATED);
+  EXPECT_EQ(g_ctx.createTableCalls, 1);
+  EXPECT_EQ(g_ctx.txnIdxUpsertCalls, 1);
+
+  // DROP the same uid in the same txn: name now maps to our uid, so the strict
+  // check proceeds into the txn drop path. vnodeTxnTrackDrop undoes the create
+  // tracking (net zero change), which is asserted by the COMMIT below.
+  g_ctx.nameIdxUidCode = TSDB_CODE_SUCCESS;
+  g_ctx.nameIdxUid = uid;
+  code = invokeStreamNotifyReq(&vnode, STREAM_NOTIFY_OP_DROP, txnId, TSDB_CHILD_TABLE, uid, 0, &rsp);
+  EXPECT_EQ(code, 0);
+  EXPECT_EQ(rsp.action, STREAM_NOTIFY_ACT_DROPPED);
+  EXPECT_EQ(g_ctx.dropCalls, 1);
+
+  // Net zero: same-txn create+drop leaves neither a created nor a dropped uid to
+  // promote/delete. The touched uid remains in the txn, but its shadow entry was
+  // already undone (metaDropTable2's same-txn PRE_CREATE undo physically removes
+  // it), so COMMIT finds the entry absent and only cleans up the stale txn index.
+  std::vector<char> reqBuf = serializeCommitReq(txnId, 1);
+  code = vnodeProcessTxnCommitReq(&vnode, 0, reqBuf.data(), static_cast<int32_t>(reqBuf.size()), nullptr);
+  EXPECT_EQ(code, TSDB_CODE_SUCCESS);
+  EXPECT_EQ(g_ctx.txnIdxDeleteCalls, 1);   // stale txn.idx cleanup
+  EXPECT_EQ(g_ctx.markTxnStatusCalls, 0);  // nothing to promote
+  EXPECT_EQ(g_ctx.dropCalls, 1);           // no physical drop added on commit
+  EXPECT_EQ(taosHashGetSize(vnode.pTxnHash), 0);
+
+  vnodeTxnCleanup(&vnode);
+}
+
+TEST(vnodeTxnCase, NotifyPersistCommittedDropRejectsOldWrite) {
+  resetMockContext();
+
+  constexpr int64_t txnId = 502;
+  constexpr int64_t uid = 9032;
+
+  g_ctx.nameIdxUidCode = TSDB_CODE_SUCCESS;
+  g_ctx.nameIdxUid = uid;
+
+  SVnode vnode;
+  initTestVnode(&vnode);
+
+  SStreamNotifyObjectRsp rsp;
+  int32_t code = invokeStreamNotifyReq(&vnode, STREAM_NOTIFY_OP_DROP, txnId, TSDB_CHILD_TABLE, uid, 0, &rsp);
+  EXPECT_EQ(code, 0);
+  EXPECT_EQ(rsp.action, STREAM_NOTIFY_ACT_DROPPED);
+  EXPECT_EQ(g_ctx.dropCalls, 1);  // PRE_DROP marking
+
+  // COMMIT of a PRE_DROP physically deletes the entry (metaDropTable2 with txnId=0),
+  // so a subsequent write to the old uid fails with "table does not exist".
+  g_ctx.fetchEntries.push_back(
+      {uid, txnId, META_TXN_PRE_DROP, -1, TSDB_CHILD_TABLE, 0, const_cast<char*>("d0.t_committed_drop")});
+  std::vector<char> reqBuf = serializeCommitReq(txnId, 1);
+  code = vnodeProcessTxnCommitReq(&vnode, 0, reqBuf.data(), static_cast<int32_t>(reqBuf.size()), nullptr);
+  EXPECT_EQ(code, TSDB_CODE_SUCCESS);
+  EXPECT_EQ(g_ctx.dropCalls, 2);           // PRE_DROP mark + physical delete
+  EXPECT_EQ(g_ctx.txnIdxDeleteCalls, 1);   // index entry removed after physical delete
+  EXPECT_EQ(taosHashGetSize(vnode.pTxnHash), 0);
+
+  vnodeTxnCleanup(&vnode);
+}
+
+// Regression: a normal (non-txn) create/drop must be unaffected by the strict
+// protocol — a free name still proceeds to create, an owned name still proceeds
+// to drop, and neither path takes a txn index round-trip.
+TEST(vnodeTxnCase, NotifyPersistNormalCreateDropUnaffected) {
+  resetMockContext();
+
+  constexpr int64_t uid = 9100;
+  constexpr int64_t stbUid = 200;
+
+  SVnode vnode;
+  initTestVnode(&vnode);
+  // The non-txn create path calls metaHasPendingTxnEntries(pMeta), which reads
+  // pMeta->pVnode->txnPendingCount. Replace the dummy pMeta with a minimal real
+  // SMeta whose pVnode points back at this vnode (txnPendingCount == 0).
+  SMeta meta = {};
+  meta.pVnode = &vnode;
+  vnode.pMeta = &meta;
+
+  g_ctx.nameIdxUidCode = TSDB_CODE_NOT_FOUND;  // name is free
+  SStreamNotifyObjectRsp rsp;
+  int32_t code = invokeStreamNotifyReq(&vnode, STREAM_NOTIFY_OP_CREATE, 0, TSDB_CHILD_TABLE, uid, stbUid, &rsp);
+  EXPECT_EQ(code, 0);
+  EXPECT_EQ(rsp.action, STREAM_NOTIFY_ACT_CREATED);
+  EXPECT_EQ(g_ctx.createTableCalls, 1);
+  EXPECT_EQ(g_ctx.txnIdxUpsertCalls, 0);  // non-txn create has no txn index entry
+
+  g_ctx.nameIdxUidCode = TSDB_CODE_SUCCESS;
+  g_ctx.nameIdxUid = uid;  // name now owned by uid
+  code = invokeStreamNotifyReq(&vnode, STREAM_NOTIFY_OP_DROP, 0, TSDB_CHILD_TABLE, uid, 0, &rsp);
+  EXPECT_EQ(code, 0);
+  EXPECT_EQ(rsp.action, STREAM_NOTIFY_ACT_DROPPED);
+  EXPECT_EQ(g_ctx.dropCalls, 1);
 
   vnodeTxnCleanup(&vnode);
 }

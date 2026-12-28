@@ -92,20 +92,27 @@ class TestConnMode:
         # exe
         bench   = etool.benchMarkFile()
         # option
+        # Expected-error commands must fail through local argument validation
+        # or a local unreachable endpoint; never depend on a public cloud DSN.
+        # Historical cloud entries (valid DSN, blocked ~1200s in CI):
+        #   "-X https://gw.cloud.taosdata.com?token617ffdf..."
+        #   "-Z 1 -X https://gw.cloud.taosdata.com?token=617ffdf..."
         options = [
             "-Z native -X http://127.0.0.1:6041",
             "-Z 100",
             "-Z abcdefg",
             "-X",
             "-X 127.0.0.1:6041",
-            "-X https://gw.cloud.taosdata.com?token617ffdf...",
-            "-Z 1 -X https://gw.cloud.taosdata.com?token=617ffdf...",
+            "-X https://127.0.0.1:6042?token617ffdf...",
+            "-Z 1 -X http://127.0.0.1:1?token=617ffdf...",
             "-X http://127.0.0.1:6042"
         ]
 
+        # Bound each subcommand so a hang fails fast instead of the case timeout.
+        timeout = 30
         # do check
         for option in options:
-            self.checkExcept(bench + " -y " + option)
+            self.checkExcept(bench + " -y " + option, timeout=timeout)
 
     def checkHostPort(self):
         #
@@ -151,6 +158,8 @@ class TestConnMode:
 
         History:
             - 2025-10-27 Alex Duan Migrated from uncatalog/army/tools/benchmark/basic/test_conn_mode.py
+            - 2026-12-23 Alex Duan checkExceptCmd: replace public cloud DSN with local
+              invalid/unreachable endpoints and bound each command with a 30s timeout
 
         """
         # init

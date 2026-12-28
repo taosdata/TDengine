@@ -16,7 +16,9 @@
  */
 
 #define _DEFAULT_SOURCE
+#include <stddef.h>
 #include <stdio.h>
+#include <string.h>
 #include "mndDef.h"
 #include "tdatablock.h"
 #include "types.h"
@@ -41,18 +43,59 @@
 #include "mndUser.h"
 #include "mndXnode.h"
 #include "sdb.h"
+#include "sync.h"
 #include "taoserror.h"
 #include "tglobal.h"
 #include "thash.h"
 #include "tjson.h"
+#include "trpc.h"
+#include "tutil.h"
 #include "xnode.h"
+#include "txnode.h"
 #include "osMemory.h"
 #include <cJSON.h>
-#ifndef WINDOWS
+#if !defined(WINDOWS) || defined(TD_ENTERPRISE)
 #include "envelope_crypto.h"
 #endif
 
 #define TSDB_XNODE_RESERVE_SIZE 64
+
+// A SHOW cursor owns one observation, including a failed attempt. It cannot
+// authorize placement or be reused by a different query.
+typedef struct {
+  SHashObj *remainingMs;
+  int64_t   startedMs;
+  int64_t   term;
+  char      session[65];
+} SXnodeShowView;
+
+static bool mndXnodeViewCurrent(SMnode *node, int64_t term);
+static int32_t mndXnodeControlProof(const char *launchId, const char *message, int32_t len, char proof[65]);
+static bool mndXnodeProofMatches(const char *received, const char *proof);
+
+static void mndXnodeNormalizeLegacyStatus(char **status, int32_t *len) {
+  static const char *const states[] = {"created", "queued", "running", "tick", "stopping", "failing",
+                                       "stopped", "completed", "failed"};
+  if (*status == NULL) return;
+  if (*len <= 1) {
+    taosMemoryFree(*status);
+    *status = NULL;
+    *len = 0;
+    return;
+  }
+  if ((*len == sizeof("deleting") && memcmp(*status, "deleting", sizeof("deleting")) == 0) ||
+      (*len == sizeof("delete_failed") && memcmp(*status, "delete_failed", sizeof("delete_failed")) == 0)) {
+    return;
+  }
+  for (int32_t idx = 0; idx < (int32_t)tListLen(states); ++idx) {
+    if (*len == (int32_t)strlen(states[idx]) + 1 && strncasecmp(*status, states[idx], *len) == 0) {
+      memcpy(*status, states[idx], *len);
+      return;
+    }
+  }
+  memcpy(*status, "-", sizeof("-"));
+  *len = sizeof("-");
+}
 
 static int8_t mndXnodeDesiredStateFromStatus(const char *status) {
   if (status != NULL &&
@@ -83,18 +126,52 @@ static int32_t mndXnodeParseDesiredState(const CowStr *value, int8_t *desiredSta
 }
 #ifdef WINDOWS
 #define XNODED_PIPE_SOCKET_URL "http://localhost:6051"
+#define XNODED_LISTENER_PROBE_URL "http://127.0.0.1:6051/"
 #else
 #define XNODED_PIPE_SOCKET_URL "http://localhost"
 #endif
-typedef enum {
-  HTTP_TYPE_GET = 0,
-  HTTP_TYPE_POST,
-  HTTP_TYPE_DELETE,
-} EHttpType;
+#define XNODED_MAX_ERROR_BYTES   4096
+#define XNODED_MAX_MESSAGE_BYTES 1024
+
+typedef enum { XNODED_GET, XNODED_POST, XNODED_DELETE } EXnodedMethod;
+
+static const struct {
+  EXnodedMethod method;
+  const char   *name;
+} xnodedOps[] = {
+    [XNODED_CREATE] = {XNODED_POST, "create"},
+    [XNODED_CANCEL] = {XNODED_DELETE, "cancel"},
+    [XNODED_DROP] = {XNODED_DELETE, "drop"},
+    [XNODED_DRAIN] = {XNODED_POST, "drain"},
+    [XNODED_UNDRAIN] = {XNODED_POST, "undrain"},
+    [XNODED_STATUS] = {XNODED_GET, "status"},
+    [XNODED_TARGET_CHECK] = {XNODED_POST, "target check"},
+    [XNODED_TASK_CHECK] = {XNODED_POST, "task check"},
+    [XNODED_TASK_PROPOSE] = {XNODED_POST, "task propose"},
+    [XNODED_CONTROL_CHANGED] = {XNODED_POST, "control changed"},
+    [XNODED_TASK_START] = {XNODED_POST, "task start"},
+    [XNODED_TASK_STOP] = {XNODED_DELETE, "task stop"},
+    [XNODED_TASK_DROP] = {XNODED_DELETE, "task drop"},
+    [XNODED_TASK_CLEANUP] = {XNODED_POST, "task cleanup"},
+    [XNODED_REBALANCE_MANUAL] = {XNODED_POST, "manual rebalance"},
+    [XNODED_REBALANCE_AUTO] = {XNODED_POST, "auto rebalance"},
+    [XNODED_AGENT_ADD] = {XNODED_POST, "agent add"},
+    [XNODED_AGENT_DROP] = {XNODED_DELETE, "agent drop"},
+};
+
+typedef enum { XNODED_WRITE_OK, XNODED_WRITE_NO_MEMORY, XNODED_WRITE_TOO_LARGE } EXnodedWriteResult;
+
 typedef struct {
-  char   *data;
-  int64_t dataLen;
+  CURL              *curl;
+  char              *data;
+  size_t             dataLen;
+  EXnodedWriteResult writeResult;
+  long               status;
+  bool               isJson;
 } SCurlResp;
+
+static STrans *mndXnodeTransCreate(SMnode *pMnode, ETrnPolicy policy, ETrnConflct conflict, const SRpcMsg *pReq,
+                                   const char *opername, EOperType oper);
 
 const int32_t defaultTimeout = 1000;
 const int32_t migrationTimeout = 60000;
@@ -113,9 +190,9 @@ static int32_t mndProcessCreateXnodeReq(SRpcMsg *pReq);
 static int32_t mndProcessUpdateXnodeReq(SRpcMsg *pReq);
 static int32_t mndProcessDropXnodeReq(SRpcMsg *pReq);
 static int32_t mndProcessDrainXnodeReq(SRpcMsg *pReq);
-static int32_t mndDropXnode(SMnode *pMnode, SRpcMsg *pReq, SXnodeObj *pObj);
+static int32_t mndProcessUndrainXnodeReq(SRpcMsg *pReq);
+static int32_t mndDropXnode(SMnode *pMnode, SRpcMsg *pReq, SXnodeObj *pObj, bool force);
 static int32_t mndDropXnodeUserPass(SMnode *pMnode, SRpcMsg *pReq);
-static int32_t mndCheckXnodedResponse(SRpcMsg *pReq, SJson *pJson);
 static int32_t mndProcessRestartXnodeReq(SRpcMsg *pReq);
 static int32_t mndRetrieveXnodes(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBlock, int32_t rows);
 static void    mndCancelGetNextXnode(SMnode *pMnode, void *pIter);
@@ -130,8 +207,23 @@ int32_t  mndXnodeEncodedDsnPartLen(const char *value, int32_t valueLen, int32_t 
 void     mndXnodeEncodeDsnPart(char *dst, int32_t *pOffset, const char *value, int32_t valueLen);
 int32_t  mndXnodeTaskActionDelete(SSdb *pSdb, SXnodeTaskObj *pObj);
 
+typedef struct {
+  int32_t id;
+  bool    draining;
+} SXnodeCheckRoute;
+
 static int32_t mndProcessCreateXnodeTaskReq(SRpcMsg *pReq);
+static bool mndXnodeIsRdbTask(const SXnodeTaskObj *pTask);
+static bool mndXnodeIsRdbTaskDsns(const char *sourceDsn, int32_t sourceDsnLen, const char *sinkDsn,
+                                 int32_t sinkDsnLen);
+static int32_t mndValidateXnodeTaskReq(SRpcMsg *pReq, SMCreateXnodeTaskReq *pCreateReq, int8_t type,
+                                      const SXnodeTaskObj *pOld);
+static int32_t mndXnodeBuildTaskCheckBody(SRpcMsg *pReq, SMCreateXnodeTaskReq *pCreateReq, int8_t type,
+                                         const SXnodeTaskObj *pOld, const char *labels, SXnodeCheckRoute *route,
+                                         char **ppBody);
+static int32_t mndXnodeSendTaskCheck(SRpcMsg *pReq, const char *body);
 static int32_t mndProcessStartXnodeTaskReq(SRpcMsg *pReq);
+static int32_t mndProcessEditXnodeTaskReq(SRpcMsg *pReq);
 static int32_t mndProcessStopXnodeTaskReq(SRpcMsg *pReq);
 static int32_t mndProcessUpdateXnodeTaskReq(SRpcMsg *pReq);
 static int32_t mndProcessDropXnodeTaskReq(SRpcMsg *pReq);
@@ -144,8 +236,6 @@ static int32_t mndXnodeCheckCreateJobSixStar(const SMCreateXnodeJobReq *pCreate)
 int32_t mndXnodeMergeUpdateTaskSixStar(const SXnodeTaskObj *pOld, const SMUpdateXnodeTaskReq *pUpdate,
                                           char **ppMergedSource, int32_t *pMergedSourceLen, char **ppMergedSink,
                                           int32_t *pMergedSinkLen);
-static int32_t mndUpdateXnodeTask(SMnode *pMnode, SRpcMsg *pReq, const SXnodeTaskObj *pOld,
-                                  SMUpdateXnodeTaskReq *pUpdate);
 static int32_t mndXnodeMergeUpdateJobSixStar(const SXnodeJobObj *pOld, const SMUpdateXnodeJobReq *pUpdate,
                                              char **ppMergedConfig, int32_t *pMergedConfigLen);
 
@@ -186,13 +276,14 @@ static void    mndCancelGetNextXnodeAgent(SMnode *pMnode, void *pIter);
 
 /** @section xnoded mgmt */
 int32_t mndStartXnoded(SMnode *pMnode, const char *user, const char *pass, const char *token);
-int32_t mndRestartXnoded(SMnode *pMnode);
+static int32_t mndRestartXnoded(SMnode *pMnode, const SMUpdateXnodeReq *pUpdate);
+static int32_t mndXnodedPerform(EXnodedMethod method, const char *url, int64_t timeout, const char *body,
+                                 const char *socketPath, SCurlResp *pRsp);
 
 /** @section others */
-static int32_t mndGetXnodeStatus(SXnodeObj *pObj, char *status, int32_t statusLen);
 SXnodeTaskObj *mndAcquireXnodeTask(SMnode *pMnode, int32_t tid);
-SJson         *mndSendReqRetJson(const char *url, EHttpType type, int64_t timeout, const char *buf, int64_t bufLen);
 static int32_t mndSetDropXnodeJobInfoToTrans(STrans *pTrans, SXnodeJobObj *pObj, bool force);
+SXnodeJobObj  *mndAcquireXnodeJob(SMnode *pMnode, int32_t jid);
 void           mndReleaseXnodeJob(SMnode *pMnode, SXnodeJobObj *pObj);
 static int32_t mndValidateXnodePermissions(SMnode *pMnode, SRpcMsg *pReq, EOperType oper);
 static int32_t mndXnodeCheckTaskObjPrivilegeByUser(SMnode *pMnode, SUserObj *curUser,
@@ -202,6 +293,133 @@ static int32_t mndXnodeCheckTaskObjPrivilege(SMnode *pMnode, const char *user, S
 static int32_t mndXnodeCheckJobObjPrivilegeByUser(SMnode *pMnode, SUserObj *curUser,
                                                   SXnodeJobObj *pJob, EPrivType priv);
 static int32_t mndXnodeCheckJobObjPrivilege(SMnode *pMnode, const char *user, SXnodeJobObj *pJob, EPrivType priv);
+
+// Applying a committed row, restoring a snapshot and reserving an ID on the
+// write worker may only advance this cache. Gaps do not convey plan progress.
+static void mndObserveXnodeJobId(SMnode *pMnode, int32_t id) {
+  int32_t current = atomic_load_32(&pMnode->xnodeJobHighWater);
+  while (current < id) {
+    int32_t previous = atomic_val_compare_exchange_32(&pMnode->xnodeJobHighWater, current, id);
+    if (previous == current) break;
+    current = previous;
+  }
+}
+
+// The caller holds the Task latch or is initializing an unpublished row.
+static int64_t mndXnodeViewRevision(const SXnodeTaskObj *task) {
+  int64_t revision = 0;
+  memcpy(&revision, task->viewRevision, sizeof(revision));
+  return revision;
+}
+
+static void mndAdvanceXnodeView(SXnodeTaskObj *task) {
+  int64_t revision = mndXnodeViewRevision(task);
+  // A saturated revision can no longer distinguish two reads. Fail closed.
+  if (revision == INT64_MAX) return;
+  ++revision;
+  memcpy(task->viewRevision, &revision, sizeof(revision));
+}
+
+static int32_t mndXnodeJobCount(SXnodeTaskObj *task) {
+  taosRLockLatch(&task->lock);
+  int32_t count = task->jobCount;
+  taosRUnLockLatch(&task->lock);
+  return count;
+}
+
+static void mndInvalidateXnodeDrain(SSdb *sdb) {
+  if (sdb != NULL) (void)atomic_add_fetch_64(&sdb->pMnode->xnodeDrainRevision, 1);
+}
+
+static bool mndXnodeLiveObservation(const char *status) {
+  return status != NULL && (strcmp(status, "running") == 0 || strcmp(status, "tick") == 0 ||
+                            strcmp(status, "queued") == 0 || strcmp(status, "-") == 0);
+}
+
+static bool mndXnodeSamePlacement(const SXnodeTaskObj *before, const SXnodeTaskObj *after) {
+  return before->executionVersion > 0 && before->executionVersion == after->executionVersion &&
+         before->desiredState == XNODE_TASK_DESIRED_STATE_RUNNING && before->desiredState == after->desiredState &&
+         before->planSize == after->planSize && before->planSize >= 0 && before->xnodeId == after->xnodeId &&
+         before->via == after->via && mndXnodeLiveObservation(before->status) && mndXnodeLiveObservation(after->status);
+}
+
+static int32_t mndXnodeTaskDropped(SSdb *sdb, void *obj) {
+  mndInvalidateXnodeDrain(sdb);
+  return TSDB_CODE_SUCCESS;
+}
+
+// Count membership, not allocation or a retained reference. A creating or
+// dropping row is counted too: no decision consumes the count until all
+// transactions touching this Task have reached a terminal state.
+static void mndObserveXnodeJobChange(SSdb *sdb, int32_t taskId, int32_t delta) {
+  if (delta != 0) mndInvalidateXnodeDrain(sdb);
+  int32_t saved = terrno;
+  SXnodeTaskObj *parent = sdbAcquireNotReadyObj(sdb, SDB_XNODE_TASK, &taskId);
+  if (parent != NULL) {
+    taosWLockLatch(&parent->lock);
+    parent->jobCount += delta;
+    mndAdvanceXnodeView(parent);
+    taosWUnLockLatch(&parent->lock);
+    sdbRelease(sdb, parent);
+  }
+  terrno = saved;
+}
+
+static int32_t mndXnodeJobDropped(SSdb *sdb, void *obj) {
+  const SXnodeJobObj *job = obj;
+  mndObserveXnodeJobChange(sdb, job->taskId, -1);
+  return 0;
+}
+
+static void mndRebuildXnodeJobCounts(SSdb *sdb) {
+  // Snapshot order is not parent-first. Include non-ready rows so that a
+  // replayed rollback or commit can remove them exactly once.
+  void *iter = NULL;
+  void *row = NULL;
+  ESdbStatus status = 0;
+  while ((iter = sdbFetchAll(sdb, SDB_XNODE_TASK, iter, &row, &status, true)) != NULL) {
+    SXnodeTaskObj *task = row;
+    taosWLockLatch(&task->lock);
+    task->jobCount = 0;
+    taosWUnLockLatch(&task->lock);
+    sdbRelease(sdb, row);
+  }
+  // Each SDB table owns its iterator state.  Do not carry the exhausted Task
+  // iterator into the Job table: an implementation is allowed to use table
+  // specific cursor state and would otherwise skip the first Job row.
+  iter = NULL;
+  while ((iter = sdbFetchAll(sdb, SDB_XNODE_JOB, iter, &row, &status, true)) != NULL) {
+    mndObserveXnodeJobChange(sdb, ((SXnodeJobObj *)row)->taskId, 1);
+    sdbRelease(sdb, row);
+  }
+}
+
+static int32_t mndXnodeJobSnapshotLoaded(SSdb *pSdb, SSdbRaw *pRaw, int32_t phase) {
+  // Read the header only during file load, never concurrently with SDB
+  // inserts. Even a snapshot with no remaining jobs retains the high water.
+  if (phase == 2) {
+    int64_t high = pSdb->maxId[SDB_XNODE_JOB];
+    mndObserveXnodeJobId(pSdb->pMnode, high < 0 || high > INT32_MAX ? INT32_MAX : (int32_t)high);
+    mndRebuildXnodeJobCounts(pSdb);
+  }
+  return 0;  // never filter rows
+}
+
+static int32_t mndReserveXnodeJobId(SMnode *pMnode, int32_t *id) {
+  int32_t current = atomic_load_32(&pMnode->xnodeJobHighWater);
+  while (current < INT32_MAX) {
+    int32_t previous = atomic_val_compare_exchange_32(&pMnode->xnodeJobHighWater, current, current + 1);
+    if (previous == current) {
+      *id = current + 1;
+      return TSDB_CODE_SUCCESS;
+    }
+    current = previous;
+  }
+  return TSDB_CODE_OUT_OF_RANGE;
+}
+
+static int32_t mndProcessXnodeReplicaCheck(SRpcMsg *pReq);
+static int32_t mndProcessXnodeConfirmation(SRpcMsg *pReq);
 
 int32_t mndInitXnode(SMnode *pMnode) {
   SSdbTable table = {
@@ -227,6 +445,7 @@ int32_t mndInitXnode(SMnode *pMnode) {
       .insertFp = (SdbInsertFp)mndXnodeTaskActionInsert,
       .updateFp = (SdbUpdateFp)mndXnodeTaskActionUpdate,
       .deleteFp = (SdbDeleteFp)mndXnodeTaskActionDelete,
+      .dropFp = mndXnodeTaskDropped,
   };
 
   code = sdbSetTable(pMnode->pSdb, tasks);
@@ -237,11 +456,13 @@ int32_t mndInitXnode(SMnode *pMnode) {
   SSdbTable jobs = {
       .sdbType = SDB_XNODE_JOB,
       .keyType = SDB_KEY_INT32,
+      .loadFilterFp = mndXnodeJobSnapshotLoaded,
       .encodeFp = (SdbEncodeFp)mndXnodeJobActionEncode,
       .decodeFp = (SdbDecodeFp)mndXnodeJobActionDecode,
       .insertFp = (SdbInsertFp)mndXnodeJobActionInsert,
       .updateFp = (SdbUpdateFp)mndXnodeJobActionUpdate,
       .deleteFp = (SdbDeleteFp)mndXnodeJobActionDelete,
+      .dropFp = mndXnodeJobDropped,
   };
 
   code = sdbSetTable(pMnode->pSdb, jobs);
@@ -283,12 +504,16 @@ int32_t mndInitXnode(SMnode *pMnode) {
   mndSetMsgHandle(pMnode, TDMT_MND_UPDATE_XNODE, mndProcessUpdateXnodeReq);
   mndSetMsgHandle(pMnode, TDMT_MND_DROP_XNODE, mndProcessDropXnodeReq);
   mndSetMsgHandle(pMnode, TDMT_MND_DRAIN_XNODE, mndProcessDrainXnodeReq);
+  mndSetMsgHandle(pMnode, TDMT_MND_UNDRAIN_XNODE, mndProcessUndrainXnodeReq);
   mndSetMsgHandle(pMnode, TDMT_MND_RESTART_XNODE, mndProcessRestartXnodeReq);
+  mndSetMsgHandle(pMnode, TDMT_MND_XNODE_CHECK_REPLICA, mndProcessXnodeReplicaCheck);
+  mndSetMsgHandle(pMnode, TDMT_MND_XNODE_CONFIRM_CONTROLLER, mndProcessXnodeConfirmation);
   mndAddShowRetrieveHandle(pMnode, TSDB_MGMT_TABLE_XNODES, mndRetrieveXnodes);
   mndAddShowFreeIterHandle(pMnode, TSDB_MGMT_TABLE_XNODES, mndCancelGetNextXnode);
 
   mndSetMsgHandle(pMnode, TDMT_MND_CREATE_XNODE_TASK, mndProcessCreateXnodeTaskReq);
   mndSetMsgHandle(pMnode, TDMT_MND_START_XNODE_TASK, mndProcessStartXnodeTaskReq);
+  mndSetMsgHandle(pMnode, TDMT_MND_EDIT_XNODE_TASK, mndProcessEditXnodeTaskReq);
   mndSetMsgHandle(pMnode, TDMT_MND_STOP_XNODE_TASK, mndProcessStopXnodeTaskReq);
   mndSetMsgHandle(pMnode, TDMT_MND_UPDATE_XNODE_TASK, mndProcessUpdateXnodeTaskReq);
   mndSetMsgHandle(pMnode, TDMT_MND_DROP_XNODE_TASK, mndProcessDropXnodeTaskReq);
@@ -507,6 +732,7 @@ int32_t mndXnodeActionUpdate(SSdb *pSdb, SXnodeObj *pOld, SXnodeObj *pNew) {
     pOld->updateTime = pNew->updateTime;
   }
   taosWUnLockLatch(&pOld->lock);
+
   return 0;
 }
 
@@ -612,6 +838,55 @@ static int32_t mndSetCreateXnodeCommitLogs(STrans *pTrans, SXnodeObj *pObj) {
   TAOS_RETURN(code);
 }
 
+// Read just the target from a pending commit. The variable field before
+// via and xnodeId is Task.status or Job.config. Do not allocate or decode
+// potentially large Job configs while traversing SDB_TRANS.
+static bool mndPendingXnodeOwner(SSdbRaw *raw, int32_t *owner) {
+  int32_t offset = raw->type == SDB_XNODE_TASK ? sizeof(int32_t) + 2 * sizeof(int64_t) : 2 * sizeof(int32_t);
+  int32_t length = 0;
+  if ((raw->sver != TSDB_XNODE_VER_NUMBER && raw->sver != TSDB_XNODE_EXEC_VER) ||
+      raw->dataLen < offset + 3 * (int32_t)sizeof(int32_t) ||
+      sdbGetRawInt32(raw, offset, &length) != 0 || length < 0 ||
+      length > raw->dataLen - offset - 3 * (int32_t)sizeof(int32_t)) return false;
+  return sdbGetRawInt32(raw, offset + length + 2 * sizeof(int32_t), owner) == 0;
+}
+
+static bool mndVisitXnodeTarget(SMnode *node, void *obj, void *key, void *checkAssignments, void *result) {
+  const STrans *trans = obj;
+  int32_t wanted = *(int32_t *)key;
+  int32_t count = taosArrayGetSize(trans->commitActions);
+  for (int32_t i = 0; i < count; ++i) {
+    const STransAction *action = taosArrayGet(trans->commitActions, i);
+    if (action->actionType != TRANS_ACTION_RAW || action->pRaw == NULL) continue;
+    SSdbRaw *raw = action->pRaw;
+    int32_t id = 0;
+    if (raw->type == SDB_XNODE) {
+      if (wanted > 0 && raw->sver == TSDB_XNODE_VER_NUMBER && sdbGetRawInt32(raw, 0, &id) == 0 &&
+          id > 0 && id != wanted) continue;
+    } else if (*(bool *)checkAssignments && (raw->type == SDB_XNODE_TASK || raw->type == SDB_XNODE_JOB)) {
+      if (mndPendingXnodeOwner(raw, &id) && id != wanted) continue;
+    } else {
+      continue;
+    }
+    *(int32_t *)result = TSDB_CODE_MND_TRANS_CONFLICT;
+    return false;
+  }
+  return true;
+}
+
+// Both sides use the single write worker. A plan or move must wait for a
+// pending node change, and node maintenance must wait for a pending owner.
+// Only callers reading the persisted allocation high water pass id zero.
+static int32_t mndCheckXnodeTargetPending(SMnode *node, int32_t id, bool checkAssignments) {
+  SSdb *sdb = node->pSdb;
+  if (sdb == NULL || sdb->hashObjs[SDB_TRANS] == NULL || sdb->hashObjs[SDB_XNODE] == NULL) {
+    return TSDB_CODE_SYN_RESTORING;
+  }
+  int32_t code = TSDB_CODE_SUCCESS;
+  sdbTraverse(sdb, SDB_TRANS, mndVisitXnodeTarget, &id, &checkAssignments, &code);
+  return code;
+}
+
 static int32_t mndCreateXnode(SMnode *pMnode, SMCreateXnodeReq *pCreate, bool createUserPass,
                               int32_t *pTransId) {
   int32_t code = 0, lino = 0;
@@ -619,7 +894,12 @@ static int32_t mndCreateXnode(SMnode *pMnode, SMCreateXnodeReq *pCreate, bool cr
 
   SXnodeObj xnodeObj = {0};
   SXnodeUserPassObj upObj = {0};
-  xnodeObj.id = sdbGetMaxId(pMnode->pSdb, SDB_XNODE);
+  // The SDB snapshot retains this high water after a FORCE drop. A stale
+  // assignment must never select a different node under a recycled ID.
+  TAOS_CHECK_RETURN(mndCheckXnodeTargetPending(pMnode, 0, false));
+  int64_t high = pMnode->pSdb->maxId[SDB_XNODE];
+  if (high < 0 || high >= INT32_MAX) return TSDB_CODE_OUT_OF_RANGE;
+  xnodeObj.id = (int32_t)high + 1;
 
   xnodeObj.urlLen = pCreate->urlLen;
   if (xnodeObj.urlLen > TSDB_XNODE_URL_LEN) {
@@ -656,11 +936,13 @@ static int32_t mndCreateXnode(SMnode *pMnode, SMCreateXnodeReq *pCreate, bool cr
       lino = __LINE__;
       goto _OVER;
     }
+    mInfo("create xnode user pass, id:%d", upObj.id);
   }
   mInfo("create xnode, xnode.id:%d, xnode.url: %s, xnode.time:%" PRId64, xnodeObj.id, xnodeObj.url,
         xnodeObj.createTime);
 
-  pTrans = mndTransCreate(pMnode, TRN_POLICY_ROLLBACK, TRN_CONFLICT_NOTHING, NULL, "create-xnode");
+  pTrans = mndXnodeTransCreate(pMnode, TRN_POLICY_ROLLBACK, TRN_CONFLICT_NOTHING, NULL, "create-xnode",
+                              MND_OPER_CREATE_XNODE);
   if (pTrans == NULL) {
     code = TSDB_CODE_MND_RETURN_VALUE_NULL;
     if (terrno != 0) code = terrno;
@@ -865,7 +1147,6 @@ _OVER:
 
 static int32_t httpCreateXnode(SRpcMsg *pReq, SXnodeObj *pObj, int64_t deadlineMs) {
   int32_t code = 0;
-  SJson  *pJson = NULL;
   SJson  *postContent = NULL;
   char   *pContStr = NULL;
 
@@ -884,8 +1165,8 @@ static int32_t httpCreateXnode(SRpcMsg *pReq, SXnodeObj *pObj, int64_t deadlineM
     code = terrno;
     goto _OVER;
   }
-  pJson = mndSendReqRetJson(xnodeUrl, HTTP_TYPE_POST, createXnodeHttpTimeout, pContStr, strlen(pContStr));
-  code = mndCheckXnodedResponse(pReq, pJson);
+  code = mndXnodedRequest(XNODED_CREATE, xnodeUrl, (SXnodedRequestTarget){.xnodeId = pObj->id}, createXnodeHttpTimeout,
+                          pContStr, pReq, NULL);
 
 _OVER:
   if (postContent != NULL) {
@@ -893,9 +1174,6 @@ _OVER:
   }
   if (pContStr != NULL) {
     taosMemFree(pContStr);
-  }
-  if (pJson != NULL) {
-    tjsonDelete(pJson);
   }
   TAOS_RETURN(code);
 }
@@ -921,9 +1199,44 @@ static int32_t mndWaitCreatedXnode(SMnode *pMnode, const char *url, bool waitUse
   return TSDB_CODE_SUCCESS;
 }
 
-// mndStartXnoded waits for spawn, not for xnoded to bind its control endpoint.
-// Sending POST /xnode before the endpoint is ready fails as URL_CANT_ACCESS.
-static int32_t mndWaitXnodedSocket(SMnode *pMnode, int32_t timeoutMs) {
+#ifdef WINDOWS
+// xnoded binds its control listener before Controller::create() and answers
+// HTTP only after start_http() starts, which is after the controller (and its
+// mnode writes) finish initializing. Probing the listener with a TCP connect
+// therefore avoids a circular wait with the mnode write worker; the connect
+// succeeds as soon as the listener is bound, even before it accepts requests.
+static bool mndProbeXnodedListener(int64_t timeoutMs) {
+  CURL *curl = curl_easy_init();
+  if (curl == NULL) return false;
+
+  bool ready = false;
+  if (curl_easy_setopt(curl, CURLOPT_URL, XNODED_LISTENER_PROBE_URL) == CURLE_OK &&
+      curl_easy_setopt(curl, CURLOPT_CONNECT_ONLY, 1L) == CURLE_OK &&
+      curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, (long)timeoutMs) == CURLE_OK &&
+      curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L) == CURLE_OK &&
+      curl_easy_setopt(curl, CURLOPT_NOPROXY, "*") == CURLE_OK) {
+    ready = (curl_easy_perform(curl) == CURLE_OK);
+  }
+  curl_easy_cleanup(curl);
+  return ready;
+}
+#endif
+
+// Probes the xnoded control API once. Any HTTP answer, including an error
+// response, proves that the HTTP service is running.
+static bool mndProbeXnodedService(const char *url, const char *socketPath, int64_t timeoutMs) {
+  SCurlResp response = {0};
+  int32_t   code = mndXnodedPerform(XNODED_GET, url, timeoutMs, NULL, socketPath, &response);
+  taosMemoryFree(response.data);
+  return code == TSDB_CODE_SUCCESS || response.writeResult == XNODED_WRITE_TOO_LARGE;
+}
+
+// Waits until xnoded's control endpoint exists (bind-level readiness).
+// mndStartXnoded only waits for spawn. ALTER and first CREATE only need the
+// endpoint to exist before their follow-up operations; they must not wait for
+// controller init: controller init can issue mnode writes (ALTER XNODE TASK/JOB)
+// that are queued on the same mnode write worker executing this wait.
+static int32_t mndWaitXnodedListener(SMnode *pMnode, int32_t timeoutMs) {
 #ifndef WINDOWS
   char socketPath[PATH_MAX] = {0};
   getXnodedPipeName(socketPath, sizeof(socketPath));
@@ -939,23 +1252,16 @@ static int32_t mndWaitXnodedSocket(SMnode *pMnode, int32_t timeoutMs) {
     taosMsleep(100);
   }
 #else
-  char xnodeUrl[TSDB_XNODE_URL_LEN + 1] = {0};
-  snprintf(xnodeUrl, sizeof(xnodeUrl), "%s/xnode/0", XNODED_PIPE_SOCKET_URL);
   int64_t deadlineMs = taosGetTimestampMs() + timeoutMs;
   while (true) {
     if (mndGetStop(pMnode)) return TSDB_CODE_MNODE_STOPPED;
     if (!mndIsLeader(pMnode)) return TSDB_CODE_SYN_NOT_LEADER;
-    SJson *pJson = mndSendReqRetJson(xnodeUrl, HTTP_TYPE_GET, 3000, NULL, 0);
-    int32_t requestCode = terrno;
-    bool ready = pJson != NULL ||
-                 (requestCode != TSDB_CODE_MND_XNODE_URL_CANT_ACCESS &&
-                  requestCode != TSDB_CODE_MND_XNODE_URL_RESP_TIMEOUT);
-    if (pJson != NULL) tjsonDelete(pJson);
-    if (ready) break;
-    if (taosGetTimestampMs() >= deadlineMs) {
-      mError("xnode xnoded endpoint:%s not ready after %dms", xnodeUrl, timeoutMs);
+    int64_t remainingMs = deadlineMs - taosGetTimestampMs();
+    if (remainingMs <= 0) {
+      mError("xnode xnoded listener:%s not ready after %dms", XNODED_LISTENER_PROBE_URL, timeoutMs);
       return TSDB_CODE_MND_XNODE_URL_CANT_ACCESS;
     }
+    if (mndProbeXnodedListener(TMIN(remainingMs, 1000))) break;
     taosMsleep(100);
   }
 #endif
@@ -964,19 +1270,129 @@ static int32_t mndWaitXnodedSocket(SMnode *pMnode, int32_t timeoutMs) {
   return TSDB_CODE_SUCCESS;
 }
 
+// Waits until xnoded's control API is ready to serve. Explicit RESTART XNODE
+// uses this wait because returning before the daemon serves requests reports a
+// false success.
+// Windows: xnoded binds its listener before Controller::create() and answers
+// HTTP only after start_http(). If controller init needs the mnode write worker
+// executing this wait, the wait ends at timeoutMs with an error instead of a
+// false success.
+// Unix: readiness has always been the private socket, so keep the listener wait
+// here. Requesting HTTP would newly block the write worker on controller init.
+static int32_t mndWaitXnodedService(SMnode *pMnode, int32_t timeoutMs) {
+#ifndef WINDOWS
+  return mndWaitXnodedListener(pMnode, timeoutMs);
+#else
+  char socketPath[PATH_MAX] = {0};
+  char url[TSDB_XNODE_URL_LEN + 1] = {0};
+  getXnodedPipeName(socketPath, sizeof(socketPath));
+  snprintf(url, sizeof(url), "%s/xnode/0", XNODED_PIPE_SOCKET_URL);
+
+  int64_t deadlineMs = taosGetTimestampMs() + timeoutMs;
+  while (true) {
+    if (mndGetStop(pMnode)) return TSDB_CODE_MNODE_STOPPED;
+    if (!mndIsLeader(pMnode)) return TSDB_CODE_SYN_NOT_LEADER;
+    int64_t remainingMs = deadlineMs - taosGetTimestampMs();
+    if (remainingMs <= 0) {
+      mError("xnode xnoded service:%s not ready after %dms", url, timeoutMs);
+      return TSDB_CODE_MND_XNODE_URL_CANT_ACCESS;
+    }
+    if (mndProbeXnodedService(url, socketPath, TMIN(remainingMs, 250))) break;
+    int64_t sleepMs = deadlineMs - taosGetTimestampMs();
+    if (sleepMs > 0) taosMsleep((int32_t)TMIN(sleepMs, 100));
+  }
+  if (mndGetStop(pMnode)) return TSDB_CODE_MNODE_STOPPED;
+  if (!mndIsLeader(pMnode)) return TSDB_CODE_SYN_NOT_LEADER;
+  return TSDB_CODE_SUCCESS;
+#endif
+}
+
 static bool mndCancelCreatedXnode(int32_t id, int64_t deadlineMs) {
   int64_t remainingMs = deadlineMs - taosGetTimestampMs();
   if (remainingMs > 0) taosMsleep((int32_t)remainingMs);
 
   char xnodeUrl[TSDB_XNODE_URL_LEN + 1] = {0};
   snprintf(xnodeUrl, sizeof(xnodeUrl), "%s/xnode/%d?force=true", XNODED_PIPE_SOCKET_URL, id);
-  SJson *pJson = mndSendReqRetJson(xnodeUrl, HTTP_TYPE_DELETE, createXnodeHttpTimeout, NULL, 0);
-  int32_t code = mndCheckXnodedResponse(NULL, pJson);
-  if (pJson != NULL) tjsonDelete(pJson);
+  int32_t code = mndXnodedRequest(XNODED_CANCEL, xnodeUrl, (SXnodedRequestTarget){.xnodeId = id},
+                                  createXnodeHttpTimeout, NULL, NULL, NULL);
   if (code != TSDB_CODE_SUCCESS) {
     mError("xnode:%d, failed to confirm xnoded cancellation since %s", id, tstrerror(code));
   }
   return code == TSDB_CODE_SUCCESS;
+}
+
+static int32_t mndWaitReplacementXnoded(SMnode *pMnode, int64_t deadline) {
+  char socketPath[PATH_MAX] = {0};
+  char url[TSDB_XNODE_URL_LEN + 1] = {0};
+  getXnodedPipeName(socketPath, sizeof(socketPath));
+  snprintf(url, sizeof(url), "%s/xnode/0", XNODED_PIPE_SOCKET_URL);
+  while (true) {
+    if (mndGetStop(pMnode)) return TSDB_CODE_MNODE_STOPPED;
+    if (!mndIsLeader(pMnode)) return terrno;
+    int64_t version = atomic_load_64(&pMnode->xnodeRestartVersion);
+    if (version == pMnode->xnodeReadyVersion) return TSDB_CODE_SUCCESS;
+    int64_t remaining = deadline - taosGetMonotonicMs();
+    if (remaining <= 0) return TSDB_CODE_MND_XNODE_URL_CANT_ACCESS;
+    if (version % 2 == 0) {
+      int32_t restartStatus = atomic_load_32(&pMnode->xnodeRestartStatus);
+      int64_t restartTerm = atomic_load_64(&pMnode->xnodeRestartTerm);
+      if (version != atomic_load_64(&pMnode->xnodeRestartVersion)) continue;
+      if (restartStatus != TSDB_CODE_SUCCESS && restartTerm == mndGetTerm(pMnode)) return restartStatus;
+#ifndef WINDOWS
+      if (taosCheckPrivateSocket(socketPath) == TSDB_CODE_SUCCESS)
+#endif
+      {
+        if (mndProbeXnodedService(url, socketPath, TMIN(remaining, 250)) &&
+            version == atomic_load_64(&pMnode->xnodeRestartVersion)) {
+          if (mndGetStop(pMnode)) return TSDB_CODE_MNODE_STOPPED;
+          if (!mndIsLeader(pMnode)) return terrno;
+          pMnode->xnodeReadyVersion = version;
+          return TSDB_CODE_SUCCESS;
+        }
+      }
+    }
+    remaining = deadline - taosGetMonotonicMs();
+    if (remaining > 0) taosMsleep((int32_t)TMIN(remaining, 100));
+  }
+}
+
+typedef struct {
+  FMndXnodeWrite writeFp;
+  void          *arg;
+} SXnodeWrite;
+
+// Every XNode transaction is created through this helper.  The operation marker
+// is part of the existing persisted transaction format; it gives the generic
+// transaction layer an unambiguous way to recognize XNode rows during response,
+// recovery, and timer processing without relying on a truncated operation name.
+static STrans *mndXnodeTransCreate(SMnode *pMnode, ETrnPolicy policy, ETrnConflct conflict, const SRpcMsg *pReq,
+                                   const char *opername, EOperType oper) {
+  if (!mndWriteContextActive()) {
+    mError("xnode transaction operation:%s was attempted outside mnode-write", opername == NULL ? "" : opername);
+    terrno = TSDB_CODE_INTERNAL_ERROR;
+    return NULL;
+  }
+
+  STrans *pTrans = mndTransCreate(pMnode, policy, conflict, pReq, opername);
+  if (pTrans != NULL) mndTransSetOper(pTrans, oper);
+  return pTrans;
+}
+
+static int32_t mndExecuteXnodeWrite(SMnode *pMnode, void *arg) {
+  SXnodeWrite *write = arg;
+  if (mndGetStop(pMnode)) return TSDB_CODE_MNODE_STOPPED;
+  if (!mndIsLeader(pMnode)) return terrno != 0 ? terrno : TSDB_CODE_SYN_NOT_LEADER;
+  return write->writeFp(pMnode, write->arg);
+}
+
+int32_t mndRunXnodeWrite(SMnode *pMnode, FMndXnodeWrite writeFp, void *arg) {
+  if (pMnode->runXnodeWrite == NULL || writeFp == NULL) return TSDB_CODE_INVALID_PARA;
+  SXnodeWrite write = {.writeFp = writeFp, .arg = arg};
+  return pMnode->runXnodeWrite(pMnode->msgCb.mgmt, mndExecuteXnodeWrite, &write);
+}
+
+static int32_t mndWriteXnodeCleanup(SMnode *pMnode, void *arg) {
+  return arg != NULL ? mndDropXnode(pMnode, NULL, arg, false) : mndDropXnodeUserPass(pMnode, NULL);
 }
 
 static void mndCleanupCreatedXnode(SMnode *pMnode, const char *url, SXnodeObj *pObj, bool createUserPass,
@@ -989,13 +1405,14 @@ static void mndCleanupCreatedXnode(SMnode *pMnode, const char *url, SXnodeObj *p
     mndCloseXnd();
   }
   if (pObj != NULL) {
-    int32_t dropCode = mndDropXnode(pMnode, NULL, pObj);
+    int32_t dropCode = mndRunXnodeWrite(pMnode, mndWriteXnodeCleanup, pObj);
     if (dropCode != 0 && dropCode != TSDB_CODE_ACTION_IN_PROGRESS) {
       mError("xnode:%s, failed to drop after xnoded create error since %s", url, tstrerror(dropCode));
+      return;
     }
   }
   if (createUserPass) {
-    int32_t dropUserPassCode = mndDropXnodeUserPass(pMnode, NULL);
+    int32_t dropUserPassCode = mndRunXnodeWrite(pMnode, mndWriteXnodeCleanup, NULL);
     if (dropUserPassCode != 0 && dropUserPassCode != TSDB_CODE_ACTION_IN_PROGRESS) {
       mError("xnode:%s, failed to drop xnode user pass after create error since %s", url,
              tstrerror(dropUserPassCode));
@@ -1003,15 +1420,84 @@ static void mndCleanupCreatedXnode(SMnode *pMnode, const char *url, SXnodeObj *p
   }
 }
 
+static bool mndXnodeCredentialEquals(const SXnodeUserPassObj *pStored, const char *user, int32_t userLen,
+                                     const char *pass, int32_t passLen, const CowStr *pToken) {
+  bool reqHasToken = pToken->ptr != NULL;
+  bool reqHasUser = user != NULL;
+
+  // The SQL grammar allows either USER ... PASS ... or TOKEN, never both.
+  if (reqHasToken && reqHasUser) return false;
+  if (!reqHasToken && !reqHasUser) return true;  // reuse the existing daemon credential
+  if (reqHasUser && pass == NULL) return false;
+
+  if (reqHasToken) {
+    // Stored tokenLen includes the trailing NUL; CowStr.len does not.
+    return pStored->token != NULL && pStored->tokenLen > 0 &&
+           pStored->tokenLen == pToken->len + 1 &&
+           memcmp(pStored->token, pToken->ptr, pToken->len) == 0;
+  }
+
+  if (pStored->user == NULL || pStored->pass == NULL || pStored->userLen <= 0 || pStored->passLen <= 0) {
+    return false;
+  }
+  return pStored->userLen == userLen && pStored->passLen == passLen &&
+         memcmp(pStored->user, user, userLen - 1) == 0 &&
+         memcmp(pStored->pass, pass, passLen - 1) == 0;
+}
+
+static int32_t mndCheckXnodeCredentialMatch(SMnode *pMnode, const SMCreateXnodeReq *pCreate) {
+  if (pCreate->user == NULL && pCreate->token.ptr == NULL) return TSDB_CODE_SUCCESS;
+
+  SXnodeUserPassObj *pStored = mndAcquireFirstXnodeUserPass(pMnode);
+  if (pStored == NULL) {
+    // The row disappeared between the size check and the fetch: keep the legacy behavior and proceed.
+    terrno = 0;
+    return TSDB_CODE_SUCCESS;
+  }
+
+  // ALTER XNODE runs on the write worker and swaps these fields under this
+  // row's write latch. Compare under the read latch so the lengths and buffers
+  // stay consistent and are not freed by a concurrent update.
+  taosRLockLatch(&pStored->lock);
+  bool match = mndXnodeCredentialEquals(pStored, pCreate->user, pCreate->userLen, pCreate->pass, pCreate->passLen,
+                                        &pCreate->token);
+  taosRUnLockLatch(&pStored->lock);
+  mndReleaseXnodeUserPass(pMnode, pStored);
+  // Clear terrno left by the earlier acquire helper on the success path; the handler result is the return code.
+  terrno = 0;
+  return match ? TSDB_CODE_SUCCESS : TSDB_CODE_MND_XNODE_CREDENTIAL_MISMATCH;
+}
+
+typedef struct {
+  SMCreateXnodeReq *create;
+  bool              createUserPass;
+  int32_t           transId;
+} SXnodeCreateWrite;
+
+static int32_t mndWriteXnodeCreate(SMnode *pMnode, void *arg) {
+  SXnodeCreateWrite *write = arg;
+  SMCreateXnodeReq  *create = write->create;
+  write->createUserPass = sdbGetSize(pMnode->pSdb, SDB_XNODE_USER_PASS) <= 0;
+  if (!write->createUserPass) {
+    int32_t code = mndCheckXnodeCredentialMatch(pMnode, create);
+    if (code != 0) return code;
+  } else if (create->user != NULL) {
+    int32_t code = xnodeCheckPasswordFmt(create->pass);
+    if (code != 0) return code;
+  } else if (create->token.ptr == NULL) {
+    return TSDB_CODE_MND_TRANS_CONFLICT;
+  }
+  return mndCreateXnode(pMnode, create, write->createUserPass, &write->transId);
+}
+
 static int32_t mndProcessCreateXnodeReq(SRpcMsg *pReq) {
   SMnode          *pMnode = pReq->info.node;
   int32_t          code = 0, lino = 0;
   SXnodeObj       *pObj = NULL;
   SMCreateXnodeReq createReq = {0};
+  SXnodeCreateWrite write = {.create = &createReq};
   char            *pToken = NULL;
-  bool             createUserPass = false;
   bool             xnodedStarted = false;
-  int32_t          createTransId = 0;
   bool             requiresXnodedCancel = false;
   int64_t          httpDeadlineMs = 0;
 
@@ -1029,41 +1515,36 @@ static int32_t mndProcessCreateXnodeReq(SRpcMsg *pReq) {
     goto _OVER;
   }
 
-  createUserPass = sdbGetSize(pMnode->pSdb, SDB_XNODE_USER_PASS) <= 0;
-  if (createUserPass) {
-    if (createReq.user != NULL) {
-      TAOS_CHECK_GOTO(xnodeCheckPasswordFmt(createReq.pass), &lino, _OVER);
-    } else if (createReq.token.ptr == NULL) {
-      code = mndXnodeCreateDefaultToken(pReq, &pToken);
-      if (code == TSDB_CODE_MND_TOKEN_ALREADY_EXIST) {
-        code = 0;
-      }
-      if (code != 0 && code != TSDB_CODE_ACTION_IN_PROGRESS) {
-        lino = __LINE__;
-        goto _OVER;
-      }
-      createReq.token = xCreateCowStr(strlen(pToken), pToken, false);
+  int64_t restartDeadline = taosGetMonotonicMs() + createXnodeHttpTimeout;
+  TAOS_CHECK_GOTO(mndWaitReplacementXnoded(pMnode, restartDeadline), &lino, _OVER);
+  if (createReq.user == NULL && createReq.token.ptr == NULL && sdbGetSize(pMnode->pSdb, SDB_XNODE_USER_PASS) <= 0) {
+    code = mndXnodeCreateDefaultToken(pReq, &pToken);
+    if (code != 0 && code != TSDB_CODE_MND_TOKEN_ALREADY_EXIST && code != TSDB_CODE_ACTION_IN_PROGRESS) {
+      lino = __LINE__;
+      goto _OVER;
     }
+    TSDB_CHECK_NULL(pToken, code, lino, _OVER, TSDB_CODE_MND_RETURN_VALUE_NULL);
+    createReq.token = xCreateCowStr(strlen(pToken), pToken, false);
   }
-  code = mndCreateXnode(pMnode, &createReq, createUserPass, &createTransId);
+  code = mndRunXnodeWrite(pMnode, mndWriteXnodeCreate, &write);
   if (code != 0 && code != TSDB_CODE_ACTION_IN_PROGRESS) {
     lino = __LINE__;
     goto _OVER;
   }
-  code = mndWaitCreatedXnode(pMnode, createReq.url, createUserPass, createTransId, &pObj);
+  code = mndWaitCreatedXnode(pMnode, createReq.url, write.createUserPass, write.transId, &pObj);
   if (code != TSDB_CODE_SUCCESS) {
     lino = __LINE__;
     if (code == TSDB_CODE_MNODE_STOPPED || code == TSDB_CODE_SYN_NOT_LEADER) goto _OVER;
     goto _CLEANUP;
   }
-  if (createUserPass) {
+  if (write.createUserPass) {
     code = mndStartXnoded(pMnode, createReq.user, createReq.pass, createReq.token.ptr);
     if (code != TSDB_CODE_SUCCESS) {
       lino = __LINE__;
       goto _CLEANUP;
     }
     xnodedStarted = true;
-    code = mndWaitXnodedSocket(pMnode, createXnodeHttpTimeout);
+    code = mndWaitXnodedListener(pMnode, createXnodeHttpTimeout);
     if (code != TSDB_CODE_SUCCESS) {
       lino = __LINE__;
       if (code == TSDB_CODE_MNODE_STOPPED || code == TSDB_CODE_SYN_NOT_LEADER) {
@@ -1072,6 +1553,14 @@ static int32_t mndProcessCreateXnodeReq(SRpcMsg *pReq) {
       }
       goto _CLEANUP;
     }
+  } else {
+    code = mndWaitReplacementXnoded(pMnode, taosGetMonotonicMs() + createXnodeHttpTimeout);
+    if (code != TSDB_CODE_SUCCESS) {
+      lino = __LINE__;
+      if (code == TSDB_CODE_MNODE_STOPPED || code == TSDB_CODE_SYN_NOT_LEADER) goto _OVER;
+      goto _CLEANUP;
+    }
+    TAOS_CHECK_GOTO(mndCheckXnodeCredentialMatch(pMnode, &createReq), &lino, _CLEANUP);
   }
 
   // send request
@@ -1089,7 +1578,7 @@ static int32_t mndProcessCreateXnodeReq(SRpcMsg *pReq) {
   }
 
 _CLEANUP:
-  mndCleanupCreatedXnode(pMnode, createReq.url, pObj, createUserPass, xnodedStarted, requiresXnodedCancel,
+  mndCleanupCreatedXnode(pMnode, createReq.url, pObj, write.createUserPass, xnodedStarted, requiresXnodedCancel,
                          httpDeadlineMs);
   goto _OVER;
 
@@ -1111,7 +1600,8 @@ static int32_t mndUpdateXnode(SMnode *pMnode, SXnodeObj *pXnode, SRpcMsg *pReq) 
   xnodeObj.id = pXnode->id;
   xnodeObj.updateTime = taosGetTimestampMs();
 
-  pTrans = mndTransCreate(pMnode, TRN_POLICY_ROLLBACK, TRN_CONFLICT_NOTHING, pReq, "update-xnode");
+  pTrans = mndXnodeTransCreate(pMnode, TRN_POLICY_ROLLBACK, TRN_CONFLICT_NOTHING, pReq, "update-xnode",
+                              MND_OPER_UPDATE_XNODE);
   if (pTrans == NULL) {
     code = TSDB_CODE_MND_RETURN_VALUE_NULL;
     if (terrno != 0) code = terrno;
@@ -1133,29 +1623,41 @@ static int32_t mndUpdateXnodeUserPassToken(SMnode *pMnode, SRpcMsg *pReq, SMUpda
   int32_t           code = 0, lino = 0;
   STrans           *pTrans = NULL;
   SXnodeUserPassObj upObj = {0};
-  upObj.id = pUpdate->id;
+
+  // ALTER XNODE SET has no id in its grammar (pUpdate->id is always 0), so target the
+  // credential row that mndAcquireFirstXnodeUserPass() actually returns instead.
+  SXnodeUserPassObj *pStored = mndAcquireFirstXnodeUserPass(pMnode);
+  if (pStored != NULL) {
+    upObj.id = pStored->id;
+    mndReleaseXnodeUserPass(pMnode, pStored);
+  } else {
+    upObj.id = sdbGetMaxId(pMnode->pSdb, SDB_XNODE_USER_PASS);
+    terrno = 0;
+  }
+  mInfo("alter xnode user pass, target id:%d", upObj.id);
   upObj.updateTime = taosGetTimestampMs();
 
   if (pUpdate->user.ptr != NULL) {
     upObj.userLen = pUpdate->user.len + 1;
     upObj.user = taosMemoryCalloc(1, upObj.userLen);
-    if (upObj.user == NULL) goto _OVER;
+    TSDB_CHECK_NULL(upObj.user, code, lino, _OVER, terrno);
     (void)memcpy(upObj.user, pUpdate->user.ptr, pUpdate->user.len);
   }
   if (pUpdate->pass.ptr != NULL) {
     upObj.passLen = pUpdate->pass.len + 1;
     upObj.pass = taosMemoryCalloc(1, upObj.passLen);
-    if (upObj.pass == NULL) goto _OVER;
+    TSDB_CHECK_NULL(upObj.pass, code, lino, _OVER, terrno);
     (void)memcpy(upObj.pass, pUpdate->pass.ptr, pUpdate->pass.len);
   }
   if (pUpdate->token.ptr != NULL) {
     upObj.tokenLen = pUpdate->token.len + 1;
     upObj.token = taosMemoryCalloc(1, upObj.tokenLen);
-    if (upObj.token == NULL) goto _OVER;
+    TSDB_CHECK_NULL(upObj.token, code, lino, _OVER, terrno);
     (void)memcpy(upObj.token, pUpdate->token.ptr, pUpdate->token.len);
   }
 
-  pTrans = mndTransCreate(pMnode, TRN_POLICY_ROLLBACK, TRN_CONFLICT_NOTHING, pReq, "update-xnode-userpass");
+  pTrans = mndXnodeTransCreate(pMnode, TRN_POLICY_ROLLBACK, TRN_CONFLICT_NOTHING, pReq, "update-xnode-userpass",
+                              MND_OPER_UPDATE_XNODE);
   if (pTrans == NULL) {
     code = terrno;
     lino = __LINE__;
@@ -1178,6 +1680,17 @@ _OVER:
   TAOS_RETURN(code);
 }
 
+typedef struct {
+  SRpcMsg          *req;
+  SMUpdateXnodeReq *update;
+  SXnodeObj        *obj;
+  int64_t           drainRevision;
+  bool              force;
+  bool              async;
+} SXnodeControlWrite;
+
+static int32_t mndWriteXnodeControl(SMnode *pMnode, void *arg);
+
 static int32_t mndProcessUpdateXnodeReq(SRpcMsg *pReq) {
   SMnode          *pMnode = pReq->info.node;
   int32_t          code = 0;
@@ -1194,11 +1707,24 @@ static int32_t mndProcessUpdateXnodeReq(SRpcMsg *pReq) {
   TAOS_CHECK_GOTO(tDeserializeSMUpdateXnodeReq(pReq->pCont, pReq->contLen, &updateReq), NULL, _OVER);
 
   if (updateReq.token.ptr != NULL || (updateReq.user.ptr != NULL && updateReq.pass.ptr != NULL)) {
-    code = mndUpdateXnodeUserPassToken(pMnode, pReq, &updateReq);
+    // CREATE can observe the odd version as soon as the ALTER response is sent
+    // (at transaction FINISH, before the restart below runs), so publish the
+    // transition before the helper can make the transaction visible.
+    int64_t prevVersion = atomic_load_64(&pMnode->xnodeRestartVersion);
+    (void)atomic_add_fetch_64(&pMnode->xnodeRestartVersion, 1);
+    SXnodeControlWrite write = {.req = pReq, .update = &updateReq};
+    code = mndRunXnodeWrite(pMnode, mndWriteXnodeControl, &write);
+    if (code == TSDB_CODE_ACTION_IN_PROGRESS) {
+      restartCode = mndRestartXnoded(pMnode, &updateReq);
+      (void)atomic_add_fetch_64(&pMnode->xnodeRestartVersion, 1);
+    } else {
+      // No credential transaction was prepared and no daemon transition will
+      // happen; restore the version so CREATE is not left waiting for it.
+      (void)atomic_store_64(&pMnode->xnodeRestartVersion, prevVersion);
+    }
     if (code != 0 && code != TSDB_CODE_ACTION_IN_PROGRESS) {
       goto _OVER;
     }
-    restartCode = mndRestartXnoded(pMnode);
     if (restartCode != TSDB_CODE_SUCCESS) {
       mError("xnode:%d, failed to restart xnoded after credential update since %s", updateReq.id,
              tstrerror(restartCode));
@@ -1227,7 +1753,7 @@ static int32_t mndProcessRestartXnodeReq(SRpcMsg *pReq) {
   }
   TAOS_CHECK_GOTO(tDeserializeSMRestartXnodeReq(pReq->pCont, pReq->contLen, &restartReq), NULL, _OVER);
 
-  code = mndRestartXnoded(pMnode);
+  code = mndRestartXnoded(pMnode, NULL);
   if (code == TSDB_CODE_SUCCESS) {
     double duration = (double)(taosGetTimestampMs() - startMs) / 1000.0;
     auditRecord(pReq, pMnode->clusterId, "restartXnode", "", "", restartReq.sql, restartReq.sqlLen, duration, 0);
@@ -1274,54 +1800,77 @@ static int32_t mndSetDropXnodeInfoToTrans(SMnode *pMnode, STrans *pTrans, SXnode
   return 0;
 }
 
-static int32_t mndCheckXnodedResponse(SRpcMsg *pReq, SJson *pJson) {
-  if (pJson == NULL) {
-    return terrno == TSDB_CODE_SUCCESS ? TSDB_CODE_MND_XNODE_HTTP_CODE_ERROR : terrno;
-  }
-
-  SJson *errorJson = tjsonGetObjectItem(pJson, "__inner_error");
-  if (errorJson == NULL) {
-    return TSDB_CODE_SUCCESS;
-  }
-
-  const char *error = ((cJSON *)errorJson)->valuestring;
-  if (error != NULL) {
-    mError("xnoded request failed, reason:%s", error);
-    int32_t code = TSDB_CODE_MND_XNODE_HTTP_CODE_ERROR;
-    if (strstr(error, "owned by another cluster") != NULL) {
-      code = TSDB_CODE_MND_XNODE_OWNED_BY_OTHER_CLUSTER;
-    }
-    if (pReq != NULL) {
-      bool     isOwnerConflict = (code == TSDB_CODE_MND_XNODE_OWNED_BY_OTHER_CLUSTER);
-      int32_t  contLen = isOwnerConflict ? strlen(error) + 1 : strlen(error) + strlen(tstrerror(code)) + 32;
-      void   *pRsp = rpcMallocCont(contLen);
-      if (pRsp == NULL) {
-        return terrno;
-      }
-      pReq->info.rspLen = contLen;
-      pReq->info.rsp = pRsp;
-      if (isOwnerConflict) {
-        snprintf(pReq->info.rsp, contLen, "%s", error);
-      } else {
-        snprintf(pReq->info.rsp, contLen, "%s, since: %s", tstrerror(code), error);
-      }
-    }
-    return code;
-  }
-  return TSDB_CODE_MND_XNODE_HTTP_CODE_ERROR;
+static int32_t mndCheckXnodeMaintenance(SMnode *node, SXnodeObj *expected, bool checkAssignments) {
+  TAOS_CHECK_RETURN(mndCheckXnodeTargetPending(node, expected->id, checkAssignments));
+  SXnodeObj *current = mndAcquireXnode(node, expected->id);
+  if (current == NULL) return terrno;
+  bool same = current == expected;
+  mndReleaseXnode(node, current);
+  return same ? TSDB_CODE_SUCCESS : TSDB_CODE_MND_TRANS_CONFLICT;
 }
 
-static int32_t mndDropXnode(SMnode *pMnode, SRpcMsg *pReq, SXnodeObj *pObj) {
+static bool mndXnodeControlCompleted(const SXnodeTaskObj *task, const SXnodeJobObj *job) {
+  return (task->status != NULL && strcmp(task->status, "completed") == 0) ||
+         (job != NULL && job->status != NULL && strcmp(job->status, "completed") == 0);
+}
+
+// A STOP request alone is not confirmation that the old writer closed.
+// Completion of one shard does not grant this exception to its siblings.
+static bool mndXnodeHistoricalOwner(const SXnodeTaskObj *task, const SXnodeJobObj *job) {
+  if (task->desiredState == XNODE_TASK_DESIRED_STATE_STOPPED) {
+    return task->status != NULL &&
+           (strcmp(task->status, "stopped") == 0 || strcmp(task->status, "failed") == 0);
+  }
+  return mndXnodeControlCompleted(task, job);
+}
+
+static bool mndVisitXnodeOwner(SMnode *node, void *obj, void *key, void *checkJobs, void *result) {
+  int32_t id = *(int32_t *)key;
+  if (*(bool *)checkJobs) {
+    const SXnodeJobObj *job = obj;
+    if (job->xnodeId != id || job->executionVersion == 0) return true;
+    SXnodeTaskObj *task = mndAcquireXnodeTask(node, job->taskId);
+    if (task != NULL) {
+      taosRLockLatch(&task->lock);
+      bool historical = mndXnodeHistoricalOwner(task, job);
+      taosRUnLockLatch(&task->lock);
+      sdbRelease(node->pSdb, task);
+      if (historical) return true;
+    }
+  } else {
+    SXnodeTaskObj *task = obj;
+    if (task->xnodeId != id || task->executionVersion == 0 || mndXnodeHistoricalOwner(task, NULL)) return true;
+  }
+  *(int32_t *)result = TSDB_CODE_MND_XNODE_HAS_JOBS;
+  return false;
+}
+
+static int32_t mndCheckXnodeOwners(SMnode *node, int32_t id) {
+  SSdb *sdb = node->pSdb;
+  if (sdb->hashObjs[SDB_XNODE_TASK] == NULL || sdb->hashObjs[SDB_XNODE_JOB] == NULL) return TSDB_CODE_SYN_RESTORING;
+  int32_t code = TSDB_CODE_SUCCESS;
+  bool jobs = false;
+  sdbTraverse(sdb, SDB_XNODE_TASK, mndVisitXnodeOwner, &id, &jobs, &code);
+  if (code != 0) return code;
+  jobs = true;
+  sdbTraverse(sdb, SDB_XNODE_JOB, mndVisitXnodeOwner, &id, &jobs, &code);
+  return code;
+}
+
+static int32_t mndDropXnode(SMnode *pMnode, SRpcMsg *pReq, SXnodeObj *pObj, bool force) {
+  TAOS_CHECK_RETURN(mndCheckXnodeMaintenance(pMnode, pObj, true));
+  if (!force) TAOS_CHECK_RETURN(mndCheckXnodeOwners(pMnode, pObj->id));
   int32_t code = 0;
   int32_t lino = 0;
 
-  STrans *pTrans = mndTransCreate(pMnode, TRN_POLICY_RETRY, TRN_CONFLICT_NOTHING, pReq, "drop-xnode");
+  STrans *pTrans = mndXnodeTransCreate(pMnode, TRN_POLICY_RETRY, TRN_CONFLICT_NOTHING, pReq, "drop-xnode",
+                                       MND_OPER_DROP_XNODE);
   TSDB_CHECK_NULL(pTrans, code, lino, _OVER, terrno);
 
   mndTransSetSerial(pTrans);
   mDebug("trans:%d, to drop xnode:%d", pTrans->id, pObj->id);
 
-  code = mndSetDropXnodeInfoToTrans(pMnode, pTrans, pObj, false);
+  code = mndSetDropXnodeInfoToTrans(pMnode, pTrans, pObj, force);
   TSDB_CHECK_CODE(code, lino, _OVER);
 
   code = mndTransPrepare(pMnode, pTrans);
@@ -1365,7 +1914,8 @@ static int32_t mndDropXnodeUserPass(SMnode *pMnode, SRpcMsg *pReq) {
     return TSDB_CODE_SUCCESS;
   }
 
-  STrans *pTrans = mndTransCreate(pMnode, TRN_POLICY_RETRY, TRN_CONFLICT_NOTHING, pReq, "drop-xnode-userpass");
+  STrans *pTrans = mndXnodeTransCreate(pMnode, TRN_POLICY_RETRY, TRN_CONFLICT_NOTHING, pReq, "drop-xnode-userpass",
+                                       MND_OPER_DROP_XNODE);
   TSDB_CHECK_NULL(pTrans, code, lino, _OVER, terrno);
 
   mndTransSetSerial(pTrans);
@@ -1395,7 +1945,8 @@ static int32_t mndDrainXnode(SMnode *pMnode, SRpcMsg *pReq, SXnodeObj *pObj) {
   xnodeObj.statusLen = strlen(xnodeObj.status) + 1;
   xnodeObj.updateTime = taosGetTimestampMs();
 
-  STrans *pTrans = mndTransCreate(pMnode, TRN_POLICY_RETRY, TRN_CONFLICT_NOTHING, pReq, "drain-xnode");
+  STrans *pTrans = mndXnodeTransCreate(pMnode, TRN_POLICY_RETRY, TRN_CONFLICT_NOTHING, pReq, "drain-xnode",
+                                       MND_OPER_DRAIN_XNODE);
   TSDB_CHECK_NULL(pTrans, code, lino, _OVER, terrno);
 
   mndTransSetSerial(pTrans);
@@ -1412,12 +1963,77 @@ _OVER:
   TAOS_RETURN(code);
 }
 
+static bool mndReadXnodeDrain(SXnodeObj *obj, int64_t *updated, char *status);
+
+static int32_t mndUndrainXnode(SMnode *pMnode, SRpcMsg *pReq, SXnodeObj *pObj, bool *pAsync) {
+  int32_t code = 0;
+  int32_t lino = 0;
+  int64_t updated = 0;
+
+  *pAsync = false;
+  if (!mndReadXnodeDrain(pObj, &updated, NULL)) {
+    return 0;
+  }
+
+  SXnodeObj xnodeObj = {0};
+  xnodeObj.id = pObj->id;
+  // SDB treats statusLen == 0 as "keep the previous value", so persist a
+  // one-byte empty string to explicitly clear the drain status override.
+  xnodeObj.status = taosMemoryCalloc(1, 1);
+  if (xnodeObj.status == NULL) {
+    TAOS_RETURN(terrno);
+  }
+  xnodeObj.statusLen = 1;
+  xnodeObj.updateTime = taosGetTimestampMs();
+
+  STrans *pTrans = mndXnodeTransCreate(pMnode, TRN_POLICY_RETRY, TRN_CONFLICT_NOTHING, pReq, "undrain-xnode",
+                                       MND_OPER_UNDRAIN_XNODE);
+  TSDB_CHECK_NULL(pTrans, code, lino, _OVER, terrno);
+
+  mndTransSetSerial(pTrans);
+  mDebug("trans:%d, to undrain xnode:%d", pTrans->id, xnodeObj.id);
+
+  TAOS_CHECK_GOTO(mndSetCreateXnodeCommitLogs(pTrans, &xnodeObj), NULL, _OVER);
+  code = mndTransPrepare(pMnode, pTrans);
+  if (code == 0 || code == TSDB_CODE_ACTION_IN_PROGRESS) {
+    *pAsync = true;
+  }
+
+_OVER:
+  if (code != 0 && code != TSDB_CODE_ACTION_IN_PROGRESS) {
+    mError("xnode:%d, failed to clear drain status since %s", xnodeObj.id, tstrerror(code));
+  }
+  mndTransDrop(pTrans);
+  taosMemoryFreeClear(xnodeObj.status);
+  TAOS_RETURN(code);
+}
+
+static int32_t mndWriteXnodeControl(SMnode *pMnode, void *arg) {
+  SXnodeControlWrite *write = arg;
+  switch (write->req->msgType) {
+    case TDMT_MND_UPDATE_XNODE:
+      return mndUpdateXnodeUserPassToken(pMnode, write->req, write->update);
+    case TDMT_MND_DROP_XNODE:
+      return mndDropXnode(pMnode, write->req, write->obj, write->force);
+    case TDMT_MND_DRAIN_XNODE:
+      TAOS_CHECK_RETURN(mndCheckXnodeMaintenance(pMnode, write->obj, true));
+      if (write->drainRevision != atomic_load_64(&pMnode->xnodeDrainRevision)) {
+        return TSDB_CODE_MND_TRANS_CONFLICT;
+      }
+      return mndDrainXnode(pMnode, write->req, write->obj);
+    case TDMT_MND_UNDRAIN_XNODE:
+      TAOS_CHECK_RETURN(mndCheckXnodeMaintenance(pMnode, write->obj, false));
+      return mndUndrainXnode(pMnode, write->req, write->obj, &write->async);
+    default:
+      return TSDB_CODE_INVALID_MSG;
+  }
+}
+
 static int32_t mndProcessDropXnodeReq(SRpcMsg *pReq) {
   SMnode        *pMnode = pReq->info.node;
   int32_t        code = -1;
   SXnodeObj     *pObj = NULL;
   SMDropXnodeReq dropReq = {0};
-  SJson         *pJson = NULL;
   bool           isSuperUser = false;
 
   code = mndValidateXnodePermissions(pMnode, pReq, MND_OPER_DROP_XNODE);
@@ -1451,8 +2067,8 @@ static int32_t mndProcessDropXnodeReq(SRpcMsg *pReq) {
   char xnodeUrl[TSDB_XNODE_URL_LEN] = {0};
   snprintf(xnodeUrl, TSDB_XNODE_URL_LEN, "%s/xnode/%d?force=%s", XNODED_PIPE_SOCKET_URL, pObj->id,
            dropReq.force ? "true" : "false");
-  pJson = mndSendReqRetJson(xnodeUrl, HTTP_TYPE_DELETE, migrationTimeout, NULL, 0);
-  code = mndCheckXnodedResponse(dropReq.force ? NULL : pReq, pJson);
+  code = mndXnodedRequest(XNODED_DROP, xnodeUrl, (SXnodedRequestTarget){.xnodeId = pObj->id}, migrationTimeout, NULL,
+                          dropReq.force ? NULL : pReq, NULL);
   if (code != TSDB_CODE_SUCCESS) {
     if (!dropReq.force) goto _OVER;
     mWarn("xnode:%d, force drop continues after xnoded request failed, code:0x%x:%s", pObj->id, code,
@@ -1461,7 +2077,8 @@ static int32_t mndProcessDropXnodeReq(SRpcMsg *pReq) {
     terrno = TSDB_CODE_SUCCESS;
   }
 
-  code = mndDropXnode(pMnode, pReq, pObj);
+  SXnodeControlWrite write = {.req = pReq, .obj = pObj, .force = dropReq.force};
+  code = mndRunXnodeWrite(pMnode, mndWriteXnodeControl, &write);
   if (code == 0) {
     code = TSDB_CODE_ACTION_IN_PROGRESS;
   }
@@ -1469,9 +2086,6 @@ static int32_t mndProcessDropXnodeReq(SRpcMsg *pReq) {
 _OVER:
   if (code != 0 && code != TSDB_CODE_ACTION_IN_PROGRESS) {
     mError("xnode:%d, failed to drop since %s", dropReq.xnodeId, tstrerror(code));
-  }
-  if (pJson != NULL) {
-    tjsonDelete(pJson);
   }
   if (pObj != NULL) {
     mndReleaseXnode(pMnode, pObj);
@@ -1485,10 +2099,10 @@ static int32_t mndProcessDrainXnodeReq(SRpcMsg *pReq) {
   int32_t         code = 0;
   SXnodeObj      *pObj = NULL;
   SMDrainXnodeReq drainReq = {0};
-  SJson          *pJson = NULL;
   SJson          *postContent = NULL;
   char           *pContStr = NULL;
   bool            isSuperUser = false;
+  int64_t         startMs = taosGetTimestampMs();
 
   code = mndValidateXnodePermissions(pMnode, pReq, MND_OPER_DRAIN_XNODE);
   if (code != TSDB_CODE_SUCCESS) {
@@ -1523,11 +2137,15 @@ static int32_t mndProcessDrainXnodeReq(SRpcMsg *pReq) {
     code = terrno;
     goto _OVER;
   }
-  pJson = mndSendReqRetJson(xnodeUrl, HTTP_TYPE_POST, migrationTimeout, pContStr, strlen(pContStr));
-  TAOS_CHECK_GOTO(mndCheckXnodedResponse(pReq, pJson), NULL, _OVER);
+  SXnodeControlWrite write = {.req = pReq, .obj = pObj,
+                              .drainRevision = atomic_load_64(&pMnode->xnodeDrainRevision)};
+  TAOS_CHECK_GOTO(mndXnodedRequest(XNODED_DRAIN, xnodeUrl, (SXnodedRequestTarget){.xnodeId = pObj->id},
+                                   migrationTimeout, pContStr, pReq, NULL), NULL, _OVER);
 
-  code = mndDrainXnode(pMnode, pReq, pObj);
+  code = mndRunXnodeWrite(pMnode, mndWriteXnodeControl, &write);
   if (code == 0) {
+    double duration = (double)(taosGetTimestampMs() - startMs) / 1000.0;
+    auditRecord(pReq, pMnode->clusterId, "drainXnode", "", "", drainReq.sql, drainReq.sqlLen, duration, 0);
     code = TSDB_CODE_ACTION_IN_PROGRESS;
     goto _OVER;
   }
@@ -1543,82 +2161,258 @@ _OVER:
   if (pContStr != NULL) {
     taosMemoryFree(pContStr);
   }
-  if (pJson != NULL) {
-    tjsonDelete(pJson);
-  }
   mndReleaseXnode(pMnode, pObj);
   tFreeSMDrainXnodeReq(&drainReq);
   TAOS_RETURN(code);
 }
 
-static int32_t mndRetrieveXnodes(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBlock, int32_t rows) {
-  SMnode    *pMnode = pReq->info.node;
-  SSdb      *pSdb = pMnode->pSdb;
-  int32_t    numOfRows = 0;
-  int32_t    cols = 0;
-  SXnodeObj *pObj = NULL;
-  char       buf[TSDB_XNODE_URL_LEN + VARSTR_HEADER_SIZE] = {0};
-  char       status[TSDB_XNODE_STATUS_LEN] = {0};
-  int32_t    code = 0;
-  mDebug("show.type:%d, %s:%d: retrieve xnodes with rows: %d", pShow->type, __FILE__, __LINE__, rows);
+static int32_t mndProcessUndrainXnodeReq(SRpcMsg *pReq) {
+  SMnode         *pMnode = pReq->info.node;
+  int32_t         code = 0;
+  SXnodeObj      *pObj = NULL;
+  SMDrainXnodeReq undrainReq = {0};
+  SXnodeControlWrite write = {.req = pReq};
+  int64_t         updated = 0;
+  SJson          *postContent = NULL;
+  char           *pContStr = NULL;
+  int64_t         startMs = taosGetTimestampMs();
 
-  while (numOfRows < rows) {
-    pShow->pIter = sdbFetch(pSdb, SDB_XNODE, pShow->pIter, (void **)&pObj);
-    if (pShow->pIter == NULL) break;
+  code = mndValidateXnodePermissions(pMnode, pReq, MND_OPER_UNDRAIN_XNODE);
+  if (code != TSDB_CODE_SUCCESS) {
+    mError("failed check permission for undrain xnode, code:%s", tstrerror(code));
+    goto _OVER;
+  }
+  TAOS_CHECK_GOTO(tDeserializeSMDrainXnodeReq(pReq->pCont, pReq->contLen, &undrainReq), NULL, _OVER);
+  mDebug("xnode:%d, start to undrain", undrainReq.xnodeId);
 
-    cols = 0;
-    SColumnInfoData *pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
-    code = colDataSetVal(pColInfo, numOfRows, (const char *)&pObj->id, false);
-    if (code != 0) goto _end;
-
-    STR_WITH_MAXSIZE_TO_VARSTR(buf, pObj->url, pShow->pMeta->pSchemas[cols].bytes);
-    pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
-    code = colDataSetVal(pColInfo, numOfRows, (const char *)buf, false);
-    if (code != 0) goto _end;
-
-    if (mndGetXnodeShowStatus(pObj, status, TSDB_XNODE_STATUS_LEN) == 0) {
-      STR_TO_VARSTR(buf, status);
-    } else {
-      mDebug("xnode:%d, status request err: %s", pObj->id, tstrerror(terrno));
-      STR_TO_VARSTR(buf, "offline");
-    }
-    pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
-    code = colDataSetVal(pColInfo, numOfRows, buf, false);
-    if (code != 0) goto _end;
-
-    pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
-    code = colDataSetVal(pColInfo, numOfRows, (const char *)&pObj->createTime, false);
-    if (code != 0) goto _end;
-
-    pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
-    code = colDataSetVal(pColInfo, numOfRows, (const char *)&pObj->updateTime, false);
-    if (code != 0) goto _end;
-
-    numOfRows++;
-    sdbRelease(pSdb, pObj);
+  if (undrainReq.xnodeId <= 0) {
+    code = TSDB_CODE_MND_XNODE_INVALID_MSG;
+    goto _OVER;
   }
 
-_end:
-  if (code != 0) sdbRelease(pSdb, pObj);
+  pObj = mndAcquireXnode(pMnode, undrainReq.xnodeId);
+  if (pObj == NULL) {
+    code = TSDB_CODE_MND_XNODE_NOT_EXIST;
+    goto _OVER;
+  }
+  if (!mndReadXnodeDrain(pObj, &updated, NULL)) goto _OVER;
 
-  pShow->numOfRows += numOfRows;
-  return numOfRows;
+  // Send request
+  char xnodeUrl[TSDB_XNODE_URL_LEN + 1] = {0};
+  snprintf(xnodeUrl, TSDB_XNODE_URL_LEN + 1, "%s/xnode/undrain/%d", XNODED_PIPE_SOCKET_URL, pObj->id);
+  postContent = tjsonCreateObject();
+  if (postContent == NULL) {
+    code = terrno;
+    goto _OVER;
+  }
+  TAOS_CHECK_GOTO(tjsonAddStringToObject(postContent, "xnode", pObj->url), NULL, _OVER);
+  pContStr = tjsonToString(postContent);
+  if (pContStr == NULL) {
+    code = terrno;
+    goto _OVER;
+  }
+  TAOS_CHECK_GOTO(mndXnodedRequest(XNODED_UNDRAIN, xnodeUrl, (SXnodedRequestTarget){.xnodeId = pObj->id},
+                                   migrationTimeout, pContStr, pReq, NULL), NULL, _OVER);
+
+  write.obj = pObj;
+  code = mndRunXnodeWrite(pMnode, mndWriteXnodeControl, &write);
+
+_OVER:
+  if (code == 0) {
+    double duration = (double)(taosGetTimestampMs() - startMs) / 1000.0;
+    auditRecord(pReq, pMnode->clusterId, "undrainXnode", "", "", undrainReq.sql, undrainReq.sqlLen, duration, 0);
+    if (write.async) {
+      code = TSDB_CODE_ACTION_IN_PROGRESS;
+    }
+  }
+
+  if (code != 0 && code != TSDB_CODE_ACTION_IN_PROGRESS) {
+    mError("xnode:%d, failed to undrain since %s", undrainReq.xnodeId, tstrerror(code));
+  }
+
+  if (postContent != NULL) {
+    tjsonDelete(postContent);
+  }
+  if (pContStr != NULL) {
+    taosMemoryFree(pContStr);
+  }
+  mndReleaseXnode(pMnode, pObj);
+  tFreeSMDrainXnodeReq(&undrainReq);
+  TAOS_RETURN(code);
+}
+
+// Positions of the expensive columns in the xnode schemas.
+#define MND_XNODES_STATUS_COL_IDX      2
+#define MND_XNODE_TASKS_FROM_COL_IDX   2
+#define MND_XNODE_TASKS_TO_COL_IDX     3
+#define MND_XNODE_TASKS_PARSER_COL_IDX 4
+#define MND_XNODE_JOBS_CONFIG_COL_IDX  2
+
+static void mndFreeXnodeShowView(void *data) {
+  SXnodeShowView *view = data;
+  if (view->remainingMs != NULL) taosHashCleanup(view->remainingMs);
+  taosMemoryFree(view);
+}
+
+static int32_t mndParseXnodeConnections(SXnodeShowView *view, SJson *response) {
+  cJSON *nodes = cJSON_GetObjectItemCaseSensitive((cJSON *)response, "nodes");
+  cJSON *tag = cJSON_GetObjectItemCaseSensitive((cJSON *)response, "session");
+  if (!cJSON_IsArray(nodes) || !cJSON_IsString(tag) ||
+      !mndXnodeProofMatches(tag->valuestring, view->session)) {
+    return TSDB_CODE_MND_XNODE_INVALID_MSG;
+  }
+
+  SHashObj *map = taosHashInit(16, taosGetDefaultHashFunction(TSDB_DATA_TYPE_INT), false, HASH_NO_LOCK);
+  if (map == NULL) return terrno;
+  int32_t code = 0;
+  cJSON *row = NULL;
+  cJSON_ArrayForEach(row, nodes) {
+    cJSON *id = cJSON_GetArrayItem(row, 0);
+    cJSON *ttl = cJSON_GetArrayItem(row, 1);
+    if (!cJSON_IsArray(row) || cJSON_GetArraySize(row) != 2 ||
+        !cJSON_IsNumber(id) || id->valueint <= 0 || id->valuedouble != id->valueint ||
+        !cJSON_IsNumber(ttl) || ttl->valueint < 0 || ttl->valueint > XNODED_SHOW_WINDOW_MS ||
+        ttl->valuedouble != ttl->valueint) {
+      code = TSDB_CODE_MND_XNODE_INVALID_MSG;
+      break;
+    }
+    int32_t nodeId = id->valueint;
+    int32_t remaining = ttl->valueint;
+    code = taosHashPut(map, &nodeId, sizeof(nodeId), &remaining, sizeof(remaining));
+    if (code != 0) break;
+  }
+  if (code != 0) {
+    taosHashCleanup(map);
+    return code;
+  }
+  view->remainingMs = map;
+  return 0;
+}
+
+static bool mndXnodeShowSession(SMnode *node, int64_t term, char tag[65]) {
+  char launch[XNODED_LAUNCH_ID_LEN + 1] = {0};
+  char message[64] = {0};
+  if (!xnodeMgmtCaptureSession(node->clusterId, term, launch)) return false;
+  int32_t len = snprintf(message, sizeof(message), "xnode:status:v1:%" PRId64, term);
+  return len > 0 && len < (int32_t)sizeof(message) &&
+         mndXnodeControlProof(launch, message, len, tag) == 0 &&
+         xnodeMgmtMatchesSession(node->clusterId, term, launch);
+}
+
+static int32_t mndFetchXnodeShowView(SMnode *node, SShowObj *show, int64_t term) {
+  SXnodeShowView *view = taosMemoryCalloc(1, sizeof(*view));
+  if (view == NULL) return terrno;
+  show->pShowCache = view;
+  show->freeShowCache = mndFreeXnodeShowView;
+  view->term = term;
+  if (!mndXnodeShowSession(node, term, view->session)) return 0;
+
+  // Charge the full round trip to the heartbeat window. Never compare clocks
+  // across processes or grant a new window when a delayed response arrives.
+  view->startedMs = taosGetMonotonicMs();
+  SJson  *response = NULL;
+  int32_t code = mndXnodedRequest(XNODED_STATUS, XNODED_PIPE_SOCKET_URL "/xnode", (SXnodedRequestTarget){0},
+                                   defaultTimeout, NULL, NULL, &response);
+  if (code == 0) code = mndParseXnodeConnections(view, response);
+  if (response != NULL) tjsonDelete(response);
+  if (code != 0) {
+    mDebug("show:0x%" PRIx64 ", xnode observation unavailable, code:%d(%s)", show->id, code, tstrerror(code));
+    terrno = 0;
+  }
+  return 0;
+}
+
+static const char *mndXnodeObservedStatus(SXnodeShowView *view, int32_t id, int64_t elapsed, bool fresh) {
+  if (view == NULL || elapsed < 0 || elapsed >= XNODED_SHOW_WINDOW_MS) return "unknown";
+  int32_t *remaining = taosHashGet(view->remainingMs, &id, sizeof(id));
+  if (remaining == NULL) return "unknown";
+  if (*remaining == 0) return "offline";
+  return fresh && elapsed < *remaining ? "online" : "unknown";
+}
+
+static int32_t mndShowXnodeConnections(SMnode *node, SShowObj *show, SSDataBlock *block, int32_t count) {
+  SXnodeShowView *view = show->pShowCache;
+  char tag[65] = {0};
+  if (view->remainingMs == NULL || !mndXnodeViewCurrent(node, view->term) ||
+      !mndXnodeShowSession(node, view->term, tag) || !mndXnodeProofMatches(view->session, tag)) {
+    view = NULL;
+  }
+  int64_t now = taosGetMonotonicMs();
+  bool fresh = view != NULL && xnodeMgmtConfirmationFresh(node->clusterId, view->term, now);
+  int64_t elapsed = view == NULL ? 0 : now - view->startedMs;
+  SColumnInfoData *ids = taosArrayGet(block->pDataBlock, 0);
+  SColumnInfoData *statuses = taosArrayGet(block->pDataBlock, MND_XNODES_STATUS_COL_IDX);
+  for (int32_t row = 0; row < count; ++row) {
+    if (!colDataIsNull_s(statuses, row)) continue;
+    int32_t id = *(int32_t *)colDataGetData(ids, row);
+    const char *status = mndXnodeObservedStatus(view, id, elapsed, fresh);
+    char buf[TSDB_XNODE_STATUS_LEN + VARSTR_HEADER_SIZE] = {0};
+    STR_TO_VARSTR(buf, status);
+    TAOS_CHECK_RETURN(colDataSetVal(statuses, row, buf, false));
+  }
+  return 0;
+}
+
+static bool mndReadXnodeDrain(SXnodeObj *obj, int64_t *updated, char *status) {
+  taosRLockLatch(&obj->lock);
+  bool drain = obj->status != NULL && strcmp(obj->status, xnodeDrainStatus) == 0;
+  *updated = obj->updateTime;
+  if (status != NULL && obj->status != NULL) {
+    STR_WITH_MAXSIZE_TO_VARSTR(status, obj->status, TSDB_XNODE_STATUS_LEN + VARSTR_HEADER_SIZE);
+  }
+  taosRUnLockLatch(&obj->lock);
+  return drain;
+}
+
+static int32_t mndRetrieveXnodes(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBlock, int32_t rows) {
+  SMnode *node = pReq->info.node;
+  int64_t term = mndGetTerm(node);
+  if (!mndXnodeViewCurrent(node, term)) return TSDB_CODE_SYN_NOT_LEADER;
+
+  bool control = pShow->xnodeControlColumns != NULL;
+  if (control && !mndXnodeTaskControllerRequest(node, pReq)) return TSDB_CODE_MND_NO_RIGHTS;
+  bool display = !control && mndShowColRequested(pShow, MND_XNODES_STATUS_COL_IDX);
+  if (display && pShow->pShowCache == NULL) {
+    TAOS_CHECK_RETURN(mndFetchXnodeShowView(node, pShow, term));
+  }
+
+  int32_t count = 0;
+  while (count < rows) {
+    SXnodeObj *obj = NULL;
+    pShow->pIter = sdbFetch(node->pSdb, SDB_XNODE, pShow->pIter, (void **)&obj);
+    if (pShow->pIter == NULL) break;
+
+    char url[TSDB_XNODE_URL_LEN + VARSTR_HEADER_SIZE] = {0};
+    STR_WITH_MAXSIZE_TO_VARSTR(url, obj->url, pShow->pMeta->pSchemas[1].bytes);
+    int64_t updated = 0;
+    char status[TSDB_XNODE_STATUS_LEN + VARSTR_HEADER_SIZE] = {0};
+    bool drain = mndReadXnodeDrain(obj, &updated, status);
+    const void *values[] = {&obj->id, url, status, &obj->createTime, &updated, &drain};
+    int32_t code = 0;
+    for (int32_t col = 0; col < pShow->numOfColumns; ++col) {
+      SColumnInfoData *column = taosArrayGet(pBlock->pDataBlock, col);
+      if (col == MND_XNODES_STATUS_COL_IDX && !control && !drain) {
+        colDataSetNULL(column, count);
+        continue;
+      }
+      code = colDataSetVal(column, count, values[col], false);
+      if (code != 0) break;
+    }
+    sdbRelease(node->pSdb, obj);
+    if (code != 0) return code;
+    ++count;
+  }
+
+  if (display) TAOS_CHECK_RETURN(mndShowXnodeConnections(node, pShow, pBlock, count));
+  if (!mndXnodeViewCurrent(node, term)) return TSDB_CODE_SYN_NOT_LEADER;
+  pShow->numOfRows += count;
+  return count;
 }
 
 int32_t mndGetXnodeShowStatus(SXnodeObj *pObj, char *status, int32_t statusLen) {
-  bool usePersistedStatus = false;
-
-  taosRLockLatch(&pObj->lock);
-  usePersistedStatus = pObj->status != NULL && strcmp(pObj->status, xnodeDrainStatus) == 0;
-  if (usePersistedStatus) {
-    tstrncpy(status, pObj->status, statusLen);
-  }
-  taosRUnLockLatch(&pObj->lock);
-
-  if (usePersistedStatus) {
-    return 0;
-  }
-  return mndGetXnodeStatus(pObj, status, statusLen);
+  int64_t updated = 0;
+  tstrncpy(status, mndReadXnodeDrain(pObj, &updated, NULL) ? xnodeDrainStatus : "unknown", statusLen);
+  return 0;
 }
 
 static void mndCancelGetNextXnode(SMnode *pMnode, void *pIter) {
@@ -1628,27 +2422,6 @@ static void mndCancelGetNextXnode(SMnode *pMnode, void *pIter) {
 
 /** xnode task section **/
 
-static SXnodeTaskObj *mndAcquireXnodeTaskById(SMnode *pMnode, int32_t tid) {
-  SSdb *pSdb = pMnode->pSdb;
-
-  void *pIter = NULL;
-  while (1) {
-    SXnodeTaskObj *pTask = NULL;
-    pIter = sdbFetch(pSdb, SDB_XNODE_TASK, pIter, (void **)&pTask);
-    if (pIter == NULL) break;
-
-    if (pTask->id == tid) {
-      sdbCancelFetch(pSdb, pIter);
-      return pTask;
-    }
-
-    sdbRelease(pSdb, pTask);
-  }
-
-  mDebug("xnode task:%d, not found", tid);
-  terrno = TSDB_CODE_MND_XNODE_TASK_NOT_EXIST;
-  return NULL;
-}
 static SXnodeTaskObj *mndAcquireXnodeTaskByName(SMnode *pMnode, const char *name) {
   SSdb *pSdb = pMnode->pSdb;
   if (name == NULL) {
@@ -1690,6 +2463,38 @@ static void mndFreeXnodeTask(SXnodeTaskObj *pObj) {
   taosMemoryFreeClear(pObj->labels);
 }
 
+static bool mndXnodeValidExecution(int64_t version, int8_t desiredState) {
+  return version > 0 &&
+         (desiredState == XNODE_TASK_DESIRED_STATE_RUNNING || desiredState == XNODE_TASK_DESIRED_STATE_STOPPED);
+}
+
+// Task and Job rows use the same record-format boundary.  The numeric
+// execution versions are intentionally independent after a Job is created:
+// a Job can advance for a move/report while its parent Task remains on the
+// same plan.  Therefore compatibility is about legacy versus versioned
+// format, not about equality of the two version numbers.
+static bool mndXnodeExecutionFormatCompatible(int64_t taskVersion, int64_t jobVersion) {
+  return (taskVersion == 0 && jobVersion == 0) || (taskVersion > 0 && jobVersion > 0);
+}
+
+static bool mndXnodeInstanceValid(const char *id) {
+  return (id[6] & 0xf0) == 0x40 && (id[8] & 0xc0) == 0x80;
+}
+
+static int32_t mndXnodeInstanceColumn(SColumnInfoData *column, int32_t row, const char *id) {
+  if (!mndXnodeInstanceValid(id)) return colDataSetVal(column, row, NULL, true);
+  static const char hex[] = "0123456789abcdef";
+  char value[VARSTR_HEADER_SIZE + TSDB_XNODE_INSTANCE_TEXT_LEN] = {0};
+  char *dst = varDataVal(value);
+  for (int32_t idx = 0; idx < TSDB_XNODE_INSTANCE_BYTES; ++idx) {
+    if (idx == 4 || idx == 6 || idx == 8 || idx == 10) *dst++ = '-';
+    *dst++ = hex[(uint8_t)id[idx] >> 4];
+    *dst++ = hex[id[idx] & 0x0f];
+  }
+  varDataSetLen(value, TSDB_XNODE_INSTANCE_TEXT_LEN);
+  return colDataSetVal(column, row, value, false);
+}
+
 SSdbRaw *mndXnodeTaskActionEncode(SXnodeTaskObj *pObj) {
   int32_t code = 0;
   int32_t lino = 0;
@@ -1704,7 +2509,15 @@ SSdbRaw *mndXnodeTaskActionEncode(SXnodeTaskObj *pObj) {
   int32_t rawDataLen = sizeof(SXnodeTaskObj) + TSDB_XNODE_RESERVE_SIZE + totalStrLen +
                        sizeof(int64_t) + sizeof(int32_t) + sizeof(int8_t) * 2;
 
-  SSdbRaw *pRaw = sdbAllocRaw(SDB_XNODE_TASK, TSDB_XNODE_VER_NUMBER, rawDataLen);
+  // A snapshot of a legacy row is not a new START. Keep the old wire format
+  // until a versioned decision is committed, even after all nodes upgrade.
+  int8_t sver = pObj->executionVersion == 0 ? TSDB_XNODE_VER_NUMBER : TSDB_XNODE_EXEC_VER;
+  if (sver == TSDB_XNODE_EXEC_VER &&
+      (!mndXnodeValidExecution(pObj->executionVersion, pObj->desiredState) || pObj->planSize < XNODE_PLAN_UNSET)) {
+    terrno = TSDB_CODE_SDB_INVALID_DATA_CONTENT;
+    return NULL;
+  }
+  SSdbRaw *pRaw = sdbAllocRaw(SDB_XNODE_TASK, sver, rawDataLen);
   if (pRaw == NULL) goto _OVER;
 
   int32_t dataPos = 0;
@@ -1732,11 +2545,17 @@ SSdbRaw *mndXnodeTaskActionEncode(SXnodeTaskObj *pObj) {
   SDB_SET_INT32(pRaw, dataPos, pObj->labelsLen, _OVER)
   SDB_SET_BINARY(pRaw, dataPos, pObj->labels, pObj->labelsLen, _OVER)
 
-  SDB_SET_RESERVE(pRaw, dataPos, TSDB_XNODE_RESERVE_SIZE, _OVER)
+  char reserved[TSDB_XNODE_RESERVE_SIZE] = {0};
+  if (sver == TSDB_XNODE_EXEC_VER) memcpy(reserved, pObj->xnodeInstanceId, TSDB_XNODE_INSTANCE_BYTES);
+  SDB_SET_BINARY(pRaw, dataPos, reserved, sizeof(reserved), _OVER)
   SDB_SET_INT64(pRaw, dataPos, pObj->ownerId, _OVER)
   SDB_SET_INT32(pRaw, dataPos, pObj->acctId, _OVER)
   SDB_SET_INT8(pRaw, dataPos, pObj->desiredState, _OVER)
   SDB_SET_INT8(pRaw, dataPos, pObj->type, _OVER)
+  if (sver == TSDB_XNODE_EXEC_VER) {
+    SDB_SET_INT64(pRaw, dataPos, pObj->executionVersion, _OVER)
+    SDB_SET_INT32(pRaw, dataPos, pObj->planSize, _OVER)
+  }
   SDB_SET_DATALEN(pRaw, dataPos, _OVER)
 
   terrno = 0;
@@ -1767,7 +2586,7 @@ SSdbRow *mndXnodeTaskActionDecode(SSdbRaw *pRaw) {
   int8_t sver = 0;
   if (sdbGetRawSoftVer(pRaw, &sver) != 0) goto _OVER;
 
-  if (sver != TSDB_XNODE_VER_NUMBER) {
+  if (sver != TSDB_XNODE_VER_NUMBER && sver != TSDB_XNODE_EXEC_VER) {
     terrno = TSDB_CODE_SDB_INVALID_DATA_VER;
     goto _OVER;
   }
@@ -1843,8 +2662,13 @@ SSdbRow *mndXnodeTaskActionDecode(SSdbRaw *pRaw) {
     SDB_GET_BINARY(pRaw, dataPos, pObj->labels, pObj->labelsLen, _OVER)
   }
 
-  SDB_GET_RESERVE(pRaw, dataPos, TSDB_XNODE_RESERVE_SIZE, _OVER)
-  // Legacy rows rely on zero-filled allocation slack; retain this guard for truncated rows.
+  char reserved[TSDB_XNODE_RESERVE_SIZE] = {0};
+  SDB_GET_BINARY(pRaw, dataPos, reserved, sizeof(reserved), _OVER)
+  if (sver == TSDB_XNODE_EXEC_VER) memcpy(pObj->xnodeInstanceId, reserved, TSDB_XNODE_INSTANCE_BYTES);
+  // Legacy rows may include allocation slack. Only the explicit record
+  // version distinguishes a decision from padding, never the row length.
+  pObj->planSize = XNODE_PLAN_UNSET;
+  if (sver == TSDB_XNODE_VER_NUMBER) mndXnodeNormalizeLegacyStatus(&pObj->status, &pObj->statusLen);
   if (dataPos + sizeof(int64_t) + sizeof(int32_t) <= pRaw->dataLen) {
     SDB_GET_INT64(pRaw, dataPos, &pObj->ownerId, _OVER)
     SDB_GET_INT32(pRaw, dataPos, &pObj->acctId, _OVER)
@@ -1854,11 +2678,20 @@ SSdbRow *mndXnodeTaskActionDecode(SSdbRaw *pRaw) {
   } else {
     pObj->desiredState = mndXnodeDesiredStateFromStatus(pObj->status);
   }
-  if (pObj->desiredState == XNODE_TASK_DESIRED_STATE_UNKNOWN) {
+  if (sver == TSDB_XNODE_VER_NUMBER && pObj->desiredState == XNODE_TASK_DESIRED_STATE_UNKNOWN) {
     pObj->desiredState = mndXnodeDesiredStateFromStatus(pObj->status);
   }
   if (dataPos + sizeof(int8_t) <= pRaw->dataLen) {
     SDB_GET_INT8(pRaw, dataPos, &pObj->type, _OVER)
+  }
+  if (sver == TSDB_XNODE_EXEC_VER) {
+    SDB_GET_INT64(pRaw, dataPos, &pObj->executionVersion, _OVER)
+    SDB_GET_INT32(pRaw, dataPos, &pObj->planSize, _OVER)
+    if (dataPos != pRaw->dataLen || !mndXnodeValidExecution(pObj->executionVersion, pObj->desiredState) ||
+        pObj->planSize < XNODE_PLAN_UNSET) {
+      terrno = TSDB_CODE_SDB_INVALID_DATA_CONTENT;
+      goto _OVER;
+    }
   }
 
   terrno = 0;
@@ -1866,14 +2699,7 @@ SSdbRow *mndXnodeTaskActionDecode(SSdbRaw *pRaw) {
 _OVER:
   if (terrno != 0) {
     mError("xnode task:%d, failed to decode from raw:%p since %s", pObj == NULL ? 0 : pObj->id, pRaw, terrstr());
-    if (pObj != NULL) {
-      taosMemoryFreeClear(pObj->name);
-      taosMemoryFreeClear(pObj->sourceDsn);
-      taosMemoryFreeClear(pObj->sinkDsn);
-      taosMemoryFreeClear(pObj->parser);
-      taosMemoryFreeClear(pObj->reason);
-      taosMemoryFreeClear(pObj->status);
-    }
+    if (pObj != NULL) mndFreeXnodeTask(pObj);
     taosMemoryFreeClear(pRow);
     return NULL;
   }
@@ -1883,7 +2709,14 @@ _OVER:
 }
 
 int32_t mndXnodeTaskActionInsert(SSdb *pSdb, SXnodeTaskObj *pObj) {
+  mndInvalidateXnodeDrain(pSdb);
+  const int64_t initial = 1;
+  memcpy(pObj->viewRevision, &initial, sizeof(initial));
+  if (pSdb != NULL && pObj->executionVersion > 0) atomic_store_8(&pSdb->pMnode->xnodeExecFormatSeen, 1);
   mDebug("xtask:%d, perform insert action, row:%p", pObj->id, pObj);
+  if (mndXnodeIsRdbTask(pObj)) {
+    ++pSdb->pMnode->xnodeRdbTargetVersion;
+  }
   return 0;
 }
 
@@ -1897,12 +2730,24 @@ int32_t mndXnodeTaskActionUpdate(SSdb *pSdb, SXnodeTaskObj *pOld, SXnodeTaskObj 
   mDebug("xtask:%d, perform update action, old row:%p new row:%p", pOld->id, pOld, pNew);
 
   taosWLockLatch(&pOld->lock);
+  bool oldRdb = mndXnodeIsRdbTask(pOld);
+  bool newRdb = mndXnodeIsRdbTask(pNew);
+  if (oldRdb != newRdb ||
+      (newRdb && (strcmp(pOld->sinkDsn, pNew->sinkDsn) != 0 || strcmp(pOld->sourceDsn, pNew->sourceDsn) != 0))) {
+    ++pSdb->pMnode->xnodeRdbTargetVersion;
+  }
+  if (!mndXnodeSamePlacement(pOld, pNew)) mndInvalidateXnodeDrain(pSdb);
   pOld->via = pNew->via;
   pOld->xnodeId = pNew->xnodeId;
   pOld->sourceType = pNew->sourceType;
   pOld->sinkType = pNew->sinkType;
   pOld->desiredState = pNew->desiredState;
   pOld->type = pNew->type;
+  pOld->executionVersion = pNew->executionVersion;
+  memcpy(pOld->xnodeInstanceId, pNew->xnodeInstanceId, TSDB_XNODE_INSTANCE_BYTES);
+  pOld->planSize = pNew->planSize;
+  mndAdvanceXnodeView(pOld);
+  if (pSdb != NULL && pNew->executionVersion > 0) atomic_store_8(&pSdb->pMnode->xnodeExecFormatSeen, 1);
   if (pOld->ownerId == 0 && pNew->ownerId > 0) {
     pOld->ownerId = pNew->ownerId;
   }
@@ -1968,7 +2813,7 @@ void mndReleaseXnodeTask(SMnode *pMnode, SXnodeTaskObj *pObj) {
 
 static const char *getXTaskOptionByName(xTaskOptions *pOptions, const char *name) {
   if (pOptions == NULL || name == NULL) return NULL;
-  for (int32_t i = 0; i < pOptions->optionsNum; ++i) {
+  for (int32_t i = 0; i < TMIN(pOptions->optionsNum, TSDB_XNODE_TASK_OPTIONS_MAX_NUM); ++i) {
     CowStr option = pOptions->options[i];
     if (option.ptr != NULL && strncasecmp(option.ptr, name, strlen(name)) == 0 && option.ptr[strlen(name)] == '=') {
       return option.ptr + strlen(name) + 1;
@@ -2019,34 +2864,342 @@ static bool mndXnodeTaskDeleting(const SXnodeTaskObj *pObj) {
          (strcmp(pObj->status, "deleting") == 0 || strcmp(pObj->status, "delete_failed") == 0);
 }
 
+static int32_t mndCheckXnodeStateOptions(SRpcMsg *req, const char *status, const char *reason, bool creating) {
+  if (reason != NULL || (status != NULL && (!creating || strcasecmp(status, "created") != 0))) {
+    return mndXnodeSetErrorResponse(req, TSDB_CODE_MND_XNODE_INVALID_MSG,
+                                    "Task and job STATUS and REASON are read-only; use START, STOP or DROP XNODE TASK");
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
 bool mndXnodeTaskControllerRequest(SMnode *pMnode, const SRpcMsg *pReq) {
   if (pReq == NULL) return false;
   SXnodeUserPassObj *pUserPass = mndAcquireFirstXnodeUserPass(pMnode);
   bool allowed = false;
   if (pUserPass != NULL) {
+    taosRLockLatch(&pUserPass->lock);
     if (pUserPass->token != NULL && pUserPass->token[0] != '\0') {
       allowed = pReq->info.conn.isToken && strcmp(pReq->info.conn.identifier, pUserPass->token) == 0;
     } else {
       allowed = pUserPass->user != NULL && strcmp(pReq->info.conn.user, pUserPass->user) == 0;
     }
+    taosRUnLockLatch(&pUserPass->lock);
+    mndReleaseXnodeUserPass(pMnode, pUserPass);
   }
-  if (pUserPass != NULL) mndReleaseXnodeUserPass(pMnode, pUserPass);
   return allowed;
 }
 
-static int32_t mndCreateXnodeTask(SMnode *pMnode, SRpcMsg *pReq, SMCreateXnodeTaskReq *pCreate) {
+static int32_t mndXnodeSixStarDriver(const char *dsn, int32_t len, char *driver, int32_t driverLen);
+
+static bool mndXnodeIsRdbTaskDsns(const char *sourceDsn, int32_t sourceDsnLen, const char *sinkDsn,
+                                 int32_t sinkDsnLen) {
+  char sourceDriver[16] = {0};
+  char sinkDriver[16] = {0};
+  return sourceDsn != NULL && sinkDsn != NULL && sourceDsnLen > 0 && sinkDsnLen > 0 &&
+         mndXnodeSixStarDriver(sourceDsn, sourceDsnLen, sourceDriver, sizeof(sourceDriver)) == 0 &&
+         strcmp(sourceDriver, "tmq") == 0 &&
+         mndXnodeSixStarDriver(sinkDsn, sinkDsnLen, sinkDriver, sizeof(sinkDriver)) == 0 &&
+         (strcmp(sinkDriver, "mysql") == 0 || strcmp(sinkDriver, "postgres") == 0 || strcmp(sinkDriver, "mssql") == 0);
+}
+
+static bool mndXnodeIsRdbTask(const SXnodeTaskObj *pTask) {
+  return mndXnodeIsRdbTaskDsns(pTask->sourceDsn, pTask->sourceDsnLen - 1, pTask->sinkDsn, pTask->sinkDsnLen - 1);
+}
+
+typedef struct {
+  int64_t version;
+  uint32_t magic;
+  int32_t reqLen;
+  int32_t sinkLen;
+  int32_t checkLen;
+  SXnodeCheckRoute route;
+  char    data[];
+} SXnodeRdbTargetCheck;
+
+static const uint32_t xnodeTargetCheckMagic = 0x58524442;
+static const int32_t xnodeTargetCheckHeader = (int32_t)offsetof(SXnodeRdbTargetCheck, data);
+static const int64_t xnodeTaskCheckTimeoutMs = 60000;
+static const int64_t xnodeTargetBatchTimeoutMs = 15000;
+static const int32_t xnodeTaskCheckMaxAttempts = 3;
+
+static int32_t mndXnodeQueueContinuation(SMnode *pMnode, const SRpcMsg *pReq, void *content, int32_t len,
+                                         int64_t version, int32_t taskId) {
+  SRpcMsg next = *pReq;
+  next.pCont = content;
+  next.contLen = len;
+  next.info.rsp = NULL;
+  next.info.rspLen = 0;
+  next.xnodeTaskCheckVersion = version;
+  EQueueType queue = WRITE_QUEUE;
+  if (version == XNODE_TASK_CHECK_RDB_PENDING) {
+    queue = XNODE_TASK_CHECK_QUEUE;
+    if (next.xnodeTaskCheckDeadline == 0) {
+      next.xnodeTaskCheckDeadline = taosGetMonoTimestampMs() + xnodeTaskCheckTimeoutMs;
+    }
+    next.xnodeTaskCheckId = taskId;
+    ++next.xnodeTaskCheckAttempts;
+  }
+  int32_t code = pMnode->msgCb.putToQueueFp(pMnode->msgCb.mgmt, queue, &next);
+  rpcFreeCont(next.pCont);
+  return code == 0 ? TSDB_CODE_ACTION_IN_PROGRESS : code;
+}
+
+static int32_t mndXnodeQueueCheckedTask(SMnode *pMnode, const SRpcMsg *pReq, const void *content, int32_t len,
+                                       int64_t version) {
+  void *copy = rpcMallocCont(len);
+  if (copy == NULL) return terrno;
+  memcpy(copy, content, len);
+  return mndXnodeQueueContinuation(pMnode, pReq, copy, len, version, 0);
+}
+
+static int64_t mndXnodeTaskCheckTimeout(int64_t deadline, int64_t limit) {
+  return deadline == 0 ? limit : TMIN(limit, deadline - taosGetMonoTimestampMs());
+}
+
+static int64_t mndXnodeRdbTargetVersion(SMnode *pMnode) {
+  SSdb *pSdb = pMnode->pSdb;
+  sdbReadLock(pSdb, SDB_XNODE_TASK);
+  int64_t version = pMnode->xnodeRdbTargetVersion;
+  sdbUnLock(pSdb, SDB_XNODE_TASK);
+  return version + 1;
+}
+
+static int32_t mndXnodeQueueRdbTargetCheck(SMnode *pMnode, SRpcMsg *pReq, const SXnodeTaskObj *pTask,
+                                          const SXnodeTaskObj *pOld, int64_t version) {
+  if (mndXnodeTaskCheckTimeout(pReq->xnodeTaskCheckDeadline, xnodeTaskCheckTimeoutMs) <= 0) {
+    return TSDB_CODE_MND_XNODE_URL_RESP_TIMEOUT;
+  }
+  if (pReq->xnodeTaskCheckAttempts >= xnodeTaskCheckMaxAttempts) return TSDB_CODE_MND_TRANS_CONFLICT;
+
+  int32_t sinkLen = pTask->sinkDsnLen;
+  char   *checkBody = NULL;
+  SXnodeCheckRoute route = {0};
+  if (pOld != NULL) {
+    SMCreateXnodeTaskReq checkReq = {0};
+    if (pTask->type == XNODE_TASK_TYPE_REPLICA) {
+      sinkLen = 0;
+      checkReq.name = xCreateCowStr(pTask->nameLen - 1, pTask->name, false);
+    }
+    checkReq.xnodeId = pTask->xnodeId;
+    checkReq.source = xCreateTaskSource(XNODE_TASK_SOURCE_DSN, pTask->sourceDsnLen - 1, pTask->sourceDsn);
+    checkReq.sink = xCreateTaskSink(XNODE_TASK_SINK_DSN, pTask->sinkDsnLen - 1, pTask->sinkDsn);
+    checkReq.options.via = pTask->via;
+    int32_t code = mndXnodeBuildTaskCheckBody(pReq, &checkReq, pTask->type, pOld, NULL, &route, &checkBody);
+    tFreeSMCreateXnodeTaskReq(&checkReq);
+    TAOS_CHECK_RETURN(code);
+  }
+  int64_t checkLen = checkBody == NULL ? 0 : (int64_t)strlen(checkBody) + 1;
+  int64_t len = (int64_t)xnodeTargetCheckHeader + pReq->contLen + sinkLen + checkLen;
+  if (len > INT32_MAX) {
+    taosMemoryFreeClear(checkBody);
+    return TSDB_CODE_INVALID_MSG;
+  }
+
+  SXnodeRdbTargetCheck *pCheck = rpcMallocCont((int32_t)len);
+  if (pCheck == NULL) {
+    taosMemoryFreeClear(checkBody);
+    return terrno;
+  }
+  pCheck->magic = xnodeTargetCheckMagic;
+  pCheck->version = version;
+  pCheck->reqLen = pReq->contLen;
+  pCheck->sinkLen = sinkLen;
+  pCheck->checkLen = (int32_t)checkLen;
+  pCheck->route = route;
+  memcpy(pCheck->data, pReq->pCont, pReq->contLen);
+  if (sinkLen > 0) memcpy(pCheck->data + pReq->contLen, pTask->sinkDsn, sinkLen);
+  if (checkBody != NULL) {
+    memcpy(pCheck->data + pCheck->reqLen + pCheck->sinkLen, checkBody, pCheck->checkLen);
+    taosMemoryFreeClear(checkBody);
+  }
+
+  int32_t taskId = pReq->msgType == TDMT_MND_CREATE_XNODE_TASK ? 0 : pTask->id;
+  return mndXnodeQueueContinuation(pMnode, pReq, pCheck, (int32_t)len, XNODE_TASK_CHECK_RDB_PENDING, taskId);
+}
+
+static int32_t mndXnodeCheckRdbTargetBatch(const char *target, SJson *pTargets, int64_t deadline) {
+  int32_t code = TSDB_CODE_OUT_OF_MEMORY;
+  SJson  *pBody = tjsonCreateObject();
+  SJson  *pResponse = NULL;
+  char   *body = NULL;
+  bool    conflict = false;
+  char    url[TSDB_XNODE_URL_LEN] = {0};
+
+  if (pBody == NULL) goto _OVER;
+  TAOS_CHECK_GOTO(tjsonAddStringToObject(pBody, "target", target), NULL, _OVER);
+  if (!cJSON_AddItemReferenceToObject(pBody, "existing", pTargets)) {
+    code = TSDB_CODE_OUT_OF_MEMORY;
+    goto _OVER;
+  }
+  body = tjsonToUnformattedString(pBody);
+  if (body == NULL) {
+    code = TSDB_CODE_OUT_OF_MEMORY;
+    goto _OVER;
+  }
+  (void)snprintf(url, sizeof(url), "%s/task/rdb-target-conflict", XNODED_PIPE_SOCKET_URL);
+  int64_t timeout = mndXnodeTaskCheckTimeout(deadline, xnodeTargetBatchTimeoutMs);
+  if (timeout <= 0) {
+    code = TSDB_CODE_MND_XNODE_URL_RESP_TIMEOUT;
+    goto _OVER;
+  }
+  TAOS_CHECK_GOTO(mndXnodedRequest(XNODED_TARGET_CHECK, url, (SXnodedRequestTarget){0}, timeout, body, NULL,
+                                   &pResponse), NULL, _OVER);
+  if (tjsonGetObjectItem(pResponse, "conflict") == NULL) {
+    code = TSDB_CODE_MND_XNODE_HTTP_CODE_ERROR;
+    goto _OVER;
+  }
+  TAOS_CHECK_GOTO(tjsonGetBoolValue(pResponse, "conflict", &conflict), NULL, _OVER);
+  if (conflict) code = TSDB_CODE_MND_XNODE_RDB_TARGET_CONFLICT;
+
+_OVER:
+  taosMemoryFree(body);
+  tjsonDelete(pBody);
+  tjsonDelete(pResponse);
+  TAOS_RETURN(code);
+}
+
+static int32_t mndXnodeCheckRdbTarget(SMnode *pMnode, const char *sinkDsn, int32_t taskId, int64_t deadline) {
+  const int32_t targetsPerBatch = 64;
+  int32_t code = 0;
+  SSdb *pSdb = pMnode->pSdb;
+  void *pIter = NULL;
+  SXnodeTaskObj *pOther = NULL;
+  ESdbStatus status = SDB_STATUS_READY;
+  SJson *pTargets = tjsonCreateArray();
+  char *candidate = taosStrdup(sinkDsn);
+  char *target = NULL;
+  char *emptySource = NULL;
+  int32_t count = 0;
+  bool checkedBatch = false;
+
+  if (candidate == NULL || pTargets == NULL) {
+    code = TSDB_CODE_OUT_OF_MEMORY;
+    goto _OVER;
+  }
+  TAOS_CHECK_GOTO(mndXnodeProtectHttpTaskDsns(&emptySource, &candidate), NULL, _OVER);
+  while ((pIter = sdbFetchAll(pSdb, SDB_XNODE_TASK, pIter, (void **)&pOther, &status, true)) != NULL) {
+    taosRLockLatch(&pOther->lock);
+    bool include = pOther->id != taskId && status != SDB_STATUS_DROPPED && mndXnodeIsRdbTask(pOther);
+    if (include) target = taosStrdup(pOther->sinkDsn);
+    taosRUnLockLatch(&pOther->lock);
+    sdbRelease(pSdb, pOther);
+    if (taosGetMonoTimestampMs() >= deadline) {
+      code = TSDB_CODE_MND_XNODE_URL_RESP_TIMEOUT;
+      goto _OVER;
+    }
+    if (!include) continue;
+    if (target == NULL) {
+      code = TSDB_CODE_OUT_OF_MEMORY;
+      goto _OVER;
+    }
+    TAOS_CHECK_GOTO(mndXnodeProtectHttpTaskDsns(&emptySource, &target), NULL, _OVER);
+    SJson *entry = cJSON_CreateString(target);
+    taosMemoryFreeClear(target);
+    if (entry == NULL) {
+      code = TSDB_CODE_OUT_OF_MEMORY;
+      goto _OVER;
+    }
+    code = tjsonAddItemToArray(pTargets, entry);
+    if (code != 0) {
+      tjsonDelete(entry);
+      goto _OVER;
+    }
+    if (++count == targetsPerBatch) {
+      TAOS_CHECK_GOTO(mndXnodeCheckRdbTargetBatch(candidate, pTargets, deadline), NULL, _OVER);
+      checkedBatch = true;
+      count = 0;
+      tjsonDelete(pTargets);
+      pTargets = tjsonCreateArray();
+      if (pTargets == NULL) {
+        code = TSDB_CODE_OUT_OF_MEMORY;
+        goto _OVER;
+      }
+    }
+  }
+  if (count > 0 || !checkedBatch) {
+    code = mndXnodeCheckRdbTargetBatch(candidate, pTargets, deadline);
+  }
+
+_OVER:
+  sdbCancelFetch(pSdb, pIter);
+  taosMemoryFreeClear(candidate);
+  taosMemoryFreeClear(target);
+  tjsonDelete(pTargets);
+  TAOS_RETURN(code);
+}
+
+static int32_t mndXnodeProcessRdbTargetCheck(SMnode *pMnode, SRpcMsg *pReq) {
+  if (pReq->pCont == NULL || pReq->contLen < xnodeTargetCheckHeader ||
+      pReq->xnodeTaskCheckVersion != XNODE_TASK_CHECK_RDB_PENDING || pReq->xnodeTaskCheckDeadline <= 0 ||
+      pReq->xnodeTaskCheckAttempts <= 0 || pReq->xnodeTaskCheckAttempts > xnodeTaskCheckMaxAttempts) {
+    return TSDB_CODE_INVALID_MSG;
+  }
+  const SXnodeRdbTargetCheck *pCheck = pReq->pCont;
+  bool create = pReq->msgType == TDMT_MND_CREATE_XNODE_TASK;
+  bool replicaAlter = !create && pCheck->sinkLen == 0 && pCheck->checkLen > 1;
+  if ((!create && pReq->msgType != TDMT_MND_UPDATE_XNODE_TASK) ||
+      pCheck->magic != xnodeTargetCheckMagic || pCheck->version <= 0 || pCheck->reqLen <= 0 ||
+      (!replicaAlter && pCheck->sinkLen <= 1) || pCheck->checkLen < 0 || (create && pCheck->checkLen != 0) ||
+      (create ? pReq->xnodeTaskCheckId != 0 : pReq->xnodeTaskCheckId <= 0) ||
+      (int64_t)xnodeTargetCheckHeader + pCheck->reqLen + pCheck->sinkLen + pCheck->checkLen != pReq->contLen) {
+    return TSDB_CODE_INVALID_MSG;
+  }
+  const char *sink = pCheck->data + pCheck->reqLen;
+  const char *checkBody = sink + pCheck->sinkLen;
+  if ((!replicaAlter && memchr(sink, '\0', pCheck->sinkLen) != sink + pCheck->sinkLen - 1) ||
+      (pCheck->checkLen != 0 && memchr(checkBody, '\0', pCheck->checkLen) != checkBody + pCheck->checkLen - 1)) {
+    return TSDB_CODE_INVALID_MSG;
+  }
+  int64_t deadline = pReq->xnodeTaskCheckDeadline;
+  if (taosGetMonoTimestampMs() >= deadline) return TSDB_CODE_MND_XNODE_URL_RESP_TIMEOUT;
+  if (replicaAlter) {
+    TAOS_CHECK_RETURN(mndXnodeSendTaskCheck(pReq, checkBody));
+  }
+
+  if (create && mndXnodeRdbTargetVersion(pMnode) == pCheck->version) {
+    SMCreateXnodeTaskReq createReq = {0};
+    int8_t type = XNODE_TASK_TYPE_NORMAL;
+    int32_t code = tDeserializeSMCreateXnodeTaskReq((void *)pCheck->data, pCheck->reqLen, &createReq);
+    if (code == 0) code = mndXnodeCheckTaskType(&createReq, &type, NULL);
+    if (code == 0) code = mndValidateXnodeTaskReq(pReq, &createReq, type, NULL);
+    tFreeSMCreateXnodeTaskReq(&createReq);
+    TAOS_CHECK_RETURN(code);
+  }
+  if (!replicaAlter && mndXnodeRdbTargetVersion(pMnode) == pCheck->version) {
+    int32_t code = pCheck->checkLen == 0 ? 0 : mndXnodeSendTaskCheck(pReq, checkBody);
+    if (code != 0) return code;
+    code = mndXnodeCheckRdbTarget(pMnode, sink, pReq->xnodeTaskCheckId, deadline);
+    if (mndXnodeRdbTargetVersion(pMnode) == pCheck->version) TAOS_CHECK_RETURN(code);
+  }
+
+  if (create) return mndXnodeQueueCheckedTask(pMnode, pReq, pCheck->data, pCheck->reqLen, pCheck->version);
+  return mndXnodeQueueCheckedTask(pMnode, pReq, pCheck, xnodeTargetCheckHeader + pCheck->reqLen, pCheck->version);
+}
+
+static int32_t mndXnodeCheckRdbTaskVersion(SMnode *pMnode, SRpcMsg *pReq, const SXnodeTaskObj *pTask, STrans *pTrans,
+                                         const SXnodeTaskObj *pOld, int64_t version) {
+  if (taosGetMonoTimestampMs() >= pReq->xnodeTaskCheckDeadline) return TSDB_CODE_MND_XNODE_URL_RESP_TIMEOUT;
+  int32_t code = mndTransCheckConflict(pMnode, pTrans);
+  int64_t current = mndXnodeRdbTargetVersion(pMnode);
+  if (pReq->xnodeTaskCheckVersion != current || code == TSDB_CODE_MND_TRANS_CONFLICT) {
+    if (pReq->msgType == TDMT_MND_EDIT_XNODE_TASK) return TSDB_CODE_MND_TRANS_CONFLICT;
+    return mndXnodeQueueRdbTargetCheck(pMnode, pReq, pTask, pOld, version == 0 ? current : version);
+  }
+  return code;
+}
+
+static int32_t mndCheckXnodeTarget(SMnode *node, int32_t id);
+static int32_t mndCheckXnodeAbsent(SMnode *node, int32_t id);
+
+static int32_t mndCreateXnodeTask(SMnode *pMnode, SRpcMsg *pReq, SMCreateXnodeTaskReq *pCreate, int8_t type,
+                                  bool rdbTask) {
   int32_t code = -1;
   STrans *pTrans = NULL;
   SUserObj *pOperUser = NULL;
-  SXnodeTaskObj xnodeObj = {0};
+  SXnodeTaskObj xnodeObj = {.type = type};
 
-  // Six-star write-queue authority: reject control markers before the final
-  // object exists and before any commit log is encoded.
-  TAOS_CHECK_GOTO(mndXnodeCheckCreateTaskSixStar(pCreate), NULL, _OVER);
-  TAOS_CHECK_GOTO(mndXnodeCheckTaskType(pCreate, &xnodeObj.type, NULL), NULL, _OVER);
-
+  if (pCreate->xnodeId > 0) TAOS_CHECK_RETURN(mndCheckXnodeTarget(pMnode, pCreate->xnodeId));
   TAOS_CHECK_GOTO(mndAcquireUser(pMnode, pReq->info.conn.user, &pOperUser), NULL, _OVER);
-  xnodeObj.id = sdbGetMaxId(pMnode->pSdb, SDB_XNODE_TASK);
   xnodeObj.createTime = taosGetTimestampMs();
   xnodeObj.updateTime = xnodeObj.createTime;
   xnodeObj.via = pCreate->options.via;
@@ -2087,17 +3240,6 @@ static int32_t mndCreateXnodeTask(SMnode *pMnode, SRpcMsg *pReq, SMCreateXnodeTa
     (void)memcpy(xnodeObj.parser, pCreate->options.parser.ptr, pCreate->options.parser.len);
   }
 
-  const char *status = getXTaskOptionByName(&pCreate->options, "status");
-  if (status != NULL) {
-    xnodeObj.statusLen = strlen(status) + 1;
-    xnodeObj.status = taosMemoryCalloc(1, xnodeObj.statusLen);
-    if (xnodeObj.status == NULL) goto _OVER;
-    (void)memcpy(xnodeObj.status, status, xnodeObj.statusLen - 1);
-    if (pCreate->desiredState.ptr == NULL) {
-      xnodeObj.desiredState = mndXnodeDesiredStateFromStatus(status);
-    }
-  }
-
   xnodeObj.createdByLen = strlen(pReq->info.conn.user) + 1;
   xnodeObj.createdBy = taosMemoryCalloc(1, xnodeObj.createdByLen);
   if (xnodeObj.createdBy == NULL) goto _OVER;
@@ -2111,7 +3253,18 @@ static int32_t mndCreateXnodeTask(SMnode *pMnode, SRpcMsg *pReq, SMCreateXnodeTa
     (void)memcpy(xnodeObj.labels, labels, xnodeObj.labelsLen - 1);
   }
 
-  pTrans = mndTransCreate(pMnode, TRN_POLICY_ROLLBACK, TRN_CONFLICT_NOTHING, pReq, "create-xnode-task");
+  if (mndXnodeTaskDeleting(&xnodeObj) || xnodeObj.desiredState != XNODE_TASK_DESIRED_STATE_STOPPED) {
+    code = TSDB_CODE_MND_XNODE_INVALID_MSG;
+    goto _OVER;
+  }
+  int64_t version = rdbTask ? mndXnodeRdbTargetVersion(pMnode) : 0;
+  if (rdbTask && (pReq->xnodeTaskCheckVersion == 0 || pReq->xnodeTaskCheckVersion != version)) {
+    code = mndXnodeQueueRdbTargetCheck(pMnode, pReq, &xnodeObj, NULL, version);
+    goto _OVER;
+  }
+  xnodeObj.id = sdbGetMaxId(pMnode->pSdb, SDB_XNODE_TASK);
+  pTrans = mndXnodeTransCreate(pMnode, TRN_POLICY_ROLLBACK, rdbTask ? TRN_CONFLICT_XNODE_RDB : TRN_CONFLICT_NOTHING,
+                              pReq, "create-xnode-task", MND_OPER_CREATE_XNODE_TASK);
   if (pTrans == NULL) {
     code = TSDB_CODE_MND_RETURN_VALUE_NULL;
     if (terrno != 0) {
@@ -2122,11 +3275,12 @@ static int32_t mndCreateXnodeTask(SMnode *pMnode, SRpcMsg *pReq, SMCreateXnodeTa
   }
   mndTransSetSerial(pTrans);
 
-  mDebug("trans:%d, used to create xnode task:%s as task:%d", pTrans->id, pCreate->name.ptr, xnodeObj.id);
+  mInfo("trans:%d, creating xnode task:%d", pTrans->id, xnodeObj.id);
 
   TAOS_CHECK_GOTO(mndSetCreateXnodeTaskRedoLogs(pTrans, &xnodeObj), NULL, _OVER);
   TAOS_CHECK_GOTO(mndSetCreateXnodeTaskUndoLogs(pTrans, &xnodeObj), NULL, _OVER);
   TAOS_CHECK_GOTO(mndSetCreateXnodeTaskCommitLogs(pTrans, &xnodeObj), NULL, _OVER);
+  if (rdbTask) TAOS_CHECK_GOTO(mndXnodeCheckRdbTaskVersion(pMnode, pReq, &xnodeObj, pTrans, NULL, 0), NULL, _OVER);
   TAOS_CHECK_GOTO(mndTransPrepare(pMnode, pTrans), NULL, _OVER);
 
   code = 0;
@@ -2139,20 +3293,35 @@ _OVER:
 }
 
 // Helper function to parse and validate the request
-static int32_t mndValidateXnodeTaskReq(SRpcMsg *pReq, SMCreateXnodeTaskReq *pCreateReq, int8_t type,
-                                      const SXnodeTaskObj *pOld) {
+static int32_t mndXnodeResolveCheckRoute(SMnode *node, const SXnodeTaskObj *old, int32_t id, SXnodeCheckRoute *route) {
+  *route = (SXnodeCheckRoute){.id = id};
+  if (id <= 0 || old == NULL || old->type != XNODE_TASK_TYPE_NORMAL || id != old->xnodeId) {
+    return TSDB_CODE_SUCCESS;
+  }
+  TAOS_CHECK_RETURN(mndCheckXnodeTargetPending(node, id, false));
+  SXnodeObj *owner = mndAcquireXnode(node, id);
+  if (owner == NULL) {
+    if (terrno != TSDB_CODE_MND_XNODE_NOT_EXIST) return terrno != 0 ? terrno : TSDB_CODE_MND_TRANS_CONFLICT;
+    TAOS_CHECK_RETURN(mndCheckXnodeAbsent(node, id));
+    route->id = 0;
+  } else {
+    int64_t updated = 0;
+    route->draining = mndReadXnodeDrain(owner, &updated, NULL);
+    mndReleaseXnode(node, owner);
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t mndXnodeBuildTaskCheckBody(SRpcMsg *pReq, SMCreateXnodeTaskReq *pCreateReq, int8_t type,
+                                         const SXnodeTaskObj *pOld, const char *labels, SXnodeCheckRoute *route,
+                                         char **ppBody) {
   int32_t code = 0;
-  SJson  *pJson = NULL;
   SJson  *postContent = NULL;
   char   *srcDsn = NULL;
   char   *sinkDsn = NULL;
-  char   *pContStr = NULL;
   char   *oldFrom = NULL;
   char   *oldTo = NULL;
 
-  // from, to check
-  char xnodeUrl[TSDB_XNODE_URL_LEN] = {0};
-  snprintf(xnodeUrl, TSDB_XNODE_URL_LEN, "%s/task/check", XNODED_PIPE_SOCKET_URL);
   postContent = tjsonCreateObject();
   if (postContent == NULL) {
     code = terrno;
@@ -2184,57 +3353,52 @@ static int32_t mndValidateXnodeTaskReq(SRpcMsg *pReq, SMCreateXnodeTaskReq *pCre
     TAOS_CHECK_GOTO(tjsonAddStringToObject(postContent, "old_to", oldTo), NULL, _OVER);
   }
 
-  if (pCreateReq->xnodeId > 0) {
-    TAOS_CHECK_GOTO(tjsonAddDoubleToObject(postContent, "xnode_id", (double)pCreateReq->xnodeId), NULL, _OVER);
+  TAOS_CHECK_GOTO(mndXnodeResolveCheckRoute(pReq->info.node, pOld, pCreateReq->xnodeId, route), NULL, _OVER);
+  if (route->id > 0) {
+    TAOS_CHECK_GOTO(tjsonAddDoubleToObject(postContent, "xnode_id", (double)route->id), NULL, _OVER);
+    if (pOld != NULL && type == XNODE_TASK_TYPE_NORMAL) {
+      TAOS_CHECK_GOTO(tjsonAddBoolToObject(postContent, "xnode_draining", route->draining), NULL, _OVER);
+    }
   }
 
   if (pCreateReq->options.via > 0) {
     TAOS_CHECK_GOTO(tjsonAddDoubleToObject(postContent, "via", (double)pCreateReq->options.via), NULL, _OVER);
   }
 
-  const char *labels = getXTaskOptionByName(&pCreateReq->options, "labels");
+  if (labels == NULL) labels = getXTaskOptionByName(&pCreateReq->options, "labels");
   if (labels != NULL) {
     TAOS_CHECK_GOTO(tjsonAddStringToObject(postContent, "labels", labels), NULL, _OVER);
   }
 
   TAOS_CHECK_GOTO(tjsonAddStringToObject(postContent, "created_by", pReq->info.conn.user), NULL, _OVER);
 
-  pContStr = tjsonToUnformattedString(postContent);
-  if (pContStr == NULL) {
-    code = terrno;
-    goto _OVER;
-  }
-
-  pJson = mndSendReqRetJson(xnodeUrl, HTTP_TYPE_POST, 60000, pContStr, strlen(pContStr));
-  if (pJson == NULL) {
-    code = terrno;
-    goto _OVER;
-  }
-  SJson *errorJson = tjsonGetObjectItem(pJson, "__inner_error");
-  if (errorJson != NULL) {
-    code = TSDB_CODE_MND_XNODE_HTTP_CODE_ERROR;
-    char* pValueString = ((cJSON*)errorJson)->valuestring;
-    if (NULL == pValueString) {
-      mError("should not failed to get __inner_error message, task name:%s", pCreateReq->name.ptr);
-      goto _OVER;
-    }
-    code = mndXnodeSetErrorResponse(pReq, code, pValueString);
-    goto _OVER;
-  }
-
-  // todo: only4test
-  // (void)mndSendReqRetJson(xnodeUrl, HTTP_TYPE_POST, 60000, pContStr, strlen(pContStr));
-  // code = TSDB_CODE_SUCCESS;
+  *ppBody = tjsonToUnformattedString(postContent);
+  if (*ppBody == NULL) code = terrno != 0 ? terrno : TSDB_CODE_OUT_OF_MEMORY;
 
 _OVER:
   if (srcDsn != NULL) taosMemoryFreeClear(srcDsn);
   if (sinkDsn != NULL) taosMemoryFreeClear(sinkDsn);
-  taosMemoryFree(oldFrom);
-  taosMemoryFree(oldTo);
-  if (pContStr != NULL) taosMemoryFreeClear(pContStr);
-  if (postContent != NULL) tjsonDelete(postContent);
-  if (pJson != NULL) tjsonDelete(pJson);
+  taosMemoryFreeClear(oldFrom);
+  taosMemoryFreeClear(oldTo);
+  tjsonDelete(postContent);
+  TAOS_RETURN(code);
+}
 
+static int32_t mndXnodeSendTaskCheck(SRpcMsg *pReq, const char *body) {
+  char xnodeUrl[TSDB_XNODE_URL_LEN] = {0};
+  snprintf(xnodeUrl, TSDB_XNODE_URL_LEN, "%s/task/check", XNODED_PIPE_SOCKET_URL);
+  int64_t timeout = mndXnodeTaskCheckTimeout(pReq->xnodeTaskCheckDeadline, xnodeTaskCheckTimeoutMs);
+  if (timeout <= 0) return TSDB_CODE_MND_XNODE_URL_RESP_TIMEOUT;
+  return mndXnodedRequest(XNODED_TASK_CHECK, xnodeUrl, (SXnodedRequestTarget){0}, timeout, body, pReq, NULL);
+}
+
+static int32_t mndValidateXnodeTaskReq(SRpcMsg *pReq, SMCreateXnodeTaskReq *pCreateReq, int8_t type,
+                                      const SXnodeTaskObj *pOld) {
+  char *body = NULL;
+  SXnodeCheckRoute route = {0};
+  int32_t code = mndXnodeBuildTaskCheckBody(pReq, pCreateReq, type, pOld, NULL, &route, &body);
+  if (code == 0) code = mndXnodeSendTaskCheck(pReq, body);
+  taosMemoryFreeClear(body);
   TAOS_RETURN(code);
 }
 
@@ -2249,42 +3413,61 @@ static int32_t mndCheckXnodeTaskExists(SMnode *pMnode, const char *name) {
   return TSDB_CODE_SUCCESS;
 }
 
-// Helper function to handle the creation result
-static int32_t mndHandleCreateXnodeTaskResult(int32_t createCode) {
-  if (createCode == 0) {
-    return TSDB_CODE_ACTION_IN_PROGRESS;
+typedef struct {
+  SRpcMsg              *req;
+  SMCreateXnodeTaskReq *create;
+} SXnodeCreateSinkWrite;
+
+static int32_t mndWriteXnodeCreateSink(SMnode *pMnode, void *arg) {
+  SXnodeCreateSinkWrite *write = arg;
+  SUserObj              *owner = NULL;
+  TAOS_CHECK_RETURN(mndValidateXnodePermissions(pMnode, write->req, MND_OPER_CREATE_XNODE_TASK));
+  TAOS_CHECK_RETURN(mndCheckXnodeTaskExists(pMnode, write->create->name.ptr));
+  TAOS_CHECK_RETURN(mndAcquireUser(pMnode, RPC_MSG_USER(write->req), &owner));
+  int32_t code = mndXnodeNormalizeDatabaseSink(pMnode, write->req, owner, &write->create->sink);
+  mndReleaseUser(pMnode, owner);
+  TAOS_RETURN(code);
+}
+
+static int32_t mndCheckAndQueueXnodeCreate(SMnode *pMnode, SRpcMsg *pReq, SMCreateXnodeTaskReq *create, int8_t type) {
+  bool normalize = create->sink.type == XNODE_TASK_SINK_DATABASE;
+  if (normalize) {
+    SXnodeCreateSinkWrite write = {.req = pReq, .create = create};
+    TAOS_CHECK_RETURN(mndRunXnodeWrite(pMnode, mndWriteXnodeCreateSink, &write));
+    TAOS_CHECK_RETURN(mndXnodeCheckCreateTaskSixStar(create));
   }
-  return createCode;
+  TAOS_CHECK_RETURN(mndValidateXnodeTaskReq(pReq, create, type, NULL));
+  if (!normalize) {
+    return mndXnodeQueueCheckedTask(pMnode, pReq, pReq->pCont, pReq->contLen, XNODE_TASK_CHECK_CREATE_VALIDATED);
+  }
+
+  int32_t len = tSerializeSMCreateXnodeTaskReq(NULL, 0, create);
+  if (len <= 0) return TSDB_CODE_INVALID_MSG;
+  void *content = rpcMallocCont(len);
+  if (content == NULL) return terrno;
+  if (tSerializeSMCreateXnodeTaskReq(content, len, create) != len) {
+    rpcFreeCont(content);
+    return TSDB_CODE_INVALID_MSG;
+  }
+  return mndXnodeQueueContinuation(pMnode, pReq, content, len, XNODE_TASK_CHECK_CREATE_VALIDATED, 0);
 }
 
 static int32_t mndProcessCreateXnodeTaskReq(SRpcMsg *pReq) {
-  mDebug("xnode create task request received, contLen:%d\n", pReq->contLen);
   SMnode              *pMnode = pReq->info.node;
-  int32_t              code = 0;
   SMCreateXnodeTaskReq createReq = {0};
-  int8_t      type = XNODE_TASK_TYPE_NORMAL;
-  const char *reservedParam = NULL;
-  SUserObj   *pOwner = NULL;
-
-  // Step 1: Validate permissions
-  code = mndValidateXnodePermissions(pMnode, pReq, MND_OPER_CREATE_XNODE_TASK);
-  if (code != TSDB_CODE_SUCCESS) {
-    mError("failed check permission for create xnode task, code:%s", tstrerror(code));
-    goto _OVER;
+  int8_t               type = XNODE_TASK_TYPE_NORMAL;
+  const char          *reservedParam = NULL;
+  int64_t              version = pReq->xnodeTaskCheckVersion;
+  if (version == XNODE_TASK_CHECK_RDB_PENDING) {
+    TAOS_RETURN(mndXnodeProcessRdbTargetCheck(pMnode, pReq));
   }
 
-  code = tDeserializeSMCreateXnodeTaskReq(pReq->pCont, pReq->contLen, &createReq);
-  if (code != 0) {
-    mError("failed to deserialize create xnode task request, code:%s", tstrerror(code));
-    TAOS_RETURN(code);
-  }
-
-  // Step 2: Check if task already exists
+  TAOS_CHECK_RETURN(mndValidateXnodePermissions(pMnode, pReq, MND_OPER_CREATE_XNODE_TASK));
+  TAOS_CHECK_RETURN(tDeserializeSMCreateXnodeTaskReq(pReq->pCont, pReq->contLen, &createReq));
+  int32_t code = 0;
   TAOS_CHECK_GOTO(mndCheckXnodeTaskExists(pMnode, createReq.name.ptr), NULL, _OVER);
-
-  // Six-star rejection must happen before the candidate DSN is sent to the
-  // xnoded /task/check connector; mndCreateXnodeTask repeats the same check at
-  // the write-queue boundary.
+  TAOS_CHECK_GOTO(mndCheckXnodeStateOptions(pReq, getXTaskOptionByName(&createReq.options, "status"),
+                                           getXTaskOptionByName(&createReq.options, "reason"), true), NULL, _OVER);
   TAOS_CHECK_GOTO(mndXnodeCheckCreateTaskSixStar(&createReq), NULL, _OVER);
   code = mndXnodeCheckTaskType(&createReq, &type, &reservedParam);
   if (code != TSDB_CODE_SUCCESS) {
@@ -2292,22 +3475,23 @@ static int32_t mndProcessCreateXnodeTaskReq(SRpcMsg *pReq) {
     goto _OVER;
   }
 
-  TAOS_CHECK_GOTO(mndAcquireUser(pMnode, RPC_MSG_USER(pReq), &pOwner), NULL, _OVER);
-  TAOS_CHECK_GOTO(mndXnodeNormalizeDatabaseSink(pMnode, pReq, pOwner, &createReq.sink), NULL, _OVER);
-
-  // Step 3: Parse and validate request
-  TAOS_CHECK_GOTO(mndValidateXnodeTaskReq(pReq, &createReq, type, NULL), NULL, _OVER);
-
-  // Step 4: Create the xnode task
-  TAOS_CHECK_GOTO(mndCreateXnodeTask(pMnode, pReq, &createReq), NULL, _OVER);
-  TAOS_CHECK_GOTO(mndHandleCreateXnodeTaskResult(code), NULL, _OVER);
+  bool database = createReq.sink.type == XNODE_TASK_SINK_DATABASE;
+  bool rdb = !database && mndXnodeIsRdbTaskDsns(createReq.source.cstr.ptr, createReq.source.cstr.len,
+                                                createReq.sink.cstr.ptr, createReq.sink.cstr.len);
+  if (version == 0 && !rdb) {
+    code = mndCheckAndQueueXnodeCreate(pMnode, pReq, &createReq, type);
+  } else if ((rdb && version >= 0) || (!rdb && !database && version == XNODE_TASK_CHECK_CREATE_VALIDATED)) {
+    code = mndCreateXnodeTask(pMnode, pReq, &createReq, type, rdb);
+    if (code == TSDB_CODE_SUCCESS) code = TSDB_CODE_ACTION_IN_PROGRESS;
+  } else {
+    code = TSDB_CODE_INVALID_MSG;
+  }
 
 _OVER:
   if (code != 0 && code != TSDB_CODE_ACTION_IN_PROGRESS) {
     mError("xnode task:%s, failed to create since %s", createReq.name.ptr ? createReq.name.ptr : "unknown",
            tstrerror(code));
   }
-  mndReleaseUser(pMnode, pOwner);
   tFreeSMCreateXnodeTaskReq(&createReq);
   TAOS_RETURN(code);
 }
@@ -2384,24 +3568,644 @@ _OVER:
   TAOS_RETURN(code);
 }
 
-// Fire-and-forget start notification: the desired state is already committed,
-// so a failed send only delays the notification and is intentionally not
-// surfaced to the client.
-static void httpStartXnodeTask(const SXnodeTaskObj *pObj, const char *pContStr) {
-  char   xnodeUrl[TSDB_XNODE_URL_LEN + 1] = {0};
-  SJson *pJson = NULL;
-  snprintf(xnodeUrl, TSDB_XNODE_URL_LEN + 1, "%s/task/%d", XNODED_PIPE_SOCKET_URL, pObj->id);
-  pJson = mndSendReqRetJson(xnodeUrl, HTTP_TYPE_POST, defaultTimeout, pContStr, strlen(pContStr));
-  if (pJson != NULL) tjsonDelete(pJson);
+static bool mndXnodeHasChanges(const SXnodeChanges *changes) {
+  return changes->nodes || changes->allTasks || changes->count > 0;
 }
 
-// pUpdate may already carry other changes that must commit together with the desired state.
-static int32_t mndUpdateXnodeTaskDesiredState(SMnode *pMnode, SRpcMsg *pReq, const SXnodeTaskObj *pObj,
-                                             SMUpdateXnodeTaskReq *pUpdate, int8_t desiredState) {
-  const char *desiredStateName = mndXnodeDesiredStateName(desiredState);
-  pUpdate->tid = pObj->id;
-  pUpdate->desiredState = xCreateCowStr((int32_t)strlen(desiredStateName), desiredStateName, false);
-  return mndUpdateXnodeTask(pMnode, pReq, pObj, pUpdate);
+static void mndXnodeMarkChanged(SXnodeChanges *changes, SSdbRaw *raw) {
+  if (raw->type == SDB_XNODE) {
+    changes->nodes = true;
+    return;
+  }
+  if (changes->allTasks || (raw->type != SDB_XNODE_TASK && raw->type != SDB_XNODE_JOB)) return;
+  int32_t offset = raw->type == SDB_XNODE_JOB ? sizeof(int32_t) : 0;
+  int32_t id = 0;
+  if (sdbGetRawInt32(raw, offset, &id) == 0 && id > 0) {
+    for (int32_t index = 0; index < changes->count; ++index) {
+      if (changes->tasks[index] == id) return;
+    }
+    if (changes->count < MND_XNODE_NOTICE_CAPACITY) {
+      changes->tasks[changes->count++] = id;
+      return;
+    }
+  }
+  changes->allTasks = true;
+  changes->count = 0;
+}
+
+void mndXnodeCommitted(SMnode *node, const SArray *actions) {
+  SXnodeNotifier *notifier = &node->xnodeNotifier;
+  if (!atomic_load_8(&notifier->running)) return;
+  int32_t saved = terrno;
+  taosWLockLatch(&notifier->lock);
+  bool empty = !mndXnodeHasChanges(&notifier->pending);
+  for (int32_t index = 0; index < taosArrayGetSize(actions); ++index) {
+    const STransAction *action = taosArrayGet(actions, index);
+    if (action->rawWritten && action->pRaw != NULL) {
+      mndXnodeMarkChanged(&notifier->pending, action->pRaw);
+    }
+  }
+  if (empty && mndXnodeHasChanges(&notifier->pending) && atomic_load_8(&notifier->running)) {
+    int32_t code = tsem_post(&notifier->wake);
+    if (code != 0) mError("failed to wake xnode notifier since %s", tstrerror(code));
+  }
+  taosWUnLockLatch(&notifier->lock);
+  terrno = saved;
+}
+
+static int32_t mndSendXnodeChanges(const SXnodeChanges *changes) {
+  char body[80 + 12 * MND_XNODE_NOTICE_CAPACITY];
+  int32_t len = snprintf(body, sizeof(body), "{\"nodes\":%s,\"all_tasks\":%s,\"tasks\":[",
+                         changes->nodes ? "true" : "false", changes->allTasks ? "true" : "false");
+  for (int32_t index = 0; index < changes->count; ++index) {
+    len += snprintf(body + len, sizeof(body) - len, "%s%d", index == 0 ? "" : ",", changes->tasks[index]);
+  }
+  (void)snprintf(body + len, sizeof(body) - len, "]}");
+  SJson *reply = NULL;
+  TAOS_CHECK_RETURN(mndXnodedRequest(XNODED_CONTROL_CHANGED, XNODED_PIPE_SOCKET_URL "/control/changed",
+                                      (SXnodedRequestTarget){0}, defaultTimeout, body, NULL, &reply));
+  bool accepted = false;
+  int32_t parseCode = tjsonGetBoolValue(reply, "accepted", &accepted);
+  tjsonDelete(reply);
+  return parseCode == 0 && accepted ? 0 : TSDB_CODE_MND_XNODE_HTTP_CODE_ERROR;
+}
+
+static void *mndXnodeNotifyWorker(void *arg) {
+  SMnode *node = arg;
+  SXnodeNotifier *notifier = &node->xnodeNotifier;
+  setThreadName("mnode-xn-notify");
+  while (atomic_load_8(&notifier->running)) {
+    int32_t code = tsem_timewait(&notifier->wake, 1000);
+    if (code != 0 && code != TSDB_CODE_TIMEOUT_ERROR) {
+      mError("xnode notifier wait failed since %s", tstrerror(code));
+      taosMsleep(100);
+    }
+    taosWLockLatch(&notifier->lock);
+    SXnodeChanges batch = notifier->pending;
+    memset(&notifier->pending, 0, sizeof(notifier->pending));
+    taosWUnLockLatch(&notifier->lock);
+    if (!mndXnodeHasChanges(&batch)) continue;
+    uint32_t attempts = 0;
+    while (atomic_load_8(&notifier->running) && !mndGetStop(node)) {
+      if (!mndIsLeader(node)) {
+        if (terrno != TSDB_CODE_SYN_RESTORING) break;
+        taosMsleep(250);
+        continue;
+      }
+      code = mndSendXnodeChanges(&batch);
+      if (code == 0) {
+        if (attempts > 0) mInfo("xnode notification recovered after %u retries", attempts);
+        break;
+      }
+      ++attempts;
+      if ((attempts & (attempts - 1)) == 0) {
+        mWarn("xnode notification pending, tasks:%d first:%d all:%d nodes:%d attempt:%u since %s",
+              batch.count, batch.tasks[0], batch.allTasks, batch.nodes, attempts, tstrerror(code));
+      }
+      taosMsleep(attempts < 4 ? 250 : 1000);
+    }
+  }
+  return NULL;
+}
+
+int32_t mndInitXnodeNotifier(SMnode *node) {
+  SXnodeNotifier *notifier = &node->xnodeNotifier;
+  taosInitRWLatch(&notifier->lock);
+  TAOS_CHECK_RETURN(tsem_init(&notifier->wake, 0, 0));
+  atomic_store_8(&notifier->running, 1);
+  int32_t code = taosThreadCreate(&notifier->thread, NULL, mndXnodeNotifyWorker, node);
+  if (code != 0) {
+    atomic_store_8(&notifier->running, 0);
+    TAOS_UNUSED(tsem_destroy(&notifier->wake));
+  }
+  return code;
+}
+
+void mndCleanupXnodeNotifier(SMnode *node) {
+  SXnodeNotifier *notifier = &node->xnodeNotifier;
+  taosWLockLatch(&notifier->lock);
+  int8_t running = atomic_exchange_8(&notifier->running, 0);
+  taosWUnLockLatch(&notifier->lock);
+  if (!running) return;
+  TAOS_UNUSED(tsem_post(&notifier->wake));
+  int32_t code = taosThreadJoin(notifier->thread, NULL);
+  if (code != 0) {
+    mError("xnode notifier join failed, code:%d (%s)", code, tstrerror(code));
+    return;
+  }
+  TAOS_UNUSED(tsem_destroy(&notifier->wake));
+}
+
+enum { XNODE_NONCE_SIZE = 32, XNODE_REPLICA_CHECK_SIZE = 96 + 11 * TSDB_MAX_REPLICA + XNODE_NONCE_SIZE };
+
+static int32_t mndXnodeReaders(SMnode *node, SSyncCfg *cfg);
+
+static bool mndXnodeNonceValid(const char *nonce) {
+  for (int32_t idx = 0; idx < XNODE_NONCE_SIZE; ++idx) {
+    if ((nonce[idx] < '0' || nonce[idx] > '9') && (nonce[idx] < 'a' || nonce[idx] > 'f')) return false;
+  }
+  return true;
+}
+
+// Compare a canonical message made from local facts, not a remote version
+// string. A reply from the leader on behalf of a follower must not match.
+static int32_t mndXnodeReplicaMessage(char *message, int64_t cluster, int32_t member, int64_t term, bool reply,
+                                       const SSyncCfg *cfg, const char *nonce) {
+  if (cluster == 0 || member <= 0 || term < 0) return TSDB_CODE_SYN_RESTORING;
+  int32_t len = snprintf(message, XNODE_REPLICA_CHECK_SIZE, "xnode:%s:%d:%" PRId64 ":%d:%" PRId64,
+                         reply ? "ready" : "check", TSDB_XNODE_EXEC_VER, cluster, member, term);
+  if (len <= 0 || len >= XNODE_REPLICA_CHECK_SIZE) return TSDB_CODE_INVALID_MSG_LEN;
+  if (cfg == NULL) return TSDB_CODE_SUCCESS;
+
+  // Membership order is local to each sync node. Compare the entire
+  // sorted voter set, not just its size, and bind replies to this round.
+  int32_t previous = 0;
+  for (int32_t voter = 0; voter < cfg->replicaNum; ++voter) {
+    int32_t next = 0;
+    for (int32_t idx = 0; idx < cfg->totalReplicaNum; ++idx) {
+      const SNodeInfo *peer = &cfg->nodeInfo[idx];
+      if (peer->nodeRole == TAOS_SYNC_ROLE_VOTER && peer->nodeId > previous &&
+          (next == 0 || peer->nodeId < next)) next = peer->nodeId;
+    }
+    if (next == 0) return TSDB_CODE_MND_TRANS_CONFLICT;
+    int32_t size = snprintf(message + len, XNODE_REPLICA_CHECK_SIZE - len, ":%d", next);
+    if (size <= 0 || size >= XNODE_REPLICA_CHECK_SIZE - len) return TSDB_CODE_INVALID_MSG_LEN;
+    len += size;
+    previous = next;
+  }
+  if (len + 1 + XNODE_NONCE_SIZE >= XNODE_REPLICA_CHECK_SIZE) return TSDB_CODE_INVALID_MSG_LEN;
+  message[len++] = ':';
+  memcpy(message + len, nonce, XNODE_NONCE_SIZE);
+  message[len + XNODE_NONCE_SIZE] = 0;
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t mndProcessXnodeReplicaCheck(SRpcMsg *pReq) {
+  SMnode *node = pReq->info.node;
+  int64_t term = mndGetTerm(node);
+  char    message[XNODE_REPLICA_CHECK_SIZE] = {0};
+  if (pReq->pCont == NULL || pReq->contLen <= 0 || pReq->contLen >= XNODE_REPLICA_CHECK_SIZE) {
+    return TSDB_CODE_VERSION_NOT_COMPATIBLE;
+  }
+  TAOS_CHECK_RETURN(mndXnodeReplicaMessage(message, node->clusterId, node->selfDnodeId, term, false, NULL, NULL));
+  const char *nonce = NULL;
+  SSyncCfg    voters = {0};
+  int32_t     base = (int32_t)strlen(message);
+  if (pReq->contLen > base + XNODE_NONCE_SIZE && memcmp(pReq->pCont, message, base) == 0) {
+    // A format check may target a learner. A round confirmation instead
+    // requires a restored voting follower at the request term.
+    nonce = (const char *)pReq->pCont + pReq->contLen - XNODE_NONCE_SIZE;
+    if (!mndXnodeNonceValid(nonce)) return TSDB_CODE_MND_XNODE_INVALID_MSG;
+    SSyncState state = syncGetState(node->syncMgmt.sync);
+    if (!state.restored || !node->restored || state.state != TAOS_SYNC_STATE_FOLLOWER || state.term != term) {
+      return TSDB_CODE_SYN_RESTORING;
+    }
+    TAOS_CHECK_RETURN(mndXnodeReaders(node, &voters));
+    TAOS_CHECK_RETURN(mndXnodeReplicaMessage(message, node->clusterId, node->selfDnodeId, term, false, &voters, nonce));
+  }
+  if (pReq->contLen != (int32_t)strlen(message) || memcmp(pReq->pCont, message, pReq->contLen) != 0 ||
+      term != mndGetTerm(node)) return TSDB_CODE_VERSION_NOT_COMPATIBLE;
+  TAOS_CHECK_RETURN(mndXnodeReplicaMessage(message, node->clusterId, node->selfDnodeId, term, true,
+                                          nonce == NULL ? NULL : &voters, nonce));
+  int32_t len = (int32_t)strlen(message);
+  void   *rsp = rpcMallocCont(len);
+  if (rsp == NULL) return TSDB_CODE_OUT_OF_MEMORY;
+  memcpy(rsp, message, len);
+  pReq->info.rsp = rsp;
+  pReq->info.rspLen = len;
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t mndXnodeCheckReader(SMnode *node, const SNodeInfo *peer, int64_t term, const SSyncCfg *cfg,
+                                    const char *nonce, int32_t timeout) {
+  if (node->msgCb.statusRpc == NULL) return TSDB_CODE_SYN_RESTORING;
+  char request[XNODE_REPLICA_CHECK_SIZE] = {0};
+  char expected[XNODE_REPLICA_CHECK_SIZE] = {0};
+  TAOS_CHECK_RETURN(mndXnodeReplicaMessage(request, node->clusterId, peer->nodeId, term, false, cfg, nonce));
+  TAOS_CHECK_RETURN(mndXnodeReplicaMessage(expected, node->clusterId, peer->nodeId, term, true, cfg, nonce));
+  SEpSet endpoint = {.numOfEps = 1};
+  endpoint.eps[0].port = peer->nodePort;
+  tstrncpy(endpoint.eps[0].fqdn, peer->nodeFqdn, sizeof(endpoint.eps[0].fqdn));
+  SRpcMsg req = {.msgType = TDMT_MND_XNODE_CHECK_REPLICA, .contLen = (int32_t)strlen(request)};
+  SRpcMsg rsp = {0};
+  req.pCont = rpcMallocCont(req.contLen);
+  if (req.pCont == NULL) return TSDB_CODE_OUT_OF_MEMORY;
+  memcpy(req.pCont, request, req.contLen);
+  int32_t code = rpcSendRecvWithTimeout(node->msgCb.statusRpc, &endpoint, &req, &rsp, NULL, timeout);
+  if (code == 0) code = rsp.code;
+  if (code == 0 && (rsp.pCont == NULL || rsp.contLen != (int32_t)strlen(expected) ||
+                    memcmp(rsp.pCont, expected, rsp.contLen) != 0)) {
+    code = TSDB_CODE_VERSION_NOT_COMPATIBLE;
+  }
+  rpcFreeCont(rsp.pCont);
+  return code;
+}
+
+static bool mndXnodeReplicaMatches(const SNodeInfo *peer, const SMnodeObj *member) {
+  const SDnodeObj *dnode = member->pDnode;
+  return dnode != NULL && peer->nodeId > 0 && peer->nodeId == member->id && peer->nodeId == dnode->id &&
+         (peer->nodeRole == TAOS_SYNC_ROLE_VOTER || peer->nodeRole == TAOS_SYNC_ROLE_LEARNER) &&
+         (int32_t)peer->nodeRole == member->role && peer->nodePort != 0 && peer->nodePort == dnode->port &&
+         peer->nodeFqdn[0] != 0 && memchr(peer->nodeFqdn, 0, sizeof(peer->nodeFqdn)) != NULL &&
+         strncmp(peer->nodeFqdn, dnode->fqdn, TSDB_FQDN_LEN) == 0;
+}
+
+// The mnode SDB insert/update callbacks reconfigure sync under this table's
+// write lock. Do not use just the ready rows: a learner also receives logs.
+static int32_t mndXnodeReadersLocked(SMnode *node, SSyncCfg *cfg) {
+  TAOS_CHECK_RETURN(syncNodeGetConfig(node->syncMgmt.sync, cfg));
+  int32_t total = cfg->totalReplicaNum;
+  if (total <= 0 || total > (int32_t)tListLen(cfg->nodeInfo) || cfg->replicaNum <= 0 ||
+      cfg->replicaNum > TSDB_MAX_REPLICA || cfg->myIndex < 0 || cfg->myIndex >= total ||
+      cfg->nodeInfo[cfg->myIndex].nodeId != node->selfDnodeId ||
+      cfg->nodeInfo[cfg->myIndex].nodeRole != TAOS_SYNC_ROLE_VOTER || node->clusterId == 0) {
+    return TSDB_CODE_SYN_RESTORING;
+  }
+  int32_t    count = 0;
+  int32_t    voters = 0;
+  void      *iter = NULL;
+  SMnodeObj *member = NULL;
+  ESdbStatus status = 0;
+  bool       valid = true;
+  while ((iter = sdbFetchAll(node->pSdb, SDB_MNODE, iter, (void **)&member, &status, false)) != NULL) {
+    int32_t matches = 0;
+    for (int32_t i = 0; i < total; ++i) {
+      if (mndXnodeReplicaMatches(&cfg->nodeInfo[i], member)) ++matches;
+    }
+    if (matches != 1 || status != SDB_STATUS_READY) valid = false;
+    if (member->role == TAOS_SYNC_ROLE_VOTER) ++voters;
+    ++count;
+    sdbReleaseLock(node->pSdb, member, false);
+  }
+  return valid && count == total && voters == cfg->replicaNum ? TSDB_CODE_SUCCESS : TSDB_CODE_MND_TRANS_CONFLICT;
+}
+
+static int32_t mndXnodeReaders(SMnode *node, SSyncCfg *cfg) {
+  SSdb *sdb = node->pSdb;
+  if (sdb == NULL || sdb->hashObjs[SDB_MNODE] == NULL) return TSDB_CODE_SYN_RESTORING;
+  sdbReadLock(sdb, SDB_MNODE);
+  int32_t code = mndXnodeReadersLocked(node, cfg);
+  sdbUnLock(sdb, SDB_MNODE);
+  return code;
+}
+
+static int32_t mndXnodeRecheckReaders(SMnode *node, const SSyncCfg *checked) {
+  SSyncCfg current = {0};
+  TAOS_CHECK_RETURN(mndXnodeReaders(node, &current));
+  if (current.totalReplicaNum != checked->totalReplicaNum || current.myIndex != checked->myIndex ||
+      current.lastIndex != checked->lastIndex || current.changeVersion != checked->changeVersion) {
+    return TSDB_CODE_MND_TRANS_CONFLICT;
+  }
+  for (int32_t i = 0; i < current.totalReplicaNum; ++i) {
+    const SNodeInfo *now = &current.nodeInfo[i];
+    const SNodeInfo *before = &checked->nodeInfo[i];
+    if (now->nodeId != before->nodeId || now->nodeRole != before->nodeRole || now->nodePort != before->nodePort ||
+        now->clusterId != before->clusterId || strcmp(now->nodeFqdn, before->nodeFqdn) != 0) {
+      return TSDB_CODE_MND_TRANS_CONFLICT;
+    }
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+typedef struct {
+  int64_t expected;
+  int64_t next;
+  int64_t revision;
+  int64_t term;
+  char    launchId[XNODED_LAUNCH_ID_LEN + 1];
+  SSyncCfg readers;
+  enum {
+    XNODE_KEEP, XNODE_REJECT, XNODE_QUEUE, XNODE_RETIRE, XNODE_STOP, XNODE_STOPPED, XNODE_DELETE, XNODE_FORGET
+  } action;
+} SXnodeTaskProposal;
+
+static int32_t mndCheckXnodeFirstStart(SMnode *node, SRpcMsg *req, int32_t taskId, SXnodeTaskProposal *proposal) {
+  if (atomic_load_8(&node->xnodeExecFormatSeen)) return TSDB_CODE_SUCCESS;
+  SSyncCfg *cfg = &proposal->readers;
+  TAOS_CHECK_RETURN(mndXnodeReaders(node, cfg));
+  for (int32_t index = 0; index < cfg->totalReplicaNum; ++index) {
+    if (index == cfg->myIndex) continue;
+    const SNodeInfo *peer = &cfg->nodeInfo[index];
+    int32_t code = mndXnodeCheckReader(node, peer, proposal->term, NULL, NULL, defaultTimeout);
+    if (code != 0) {
+      mError("xnode task:%d, cannot confirm metadata format:%d on mnode:%d in term:%" PRId64 ", code:%d (%s)",
+             taskId, TSDB_XNODE_EXEC_VER, peer->nodeId, proposal->term, code, tstrerror(code));
+      char reason[128] = {0};
+      snprintf(reason, sizeof(reason), "mnode %d has not confirmed XNode metadata format %d; check the upgrade",
+               peer->nodeId, TSDB_XNODE_EXEC_VER);
+      return mndXnodeSetErrorResponse(req, TSDB_CODE_VERSION_NOT_COMPATIBLE, reason);
+    }
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+#ifdef WINDOWS
+static int32_t mndXnodeHmacSha256Windows(const unsigned char *key, size_t keyLen, const unsigned char *message,
+                                         size_t messageLen, unsigned char *output);
+#endif
+
+static int32_t mndXnodeControlProof(const char *launchId, const char *message, int32_t len, char proof[65]) {
+  unsigned char digest[32] = {0};
+#ifdef WINDOWS
+  TAOS_CHECK_RETURN(mndXnodeHmacSha256Windows((const unsigned char *)launchId, XNODED_LAUNCH_ID_LEN,
+                                             (const unsigned char *)message, len, digest));
+#else
+  unsigned int size = 0;
+  if (HMAC(EVP_sha256(), launchId, XNODED_LAUNCH_ID_LEN, (const unsigned char *)message, len, digest,
+           &size) == NULL || size != sizeof(digest)) return TSDB_CODE_FAILED;
+#endif
+  return taosByteArrayToHexStr((char *)digest, sizeof(digest), proof);
+}
+
+static bool mndXnodeProofMatches(const char *received, const char *proof) {
+  if (received == NULL || strlen(received) != 64) return false;
+  uint8_t diff = 0;
+  for (int32_t idx = 0; idx < 64; ++idx) diff |= received[idx] ^ proof[idx];
+  return diff == 0;
+}
+
+static int32_t mndProposeXnodeTask(SMnode *pMnode, SXnodeTaskObj *task, const char *operation,
+                                  SXnodeTaskProposal *proposal) {
+  char view[192] = {0};
+  taosRLockLatch(&task->lock);
+  proposal->expected = task->executionVersion;
+  proposal->revision = mndXnodeViewRevision(task);
+  const char *status = task->status != NULL && task->status[0] != 0 ? task->status : "-";
+  int32_t len = snprintf(view, sizeof(view),
+                         "{\"revision\":%" PRId64 ",\"status\":\"%s\",\"running\":%s,\"plan\":%d,\"jobs\":%d,\"owner\":%d}",
+                         proposal->revision, status, task->desiredState == XNODE_TASK_DESIRED_STATE_RUNNING ? "true" : "false",
+                         task->planSize, task->jobCount, task->xnodeId);
+  taosRUnLockLatch(&task->lock);
+  if (len <= 0 || len >= (int32_t)sizeof(view) || proposal->expected < 0 || proposal->revision == INT64_MAX) {
+    return TSDB_CODE_OUT_OF_RANGE;
+  }
+  proposal->term = mndGetTerm(pMnode);
+  if (proposal->term < 0 || !xnodeMgmtCaptureSession(pMnode->clusterId, proposal->term, proposal->launchId)) {
+    return TSDB_CODE_MND_XNODE_URL_CANT_ACCESS;
+  }
+
+  char input[288] = {0};
+  char message[384] = {0};
+  char proof[65] = {0};
+  char body[416] = {0};
+  len = snprintf(input, sizeof(input), "%" PRId64 ":%s:%d:%" PRId64 ":%s", proposal->term, operation, task->id,
+                 proposal->expected, view);
+  if (len <= 0 || len >= (int32_t)sizeof(input)) return TSDB_CODE_INVALID_PARA;
+  len = snprintf(message, sizeof(message), "xnode:task:request:%s", input);
+  if (len <= 0 || len >= (int32_t)sizeof(message)) return TSDB_CODE_INVALID_PARA;
+  TAOS_CHECK_RETURN(mndXnodeControlProof(proposal->launchId, message, len, proof));
+  len = snprintf(body, sizeof(body),
+                 "{\"task_id\":%d,\"operation\":\"%s\",\"expected\":%" PRId64 ",\"view\":%s,\"proof\":\"%s\"}",
+                 task->id, operation, proposal->expected, view, proof);
+  if (len <= 0 || len >= (int32_t)sizeof(body)) return TSDB_CODE_INVALID_PARA;
+  SJson *response = NULL;
+  TAOS_CHECK_RETURN(mndXnodedRequest(XNODED_TASK_PROPOSE, XNODED_PIPE_SOCKET_URL "/task/propose",
+                                      (SXnodedRequestTarget){.taskId = task->id}, defaultTimeout, body, NULL, &response));
+
+  const char *received = tjsonGetStringPointer(response, "proof");
+  const char *next = tjsonGetStringPointer(response, "next");
+  const char *action = tjsonGetStringPointer(response, "action");
+  int32_t code = TSDB_CODE_MND_XNODE_INVALID_MSG;
+  if (next == NULL || action == NULL) goto _OVER;
+  bool start = strcmp(operation, "start") == 0;
+  bool drop = strcmp(operation, "drop") == 0;
+  if (start && strcmp(action, "reject") == 0) proposal->action = XNODE_REJECT;
+  else if (!start && strcmp(action, "keep") == 0) proposal->action = XNODE_KEEP;
+  else if (start && strcmp(action, "retire") == 0) proposal->action = XNODE_RETIRE;
+  else if (start && strcmp(action, "queue") == 0) proposal->action = XNODE_QUEUE;
+  else if (drop && strcmp(action, "delete") == 0) proposal->action = XNODE_DELETE;
+  else if (drop && strcmp(action, "forget") == 0) proposal->action = XNODE_FORGET;
+  else if (!start && !drop && strcmp(action, "stop") == 0) proposal->action = XNODE_STOP;
+  else if (!start && !drop && strcmp(action, "stopped") == 0) proposal->action = XNODE_STOPPED;
+  else goto _OVER;
+
+  proposal->next = proposal->expected;
+  if (proposal->action != XNODE_KEEP && proposal->action != XNODE_REJECT && (start || proposal->expected > 0)) {
+    if (proposal->next == INT64_MAX) goto _OVER;
+    ++proposal->next;
+  }
+  char successor[24] = {0};
+  snprintf(successor, sizeof(successor), "%" PRId64, proposal->next);
+  len = snprintf(message, sizeof(message), "xnode:task:response:%s:%s:%s", input, action, successor);
+  if (len > 0 && len < (int32_t)sizeof(message) && strcmp(next, successor) == 0 &&
+      mndXnodeControlProof(proposal->launchId, message, len, proof) == 0 && mndXnodeProofMatches(received, proof)) {
+    code = TSDB_CODE_SUCCESS;
+  }
+_OVER:
+  tjsonDelete(response);
+  return code;
+}
+
+static int32_t mndCheckXnodeTaskProposal(SMnode *pMnode, const SXnodeTaskObj *task,
+                                         const SXnodeTaskProposal *proposal) {
+  taosRLockLatch((SRWLatch *)&task->lock);
+  bool current = task->executionVersion == proposal->expected && mndXnodeViewRevision(task) == proposal->revision;
+  taosRUnLockLatch((SRWLatch *)&task->lock);
+  if (!current || proposal->term != mndGetTerm(pMnode) ||
+      !xnodeMgmtMatchesSession(pMnode->clusterId, proposal->term, proposal->launchId)) {
+    return TSDB_CODE_MND_TRANS_CONFLICT;
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+typedef enum {
+  XNODE_TASK_STATE_PREPARE,
+  XNODE_TASK_STATE_CHECK,
+  XNODE_TASK_STATE_COMMIT,
+} EXnodeTaskStatePhase;
+
+typedef struct {
+  SRpcMsg              *req;
+  SXnodeTaskObj        *task;
+  SMUpdateXnodeTaskReq  update;
+  SXnodeTaskProposal    proposal;
+  EXnodeTaskStatePhase  phase;
+  SXnodeCheckRoute      route;
+  char                 *startBody;
+  char                 *checkBody;
+  char                 *rdbSink;
+  int64_t               version;
+  int64_t               ownerId;
+  int32_t               acctId;
+} SXnodeTaskStateWrite;
+
+static bool mndXnodeStarting(const SXnodeTaskStateWrite *write) {
+  return write->req->msgType == TDMT_MND_START_XNODE_TASK ||
+         (write->req->msgType == TDMT_MND_EDIT_XNODE_TASK && write->update.source.cstr.ptr != NULL);
+}
+
+static int32_t mndUpdateXnodeTask(SMnode *pMnode, SRpcMsg *pReq, const SXnodeTaskObj *pOld,
+                                 SMUpdateXnodeTaskReq *pUpdate, int64_t version, SXnodeTaskStateWrite *pState,
+                                 const SXnodeCheckRoute *checked);
+
+// SDB_TRANS remains present through commit/undo. The durable commit logs
+// identify the parent even before the first Job row is visible on recovery.
+static bool mndVisitXnodePending(SMnode *pMnode, void *obj, void *key, void *result, void *checkReaders) {
+  const STrans *trans = obj;
+  int32_t       wanted = *(const int32_t *)key;
+  int32_t      *conflict = result;
+  int32_t       count = taosArrayGetSize(trans->commitActions);
+  for (int32_t index = 0; index < count; ++index) {
+    const STransAction *action = taosArrayGet(trans->commitActions, index);
+    if (action->actionType != TRANS_ACTION_RAW) continue;
+    SSdbRaw *raw = action->pRaw;
+    // A membership change may have reached PREPARE before either the
+    // member table or the active sync configuration shows its new reader.
+    if (raw != NULL && raw->type == SDB_MNODE && *(const bool *)checkReaders) {
+      *conflict = trans->id;
+      return false;
+    }
+    if (raw == NULL || (raw->type != SDB_XNODE_TASK && raw->type != SDB_XNODE_JOB)) continue;
+
+    // Keep this scan allocation-free: only the IDs needed for fencing are
+    // decoded. A malformed Task/Job action is unsafe to ignore because it
+    // could otherwise hide an owner conflict or a reserved Job ID.
+    int32_t id = 0;
+    int32_t parent = 0;
+    int32_t parentOffset = raw->type == SDB_XNODE_TASK ? 0 : (int32_t)sizeof(int32_t);
+    int32_t minimumLength = raw->type == SDB_XNODE_TASK ? (int32_t)sizeof(int32_t) : 2 * (int32_t)sizeof(int32_t);
+    if ((raw->sver != TSDB_XNODE_VER_NUMBER && raw->sver != TSDB_XNODE_EXEC_VER) ||
+        raw->dataLen < minimumLength || sdbGetRawInt32(raw, 0, &id) != 0 || id <= 0 ||
+        sdbGetRawInt32(raw, parentOffset, &parent) != 0 || parent <= 0) {
+      *conflict = trans->id;
+      return false;
+    }
+
+    // A different Task may already have reserved a global ID on the
+    // previous leader without inserting its Job yet. This traversal is also
+    // used by the controller read fence (wanted == 0), so observe every
+    // valid pending Job before deciding whether its owner conflicts.
+    if (raw->type == SDB_XNODE_JOB) mndObserveXnodeJobId(pMnode, id);
+    if (wanted > 0 && parent == wanted) {
+      *conflict = trans->id;
+      return false;
+    }
+  }
+  return true;
+}
+
+static int32_t mndCheckXnodePending(SMnode *pMnode, int32_t taskId, bool checkReaders) {
+  if (pMnode->pSdb == NULL || pMnode->pSdb->hashObjs[SDB_TRANS] == NULL) return TSDB_CODE_SYN_RESTORING;
+  int32_t conflict = -1;
+  sdbTraverse(pMnode->pSdb, SDB_TRANS, mndVisitXnodePending, &taskId, &conflict, &checkReaders);
+  if (conflict == -1) return TSDB_CODE_SUCCESS;
+  mInfo("xnode task:%d, retry after pending trans:%d", taskId, conflict);
+  return TSDB_CODE_MND_TRANS_CONFLICT;
+}
+
+// A retained reference keeps the object allocated, not its row in SDB.
+// An UPDATE on an absent key would insert it again. Recheck after queueing
+// and after the pending barrier, while the caller still pins the old object.
+static int32_t mndCheckXnodeTaskWrite(SMnode *pMnode, const SXnodeTaskObj *expected, bool checkReaders) {
+  TAOS_CHECK_RETURN(mndCheckXnodePending(pMnode, expected->id, checkReaders));
+  SXnodeTaskObj *current = mndAcquireXnodeTask(pMnode, expected->id);
+  if (current == NULL) return terrno;
+  bool same = current == expected;
+  mndReleaseXnodeTask(pMnode, current);
+  return same ? TSDB_CODE_SUCCESS : TSDB_CODE_MND_TRANS_CONFLICT;
+}
+
+static int32_t mndCheckXnodeEditName(SMnode *node, const char *name, int32_t len) {
+  if (len <= 0 || len > TSDB_XNODE_TASK_NAME_LEN || len != (int32_t)strlen(name)) {
+    return TSDB_CODE_MND_XNODE_INVALID_MSG;
+  }
+  SXnodeTaskObj *other = mndAcquireXnodeTaskByName(node, name);
+  if (other == NULL) return TSDB_CODE_SUCCESS;
+  mndReleaseXnodeTask(node, other);
+  return TSDB_CODE_MND_XNODE_NAME_DUPLICATE;
+}
+
+static int32_t mndCheckXnodeEdit(SMnode *node, const SXnodeTaskStateWrite *write) {
+  const SXnodeTaskObj       *task = write->task;
+  const SMUpdateXnodeTaskReq *update = &write->update;
+  bool start = mndXnodeStarting(write);
+  char expected[80] = {0};
+  int32_t len = snprintf(expected, sizeof(expected), "edit:%s:%" PRId64 ":%" PRId64,
+                         start ? "start" : "stop", task->createTime, task->updateTime);
+  if (len <= 0 || len >= (int32_t)sizeof(expected) || update->control.len < len ||
+      memcmp(update->control.ptr, expected, len) != 0 || mndXnodeTaskDeleting(task)) {
+    return TSDB_CODE_MND_TRANS_CONFLICT;
+  }
+  if (update->control.len > len) {
+    if (start || update->control.ptr[len] != ':') return TSDB_CODE_MND_TRANS_CONFLICT;
+    return mndCheckXnodeEditName(node, update->control.ptr + len + 1, update->control.len - len - 1);
+  }
+  if (!start) return TSDB_CODE_SUCCESS;
+  bool ready = task->executionVersion == 0 ? task->desiredState == XNODE_TASK_DESIRED_STATE_STOPPED &&
+                    (task->status == NULL || task->status[0] == 0 || strcmp(task->status, "created") == 0 ||
+                     strcmp(task->status, "stopped") == 0 || strcmp(task->status, "completed") == 0 ||
+                     strcmp(task->status, "failed") == 0)
+                                          : mndXnodeHistoricalOwner(task, NULL);
+  if (!ready || write->proposal.action != XNODE_QUEUE) return TSDB_CODE_MND_TRANS_CONFLICT;
+  if (update->updateName.ptr == NULL) return TSDB_CODE_SUCCESS;
+  return mndCheckXnodeEditName(node, update->updateName.ptr, update->updateName.len);
+}
+
+static int32_t mndWriteXnodeTaskState(SMnode *pMnode, void *arg) {
+  SXnodeTaskStateWrite *write = arg;
+  SXnodeTaskObj        *task = write->task;
+  TAOS_CHECK_RETURN(mndCheckXnodeTaskWrite(pMnode, task, write->proposal.readers.totalReplicaNum > 0));
+  TAOS_CHECK_RETURN(mndCheckXnodeTaskProposal(pMnode, task, &write->proposal));
+  bool                  start = mndXnodeStarting(write);
+  bool                  edit = write->req->msgType == TDMT_MND_EDIT_XNODE_TASK;
+  SXnodeTaskObj         base = *task;
+  if (edit) TAOS_CHECK_RETURN(mndCheckXnodeEdit(pMnode, write));
+  if (write->proposal.action == XNODE_KEEP) return TSDB_CODE_SUCCESS;
+  if (write->proposal.action == XNODE_REJECT) {
+    return mndXnodeSetErrorResponse(write->req, TSDB_CODE_MND_XNODE_INVALID_MSG, "Cannot start a deleting xnode task");
+  }
+  if (edit) {
+    if (write->phase == XNODE_TASK_STATE_PREPARE && mndXnodeIsRdbTask(task)) {
+      write->version = mndXnodeRdbTargetVersion(pMnode);
+    }
+  } else if (write->phase == XNODE_TASK_STATE_COMMIT) {
+    if (write->version != sdbGetTableVer(pMnode->pSdb, SDB_XNODE_TASK)) return TSDB_CODE_MND_TRANS_CONFLICT;
+    base.ownerId = write->ownerId;
+    base.acctId = write->acctId;
+  } else if (start) {
+    SXnodeTaskObj forStart = base;
+    if (mndXnodeIsLegacyDatabaseSink(task)) {
+      write->version = sdbGetTableVer(pMnode->pSdb, SDB_XNODE_TASK);
+      int32_t code = mndXnodeBuildLegacyTaskSink(pMnode, write->req, task, &write->update.sink, &base);
+      if (code != 0) return code;
+      write->ownerId = base.ownerId;
+      write->acctId = base.acctId;
+      forStart = base;
+      forStart.sinkType = write->update.sink.type;
+      forStart.sinkDsn = (char *)write->update.sink.cstr.ptr;
+      forStart.sinkDsnLen = write->update.sink.cstr.len + 1;
+    }
+    int32_t code = mndXnodeBuildHttpTaskBody(&forStart, &write->startBody);
+    if (code != 0) return code;
+  }
+  const char *state =
+      mndXnodeDesiredStateName(start ? XNODE_TASK_DESIRED_STATE_RUNNING : XNODE_TASK_DESIRED_STATE_STOPPED);
+  write->update.tid = task->id;
+  write->update.desiredState = xCreateCowStr((int32_t)strlen(state), state, false);
+  if (start || write->proposal.expected > 0) {
+    const char *status = write->proposal.action == XNODE_QUEUE ? "queued" :
+                         write->proposal.action == XNODE_STOPPED ? "stopped" : "stopping";
+    write->update.status = xCreateCowStr(strlen(status), status, false);
+    write->update.reason = xCreateCowStr(0, "", false);
+  }
+  return mndUpdateXnodeTask(pMnode, write->req, &base, &write->update, edit ? write->version : 0, write,
+                            write->phase == XNODE_TASK_STATE_COMMIT ? &write->route : NULL);
+}
+
+static int32_t mndSubmitXnodeTaskState(SMnode *node, SXnodeTaskStateWrite *write) {
+  SRpcMsg *req = write->req;
+  bool start = mndXnodeStarting(write);
+  TAOS_CHECK_RETURN(mndProposeXnodeTask(node, write->task, start ? "start" : "stop", &write->proposal));
+  if (start) TAOS_CHECK_RETURN(mndCheckXnodeFirstStart(node, req, write->task->id, &write->proposal));
+  TAOS_CHECK_RETURN(mndRunXnodeWrite(node, mndWriteXnodeTaskState, write));
+  if (write->phase != XNODE_TASK_STATE_CHECK) return TSDB_CODE_SUCCESS;
+  TAOS_CHECK_RETURN(mndXnodeSendTaskCheck(req, write->checkBody));
+  if (write->rdbSink != NULL) {
+    TAOS_CHECK_RETURN(mndXnodeCheckRdbTarget(node, write->rdbSink, write->task->id, req->xnodeTaskCheckDeadline));
+    req->xnodeTaskCheckVersion = write->version;
+  }
+  write->phase = XNODE_TASK_STATE_COMMIT;
+  return mndRunXnodeWrite(node, mndWriteXnodeTaskState, write);
 }
 
 static int32_t mndProcessStartXnodeTaskReq(SRpcMsg *pReq) {
@@ -2409,12 +4213,7 @@ static int32_t mndProcessStartXnodeTaskReq(SRpcMsg *pReq) {
   int32_t             code = 0;
   SXnodeTaskObj      *pObj = NULL;
   SMStartXnodeTaskReq startReq = {0};
-  SMUpdateXnodeTaskReq updateReq = {0};
-  SXnodeTaskObj        taskBase = {0};
-  SXnodeTaskObj        taskForStart = {0};
-  const SXnodeTaskObj *pStartObj = NULL;
-  const SXnodeTaskObj *pBaseObj = NULL;
-  char               *pStartBody = NULL;
+  SXnodeTaskStateWrite write = {.req = pReq};
 
   code = mndValidateXnodePermissions(pMnode, pReq, MND_OPER_START_XNODE_TASK);
   if (code != TSDB_CODE_SUCCESS) {
@@ -2443,37 +4242,16 @@ static int32_t mndProcessStartXnodeTaskReq(SRpcMsg *pReq) {
     mError("user:%s has no privilege on xnode task:%d", pReq->info.conn.user, pObj->id);
     goto _OVER;
   }
-  if (mndXnodeTaskDeleting(pObj)) {
-    code = mndXnodeSetErrorResponse(pReq, TSDB_CODE_MND_XNODE_INVALID_MSG, "Cannot start a deleting xnode task");
-    goto _OVER;
-  }
-  pStartObj = pObj;
-  pBaseObj = pObj;
-  if (mndXnodeIsLegacyDatabaseSink(pObj)) {
-    TAOS_CHECK_GOTO(mndXnodeBuildLegacyTaskSink(pMnode, pReq, pObj, &updateReq.sink, &taskBase), NULL, _OVER);
-    taskForStart = taskBase;
-    taskForStart.sinkType = updateReq.sink.type;
-    taskForStart.sinkDsn = (char *)updateReq.sink.cstr.ptr;
-    taskForStart.sinkDsnLen = updateReq.sink.cstr.len + 1;
-    pStartObj = &taskForStart;
-    pBaseObj = &taskBase;
-  }
-  // Build the (possibly envelope-encrypted) start body before committing the
-  // desired-state transaction: local build failures (allocation, JSON, DSN
-  // envelope encryption) are deterministic and must reach the client without
-  // leaving a committed running intent behind.
-  code = mndXnodeBuildHttpTaskBody(pStartObj, &pStartBody);
-  if (code != TSDB_CODE_SUCCESS) goto _OVER;
-  code = mndUpdateXnodeTaskDesiredState(pMnode, pReq, pBaseObj, &updateReq, XNODE_TASK_DESIRED_STATE_RUNNING);
-  if (code != TSDB_CODE_SUCCESS) goto _OVER;
-  httpStartXnodeTask(pStartObj, pStartBody);
+  write.task = pObj;
+  code = mndSubmitXnodeTaskState(pMnode, &write);
 
 _OVER:
   if (code != 0 && code != TSDB_CODE_ACTION_IN_PROGRESS) {
     mError("xnode task:%d, failed to start since %s", startReq.tid, tstrerror(code));
   }
-  if (pStartBody != NULL) taosMemoryFreeClear(pStartBody);
-  tFreeSMUpdateXnodeTaskReq(&updateReq);
+  taosMemoryFreeClear(write.startBody);
+  taosMemoryFreeClear(write.checkBody);
+  tFreeSMUpdateXnodeTaskReq(&write.update);
   tFreeSMStartXnodeTaskReq(&startReq);
   if (pObj != NULL) {
     mndReleaseXnodeTask(pMnode, pObj);
@@ -2486,8 +4264,7 @@ static int32_t mndProcessStopXnodeTaskReq(SRpcMsg *pReq) {
   int32_t            code = -1;
   SXnodeTaskObj     *pObj = NULL;
   SMStopXnodeTaskReq stopReq = {0};
-  SMUpdateXnodeTaskReq updateReq = {0};
-  SJson             *pJson = NULL;
+  SXnodeTaskStateWrite write = {.req = pReq};
 
   code = mndValidateXnodePermissions(pMnode, pReq, MND_OPER_STOP_XNODE_TASK);
   if (code != TSDB_CODE_SUCCESS) {
@@ -2516,23 +4293,15 @@ static int32_t mndProcessStopXnodeTaskReq(SRpcMsg *pReq) {
     mError("user:%s has no privilege on xnode task:%d", pReq->info.conn.user, pObj->id);
     goto _OVER;
   }
-  code = mndUpdateXnodeTaskDesiredState(pMnode, pReq, pObj, &updateReq, XNODE_TASK_DESIRED_STATE_STOPPED);
-  if (code != TSDB_CODE_SUCCESS) goto _OVER;
-
-  // send request
-  char xnodeUrl[TSDB_XNODE_URL_LEN + 1] = {0};
-  snprintf(xnodeUrl, TSDB_XNODE_URL_LEN + 1, "%s/task/%d", XNODED_PIPE_SOCKET_URL, pObj->id);
-  pJson = mndSendReqRetJson(xnodeUrl, HTTP_TYPE_DELETE, defaultTimeout, NULL, 0);
+  write.task = pObj;
+  code = mndSubmitXnodeTaskState(pMnode, &write);
 
 _OVER:
   if (code != 0 && code != TSDB_CODE_ACTION_IN_PROGRESS) {
     mError("xnode task:%d, failed to stop since %s", stopReq.tid, tstrerror(code));
   }
-  if (pJson != NULL) {
-    tjsonDelete(pJson);
-  }
   mndReleaseXnodeTask(pMnode, pObj);
-  tFreeSMUpdateXnodeTaskReq(&updateReq);
+  tFreeSMUpdateXnodeTaskReq(&write.update);
   tFreeSMStopXnodeTaskReq(&stopReq);
   TAOS_RETURN(code);
 }
@@ -2553,7 +4322,9 @@ int32_t mndXnodeValidateTaskUpdate(const SXnodeTaskObj *pOld, const SMUpdateXnod
   }
   if (mndXnodeTaskDeleting(pOld)) {
     if ((pUpdate->status.ptr != NULL && strcmp(pUpdate->status.ptr, "delete_failed") != 0) ||
-        (pUpdate->desiredState.ptr != NULL && strcasecmp(pUpdate->desiredState.ptr, "stopped") != 0)) {
+        (pUpdate->desiredState.ptr != NULL && strcasecmp(pUpdate->desiredState.ptr, "stopped") != 0) ||
+        (strcmp(pOld->status, "deleting") == 0 && mndXnodeIsRdbTask(pOld) &&
+         (pUpdate->source.cstr.ptr != NULL || pUpdate->sink.cstr.ptr != NULL))) {
       return TSDB_CODE_MND_XNODE_INVALID_MSG;
     }
   }
@@ -2561,7 +4332,7 @@ int32_t mndXnodeValidateTaskUpdate(const SXnodeTaskObj *pOld, const SMUpdateXnod
       (strcmp(pUpdate->status.ptr, "deleting") == 0 || strcmp(pUpdate->status.ptr, "delete_failed") == 0)) {
     if (strcmp(pUpdate->status.ptr, "deleting") == 0 || pOld->status == NULL ||
         (strcmp(pOld->status, "deleting") != 0 && strcmp(pOld->status, "delete_failed") != 0) ||
-        pOld->type != XNODE_TASK_TYPE_REPLICA || !controllerRequest || configUpdate) {
+        (pOld->type != XNODE_TASK_TYPE_REPLICA && !mndXnodeIsRdbTask(pOld)) || !controllerRequest || configUpdate) {
       return TSDB_CODE_MND_XNODE_INVALID_MSG;
     }
   }
@@ -2573,8 +4344,47 @@ int32_t mndXnodeValidateTaskUpdate(const SXnodeTaskObj *pOld, const SMUpdateXnod
   return TSDB_CODE_SUCCESS;
 }
 
+static int32_t mndSetDropXnodeJobCommitLogs(STrans *pTrans, SXnodeJobObj *pObj);
+
+// Only an active, append-only prefix proves that no member could have
+// started. Once retirement or deletion begins, a short list proves nothing.
+static int32_t mndDiscardXnodePrefix(SMnode *node, STrans *trans, const SXnodeTaskObj *task, SXnodeTaskObj *next) {
+  if (task->executionVersion <= 0 || task->desiredState != XNODE_TASK_DESIRED_STATE_RUNNING ||
+      task->planSize <= 0 || mndXnodeTaskDeleting(task)) return TSDB_CODE_SUCCESS;
+
+  if (task->xnodeId != 0) return TSDB_CODE_MND_TRANS_CONFLICT;
+  int32_t remaining = task->jobCount;
+  if (remaining == task->planSize) return TSDB_CODE_SUCCESS;
+  if (remaining <= 0 || remaining > task->planSize) return TSDB_CODE_MND_TRANS_CONFLICT;
+
+  void         *iter = NULL;
+  SXnodeJobObj *job = NULL;
+  int32_t      code = TSDB_CODE_SUCCESS;
+  while ((iter = sdbFetch(node->pSdb, SDB_XNODE_JOB, iter, (void **)&job)) != NULL) {
+    if (job->taskId == task->id) {
+      if (job->executionVersion != task->executionVersion || remaining <= 0) {
+        code = TSDB_CODE_MND_TRANS_CONFLICT;
+      } else {
+        --remaining;
+        SXnodeJobObj drop = {.id = job->id, .taskId = job->taskId, .executionVersion = job->executionVersion,
+                             .desiredState = XNODE_TASK_DESIRED_STATE_STOPPED};
+        code = mndSetDropXnodeJobCommitLogs(trans, &drop);
+      }
+    }
+    sdbRelease(node->pSdb, job);
+    if (code != 0) {
+      sdbCancelFetch(node->pSdb, iter);
+      return code;
+    }
+  }
+  if (remaining != 0) return TSDB_CODE_MND_TRANS_CONFLICT;
+  next->planSize = XNODE_PLAN_UNSET;
+  return TSDB_CODE_SUCCESS;
+}
+
 static int32_t mndUpdateXnodeTask(SMnode *pMnode, SRpcMsg *pReq, const SXnodeTaskObj *pOld,
-                                  SMUpdateXnodeTaskReq *pUpdate) {
+                                 SMUpdateXnodeTaskReq *pUpdate, int64_t version, SXnodeTaskStateWrite *pState,
+                                 const SXnodeCheckRoute *checked) {
   mDebug("xnode task:%d, start to update", pUpdate->tid);
   int32_t      code = -1;
   STrans       *pTrans = NULL;
@@ -2593,10 +4403,7 @@ static int32_t mndUpdateXnodeTask(SMnode *pMnode, SRpcMsg *pReq, const SXnodeTas
   int32_t mergedSourceLen = 0;
   int32_t mergedSinkLen = 0;
 
-  bool internalStatus = pUpdate->status.ptr != NULL &&
-                        (strcmp(pUpdate->status.ptr, "cleanup_done") == 0 ||
-                         strcmp(pUpdate->status.ptr, "delete_failed") == 0);
-  code = mndXnodeValidateTaskUpdate(pOld, pUpdate, internalStatus && mndXnodeTaskControllerRequest(pMnode, pReq));
+  code = mndXnodeValidateTaskUpdate(pOld, pUpdate, pState == NULL && pUpdate->control.ptr != NULL);
   if (code != TSDB_CODE_SUCCESS) return code;
   if (pUpdate->status.ptr != NULL && strcmp(pUpdate->status.ptr, "cleanup_done") == 0) {
     return mndDropXnodeTask(pMnode, pReq, (SXnodeTaskObj *)pOld);
@@ -2612,7 +4419,19 @@ static int32_t mndUpdateXnodeTask(SMnode *pMnode, SRpcMsg *pReq, const SXnodeTas
     taskObj.via = pUpdate->via;
   }
   if (pUpdate->xnodeId > 0) {
+    if (taskObj.xnodeId != pUpdate->xnodeId) memset(taskObj.xnodeInstanceId, 0, TSDB_XNODE_INSTANCE_BYTES);
     taskObj.xnodeId = pUpdate->xnodeId;
+  }
+  if (checked != NULL) {
+    SXnodeCheckRoute current = {0};
+    TAOS_CHECK_GOTO(mndXnodeResolveCheckRoute(pMnode, pOld, taskObj.xnodeId, &current), NULL, _OVER);
+    if (current.id != checked->id || current.draining != checked->draining) {
+      if (pState != NULL) {
+        code = TSDB_CODE_MND_TRANS_CONFLICT;
+        goto _OVER;
+      }
+      pReq->xnodeTaskCheckVersion = 0;
+    }
   }
   if (pUpdate->status.ptr != NULL) {
     taskObj.statusLen = pUpdate->status.len + 1;
@@ -2706,18 +4525,26 @@ static int32_t mndUpdateXnodeTask(SMnode *pMnode, SRpcMsg *pReq, const SXnodeTas
     (void)memcpy(taskObj.labels, pUpdate->labels.ptr, pUpdate->labels.len);
     isChange.labels = true;
   }
-  taskObj.updateTime = taosGetTimestampMs();
+  if (pOld->updateTime == INT64_MAX) {
+    code = TSDB_CODE_OUT_OF_RANGE;
+    goto _OVER;
+  }
+  taskObj.updateTime = TMAX(taosGetTimestampMs(), pOld->updateTime + 1);
 
   if (taskObj.type == XNODE_TASK_TYPE_REPLICA && (isChange.source || isChange.sink)) {
-    SMCreateXnodeTaskReq checkReq = {0};
-    checkReq.name = xCreateCowStr(taskObj.nameLen - 1, taskObj.name, false);
-    checkReq.source = xCreateTaskSource(XNODE_TASK_SOURCE_DSN, taskObj.sourceDsnLen - 1, taskObj.sourceDsn);
-    checkReq.sink = xCreateTaskSink(XNODE_TASK_SINK_DSN, taskObj.sinkDsnLen - 1, taskObj.sinkDsn);
-    checkReq.xnodeId = taskObj.xnodeId;
-    checkReq.options.via = taskObj.via;
-    code = mndValidateXnodeTaskReq(pReq, &checkReq, taskObj.type, pOld);
-    tFreeSMCreateXnodeTaskReq(&checkReq);
-    if (code != TSDB_CODE_SUCCESS) goto _OVER;
+    if (pState == NULL) {
+      // Validate the merged configuration off the write worker. A changed
+      // Task must be checked again, even if its execution version is unchanged.
+      int64_t revision = mndXnodeViewRevision(pOld);
+      if (revision <= 0 || revision == INT64_MAX) {
+        code = TSDB_CODE_MND_TRANS_CONFLICT;
+        goto _OVER;
+      }
+      if (pReq->xnodeTaskCheckVersion != revision) {
+        code = mndXnodeQueueRdbTargetCheck(pMnode, pReq, &taskObj, pOld, revision);
+        goto _OVER;
+      }
+    }
   } else if (taskObj.type == XNODE_TASK_TYPE_NORMAL && isChange.source) {
     const char *reservedParam = NULL;
     code = mndXnodeCheckReservedReplicaParam(taskObj.sourceDsn, taskObj.sourceDsnLen - 1, &reservedParam);
@@ -2727,16 +4554,96 @@ static int32_t mndUpdateXnodeTask(SMnode *pMnode, SRpcMsg *pReq, const SXnodeTas
     }
   }
 
-  pTrans = mndTransCreate(pMnode, TRN_POLICY_ROLLBACK, TRN_CONFLICT_NOTHING, pReq, "update-xnode-task");
+  bool rdbTask = mndXnodeIsRdbTask(&taskObj);
+  bool oldRdbTask = mndXnodeIsRdbTask(pOld);
+  if (oldRdbTask != rdbTask) {
+    code = mndXnodeSetErrorResponse(pReq, TSDB_CODE_MND_XNODE_INVALID_MSG,
+                                    "Cannot switch between relational and non-relational data out; create a new task");
+    goto _OVER;
+  }
+  if (rdbTask && pUpdate->via > 0) {
+    code = mndXnodeSetErrorResponse(pReq, TSDB_CODE_MND_XNODE_INVALID_MSG,
+                                    "relational data out does not support agent or via execution");
+    goto _OVER;
+  }
+  const SXnodeTaskObj *pOldRdb = oldRdbTask ? pOld : NULL;
+  bool checkTarget = rdbTask && (isChange.source || isChange.sink);
+  if (pState != NULL && pState->phase == XNODE_TASK_STATE_PREPARE && (isChange.source || isChange.sink) &&
+      (pReq->msgType == TDMT_MND_EDIT_XNODE_TASK || taskObj.type == XNODE_TASK_TYPE_REPLICA)) {
+    SMCreateXnodeTaskReq checkReq = {0};
+    checkReq.name = xCreateCowStr(taskObj.nameLen - 1, taskObj.name, false);
+    checkReq.source = xCreateTaskSource(XNODE_TASK_SOURCE_DSN, taskObj.sourceDsnLen - 1, taskObj.sourceDsn);
+    checkReq.sink = xCreateTaskSink(XNODE_TASK_SINK_DSN, taskObj.sinkDsnLen - 1, taskObj.sinkDsn);
+    checkReq.xnodeId = taskObj.xnodeId;
+    checkReq.options.via = taskObj.via;
+    code = mndXnodeBuildTaskCheckBody(pReq, &checkReq, taskObj.type, pOld, taskObj.labels, &pState->route,
+                                      &pState->checkBody);
+    tFreeSMCreateXnodeTaskReq(&checkReq);
+    if (code == 0 && checkTarget) {
+      pState->rdbSink = taosStrndupi(taskObj.sinkDsn, taskObj.sinkDsnLen - 1);
+      if (pState->rdbSink == NULL) code = terrno;
+    }
+    if (code == 0) pState->phase = XNODE_TASK_STATE_CHECK;
+    goto _OVER;
+  }
+  if (checkTarget && pReq->xnodeTaskCheckVersion != version) {
+    if (pState != NULL) {
+      code = TSDB_CODE_MND_TRANS_CONFLICT;
+      goto _OVER;
+    }
+    code = mndXnodeQueueRdbTargetCheck(pMnode, pReq, &taskObj, pOldRdb, version);
+    goto _OVER;
+  }
+  ETrnConflct conflict = rdbTask ? TRN_CONFLICT_XNODE_RDB : TRN_CONFLICT_NOTHING;
+  if (pState != NULL) {
+    TAOS_CHECK_GOTO(mndCheckXnodeTaskProposal(pMnode, pState->task, &pState->proposal), NULL, _OVER);
+    // Only an explicit START may activate a legacy row. A redundant STOP
+    // during a rolling upgrade must remain readable on the old replicas.
+    bool start = mndXnodeStarting(pState);
+    if (start || pState->proposal.expected > 0) taskObj.executionVersion = pState->proposal.next;
+    if (start) {
+      taskObj.planSize = XNODE_PLAN_UNSET;
+      if (!atomic_load_8(&pMnode->xnodeExecFormatSeen)) {
+        TAOS_CHECK_GOTO(mndXnodeRecheckReaders(pMnode, &pState->proposal.readers), NULL, _OVER);
+      }
+    }
+  }
+  // START/STOP return through the delegating worker. Only asynchronous
+  // ALTER transfers its reply to the transaction.
+  pTrans = mndXnodeTransCreate(pMnode, TRN_POLICY_ROLLBACK, conflict, pState == NULL ? pReq : NULL, "update-xnode-task",
+                              MND_OPER_UPDATE_XNODE_TASK);
   if (pTrans == NULL) {
     code = TSDB_CODE_MND_RETURN_VALUE_NULL;
     if (terrno != 0) code = terrno;
     goto _OVER;
   }
-  mInfo("trans:%d, used to update xnode task:%d", pTrans->id, taskObj.id);
-
+  if (pState != NULL) {
+    mInfo("trans:%d, proposing %s for xnode task:%d version:%" PRId64,
+          pTrans->id, mndXnodeStarting(pState) ? "START" : "STOP",
+          taskObj.id, taskObj.executionVersion);
+    TAOS_CHECK_GOTO(mndDiscardXnodePrefix(pMnode, pTrans, pState->task, &taskObj), NULL, _OVER);
+  } else {
+    mInfo("trans:%d, used to update xnode task:%d", pTrans->id, taskObj.id);
+  }
   TAOS_CHECK_GOTO(mndSetCreateXnodeTaskCommitLogs(pTrans, &taskObj), NULL, _OVER);
+  if (checkTarget) {
+    TAOS_CHECK_GOTO(mndXnodeCheckRdbTaskVersion(pMnode, pReq, &taskObj, pTrans, pOldRdb, version), NULL, _OVER);
+  }
   TAOS_CHECK_GOTO(mndTransPrepare(pMnode, pTrans), NULL, _OVER);
+  if (pState != NULL) {
+    // Prepare can return success with the transaction still in COMMIT.
+    // Do not authorize execution or claim rollback for an unresolved result.
+    SXnodeTaskObj *current = pState->task;
+    if (mndCheckXnodeTaskWrite(pMnode, current, false) != TSDB_CODE_SUCCESS ||
+        current->executionVersion != taskObj.executionVersion || current->desiredState != taskObj.desiredState ||
+        current->planSize != taskObj.planSize) {
+      code = TSDB_CODE_MND_TRANS_UNKNOW_ERROR;
+      goto _OVER;
+    }
+    mInfo("trans:%d, xnode task:%d committed %s decision, version:%" PRId64,
+          pTrans->id, taskObj.id, mndXnodeStarting(pState) ? "START" : "STOP",
+          taskObj.executionVersion);
+  }
   code = 0;
 
 _OVER:
@@ -2767,6 +4674,358 @@ _OVER:
   TAOS_RETURN(code);
 }
 
+static int32_t mndCheckXnodeDrain(SMnode *node, int32_t id, bool expected) {
+  TAOS_CHECK_RETURN(mndCheckXnodeTargetPending(node, id, false));
+  SXnodeObj *target = mndAcquireXnode(node, id);
+  if (target == NULL) return terrno;
+  int64_t updated = 0;
+  bool drained = mndReadXnodeDrain(target, &updated, NULL);
+  mndReleaseXnode(node, target);
+  return drained == expected ? TSDB_CODE_SUCCESS : TSDB_CODE_MND_TRANS_CONFLICT;
+}
+
+static int32_t mndCheckXnodeTarget(SMnode *node, int32_t id) {
+  return mndCheckXnodeDrain(node, id, false);
+}
+
+typedef struct {
+  char        bytes[TSDB_XNODE_INSTANCE_BYTES];
+  char        suffix[TSDB_XNODE_INSTANCE_TEXT_LEN + 2];
+  const char *proof;
+} SXnodeBinding;
+
+static int32_t mndParseXnodeBinding(const char *value, SXnodeBinding *binding) {
+  if (strlen(value) != TSDB_XNODE_INSTANCE_TEXT_LEN + 1 + 64 || value[TSDB_XNODE_INSTANCE_TEXT_LEN] != ':') {
+    return TSDB_CODE_MND_XNODE_INVALID_MSG;
+  }
+  char hex[2 * TSDB_XNODE_INSTANCE_BYTES + 1] = {0};
+  int32_t offset = 0;
+  for (int32_t idx = 0; idx < TSDB_XNODE_INSTANCE_TEXT_LEN; ++idx) {
+    if (idx == 8 || idx == 13 || idx == 18 || idx == 23) {
+      if (value[idx] != '-') return TSDB_CODE_MND_XNODE_INVALID_MSG;
+    } else {
+      if (value[idx] >= 'A' && value[idx] <= 'F') return TSDB_CODE_MND_XNODE_INVALID_MSG;
+      hex[offset++] = value[idx];
+    }
+  }
+  if (taosHexStrToByteArray(hex, binding->bytes) != 0 || !mndXnodeInstanceValid(binding->bytes)) {
+    return TSDB_CODE_MND_XNODE_INVALID_MSG;
+  }
+  binding->suffix[0] = ':';
+  memcpy(binding->suffix + 1, value, TSDB_XNODE_INSTANCE_TEXT_LEN);
+  binding->suffix[TSDB_XNODE_INSTANCE_TEXT_LEN + 1] = 0;
+  binding->proof = value + TSDB_XNODE_INSTANCE_TEXT_LEN + 1;
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t mndVerifyXnodeDecision(SMnode *node, int64_t term, const char *message, int32_t len,
+                                      const char *received) {
+  char launchId[XNODED_LAUNCH_ID_LEN + 1] = {0};
+  if (term < 0 || !xnodeMgmtCaptureSession(node->clusterId, term, launchId)) return TSDB_CODE_MND_TRANS_CONFLICT;
+  char proof[65] = {0};
+  TAOS_CHECK_RETURN(mndXnodeControlProof(launchId, message, len, proof));
+  if (!mndXnodeProofMatches(received, proof) || term != mndGetTerm(node) || !mndIsLeader(node) ||
+      !xnodeMgmtMatchesSession(node->clusterId, term, launchId)) return TSDB_CODE_MND_TRANS_CONFLICT;
+  return TSDB_CODE_SUCCESS;
+}
+
+static bool mndXnodeControlBase(const SXnodeTaskObj *task, const SMUpdateXnodeTaskReq *update) {
+  return update->tid == (task == NULL ? 0 : task->id) && update->name.ptr == NULL && update->source.cstr.ptr == NULL &&
+         update->sink.cstr.ptr == NULL && update->parser.ptr == NULL && update->updateName.ptr == NULL &&
+         update->desiredState.ptr == NULL;
+}
+
+static bool mndXnodeControlOnly(const SXnodeTaskObj *task, const SMUpdateXnodeTaskReq *update) {
+  return mndXnodeControlBase(task, update) && update->via == 0 && update->labels.ptr == NULL;
+}
+
+static int32_t mndProcessEditXnodeTaskReq(SRpcMsg *req) {
+  SMnode *node = req->info.node;
+  SXnodeTaskStateWrite write = {.req = req};
+  SMUpdateXnodeTaskReq *update = &write.update;
+  int32_t code = mndValidateXnodePermissions(node, req, MND_OPER_UPDATE_XNODE_TASK);
+  if (code != 0) goto _OVER;
+  TAOS_CHECK_GOTO(tDeserializeSMUpdateXnodeTaskReq(req->pCont, req->contLen, update), NULL, _OVER);
+  if (update->tid <= 0 || update->control.ptr == NULL || update->name.ptr != NULL || update->xnodeId != 0 ||
+      update->status.ptr != NULL || update->reason.ptr != NULL || update->desiredState.ptr != NULL ||
+      update->via < 0 || (mndXnodeStarting(&write) && (update->source.type != XNODE_TASK_SOURCE_DSN ||
+      update->sink.type != XNODE_TASK_SINK_DSN || update->sink.cstr.len <= 0 || update->source.cstr.len <= 0))) {
+    code = TSDB_CODE_MND_XNODE_INVALID_MSG;
+    goto _OVER;
+  }
+  TAOS_CHECK_GOTO(mndValidateXnodePermissions(node, req, MND_OPER_START_XNODE_TASK), NULL, _OVER);
+  write.task = mndAcquireXnodeTask(node, update->tid);
+  if (write.task == NULL) {
+    code = terrno;
+    goto _OVER;
+  }
+  TAOS_CHECK_GOTO(mndXnodeCheckTaskObjPrivilege(node, req->info.conn.user, write.task, PRIV_CM_ALTER), NULL, _OVER);
+  if (!mndXnodeStarting(&write)) {
+    if (!mndXnodeControlOnly(write.task, update)) {
+      code = TSDB_CODE_MND_XNODE_INVALID_MSG;
+      goto _OVER;
+    }
+    TAOS_CHECK_GOTO(mndValidateXnodePermissions(node, req, MND_OPER_STOP_XNODE_TASK), NULL, _OVER);
+  }
+  req->xnodeTaskCheckDeadline = taosGetMonoTimestampMs() + xnodeTaskCheckTimeoutMs;
+  code = mndSubmitXnodeTaskState(node, &write);
+_OVER:
+  if (code != 0) {
+    mError("xnode task:%d, conditional %s failed, code:0x%x (%s)", update->tid,
+           mndXnodeStarting(&write) ? "start" : "stop", code, tstrerror(code));
+  }
+  taosMemoryFreeClear(write.checkBody);
+  taosMemoryFreeClear(write.rdbSink);
+  tFreeSMUpdateXnodeTaskReq(update);
+  mndReleaseXnodeTask(node, write.task);
+  TAOS_RETURN(code);
+}
+
+// A successful reply confirms only the batch that supplied this nonce.
+// Neither leadership nor the session check is cached across rounds. Probe
+// outside every SDB latch and never enqueue this work on mnode-write.
+static int32_t mndConfirmXnodeController(SMnode *node, const SMUpdateXnodeTaskReq *update) {
+  const char *control = update->control.ptr;
+  if (!mndXnodeControlOnly(NULL, update) || update->status.ptr != NULL || update->reason.ptr != NULL ||
+      update->xnodeId != 0 || control == NULL || update->control.len != 6 + XNODE_NONCE_SIZE + 1 + 64 ||
+      strncmp(control, "lease:", 6) != 0 || control[6 + XNODE_NONCE_SIZE] != ':' ||
+      !mndXnodeNonceValid(control + 6)) {
+    return TSDB_CODE_MND_XNODE_INVALID_MSG;
+  }
+  int64_t term = mndGetTerm(node);
+  const char *nonce = control + 6;
+  const char *proof = nonce + XNODE_NONCE_SIZE + 1;
+  char message[80] = {0};
+  int32_t len = snprintf(message, sizeof(message), "xnode:lease:%" PRId64 ":%.*s", term, XNODE_NONCE_SIZE, nonce);
+  if (len <= 0 || len >= (int32_t)sizeof(message)) return TSDB_CODE_INVALID_MSG_LEN;
+  TAOS_CHECK_RETURN(mndVerifyXnodeDecision(node, term, message, len, proof));
+  TAOS_CHECK_RETURN(mndCheckXnodePending(node, 0, true));
+  SSyncCfg cfg = {0};
+  TAOS_CHECK_RETURN(mndXnodeReaders(node, &cfg));
+
+  // Count self once; no remote RPC is needed for a single voter. Share
+  // a bounded budget among all peers so a dead first voter cannot prevent
+  // the next healthy voter from replying in this round.
+  int32_t required = cfg.replicaNum / 2;
+  for (int32_t i = 0; i < cfg.totalReplicaNum && required > 0; ++i) {
+    const SNodeInfo *peer = &cfg.nodeInfo[i];
+    if (i == cfg.myIndex || peer->nodeRole != TAOS_SYNC_ROLE_VOTER) continue;
+    int32_t code = mndXnodeCheckReader(node, peer, term, &cfg, nonce, defaultTimeout / (cfg.replicaNum - 1));
+    if (code == 0) {
+      --required;
+    } else {
+      mDebug("xnode authority unconfirmed by mnode:%d in term:%" PRId64 ", code:%d (%s)",
+             peer->nodeId, term, code, tstrerror(code));
+    }
+  }
+  if (required != 0) return TSDB_CODE_MND_TRANS_CONFLICT;
+  TAOS_CHECK_RETURN(mndXnodeRecheckReaders(node, &cfg));
+  TAOS_CHECK_RETURN(mndCheckXnodePending(node, 0, true));
+  return mndVerifyXnodeDecision(node, term, message, len, proof);
+}
+
+static int32_t mndProcessXnodeConfirmation(SRpcMsg *req) {
+  SMnode *node = req->info.node;
+  TAOS_CHECK_RETURN(mndValidateXnodePermissions(node, req, MND_OPER_UPDATE_XNODE_TASK));
+  if (!mndXnodeTaskControllerRequest(node, req)) return TSDB_CODE_MND_XNODE_INVALID_MSG;
+  SMUpdateXnodeTaskReq update = {0};
+  int32_t code = tDeserializeSMUpdateXnodeTaskReq(req->pCont, req->contLen, &update);
+  int64_t startedMs = taosGetMonotonicMs();
+  int64_t term = mndGetTerm(node);
+  char launchId[XNODED_LAUNCH_ID_LEN + 1] = {0};
+  bool captured = code == 0 && xnodeMgmtCaptureSession(node->clusterId, term, launchId);
+  if (code == 0) code = mndConfirmXnodeController(node, &update);
+  tFreeSMUpdateXnodeTaskReq(&update);
+  if (code == 0 && !mndXnodeTaskControllerRequest(node, req)) return TSDB_CODE_MND_XNODE_INVALID_MSG;
+  // Record only the start of a successful round for SHOW. A concurrent
+  // restart must not transfer a late reply to the next controller.
+  if (code == 0 && captured) xnodeMgmtRecordConfirmation(node->clusterId, term, launchId, startedMs);
+  return code;
+}
+
+// A read fence uses the writer's ordering but never submits a transaction.
+// The controller read the parent first, then all children. Reject omitted
+// rows and any change since that read, including a move at constant count.
+static int32_t mndConfirmXnodeView(SMnode *node, SXnodeTaskObj *task, const char *proof) {
+  int64_t term = mndGetTerm(node);
+  taosRLockLatch(&task->lock);
+  int64_t revision = mndXnodeViewRevision(task);
+  int32_t count = task->jobCount;
+  int64_t version = task->executionVersion;
+  int32_t planSize = task->planSize;
+  taosRUnLockLatch(&task->lock);
+  if (revision <= 0 || revision == INT64_MAX || count < 0) return TSDB_CODE_MND_TRANS_CONFLICT;
+  char message[160] = {0};
+  int32_t len = snprintf(message, sizeof(message), "xnode:view:%" PRId64 ":%d:%" PRId64 ":%" PRId64 ":%d:%d",
+                         term, task->id, version, revision, planSize, count);
+  if (len <= 0 || len >= (int32_t)sizeof(message)) return TSDB_CODE_MND_XNODE_INVALID_MSG;
+  return mndVerifyXnodeDecision(node, term, message, len, proof);
+}
+
+static int32_t mndCommitXnodePlanChange(SMnode *node, SRpcMsg *req, const SXnodeTaskObj *prefix,
+                                        SXnodeTaskObj *next) {
+  next->updateTime = TMAX(taosGetTimestampMs(), next->updateTime + 1);
+  ETrnConflct conflict = mndXnodeIsRdbTask(next) ? TRN_CONFLICT_XNODE_RDB : TRN_CONFLICT_NOTHING;
+  STrans *trans = mndXnodeTransCreate(node, TRN_POLICY_ROLLBACK, conflict, req, "plan-xnode-task",
+                                     MND_OPER_UPDATE_XNODE_TASK);
+  if (trans == NULL) return terrno;
+  mInfo("trans:%d, proposing %s for xnode task:%d version:%" PRId64 ", xnode:%d",
+        trans->id, prefix == NULL ? "plan update" : "partial plan discard", next->id,
+        next->executionVersion, next->xnodeId);
+  int32_t code = prefix == NULL ? TSDB_CODE_SUCCESS : mndDiscardXnodePrefix(node, trans, prefix, next);
+  if (code == 0) code = mndSetCreateXnodeTaskCommitLogs(trans, next);
+  if (code == 0) code = mndTransPrepare(node, trans);
+  mndTransDrop(trans);
+  return code == 0 ? TSDB_CODE_ACTION_IN_PROGRESS : code;
+}
+
+// Hot standby switches the collecting Agent within a single, unchanged
+// direct execution. Bind both fields to the same observed revision so a
+// delayed switch cannot overwrite a subsequent selection of the same Agent.
+static int32_t mndApplyXnodeStandby(SMnode *node, SRpcMsg *req, SXnodeTaskObj *task,
+                                   const SMUpdateXnodeTaskReq *update) {
+  if (!mndXnodeControlBase(task, update) || update->xnodeId != 0 || update->via <= 0 ||
+      update->status.ptr != NULL || update->reason.ptr != NULL || update->control.len != 8 + 64 ||
+      update->labels.ptr == NULL || update->labels.len <= 0 || update->labels.len > TSDB_XNODE_TASK_LABELS_LEN ||
+      update->labels.len != (int32_t)strlen(update->labels.ptr) || !mndXnodeTaskControllerRequest(node, req)) {
+    return TSDB_CODE_MND_XNODE_INVALID_MSG;
+  }
+  taosRLockLatch(&task->lock);
+  int64_t revision = mndXnodeViewRevision(task);
+  bool direct = task->planSize == 0 && task->jobCount == 0 && task->xnodeId > 0 && task->via > 0;
+  taosRUnLockLatch(&task->lock);
+  if (!direct || revision <= 0 || revision == INT64_MAX || task->executionVersion <= 0 ||
+      task->desiredState != XNODE_TASK_DESIRED_STATE_RUNNING || mndXnodeTaskDeleting(task) ||
+      mndXnodeControlCompleted(task, NULL)) return TSDB_CODE_MND_TRANS_CONFLICT;
+  int64_t term = mndGetTerm(node);
+  char message[TSDB_XNODE_TASK_LABELS_LEN + 192] = {0};
+  int32_t len = snprintf(message, sizeof(message), "xnode:standby:%" PRId64 ":%d:%" PRId64 ":%" PRId64 ":%d:%d:%d:%s",
+                         term, task->id, task->executionVersion, revision, task->xnodeId, task->via, update->via,
+                         update->labels.ptr);
+  if (len <= 0 || len >= (int32_t)sizeof(message)) return TSDB_CODE_MND_XNODE_INVALID_MSG;
+  TAOS_CHECK_RETURN(mndVerifyXnodeDecision(node, term, message, len, update->control.ptr + 8));
+  TAOS_CHECK_RETURN(mndCheckXnodeTarget(node, task->xnodeId));
+  SXnodeTaskObj next = *task;
+  next.via = update->via;
+  next.labels = (char *)update->labels.ptr;
+  next.labelsLen = update->labels.len + 1;
+  return mndCommitXnodePlanChange(node, req, NULL, &next);
+}
+
+static int32_t mndApplyXnodePlanChange(SMnode *node, SRpcMsg *req, SXnodeTaskObj *task,
+                                       const SMUpdateXnodeTaskReq *update) {
+  if (strncmp(update->control.ptr, "standby:", 8) == 0) return mndApplyXnodeStandby(node, req, task, update);
+  if (!mndXnodeControlOnly(task, update) || update->reason.ptr != NULL || !mndXnodeTaskControllerRequest(node, req)) {
+    return TSDB_CODE_MND_XNODE_INVALID_MSG;
+  }
+  const char *control = update->control.ptr;
+  if (strncmp(control, "view:", 5) == 0 && update->xnodeId == 0) {
+    return mndConfirmXnodeView(node, task, control + 5);
+  }
+  const char *operation = NULL;
+  int32_t count = mndXnodeJobCount(task);
+  if (task->executionVersion <= 0 || task->desiredState != XNODE_TASK_DESIRED_STATE_RUNNING ||
+      mndXnodeTaskDeleting(task)) return TSDB_CODE_MND_TRANS_CONFLICT;
+  SXnodeTaskObj next = *task;
+  bool retain = strncmp(control, "retain:", 7) == 0;
+  bool redirect = strncmp(control, "redirect:", 9) == 0;
+  SXnodeBinding binding = {0};
+  char source[16] = {0};
+  if ((retain || redirect || strncmp(control, "direct:", 7) == 0) && update->xnodeId > 0) {
+    if (task->planSize != XNODE_PLAN_UNSET || count != 0) return TSDB_CODE_MND_TRANS_CONFLICT;
+    if (redirect) {
+      if ((task->type != XNODE_TASK_TYPE_NORMAL && task->type != XNODE_TASK_TYPE_REPLICA) ||
+          task->xnodeId <= 0 || task->xnodeId == update->xnodeId) {
+        return TSDB_CODE_MND_TRANS_CONFLICT;
+      }
+      TAOS_CHECK_RETURN(mndCheckXnodeDrain(node, task->xnodeId, true));
+      int32_t len = snprintf(source, sizeof(source), ":%d", task->xnodeId);
+      if (len <= 0 || len >= (int32_t)sizeof(source)) return TSDB_CODE_MND_XNODE_INVALID_MSG;
+      operation = "redirect";
+    } else if (task->xnodeId != (retain ? update->xnodeId : 0)) {
+      return TSDB_CODE_MND_TRANS_CONFLICT;
+    } else {
+      operation = retain ? "retain" : "direct";
+    }
+    TAOS_CHECK_RETURN(mndParseXnodeBinding(control + strlen(operation) + 1, &binding));
+    memcpy(next.xnodeInstanceId, binding.bytes, TSDB_XNODE_INSTANCE_BYTES);
+    next.planSize = 0;
+    next.xnodeId = update->xnodeId;
+    next.status = "queued";
+    next.statusLen = sizeof("queued");
+    next.reason = "";
+    next.reasonLen = 1;
+  } else if (strncmp(control, "discard:", 8) == 0 && update->xnodeId == 0) {
+    if (task->xnodeId != 0 || count <= 0 || count >= task->planSize) return TSDB_CODE_MND_TRANS_CONFLICT;
+    if (task->executionVersion == INT64_MAX) return TSDB_CODE_OUT_OF_RANGE;
+    operation = "discard";
+    binding.proof = control + 8;
+    next.planSize = XNODE_PLAN_UNSET;
+    next.executionVersion++;
+  } else {
+    return TSDB_CODE_MND_XNODE_INVALID_MSG;
+  }
+
+  int64_t term = mndGetTerm(node);
+  char message[192] = {0};
+  int32_t len = snprintf(message, sizeof(message), "xnode:plan:%" PRId64 ":%s:%d:%" PRId64 ":%d:%d:%d:%" PRId64 "%s%s",
+                         term, operation, task->id, task->executionVersion, task->planSize, count,
+                         update->xnodeId, next.executionVersion, source, binding.suffix);
+  if (len <= 0 || len >= (int32_t)sizeof(message)) return TSDB_CODE_MND_XNODE_INVALID_MSG;
+  TAOS_CHECK_RETURN(mndVerifyXnodeDecision(node, term, message, len, binding.proof));
+  if (update->xnodeId > 0) TAOS_CHECK_RETURN(mndCheckXnodeTarget(node, update->xnodeId));
+  return mndCommitXnodePlanChange(node, req, update->xnodeId == 0 ? task : NULL, &next);
+}
+
+static int32_t mndCheckXnodeCleanupReport(SMnode *node, SRpcMsg *req, const SXnodeTaskObj *task,
+                                          const SMUpdateXnodeTaskReq *update) {
+  const char *status = update->status.ptr;
+  const char *reason = update->reason.ptr == NULL ? "" : update->reason.ptr;
+  if (!mndXnodeControlOnly(task, update) || update->xnodeId != 0 || update->control.len != 64 ||
+      task->desiredState != XNODE_TASK_DESIRED_STATE_STOPPED || status == NULL ||
+      update->status.len != (int32_t)strlen(status) || update->reason.len != (int32_t)strlen(reason) ||
+      update->reason.len > TSDB_XNODE_TASK_REASON_LEN || !mndXnodeTaskControllerRequest(node, req)) {
+    return TSDB_CODE_MND_XNODE_INVALID_MSG;
+  }
+  bool done = strcmp(status, "cleanup_done") == 0;
+  if ((done && reason[0] != '\0') || (!done && (strcmp(status, "delete_failed") != 0 || reason[0] == '\0'))) {
+    return TSDB_CODE_MND_XNODE_INVALID_MSG;
+  }
+  TAOS_CHECK_RETURN(mndXnodeValidateTaskUpdate(task, update, true));
+  int64_t term = mndGetTerm(node);
+  char message[TSDB_XNODE_TASK_REASON_LEN + 128] = {0};
+  int32_t len = snprintf(message, sizeof(message), "xnode:task:report:%" PRId64 ":%s:%d:%" PRId64 ":%s",
+                         term, status, task->id, task->executionVersion, reason);
+  if (len <= 0 || len >= (int32_t)sizeof(message)) return TSDB_CODE_MND_XNODE_INVALID_MSG;
+  return mndVerifyXnodeDecision(node, term, message, len, update->control.ptr);
+}
+
+static int32_t mndCheckXnodeTaskAlter(SMnode *node, SRpcMsg *req, SXnodeTaskObj *task,
+                                      const SMUpdateXnodeTaskReq *update) {
+  if (update->control.ptr != NULL) return mndCheckXnodeCleanupReport(node, req, task, update);
+  TAOS_CHECK_RETURN(mndCheckXnodeStateOptions(req, update->status.ptr, update->reason.ptr, false));
+  if (update->desiredState.ptr != NULL || mndXnodeTaskDeleting(task)) return TSDB_CODE_MND_XNODE_INVALID_MSG;
+  if (update->xnodeId > 0 && (task->planSize > 0 || mndXnodeJobCount(task) > 0)) {
+    return mndXnodeSetErrorResponse(req, TSDB_CODE_MND_XNODE_INVALID_MSG,
+                                    "Cannot set XNODE_ID on a task with a job plan");
+  }
+  // A parser that did not forward xnode_control must not acknowledge an
+  // empty ALTER as if the controller had confirmed a recovery view.
+  if (mndXnodeControlOnly(task, update) && update->xnodeId == 0) return TSDB_CODE_MND_XNODE_INVALID_MSG;
+  if (task->executionVersion == 0) return TSDB_CODE_SUCCESS;
+  // Labels can contain the hot-standby writer epoch. During execution
+  // they must only change together with VIA through a confirmed switch.
+  bool runtime = update->via > 0 || update->xnodeId > 0 || update->source.cstr.ptr != NULL ||
+                 update->sink.cstr.ptr != NULL || update->parser.ptr != NULL || update->labels.ptr != NULL;
+  if (runtime && !mndXnodeHistoricalOwner(task, NULL)) {
+    return TSDB_CODE_MND_XNODE_INVALID_MSG;
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t mndApplyXnodeExecutionChange(SMnode *node, SRpcMsg *req, SXnodeTaskObj *task,
+                                            const SMUpdateXnodeTaskReq *update, const char *operation);
+
 static int32_t mndProcessUpdateXnodeTaskReq(SRpcMsg *pReq) {
   SMnode             *pMnode = pReq->info.node;
   int32_t             code = -1;
@@ -2774,6 +5033,26 @@ static int32_t mndProcessUpdateXnodeTaskReq(SRpcMsg *pReq) {
   SUserObj            *pOwner = NULL;
   SXnodeTaskObj        taskBase = {0};
   SMUpdateXnodeTaskReq updateReq = {0};
+
+  if (pReq->xnodeTaskCheckVersion == XNODE_TASK_CHECK_RDB_PENDING) {
+    TAOS_RETURN(mndXnodeProcessRdbTargetCheck(pMnode, pReq));
+  }
+  if (pReq->xnodeTaskCheckVersion < 0) TAOS_RETURN(TSDB_CODE_INVALID_MSG);
+  if (pReq->xnodeTaskCheckDeadline != 0 && taosGetMonoTimestampMs() >= pReq->xnodeTaskCheckDeadline) {
+    TAOS_RETURN(TSDB_CODE_MND_XNODE_URL_RESP_TIMEOUT);
+  }
+  SXnodeCheckRoute checked = {0};
+  if (pReq->xnodeTaskCheckVersion > 0) {
+    const SXnodeRdbTargetCheck *check = pReq->pCont;
+    if (check == NULL || pReq->contLen <= xnodeTargetCheckHeader || check->magic != xnodeTargetCheckMagic ||
+        check->version != pReq->xnodeTaskCheckVersion || check->reqLen != pReq->contLen - xnodeTargetCheckHeader) {
+      TAOS_RETURN(TSDB_CODE_INVALID_MSG);
+    }
+    checked = check->route;
+    pReq->contLen = check->reqLen;
+    memmove(pReq->pCont, check->data, pReq->contLen);
+  }
+  int64_t version = mndXnodeRdbTargetVersion(pMnode);
 
   code = mndValidateXnodePermissions(pMnode, pReq, MND_OPER_UPDATE_XNODE_TASK);
   if (code != TSDB_CODE_SUCCESS) {
@@ -2783,8 +5062,10 @@ static int32_t mndProcessUpdateXnodeTaskReq(SRpcMsg *pReq) {
 
   TAOS_CHECK_GOTO(tDeserializeSMUpdateXnodeTaskReq(pReq->pCont, pReq->contLen, &updateReq), NULL, _OVER);
 
-  if (updateReq.tid > 0) {
-    pObj = mndAcquireXnodeTaskById(pMnode, updateReq.tid);
+  if (pReq->xnodeTaskCheckId > 0) {
+    pObj = mndAcquireXnodeTask(pMnode, pReq->xnodeTaskCheckId);
+  } else if (updateReq.tid > 0) {
+    pObj = mndAcquireXnodeTask(pMnode, updateReq.tid);
   } else {
     pObj = mndAcquireXnodeTaskByName(pMnode, updateReq.name.ptr);
   }
@@ -2807,6 +5088,29 @@ static int32_t mndProcessUpdateXnodeTaskReq(SRpcMsg *pReq) {
     }
   }
 
+  TAOS_CHECK_GOTO(mndCheckXnodeTaskWrite(pMnode, pObj, false), NULL, _OVER);
+  if (updateReq.control.ptr != NULL) {
+    const char *control = updateReq.control.ptr;
+    const char *operation = NULL;
+    if (strncmp(control, "move:", 5) == 0) operation = "move";
+    if (strncmp(control, "reassign:", 9) == 0) operation = "reassign";
+    if (strncmp(control, "absent:", 7) == 0) operation = "absent";
+    if (strncmp(control, "release:", 8) == 0) operation = "release";
+    if (strncmp(control, "report:", 7) == 0) operation = "report";
+    if (strncmp(control, "fail:", 5) == 0) operation = "fail";
+    if (operation != NULL) {
+      code = mndApplyXnodeExecutionChange(pMnode, pReq, pObj, &updateReq, operation);
+      goto _OVER;
+    }
+    if (updateReq.status.ptr == NULL) {
+      code = mndApplyXnodePlanChange(pMnode, pReq, pObj, &updateReq);
+      goto _OVER;
+    }
+  }
+  TAOS_CHECK_GOTO(mndCheckXnodeTaskAlter(pMnode, pReq, pObj, &updateReq), NULL, _OVER);
+  if (updateReq.xnodeId > 0 && updateReq.xnodeId != pObj->xnodeId) {
+    TAOS_CHECK_GOTO(mndCheckXnodeTarget(pMnode, updateReq.xnodeId), NULL, _OVER);
+  }
   taskBase = *pObj;
   if (updateReq.sink.type == XNODE_TASK_SINK_DATABASE) {
     TAOS_CHECK_GOTO(mndXnodeResolveTaskOwner(pMnode, pObj, &pOwner), NULL, _OVER);
@@ -2815,7 +5119,8 @@ static int32_t mndProcessUpdateXnodeTaskReq(SRpcMsg *pReq) {
     if (taskBase.acctId == 0) taskBase.acctId = pOwner->acctId;
   }
 
-  code = mndUpdateXnodeTask(pMnode, pReq, &taskBase, &updateReq);
+  code = mndUpdateXnodeTask(pMnode, pReq, &taskBase, &updateReq, version, NULL,
+                            pReq->xnodeTaskCheckVersion > 0 ? &checked : NULL);
   if (code == 0) code = TSDB_CODE_ACTION_IN_PROGRESS;
 
 _OVER:
@@ -2874,57 +5179,88 @@ static int32_t mndSetDropXnodeTaskInfoToTrans(SMnode *pMnode, STrans *pTrans, SX
 }
 
 static int32_t mndDropXnodeTask(SMnode *pMnode, SRpcMsg *pReq, SXnodeTaskObj *pTask) {
-  int32_t code = 0;
-  int32_t lino = 0;
-  SArray *pArray = NULL;
-
-  STrans *pTrans = mndTransCreate(pMnode, TRN_POLICY_RETRY, TRN_CONFLICT_NOTHING, pReq, "drop-xnode-task");
-  TSDB_CHECK_NULL(pTrans, code, lino, _OVER, terrno);
-
-  mndTransSetSerial(pTrans);
-  mDebug("trans:%d, to drop xnode:%d", pTrans->id, pTask->id);
-
-  code = mndSetDropXnodeTaskInfoToTrans(pMnode, pTrans, pTask, false);
-
-  TSDB_CHECK_CODE(code, lino, _OVER);
-
-  code = mndTransPrepare(pMnode, pTrans);
-
-_OVER:
-  if (pArray != NULL) {
-    for (int i = 0; i < pArray->size; i++) {
-      SXnodeJobObj *pJob = taosArrayGet(pArray, i);
-      if (pJob == NULL) continue;
-      mndReleaseXnodeJob(pMnode, pJob);
-    }
+  if (mndXnodeJobCount(pTask) != 0 || (pTask->executionVersion > 0 && pTask->xnodeId != 0)) {
+    return TSDB_CODE_MND_TRANS_CONFLICT;
   }
+  ETrnConflct conflict = mndXnodeIsRdbTask(pTask) ? TRN_CONFLICT_XNODE_RDB : TRN_CONFLICT_NOTHING;
+  STrans *pTrans = mndXnodeTransCreate(pMnode, TRN_POLICY_RETRY, conflict, pReq, "drop-xnode-task",
+                                       MND_OPER_DROP_XNODE_TASK);
+  if (pTrans == NULL) return terrno;
+  mndTransSetSerial(pTrans);
+  mInfo("trans:%d, finalizing deletion of xnode task:%d version:%" PRId64,
+        pTrans->id, pTask->id, pTask->executionVersion);
+  int32_t code = mndSetDropXnodeTaskInfoToTrans(pMnode, pTrans, pTask, false);
+  if (code == TSDB_CODE_SUCCESS) code = mndTransPrepare(pMnode, pTrans);
   mndTransDrop(pTrans);
   TAOS_RETURN(code);
 }
 
-int32_t mndXnodePersistDeletionStatus(SMnode *pMnode, const SXnodeTaskObj *pObj, const char *status,
-                                       const char *reason) {
+static int32_t mndCommitXnodeDeletion(SMnode *pMnode, const SXnodeTaskObj *pObj, const char *status,
+                                      const char *reason, int64_t version, bool forget) {
+  if (pObj->executionVersion == 0 ? version != 0 :
+      (pObj->executionVersion == INT64_MAX || version != pObj->executionVersion + 1)) {
+    return TSDB_CODE_MND_TRANS_CONFLICT;
+  }
   SXnodeTaskObj updated = *pObj;
+  updated.executionVersion = version;
+  if (forget) {
+    updated.xnodeId = 0;
+    memset(updated.xnodeInstanceId, 0, sizeof(updated.xnodeInstanceId));
+  }
   updated.status = (char *)status;
   updated.statusLen = strlen(status) + 1;
   updated.reason = (char *)reason;
   updated.reasonLen = strlen(reason) + 1;
   updated.desiredState = XNODE_TASK_DESIRED_STATE_STOPPED;
   updated.updateTime = TMAX(taosGetTimestampMs(), pObj->updateTime + 1);
-  STrans *pTrans = mndTransCreate(pMnode, TRN_POLICY_ROLLBACK, TRN_CONFLICT_NOTHING, NULL, "delete-xnode-task-state");
+  ETrnConflct conflict = mndXnodeIsRdbTask(pObj) ? TRN_CONFLICT_XNODE_RDB : TRN_CONFLICT_NOTHING;
+  STrans *pTrans = mndXnodeTransCreate(pMnode, TRN_POLICY_ROLLBACK, conflict, NULL, "delete-xnode-task-state",
+                                       MND_OPER_DROP_XNODE_TASK);
   if (pTrans == NULL) return terrno;
-  int32_t code = mndSetCreateXnodeTaskCommitLogs(pTrans, &updated);
+  int32_t code = mndDiscardXnodePrefix(pMnode, pTrans, pObj, &updated);
+  if (code == 0) code = mndSetCreateXnodeTaskCommitLogs(pTrans, &updated);
   if (code == TSDB_CODE_SUCCESS) code = mndTransPrepare(pMnode, pTrans);
   if (code == TSDB_CODE_SUCCESS) {
     taosRLockLatch((SRWLatch *)&pObj->lock);
-    bool committed = pObj->updateTime == updated.updateTime && pObj->desiredState == updated.desiredState &&
+    bool committed = pObj->executionVersion == version && pObj->updateTime == updated.updateTime &&
+                     pObj->desiredState == updated.desiredState &&
                      pObj->status != NULL && strcmp(pObj->status, status) == 0 && pObj->reason != NULL &&
                      strcmp(pObj->reason, reason) == 0;
     taosRUnLockLatch((SRWLatch *)&pObj->lock);
-    if (!committed) code = TSDB_CODE_MND_TRANS_UNKNOW_ERROR;
+    if (!committed || mndCheckXnodeTaskWrite(pMnode, pObj, false) != TSDB_CODE_SUCCESS) {
+      code = TSDB_CODE_MND_TRANS_UNKNOW_ERROR;
+    } else {
+      mInfo("trans:%d, xnode task:%d committed deletion state:%s, version:%" PRId64,
+            pTrans->id, pObj->id, status, version);
+    }
   }
   mndTransDrop(pTrans);
   return code;
+}
+
+int32_t mndXnodePersistDeletionStatus(SMnode *pMnode, const SXnodeTaskObj *pObj, const char *status,
+                                      const char *reason, int64_t version) {
+  if (!mndWriteContextActive()) {
+    mError("xnode deletion status transaction was attempted outside mnode-write");
+    return TSDB_CODE_INTERNAL_ERROR;
+  }
+  TAOS_CHECK_RETURN(mndCheckXnodeTaskWrite(pMnode, pObj, false));
+  if (pObj->executionVersion != 0) return TSDB_CODE_MND_XNODE_INVALID_MSG;
+  return mndCommitXnodeDeletion(pMnode, pObj, status, reason, version, false);
+}
+
+typedef struct {
+  SXnodeTaskObj     *task;
+  SXnodeTaskProposal proposal;
+} SXnodeTaskDropWrite;
+
+static int32_t mndWriteXnodeTaskDrop(SMnode *pMnode, void *arg) {
+  SXnodeTaskDropWrite *write = arg;
+  TAOS_CHECK_RETURN(mndCheckXnodeTaskWrite(pMnode, write->task, false));
+  TAOS_CHECK_RETURN(mndCheckXnodeTaskProposal(pMnode, write->task, &write->proposal));
+  if (write->proposal.action == XNODE_KEEP) return TSDB_CODE_SUCCESS;
+  return mndCommitXnodeDeletion(pMnode, write->task, "deleting", "", write->proposal.next,
+                                 write->proposal.action == XNODE_FORGET);
 }
 
 static int32_t mndProcessDropXnodeTaskReq(SRpcMsg *pReq) {
@@ -2932,8 +5268,7 @@ static int32_t mndProcessDropXnodeTaskReq(SRpcMsg *pReq) {
   int32_t            code = -1;
   SXnodeTaskObj     *pObj = NULL;
   SMDropXnodeTaskReq dropReq = {0};
-  SJson             *pJson = NULL;
-  char              *pDropBody = NULL;
+  SXnodeTaskDropWrite write = {0};
 
   code = mndValidateXnodePermissions(pMnode, pReq, MND_OPER_DROP_XNODE_TASK);
   if (code != TSDB_CODE_SUCCESS) {
@@ -2963,42 +5298,15 @@ static int32_t mndProcessDropXnodeTaskReq(SRpcMsg *pReq) {
     goto _OVER;
   }
 
-  char xnodeUrl[TSDB_XNODE_URL_LEN + 1] = {0};
-  snprintf(xnodeUrl, TSDB_XNODE_URL_LEN + 1, "%s/task/drop/%d", XNODED_PIPE_SOCKET_URL, pObj->id);
-
-  if (pObj->type != XNODE_TASK_TYPE_REPLICA) {
-    // Normal tasks only own local jobs, so DROP stays synchronous: the task is
-    // gone from SHOW XNODE TASKS once the statement returns. xnoded stops the
-    // jobs in the background on a best-effort basis. Only replica tasks need
-    // the persisted deleting/delete_failed states, for remote source cleanup.
-    pJson = mndSendReqRetJson(xnodeUrl, HTTP_TYPE_DELETE, defaultTimeout, NULL, 0);
-    code = mndDropXnodeTask(pMnode, pReq, pObj);
-    if (code == 0) {
-      code = TSDB_CODE_ACTION_IN_PROGRESS;
-    }
-    goto _OVER;
-  }
-
-  TAOS_CHECK_GOTO(mndXnodeBuildHttpTaskBody(pObj, &pDropBody), NULL, _OVER);
-  TAOS_CHECK_GOTO(mndXnodePersistDeletionStatus(pMnode, pObj, "deleting", ""), NULL, _OVER);
-  pJson = mndSendReqRetJson(xnodeUrl, HTTP_TYPE_POST, defaultTimeout, pDropBody, strlen(pDropBody));
-  TAOS_CHECK_GOTO(mndCheckXnodedResponse(pReq, pJson), NULL, _OVER);
-  cJSON *cleanup = (cJSON *)tjsonGetObjectItem(pJson, "cleanup_required");
-  if (!cJSON_IsTrue(cleanup)) {
-    code = TSDB_CODE_MND_XNODE_HTTP_CODE_ERROR;
-    goto _OVER;
-  }
-  code = TSDB_CODE_SUCCESS;
+  write.task = pObj;
+  TAOS_CHECK_GOTO(mndProposeXnodeTask(pMnode, pObj, "drop", &write.proposal), NULL, _OVER);
+  TAOS_CHECK_GOTO(mndRunXnodeWrite(pMnode, mndWriteXnodeTaskDrop, &write), NULL, _OVER);
 
 _OVER:
   // Delivery failures leave the committed deleting intent for controller reconciliation.
   if (code != 0 && code != TSDB_CODE_ACTION_IN_PROGRESS) {
     mError("xnode task:%d, failed to drop since %s", dropReq.id, tstrerror(code));
   }
-  if (pJson != NULL) {
-    tjsonDelete(pJson);
-  }
-  taosMemoryFree(pDropBody);
   mndReleaseXnodeTask(pMnode, pObj);
   tFreeSMDropXnodeTaskReq(&dropReq);
   TAOS_RETURN(code);
@@ -3295,7 +5603,7 @@ int32_t mndXnodeResolveShowMode(int32_t protection, int8_t requestMode, int8_t *
     // With protection disabled, even an explicit WITH ENCRYPTED request is
     // intentionally downgraded to plaintext and reported as success.
     *effectiveMode = XNODE_SHOW_OUTPUT_PLAINTEXT;
-#ifdef WINDOWS
+#if defined(WINDOWS) && !defined(TD_ENTERPRISE)
   } else {
     return TSDB_CODE_NOT_SUPPORTED_IN_WINDOWS;
 #else
@@ -3400,7 +5708,14 @@ static int32_t mndXnodeSkipJsonLiteral(const char *input, int32_t len, int32_t *
   return TSDB_CODE_SUCCESS;
 }
 
-static int32_t mndXnodeSkipJsonValue(const char *input, int32_t len, int32_t *pos, int32_t depth) {
+typedef struct SXnodeJsonField {
+  const char             *name;
+  struct SXnodeJsonField *members;
+  SXnodeJsonSpan          span;
+} SXnodeJsonField;
+
+static int32_t mndXnodeScanJsonValue(const char *input, int32_t len, int32_t *pos, int32_t depth,
+                                     SXnodeJsonField *fields) {
   if (depth > XNODE_SHOW_JSON_MAX_DEPTH) return mndXnodeProtectionError();
   if (*pos >= len) return mndXnodeProtectionError();
   if (input[*pos] == '"') return mndXnodeSkipJsonString(input, len, pos);
@@ -3419,17 +5734,39 @@ static int32_t mndXnodeSkipJsonValue(const char *input, int32_t len, int32_t *po
         if (input[(*pos)++] != ',') return mndXnodeProtectionError();
         mndXnodeSkipJsonWhitespace(input, len, pos);
       }
+      SXnodeJsonField *field = NULL;
       if (open == '{') {
+        int32_t keyStart = *pos;
         if (mndXnodeSkipJsonString(input, len, pos) != TSDB_CODE_SUCCESS) return mndXnodeProtectionError();
+        if (fields != NULL) {
+          cJSON *key = cJSON_ParseWithLength(input + keyStart, *pos - keyStart);
+          if (key == NULL) return mndXnodeProtectionError();
+          for (SXnodeJsonField *entry = fields; entry->name != NULL; ++entry) {
+            if (strcmp(key->valuestring, entry->name) == 0) {
+              field = entry;
+              break;
+            }
+          }
+          cJSON_Delete(key);
+          if (field != NULL && field->span.present) return mndXnodeProtectionError();
+        }
         mndXnodeSkipJsonWhitespace(input, len, pos);
         if (*pos >= len || input[(*pos)++] != ':') return mndXnodeProtectionError();
         mndXnodeSkipJsonWhitespace(input, len, pos);
       }
-      if (mndXnodeSkipJsonValue(input, len, pos, depth + 1) != TSDB_CODE_SUCCESS) return mndXnodeProtectionError();
+      int32_t start = *pos;
+      if (mndXnodeScanJsonValue(input, len, pos, depth + 1, field != NULL ? field->members : NULL) != 0) {
+        return mndXnodeProtectionError();
+      }
+      if (field != NULL) field->span = (SXnodeJsonSpan){.start = start, .end = *pos, .present = true};
       first = false;
     }
   }
   return mndXnodeSkipJsonLiteral(input, len, pos);
+}
+
+static int32_t mndXnodeSkipJsonValue(const char *input, int32_t len, int32_t *pos, int32_t depth) {
+  return mndXnodeScanJsonValue(input, len, pos, depth, NULL);
 }
 
 static int32_t mndXnodeFindJobConfigSpans(const char *config, int32_t configLen, SXnodeJsonSpan *from,
@@ -3566,7 +5903,7 @@ static int32_t mndXnodeJsonQuote(const char *value, int32_t valueLen, char **quo
 
 static int32_t mndXnodeEncryptDsnForShow(SShowObj *pShow, const char *dsn, int32_t dsnLen, uint32_t maxPlainLen,
                                          char **encoded, int32_t *encodedLen) {
-#ifdef WINDOWS
+#if defined(WINDOWS) && !defined(TD_ENTERPRISE)
   (void)pShow;
   (void)dsn;
   (void)dsnLen;
@@ -3612,7 +5949,7 @@ static int32_t mndXnodeEncryptDsnForShow(SShowObj *pShow, const char *dsn, int32
 // failure is fail-closed: the originals are left untouched and the caller
 // must abort the request without sending it.
 int32_t mndXnodeProtectHttpTaskDsns(char **fromDsn, char **toDsn) {
-#ifdef WINDOWS
+#if defined(WINDOWS) && !defined(TD_ENTERPRISE)
   if (tsXnodeDsnProtection != 0) return mndXnodeProtectionError();
   return TSDB_CODE_SUCCESS;
 #else
@@ -3820,7 +6157,7 @@ _err_logged:
 
 void mndXnodeCleanupShowProtection(SShowObj *pShow) {
   if (pShow == NULL || pShow->pXnodeBatch == NULL) return;
-#ifndef WINDOWS
+#if !defined(WINDOWS) || defined(TD_ENTERPRISE)
   (void)envelopeBatchAbort((SEnvelopeBatch **)&pShow->pXnodeBatch);
 #else
   pShow->pXnodeBatch = NULL;
@@ -3830,7 +6167,7 @@ void mndXnodeCleanupShowProtection(SShowObj *pShow) {
 int32_t mndXnodeFinishShowProtection(SShowObj *pShow) {
   if (pShow == NULL) return mndXnodeProtectionError();
   if (pShow->pXnodeBatch == NULL) return TSDB_CODE_SUCCESS;
-#ifndef WINDOWS
+#if !defined(WINDOWS) || defined(TD_ENTERPRISE)
   return envelopeBatchFinish((SEnvelopeBatch **)&pShow->pXnodeBatch) == ENVELOPE_CRYPTO_SUCCESS
              ? TSDB_CODE_SUCCESS
              : mndXnodeProtectionError();
@@ -5227,6 +7564,52 @@ static int32_t mndXnodeMergeUpdateJobSixStar(const SXnodeJobObj *pOld, const SMU
   return code;
 }
 
+// Parse the bare `id = N` value pushed into filterTb. Only a complete, positive int32 is
+// accepted; anything else falls back to the linear scan.
+static bool mndXnodeParseTaskIdFilter(const char *value, int32_t *pId) {
+  if (value == NULL || value[0] == '\0') return false;
+
+  char     *end = NULL;
+  int64_t v = taosStr2Int64(value, &end, 10);
+  if (end == value || *end != '\0' || v <= 0 || v > INT32_MAX) return false;
+
+  *pId = (int32_t)v;
+  return true;
+}
+
+// Stamp each SHOW page at the source. A local revision and a count can be
+// identical on two leaders whose Job assignments differ.
+static bool mndXnodeViewCurrent(SMnode *node, int64_t term) {
+  return term >= 0 && mndIsLeader(node) && term == mndGetTerm(node);
+}
+
+static int32_t mndXnodeShowExecution(SSDataBlock *block, int32_t row, int32_t col,
+                                     bool stale, const char *status, const char *reason) {
+  if (stale && status != NULL) {
+    if (strcasecmp(status, "running") == 0 || strcasecmp(status, "tick") == 0) {
+      status = "-";
+      reason = "xnoded unavailable; execution unconfirmed";
+    } else if ((reason == NULL || reason[0] == '\0') &&
+               (strcmp(status, "-") == 0 || strcmp(status, "queued") == 0 ||
+                strcmp(status, "stopping") == 0 || strcmp(status, "deleting") == 0)) {
+      reason = "xnoded unavailable; execution unconfirmed";
+    }
+  }
+
+  const char *values[] = {status, reason};
+  char buf[VARSTR_HEADER_SIZE + TSDB_XNODE_TASK_REASON_LEN];
+  for (int32_t idx = 0; idx < 2; ++idx) {
+    SColumnInfoData *column = taosArrayGet(block->pDataBlock, col + idx);
+    if (values[idx] == NULL) {
+      colDataSetNULL(column, row);
+    } else {
+      STR_WITH_MAXSIZE_TO_VARSTR(buf, values[idx], column->info.bytes);
+      TAOS_CHECK_RETURN(colDataSetVal(column, row, buf, false));
+    }
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
 static int32_t mndRetrieveXnodeTasks(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBlock, int32_t rows) {
   SMnode        *pMnode = pReq->info.node;
   SSdb          *pSdb = pMnode->pSdb;
@@ -5236,13 +7619,47 @@ static int32_t mndRetrieveXnodeTasks(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock
   char           buf[VARSTR_HEADER_SIZE + TSDB_XNODE_TASK_SOURCE_LEN];
   int32_t        code = 0;
   SUserObj      *pOperUser = NULL;
+  int32_t        pointId = 0;
+  bool           pointLookup = mndXnodeParseTaskIdFilter(pShow->filterTb, &pointId);
+  if (!pointLookup && pShow->xnodeRetrieveFilterType == XNODE_RETRIEVE_FILTER_ID_EQ &&
+      pShow->xnodeRetrieveFilterValue > 0 && pShow->xnodeRetrieveFilterValue <= INT32_MAX) {
+    // SHOW XNODE TASKS already pushes the id equality into the show object.
+    pointId = (int32_t)pShow->xnodeRetrieveFilterValue;
+    pointLookup = true;
+  }
+  bool           pointFetched = false;
   mDebug("show.type:%d, %s:%d: retrieve xnode tasks with rows: %d", pShow->type, __FILE__, __LINE__, rows);
 
+  int64_t term = mndGetTerm(pMnode);
+  if (!mndXnodeViewCurrent(pMnode, term)) return TSDB_CODE_SYN_NOT_LEADER;
+  bool control = pShow->xnodeControlColumns != NULL;
+  if (control && !mndXnodeTaskControllerRequest(pMnode, pReq)) return TSDB_CODE_MND_NO_RIGHTS;
   TAOS_CHECK_GOTO(mndAcquireUser(pMnode, pReq->info.conn.user, &pOperUser), NULL, _end);
+  bool stale = !control && !xnodeMgmtConfirmationFresh(pMnode->clusterId, term, taosGetMonotonicMs());
 
   while (numOfRows < rows) {
-    pShow->pIter = sdbFetch(pSdb, SDB_XNODE_TASK, pShow->pIter, (void **)&pObj);
-    if (pShow->pIter == NULL) break;
+    if (pointLookup) {
+      if (pointFetched || pShow->pointConsumed) break;
+      pointFetched = true;
+      pObj = sdbAcquire(pSdb, SDB_XNODE_TASK, &pointId);
+      if (pObj == NULL) {
+        // Missing task means an empty result, not an error (design 5.12.2).
+        terrno = 0;
+        pShow->pointConsumed = true;
+        break;
+      }
+      pShow->pointConsumed = true;
+    } else {
+      pShow->pIter = sdbFetch(pSdb, SDB_XNODE_TASK, pShow->pIter, (void **)&pObj);
+      if (pShow->pIter == NULL) break;
+    }
+
+    // Apply the task_id filter before the per-row permission probe. A row that matches the
+    // filter still runs the unchanged permission check below.
+    if (!mndXnodeShowFilterMatches(pShow->xnodeRetrieveFilterType, pShow->xnodeRetrieveFilterValue, pObj->id, 0)) {
+      sdbRelease(pSdb, pObj);
+      continue;
+    }
 
     if (!pOperUser->superUser) {
       bool isOwner = pObj->ownerId != 0 && pObj->ownerId == pOperUser->uid;
@@ -5262,11 +7679,8 @@ static int32_t mndRetrieveXnodeTasks(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock
       }
     }
 
-    if (!mndXnodeShowFilterMatches(pShow->xnodeRetrieveFilterType, pShow->xnodeRetrieveFilterValue, pObj->id, 0)) {
-      sdbRelease(pSdb, pObj);
-      continue;
-    }
-
+    // The version and its payload must describe the same row update.
+    taosRLockLatch(&pObj->lock);
     cols = 0;
     // id
     SColumnInfoData *pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
@@ -5282,7 +7696,9 @@ static int32_t mndRetrieveXnodeTasks(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock
 
     // from
     pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
-    if (pObj->sourceDsnLen > 0 && pObj->sourceDsn != NULL) {
+    if (!mndShowColRequested(pShow, MND_XNODE_TASKS_FROM_COL_IDX)) {
+      colDataSetNULL(pColInfo, numOfRows);
+    } else if (pObj->sourceDsnLen > 0 && pObj->sourceDsn != NULL) {
       if (pShow->xnodeOutputMode == XNODE_SHOW_OUTPUT_PLAINTEXT) {
         // PLAINTEXT keeps the zero-allocation stack path. buf holds at most the
         // stored DSN limit; the show schema is wider (2x) to fit protected output.
@@ -5300,7 +7716,9 @@ static int32_t mndRetrieveXnodeTasks(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock
 
     // to
     pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
-    if (pObj->sinkDsnLen > 0 && pObj->sinkDsn != NULL) {
+    if (!mndShowColRequested(pShow, MND_XNODE_TASKS_TO_COL_IDX)) {
+      colDataSetNULL(pColInfo, numOfRows);
+    } else if (pObj->sinkDsnLen > 0 && pObj->sinkDsn != NULL) {
       if (pShow->xnodeOutputMode == XNODE_SHOW_OUTPUT_PLAINTEXT) {
         buf[0] = 0;
         STR_WITH_MAXSIZE_TO_VARSTR(buf, pObj->sinkDsn, VARSTR_HEADER_SIZE + TSDB_XNODE_TASK_SINK_LEN);
@@ -5315,12 +7733,13 @@ static int32_t mndRetrieveXnodeTasks(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock
     }
 
     // parser
-    if (pObj->parserLen > 0 && pObj->parser != NULL) {
-      pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
+    pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
+    if (!mndShowColRequested(pShow, MND_XNODE_TASKS_PARSER_COL_IDX)) {
+      colDataSetNULL(pColInfo, numOfRows);
+    } else if (pObj->parserLen > 0 && pObj->parser != NULL) {
       code = mndSetXnodeBlobColumn(pColInfo, numOfRows, pObj->parser, pObj->parserLen);
       if (code != 0) goto _end;
     } else {
-      pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
       colDataSetNULL(pColInfo, numOfRows);
     }
 
@@ -5344,29 +7763,13 @@ static int32_t mndRetrieveXnodeTasks(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock
       colDataSetNULL(pColInfo, numOfRows);
     }
 
-    // status
-    if (pObj->statusLen > 0) {
-      buf[0] = 0;
-      STR_WITH_MAXSIZE_TO_VARSTR(buf, pObj->status, pShow->pMeta->pSchemas[cols].bytes);
-      pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
-      code = colDataSetVal(pColInfo, numOfRows, (const char *)buf, false);
-      if (code != 0) goto _end;
-    } else {
-      pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
-      colDataSetNULL(pColInfo, numOfRows);
-    }
-
-    // reason
-    if (pObj->reasonLen > 0) {
-      buf[0] = 0;
-      STR_WITH_MAXSIZE_TO_VARSTR(buf, pObj->reason, pShow->pMeta->pSchemas[cols].bytes);
-      pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
-      code = colDataSetVal(pColInfo, numOfRows, (const char *)buf, false);
-      if (code != 0) goto _end;
-    } else {
-      pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
-      colDataSetNULL(pColInfo, numOfRows);
-    }
+    const char *visible = pObj->status;
+    if (!control && visible != NULL && strcmp(visible, "failing") == 0) visible = "stopping";
+    if (!control && visible != NULL && strcmp(visible, "stopping") == 0 &&
+        pObj->desiredState == XNODE_TASK_DESIRED_STATE_RUNNING && pObj->planSize == XNODE_PLAN_UNSET) visible = "queued";
+    code = mndXnodeShowExecution(pBlock, numOfRows, cols, stale, visible, pObj->reason);
+    if (code != 0) goto _end;
+    cols += 2;
 
     // create_by
     if (pObj->createdByLen > 0) {
@@ -5416,12 +7819,33 @@ static int32_t mndRetrieveXnodeTasks(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock
     code = colDataSetVal(pColInfo, numOfRows, (const char *)buf, false);
     if (code != 0) goto _end;
 
+    if (control) {
+      pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
+      code = colDataSetVal(pColInfo, numOfRows, (const char *)&pObj->executionVersion, false);
+      if (code != 0) goto _end;
+      pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
+      code = colDataSetVal(pColInfo, numOfRows, (const char *)&pObj->planSize, false);
+      if (code != 0) goto _end;
+      int64_t revision = mndXnodeViewRevision(pObj);
+      pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
+      code = colDataSetVal(pColInfo, numOfRows, (const char *)&revision, false);
+      if (code != 0) goto _end;
+      pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
+      code = colDataSetVal(pColInfo, numOfRows, (const char *)&term, false);
+      if (code != 0) goto _end;
+      pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
+      code = mndXnodeInstanceColumn(pColInfo, numOfRows, pObj->xnodeInstanceId);
+      if (code != 0) goto _end;
+    }
+    taosRUnLockLatch(&pObj->lock);
     numOfRows++;
     sdbRelease(pSdb, pObj);
+    if (pointLookup) break;  // a single pushed-down id yields at most one row
   }
 
 _end:
   if (code != 0) {
+    if (pObj != NULL) taosRUnLockLatch(&pObj->lock);
     sdbRelease(pSdb, pObj);
     mError("failed to retrieve xnode tasks, code:%s", tstrerror(code));
   }
@@ -5434,6 +7858,8 @@ _end:
     return code;
   }
 
+  if (code != 0) return code;
+  if (!mndXnodeViewCurrent(pMnode, term)) return TSDB_CODE_SYN_NOT_LEADER;
   pShow->numOfRows += numOfRows;
   return numOfRows;
 }
@@ -5479,32 +7905,31 @@ _exit:
   TAOS_RETURN(code);
 }
 
-static int32_t mndAcquireXnodeJobsAll(SMnode *pMnode, SArray **ppArray) {
-  int32_t code = 0;
-  SSdb   *pSdb = pMnode->pSdb;
+// Only immutable selection values may outlive the row lock. SDB can update
+// an acquired Job in place, including replacing strings and the execution owner.
+typedef struct {
+  int32_t id;
+  int32_t taskId;
+  int32_t xnodeId;
+  int32_t via;
+  int64_t createTime;
+  int64_t executionVersion;
+} SXnodeJobSelection;
 
-  *ppArray = taosArrayInit(64, sizeof(SXnodeJobObj));
-  if (ppArray == NULL) {
-    code = terrno;
-    goto _exit;
-  }
+static SXnodeJobSelection mndJobSelectionLocked(const SXnodeJobObj *job) {
+  return (SXnodeJobSelection){.id = job->id,
+                              .taskId = job->taskId,
+                              .xnodeId = job->xnodeId,
+                              .via = job->via,
+                              .createTime = job->createTime,
+                              .executionVersion = job->executionVersion};
+}
 
-  int32_t idx = 0;
-  void   *pIter = NULL;
-  while (1) {
-    SXnodeJobObj *pJob = NULL;
-    pIter = sdbFetch(pSdb, SDB_XNODE_JOB, pIter, (void **)&pJob);
-    if (pIter == NULL) break;
-    if (NULL == taosArrayInsert(*ppArray, idx++, pJob)) {
-      code = terrno;
-      goto _exit;
-    }
-    sdbRelease(pSdb, pJob);
-  }
-  sdbCancelFetch(pSdb, pIter);
-
-_exit:
-  TAOS_RETURN(code);
+static SXnodeJobSelection mndJobSelection(SXnodeJobObj *job) {
+  taosRLockLatch(&job->lock);
+  SXnodeJobSelection selected = mndJobSelectionLocked(job);
+  taosRUnLockLatch(&job->lock);
+  return selected;
 }
 
 static void mndFreeXnodeJob(SXnodeJobObj *pObj) {
@@ -5537,7 +7962,12 @@ SSdbRaw *mndXnodeJobActionEncode(SXnodeJobObj *pObj) {
   int32_t rawDataLen = sizeof(SXnodeJobObj) + TSDB_XNODE_RESERVE_SIZE + pObj->configLen + pObj->reasonLen +
                        pObj->statusLen + sizeof(int8_t);
 
-  SSdbRaw *pRaw = sdbAllocRaw(SDB_XNODE_JOB, TSDB_XNODE_VER_NUMBER, rawDataLen);
+  int8_t sver = pObj->executionVersion == 0 ? TSDB_XNODE_VER_NUMBER : TSDB_XNODE_EXEC_VER;
+  if (sver == TSDB_XNODE_EXEC_VER && !mndXnodeValidExecution(pObj->executionVersion, pObj->desiredState)) {
+    terrno = TSDB_CODE_SDB_INVALID_DATA_CONTENT;
+    return NULL;
+  }
+  SSdbRaw *pRaw = sdbAllocRaw(SDB_XNODE_JOB, sver, rawDataLen);
   if (pRaw == NULL) goto _OVER;
 
   int32_t dataPos = 0;
@@ -5554,8 +7984,13 @@ SSdbRaw *mndXnodeJobActionEncode(SXnodeJobObj *pObj) {
   SDB_SET_INT64(pRaw, dataPos, pObj->createTime, _OVER)
   SDB_SET_INT64(pRaw, dataPos, pObj->updateTime, _OVER)
 
-  SDB_SET_RESERVE(pRaw, dataPos, TSDB_XNODE_RESERVE_SIZE, _OVER)
+  char reserved[TSDB_XNODE_RESERVE_SIZE] = {0};
+  if (sver == TSDB_XNODE_EXEC_VER) memcpy(reserved, pObj->xnodeInstanceId, TSDB_XNODE_INSTANCE_BYTES);
+  SDB_SET_BINARY(pRaw, dataPos, reserved, sizeof(reserved), _OVER)
   SDB_SET_INT8(pRaw, dataPos, pObj->desiredState, _OVER)
+  if (sver == TSDB_XNODE_EXEC_VER) {
+    SDB_SET_INT64(pRaw, dataPos, pObj->executionVersion, _OVER)
+  }
   SDB_SET_DATALEN(pRaw, dataPos, _OVER)
 
   terrno = 0;
@@ -5572,7 +8007,7 @@ _OVER:
 }
 
 SSdbRow *mndXnodeJobActionDecode(SSdbRaw *pRaw) {
-  mInfo("xnode, start to decode from raw:%p", pRaw);
+  mDebug("xnode, start to decode from raw:%p", pRaw);
   int32_t code = 0;
   int32_t lino = 0;
   terrno = TSDB_CODE_OUT_OF_MEMORY;
@@ -5587,7 +8022,7 @@ SSdbRow *mndXnodeJobActionDecode(SSdbRaw *pRaw) {
   int8_t sver = 0;
   if (sdbGetRawSoftVer(pRaw, &sver) != 0) goto _OVER;
 
-  if (sver != TSDB_XNODE_VER_NUMBER) {
+  if (sver != TSDB_XNODE_VER_NUMBER && sver != TSDB_XNODE_EXEC_VER) {
     terrno = TSDB_CODE_SDB_INVALID_DATA_VER;
     goto _OVER;
   }
@@ -5628,13 +8063,22 @@ SSdbRow *mndXnodeJobActionDecode(SSdbRaw *pRaw) {
   SDB_GET_INT64(pRaw, dataPos, &pObj->createTime, _OVER)
   SDB_GET_INT64(pRaw, dataPos, &pObj->updateTime, _OVER)
 
-  SDB_GET_RESERVE(pRaw, dataPos, TSDB_XNODE_RESERVE_SIZE, _OVER)
+  char reserved[TSDB_XNODE_RESERVE_SIZE] = {0};
+  SDB_GET_BINARY(pRaw, dataPos, reserved, sizeof(reserved), _OVER)
+  if (sver == TSDB_XNODE_EXEC_VER) memcpy(pObj->xnodeInstanceId, reserved, TSDB_XNODE_INSTANCE_BYTES);
+  if (sver == TSDB_XNODE_VER_NUMBER) mndXnodeNormalizeLegacyStatus(&pObj->status, &pObj->statusLen);
   if (dataPos + sizeof(int8_t) <= pRaw->dataLen) {
     SDB_GET_INT8(pRaw, dataPos, &pObj->desiredState, _OVER)
   } else {
     pObj->desiredState = mndXnodeDesiredStateFromStatus(pObj->status);
   }
-  if (pObj->desiredState == XNODE_TASK_DESIRED_STATE_UNKNOWN) {
+  if (sver == TSDB_XNODE_EXEC_VER) {
+    SDB_GET_INT64(pRaw, dataPos, &pObj->executionVersion, _OVER)
+    if (dataPos != pRaw->dataLen || !mndXnodeValidExecution(pObj->executionVersion, pObj->desiredState)) {
+      terrno = TSDB_CODE_SDB_INVALID_DATA_CONTENT;
+      goto _OVER;
+    }
+  } else if (pObj->desiredState == XNODE_TASK_DESIRED_STATE_UNKNOWN) {
     pObj->desiredState = mndXnodeDesiredStateFromStatus(pObj->status);
   }
 
@@ -5658,7 +8102,12 @@ _OVER:
 }
 
 int32_t mndXnodeJobActionInsert(SSdb *pSdb, SXnodeJobObj *pObj) {
-  mInfo("xnode tid:%d, jid:%d, perform insert action, row:%p", pObj->taskId, pObj->id, pObj);
+  mndObserveXnodeJobId(pSdb->pMnode, pObj->id);
+  if (pSdb != NULL && pObj->executionVersion > 0) {
+    atomic_store_8(&pSdb->pMnode->xnodeExecFormatSeen, 1);
+  }
+  mndObserveXnodeJobChange(pSdb, pObj->taskId, 1);
+  mDebug("xnode tid:%d, jid:%d, perform insert action, row:%p", pObj->taskId, pObj->id, pObj);
   return 0;
 }
 
@@ -5672,9 +8121,19 @@ int32_t mndXnodeJobActionUpdate(SSdb *pSdb, SXnodeJobObj *pOld, SXnodeJobObj *pN
   mDebug("xnode tid:%d, jid:%d, perform update action, old row:%p new row:%p", pOld->taskId, pOld->id, pOld, pNew);
 
   taosWLockLatch(&pOld->lock);
+  if (pOld->executionVersion <= 0 || pOld->executionVersion != pNew->executionVersion ||
+      pOld->xnodeId != pNew->xnodeId || pOld->via != pNew->via || pOld->desiredState != pNew->desiredState ||
+      !mndXnodeLiveObservation(pOld->status) || !mndXnodeLiveObservation(pNew->status)) {
+    mndInvalidateXnodeDrain(pSdb);
+  }
   pOld->via = pNew->via;
   pOld->xnodeId = pNew->xnodeId;
   pOld->desiredState = pNew->desiredState;
+  pOld->executionVersion = pNew->executionVersion;
+  memcpy(pOld->xnodeInstanceId, pNew->xnodeInstanceId, TSDB_XNODE_INSTANCE_BYTES);
+  if (pSdb != NULL && pNew->executionVersion > 0) {
+    atomic_store_8(&pSdb->pMnode->xnodeExecFormatSeen, 1);
+  }
   swapFields(&pNew->statusLen, &pNew->status, &pOld->statusLen, &pOld->status);
   swapFields(&pNew->configLen, &pNew->config, &pOld->configLen, &pOld->config);
   swapFields(&pNew->reasonLen, &pNew->reason, &pOld->reasonLen, &pOld->reason);
@@ -5682,6 +8141,7 @@ int32_t mndXnodeJobActionUpdate(SSdb *pSdb, SXnodeJobObj *pOld, SXnodeJobObj *pN
     pOld->updateTime = pNew->updateTime;
   }
   taosWUnLockLatch(&pOld->lock);
+  if (pSdb != NULL) mndObserveXnodeJobChange(pSdb, pOld->taskId, 0);
   return 0;
 }
 
@@ -5881,12 +8341,89 @@ static int32_t mndSetCreateXnodeJobCommitLogs(STrans *pTrans, SXnodeJobObj *pObj
   TAOS_RETURN(code);
 }
 
-static int32_t mndCreateXnodeJob(SMnode *pMnode, SRpcMsg *pReq, SMCreateXnodeJobReq *pCreate) {
+// An active V2 owner can be missing only after a FORCE drop. The operator
+// guarantees permanent isolation of that node, not of its separate Agent.
+// No pending change, RPC failure or non-ready SDB row proves this.
+static int32_t mndCheckXnodeAbsent(SMnode *node, int32_t id) {
+  TAOS_CHECK_RETURN(mndCheckXnodeTargetPending(node, 0, false));
+  SSdb *sdb = node->pSdb;
+  if (id <= 0 || id > sdb->maxId[SDB_XNODE]) return TSDB_CODE_MND_TRANS_CONFLICT;
+  SXnodeObj *owner = sdbAcquireNotReadyObj(sdb, SDB_XNODE, &id);
+  if (owner != NULL) {
+    mndReleaseXnode(node, owner);
+    return TSDB_CODE_MND_TRANS_CONFLICT;
+  }
+  if (terrno != TSDB_CODE_SDB_OBJ_NOT_THERE) return terrno != 0 ? terrno : TSDB_CODE_MND_TRANS_CONFLICT;
+  terrno = 0;
+  return TSDB_CODE_SUCCESS;
+}
+
+typedef struct {
+  int32_t planSize;
+  char    instanceId[TSDB_XNODE_INSTANCE_BYTES];
+} SXnodeAppend;
+
+// The controller signs the expected prefix. Reconstruct it from committed
+// membership, never from request order, cached plan progress or max Job ID.
+static int32_t mndCheckXnodeAppend(SMnode *node, SRpcMsg *req, SXnodeTaskObj *task,
+                                   const SMCreateXnodeJobReq *job, SXnodeAppend *append) {
+  if (job->control.ptr == NULL) {
+    TAOS_CHECK_RETURN(mndCheckXnodeStateOptions(req, job->status.ptr, job->reason.ptr, true));
+    if (task->executionVersion != 0 || mndXnodeTaskDeleting(task)) return TSDB_CODE_MND_XNODE_INVALID_MSG;
+    return job->xnodeId > 0 ? mndCheckXnodeTarget(node, job->xnodeId) : TSDB_CODE_SUCCESS;
+  }
+  if (job->status.ptr != NULL || job->reason.ptr != NULL || job->desiredState.ptr != NULL ||
+      job->config.len <= 0 || job->config.len > TSDB_XNODE_TASK_JOB_CONFIG_MAX_LEN ||
+      job->config.len != (int32_t)strlen(job->config.ptr) || job->xnodeId <= 0 ||
+      job->via != task->via || !mndXnodeTaskControllerRequest(node, req)) {
+    return TSDB_CODE_MND_XNODE_INVALID_MSG;
+  }
+  const char *received = job->control.ptr;
+  int32_t n = 0;
+  while (*received >= '0' && *received <= '9') {
+    int32_t digit = *received++ - '0';
+    if (n > (INT32_MAX - digit) / 10) return TSDB_CODE_MND_XNODE_INVALID_MSG;
+    n = n * 10 + digit;
+  }
+  if (n == 0 || *received++ != ':') return TSDB_CODE_MND_XNODE_INVALID_MSG;
+  SXnodeBinding binding = {0};
+  TAOS_CHECK_RETURN(mndParseXnodeBinding(received, &binding));
+  int32_t k = mndXnodeJobCount(task);
+  if (task->executionVersion <= 0 || task->desiredState != XNODE_TASK_DESIRED_STATE_RUNNING ||
+      mndXnodeTaskDeleting(task) || task->xnodeId != 0 || k < 0 || k >= n ||
+      task->planSize != (k == 0 ? XNODE_PLAN_UNSET : n)) {
+    return TSDB_CODE_MND_TRANS_CONFLICT;
+  }
+  int64_t term = mndGetTerm(node);
+  int32_t cap = 192 + job->config.len;
+  char *message = taosMemoryMalloc(cap);
+  if (message == NULL) return terrno;
+  int32_t len = snprintf(message, cap, "xnode:job:append:%" PRId64 ":%d:%" PRId64 ":%d:%d:%d:%d:1:%s%s",
+                         term, task->id, task->executionVersion, n, k, job->xnodeId, job->via, job->config.ptr,
+                         binding.suffix);
+  int32_t code = len <= 0 || len >= cap ? TSDB_CODE_MND_XNODE_INVALID_MSG :
+                 mndVerifyXnodeDecision(node, term, message, len, binding.proof);
+  taosMemoryFree(message);
+  if (code != 0) return code;
+  TAOS_CHECK_RETURN(mndCheckXnodeTarget(node, job->xnodeId));
+  append->planSize = n;
+  memcpy(append->instanceId, binding.bytes, TSDB_XNODE_INSTANCE_BYTES);
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t mndCreateXnodeJob(SMnode *pMnode, SRpcMsg *pReq, SMCreateXnodeJobReq *pCreate,
+                                 const SXnodeTaskObj *task, const SXnodeAppend *append) {
   int32_t code = -1;
   STrans *pTrans = NULL;
 
   SXnodeJobObj jobObj = {0};
-  jobObj.desiredState = XNODE_TASK_DESIRED_STATE_STOPPED;
+  int32_t planSize = append->planSize;
+  memcpy(jobObj.xnodeInstanceId, append->instanceId, TSDB_XNODE_INSTANCE_BYTES);
+  // The first Job in a plan belongs to the Task lifecycle that authorized
+  // the plan.  Do not reset it to version 1 when the Task is being
+  // re-planned; Job-only moves may subsequently advance this value further.
+  jobObj.executionVersion = planSize > 0 ? task->executionVersion : 0;
+  jobObj.desiredState = planSize > 0 ? XNODE_TASK_DESIRED_STATE_RUNNING : XNODE_TASK_DESIRED_STATE_STOPPED;
   if (pCreate->desiredState.ptr != NULL) {
     code = mndXnodeParseDesiredState(&pCreate->desiredState, &jobObj.desiredState);
     if (code != TSDB_CODE_SUCCESS) goto _OVER;
@@ -5904,7 +8441,6 @@ static int32_t mndCreateXnodeJob(SMnode *pMnode, SRpcMsg *pReq, SMCreateXnodeJob
   // object exists and before any commit log is encoded.
   TAOS_CHECK_GOTO(mndXnodeCheckCreateJobSixStar(pCreate), NULL, _OVER);
 
-  jobObj.id = sdbGetMaxId(pMnode->pSdb, SDB_XNODE_JOB);
   jobObj.taskId = pCreate->tid;
   jobObj.config = taosMemoryCalloc(1, jobObj.configLen);
   if (jobObj.config == NULL) goto _OVER;
@@ -5913,34 +8449,15 @@ static int32_t mndCreateXnodeJob(SMnode *pMnode, SRpcMsg *pReq, SMCreateXnodeJob
   jobObj.via = pCreate->via;
   jobObj.xnodeId = pCreate->xnodeId;
 
-  if (pCreate->status.ptr != NULL) {
-    jobObj.statusLen = pCreate->status.len + 1;
-    jobObj.status = taosMemoryCalloc(1, jobObj.statusLen);
-    if (jobObj.status == NULL) goto _OVER;
-    (void)memmove(jobObj.status, pCreate->status.ptr, pCreate->status.len);
-    if (pCreate->desiredState.ptr == NULL) {
-      jobObj.desiredState = mndXnodeDesiredStateFromStatus(jobObj.status);
-    }
-  }
-
-  if (pCreate->reason.ptr != NULL) {
-    jobObj.reasonLen = pCreate->reason.len + 1;
-    if (jobObj.reasonLen > TSDB_XNODE_TASK_REASON_LEN + 1) {
-      code = TSDB_CODE_MND_XNODE_TASK_REASON_TOO_LONG;
-      goto _OVER;
-    }
-    jobObj.reason = taosMemoryCalloc(1, jobObj.reasonLen);
-    if (jobObj.reason == NULL) goto _OVER;
-    (void)memcpy(jobObj.reason, pCreate->reason.ptr, pCreate->reason.len);
-  }
-
+  TAOS_CHECK_GOTO(mndReserveXnodeJobId(pMnode, &jobObj.id), NULL, _OVER);
   jobObj.createTime = taosGetTimestampMs();
   jobObj.updateTime = jobObj.createTime;
 
   mDebug("create xnode job, id:%d, tid:%d, config bytes:%d, time:%" PRId64, jobObj.id, jobObj.taskId,
          jobObj.configLen - 1, jobObj.createTime);
 
-  pTrans = mndTransCreate(pMnode, TRN_POLICY_ROLLBACK, TRN_CONFLICT_NOTHING, pReq, "create-xnode-job");
+  pTrans = mndXnodeTransCreate(pMnode, TRN_POLICY_ROLLBACK, TRN_CONFLICT_NOTHING, pReq, "create-xnode-job",
+                              MND_OPER_CREATE_XNODE_JOB);
   if (pTrans == NULL) {
     code = TSDB_CODE_MND_RETURN_VALUE_NULL;
     if (terrno != 0) code = terrno;
@@ -5949,11 +8466,18 @@ static int32_t mndCreateXnodeJob(SMnode *pMnode, SRpcMsg *pReq, SMCreateXnodeJob
   }
   mndTransSetSerial(pTrans);
 
-  mInfo("trans:%d, used to create xnode job on %d as jid:%d", pTrans->id, pCreate->tid, jobObj.id);
+  mInfo("trans:%d, creating xnode task:%d version:%" PRId64 ", job:%d version:%" PRId64 ", xnode:%d, plan size:%d",
+        pTrans->id, jobObj.taskId, task->executionVersion, jobObj.id, jobObj.executionVersion, jobObj.xnodeId, planSize);
 
   TAOS_CHECK_GOTO(mndSetCreateXnodeJobRedoLogs(pTrans, &jobObj), NULL, _OVER);
   TAOS_CHECK_GOTO(mndSetCreateXnodeJobUndoLogs(pTrans, &jobObj), NULL, _OVER);
   TAOS_CHECK_GOTO(mndSetCreateXnodeJobCommitLogs(pTrans, &jobObj), NULL, _OVER);
+  if (planSize > 0 && task->planSize == XNODE_PLAN_UNSET) {
+    SXnodeTaskObj planned = *task;
+    planned.planSize = planSize;
+    planned.updateTime = TMAX(jobObj.createTime, task->updateTime + 1);
+    TAOS_CHECK_GOTO(mndSetCreateXnodeTaskCommitLogs(pTrans, &planned), NULL, _OVER);
+  }
   TAOS_CHECK_GOTO(mndTransPrepare(pMnode, pTrans), NULL, _OVER);
 
   code = 0;
@@ -5964,16 +8488,42 @@ _OVER:
   TAOS_RETURN(code);
 }
 
+// Verify both the pinned row and the decision we selected before the barrier.
+// A concurrent DROP removes the row; a migration keeps it but changes the owner.
+static int32_t mndCheckXnodeJobWrite(SMnode *pMnode, SXnodeJobObj *pinned, const SXnodeJobSelection *expected) {
+  TAOS_CHECK_RETURN(mndCheckXnodePending(pMnode, expected->taskId, false));
+  SXnodeJobObj *current = mndAcquireXnodeJob(pMnode, expected->id);
+  if (current == NULL) return terrno;
+  SXnodeJobSelection now = mndJobSelection(current);
+  bool same = current == pinned && now.taskId == expected->taskId && now.createTime == expected->createTime &&
+              now.xnodeId == expected->xnodeId && now.via == expected->via &&
+              now.executionVersion == expected->executionVersion;
+  mndReleaseXnodeJob(pMnode, current);
+  if (!same) return TSDB_CODE_MND_TRANS_CONFLICT;
+  SXnodeTaskObj *parent = mndAcquireXnodeTask(pMnode, expected->taskId);
+  if (parent == NULL) return terrno;
+  bool compatible = mndXnodeExecutionFormatCompatible(parent->executionVersion, now.executionVersion) &&
+                    !mndXnodeTaskDeleting(parent);
+  mndReleaseXnodeTask(pMnode, parent);
+  return compatible ? TSDB_CODE_SUCCESS : TSDB_CODE_MND_XNODE_INVALID_MSG;
+}
+
 static int32_t mndUpdateXnodeJob(SMnode *pMnode, SRpcMsg *pReq, SXnodeJobObj *pOld, SMUpdateXnodeJobReq *pUpdate) {
+  SXnodeJobSelection selected = mndJobSelection(pOld);
+  TAOS_CHECK_RETURN(mndCheckXnodeJobWrite(pMnode, pOld, &selected));
+  TAOS_CHECK_RETURN(mndCheckXnodeStateOptions(pReq, pUpdate->status.ptr, pUpdate->reason, false));
+  bool move = pUpdate->xnodeId > 0 && pUpdate->xnodeId != selected.xnodeId;
+  bool changeVia = pUpdate->via > 0 && pUpdate->via != selected.via;
+  if (selected.executionVersion > 0 &&
+      (move || changeVia || pUpdate->desiredState.ptr != NULL || pUpdate->config != NULL)) {
+    return TSDB_CODE_MND_XNODE_INVALID_MSG;
+  }
+  if (move) TAOS_CHECK_RETURN(mndCheckXnodeTarget(pMnode, pUpdate->xnodeId));
   mInfo("xnode job:%d, start to update", pUpdate->jid);
   int32_t      code = -1;
   STrans      *pTrans = NULL;
   SXnodeJobObj jobObj = *pOld;
-  struct {
-    bool status;
-    bool config;
-    bool reason;
-  } isChange = {0};
+  bool configChanged = false;
   char   *mergedConfig = NULL;
   int32_t mergedConfigLen = 0;
 
@@ -5983,13 +8533,6 @@ static int32_t mndUpdateXnodeJob(SMnode *pMnode, SRpcMsg *pReq, SXnodeJobObj *pO
   }
   if (pUpdate->xnodeId > 0) {
     jobObj.xnodeId = pUpdate->xnodeId;
-  }
-  if (pUpdate->status.ptr != NULL) {
-    jobObj.statusLen = pUpdate->status.len + 1;
-    jobObj.status = taosMemoryCalloc(1, jobObj.statusLen);
-    if (jobObj.status == NULL) goto _OVER;
-    (void)memcpy(jobObj.status, pUpdate->status.ptr, pUpdate->status.len);
-    isChange.status = true;
   }
   if (pUpdate->desiredState.ptr != NULL) {
     code = mndXnodeParseDesiredState(&pUpdate->desiredState, &jobObj.desiredState);
@@ -6019,18 +8562,12 @@ static int32_t mndUpdateXnodeJob(SMnode *pMnode, SRpcMsg *pReq, SXnodeJobObj *pO
       if (jobObj.config == NULL) goto _OVER;
       (void)memcpy(jobObj.config, pUpdate->config, pUpdate->configLen);
     }
-    isChange.config = true;
-  }
-  if (pUpdate->reason != NULL) {
-    jobObj.reasonLen = pUpdate->reasonLen + 1;
-    jobObj.reason = taosMemoryCalloc(1, jobObj.reasonLen);
-    if (jobObj.reason == NULL) goto _OVER;
-    (void)memcpy(jobObj.reason, pUpdate->reason, pUpdate->reasonLen);
-    isChange.reason = true;
+    configChanged = true;
   }
   jobObj.updateTime = taosGetTimestampMs();
 
-  pTrans = mndTransCreate(pMnode, TRN_POLICY_ROLLBACK, TRN_CONFLICT_NOTHING, pReq, "update-xnode");
+  pTrans = mndXnodeTransCreate(pMnode, TRN_POLICY_ROLLBACK, TRN_CONFLICT_NOTHING, pReq, "update-xnode",
+                              MND_OPER_UPDATE_XNODE_JOB);
   if (pTrans == NULL) {
     code = terrno;
     goto _OVER;
@@ -6042,16 +8579,10 @@ static int32_t mndUpdateXnodeJob(SMnode *pMnode, SRpcMsg *pReq, SXnodeJobObj *pO
   code = 0;
 
 _OVER:
-  if (NULL != jobObj.status && isChange.status) {
-    taosMemoryFree(jobObj.status);
-  }
-  if (NULL != jobObj.config && isChange.config) {
+  if (configChanged) {
     taosMemoryFree(jobObj.config);
   }
   taosMemoryFree(mergedConfig);
-  if (NULL != jobObj.reason && isChange.reason) {
-    taosMemoryFree(jobObj.reason);
-  }
   mndTransDrop(pTrans);
   TAOS_RETURN(code);
 }
@@ -6108,11 +8639,243 @@ static int32_t mndSetDropXnodeJobInfoToTrans(STrans *pTrans, SXnodeJobObj *pObj,
   return 0;
 }
 
-static int32_t mndDropXnodeJob(SMnode *pMnode, SRpcMsg *pReq, SXnodeJobObj *pObj) {
+// Conditional execution changes share the Task write barrier. The command
+// identifies one resource; all expected values come from its committed row.
+typedef struct {
+  const char *operation;
+  SXnodeBinding binding;
+  int32_t     jobId;  // -1 selects the parent Task itself
+  int32_t     target;
+  const char *status;
+  const char *reason;
+} SXnodeExecutionChange;
+
+static int32_t mndParseXnodeChange(const SMUpdateXnodeTaskReq *update, SXnodeExecutionChange *change) {
+  const char *cursor = update->control.ptr + strlen(change->operation) + 1;
+  if (strncmp(cursor, "-1:", 3) == 0) {
+    change->jobId = -1;
+    cursor += 3;
+  } else {
+    if (*cursor < '1' || *cursor > '9') return TSDB_CODE_MND_XNODE_INVALID_MSG;
+    int32_t id = 0;
+    while (*cursor >= '0' && *cursor <= '9') {
+      int32_t digit = *cursor++ - '0';
+      if (id > (INT32_MAX - digit) / 10) return TSDB_CODE_MND_XNODE_INVALID_MSG;
+      id = id * 10 + digit;
+    }
+    if (*cursor++ != ':') return TSDB_CODE_MND_XNODE_INVALID_MSG;
+    change->jobId = id;
+  }
+  bool move = strcmp(change->operation, "move") == 0;
+  if (move) {
+    TAOS_CHECK_RETURN(mndParseXnodeBinding(cursor, &change->binding));
+  } else {
+    if (strlen(cursor) != 64) return TSDB_CODE_MND_XNODE_INVALID_MSG;
+    change->binding.proof = cursor;
+  }
+  change->target = update->xnodeId;
+  change->status = update->status.ptr == NULL ? "" : update->status.ptr;
+  change->reason = update->reason.ptr == NULL ? "" : update->reason.ptr;
+  bool assign = move || strcmp(change->operation, "reassign") == 0;
+  bool report = strcmp(change->operation, "report") == 0 || strcmp(change->operation, "fail") == 0;
+  if ((assign ? change->target <= 0 : change->target != 0) ||
+      (!report && (update->status.ptr != NULL || update->reason.ptr != NULL)) ||
+      (report && update->status.len <= 0) || update->status.len > TSDB_XNODE_STATUS_LEN ||
+      update->status.len != (int32_t)strlen(change->status) || update->reason.len > TSDB_XNODE_TASK_REASON_LEN ||
+      update->reason.len != (int32_t)strlen(change->reason)) return TSDB_CODE_MND_XNODE_INVALID_MSG;
+  return TSDB_CODE_SUCCESS;
+}
+
+static bool mndXnodeCanReport(const SXnodeTaskObj *task, const SXnodeJobObj *job,
+                             const char *status, bool complete) {
+  if (job == NULL && mndXnodeTaskDeleting(task)) return strcmp(task->status, status) == 0;
+  if (task->desiredState == XNODE_TASK_DESIRED_STATE_STOPPED) {
+    if (job == NULL && task->status != NULL) {
+      if (strcmp(task->status, "failing") == 0) return strcmp(status, "failed") == 0;
+      if (strcmp(task->status, "failed") == 0 || strcmp(task->status, "stopped") == 0) return false;
+    }
+    return strcmp(status, "stopping") == 0 || strcmp(status, "stopped") == 0;
+  }
+  if (mndXnodeControlCompleted(task, job)) return strcmp(status, "completed") == 0;
+  if (job == NULL && task->planSize == XNODE_PLAN_UNSET && task->status != NULL &&
+      strcmp(task->status, "stopping") == 0) return strcmp(status, "stopping") == 0 || strcmp(status, "queued") == 0;
+  if (strcmp(status, "queued") == 0 || strcmp(status, "-") == 0) return true;
+  return complete && (strcmp(status, "running") == 0 ||
+                      strcmp(status, "tick") == 0 ||
+                      strcmp(status, "completed") == 0);
+}
+
+static int32_t mndCheckXnodeExecutionChange(SMnode *node, SXnodeTaskObj *task, const SXnodeJobObj *job,
+                                            const SXnodeExecutionChange *change) {
+  int64_t version = job != NULL ? job->executionVersion : task->executionVersion;
+  int32_t owner = job != NULL ? job->xnodeId : task->xnodeId;
+  int32_t via = job != NULL ? job->via : task->via;
+  int64_t revision = 0;
+  bool running = task->desiredState == XNODE_TASK_DESIRED_STATE_RUNNING && !mndXnodeTaskDeleting(task);
+  int32_t count = mndXnodeJobCount(task);
+  bool complete = count >= 0 && task->planSize == count &&
+                  (count > 0 ? task->xnodeId == 0 : job == NULL && task->xnodeId > 0);
+  bool release = strcmp(change->operation, "release") == 0;
+  bool legacyCleanup = release && task->executionVersion == 0 && version == 0 && mndXnodeTaskDeleting(task);
+  if ((!legacyCleanup && task->executionVersion <= 0) || (job != NULL && job->taskId != task->id)) {
+    return TSDB_CODE_MND_TRANS_CONFLICT;
+  }
+  bool absent = strcmp(change->operation, "absent") == 0;
+  if (absent) {
+    if (version <= 0 || owner <= 0) return TSDB_CODE_MND_TRANS_CONFLICT;
+  } else if (release) {
+    // A partial plan must be invalidated first. In particular a delayed
+    // release must not punch a hole in a now-complete plan.
+    if ((!mndXnodeTaskDeleting(task) && (!running || task->planSize != XNODE_PLAN_UNSET)) ||
+        (job == NULL && owner <= 0)) return TSDB_CODE_MND_TRANS_CONFLICT;
+  } else if (change->target > 0) {
+    if (version <= 0 || owner <= 0 || mndXnodeTaskDeleting(task) || (job == NULL && count != 0)) {
+      return TSDB_CODE_MND_TRANS_CONFLICT;
+    }
+    // Completion wins against a previously submitted move: only a new
+    // explicit START may run completed work again. A historical reassignment
+    // changes the recorded owner only, never the status or restart policy.
+    if (strcmp(change->operation, "reassign") == 0) {
+      if (change->target == owner || !mndXnodeHistoricalOwner(task, job)) return TSDB_CODE_MND_TRANS_CONFLICT;
+    } else if (!running || !complete || mndXnodeControlCompleted(task, job) ||
+               (job != NULL && job->desiredState != XNODE_TASK_DESIRED_STATE_RUNNING)) {
+      return TSDB_CODE_MND_TRANS_CONFLICT;
+    }
+    if (version == INT64_MAX) return TSDB_CODE_OUT_OF_RANGE;
+  } else {
+    if (version <= 0) return TSDB_CODE_MND_TRANS_CONFLICT;
+    if (strcmp(change->operation, "fail") == 0) {
+      if (!running || !complete || (job == NULL && count != 0) || owner <= 0 ||
+          mndXnodeControlCompleted(task, job) || task->executionVersion == INT64_MAX ||
+          (job != NULL && job->desiredState != XNODE_TASK_DESIRED_STATE_RUNNING) ||
+          strcmp(change->status, "failing") != 0 || change->reason[0] == 0) {
+        return TSDB_CODE_MND_TRANS_CONFLICT;
+      }
+    } else if (!mndXnodeCanReport(task, job, change->status, complete) ||
+               (strcmp(change->status, "failed") == 0 &&
+                (task->reason == NULL || strcmp(task->reason, change->reason) != 0))) {
+      return TSDB_CODE_MND_TRANS_CONFLICT;
+    }
+    // Unlike moves and releases a report need not change the execution
+    // version. Compare the observation as well, even within one execution.
+    taosRLockLatch(&task->lock);
+    revision = mndXnodeViewRevision(task);
+    taosRUnLockLatch(&task->lock);
+    if (revision <= 0 || revision == INT64_MAX) return TSDB_CODE_MND_TRANS_CONFLICT;
+  }
+  int64_t term = mndGetTerm(node);
+  char message[TSDB_XNODE_TASK_REASON_LEN + 256] = {0};
+  int32_t len = snprintf(message, sizeof(message),
+                         "xnode:control:%" PRId64 ":%s:%d:%" PRId64 ":%d:%" PRId64 ":%d:%d:%d:%" PRId64 ":%s:%s%s",
+                         term, change->operation, task->id, task->executionVersion, change->jobId,
+                         version, owner, via, change->target, revision, change->status, change->reason,
+                         change->binding.suffix);
+  if (len <= 0 || len >= (int32_t)sizeof(message)) return TSDB_CODE_MND_XNODE_INVALID_MSG;
+  TAOS_CHECK_RETURN(mndVerifyXnodeDecision(node, term, message, len, change->binding.proof));
+  if (absent) return mndCheckXnodeAbsent(node, owner);
+  return change->target > 0 ? mndCheckXnodeTarget(node, change->target) : TSDB_CODE_SUCCESS;
+}
+
+static int32_t mndAppendXnodeExecutionChange(STrans *trans, SXnodeTaskObj *task, SXnodeJobObj *job,
+                                             const SXnodeExecutionChange *change) {
+  // Use only committed configuration. A report may replace the reason
+  // (including clearing it) but never the desired state or the owner.
+  bool move = strcmp(change->operation, "move") == 0;
+  bool report = strcmp(change->operation, "report") == 0;
+  bool fail = strcmp(change->operation, "fail") == 0;
+  char *status = move ? "queued" : (char *)change->status;
+  char *reason = (char *)change->reason;
+  if (job != NULL && !fail) {
+    if (strcmp(change->operation, "release") == 0) return mndSetDropXnodeJobInfoToTrans(trans, job, false);
+    SXnodeJobObj next = *job;
+    if (change->target > 0) {
+      next.xnodeId = change->target;
+      memcpy(next.xnodeInstanceId, change->binding.bytes, TSDB_XNODE_INSTANCE_BYTES);
+      next.executionVersion++;
+    }
+    if (move || report) {
+      next.status = status;
+      next.statusLen = strlen(status) + 1;
+      next.reason = reason;
+      next.reasonLen = strlen(reason) + 1;
+    }
+    next.updateTime = taosGetTimestampMs();
+    return mndSetCreateXnodeJobCommitLogs(trans, &next);
+  }
+
+  SXnodeTaskObj next = *task;
+  if (fail) {
+    next.desiredState = XNODE_TASK_DESIRED_STATE_STOPPED;
+    next.executionVersion++;
+  } else if (!report) {
+    next.xnodeId = change->target;
+    memcpy(next.xnodeInstanceId, change->binding.bytes, TSDB_XNODE_INSTANCE_BYTES);
+    if (change->target > 0) next.executionVersion++;
+  }
+  if (move || report || fail) {
+    next.status = status;
+    next.statusLen = strlen(status) + 1;
+    next.reason = reason;
+    next.reasonLen = strlen(reason) + 1;
+  }
+  if (task->updateTime == INT64_MAX) return TSDB_CODE_OUT_OF_RANGE;
+  next.updateTime = TMAX(taosGetTimestampMs(), task->updateTime + 1);
+  return mndSetCreateXnodeTaskCommitLogs(trans, &next);
+}
+
+static int32_t mndApplyXnodeExecutionChange(SMnode *node, SRpcMsg *req, SXnodeTaskObj *task,
+                                            const SMUpdateXnodeTaskReq *update, const char *operation) {
+  if (!mndXnodeControlOnly(task, update) || !mndXnodeTaskControllerRequest(node, req)) {
+    return TSDB_CODE_MND_XNODE_INVALID_MSG;
+  }
+  SXnodeExecutionChange change = {.operation = operation};
+  TAOS_CHECK_RETURN(mndParseXnodeChange(update, &change));
+  int32_t code = 0;
+  SXnodeJobObj *job = NULL;
+  STrans *trans = NULL;
+  bool drop = change.jobId > 0 && strcmp(operation, "release") == 0;
+  ETrnConflct conflict = mndXnodeIsRdbTask(task) ? TRN_CONFLICT_XNODE_RDB : TRN_CONFLICT_NOTHING;
+  if (change.jobId > 0) {
+    job = mndAcquireXnodeJob(node, change.jobId);
+    if (job == NULL) return terrno;
+    TAOS_CHECK_GOTO(mndXnodeCheckJobObjPrivilege(node, req->info.conn.user, job, drop ? PRIV_CM_DROP : PRIV_CM_ALTER),
+                    NULL, _OVER);
+  }
+  TAOS_CHECK_GOTO(mndCheckXnodeExecutionChange(node, task, job, &change), NULL, _OVER);
+  if (strcmp(operation, "absent") == 0) goto _OVER;
+  trans = mndXnodeTransCreate(node, drop ? TRN_POLICY_RETRY : TRN_POLICY_ROLLBACK, conflict, req, "xnode-control",
+                             drop ? MND_OPER_DROP_XNODE_JOB
+                                  : (job != NULL && strcmp(operation, "fail") != 0 ? MND_OPER_UPDATE_XNODE_JOB
+                                                                                  : MND_OPER_UPDATE_XNODE_TASK));
+  if (trans == NULL) {
+    code = terrno;
+    goto _OVER;
+  }
+  if (drop) mndTransSetSerial(trans);
+  mInfo("trans:%d, proposing %s for xnode task:%d version:%" PRId64 ", job:%d version:%" PRId64
+        ", owner:%d, target:%d, status:%s",
+        trans->id, operation, task->id, task->executionVersion, change.jobId,
+        job == NULL ? task->executionVersion : job->executionVersion,
+        job == NULL ? task->xnodeId : job->xnodeId, change.target, change.status);
+  TAOS_CHECK_GOTO(mndAppendXnodeExecutionChange(trans, task, job, &change), NULL, _OVER);
+  TAOS_CHECK_GOTO(mndTransPrepare(node, trans), NULL, _OVER);
+  code = TSDB_CODE_ACTION_IN_PROGRESS;
+
+_OVER:
+  mndTransDrop(trans);
+  if (job != NULL) mndReleaseXnodeJob(node, job);
+  return code;
+}
+
+static int32_t mndDropXnodeJob(SMnode *pMnode, SRpcMsg *pReq, SXnodeJobObj *pObj,
+                               const SXnodeJobSelection *selected) {
+  TAOS_CHECK_RETURN(mndCheckXnodeJobWrite(pMnode, pObj, selected));
+  if (selected->executionVersion > 0) return TSDB_CODE_MND_XNODE_INVALID_MSG;
   int32_t code = 0;
   int32_t lino = 0;
 
-  STrans *pTrans = mndTransCreate(pMnode, TRN_POLICY_RETRY, TRN_CONFLICT_NOTHING, pReq, "drop-xnode-job");
+  STrans *pTrans = mndXnodeTransCreate(pMnode, TRN_POLICY_RETRY, TRN_CONFLICT_NOTHING, pReq, "drop-xnode-job",
+                                       MND_OPER_DROP_XNODE_JOB);
   TSDB_CHECK_NULL(pTrans, code, lino, _OVER, terrno);
 
   mndTransSetSerial(pTrans);
@@ -6143,8 +8906,8 @@ static int32_t mndProcessCreateXnodeJobReq(SRpcMsg *pReq) {
   TAOS_CHECK_GOTO(tDeserializeSMCreateXnodeJobReq(pReq->pCont, pReq->contLen, &createReq), NULL, _OVER);
   mDebug("xnode create job on xnode:%d", createReq.xnodeId);
 
-  // task must exists
-  pTaskObj = mndAcquireXnodeTaskById(pMnode, createReq.tid);
+  TAOS_CHECK_GOTO(mndCheckXnodePending(pMnode, createReq.tid, false), NULL, _OVER);
+  pTaskObj = mndAcquireXnodeTask(pMnode, createReq.tid);
   if (pTaskObj == NULL) {
     code = TSDB_CODE_MND_XNODE_TASK_NOT_EXIST;
     goto _OVER;
@@ -6156,7 +8919,9 @@ static int32_t mndProcessCreateXnodeJobReq(SRpcMsg *pReq) {
     goto _OVER;
   }
 
-  code = mndCreateXnodeJob(pMnode, pReq, &createReq);
+  SXnodeAppend append = {.planSize = XNODE_PLAN_UNSET};
+  TAOS_CHECK_GOTO(mndCheckXnodeAppend(pMnode, pReq, pTaskObj, &createReq, &append), NULL, _OVER);
+  code = mndCreateXnodeJob(pMnode, pReq, &createReq, pTaskObj, &append);
   if (code == 0) code = TSDB_CODE_ACTION_IN_PROGRESS;
 
 _OVER:
@@ -6212,7 +8977,6 @@ static int32_t mndProcessRebalanceXnodeJobReq(SRpcMsg *pReq) {
   int32_t                code = -1;
   SXnodeJobObj          *pObj = NULL;
   SMRebalanceXnodeJobReq rebalanceReq = {0};
-  SJson                 *pJson = NULL;
 
   code = mndValidateXnodePermissions(pMnode, pReq, MND_OPER_REBALANCE_XNODE_JOB);
   if (code != TSDB_CODE_SUCCESS) {
@@ -6242,14 +9006,12 @@ static int32_t mndProcessRebalanceXnodeJobReq(SRpcMsg *pReq) {
   char xnodeUrl[TSDB_XNODE_URL_LEN + 1] = {0};
   snprintf(xnodeUrl, TSDB_XNODE_URL_LEN + 1, "%s/rebalance/manual/%d/%d/%d", XNODED_PIPE_SOCKET_URL, pObj->taskId, pObj->id,
            rebalanceReq.xnodeId);
-  pJson = mndSendReqRetJson(xnodeUrl, HTTP_TYPE_POST, defaultTimeout, NULL, 0);
+  SXnodedRequestTarget target = {.xnodeId = rebalanceReq.xnodeId, .taskId = pObj->taskId, .jobId = pObj->id};
+  (void)mndXnodedRequest(XNODED_REBALANCE_MANUAL, xnodeUrl, target, defaultTimeout, NULL, NULL, NULL);
 
 _OVER:
   if (code != 0 && code != TSDB_CODE_ACTION_IN_PROGRESS) {
     mError("xnode:%d, failed to rebalance xnode job since %s", rebalanceReq.jid, tstrerror(code));
-  }
-  if (pJson != NULL) {
-    tjsonDelete(pJson);
   }
   mndReleaseXnodeJob(pMnode, pObj);
   tFreeSMRebalanceXnodeJobReq(&rebalanceReq);
@@ -6701,13 +9463,13 @@ static bool evaluateWhereCond(SNode *pWhere, SHashObj *pDataMap, int32_t *code) 
   bool             ret = false;
   SXndWhereContext ctx = {0};
 
+  ctx.pMap = pDataMap;
   ctx.stack = taosArrayInit(64, sizeof(SXndRefValueNode));
   if (ctx.stack == NULL) {
     mError("xnode evaluateWhereCond error: %s", tstrerror(terrno));
     *code = terrno;
     goto _exit;
   }
-  ctx.pMap = pDataMap;
 
   // walkexpr pnode
   nodesWalkExprPostOrder(pWhere, evaluateWaker, &ctx);
@@ -6895,36 +9657,44 @@ static int32_t mndXnodeValidateWhereAst(SNode *pNode, int32_t depth) {
   }
 }
 
-static int32_t filterJobsByWhereCond(SNode *pWhere, SArray *pArray, SArray **ppResult) {
-  int32_t code = 0;
+static int32_t mndSelectXnodeJobs(SMnode *pMnode, const char *user, EPrivType priv, SNode *pWhere, SArray **ppResult) {
+  *ppResult = taosArrayInit(64, sizeof(SXnodeJobSelection));
+  if (*ppResult == NULL) return terrno;
 
-  *ppResult = taosArrayInit(64, sizeof(SXnodeJobObj));
-  if (*ppResult == NULL) {
-    code = terrno;
-    goto _exit;
-  }
-  for (int32_t i = 0; i < pArray->size; i++) {
-    SXnodeJobObj *pJob = taosArrayGet(pArray, i);
-
-    SHashObj *pDataMap = NULL;
-    if ((pDataMap = convertJob2Map(pJob)) == NULL) {
-      mError("xnode evaluate convertJow2Map error: %s", tstrerror(terrno));
-      goto _exit;
-    }
-    if (evaluateWhereCond(pWhere, pDataMap, &code)) {
-      if (NULL == taosArrayPush(*ppResult, pJob)) {
-        mError("xnode filterJobsByWhereCond array push err: %s", tstrerror(terrno));
-        code = TSDB_CODE_FAILED;
-        goto _exit;
-      }
+  int32_t       code = TSDB_CODE_SUCCESS;
+  SXnodeJobObj *job = NULL;
+  void         *iter = NULL;
+  while ((iter = sdbFetch(pMnode->pSdb, SDB_XNODE_JOB, iter, (void **)&job)) != NULL) {
+    code = mndXnodeCheckJobObjPrivilege(pMnode, user, job, priv);
+    if (code == TSDB_CODE_MND_NO_RIGHTS) {
+      code = TSDB_CODE_SUCCESS;
+      sdbRelease(pMnode->pSdb, job);
+      continue;
     }
     if (code != TSDB_CODE_SUCCESS) {
-      goto _exit;
+      mError("user:%s, xnode job:%d, task:%d privilege check failed: %s", user, job->id, job->taskId, tstrerror(code));
+      sdbRelease(pMnode->pSdb, job);
+      break;
+    }
+
+    taosRLockLatch(&job->lock);
+    SXnodeJobSelection selected = mndJobSelectionLocked(job);
+    SHashObj          *map = pWhere != NULL ? convertJob2Map(job) : NULL;
+    if (pWhere != NULL && map == NULL) code = terrno != 0 ? terrno : TSDB_CODE_OUT_OF_MEMORY;
+    taosRUnLockLatch(&job->lock);
+    sdbRelease(pMnode->pSdb, job);
+
+    if (code == TSDB_CODE_SUCCESS) {
+      bool match = pWhere == NULL || evaluateWhereCond(pWhere, map, &code);
+      if (match && taosArrayPush(*ppResult, &selected) == NULL) code = terrno;
+    }
+    if (code != TSDB_CODE_SUCCESS) {
+      mError("xnode job:%d, task:%d selection failed: %s", selected.id, selected.taskId, tstrerror(code));
+      break;
     }
   }
-
-_exit:
-  TAOS_RETURN(code);
+  sdbCancelFetchByType(pMnode->pSdb, iter, SDB_XNODE_JOB);
+  return code;
 }
 
 #define XND_LOG_END(code, lino)                                                                 \
@@ -6947,8 +9717,8 @@ void httpRebalanceAuto(SArray *pResult) {
     goto _OVER;
   }
   for (int32_t i = 0; i < pResult->size; i++) {
-    SXnodeJobObj *pJob = taosArrayGet(pResult, i);
-    SJson        *pJsonObj = tjsonCreateObject();
+    const SXnodeJobSelection *pJob = taosArrayGet(pResult, i);
+    SJson                    *pJsonObj = tjsonCreateObject();
     if (pJsonObj == NULL) {
       code = terrno;
       mError("xnode json object error: %s", tstrerror(code));
@@ -6966,10 +9736,8 @@ void httpRebalanceAuto(SArray *pResult) {
   }
   char xnodeUrl[TSDB_XNODE_URL_LEN + 1] = {0};
   snprintf(xnodeUrl, TSDB_XNODE_URL_LEN + 1, "%s/rebalance/auto", XNODED_PIPE_SOCKET_URL);
-  SJson* pJson = mndSendReqRetJson(xnodeUrl, HTTP_TYPE_POST, defaultTimeout, pContStr, strlen(pContStr));
-  if (pJson) {
-    tjsonDelete(pJson);
-  }
+  (void)mndXnodedRequest(XNODED_REBALANCE_AUTO, xnodeUrl, (SXnodedRequestTarget){0}, defaultTimeout, pContStr, NULL,
+                         NULL);
 
 _OVER:
   if (pJsonArr != NULL) tjsonDelete(pJsonArr);
@@ -6983,8 +9751,7 @@ static int32_t mndProcessRebalanceXnodeJobsWhereReq(SRpcMsg *pReq) {
   SMnode                      *pMnode = pReq->info.node;
   SMRebalanceXnodeJobsWhereReq rebalanceReq = {0};
   SNode                       *pWhere = NULL;
-  SArray                      *pArray = NULL;
-  SArray                      *pResult = NULL;
+  SArray                      *pTargets = NULL;
 
   code = mndValidateXnodePermissions(pMnode, pReq, MND_OPER_REBALANCE_XNODE_JOB);
   if (code != TSDB_CODE_SUCCESS) {
@@ -6993,22 +9760,6 @@ static int32_t mndProcessRebalanceXnodeJobsWhereReq(SRpcMsg *pReq) {
   }
   TAOS_CHECK_GOTO(tDeserializeSMRebalanceXnodeJobsWhereReq(pReq->pCont, pReq->contLen, &rebalanceReq), NULL, _OVER);
 
-  TAOS_CHECK_GOTO(mndAcquireXnodeJobsAll(pMnode, &pArray), NULL, _OVER);
-  for (int32_t i = 0; i < pArray->size; i++) {
-    SXnodeJobObj *pJob = taosArrayGet(pArray, i);
-    code = mndXnodeCheckJobObjPrivilege(pMnode, pReq->info.conn.user, pJob, PRIV_CM_ALTER);
-    if (code == TSDB_CODE_SUCCESS) {
-      continue;
-    } else if (code == TSDB_CODE_MND_NO_RIGHTS) {
-      taosArrayRemove(pArray, i);
-      i--;
-      // Reset so filtered-out jobs do not fail the whole batch.
-      code = 0;
-    } else {
-      mError("user:%s rebalance where xnode job:%d, error:%s", pReq->info.conn.user, pJob->id, tstrerror(code));
-      goto _OVER;
-    }
-  }
   if (NULL != rebalanceReq.ast.ptr) {
     // Bound the peer-supplied AST length/nesting BEFORE parsing: the JSON->SNode
     // conversion (makeNodeByJson) recurses on nesting depth and would otherwise
@@ -7018,22 +9769,22 @@ static int32_t mndProcessRebalanceXnodeJobsWhereReq(SRpcMsg *pReq) {
     // Reject a peer-supplied AST that violates the structural invariants the evaluator
     // relies on (missing operands / NULL literal) before evaluating it over any xnode job.
     TAOS_CHECK_GOTO(mndXnodeValidateWhereAst(pWhere, 0), NULL, _OVER);
-    TAOS_CHECK_GOTO(filterJobsByWhereCond(pWhere, pArray, &pResult), NULL, _OVER);
-    httpRebalanceAuto(pResult);
-  } else {
-    httpRebalanceAuto(pArray);
   }
+  TAOS_CHECK_GOTO(mndSelectXnodeJobs(pMnode, pReq->info.conn.user, PRIV_CM_ALTER, pWhere, &pTargets), NULL, _OVER);
+  // The command is asynchronous, so an empty selection would otherwise report
+  // success while doing nothing at all.
+  if (pTargets == NULL || pTargets->size == 0) {
+    mError("rebalance xnode jobs: no job matches the condition");
+    code = TSDB_CODE_MND_XNODE_NO_MATCHED_JOB;
+    goto _OVER;
+  }
+  httpRebalanceAuto(pTargets);
 
 _OVER:
   if (pWhere != NULL) {
     nodesDestroyNode(pWhere);
   }
-  if (pArray != NULL) {
-    taosArrayDestroy(pArray);
-  }
-  if (pResult != NULL) {
-    taosArrayDestroy(pResult);
-  }
+  taosArrayDestroy(pTargets);
   tFreeSMRebalanceXnodeJobsWhereReq(&rebalanceReq);
   TAOS_RETURN(code);
 }
@@ -7049,12 +9800,13 @@ static int32_t dropXnodeJobById(SMnode *pMnode, SRpcMsg *pReq, int32_t jid) {
     lino = __LINE__;
     goto _OVER;
   }
+  SXnodeJobSelection selected = mndJobSelection(pObj);
   code = mndXnodeCheckJobObjPrivilege(pMnode, pReq->info.conn.user, pObj, PRIV_CM_DROP);
   if (code != TSDB_CODE_SUCCESS) {
     mError("user:%s has no privilege on xnode job:%d, task:%d", pReq->info.conn.user, pObj->id, pObj->taskId);
     goto _OVER;
   }
-  code = mndDropXnodeJob(pMnode, pReq, pObj);
+  code = mndDropXnodeJob(pMnode, pReq, pObj, &selected);
 
 _OVER:
   XND_LOG_END(code, lino);
@@ -7067,11 +9819,9 @@ static int32_t dropXnodeJobByWhereCond(SMnode *pMnode, SRpcMsg *pReq, SMDropXnod
   int32_t       lino = 0;
   SXnodeJobObj *pObj = NULL;
   SNode        *pWhere = NULL;
-  SArray       *pArray = NULL;
   SArray       *pResult = NULL;
 
   if (NULL != dropReq->ast.ptr) {
-    TAOS_CHECK_GOTO(mndAcquireXnodeJobsAll(pMnode, &pArray), &lino, _OVER);
     // Bound the peer-supplied AST length/nesting BEFORE parsing: the JSON->SNode
     // conversion (makeNodeByJson) recurses on nesting depth and would otherwise
     // overflow the C stack, contradicting the goal of not crashing on bad ASTs.
@@ -7081,26 +9831,14 @@ static int32_t dropXnodeJobByWhereCond(SMnode *pMnode, SRpcMsg *pReq, SMDropXnod
     // relies on (missing operands / NULL literal) before evaluating it over any xnode job.
     TAOS_CHECK_GOTO(mndXnodeValidateWhereAst(pWhere, 0), &lino, _OVER);
 
-    for (int32_t i = 0; i < pArray->size; i++) {
-      SXnodeJobObj *pJob = taosArrayGet(pArray, i);
-      code = mndXnodeCheckJobObjPrivilege(pMnode, pReq->info.conn.user, pJob, PRIV_CM_DROP);
-      if (code == TSDB_CODE_SUCCESS) {
-        continue;
-      } else if (code == TSDB_CODE_MND_NO_RIGHTS) {
-        taosArrayRemove(pArray, i);
-        i--;
-        // Reset so filtered-out jobs do not fail the whole batch.
-        code = 0;
-      } else {
-        mError("user:%s drop where xnode job:%d, error:%s", pReq->info.conn.user, pJob->id, tstrerror(code));
-        goto _OVER;
-      }
-    }
-    TAOS_CHECK_GOTO(filterJobsByWhereCond(pWhere, pArray, &pResult), &lino, _OVER);
-
+    TAOS_CHECK_GOTO(mndSelectXnodeJobs(pMnode, pReq->info.conn.user, PRIV_CM_DROP, pWhere, &pResult), &lino, _OVER);
     for (int32_t i = 0; i < pResult->size; i++) {
-      pObj = taosArrayGet(pResult, i);
-      TAOS_CHECK_GOTO(mndDropXnodeJob(pMnode, NULL, pObj), &lino, _OVER);
+      const SXnodeJobSelection *selected = taosArrayGet(pResult, i);
+      pObj = mndAcquireXnodeJob(pMnode, selected->id);
+      TSDB_CHECK_NULL(pObj, code, lino, _OVER, terrno);
+      code = mndDropXnodeJob(pMnode, NULL, pObj, selected);
+      mndReleaseXnodeJob(pMnode, pObj);
+      TSDB_CHECK_CODE(code, lino, _OVER);
     }
   }
 
@@ -7111,9 +9849,6 @@ _OVER:
   }
   if (pWhere != NULL) {
     nodesDestroyNode(pWhere);
-  }
-  if (pArray != NULL) {
-    taosArrayDestroy(pArray);
   }
   return code;
 }
@@ -7175,6 +9910,18 @@ _OVER:
  * @param rows
  * @return int32_t
  */
+// Lookup by immutable Task ID before taking the Job latch. Parent STOP
+// constrains every child without a write transaction per Job.
+static bool mndXnodeParentStopped(SMnode *node, int32_t taskId) {
+  SXnodeTaskObj *task = mndAcquireXnodeTask(node, taskId);
+  if (task == NULL) return false;
+  taosRLockLatch(&task->lock);
+  bool stopped = task->desiredState == XNODE_TASK_DESIRED_STATE_STOPPED;
+  taosRUnLockLatch(&task->lock);
+  mndReleaseXnodeTask(node, task);
+  return stopped;
+}
+
 static int32_t mndRetrieveXnodeJobs(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBlock, int32_t rows) {
   SMnode       *pMnode = pReq->info.node;
   SSdb         *pSdb = pMnode->pSdb;
@@ -7182,12 +9929,16 @@ static int32_t mndRetrieveXnodeJobs(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock 
   int32_t       cols = 0;
   SXnodeJobObj *pObj = NULL;
   char          buf[VARSTR_HEADER_SIZE + TSDB_XNODE_TASK_REASON_LEN];
-  char          status[64] = {0};
   int32_t       code = 0;
   SUserObj     *pOperUser = NULL;
   mDebug("show.type:%d, %s:%d: retrieve xnode jobs with rows: %d", pShow->type, __FILE__, __LINE__, rows);
 
+  int64_t term = mndGetTerm(pMnode);
+  if (!mndXnodeViewCurrent(pMnode, term)) return TSDB_CODE_SYN_NOT_LEADER;
+  bool control = pShow->xnodeControlColumns != NULL;
+  if (control && !mndXnodeTaskControllerRequest(pMnode, pReq)) return TSDB_CODE_MND_NO_RIGHTS;
   TAOS_CHECK_GOTO(mndAcquireUser(pMnode, pReq->info.conn.user, &pOperUser), NULL, _end);
+  bool stale = !control && !xnodeMgmtConfirmationFresh(pMnode->clusterId, term, taosGetMonotonicMs());
 
   while (numOfRows < rows) {
     pShow->pIter = sdbFetch(pSdb, SDB_XNODE_JOB, pShow->pIter, (void **)&pObj);
@@ -7208,6 +9959,8 @@ static int32_t mndRetrieveXnodeJobs(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock 
       continue;
     }
 
+    bool parentStopped = !control && mndXnodeParentStopped(pMnode, pObj->taskId);
+    taosRLockLatch(&pObj->lock);
     cols = 0;
     SColumnInfoData *pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
     // id
@@ -7220,7 +9973,9 @@ static int32_t mndRetrieveXnodeJobs(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock 
 
     // config
     pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
-    if (pShow->xnodeOutputMode == XNODE_SHOW_OUTPUT_PLAINTEXT) {
+    if (!mndShowColRequested(pShow, MND_XNODE_JOBS_CONFIG_COL_IDX)) {
+      colDataSetNULL(pColInfo, numOfRows);
+    } else if (pShow->xnodeOutputMode == XNODE_SHOW_OUTPUT_PLAINTEXT) {
       // PLAINTEXT keeps the zero-allocation direct write into the column buffer.
       code = mndSetXnodeBlobColumn(pColInfo, numOfRows, pObj->config, pObj->configLen);
       if (code != 0) goto _end;
@@ -7258,29 +10013,9 @@ static int32_t mndRetrieveXnodeJobs(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock 
       colDataSetNULL(pColInfo, numOfRows);
     }
 
-    // status
-    if (pObj->statusLen > 0) {
-      buf[0] = 0;
-      STR_WITH_MAXSIZE_TO_VARSTR(buf, pObj->status, pShow->pMeta->pSchemas[cols].bytes);
-      pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
-      code = colDataSetVal(pColInfo, numOfRows, (const char *)buf, false);
-      if (code != 0) goto _end;
-    } else {
-      pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
-      colDataSetNULL(pColInfo, numOfRows);
-    }
-
-    // reason
-    if (pObj->reasonLen > 0) {
-      buf[0] = 0;
-      STR_WITH_MAXSIZE_TO_VARSTR(buf, pObj->reason, pShow->pMeta->pSchemas[cols].bytes);
-      pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
-      code = colDataSetVal(pColInfo, numOfRows, (const char *)buf, false);
-      if (code != 0) goto _end;
-    } else {
-      pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
-      colDataSetNULL(pColInfo, numOfRows);
-    }
+    code = mndXnodeShowExecution(pBlock, numOfRows, cols, stale, pObj->status, pObj->reason);
+    if (code != 0) goto _end;
+    cols += 2;
 
     // create_time
     pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
@@ -7294,18 +10029,34 @@ static int32_t mndRetrieveXnodeJobs(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock 
 
     // desired_state
     buf[0] = 0;
-    STR_WITH_MAXSIZE_TO_VARSTR(buf, mndXnodeDesiredStateName(pObj->desiredState),
+    int8_t desired = parentStopped ? XNODE_TASK_DESIRED_STATE_STOPPED : pObj->desiredState;
+    STR_WITH_MAXSIZE_TO_VARSTR(buf, mndXnodeDesiredStateName(desired),
                                pShow->pMeta->pSchemas[cols].bytes);
     pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
     code = colDataSetVal(pColInfo, numOfRows, (const char *)buf, false);
     if (code != 0) goto _end;
 
+    if (control) {
+      pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
+      code = colDataSetVal(pColInfo, numOfRows, (const char *)&pObj->executionVersion, false);
+      if (code != 0) goto _end;
+      pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
+      code = colDataSetVal(pColInfo, numOfRows, (const char *)&term, false);
+      if (code != 0) goto _end;
+      pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
+      code = mndXnodeInstanceColumn(pColInfo, numOfRows, pObj->xnodeInstanceId);
+      if (code != 0) goto _end;
+    }
+    taosRUnLockLatch(&pObj->lock);
     numOfRows++;
     sdbRelease(pSdb, pObj);
   }
 
 _end:
-  if (code != 0) sdbRelease(pSdb, pObj);
+  if (code != 0 && pObj != NULL) {
+    taosRUnLockLatch(&pObj->lock);
+    sdbRelease(pSdb, pObj);
+  }
   mndReleaseUser(pMnode, pOperUser);
 
   // Only failures reported by the protection helpers carry the normalized code
@@ -7315,6 +10066,8 @@ _end:
     return code;
   }
 
+  if (code != 0) return code;
+  if (!mndXnodeViewCurrent(pMnode, term)) return TSDB_CODE_SYN_NOT_LEADER;
   pShow->numOfRows += numOfRows;
   return numOfRows;
 }
@@ -7325,283 +10078,305 @@ static void mndCancelGetNextXnodeJob(SMnode *pMnode, void *pIter) {
 
 static size_t taosCurlWriteData(char *pCont, size_t contLen, size_t nmemb, void *userdata) {
   SCurlResp *pRsp = userdata;
-  if (contLen == 0 || nmemb == 0 || pCont == NULL) {
-    pRsp->dataLen = 0;
-    pRsp->data = NULL;
-    uError("curl response is received, len:%" PRId64, pRsp->dataLen);
+  if (contLen == 0 || nmemb == 0) return 0;
+  if (nmemb > (SIZE_MAX - pRsp->dataLen - 1) / contLen) {
+    pRsp->writeResult = XNODED_WRITE_NO_MEMORY;
     return 0;
   }
-
-  int64_t newDataSize = (int64_t)contLen * nmemb;
-  int64_t size = pRsp->dataLen + newDataSize;
-
-  if (pRsp->data == NULL) {
-    pRsp->data = taosMemoryMalloc(size + 1);
-    if (pRsp->data == NULL) {
-      uError("failed to prepare recv buffer for post rsp, len:%d, code:%s", (int32_t)size + 1, tstrerror(terrno));
-      return 0;  // return the recv length, if failed, return 0
+  size_t bytes = contLen * nmemb;
+  size_t size = pRsp->dataLen + bytes;
+  if (pRsp->dataLen <= XNODED_MAX_ERROR_BYTES && size > XNODED_MAX_ERROR_BYTES) {
+    if (curl_easy_getinfo(pRsp->curl, CURLINFO_RESPONSE_CODE, &pRsp->status) != CURLE_OK) return 0;
+    if (pRsp->status != 200 && pRsp->status != 204) {
+      pRsp->writeResult = XNODED_WRITE_TOO_LARGE;
+      return 0;
     }
-  } else {
-    char *p = taosMemoryRealloc(pRsp->data, size + 1);
-    if (p == NULL) {
-      uError("failed to prepare recv buffer for post rsp, len:%d, code:%s", (int32_t)size + 1, tstrerror(terrno));
-      return 0;  // return the recv length, if failed, return 0
-    }
-
-    pRsp->data = p;
   }
-
-  if (pRsp->data != NULL) {
-    (void)memcpy(pRsp->data + pRsp->dataLen, pCont, newDataSize);
-
-    pRsp->dataLen = size;
-    pRsp->data[size] = 0;
-
-    uDebugL("curl response is received, len:%" PRId64 ", content:%s", size, pRsp->data);
-    return newDataSize;
-  } else {
-    pRsp->dataLen = 0;
-    uError("failed to malloc curl response");
+  char *data = taosMemoryRealloc(pRsp->data, size + 1);
+  if (data == NULL) {
+    pRsp->writeResult = XNODED_WRITE_NO_MEMORY;
     return 0;
   }
+  memcpy(data + pRsp->dataLen, pCont, bytes);
+  data[size] = 0;
+  pRsp->data = data;
+  pRsp->dataLen = size;
+  return bytes;
 }
 
-static int32_t taosCurlGetRequest(const char *url, SCurlResp *pRsp, int64_t timeout, const char *socketPath) {
-  CURL   *curl = NULL;
-  int32_t code = 0;
-  int32_t lino = 0;
-
-  curl = curl_easy_init();
-  if (curl == NULL) {
-    uError("failed to create curl handle");
-    return -1;
-  }
-
-  #ifndef WINDOWS
-  TAOS_CHECK_GOTO(curl_easy_setopt(curl, CURLOPT_UNIX_SOCKET_PATH, socketPath), &lino, _OVER);
-  #endif
-  TAOS_CHECK_GOTO(curl_easy_setopt(curl, CURLOPT_URL, url), &lino, _OVER);
-  TAOS_CHECK_GOTO(curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, taosCurlWriteData), &lino, _OVER);
-  TAOS_CHECK_GOTO(curl_easy_setopt(curl, CURLOPT_WRITEDATA, pRsp), &lino, _OVER);
-  TAOS_CHECK_GOTO(curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, (long)timeout), &lino, _OVER);
-
-  uDebug("curl get request will sent, url:%s", url);
-  CURLcode curlCode = curl_easy_perform(curl);
-  if (curlCode != CURLE_OK) {
-    if (curlCode == CURLE_OPERATION_TIMEDOUT) {
-      mError("xnode failed to perform curl action, code:%d", curlCode);
-      code = TSDB_CODE_MND_XNODE_URL_RESP_TIMEOUT;
-      goto _OVER;
-    }
-    uError("failed to perform curl action, code:%d", curlCode);
-    code = TSDB_CODE_MND_XNODE_URL_CANT_ACCESS;
-    goto _OVER;
-  }
-
-  long http_code = 0;
-  TAOS_CHECK_GOTO(curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code), &lino, _OVER);
-  if (http_code != 200) {
-    code = TSDB_CODE_MND_XNODE_HTTP_CODE_ERROR;
-  }
-
-_OVER:
-  if (curl != NULL) curl_easy_cleanup(curl);
-  XND_LOG_END(code, lino);
-  return code;
+static bool mndXnodedJsonType(const char *contentType) {
+  const char json[] = "application/json";
+  if (contentType == NULL) return false;
+  while (*contentType == ' ' || *contentType == '\t') ++contentType;
+  if (strncasecmp(contentType, json, sizeof(json) - 1) != 0) return false;
+  contentType += sizeof(json) - 1;
+  while (*contentType == ' ' || *contentType == '\t') ++contentType;
+  return *contentType == 0 || *contentType == ';';
 }
 
-static int32_t taosCurlPostRequest(const char *url, SCurlResp *pRsp, const char *buf, int64_t bufLen, int64_t timeout,
-                                   const char *socketPath) {
+static int32_t mndXnodedPerform(EXnodedMethod method, const char *url, int64_t timeout, const char *body,
+                                 const char *socketPath, SCurlResp *pRsp) {
+  int32_t            code = TSDB_CODE_MND_XNODE_URL_CANT_ACCESS;
   struct curl_slist *headers = NULL;
-  CURL              *curl = NULL;
-  int32_t            code = 0;
-  int32_t            lino = 0;
-
-  curl = curl_easy_init();
-  if (curl == NULL) {
-    mError("xnode failed to create curl handle");
-    return -1;
-  }
-
-  headers = curl_slist_append(headers, "Content-Type:application/json;charset=UTF-8");
-  #ifndef WINDOWS
-  TAOS_CHECK_GOTO(curl_easy_setopt(curl, CURLOPT_UNIX_SOCKET_PATH, socketPath), &lino, _OVER);
-  #endif
-  TAOS_CHECK_GOTO(curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers), &lino, _OVER);
-  TAOS_CHECK_GOTO(curl_easy_setopt(curl, CURLOPT_URL, url), &lino, _OVER);
-  TAOS_CHECK_GOTO(curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, taosCurlWriteData), &lino, _OVER);
-  TAOS_CHECK_GOTO(curl_easy_setopt(curl, CURLOPT_WRITEDATA, pRsp), &lino, _OVER);
-  TAOS_CHECK_GOTO(curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, (long)timeout), &lino, _OVER);
-  TAOS_CHECK_GOTO(curl_easy_setopt(curl, CURLOPT_POST, 1L), &lino, _OVER);
-  TAOS_CHECK_GOTO(curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, (long)bufLen), &lino, _OVER);
-  TAOS_CHECK_GOTO(curl_easy_setopt(curl, CURLOPT_POSTFIELDS, buf), &lino, _OVER);
-  TAOS_CHECK_GOTO(curl_easy_setopt(curl, CURLOPT_VERBOSE, 0L), &lino, _OVER);
-  TAOS_CHECK_GOTO(curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L), &lino, _OVER);
-
-  mDebug("xnode curl post request will sent, url:%s len:%" PRId64 " content:%s", url, bufLen, buf);
-  CURLcode curlCode = curl_easy_perform(curl);
-
-  if (curlCode != CURLE_OK) {
-    if (curlCode == CURLE_OPERATION_TIMEDOUT) {
-      mError("xnode failed to perform curl action, code:%d", curlCode);
-      code = TSDB_CODE_MND_XNODE_URL_RESP_TIMEOUT;
+  char              *contentType = NULL;
+  CURL              *curl = curl_easy_init();
+  if (curl == NULL) return TSDB_CODE_OUT_OF_MEMORY;
+  pRsp->curl = curl;
+#ifndef WINDOWS
+  if (curl_easy_setopt(curl, CURLOPT_UNIX_SOCKET_PATH, socketPath) != CURLE_OK) goto _OVER;
+#endif
+  if (curl_easy_setopt(curl, CURLOPT_URL, url) != CURLE_OK) goto _OVER;
+  if (curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, taosCurlWriteData) != CURLE_OK) goto _OVER;
+  if (curl_easy_setopt(curl, CURLOPT_WRITEDATA, pRsp) != CURLE_OK) goto _OVER;
+  if (curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, (long)timeout) != CURLE_OK) goto _OVER;
+  if (curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L) != CURLE_OK) goto _OVER;
+  if (method == XNODED_POST) {
+    headers = curl_slist_append(NULL, "Content-Type:application/json;charset=UTF-8");
+    if (headers == NULL) {
+      code = TSDB_CODE_OUT_OF_MEMORY;
       goto _OVER;
     }
-    uError("xnode failed to perform curl action, code:%d", curlCode);
-    code = TSDB_CODE_MND_XNODE_URL_CANT_ACCESS;
+    if (curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers) != CURLE_OK) goto _OVER;
+    if (curl_easy_setopt(curl, CURLOPT_POSTFIELDS, body != NULL ? body : "") != CURLE_OK) goto _OVER;
+  } else if (method == XNODED_DELETE) {
+    if (curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, "DELETE") != CURLE_OK) goto _OVER;
+  }
+
+  CURLcode result = curl_easy_perform(curl);
+  if (result != CURLE_OK) {
+    if (pRsp->writeResult == XNODED_WRITE_TOO_LARGE) {
+      code = TSDB_CODE_MND_XNODE_HTTP_CODE_ERROR;
+    } else if (pRsp->writeResult == XNODED_WRITE_NO_MEMORY) {
+      code = TSDB_CODE_OUT_OF_MEMORY;
+    } else {
+      code = result == CURLE_OPERATION_TIMEDOUT ? TSDB_CODE_MND_XNODE_URL_RESP_TIMEOUT
+                                                : TSDB_CODE_MND_XNODE_URL_CANT_ACCESS;
+    }
     goto _OVER;
   }
-
-  long http_code = 0;
-  TAOS_CHECK_GOTO(curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code), &lino, _OVER);
-  if (http_code != 200) {
-    mError("xnode failed to perform curl action, http code:%ld", http_code);
-    code = TSDB_CODE_MND_XNODE_HTTP_CODE_ERROR;
-  }
+  if (curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &pRsp->status) != CURLE_OK) goto _OVER;
+  if (curl_easy_getinfo(curl, CURLINFO_CONTENT_TYPE, &contentType) != CURLE_OK) goto _OVER;
+  pRsp->isJson = mndXnodedJsonType(contentType);
+  code = TSDB_CODE_SUCCESS;
 
 _OVER:
-  if (curl != NULL) {
-    curl_slist_free_all(headers);
-    curl_easy_cleanup(curl);
-  }
-  XND_LOG_END(code, lino);
+  curl_slist_free_all(headers);
+  curl_easy_cleanup(curl);
+  pRsp->curl = NULL;
   return code;
 }
 
-static int32_t taosCurlDeleteRequest(const char *url, SCurlResp *pRsp, int64_t timeout, const char *socketPath) {
-  CURL   *curl = NULL;
-  int32_t code = 0;
-  int32_t lino = 0;
+typedef struct {
+  const char *id;
+  const char *reason;
+  const char *message;
+  uint32_t    nodeId;
+  uint32_t    jobs;
+} SXnodedError;
 
-  curl = curl_easy_init();
-  if (curl == NULL) {
-    uError("xnode failed to create curl handle");
-    return -1;
+static bool mndXnodedReadPositiveInt(const char *data, SXnodeJsonSpan span, uint32_t limit, uint32_t *value) {
+  if (!span.present) return true;
+  uint32_t result = 0;
+  for (int32_t pos = span.start; pos < span.end; ++pos) {
+    if (data[pos] < '0' || data[pos] > '9') return false;
+    uint32_t digit = (uint32_t)(data[pos] - '0');
+    if (result > (limit - digit) / 10) return false;
+    result = result * 10 + digit;
   }
-
-  #ifndef WINDOWS
-  if (curl_easy_setopt(curl, CURLOPT_UNIX_SOCKET_PATH, socketPath)) goto _OVER;
-  #endif
-  if (curl_easy_setopt(curl, CURLOPT_URL, url) != 0) goto _OVER;
-  if (curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, "DELETE") != 0) goto _OVER;
-  if (curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, taosCurlWriteData) != 0) goto _OVER;
-  if (curl_easy_setopt(curl, CURLOPT_WRITEDATA, pRsp) != 0) goto _OVER;
-  if (curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, (long)timeout) != 0) goto _OVER;
-
-  uDebug("xnode curl get request will sent, url:%s", url);
-  CURLcode curlCode = curl_easy_perform(curl);
-  if (curlCode != CURLE_OK) {
-    uError("xnode failed to perform curl action, curl code:%d", curlCode);
-    if (curlCode == CURLE_OPERATION_TIMEDOUT) {
-      code = TSDB_CODE_MND_XNODE_URL_RESP_TIMEOUT;
-      goto _OVER;
-    }
-    code = TSDB_CODE_MND_XNODE_URL_CANT_ACCESS;
-    goto _OVER;
-  }
-
-  long http_code = 0;
-  TAOS_CHECK_GOTO(curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &http_code), &lino, _OVER);
-  if (http_code != 200 && http_code != 204) {
-    uError("xnode curl request response http code:%ld", http_code);
-    code = TSDB_CODE_MND_XNODE_HTTP_CODE_ERROR;
-  }
-
-_OVER:
-  if (curl != NULL) curl_easy_cleanup(curl);
-  XND_LOG_END(code, lino);
-  return code;
+  if (result == 0) return false;
+  *value = result;
+  return true;
 }
 
-SJson *mndSendReqRetJson(const char *url, EHttpType type, int64_t timeout, const char *buf, int64_t bufLen) {
-  SJson    *pJson = NULL;
-  SCurlResp curlRsp = {0};
-  char      socketPath[PATH_MAX] = {0};
-
-  getXnodedPipeName(socketPath, sizeof(socketPath));
-  #ifndef WINDOWS
-  int32_t sockCode = taosCheckPrivateSocket(socketPath);
-  if (sockCode != TSDB_CODE_SUCCESS) {
-    uError("xnode failed to send request, socket path:%s is unavailable or untrusted since %s", socketPath,
-           tstrerror(sockCode));
-    terrno = TSDB_CODE_MND_XNODE_URL_CANT_ACCESS;
-    goto _EXIT;
+static cJSON *mndParseXnodedError(const SXnodedResponse *pRsp, SXnodedError *error) {
+  if (!pRsp->isJson || pRsp->data == NULL || pRsp->dataLen == 0) return NULL;
+  enum { XNODED_PARAM_NODE_ID, XNODED_PARAM_JOBS, XNODED_PARAM_COUNT };
+  SXnodeJsonField params[XNODED_PARAM_COUNT + 1] = {
+      [XNODED_PARAM_NODE_ID] = {.name = "xnode_id"}, [XNODED_PARAM_JOBS] = {.name = "jobs"}};
+  SXnodeJsonField fields[] = {{.name = "error_id"}, {.name = "params", .members = params}, {.name = "message"}, {0}};
+  int32_t         len = (int32_t)pRsp->dataLen;
+  int32_t         pos = 0;
+  mndXnodeSkipJsonWhitespace(pRsp->data, len, &pos);
+  if (!mndXnodeUtf8Valid(pRsp->data, len) || mndXnodeScanJsonValue(pRsp->data, len, &pos, 0, fields) != 0 ||
+      !mndXnodedReadPositiveInt(pRsp->data, params[XNODED_PARAM_NODE_ID].span, INT32_MAX, &error->nodeId) ||
+      !mndXnodedReadPositiveInt(pRsp->data, params[XNODED_PARAM_JOBS].span, UINT32_MAX, &error->jobs)) {
+    return NULL;
   }
-  #endif
-  if (type == HTTP_TYPE_GET) {
-    if ((terrno = taosCurlGetRequest(url, &curlRsp, timeout, socketPath)) != 0) {
-      goto _OVER;
+  mndXnodeSkipJsonWhitespace(pRsp->data, len, &pos);
+  return pos == len ? cJSON_ParseWithLength(pRsp->data, len) : NULL;
+}
+
+static bool mndXnodedMessageValid(const char *message) {
+  if (message == NULL) return false;
+  for (size_t pos = 0; message[pos] != '\0'; ++pos) {
+    if (pos >= XNODED_MAX_MESSAGE_BYTES || (unsigned char)message[pos] < 0x20) return false;
+  }
+  return true;
+}
+
+static int32_t mndDecodeXnodedError(EXnodedOp op, int32_t nodeId, long status, const cJSON *root, SXnodedError *error) {
+  error->reason = "invalid error object";
+  if (!cJSON_IsObject(root)) return TSDB_CODE_MND_XNODE_HTTP_CODE_ERROR;
+  const char *name = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(root, "error_id"));
+  if (name == NULL || !cJSON_IsObject(cJSON_GetObjectItemCaseSensitive(root, "params"))) {
+    return TSDB_CODE_MND_XNODE_HTTP_CODE_ERROR;
+  }
+  size_t nameLen = strlen(name);
+  if (name[0] < 'A' || name[0] > 'Z' || nameLen > 64 || strspn(name, "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_") != nameLen) {
+    return TSDB_CODE_MND_XNODE_HTTP_CODE_ERROR;
+  }
+  error->id = name;
+  if (strcmp(name, "XNODED_ERROR") == 0) {
+    error->reason = "controller error";
+    const char *message = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(root, "message"));
+    if (mndXnodedMessageValid(message)) error->message = message;
+    return TSDB_CODE_MND_XNODE_HTTP_CODE_ERROR;
+  }
+  error->reason = "unexpected HTTP status";
+  if (status != 409) return TSDB_CODE_MND_XNODE_HTTP_CODE_ERROR;
+  error->reason = "unexpected operation or parameters";
+  if (strcmp(name, "XNODE_OWNED_BY_OTHER_CLUSTER") == 0) {
+    if (op != XNODED_CREATE || error->nodeId != 0 || error->jobs != 0) return TSDB_CODE_MND_XNODE_HTTP_CODE_ERROR;
+    return TSDB_CODE_MND_XNODE_OWNED_BY_OTHER_CLUSTER;
+  }
+  bool matchesNode = nodeId > 0 && error->nodeId == (uint32_t)nodeId;
+  if (strcmp(name, "XNODE_BUSY") == 0) {
+    if ((op != XNODED_DRAIN && op != XNODED_UNDRAIN) || !matchesNode || error->jobs != 0) {
+      return TSDB_CODE_MND_XNODE_HTTP_CODE_ERROR;
     }
-  } else if (type == HTTP_TYPE_POST) {
-    if ((terrno = taosCurlPostRequest(url, &curlRsp, buf, bufLen, timeout, socketPath)) != 0) {
-      goto _OVER;
+    return TSDB_CODE_MND_XNODE_BUSY;
+  }
+  if (strcmp(name, "XNODE_HAS_JOBS") == 0) {
+    if (op != XNODED_UNDRAIN || !matchesNode || error->jobs == 0) {
+      return TSDB_CODE_MND_XNODE_HTTP_CODE_ERROR;
     }
-  } else if (type == HTTP_TYPE_DELETE) {
-    if ((terrno = taosCurlDeleteRequest(url, &curlRsp, timeout, socketPath)) != 0) {
-      goto _OVER;
-    }
+    return TSDB_CODE_MND_XNODE_HAS_JOBS;
+  }
+  error->reason = "unknown error id";
+  return TSDB_CODE_MND_XNODE_HTTP_CODE_ERROR;
+}
+
+static void mndXnodedErrorDetail(SRpcMsg *pReq, int32_t code, int32_t nodeId, const SXnodedError *error) {
+  if (pReq == NULL) return;
+  char detail[XNODED_MAX_MESSAGE_BYTES + 128] = {0};
+  if (code == TSDB_CODE_MND_XNODE_BUSY) {
+    (void)snprintf(detail, sizeof(detail), "Xnode %d is busy; retry later", nodeId);
+  } else if (code == TSDB_CODE_MND_XNODE_HAS_JOBS) {
+    (void)snprintf(detail, sizeof(detail), "Xnode %d still has %" PRIu32 " job(s); drop or move them before undraining",
+                   nodeId, error->jobs);
+  } else if (code == TSDB_CODE_MND_XNODE_OWNED_BY_OTHER_CLUSTER) {
+    tstrncpy(detail, tstrerror(code), sizeof(detail));
+  } else if (error->message != NULL && error->message[0] != 0) {
+    (void)snprintf(detail, sizeof(detail), "%s, since: %s", tstrerror(code), error->message);
   } else {
-    uError("xnode invalid http type:%d", type);
-    terrno = TSDB_CODE_MND_XNODE_INVALID_MSG;
-    goto _EXIT;
+    return;
   }
-
-_OVER:
-  if (terrno == TSDB_CODE_SUCCESS) {
-    if (curlRsp.data == NULL || curlRsp.dataLen == 0) {
-      pJson = tjsonCreateObject();
-      goto _EXIT;
-    }
-    pJson = tjsonParse(curlRsp.data);
-    if (pJson == NULL) {
-      terrno = TSDB_CODE_INVALID_JSON_FORMAT;
-      goto _EXIT;
-    }
-  } else if (terrno == TSDB_CODE_MND_XNODE_HTTP_CODE_ERROR) {
-    pJson = tjsonCreateObject();
-    char *buf = taosMemCalloc(1, curlRsp.dataLen + 1);
-    (void)memcpy(buf, curlRsp.data, curlRsp.dataLen);
-    if (tjsonAddStringToObject(pJson, "__inner_error", buf) != TSDB_CODE_SUCCESS) {
-      taosMemoryFreeClear(buf);
-      goto _EXIT;
-    }
-    taosMemoryFreeClear(buf);
-  }
-
-_EXIT:
-  if (curlRsp.data != NULL) taosMemoryFreeClear(curlRsp.data);
-  if (terrno != TSDB_CODE_SUCCESS) {
-    mError("xnode failed to send request, url: %s, since:%s", url, tstrerror(terrno));
-  }
-  return pJson;
+  int32_t length = (int32_t)strlen(detail) + 1;
+  void   *response = rpcMallocCont(length);
+  if (response == NULL) return;
+  memcpy(response, detail, length);
+  pReq->info.rsp = response;
+  pReq->info.rspLen = length;
 }
 
-static int32_t mndGetXnodeStatus(SXnodeObj *pObj, char *status, int32_t statusLen) {
-  int32_t code = 0;
-  SJson  *pJson = NULL;
+static void mndLogXnodedFailure(EXnodedOp op, SXnodedRequestTarget target, long status, int32_t code,
+                                const char *errorId, const char *reason) {
+  char context[80] = {0};
+  if (op == XNODED_REBALANCE_MANUAL) {
+    (void)snprintf(context, sizeof(context), ", task:%d, job:%d, node:%d", target.taskId, target.jobId, target.xnodeId);
+  } else if (op == XNODED_AGENT_ADD || op == XNODED_AGENT_DROP) {
+    (void)snprintf(context, sizeof(context), ", agent:%d", target.agentId);
+  } else if (target.taskId != 0) {
+    (void)snprintf(context, sizeof(context), ", task:%d", target.taskId);
+  } else if (target.xnodeId != 0) {
+    (void)snprintf(context, sizeof(context), ", node:%d", target.xnodeId);
+  }
+  mError("xnoded %s failed%s, HTTP status:%ld, error_id:%s, reason:%s, code:0x%x:%s", xnodedOps[op].name, context,
+         status, errorId != NULL ? errorId : "-", reason, code, tstrerror(code));
+}
 
-  char xnodeUrl[TSDB_XNODE_URL_LEN + 1] = {0};
-  snprintf(xnodeUrl, TSDB_XNODE_URL_LEN + 1, "%s/xnode/%d", XNODED_PIPE_SOCKET_URL, pObj->id);
-  pJson = mndSendReqRetJson(xnodeUrl, HTTP_TYPE_GET, defaultTimeout, NULL, 0);
-  if (pJson == NULL) {
-    code = terrno;
-    goto _OVER;
+static void mndLogXnodedOversizedError(EXnodedOp op, SXnodedRequestTarget target, long status) {
+  char reason[64] = {0};
+  (void)snprintf(reason, sizeof(reason), "error body exceeds %d bytes", XNODED_MAX_ERROR_BYTES);
+  mndLogXnodedFailure(op, target, status, TSDB_CODE_MND_XNODE_HTTP_CODE_ERROR, NULL, reason);
+}
+
+static bool mndXnodedOpValid(EXnodedOp op) {
+  return (unsigned)op < sizeof(xnodedOps) / sizeof(xnodedOps[0]) && xnodedOps[op].name != NULL;
+}
+
+int32_t mndHandleXnodedResponse(EXnodedOp op, SXnodedRequestTarget target, const SXnodedResponse *pRsp, SRpcMsg *pReq,
+                                 SJson **ppJson) {
+  if (ppJson != NULL) *ppJson = NULL;
+  if (!mndXnodedOpValid(op) || pRsp == NULL) TAOS_RETURN(TSDB_CODE_INVALID_PARA);
+  if (pRsp->status == 200 || (pRsp->status == 204 && xnodedOps[op].method == XNODED_DELETE)) {
+    if (pRsp->dataLen == 0 && ppJson == NULL) TAOS_RETURN(TSDB_CODE_SUCCESS);
+    cJSON *root = pRsp->dataLen == 0 ? cJSON_CreateObject() : cJSON_ParseWithLength(pRsp->data, pRsp->dataLen);
+    if (root == NULL) {
+      int32_t code = pRsp->dataLen == 0 ? TSDB_CODE_OUT_OF_MEMORY : TSDB_CODE_INVALID_JSON_FORMAT;
+      const char *reason = pRsp->dataLen == 0 ? "response allocation failed" : "failed to parse success response";
+      mndLogXnodedFailure(op, target, pRsp->status, code, NULL, reason);
+      TAOS_RETURN(code);
+    }
+    if (cJSON_IsObject(root) && cJSON_GetObjectItemCaseSensitive(root, "error_id") != NULL) {
+      mndLogXnodedFailure(op, target, pRsp->status, TSDB_CODE_MND_XNODE_HTTP_CODE_ERROR, NULL,
+                          "error_id in success response");
+      cJSON_Delete(root);
+      TAOS_RETURN(TSDB_CODE_MND_XNODE_HTTP_CODE_ERROR);
+    }
+    if (ppJson != NULL) {
+      *ppJson = root;
+    } else {
+      cJSON_Delete(root);
+    }
+    TAOS_RETURN(TSDB_CODE_SUCCESS);
   }
 
-  code = tjsonGetStringValue2(pJson, "status", status, statusLen);
-  if (code < 0) {
-    code = TSDB_CODE_INVALID_JSON_FORMAT;
-    goto _OVER;
+  if (pRsp->dataLen > XNODED_MAX_ERROR_BYTES) {
+    mndLogXnodedOversizedError(op, target, pRsp->status);
+    TAOS_RETURN(TSDB_CODE_MND_XNODE_HTTP_CODE_ERROR);
   }
-  if (strlen(status) == 0) {
-    code = TSDB_CODE_MND_XNODE_INVALID_MSG;
-    goto _OVER;
-  }
-
-_OVER:
-  if (pJson != NULL) tjsonDelete(pJson);
+  SXnodedError error = {0};
+  cJSON       *root = mndParseXnodedError(pRsp, &error);
+  int32_t      code = mndDecodeXnodedError(op, target.xnodeId, pRsp->status, root, &error);
+  const char  *reason = !pRsp->isJson ? "unexpected media type" : error.reason;
+  mndLogXnodedFailure(op, target, pRsp->status, code, error.id,
+                      code == TSDB_CODE_MND_XNODE_HTTP_CODE_ERROR ? reason : "business error");
+  mndXnodedErrorDetail(pReq, code, target.xnodeId, &error);
+  cJSON_Delete(root);
   TAOS_RETURN(code);
 }
+
+int32_t mndXnodedRequest(EXnodedOp op, const char *url, SXnodedRequestTarget target, int64_t timeout, const char *body,
+                          SRpcMsg *pReq, SJson **ppJson) {
+  if (ppJson != NULL) *ppJson = NULL;
+  if (!mndXnodedOpValid(op)) TAOS_RETURN(TSDB_CODE_INVALID_PARA);
+  char socketPath[PATH_MAX] = {0};
+  getXnodedPipeName(socketPath, sizeof(socketPath));
+#ifndef WINDOWS
+  int32_t sockCode = taosCheckPrivateSocket(socketPath);
+  if (sockCode != TSDB_CODE_SUCCESS) {
+    char reason[256] = {0};
+    (void)snprintf(reason, sizeof(reason), "socket unavailable since %s", tstrerror(sockCode));
+    mndLogXnodedFailure(op, target, 0, TSDB_CODE_MND_XNODE_URL_CANT_ACCESS, NULL, reason);
+    TAOS_RETURN(TSDB_CODE_MND_XNODE_URL_CANT_ACCESS);
+  }
+#endif
+  SCurlResp response = {0};
+  int32_t   code = mndXnodedPerform(xnodedOps[op].method, url, timeout, body, socketPath, &response);
+  if (code == TSDB_CODE_SUCCESS) {
+    SXnodedResponse result = {response.status, response.isJson, response.data, response.dataLen};
+    code = mndHandleXnodedResponse(op, target, &result, pReq, ppJson);
+  } else if (response.writeResult == XNODED_WRITE_TOO_LARGE) {
+    mndLogXnodedOversizedError(op, target, response.status);
+  } else {
+    const char *reason = code == TSDB_CODE_OUT_OF_MEMORY ? "request allocation failed" : "HTTP transfer failed";
+    mndLogXnodedFailure(op, target, response.status, code, NULL, reason);
+  }
+  taosMemoryFree(response.data);
+  TAOS_RETURN(code);
+}
+
 
 /** xnode agent section **/
 
@@ -7856,7 +10631,7 @@ static int32_t mndXnodeCheckJobObjPrivilegeByUser(SMnode *pMnode, SUserObj *curU
     return TSDB_CODE_INVALID_PARA;
   }
 
-  SXnodeTaskObj *pTask = mndAcquireXnodeTaskById(pMnode, pJob->taskId);
+  SXnodeTaskObj *pTask = mndAcquireXnodeTask(pMnode, pJob->taskId);
   if (pTask != NULL) {
     int32_t code = mndXnodeCheckTaskObjPrivilegeByUser(pMnode, curUser, pTask, priv);
     mndReleaseXnodeTask(pMnode, pTask);
@@ -7897,6 +10672,7 @@ static int32_t mndValidateXnodePermissions(SMnode *pMnode, SRpcMsg *pReq, EOperT
     case MND_OPER_CREATE_XNODE:        privType = PRIV_NODE_CREATE; break;
     case MND_OPER_UPDATE_XNODE:        privType = PRIV_NODE_ALTER; break;
     case MND_OPER_DRAIN_XNODE:         privType = PRIV_NODE_ALTER; break;
+    case MND_OPER_UNDRAIN_XNODE:       privType = PRIV_NODE_ALTER; break;
     case MND_OPER_RESTART_XNODE:       privType = PRIV_NODE_ALTER; break;
     case MND_OPER_DROP_XNODE:          privType = PRIV_NODE_DROP; break;
     case MND_OPER_CREATE_XNODE_AGENT:  privType = PRIV_NODE_CREATE; break;
@@ -8586,7 +11362,8 @@ static int32_t mndCreateXnodeAgent(SMnode *pMnode, SRpcMsg *pReq, SMCreateXnodeA
   if (pAgentObj->token == NULL) goto _OVER;
   (void)memcpy(pAgentObj->token, token, pAgentObj->tokenLen - 1);
 
-  pTrans = mndTransCreate(pMnode, TRN_POLICY_ROLLBACK, TRN_CONFLICT_NOTHING, pReq, "create-xnode-agent");
+  pTrans = mndXnodeTransCreate(pMnode, TRN_POLICY_ROLLBACK, TRN_CONFLICT_NOTHING, pReq, "create-xnode-agent",
+                              MND_OPER_CREATE_XNODE_AGENT);
   if (pTrans == NULL) {
     code = TSDB_CODE_MND_RETURN_VALUE_NULL;
     if (terrno != 0) {
@@ -8612,7 +11389,6 @@ _OVER:
 
 static int32_t httpCreateAgent(SXnodeAgentObj *pObj) {
   int32_t code = 0;
-  SJson  *pJson = NULL;
   SJson  *postContent = NULL;
   char   *pContStr = NULL;
 
@@ -8629,7 +11405,8 @@ static int32_t httpCreateAgent(SXnodeAgentObj *pObj) {
     code = terrno;
     goto _OVER;
   }
-  pJson = mndSendReqRetJson(xnodeUrl, HTTP_TYPE_POST, defaultTimeout, pContStr, strlen(pContStr));
+  (void)mndXnodedRequest(XNODED_AGENT_ADD, xnodeUrl, (SXnodedRequestTarget){.agentId = pObj->id}, defaultTimeout,
+                         pContStr, NULL, NULL);
 
 _OVER:
   if (postContent != NULL) {
@@ -8638,17 +11415,27 @@ _OVER:
   if (pContStr != NULL) {
     taosMemFree(pContStr);
   }
-  if (pJson != NULL) {
-    tjsonDelete(pJson);
-  }
   TAOS_RETURN(code);
+}
+
+typedef struct {
+  SRpcMsg               *req;
+  SMCreateXnodeAgentReq *create;
+  SXnodeAgentObj        *agent;
+} SXnodeAgentWrite;
+
+static int32_t mndWriteXnodeAgentCreate(SMnode *pMnode, void *arg) {
+  SXnodeAgentWrite *write = arg;
+  int32_t code = mndCheckXnodeAgentExists(pMnode, write->create->name.ptr);
+  if (code != 0) return code;
+  return mndCreateXnodeAgent(pMnode, write->req, write->create, &write->agent);
 }
 
 static int32_t mndProcessCreateXnodeAgentReq(SRpcMsg *pReq) {
   SMnode               *pMnode = pReq->info.node;
   int32_t               code = 0;
-  SXnodeAgentObj       *pObj = NULL;
   SMCreateXnodeAgentReq createReq = {0};
+  SXnodeAgentWrite      write = {.req = pReq, .create = &createReq};
 
   code = mndValidateXnodePermissions(pMnode, pReq, MND_OPER_CREATE_XNODE_AGENT);
   if (code != TSDB_CODE_SUCCESS) {
@@ -8662,21 +11449,19 @@ static int32_t mndProcessCreateXnodeAgentReq(SRpcMsg *pReq) {
     TAOS_RETURN(code);
   }
 
-  TAOS_CHECK_GOTO(mndCheckXnodeAgentExists(pMnode, createReq.name.ptr), NULL, _OVER);
-
-  TAOS_CHECK_GOTO(mndCreateXnodeAgent(pMnode, pReq, &createReq, &pObj), NULL, _OVER);
+  TAOS_CHECK_GOTO(mndRunXnodeWrite(pMnode, mndWriteXnodeAgentCreate, &write), NULL, _OVER);
   code = TSDB_CODE_ACTION_IN_PROGRESS;
 
-  (void)httpCreateAgent(pObj);
+  (void)httpCreateAgent(write.agent);
 
 _OVER:
   if (code != 0 && code != TSDB_CODE_ACTION_IN_PROGRESS) {
     mError("xnode agent:%s, failed to create since %s", createReq.name.ptr ? createReq.name.ptr : "unknown",
            tstrerror(code));
   }
-  if (pObj != NULL) {
-    mndFreeXnodeAgent(pObj);
-    taosMemoryFree(pObj);
+  if (write.agent != NULL) {
+    mndFreeXnodeAgent(write.agent);
+    taosMemoryFree(write.agent);
   }
   tFreeSMCreateXnodeAgentReq(&createReq);
   TAOS_RETURN(code);
@@ -8711,7 +11496,8 @@ static int32_t mndUpdateXnodeAgent(SMnode *pMnode, SRpcMsg *pReq, const SXnodeAg
   }
   agentObjRef.updateTime = taosGetTimestampMs();
 
-  pTrans = mndTransCreate(pMnode, TRN_POLICY_ROLLBACK, TRN_CONFLICT_NOTHING, pReq, "update-xnode-agent");
+  pTrans = mndXnodeTransCreate(pMnode, TRN_POLICY_ROLLBACK, TRN_CONFLICT_NOTHING, pReq, "update-xnode-agent",
+                              MND_OPER_UPDATE_XNODE_AGENT);
   if (pTrans == NULL) {
     code = TSDB_CODE_MND_RETURN_VALUE_NULL;
     if (terrno != 0) code = terrno;
@@ -8822,7 +11608,8 @@ static int32_t mndDropXnodeAgent(SMnode *pMnode, SRpcMsg *pReq, SXnodeAgentObj *
     code = TSDB_CODE_INVALID_PARA;
     return code;
   }
-  STrans *pTrans = mndTransCreate(pMnode, TRN_POLICY_RETRY, TRN_CONFLICT_NOTHING, pReq, "drop-xnode-agent");
+  STrans *pTrans = mndXnodeTransCreate(pMnode, TRN_POLICY_RETRY, TRN_CONFLICT_NOTHING, pReq, "drop-xnode-agent",
+                                       MND_OPER_DROP_XNODE_AGENT);
   TSDB_CHECK_NULL(pTrans, code, lino, _OVER, terrno);
   mndTransSetSerial(pTrans);
   mDebug("trans:%d, to drop xnode agent:%d", pTrans->id, pAgent->id);
@@ -8834,6 +11621,11 @@ static int32_t mndDropXnodeAgent(SMnode *pMnode, SRpcMsg *pReq, SXnodeAgentObj *
 _OVER:
   mndTransDrop(pTrans);
   TAOS_RETURN(code);
+}
+
+static int32_t mndWriteXnodeAgentDrop(SMnode *pMnode, void *arg) {
+  SXnodeAgentWrite *write = arg;
+  return mndDropXnodeAgent(pMnode, write->req, write->agent);
 }
 
 static int32_t mndProcessDropXnodeAgentReq(SRpcMsg *pReq) {
@@ -8865,15 +11657,13 @@ static int32_t mndProcessDropXnodeAgentReq(SRpcMsg *pReq) {
     goto _OVER;
   }
 
-  // send request to drop xnode task
   char xnodeUrl[TSDB_XNODE_URL_LEN + 1] = {0};
   snprintf(xnodeUrl, TSDB_XNODE_URL_LEN + 1, "%s/agent/%d", XNODED_PIPE_SOCKET_URL, pObj->id);
-  SJson *pJson = mndSendReqRetJson(xnodeUrl, HTTP_TYPE_DELETE, defaultTimeout, NULL, 0);
-  if (pJson) {
-    tjsonDelete(pJson);
-  }
+  (void)mndXnodedRequest(XNODED_AGENT_DROP, xnodeUrl, (SXnodedRequestTarget){.agentId = pObj->id}, defaultTimeout,
+                         NULL, NULL, NULL);
 
-  code = mndDropXnodeAgent(pMnode, pReq, pObj);
+  SXnodeAgentWrite write = {.req = pReq, .agent = pObj};
+  code = mndRunXnodeWrite(pMnode, mndWriteXnodeAgentDrop, &write);
   if (code == 0) {
     code = TSDB_CODE_ACTION_IN_PROGRESS;
   }
@@ -8969,6 +11759,10 @@ int32_t mndStartXnoded(SMnode *pMnode, const char *user, const char *pass, const
 
   pOption.dnodeId = pMnode->selfDnodeId;
   pOption.clusterId = pMnode->clusterId;
+  pOption.leaderTerm = mndGetTerm(pMnode);
+  if (pOption.leaderTerm < 0) {
+    return (int32_t)pOption.leaderTerm;
+  }
 
   SEpSet epset = mndGetDnodeEpsetById(pMnode, pMnode->selfDnodeId);
   if (epset.numOfEps == 0) {
@@ -9010,13 +11804,61 @@ void mndXnodeHandleBecomeNotLeader() {
   mndCloseXnd();
 }
 
-int32_t mndRestartXnoded(SMnode *pMnode) {
+static int32_t mndRestartXnoded(SMnode *pMnode, const SMUpdateXnodeReq *pUpdate) {
+  if (mndGetStop(pMnode)) return TSDB_CODE_MNODE_STOPPED;
+  if (!mndIsLeader(pMnode)) return terrno;
+  int64_t term = mndGetTerm(pMnode);
   mInfo("mndxnode restart xnoded");
-  SXnodeUserPassObj *pObj = mndAcquireFirstXnodeUserPass(pMnode);
-  if (pObj == NULL) {
-    mInfo("mndXnode restart found no xnoded user pass");
-    return TSDB_CODE_MND_XNODE_USER_PASS_NOT_EXIST;
+
+  SXnodeUserPassObj *pObj = NULL;
+  const char        *user = NULL;
+  const char        *pass = NULL;
+  const char        *token = NULL;
+
+  if (pUpdate != NULL) {
+    // ALTER can reach this point while its credential transaction is still
+    // completing on the write worker, so the stored row may still hold the
+    // previous credential. That transaction only carries a commit action and
+    // has no automatic rollback path, and the ALTER response is sent when the
+    // transaction reaches FINISH, so restart with the requested credential and
+    // let the stored row catch up instead of failing and suppressing later
+    // restarts for the whole term.
+    user = pUpdate->user.ptr;
+    pass = pUpdate->pass.ptr;
+    token = pUpdate->token.ptr;
+    if (token == NULL && (user == NULL || pass == NULL)) {
+      return TSDB_CODE_MND_XNODE_NEED_USER_PASS;
+    }
+
+    // Diagnostic only: log when the row has not caught up yet.
+    pObj = mndAcquireFirstXnodeUserPass(pMnode);
+    if (pObj != NULL) {
+      bool committed = false;
+      taosRLockLatch(&pObj->lock);
+      committed = mndXnodeCredentialEquals(pObj, user, pUpdate->user.len + 1, pass, pUpdate->pass.len + 1,
+                                           &pUpdate->token);
+      taosRUnLockLatch(&pObj->lock);
+      mndReleaseXnodeUserPass(pMnode, pObj);
+      pObj = NULL;
+      if (!committed) {
+        mInfo("xnode: credential transaction is still in flight, restarting xnoded with the requested credential");
+      }
+    }
+  } else {
+    pObj = mndAcquireFirstXnodeUserPass(pMnode);
+    if (pObj == NULL) {
+      mInfo("mndXnode restart found no xnoded user pass");
+      return TSDB_CODE_MND_XNODE_USER_PASS_NOT_EXIST;
+    }
+    (void)atomic_add_fetch_64(&pMnode->xnodeRestartVersion, 1);
+    user = pObj->user;
+    pass = pObj->pass;
+    token = pObj->token;
   }
+
+  // Publish the restart state only once a restart is actually going to happen.
+  atomic_store_64(&pMnode->xnodeRestartTerm, term);
+  atomic_store_32(&pMnode->xnodeRestartStatus, TSDB_CODE_MND_XNODE_URL_CANT_ACCESS);
 
   mndCloseXnd();
 
@@ -9024,17 +11866,41 @@ int32_t mndRestartXnoded(SMnode *pMnode) {
   // forked xnoded process a short grace period to release its resources before
   // starting the new instance.
   taosMsleep(200);
-  int32_t code = mndStartXnoded(pMnode, pObj->user, pObj->pass, pObj->token);
-  mndReleaseXnodeUserPass(pMnode, pObj);
-  if (code != TSDB_CODE_SUCCESS) {
-    return code;
+  int32_t code = TSDB_CODE_SUCCESS;
+  if (mndGetStop(pMnode)) {
+    code = TSDB_CODE_MNODE_STOPPED;
+  } else if (!mndIsLeader(pMnode)) {
+    code = terrno;
+  } else if (term != mndGetTerm(pMnode)) {
+    code = TSDB_CODE_SYN_NOT_LEADER;
+  } else if (pObj != NULL) {
+    taosRLockLatch(&pObj->lock);
+    code = mndStartXnoded(pMnode, pObj->user, pObj->pass, pObj->token);
+    taosRUnLockLatch(&pObj->lock);
+  } else {
+    code = mndStartXnoded(pMnode, user, pass, token);
   }
-  code = mndWaitXnodedSocket(pMnode, createXnodeHttpTimeout);
+  if (pObj != NULL) mndReleaseXnodeUserPass(pMnode, pObj);
+  if (code != TSDB_CODE_SUCCESS) goto _OVER;
+  atomic_store_32(&pMnode->xnodeRestartStatus, TSDB_CODE_SUCCESS);
+  if (pUpdate == NULL) {
+    // Explicit RESTART XNODE must report success only after the control API answers.
+    code = mndWaitXnodedService(pMnode, createXnodeHttpTimeout);
+  } else {
+    // ALTER-triggered restarts only need the endpoint to exist before the ALTER
+    // response is delivered.
+    code = mndWaitXnodedListener(pMnode, createXnodeHttpTimeout);
+  }
   if (code != TSDB_CODE_SUCCESS) {
     mError("mndxnode xnoded restart is still being monitored after readiness check failed since %s",
            tstrerror(code));
-    return code;
+    goto _OVER;
   }
   mInfo("mndxnode xnoded restarted");
-  return TSDB_CODE_SUCCESS;
+
+_OVER:
+  if (pUpdate == NULL) {
+    (void)atomic_add_fetch_64(&pMnode->xnodeRestartVersion, 1);
+  }
+  return code;
 }

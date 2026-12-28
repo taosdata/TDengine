@@ -18,6 +18,7 @@
 from new_test_framework.utils import tdLog, tdSql, etool
 import json
 import os
+import shutil
 
 
 class TestTaosBackupPrimaryKey:
@@ -39,11 +40,10 @@ class TestTaosBackupPrimaryKey:
             tdLog.info("taosBenchmark found at %s" % benchmark)
 
         tmpdir = "./tmp"
-        if not os.path.exists(tmpdir):
-            os.makedirs(tmpdir)
-        else:
+        if os.path.exists(tmpdir):
             tdLog.info("tmp directory exists, clearing data.")
-            os.system("rm -rf %s/*" % tmpdir)
+            shutil.rmtree(tmpdir, ignore_errors=True)
+        os.makedirs(tmpdir, exist_ok=True)
 
         return taosbackup, benchmark, tmpdir
 

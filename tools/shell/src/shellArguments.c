@@ -31,7 +31,7 @@ char   configDirShell[PATH_MAX] = {0};
 #define SHELL_CFG_DIR  "Configuration directory."
 #define SHELL_DMP_CFG  "Dump configuration."
 #define SHELL_CMD      "Commands to run without enter the shell."
-#define SHELL_RAW_TIME "Output time as uint64_t."
+#define SHELL_RAW_TIME "Output raw timestamps as signed 64-bit integers."
 #define SHELL_FILE     "Script to run without enter the shell."
 #define SHELL_DB       "Database to use when connecting to the server."
 #define SHELL_CHECK    "Check the service status."

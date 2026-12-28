@@ -47,6 +47,7 @@
 #include "mndRole.h"
 #include "mndRsma.h"
 #include "mndScan.h"
+#include "mndLastCache.h"
 #include "mndScanDetail.h"
 #include "mndSecurityPolicy.h"
 #include "mndShow.h"
@@ -193,6 +194,17 @@ static void mndPullupScans(SMnode *pMnode) {
   if (pReq != NULL) {
     SRpcMsg rpcMsg = {.msgType = TDMT_MND_SCAN_TIMER, .pCont = pReq, .contLen = contLen};
     // TODO check return value
+    if (tmsgPutToQueue(&pMnode->msgCb, WRITE_QUEUE, &rpcMsg) < 0) {
+      mError("failed to put into write-queue since %s, line:%d", terrstr(), __LINE__);
+    }
+  }
+}
+
+static void mndPullupLastCache(SMnode *pMnode) {
+  int32_t contLen = 0;
+  void   *pReq = mndBuildTimerMsg(&contLen);
+  if (pReq != NULL) {
+    SRpcMsg rpcMsg = {.msgType = TDMT_MND_LAST_CACHE_TIMER, .pCont = pReq, .contLen = contLen};
     if (tmsgPutToQueue(&pMnode->msgCb, WRITE_QUEUE, &rpcMsg) < 0) {
       mError("failed to put into write-queue since %s, line:%d", terrstr(), __LINE__);
     }
@@ -553,6 +565,7 @@ void mndDoTimerPullupTask(SMnode *pMnode, int64_t sec) {
   if (sec % tsScanPullupInterval == 0) {
     mndPullupScans(pMnode);
   }
+  mndPullupLastCache(pMnode);
 
   // User batch transaction HB timeout scan (every MND_TXN_PULLUP_INTERVAL_SEC s via write-queue pullup).
   // HB timeout is TSDB_TXN_HB_TIMEOUT s; worst-case detection latency is their sum.
@@ -909,6 +922,7 @@ static int32_t mndInitSteps(SMnode *pMnode) {
   TAOS_CHECK_RETURN(mndAllocStep(pMnode, "mnode-ext-source", mndInitExtSource, mndCleanupExtSource));
   TAOS_CHECK_RETURN(mndAllocStep(pMnode, "mnode-compact", mndInitCompact, mndCleanupCompact));
   TAOS_CHECK_RETURN(mndAllocStep(pMnode, "mnode-scan", mndInitScan, mndCleanupScan));
+  TAOS_CHECK_RETURN(mndAllocStep(pMnode, "mnode-last-cache", mndInitLastCache, mndCleanupLastCache));
   TAOS_CHECK_RETURN(mndAllocStep(pMnode, "mnode-retention", mndInitRetention, mndCleanupRetention));
   TAOS_CHECK_RETURN(mndAllocStep(pMnode, "mnode-compact-detail", mndInitCompactDetail, mndCleanupCompactDetail));
   TAOS_CHECK_RETURN(mndAllocStep(pMnode, "mnode-snap-send", mndInitSnapSend, mndCleanupSnapSend));
@@ -923,6 +937,9 @@ static int32_t mndInitSteps(SMnode *pMnode) {
   TAOS_CHECK_RETURN(mndAllocStep(pMnode, "mnode-show", mndInitShow, mndCleanupShow));
   TAOS_CHECK_RETURN(mndAllocStep(pMnode, "mnode-query", mndInitQuery, mndCleanupQuery));
   TAOS_CHECK_RETURN(mndAllocStep(pMnode, "mnode-sync", mndInitSync, mndCleanupSync));
+  if (!pMnode->walReplayOnly) {
+    TAOS_CHECK_RETURN(mndAllocStep(pMnode, "mnode-xnode-notify", mndInitXnodeNotifier, mndCleanupXnodeNotifier));
+  }
   TAOS_CHECK_RETURN(mndAllocStep(pMnode, "mnode-telem", mndInitTelem, mndCleanupTelem));
   if (!tsDisableStream) {
     // Join deployment work before cleaning up any of the metadata it reads.
@@ -978,6 +995,7 @@ static int32_t mndExecSteps(SMnode *pMnode) {
 
 static void mndSetOptions(SMnode *pMnode, const SMnodeOpt *pOption) {
   pMnode->msgCb = pOption->msgCb;
+  pMnode->runXnodeWrite = pOption->runXnodeWrite;
   pMnode->selfDnodeId = pOption->dnodeId;
   pMnode->syncMgmt.selfIndex = pOption->selfIndex;
   pMnode->syncMgmt.numOfReplicas = pOption->numOfReplicas;
@@ -1046,6 +1064,13 @@ SMnode *mndOpen(const char *path, const SMnodeOpt *pOption) {
     return NULL;
   }
 
+  pMnode->pendingReloadUndo = taosHashInit(8, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT), false, HASH_ENTRY_LOCK);
+  if (!pMnode->pendingReloadUndo) {
+    code = terrno;
+    mndClose(pMnode);
+    terrno = code;
+    return NULL;
+  }
   mInfo("mnode open successfully");
   return pMnode;
 }
@@ -1085,6 +1110,7 @@ void mndClose(SMnode *pMnode) {
     mndStopStreamSchemaWork(pMnode);
     mInfo("start to close mnode");
     mndCleanupSteps(pMnode, -1);
+    taosHashCleanup(pMnode->pendingReloadUndo);
     taosMemoryFreeClear(pMnode->path);
     taosMemoryFreeClear(pMnode);
     mInfo("mnode is closed");
@@ -1207,13 +1233,17 @@ static int32_t mndCheckMnodeState(SRpcMsg *pMsg) {
     TAOS_RETURN(code);
   }
 
-  if (state.state != TAOS_SYNC_STATE_LEADER) {
+  // Never redirect a replica probe. The format-only variant needs no SDB;
+  // round confirmation checks restored voting-follower state before reading
+  // membership. Only the separate leader handler can confirm the controller.
+  bool xnodeProbe = pMsg->msgType == TDMT_MND_XNODE_CHECK_REPLICA;
+  if (!xnodeProbe && state.state != TAOS_SYNC_STATE_LEADER) {
     (void)taosThreadRwlockUnlock(&pMnode->lock);
     code = TSDB_CODE_SYN_NOT_LEADER;
     goto _OVER;
   }
 
-  if (!state.restored || !pMnode->restored) {
+  if (!xnodeProbe && (!state.restored || !pMnode->restored)) {
     (void)taosThreadRwlockUnlock(&pMnode->lock);
     code = TSDB_CODE_SYN_RESTORING;
     goto _OVER;
@@ -1238,8 +1268,9 @@ _OVER:
       pMsg->msgType == TDMT_MND_SSMIGRATE_DB_TIMER || pMsg->msgType == TDMT_MND_ARB_HEARTBEAT_TIMER ||
       pMsg->msgType == TDMT_MND_ARB_CHECK_SYNC_TIMER || pMsg->msgType == TDMT_MND_CHECK_STREAM_TIMER ||
       pMsg->msgType == TDMT_MND_UPDATE_SSMIGRATE_PROGRESS_TIMER || pMsg->msgType == TDMT_MND_SCAN_TIMER ||
+      pMsg->msgType == TDMT_MND_LAST_CACHE_TIMER ||
       pMsg->msgType == TDMT_MND_QUERY_TRIM_TIMER || pMsg->msgType == TDMT_MND_AUTH_HB_TIMER ||
-      pMsg->msgType == TDMT_MND_CLS_HB_TIMER) {
+      pMsg->msgType == TDMT_MND_CLS_HB_TIMER || pMsg->msgType == TDMT_MND_CLS_APPLY) {
     mTrace("timer not process since mnode restored:%d stopped:%d, sync restored:%d role:%s ", pMnode->restored,
            pMnode->stopped, state.restored, syncStr(state.state));
     TAOS_RETURN(code);
@@ -1330,8 +1361,14 @@ int32_t mndProcessRpcMsg(SRpcMsg *pMsg, SQueueInfo *pQueueInfo) {
     if (code == -1) {
       code = terrno;
     }
-    mGError("msg:%p, failed to process since %s, app:%p type:%s", pMsg, tstrerror(code), pMsg->info.ahandle,
-            TMSG_INFO(pMsg->msgType));
+    // NOT_FOUND is a normal outcome while probing whether a name is an external source.
+    if (pMsg->msgType == TDMT_MND_GET_EXT_SOURCE && code == TSDB_CODE_EXT_SOURCE_NOT_FOUND) {
+      mGDebug("msg:%p, failed to process since %s, app:%p type:%s", pMsg, tstrerror(code), pMsg->info.ahandle,
+              TMSG_INFO(pMsg->msgType));
+    } else if (pMsg->msgType != TDMT_MND_TMQ_HB || code != TSDB_CODE_MND_CONSUMER_NOT_EXIST) {
+      mGError("msg:%p, failed to process since %s, app:%p type:%s", pMsg, tstrerror(code), pMsg->info.ahandle,
+              TMSG_INFO(pMsg->msgType));
+    }
   }
 
   TAOS_RETURN(code);

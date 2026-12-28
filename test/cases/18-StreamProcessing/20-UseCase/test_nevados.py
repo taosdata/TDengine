@@ -265,7 +265,11 @@ class Test_Nevados:
         )
 
         sql = "select window_start, window_hourly, windspeed_daily_maximum from dev.windspeeds_daily where id='id_1';"
-        exp_sql = "select _wstart, _wend, max(windspeed_hourly_maximum) from windspeeds_hourly where id='id_1' interval(1d, 5h);"
+        # A day ending at 05:00 is complete only once the hourly input has reached that boundary.
+        exp_sql = ("select ws, we, daily_max from "
+                   "(select _wstart as ws, _wend as we, max(windspeed_hourly_maximum) as daily_max "
+                   "from windspeeds_hourly where id='id_1' interval(1d, 5h)) "
+                   "where we <= (select max(window_start) from windspeeds_hourly where id='id_1');")
         tdSql.checkResultsBySql(sql=sql, exp_sql=exp_sql)
 
     def prepare_trackers(self, db, precision, stb, history_start_time):

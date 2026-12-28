@@ -119,7 +119,7 @@ curl 127.0.0.1:6062/ds_predict
 
 # 添加模型适配代码
 
-你可参考 [timemoe.py](https://github.com/taosdata/TDengine/blob/main/tools/tdgpt/taosanalytics/algo/fc/timemoe.py)
+你可参考 [timemoe.py](https://github.com/taosdata/TDengine/blob/main/tools/tdgpt/lib/taosanalytics/algo/fc/timemoe.py)
 文件进行 MaaS 服务的适配。我们适配 Time-MoE 提供预测服务。
 
 ```python

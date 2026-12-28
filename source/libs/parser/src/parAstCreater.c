@@ -19,6 +19,7 @@
 #include <uv.h>
 #endif
 
+#include <ctype.h>
 #include <regex.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -29,6 +30,7 @@
 #include "parUtil.h"
 #include "tglobal.h"
 #include "ttime.h"
+#include "tmysqltime.h"
 #include "cmdnodes.h"
 #include "osMemory.h"
 #include "osString.h"
@@ -37,6 +39,7 @@
 #include "tmsg.h"
 #include "ttokendef.h"
 #include "tcompare.h"
+#include "tlog.h"
 
 #define CHECK_MAKE_NODE(p) \
   do {                     \
@@ -287,6 +290,17 @@ static bool checkDbName(SAstCreateContext* pCxt, SToken* pDbName, bool demandDb)
     }
   }
   return TSDB_CODE_SUCCESS == pCxt->errCode;
+}
+
+static bool checkTableDbName(SAstCreateContext* pCxt, SToken* pDbName, const SToken* pTableName) {
+  SParseContext* context = pCxt->pQueryCxt;
+  if (!pDbName && !context->db && !context->currentExtSource[0] && context->reloadUnboundTable) {
+    if (!context->reloadUnboundTable[0]) {
+      snprintf(context->reloadUnboundTable, TSDB_TABLE_NAME_LEN, "%.*s", (int)pTableName->n, pTableName->z);
+    }
+    return true;
+  }
+  return checkDbName(pCxt, pDbName, true);
 }
 
 static bool checkTableName(SAstCreateContext* pCxt, SToken* pTableName) {
@@ -673,7 +687,12 @@ SPrivSetArgs privArgsSet(SAstCreateContext* pCxt, int32_t type, SToken* t1, STok
       }
     }
   } else if (type == 1) { // read
-    if (t1->n == 18) {
+    if (t1->n == 7) {
+      if (taosStrncasecmp(t1->z, TSDB_WORD_ADAPTER, 7) == 0 && t2 && t2->n == 7 &&
+          taosStrncasecmp(t2->z, TSDB_WORD_METRICS, 7) == 0) {
+        return PRIV_SET_TYPE(PRIV_ADAPTER_METRICS_READ);
+      }
+    } else if (t1->n == 18) {
       if (taosStrncasecmp(t1->z, TSDB_INFORMATION_SCHEMA_DB, 18) == 0) {
         if (!t2) goto _err;
         if (t2->n == 5) {
@@ -841,6 +860,25 @@ SNode* createValueNode(SAstCreateContext* pCxt, int32_t dataType, const SToken* 
   return (SNode*)val;
 _err:
   return NULL;
+}
+
+SNode* markBinaryLiteralValue(SNode* pNode, int32_t flags) {
+  if (pNode != NULL) {
+    ((SValueNode*)pNode)->flag |= VALUE_FLAG_BINARY_LITERAL | flags;
+  }
+  return pNode;
+}
+
+SNode* createBinaryLiteralValueNode(SAstCreateContext* pCxt, const SToken* pLiteral) {
+  return markBinaryLiteralValue(createValueNode(pCxt, TSDB_DATA_TYPE_VARBINARY, pLiteral), 0);
+}
+
+SNode* markUnaryPlusBinaryLiteral(SNode* pNode) {
+  if (pNode != NULL && QUERY_NODE_VALUE == nodeType(pNode) &&
+      (((SValueNode*)pNode)->flag & VALUE_FLAG_BINARY_LITERAL)) {
+    ((SValueNode*)pNode)->flag |= VALUE_FLAG_BINARY_LITERAL_NUMERIC;
+  }
+  return pNode;
 }
 
 SNode* createNullValueNode(SAstCreateContext* pCxt) {
@@ -1032,8 +1070,475 @@ static bool appendHintParam(SAstCreateContext* pCxt, SArray** ppParams, const ST
   return true;
 }
 
-static bool addHintNodeToList(SAstCreateContext* pCxt, SNodeList** ppHintList, EHintOption opt, SArray** ppParams) {
-  size_t paramNum = NULL == *ppParams ? 0 : taosArrayGetSize(*ppParams);
+static bool appendHintToken(SAstCreateContext* pCxt, SArray** ppTokens, const SToken* pToken) {
+  if (NULL == *ppTokens) {
+    *ppTokens = taosArrayInit(TARRAY_MIN_SIZE, sizeof(SToken));
+    if (NULL == *ppTokens) {
+      pCxt->errCode = terrno;
+      return false;
+    }
+  }
+
+  if (NULL == taosArrayPush(*ppTokens, pToken)) {
+    pCxt->errCode = terrno;
+    return false;
+  }
+  return true;
+}
+
+static bool paraHintTokenEquals(const SToken* pToken, const char* pValue) {
+  int32_t length = (int32_t)strlen(pValue);
+  return pToken->n == length && 0 == taosStrncasecmp(pToken->z, pValue, length);
+}
+
+static bool parseParaHintBool(const SToken* pToken, bool* pValue) {
+  if (paraHintTokenEquals(pToken, "true")) {
+    *pValue = true;
+    return true;
+  }
+  if (paraHintTokenEquals(pToken, "false")) {
+    *pValue = false;
+    return true;
+  }
+  return false;
+}
+
+static bool parseParaHintPositiveInt(const SToken* pToken, int32_t* pValue) {
+  int64_t value = 0;
+  for (int32_t i = 0; i < pToken->n; ++i) {
+    if (pToken->z[i] < '0' || pToken->z[i] > '9' || value > (INT32_MAX - (pToken->z[i] - '0')) / 10) {
+      return false;
+    }
+    value = value * 10 + pToken->z[i] - '0';
+  }
+  if (value <= 0) {
+    return false;
+  }
+  *pValue = (int32_t)value;
+  return true;
+}
+
+
+static bool parseParaHintMethod(const SToken* pToken, EParaExecMethod* pMethod) {
+  if (paraHintTokenEquals(pToken, "range")) {
+    *pMethod = PARA_METHOD_RANGE;
+  } else if (paraHintTokenEquals(pToken, "hash")) {
+    *pMethod = PARA_METHOD_HASH;
+  } else if (paraHintTokenEquals(pToken, "metadata")) {
+    *pMethod = PARA_METHOD_METADATA;
+  } else {
+    return false;
+  }
+  return true;
+}
+
+static bool parseParaHintOutputMode(const SToken* pToken, EOutputShardMode* pMode) {
+  if (paraHintTokenEquals(pToken, "none")) {
+    *pMode = OUTPUT_SHARD_NONE;
+  } else if (paraHintTokenEquals(pToken, "keep")) {
+    *pMode = OUTPUT_SHARD_KEEP_INPUT;
+  } else if (paraHintTokenEquals(pToken, "static_route")) {
+    *pMode = OUTPUT_SHARD_STATIC_ROUTE;
+  } else if (paraHintTokenEquals(pToken, "group_hash")) {
+    *pMode = OUTPUT_SHARD_HASH_GROUP;
+  } else {
+    return false;
+  }
+  return true;
+}
+
+static bool parseParaHintFetchMode(const SToken* pToken, EParaFetchMode* pMode) {
+  if (paraHintTokenEquals(pToken, "single")) {
+    *pMode = PARA_FETCH_SINGLE;
+  } else if (paraHintTokenEquals(pToken, "concurrent")) {
+    *pMode = PARA_FETCH_CONCURRENT;
+  } else if (paraHintTokenEquals(pToken, "ordered")) {
+    *pMode = PARA_FETCH_ORDERED;
+  } else {
+    return false;
+  }
+  return true;
+}
+
+typedef struct {
+  const char* p;
+  int32_t     len;
+} SParaHintText;
+
+static SParaHintText trimParaHintText(SParaHintText text) {
+  while (text.len > 0 && isspace((unsigned char)text.p[0])) {
+    ++text.p;
+    --text.len;
+  }
+  while (text.len > 0 && isspace((unsigned char)text.p[text.len - 1])) {
+    --text.len;
+  }
+  return text;
+}
+
+static bool paraHintTextEquals(SParaHintText text, const char* pValue) {
+  int32_t length = (int32_t)strlen(pValue);
+  return text.len == length && 0 == taosStrncasecmp(text.p, pValue, length);
+}
+
+static bool splitParaHintText(SParaHintText text, SParaHintText* pParts, int32_t maxParts, int32_t* pPartNum) {
+  int32_t begin = 0;
+  int32_t depth = 0;
+  char    quote = 0;
+  int32_t count = 0;
+  for (int32_t i = 0; i <= text.len; ++i) {
+    char ch = i == text.len ? ',' : text.p[i];
+    if (quote != 0) {
+      if (ch == quote && (i == 0 || text.p[i - 1] != '\\')) quote = 0;
+      continue;
+    }
+    if (ch == '\'' || ch == '"') {
+      quote = ch;
+      continue;
+    }
+    if (ch == '(') {
+      ++depth;
+      continue;
+    }
+    if (ch == ')') {
+      if (--depth < 0) return false;
+      continue;
+    }
+    if (ch != ',' || depth != 0) continue;
+    if (count >= maxParts) return false;
+    pParts[count] = trimParaHintText((SParaHintText){.p = text.p + begin, .len = i - begin});
+    if (pParts[count].len <= 0) return false;
+    ++count;
+    begin = i + 1;
+  }
+  if (quote != 0 || depth != 0) return false;
+  *pPartNum = count;
+  return true;
+}
+
+static bool parseParaHintTextPositiveInt(SParaHintText text, int32_t* pValue) {
+  int64_t value = 0;
+  if (text.len <= 0) return false;
+  for (int32_t i = 0; i < text.len; ++i) {
+    if (text.p[i] < '0' || text.p[i] > '9' || value > (INT32_MAX - (text.p[i] - '0')) / 10) return false;
+    value = value * 10 + text.p[i] - '0';
+  }
+  if (value <= 0) return false;
+  *pValue = (int32_t)value;
+  return true;
+}
+
+static bool parseParaHintTextBool(SParaHintText text, bool* pValue) {
+  if (paraHintTextEquals(text, "true")) {
+    *pValue = true;
+    return true;
+  }
+  if (paraHintTextEquals(text, "false")) {
+    *pValue = false;
+    return true;
+  }
+  return false;
+}
+
+static bool parseParaHintRuleOperator(SParaHintText text, EParaHintOperator* pOperator) {
+  if (paraHintTextEquals(text, "scan")) {
+    *pOperator = PARA_HINT_OPERATOR_SCAN;
+  } else if (paraHintTextEquals(text, "interval")) {
+    *pOperator = PARA_HINT_OPERATOR_INTERVAL;
+  } else if (paraHintTextEquals(text, "window")) {
+    *pOperator = PARA_HINT_OPERATOR_WINDOW;
+  } else if (paraHintTextEquals(text, "aggregate")) {
+    *pOperator = PARA_HINT_OPERATOR_AGGREGATE;
+  } else if (paraHintTextEquals(text, "sort")) {
+    *pOperator = PARA_HINT_OPERATOR_SORT;
+  } else if (paraHintTextEquals(text, "distinct")) {
+    *pOperator = PARA_HINT_OPERATOR_DISTINCT;
+  } else if (paraHintTextEquals(text, "join")) {
+    *pOperator = PARA_HINT_OPERATOR_JOIN;
+  } else if (paraHintTextEquals(text, "exchange")) {
+    *pOperator = PARA_HINT_OPERATOR_EXCHANGE;
+  } else if (paraHintTextEquals(text, "local_merge")) {
+    *pOperator = PARA_HINT_OPERATOR_LOCAL_MERGE;
+  } else if (paraHintTextEquals(text, "partition")) {
+    *pOperator = PARA_HINT_OPERATOR_PARTITION;
+  } else {
+    return false;
+  }
+  return true;
+}
+
+static bool parseParaHintRuleDimension(SParaHintText text, EParaInputDimension* pDimension) {
+  if (paraHintTextEquals(text, "table")) {
+    *pDimension = PARA_INPUT_TABLE;
+  } else if (paraHintTextEquals(text, "group")) {
+    *pDimension = PARA_INPUT_GROUP;
+  } else if (paraHintTextEquals(text, "time")) {
+    *pDimension = PARA_INPUT_TIME;
+  } else if (paraHintTextEquals(text, "key_hash")) {
+    *pDimension = PARA_INPUT_KEY_HASH;
+  } else if (paraHintTextEquals(text, "key_range")) {
+    *pDimension = PARA_INPUT_KEY_RANGE;
+  } else if (paraHintTextEquals(text, "tag_value")) {
+    *pDimension = PARA_INPUT_TAG_VALUE;
+  } else if (paraHintTextEquals(text, "tag_index")) {
+    *pDimension = PARA_INPUT_TAG_INDEX;
+  } else if (paraHintTextEquals(text, "block_range")) {
+    *pDimension = PARA_INPUT_BLOCK_RANGE;
+  } else if (paraHintTextEquals(text, "storage") || paraHintTextEquals(text, "data_source") ||
+             paraHintTextEquals(text, "datasource")) {
+    *pDimension = PARA_INPUT_STORAGE;
+  } else if (paraHintTextEquals(text, "partition_output")) {
+    *pDimension = PARA_INPUT_PARTITION_OUTPUT;
+  } else if (paraHintTextEquals(text, "file_set")) {
+    *pDimension = PARA_INPUT_FILESET;
+  } else if (paraHintTextEquals(text, "duration")) {
+    *pDimension = PARA_INPUT_DURATION;
+  } else if (paraHintTextEquals(text, "column")) {
+    *pDimension = PARA_INPUT_COLUMN;
+  } else if (paraHintTextEquals(text, "tag")) {
+    *pDimension = PARA_INPUT_TAG;
+  } else if (paraHintTextEquals(text, "uid")) {
+    *pDimension = PARA_INPUT_UID;
+  } else if (paraHintTextEquals(text, "tbname")) {
+    *pDimension = PARA_INPUT_TBNAME;
+  } else {
+    return false;
+  }
+  return true;
+}
+
+static bool parseParaHintDimension(const SToken* pToken, EParaInputDimension* pDimension) {
+  // Legacy spellings keep their historical meaning; every other name (the operator-rule spelling
+  // "file_set", plus key_hash/key_range/tag_*/block_range/partition_output) is shared with the
+  // operator rules so the top-level control accepts the same vocabulary.
+  static const struct {
+    const char*        name;
+    EParaInputDimension dimension;
+  } legacy[] = {
+      {"auto", PARA_INPUT_AUTO},         {"table", PARA_INPUT_TABLE},   {"group", PARA_INPUT_GROUP},
+      {"time", PARA_INPUT_TIME},         {"duration", PARA_INPUT_DURATION}, {"fileset", PARA_INPUT_FILESET},
+      {"storage", PARA_INPUT_STORAGE},   {"data_source", PARA_INPUT_STORAGE},
+      {"datasource", PARA_INPUT_STORAGE}, {"column", PARA_INPUT_COLUMN}, {"tag", PARA_INPUT_TAG},
+      {"uid", PARA_INPUT_UID},           {"tbname", PARA_INPUT_TBNAME},
+  };
+  for (int32_t i = 0; i < (int32_t)(sizeof(legacy) / sizeof(legacy[0])); ++i) {
+    if (paraHintTokenEquals(pToken, legacy[i].name)) {
+      *pDimension = legacy[i].dimension;
+      return true;
+    }
+  }
+  return parseParaHintRuleDimension((SParaHintText){.p = pToken->z, .len = pToken->n}, pDimension);
+}
+
+static bool parseParaHintRuleMethod(SParaHintText text, EParaExecMethod* pMethod) {
+  if (paraHintTextEquals(text, "range")) {
+    *pMethod = PARA_METHOD_RANGE;
+  } else if (paraHintTextEquals(text, "hash")) {
+    *pMethod = PARA_METHOD_HASH;
+  } else if (paraHintTextEquals(text, "metadata")) {
+    *pMethod = PARA_METHOD_METADATA;
+  } else {
+    return false;
+  }
+  return true;
+}
+
+static bool parseParaHintRuleOutputMode(SParaHintText text, EOutputShardMode* pMode) {
+  if (paraHintTextEquals(text, "none")) {
+    *pMode = OUTPUT_SHARD_NONE;
+  } else if (paraHintTextEquals(text, "keep")) {
+    *pMode = OUTPUT_SHARD_KEEP_INPUT;
+  } else if (paraHintTextEquals(text, "static_route")) {
+    *pMode = OUTPUT_SHARD_STATIC_ROUTE;
+  } else if (paraHintTextEquals(text, "group_hash")) {
+    *pMode = OUTPUT_SHARD_HASH_GROUP;
+  } else if (paraHintTextEquals(text, "key_range")) {
+    /* A grouped aggregate asks for value-range routing of its raw rows. */
+    *pMode = OUTPUT_SHARD_RANGE;
+  } else {
+    return false;
+  }
+  return true;
+}
+
+static bool parseParaHintRuleFetchMode(SParaHintText text, EParaFetchMode* pMode) {
+  if (paraHintTextEquals(text, "single")) {
+    *pMode = PARA_FETCH_SINGLE;
+  } else if (paraHintTextEquals(text, "concurrent")) {
+    *pMode = PARA_FETCH_CONCURRENT;
+  } else if (paraHintTextEquals(text, "ordered")) {
+    *pMode = PARA_FETCH_ORDERED;
+  } else {
+    return false;
+  }
+  return true;
+}
+
+static void destroyParaHintOperatorRule(SParaOperatorRuleHint* pRule) {
+  if (NULL != pRule) {
+    taosArrayDestroy(pRule->pOrdinals);
+    pRule->pOrdinals = NULL;
+  }
+}
+
+static int32_t parseParaHintRuleTargets(SParaHintText text, SParaOperatorRuleHint* pRule) {
+  if (paraHintTextEquals(text, "all")) {
+    pRule->allOperators = true;
+    return TSDB_CODE_SUCCESS;
+  }
+  if (text.len >= 2 && text.p[0] == '(' && text.p[text.len - 1] == ')') {
+    ++text.p;
+    text.len -= 2;
+  }
+  SParaHintText parts[16] = {0};
+  int32_t partNum = 0;
+  if (!splitParaHintText(text, parts, 16, &partNum)) return TSDB_CODE_INVALID_PARA;
+  pRule->pOrdinals = taosArrayInit(partNum, sizeof(int32_t));
+  if (NULL == pRule->pOrdinals) return terrno;
+  for (int32_t i = 0; i < partNum; ++i) {
+    int32_t ordinal = 0;
+    if (!parseParaHintTextPositiveInt(parts[i], &ordinal)) {
+      return TSDB_CODE_INVALID_PARA;
+    }
+    bool duplicated = false;
+    for (int32_t j = 0; j < taosArrayGetSize(pRule->pOrdinals); ++j) {
+      if (*(int32_t*)taosArrayGet(pRule->pOrdinals, j) == ordinal) {
+        duplicated = true;
+        break;
+      }
+    }
+    if (!duplicated && NULL == taosArrayPush(pRule->pOrdinals, &ordinal)) return terrno;
+  }
+  return taosArrayGetSize(pRule->pOrdinals) > 0 ? TSDB_CODE_SUCCESS : TSDB_CODE_INVALID_PARA;
+}
+
+static SParaHintText stripParaHintQuotes(SParaHintText text) {
+  text = trimParaHintText(text);
+  if (text.len >= 2 && (text.p[0] == '\'' || text.p[0] == '"') && text.p[text.len - 1] == text.p[0]) {
+    ++text.p;
+    text.len -= 2;
+  }
+  return trimParaHintText(text);
+}
+
+static bool paraHintTextLooksLikeOption(SParaHintText text) {
+  SParaHintText opt = stripParaHintQuotes(text);
+  for (int32_t i = 0; i < opt.len; ++i) {
+    if (opt.p[i] == '=') return true;
+  }
+  return false;
+}
+
+static int32_t parseParaHintOperatorRule(SParaHintText text, SParaOperatorRuleHint* pRule) {
+  text = trimParaHintText(text);
+  int32_t leftParen = -1;
+  for (int32_t i = 0; i < text.len; ++i) {
+    if (text.p[i] == '(') {
+      leftParen = i;
+      break;
+    }
+  }
+  if (leftParen <= 0 || text.p[text.len - 1] != ')') return TSDB_CODE_INVALID_PARA;
+  if (!parseParaHintRuleOperator(trimParaHintText((SParaHintText){.p = text.p, .len = leftParen}),
+                                 &pRule->operatorType)) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  SParaHintText parts[10] = {0};
+  int32_t partNum = 0;
+  SParaHintText params = {.p = text.p + leftParen + 1, .len = text.len - leftParen - 2};
+  if (!splitParaHintText(params, parts, 10, &partNum) || partNum < 1 || partNum > 9) return TSDB_CODE_INVALID_PARA;
+  int32_t code = parseParaHintRuleTargets(parts[0], pRule);
+  if (TSDB_CODE_SUCCESS != code) return code;
+  if (partNum > 1) {
+    pRule->control.hasMaxParaCount = parseParaHintTextPositiveInt(parts[1], &pRule->control.maxParaCount);
+    if (!pRule->control.hasMaxParaCount) return TSDB_CODE_INVALID_PARA;
+  }
+  if (partNum > 2) {
+    pRule->control.hasDimension = parseParaHintRuleDimension(parts[2], &pRule->control.dimension);
+    if (!pRule->control.hasDimension) return TSDB_CODE_INVALID_PARA;
+  }
+  if (partNum > 3) {
+    pRule->control.hasMethod = parseParaHintRuleMethod(parts[3], &pRule->control.method);
+    if (!pRule->control.hasMethod) return TSDB_CODE_INVALID_PARA;
+  }
+  if (partNum > 4) {
+    pRule->control.hasOutputMode = parseParaHintRuleOutputMode(parts[4], &pRule->control.outputMode);
+    if (!pRule->control.hasOutputMode) return TSDB_CODE_INVALID_PARA;
+  }
+  /*
+   * The trailing arguments accept the generic option string ("key=value;...", optionally
+   * quoted so comma-separated value lists survive the split) in any position; the positional
+   * fetch/allowAdjust/split arguments keep their order around it.
+   */
+  int32_t slot = 0;
+  for (int32_t i = 5; i < partNum; ++i) {
+    if (!pRule->control.hasOptionText && paraHintTextLooksLikeOption(parts[i])) {
+      SParaHintText opt = stripParaHintQuotes(parts[i]);
+      if (opt.len <= 0 || opt.len >= (int32_t)sizeof(pRule->control.optionText)) return TSDB_CODE_INVALID_PARA;
+      memcpy(pRule->control.optionText, opt.p, (size_t)opt.len);
+      pRule->control.optionText[opt.len] = '\0';
+      pRule->control.hasOptionText = true;
+      continue;
+    }
+    switch (slot) {
+      case 0:
+        pRule->control.hasFetchMode = parseParaHintRuleFetchMode(parts[i], &pRule->control.fetchMode);
+        if (!pRule->control.hasFetchMode) return TSDB_CODE_INVALID_PARA;
+        ++slot;
+        break;
+      case 1:
+        pRule->control.hasAllowAdjust = parseParaHintTextBool(parts[i], &pRule->control.allowAdjust);
+        if (!pRule->control.hasAllowAdjust) return TSDB_CODE_INVALID_PARA;
+        ++slot;
+        break;
+      case 2:
+        // The split flag is a property of the operator itself: split it from its input subtree.
+        pRule->control.hasSplit = parseParaHintTextBool(parts[i], &pRule->control.split);
+        if (!pRule->control.hasSplit) return TSDB_CODE_INVALID_PARA;
+        ++slot;
+        break;
+      default:
+        return TSDB_CODE_INVALID_PARA;
+    }
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t parseParaHintOperatorRules(const char* pRules, SArray** ppRules) {
+  if (NULL == pRules || NULL == ppRules) return TSDB_CODE_INVALID_PARA;
+  SParaHintText parts[16] = {0};
+  int32_t partNum = 0;
+  SParaHintText text = trimParaHintText((SParaHintText){.p = pRules, .len = (int32_t)strlen(pRules)});
+  if (0 == text.len) return TSDB_CODE_SUCCESS;
+  if (!splitParaHintText(text, parts, 16, &partNum)) return TSDB_CODE_SUCCESS;
+  SArray* rules = taosArrayInit(partNum, sizeof(SParaOperatorRuleHint));
+  if (NULL == rules) return terrno;
+  for (int32_t i = 0; i < partNum; ++i) {
+    SParaOperatorRuleHint rule = {0};
+    int32_t code = parseParaHintOperatorRule(parts[i], &rule);
+    if (TSDB_CODE_SUCCESS != code) {
+      destroyParaHintOperatorRule(&rule);
+      if (TSDB_CODE_INVALID_PARA != code) {
+        for (int32_t j = 0; j < taosArrayGetSize(rules); ++j) destroyParaHintOperatorRule(taosArrayGet(rules, j));
+        taosArrayDestroy(rules);
+        return code;
+      }
+      continue;
+    }
+    if (NULL == taosArrayPush(rules, &rule)) {
+      destroyParaHintOperatorRule(&rule);
+      for (int32_t j = 0; j < taosArrayGetSize(rules); ++j) destroyParaHintOperatorRule(taosArrayGet(rules, j));
+      taosArrayDestroy(rules);
+      return terrno;
+    }
+  }
+  *ppRules = rules;
+  return TSDB_CODE_SUCCESS;
+}
+
+bool addHintNodeToList(SAstCreateContext* pCxt, SNodeList** ppHintList, EHintOption opt, SToken* paramList,
+                       int32_t paramNum) {
+  void* value = NULL;
   switch (opt) {
     case HINT_SKIP_TSMA:
     case HINT_BATCH_SCAN:
@@ -1041,6 +1546,70 @@ static bool addHintNodeToList(SAstCreateContext* pCxt, SNodeList** ppHintList, E
     case HINT_FAST_INTERVAL:
     case HINT_EX_INTERVAL:
       break;
+    case HINT_PARA_CONTROL: {
+      SParaControlHint* paraHint = taosMemoryCalloc(1, sizeof(*paraHint));
+      if (paraHint == NULL) {
+        pCxt->errCode = terrno;
+        return true;
+      }
+      paraHint->specified = true;
+      if (paramNum != 9 && paramNum != 10) {
+        paraHint->paramNum = 9;
+        paraHint->enabled = false;
+        value = paraHint;
+        break;
+      }
+      paraHint->paramNum = paramNum;
+      int32_t offset = 0;
+      bool    parsed = true;
+      if (paramNum == 10) {
+        if (!parseParaHintBool(&paramList[0], &paraHint->forceDownstreamSameNode)) {
+          parsed = false;
+        } else {
+          offset = 1;
+        }
+      }
+      if (parsed && !parseParaHintBool(&paramList[offset], &paraHint->enabled)) {
+        parsed = false;
+      }
+      if (parsed && !paraHint->enabled) {
+        value = paraHint;
+        break;
+      }
+      if (parsed &&
+          (!parseParaHintPositiveInt(&paramList[offset + 1], &paraHint->requestedParaCount) ||
+           !parseParaHintDimension(&paramList[offset + 2], &paraHint->dimension) ||
+           !parseParaHintMethod(&paramList[offset + 3], &paraHint->method) ||
+           !parseParaHintBool(&paramList[offset + 4], &paraHint->force) ||
+           !parseParaHintOutputMode(&paramList[offset + 5], &paraHint->outputMode) ||
+           !parseParaHintFetchMode(&paramList[offset + 6], &paraHint->fetchMode) ||
+           !parseParaHintBool(&paramList[offset + 7], &paraHint->allowAdjust) || paramList[offset + 8].n < 2 ||
+           (paramList[offset + 8].z[0] != '\'' && paramList[offset + 8].z[0] != '"') ||
+           paramList[offset + 8].z[paramList[offset + 8].n - 1] != paramList[offset + 8].z[0])) {
+        parsed = false;
+      }
+      if (!parsed) {
+        paraHint->enabled = false;
+        paraHint->paramNum = 9;
+        value = paraHint;
+        break;
+      }
+      paraHint->rawRules = taosStrndup(paramList[offset + 8].z + 1, paramList[offset + 8].n - 2);
+      if (paraHint->rawRules == NULL) {
+        pCxt->errCode = terrno;
+        taosMemoryFree(paraHint);
+        return true;
+      }
+      int32_t code = parseParaHintOperatorRules(paraHint->rawRules, &paraHint->pOperatorRules);
+      if (TSDB_CODE_SUCCESS != code) {
+        taosMemoryFree(paraHint->rawRules);
+        taosMemoryFree(paraHint);
+        pCxt->errCode = code;
+        return true;
+      }
+      value = paraHint;
+      break;
+    }
     case HINT_EXTWIN_PARTITION_BATCH:
     case HINT_NO_EXTWIN_PARTITION_BATCH:
       if (paramNum != 0) return true;
@@ -1059,7 +1628,7 @@ static bool addHintNodeToList(SAstCreateContext* pCxt, SNodeList** ppHintList, E
       if (paramNum != 0 || hasHint(*ppHintList, opt)) return true;
       break;
     case HINT_SPLIT_SCAN:
-      if (NULL != *ppParams) return true;
+      if (paramNum > 0) return true;
       break;
     case HINT_SORT_FOR_GROUP:
       if (hasHint(*ppHintList, HINT_PARTITION_FIRST)) return true;
@@ -1096,9 +1665,8 @@ static bool addHintNodeToList(SAstCreateContext* pCxt, SNodeList** ppHintList, E
       if (paramNum != 1) {
         return true;
       }
-      const SHintParam* pParam = taosArrayGet(*ppParams, 0);
-      if (0 != taosStrcasecmp(pParam->value, "HASH") && 0 != taosStrcasecmp(pParam->value, "MERGE") &&
-          0 != taosStrcasecmp(pParam->value, "THETA")) {
+      if (!paraHintTokenEquals(&paramList[0], "HASH") && !paraHintTokenEquals(&paramList[0], "MERGE") &&
+          !paraHintTokenEquals(&paramList[0], "THETA")) {
         return true;
       }
       if (getHintJoinAlgo(*ppHintList) != JOIN_ALGO_UNKNOWN) {
@@ -1116,14 +1684,23 @@ static bool addHintNodeToList(SAstCreateContext* pCxt, SNodeList** ppHintList, E
       return true;
   }
 
+  SArray* pParams = NULL;
+  for (int32_t i = 0; i < paramNum; ++i) {
+    if (!appendHintParam(pCxt, &pParams, &paramList[i])) {
+      taosArrayDestroyEx(pParams, destroyHintParam);
+      return true;
+    }
+  }
+
   SHintNode* hint = NULL;
   pCxt->errCode = nodesMakeNode(QUERY_NODE_HINT, (SNode**)&hint);
   if (!hint) {
+    taosArrayDestroyEx(pParams, destroyHintParam);
     return true;
   }
   hint->option = opt;
-  hint->pParams = *ppParams;
-  *ppParams = NULL;
+  hint->pParams = pParams;
+  hint->value = value;
 
   if (NULL == *ppHintList) {
     pCxt->errCode = nodesMakeList(ppHintList);
@@ -1155,7 +1732,8 @@ SNodeList* createHintNodeList(SAstCreateContext* pCxt, const SToken* pLiteral) {
   bool        inParamList = false;
   bool        lastComma = false;
   EHintOption opt = 0;
-  SArray*     pParams = NULL;
+  SArray*     pParamList = NULL;
+  int32_t     paramNum = 0;
   while (!quit) {
     SToken t0 = {0};
     if (hint[i] == 0) {
@@ -1168,7 +1746,11 @@ SNodeList* createHintNodeList(SAstCreateContext* pCxt, const SToken* pLiteral) {
     if (inParamList && TK_NK_LP != t0.type && TK_NK_RP != t0.type && TK_NK_COMMA != t0.type &&
         TK_NK_SPACE != t0.type) {
       lastComma = false;
-      quit = !appendHintParam(pCxt, &pParams, &t0);
+      if (!appendHintToken(pCxt, &pParamList, &t0)) {
+        quit = true;
+        continue;
+      }
+      ++paramNum;
       continue;
     }
 
@@ -1233,10 +1815,15 @@ SNodeList* createHintNodeList(SAstCreateContext* pCxt, const SToken* pLiteral) {
       case TK_MERGE_JOIN:
       case TK_JOIN_ALGO:
         if (0 != opt || inParamList) {
-          if (inParamList || !lastComma || addHintNodeToList(pCxt, &pHintList, opt, &pParams)) {
+          if (inParamList || !lastComma ||
+              addHintNodeToList(pCxt, &pHintList, opt,
+                                NULL == pParamList ? NULL : taosArrayGet(pParamList, 0), paramNum)) {
             quit = true;
             break;
           }
+          taosArrayDestroy(pParamList);
+          pParamList = NULL;
+          paramNum = 0;
           opt = 0;
         }
         lastComma = false;
@@ -1247,6 +1834,14 @@ SNodeList* createHintNodeList(SAstCreateContext* pCxt, const SToken* pLiteral) {
         } else {
           opt = HINT_JOIN_ALGO;
         }
+        break;
+      case TK_PARA_CONTROL:
+        lastComma = false;
+        if (0 != opt || inParamList) {
+          quit = true;
+          break;
+        }
+        opt = HINT_PARA_CONTROL;
         break;
       case TK_SKIP_TSMA:
         lastComma = false;
@@ -1284,19 +1879,27 @@ SNodeList* createHintNodeList(SAstCreateContext* pCxt, const SToken* pLiteral) {
         if (0 == opt || !inParamList) {
           quit = true;
         } else {
-          quit = addHintNodeToList(pCxt, &pHintList, opt, &pParams);
+          quit = addHintNodeToList(pCxt, &pHintList, opt,
+                                   NULL == pParamList ? NULL : taosArrayGet(pParamList, 0), paramNum);
+          taosArrayDestroy(pParamList);
+          pParamList = NULL;
           inParamList = false;
           opt = 0;
+          paramNum = 0;
         }
         break;
       case TK_NK_ID:
         lastComma = false;
         // A bare join alias can precede an identifier hint such as NO_DECORRELATE().
         if (opt == HINT_HASH_JOIN || opt == HINT_MERGE_JOIN) {
-          if (addHintNodeToList(pCxt, &pHintList, opt, &pParams)) {
+          if (addHintNodeToList(pCxt, &pHintList, opt,
+                                NULL == pParamList ? NULL : taosArrayGet(pParamList, 0), paramNum)) {
             quit = true;
             break;
           }
+          taosArrayDestroy(pParamList);
+          pParamList = NULL;
+          paramNum = 0;
           opt = 0;
         }
         if (opt != 0 || inParamList) {
@@ -1310,8 +1913,23 @@ SNodeList* createHintNodeList(SAstCreateContext* pCxt, const SToken* pLiteral) {
         lastComma = false;
         if (0 == opt || !inParamList) {
           quit = true;
+        } else if (!appendHintToken(pCxt, &pParamList, &t0)) {
+          quit = true;
         } else {
-          quit = !appendHintParam(pCxt, &pParams, &t0);
+          ++paramNum;
+        }
+        break;
+      case TK_NK_INTEGER:
+      case TK_NK_FLOAT:
+      case TK_NK_STRING:
+      case TK_NK_BOOL:
+        lastComma = false;
+        if (0 == opt || !inParamList) {
+          quit = true;
+        } else if (!appendHintToken(pCxt, &pParamList, &t0)) {
+          quit = true;
+        } else {
+          ++paramNum;
         }
         break;
       case TK_NK_COMMA:
@@ -1323,6 +1941,15 @@ SNodeList* createHintNodeList(SAstCreateContext* pCxt, const SToken* pLiteral) {
       case TK_NK_SPACE:
         break;
       default:
+        if (HINT_PARA_CONTROL == opt && inParamList) {
+          if (!appendHintToken(pCxt, &pParamList, &t0)) {
+            quit = true;
+          } else {
+            ++paramNum;
+            lastComma = false;
+          }
+          break;
+        }
         lastComma = false;
         quit = true;
         break;
@@ -1330,13 +1957,15 @@ SNodeList* createHintNodeList(SAstCreateContext* pCxt, const SToken* pLiteral) {
   }
 
   if (!quit && !inParamList && (HINT_HASH_JOIN == opt || HINT_MERGE_JOIN == opt || HINT_JOIN_ALGO == opt)) {
-    quit = addHintNodeToList(pCxt, &pHintList, opt, &pParams);
+    quit = addHintNodeToList(pCxt, &pHintList, opt,
+                             NULL == pParamList ? NULL : taosArrayGet(pParamList, 0), paramNum);
   }
+  taosArrayDestroy(pParamList);
 
   taosMemoryFree(hint);
-  taosArrayDestroyEx(pParams, destroyHintParam);
   return pHintList;
 _err:
+  taosArrayDestroy(pParamList);
   return NULL;
 }
 
@@ -1649,7 +2278,8 @@ _err:
 
 SNode* createOperatorNode(SAstCreateContext* pCxt, EOperatorType type, SNode* pLeft, SNode* pRight) {
   CHECK_PARSER_STATUS(pCxt);
-  if (OP_TYPE_MINUS == type && QUERY_NODE_VALUE == nodeType(pLeft)) {
+  if (OP_TYPE_MINUS == type && QUERY_NODE_VALUE == nodeType(pLeft) &&
+      !(((SValueNode*)pLeft)->flag & VALUE_FLAG_BINARY_LITERAL)) {
     SValueNode* pVal = (SValueNode*)pLeft;
     char*       pNewLiteral = taosMemoryCalloc(1, strlen(pVal->literal) + 2);
     if (!pNewLiteral) {
@@ -1705,6 +2335,48 @@ SNode* createOperatorNode(SAstCreateContext* pCxt, EOperatorType type, SNode* pL
 _err:
   nodesDestroyNode(pLeft);
   nodesDestroyNode(pRight);
+  return NULL;
+}
+
+// Build the AST node for `expr IS [NOT] TRUE/FALSE/UNKNOWN`.
+// TRUE/FALSE arrive as TK_NK_BOOL; UNKNOWN arrives as the dedicated TK_UNKNOWN token.
+SNode* createIsBooleanTestNode(SAstCreateContext* pCxt, SNode* pExpr, const SToken* pTestToken, bool isNegated,
+                               const SToken* pEndToken) {
+  CHECK_PARSER_STATUS(pCxt);
+  if (NULL == pExpr || NULL == pTestToken || NULL == pEndToken) {
+    pCxt->errCode = TSDB_CODE_PAR_SYNTAX_ERROR;
+    nodesDestroyNode(pExpr);
+    return NULL;
+  }
+
+  EOperatorType opType;
+  if (TK_UNKNOWN == pTestToken->type) {
+    opType = isNegated ? OP_TYPE_IS_NOT_UNKNOWN : OP_TYPE_IS_UNKNOWN;
+  } else if (TK_NK_BOOL == pTestToken->type && IS_TRUE_STR(pTestToken->z, pTestToken->n)) {
+    opType = isNegated ? OP_TYPE_IS_NOT_TRUE : OP_TYPE_IS_TRUE;
+  } else if (TK_NK_BOOL == pTestToken->type && IS_FALSE_STR(pTestToken->z, pTestToken->n)) {
+    opType = isNegated ? OP_TYPE_IS_NOT_FALSE : OP_TYPE_IS_FALSE;
+  } else {
+    // Defensive branch: the grammar only feeds the three accepted token shapes above.
+    pCxt->errCode = TSDB_CODE_PAR_SYNTAX_ERROR;
+    uDebug("invalid boolean test token, type:%u, len:%u, text:%.*s", pTestToken->type, pTestToken->n,
+           (int32_t)pTestToken->n, (NULL == pTestToken->z ? "" : pTestToken->z));
+    nodesDestroyNode(pExpr);
+    return NULL;
+  }
+
+  SToken s = getTokenFromRawExprNode(pCxt, pExpr);
+  // releaseRawExprNode consumes pExpr; clear the local pointer so the shared
+  // _err cleanup below can never double-free it if a later check is added.
+  SNode* pRealizedExpr = releaseRawExprNode(pCxt, pExpr);
+  pExpr = NULL;
+  SNode* pOp = createOperatorNode(pCxt, opType, pRealizedExpr, NULL);
+  if (NULL == pOp) {
+    return NULL;
+  }
+  return createRawExprNodeExt(pCxt, &s, pEndToken, pOp);
+_err:
+  nodesDestroyNode(pExpr);
   return NULL;
 }
 
@@ -1775,8 +2447,84 @@ _err:
   return NULL;
 }
 
+// TIMESTAMPDIFF / TIMESTAMPADD take an unquoted unit word in the first position. The grammar parses it as an
+// ordinary expression, so an unqualified identifier arrives here as a column node. Turn it into an upper-case
+// string constant (SQL_TSI_ prefix removed) before translation can resolve it as a column. Anything else in
+// that position (quoted string, number, NULL, placeholder) is a parameter type error; expressions and qualified
+// columns are left for the function translator to reject. Unit names are validated there.
+static int32_t rewriteMysqlTimeUnitParam(SAstCreateContext* pCxt, const SToken* pFuncName, SNodeList* pParameterList) {
+  static const char* const kNames[] = {"timestampdiff", "timestampadd"};
+  bool                     match = false;
+  for (int32_t i = 0; i < 2; ++i) {
+    if (pFuncName->n == strlen(kNames[i]) && 0 == strncasecmp(kNames[i], pFuncName->z, pFuncName->n)) {
+      match = true;
+      break;
+    }
+  }
+  if (!match || pParameterList == NULL) return TSDB_CODE_SUCCESS;
+  // A wrong argument count still rewrites the unit word, so that the translator reports the count error instead of
+  // resolving the word as a column ("Invalid column name: day"). Only the quoted-unit type error below needs 3 arguments.
+  bool countOk = LIST_LENGTH(pParameterList) == 3;
+
+  SListCell* pCell = nodesListGetCell(pParameterList, 0);
+  if (pCell == NULL || pCell->pNode == NULL) return TSDB_CODE_SUCCESS;
+  SNode* pFirst = pCell->pNode;
+  if (nodeType(pFirst) == QUERY_NODE_VALUE) {
+    if (!countOk) return TSDB_CODE_SUCCESS;
+    return generateSyntaxErrMsgExt(&pCxt->msgBuf, TSDB_CODE_FUNC_FUNTION_PARA_TYPE,
+                                   "Invalid function para type: the unit of %.*s must be an unquoted word",
+                                   (int)pFuncName->n, pFuncName->z);
+  }
+  if (nodeType(pFirst) != QUERY_NODE_COLUMN) return TSDB_CODE_SUCCESS;
+  SColumnNode* pCol = (SColumnNode*)pFirst;
+  if (pCol->tableAlias[0] != '\0' || pCol->tableName[0] != '\0' || pCol->dbName[0] != '\0') return TSDB_CODE_SUCCESS;
+
+  char    unit[TSDB_COL_NAME_LEN] = {0};
+  int32_t n = (int32_t)strlen(pCol->colName);
+  const char* z = pCol->colName;
+  // MySQL 9.7.4 accepts only MICROSECOND for microseconds. Preserve the
+  // prefix on SQL_TSI_MICROSECOND so the translator rejects it.
+  int32_t skip = tMysqlTimeStampUnitPrefixLen(z, n);
+  if (skip > n) skip = n;
+  z += skip;
+  n -= skip;
+  // An over-long identifier cannot be a unit word (the longest is 11 bytes); keep its head so the translator reports a
+  // unit value error. `unit` is zero-filled, so the copy below always yields a NUL terminated string.
+  if (n >= (int32_t)sizeof(unit)) n = (int32_t)sizeof(unit) - 1;
+  for (int32_t i = 0; i < n; ++i) unit[i] = (char)toupper((unsigned char)z[i]);
+
+  SValueNode* pValue = NULL;
+  int32_t     code = nodesMakeNode(QUERY_NODE_VALUE, (SNode**)&pValue);
+  if (code != TSDB_CODE_SUCCESS) return code;
+  pValue->literal = taosStrdup(unit);
+  if (pValue->literal == NULL) {
+    nodesDestroyNode((SNode*)pValue);
+    return generateSyntaxErrMsg(&pCxt->msgBuf, terrno, "Out of memory");
+  }
+  pValue->node.resType.type = TSDB_DATA_TYPE_BINARY;
+  pValue->node.resType.bytes = (int32_t)strlen(unit);
+  pValue->translate = false;
+  pValue->tz = pCxt->pQueryCxt->timezone;
+  pValue->charsetCxt = pCxt->pQueryCxt->charsetCxt;
+  nodesDestroyNode(pFirst);
+  pCell->pNode = (SNode*)pValue;
+  return TSDB_CODE_SUCCESS;
+}
+
 SNode* createFunctionNode(SAstCreateContext* pCxt, const SToken* pFuncName, SNodeList* pParameterList) {
   CHECK_PARSER_STATUS(pCxt);
+  pCxt->errCode = rewriteMysqlTimeUnitParam(pCxt, pFuncName, pParameterList);
+  CHECK_PARSER_STATUS(pCxt);
+  // RECORD_RECV_TIME: _recv_time is a pseudo column keyword reading the hidden receive-time column (reserved column id).
+  // The translator binds it to the table meta, or reports an error when the table does not record the receive time.
+  if (pFuncName->n == strlen("_recv_time") && 0 == strncasecmp("_recv_time", pFuncName->z, pFuncName->n)) {
+    SColumnNode* pRecvCol = NULL;
+    pCxt->errCode = nodesMakeNode(QUERY_NODE_COLUMN, (SNode**)&pRecvCol);
+    CHECK_MAKE_NODE(pRecvCol);
+    pRecvCol->colId = TSDB_RECV_TIME_COL_ID;
+    tstrncpy(pRecvCol->colName, "_recv_time", TSDB_COL_NAME_LEN);
+    return (SNode*)pRecvCol;
+  }
   if (0 == strncasecmp("_rowts", pFuncName->z, pFuncName->n) || 0 == strncasecmp("_c0", pFuncName->z, pFuncName->n)) {
     return createPrimaryKeyCol(pCxt, pFuncName);
   }
@@ -1994,7 +2742,7 @@ _err:
 
 SNode* createRealTableNode(SAstCreateContext* pCxt, SToken* pDbName, SToken* pTableName, SToken* pTableAlias) {
   CHECK_PARSER_STATUS(pCxt);
-  CHECK_NAME(checkDbName(pCxt, pDbName, true));
+  CHECK_NAME(checkTableDbName(pCxt, pDbName, pTableName));
   CHECK_NAME(checkTableName(pCxt, pTableName));
   CHECK_NAME(checkTableName(pCxt, pTableAlias));
   SRealTableNode* realTable = NULL;
@@ -2044,6 +2792,10 @@ SNode* createStreamNode(SAstCreateContext* pCxt, SToken* pDbName, SToken* pStrea
   SStreamNode* pStream = NULL;
   pCxt->errCode = nodesMakeNode(QUERY_NODE_STREAM, (SNode**)&pStream);
   CHECK_MAKE_NODE(pStream);
+  // An unqualified CREATE STREAM name proves which database was active when this legacy definition was saved.
+  if (pDbName == NULL && pCxt->pQueryCxt->db == NULL && pCxt->pQueryCxt->reloadStreamDb != NULL) {
+    pCxt->pQueryCxt->db = pCxt->pQueryCxt->reloadStreamDb;
+  }
   if (NULL != pDbName) {
     COPY_STRING_FORM_ID_TOKEN(pStream->dbName, pDbName);
   } else if (NULL != pCxt->pQueryCxt->db) {
@@ -2560,6 +3312,13 @@ SNode* createIntervalWindowNodeExt(SAstCreateContext* pCxt, SNode* pInter, SNode
     CHECK_MAKE_NODE(pInterval);
     pInterval->pCol = createPrimaryKeyCol(pCxt, NULL);
     CHECK_MAKE_NODE(pInterval->pCol);
+    pInterval->pSourceCols = NULL;
+  }
+  if (pInter == NULL) {
+    TSWAP(pInterval->pSourceCols, pSlidingWin->pSourceCols);
+  } else if (pSlidingWin->pSourceCols != NULL || (pInterval->pSourceCols != NULL && pSlidingWin->pOffset != NULL)) {
+    pCxt->errCode = TSDB_CODE_PAR_SYNTAX_ERROR;
+    goto _err;
   }
   pInterval->pSliding = pSlidingWin->pSlidingVal;
   pInterval->pSOffset = pSlidingWin->pOffset;
@@ -3813,6 +4572,19 @@ _err:
   return NULL;
 }
 
+SNode* createRebuildLastCacheStmt(SAstCreateContext* pCxt, SToken* pDbName, int8_t source) {
+  CHECK_PARSER_STATUS(pCxt);
+  CHECK_NAME(checkDbName(pCxt, pDbName, false));
+  SRebuildLastCacheStmt* pStmt = NULL;
+  pCxt->errCode = nodesMakeNode(QUERY_NODE_REBUILD_LAST_CACHE_STMT, (SNode**)&pStmt);
+  CHECK_MAKE_NODE(pStmt);
+  COPY_STRING_FORM_ID_TOKEN(pStmt->dbName, pDbName);
+  pStmt->source = source;
+  return (SNode*)pStmt;
+_err:
+  return NULL;
+}
+
 SNode* createTrimDbWalStmt(SAstCreateContext* pCxt, SToken* pDbName) {
   CHECK_PARSER_STATUS(pCxt);
   CHECK_NAME(checkDbName(pCxt, pDbName, false));
@@ -4003,6 +4775,7 @@ SNode* createAlterTableOptions(SAstCreateContext* pCxt) {
   pOptions->keep = -1;
   pOptions->secureDelete = -1;
   pOptions->securityLevel = -1;
+  pOptions->recordRecvTime = -1;  // not specified in this ALTER
   return (SNode*)pOptions;
 _err:
   return NULL;
@@ -4064,6 +4837,16 @@ SNode* setTableOption(SAstCreateContext* pCxt, SNode* pOptions, ETableOptionType
         pCxt->errCode = TSDB_CODE_TSC_VALUE_OUT_OF_RANGE;
       } else {
         ((STableOptions*)pOptions)->secureDelete = (int8_t)secureDelete;
+      }
+      break;
+    }
+    case TABLE_OPTION_RECORD_RECV_TIME: {
+      // only 0 (off) and 1 (on) are accepted
+      int64_t recordRecvTime = taosStr2Int64(((SToken*)pVal)->z, NULL, 10);
+      if (recordRecvTime != RECV_TIME_OFF && recordRecvTime != RECV_TIME_ON) {
+        pCxt->errCode = TSDB_CODE_PAR_INVALID_OPTION_VALUE;
+      } else {
+        ((STableOptions*)pOptions)->recordRecvTime = (int8_t)recordRecvTime;
       }
       break;
     }
@@ -5458,21 +6241,28 @@ _err:
   return NULL;
 }
 
-SNode* createShowXnodeStmtWithCond(SAstCreateContext* pCxt, ENodeType type, SNode* pWhere) {
+SNode* createShowXnodeStmtWithCond(SAstCreateContext* pCxt, ENodeType type, int8_t mode, SNode* pWhere) {
   CHECK_PARSER_STATUS(pCxt);
   SShowStmt* pStmt = NULL;
+  if ((type == QUERY_NODE_SHOW_XNODES_STMT && (mode & XNODE_DSN_OUTPUT_ENCRYPTED)) ||
+      (type == QUERY_NODE_SHOW_XNODE_AGENTS_STMT && mode != XNODE_DSN_OUTPUT_DEFAULT)) {
+    pCxt->errCode = generateSyntaxErrMsgExt(&pCxt->msgBuf, TSDB_CODE_PAR_SYNTAX_ERROR,
+                                           "Unsupported xnode show option");
+    goto _err;
+  }
   pCxt->errCode = nodesMakeNode(type, (SNode**)&pStmt);
   CHECK_MAKE_NODE(pStmt);
   pStmt->pWhere = pWhere;
+  pStmt->xnodeDsnOutputMode = mode;
   return (SNode*)pStmt;
 _err:
+  nodesDestroyNode(pWhere);
   return NULL;
 }
 
 SNode* createShowXNodeResourcesWhereStmt(SAstCreateContext* pCxt, EXnodeResourceType resourceType,
                                          int8_t xnodeDsnOutputMode, SNode* pWhere) {
   CHECK_PARSER_STATUS(pCxt);
-  SShowStmt* pStmt = NULL;
   ENodeType  type;
   switch (resourceType) {
     case XNODE_TASK:
@@ -5490,32 +6280,31 @@ SNode* createShowXNodeResourcesWhereStmt(SAstCreateContext* pCxt, EXnodeResource
       goto _err;
   }
 
-  if (xnodeDsnOutputMode != XNODE_DSN_OUTPUT_DEFAULT && resourceType != XNODE_TASK && resourceType != XNODE_JOB) {
-    pCxt->errCode = generateSyntaxErrMsgExt(&pCxt->msgBuf, TSDB_CODE_PAR_SYNTAX_ERROR,
-                                            "WITH ENCRYPTED is only supported for xnode tasks and jobs");
-    goto _err;
-  }
-
-  pStmt = (SShowStmt*)createShowXnodeStmtWithCond(pCxt, type, pWhere);
-  CHECK_MAKE_NODE(pStmt);
-  pStmt->xnodeDsnOutputMode = xnodeDsnOutputMode;
-
-  return (SNode*)pStmt;
+  return createShowXnodeStmtWithCond(pCxt, type, xnodeDsnOutputMode, pWhere);
 _err:
   nodesDestroyNode(pWhere);
   return NULL;
 }
 
-int8_t parseXnodeDsnOutputMode(SAstCreateContext* pCxt, const SToken* pMode) {
+int8_t parseXnodeShowMode(SAstCreateContext* pCxt, const SToken* first, const SToken* second) {
   CHECK_PARSER_STATUS(pCxt);
-  static const char* kEncryptedMode = "encrypted";
-  if (pMode != NULL && pMode->n == (int32_t)strlen(kEncryptedMode) &&
-      strncasecmp(pMode->z, kEncryptedMode, pMode->n) == 0) {
-    return XNODE_DSN_OUTPUT_ENCRYPTED;
+  int8_t mode = XNODE_DSN_OUTPUT_DEFAULT;
+  const SToken* options[] = {first, second};
+  for (int32_t idx = 0; idx < tListLen(options) && options[idx] != NULL; ++idx) {
+    const SToken* opt = options[idx];
+    if (!(mode & XNODE_DSN_OUTPUT_ENCRYPTED) && opt->n == sizeof("encrypted") - 1 &&
+        strncasecmp(opt->z, "encrypted", opt->n) == 0) {
+      mode |= XNODE_DSN_OUTPUT_ENCRYPTED;
+    } else if (!(mode & XNODE_SHOW_CONTROL_VIEW) && opt->n == sizeof("control_view") - 1 &&
+               strncasecmp(opt->z, "control_view", opt->n) == 0) {
+      mode |= XNODE_SHOW_CONTROL_VIEW;
+    } else {
+      pCxt->errCode = generateSyntaxErrMsgExt(&pCxt->msgBuf, TSDB_CODE_PAR_SYNTAX_ERROR,
+                                             "Invalid xnode show output mode");
+      goto _err;
+    }
   }
-
-  pCxt->errCode = generateSyntaxErrMsgExt(&pCxt->msgBuf, TSDB_CODE_PAR_SYNTAX_ERROR,
-                                          "Invalid xnode show output mode");
+  return mode;
 _err:
   return XNODE_DSN_OUTPUT_DEFAULT;
 }
@@ -5528,6 +6317,28 @@ SNode* createShowStmtWithFull(SAstCreateContext* pCxt, ENodeType type) {
   pStmt->withFull = true;
   return (SNode*)pStmt;
 _err:
+  return NULL;
+}
+
+SNode* createShowRebuildsStmt(SAstCreateContext* pCxt, ENodeType type) {
+  CHECK_PARSER_STATUS(pCxt);
+  SShowCompactsStmt* pStmt = NULL;
+  pCxt->errCode = nodesMakeNode(type, (SNode**)&pStmt);
+  CHECK_MAKE_NODE(pStmt);
+  return (SNode*)pStmt;
+_err:
+  return NULL;
+}
+
+SNode* createShowRebuildDetailsStmt(SAstCreateContext* pCxt, SNode* pJobIdNode) {
+  CHECK_PARSER_STATUS(pCxt);
+  SShowCompactDetailsStmt* pStmt = NULL;
+  pCxt->errCode = nodesMakeNode(QUERY_NODE_SHOW_REBUILD_DETAILS_STMT, (SNode**)&pStmt);
+  CHECK_MAKE_NODE(pStmt);
+  pStmt->pId = pJobIdNode;
+  return (SNode*)pStmt;
+_err:
+  nodesDestroyNode(pJobIdNode);
   return NULL;
 }
 
@@ -5902,7 +6713,8 @@ _err:
   return NULL;
 }
 
-SNode* createShowValidateVirtualTableStmt(SAstCreateContext* pCxt, ENodeType type, SNode* pVTable) {
+SNode* createShowValidateVirtualTableStmt(SAstCreateContext* pCxt, ENodeType type, SNode* pVTable,
+                                          SNode* pLikePattern) {
   CHECK_PARSER_STATUS(pCxt);
   SShowValidateVirtualTable* pStmt = NULL;
   pCxt->errCode = nodesMakeNode(type, (SNode**)&pStmt);
@@ -5910,10 +6722,12 @@ SNode* createShowValidateVirtualTableStmt(SAstCreateContext* pCxt, ENodeType typ
 
   tstrncpy(pStmt->dbName, ((SRealTableNode*)pVTable)->table.dbName, TSDB_DB_NAME_LEN);
   tstrncpy(pStmt->tableName, ((SRealTableNode*)pVTable)->table.tableName, TSDB_TABLE_NAME_LEN);
+  pStmt->pLikePattern = pLikePattern;
   nodesDestroyNode(pVTable);
   return (SNode*)pStmt;
 _err:
   nodesDestroyNode(pVTable);
+  nodesDestroyNode(pLikePattern);
   return NULL;
 }
 
@@ -7260,7 +8074,7 @@ _err:
   return NULL;
 }
 
-SNode* createDrainXnodeStmt(SAstCreateContext* pCxt, const SToken* pXnode) {
+static SNode* createXnodeIdStmt(SAstCreateContext* pCxt, const SToken* pXnode, ENodeType nodeType) {
   CHECK_PARSER_STATUS(pCxt);
   if (NULL == pXnode) {
     pCxt->errCode =
@@ -7273,7 +8087,7 @@ SNode* createDrainXnodeStmt(SAstCreateContext* pCxt, const SToken* pXnode) {
   }
 
   SDrainXnodeStmt* pStmt = NULL;
-  pCxt->errCode = nodesMakeNode(QUERY_NODE_DRAIN_XNODE_STMT, (SNode**)&pStmt);
+  pCxt->errCode = nodesMakeNode(nodeType, (SNode**)&pStmt);
   CHECK_MAKE_NODE(pStmt);
   pStmt->xnodeId = taosStr2Int32(pXnode->z, NULL, 10);
   if (pStmt->xnodeId <= 0) {
@@ -7285,6 +8099,14 @@ SNode* createDrainXnodeStmt(SAstCreateContext* pCxt, const SToken* pXnode) {
   return (SNode*)pStmt;
 _err:
   return NULL;
+}
+
+SNode* createDrainXnodeStmt(SAstCreateContext* pCxt, const SToken* pXnode) {
+  return createXnodeIdStmt(pCxt, pXnode, QUERY_NODE_DRAIN_XNODE_STMT);
+}
+
+SNode* createUndrainXnodeStmt(SAstCreateContext* pCxt, const SToken* pXnode) {
+  return createXnodeIdStmt(pCxt, pXnode, QUERY_NODE_UNDRAIN_XNODE_STMT);
 }
 
 SNode* createRestartXnodeStmt(SAstCreateContext* pCxt) {
@@ -8665,6 +9487,18 @@ _err:
   return NULL;
 }
 
+SNode* createDescribeStreamStmt(SAstCreateContext* pCxt, SNode* pCreate) {
+  CHECK_PARSER_STATUS(pCxt);
+  SDescribeStreamStmt* pStmt = NULL;
+  pCxt->errCode = nodesMakeNode(QUERY_NODE_DESCRIBE_STREAM_STMT, (SNode**)&pStmt);
+  CHECK_MAKE_NODE(pStmt);
+  pStmt->pCreate = pCreate;
+  return (SNode*)pStmt;
+_err:
+  nodesDestroyNode(pCreate);
+  return NULL;
+}
+
 SNode* createDescribeStmt(SAstCreateContext* pCxt, SNode* pRealTable) {
   CHECK_PARSER_STATUS(pCxt);
   SDescribeStmt* pStmt = NULL;
@@ -8846,6 +9680,7 @@ SNode* createSlidingWindowNode(SAstCreateContext* pCxt, SNode* pSlidingVal, SNod
   CHECK_MAKE_NODE(pSliding);
   pSliding->pSlidingVal = pSlidingVal;
   pSliding->pOffset = pOffset;
+  pSliding->pSourceCols = NULL;
   return (SNode*)pSliding;
 _err:
   nodesDestroyNode(pSlidingVal);
@@ -8854,9 +9689,48 @@ _err:
   return NULL;
 }
 
+SNode* setIntervalWindowSourceCols(SAstCreateContext* pCxt, SNode* pWindow, SNodeList* pSourceCols) {
+  if (pCxt->errCode != TSDB_CODE_SUCCESS) {
+    nodesDestroyNode(pWindow);
+    nodesDestroyList(pSourceCols);
+    return NULL;
+  }
+  if (pWindow == NULL || nodeType(pWindow) != QUERY_NODE_INTERVAL_WINDOW) {
+    nodesDestroyNode(pWindow);
+    nodesDestroyList(pSourceCols);
+    pCxt->errCode = TSDB_CODE_INVALID_PARA;
+    return NULL;
+  }
+  ((SIntervalWindowNode*)pWindow)->pSourceCols = pSourceCols;
+  return pWindow;
+}
+
+SNode* setSlidingWindowSourceCols(SAstCreateContext* pCxt, SNode* pWindow, SNodeList* pSourceCols) {
+  if (pCxt->errCode != TSDB_CODE_SUCCESS) {
+    nodesDestroyNode(pWindow);
+    nodesDestroyList(pSourceCols);
+    return NULL;
+  }
+  if (pWindow == NULL || nodeType(pWindow) != QUERY_NODE_SLIDING_WINDOW) {
+    nodesDestroyNode(pWindow);
+    nodesDestroyList(pSourceCols);
+    pCxt->errCode = TSDB_CODE_INVALID_PARA;
+    return NULL;
+  }
+  ((SSlidingWindowNode*)pWindow)->pSourceCols = pSourceCols;
+  return pWindow;
+}
+
 SNode* createStreamWindowLayerNode(SAstCreateContext* pCxt, SNode* pWindow, SToken* pName) {
   SStreamWindowLayerNode* pLayer = NULL;
   CHECK_PARSER_STATUS(pCxt);
+  if (pWindow != NULL && nodeType(pWindow) == QUERY_NODE_INTERVAL_WINDOW &&
+      ((SIntervalWindowNode*)pWindow)->pSourceCols != NULL) {
+    pCxt->errCode = generateSyntaxErrMsgExt(&pCxt->msgBuf, TSDB_CODE_STREAM_INVALID_TRIGGER,
+                                           "Trigger source columns are not supported in nested windows");
+    parserDebug("rejected trigger source columns in nested window");
+    goto _err;
+  }
   if (NULL != pName) {
     CHECK_NAME(checkTableName(pCxt, pName));
   }
@@ -9206,11 +10080,28 @@ static bool validateNotifyUrl(const char* url) {
 }
 
 SNode* createStreamNotifyOptions(SAstCreateContext* pCxt, SNodeList* pAddrUrls, int64_t eventType, SNode* pWhere,
-                                 int64_t notifyType) {
+                                 int64_t notifyType, SStreamNotifyPersistClause* pPersist) {
   SNode* pNode = NULL;
   CHECK_PARSER_STATUS(pCxt);
 
-  if (LIST_LENGTH(pAddrUrls) == 0) {
+  bool hasPersist = (pPersist != NULL) && pPersist->declared;
+  bool hasPersistDb = hasPersist && pPersist->hasDb;
+
+  char notifyDb[TSDB_DB_NAME_LEN] = {0};
+  if (hasPersistDb) {
+    char    raw[TSDB_DB_NAME_LEN + 2] = {0};
+    int32_t n = pPersist->dbName.n < 2 ? 0 : trimString(pPersist->dbName.z, pPersist->dbName.n, raw, sizeof(raw));
+    if (n <= 0 || n >= TSDB_DB_NAME_LEN || strchr(raw, TS_PATH_DELIMITER[0]) != NULL ||
+        strspn(raw, " \t\r\n\f\v") == (size_t)n) {
+      qDebug("invalid NOTIFY_PERSIST database name, decoded length:%d", n);
+      pCxt->errCode = generateSyntaxErrMsgExt(&pCxt->msgBuf, TSDB_CODE_STREAM_NOTIFY_DB_INVALID,
+                                              "invalid NOTIFY_PERSIST database name");
+      goto _err;
+    }
+    memcpy(notifyDb, raw, n);
+  }
+
+  if (LIST_LENGTH(pAddrUrls) == 0 && !hasPersist) {
     pCxt->errCode =
         generateSyntaxErrMsgExt(&pCxt->msgBuf, TSDB_CODE_PAR_SYNTAX_ERROR, "notification address cannot be empty");
     goto _err;
@@ -9238,6 +10129,11 @@ SNode* createStreamNotifyOptions(SAstCreateContext* pCxt, SNodeList* pAddrUrls, 
   pNotifyOptions->pWhere = pWhere;
   pNotifyOptions->eventType = eventType;
   pNotifyOptions->notifyType = notifyType;
+  pNotifyOptions->hasNotifyPersist = hasPersist;
+  pNotifyOptions->hasNotifyDb = hasPersistDb;
+  if (hasPersistDb) {
+    tstrncpy(pNotifyOptions->notifyDb, notifyDb, TSDB_DB_NAME_LEN);
+  }
   return (SNode*)pNotifyOptions;
 _err:
   nodesDestroyList(pAddrUrls);
@@ -9319,6 +10215,24 @@ _err:
   return NULL;
 }
 
+SNode* createReloadStreamStmt(SAstCreateContext* pCxt, SToken* pDb, SToken* pStream) {
+  CHECK_PARSER_STATUS(pCxt);
+  CHECK_NAME(checkDbName(pCxt, pDb, true));
+  if (pStream != NULL) {
+    CHECK_NAME(checkStreamName(pCxt, pStream));
+  }
+  SReloadStreamStmt* pStmt = NULL;
+  pCxt->errCode = nodesMakeNode(QUERY_NODE_RELOAD_STREAM_STMT, (SNode**)&pStmt);
+  CHECK_MAKE_NODE(pStmt);
+  COPY_STRING_FORM_ID_TOKEN(pStmt->dbName, pDb);
+  if (pStream != NULL) {
+    COPY_STRING_FORM_ID_TOKEN(pStmt->streamName, pStream);
+  }
+  return (SNode*)pStmt;
+_err:
+  return NULL;
+}
+
 SNode* createPauseStreamStmt(SAstCreateContext* pCxt, bool ignoreNotExists, SNode* pStream) {
   CHECK_PARSER_STATUS(pCxt);
   SPauseStreamStmt* pStmt = NULL;
@@ -9358,7 +10272,7 @@ _err:
   return NULL;
 }
 
-SNode* createRecalcStreamStmt(SAstCreateContext* pCxt, SNode* pStream, SNode* pRange) {
+SNode* createRecalcStreamStmt(SAstCreateContext* pCxt, SNode* pStream, SNode* pRange, bool notifyHistory) {
   CHECK_PARSER_STATUS(pCxt);
   SRecalcStreamStmt* pStmt = NULL;
   pCxt->errCode = nodesMakeNode(QUERY_NODE_RECALCULATE_STREAM_STMT, (SNode**)&pStmt);
@@ -9371,6 +10285,7 @@ SNode* createRecalcStreamStmt(SAstCreateContext* pCxt, SNode* pStream, SNode* pR
     goto _err;
   }
   pStmt->pRange = pRange;
+  pStmt->notifyHistory = notifyHistory;
   return (SNode*)pStmt;
 _err:
   return NULL;
@@ -9711,7 +10626,8 @@ SNode* createSecureDeleteStmt(SAstCreateContext* pCxt, SNode* pTable, SNode* pWh
   return pNode;
 }
 
-SNode* createInsertStmt(SAstCreateContext* pCxt, SNode* pTable, SNodeList* pCols, SNode* pQuery) {
+static SNode* doCreateInsertStmt(SAstCreateContext* pCxt, SNode* pTable, SNodeList* pCols, SNode* pQuery,
+                                 bool archive) {
   CHECK_PARSER_STATUS(pCxt);
   SInsertStmt* pStmt = NULL;
   pCxt->errCode = nodesMakeNode(QUERY_NODE_INSERT_STMT, (SNode**)&pStmt);
@@ -9719,6 +10635,7 @@ SNode* createInsertStmt(SAstCreateContext* pCxt, SNode* pTable, SNodeList* pCols
   pStmt->pTable = pTable;
   pStmt->pCols = pCols;
   pStmt->pQuery = pQuery;
+  pStmt->archive = archive;
   if (QUERY_NODE_SELECT_STMT == nodeType(pQuery)) {
     tstrncpy(((SSelectStmt*)pQuery)->stmtName, ((STableNode*)pTable)->tableAlias, TSDB_TABLE_NAME_LEN);
   } else if (QUERY_NODE_SET_OPERATOR == nodeType(pQuery)) {
@@ -9730,6 +10647,18 @@ _err:
   nodesDestroyNode(pQuery);
   nodesDestroyList(pCols);
   return NULL;
+}
+
+SNode* createInsertStmt(SAstCreateContext* pCxt, SNode* pTable, SNodeList* pCols, SNode* pQuery) {
+  return doCreateInsertStmt(pCxt, pTable, pCols, pQuery, false);
+}
+
+SNode* createArchiveInsertStmt(SAstCreateContext* pCxt, SNode* pTable, SNodeList* pCols, const SToken* pArchive,
+                               SNode* pQuery) {
+  if (TSDB_CODE_SUCCESS == pCxt->errCode && !isArchiveToken(pArchive)) {
+    pCxt->errCode = generateSyntaxErrMsg(&pCxt->msgBuf, TSDB_CODE_PAR_SYNTAX_ERROR, pArchive->z);
+  }
+  return doCreateInsertStmt(pCxt, pTable, pCols, pQuery, true);
 }
 
 SNode* createCreateRsmaStmt(SAstCreateContext* pCxt, bool ignoreExists, SToken* rsmaName, SNode* pRealTable,
@@ -10683,7 +11612,7 @@ SNode* createTimeAlignTableNode(SAstCreateContext* pCxt, SToken* pFuncName, STok
   // token makes a quoted qualifier such as `db`.`tbl` reach the catalog with
   // its backticks still attached, and the metadata lookup then fails with
   // "Database does not exist".
-  CHECK_NAME(checkDbName(pCxt, pDbName, true));
+  CHECK_NAME(checkTableDbName(pCxt, pDbName, pTableName));
   CHECK_NAME(checkTableName(pCxt, pTableName));
   CHECK_NAME(checkTableName(pCxt, pTableAlias));
 

@@ -216,6 +216,7 @@ command -v tree >/dev/null 2>&1 && tree -L 5 || :
 echo "==============================copying files done"
 #Scripts executed before installation
 %pre
+%include %{_communitypackagingdir}/tools/warn-package-stream-upgrade.sh
 if [ -f /var/lib/taos/dnode/dnodeCfg.json ]; then
   echo -e "The default data directory \033[41;37m/var/lib/taos\033[0m contains old data of tdengine 2.x, please clear it before installing!"
   exit 1
@@ -226,6 +227,13 @@ if [ "$(id -u)" -eq 0 ]; then
 elif command -v sudo > /dev/null 2>&1; then
     csudo="sudo "
 fi
+
+for installed_package in '%{name}' tdengine; do
+    if installed_version=$(rpm -q --queryformat '%%{VERSION}\n' "$installed_package" 2>/dev/null); then
+        warn_package_stream_upgrade "$installed_version" '%{version}' || :
+        break
+    fi
+done
 
 # Stop the service if running
 if pidof taosd &> /dev/null; then

@@ -50,6 +50,9 @@ from federated_query_common import (  # noqa: E402
 
 sys.path.insert(0, "cases/18-StreamProcessing/99-Others")
 from fs_common import (  # noqa: E402
+    create_sink_dbs,
+    drop_sink_dbs,
+    check_sink_rows,
     StreamWindowNotClosed,
     ensure_snode,
     oracle_insert_all_sql,
@@ -62,21 +65,21 @@ class TestFsTriggerMatrix(FederatedQueryTestMixin):
     """FS §4.4 — Trigger type x external trigger table compatibility."""
 
     DB = "fs_tm"
+    NS_DB = DB + "_ns"
 
     @classmethod
     def setup_class(cls):
         cls.env = ExtSrcEnv()
         cls.env.ensure_env()
         ensure_snode()
-        tdSql.execute(f"DROP DATABASE IF EXISTS {cls.DB}")
-        tdSql.execute(f"CREATE DATABASE {cls.DB} PRECISION 'ms'")
+        create_sink_dbs(cls.DB, cls.NS_DB)
         tdSql.execute(f"alter dnode 1 'debugflag 135'")
         tdSql.execute(f"alter dnode 1 'qdebugflag 143'")
 
     @classmethod
     def teardown_class(cls):
         try:
-            tdSql.execute(f"DROP DATABASE IF EXISTS {cls.DB}")
+            drop_sink_dbs(cls.DB, cls.NS_DB)
         finally:
             cls.env.teardown_env()
 
@@ -306,10 +309,11 @@ class TestFsTriggerMatrix(FederatedQueryTestMixin):
             stream = f"s_{src_name}"
             sink = f"sink_{src_name}"
             # src_name ends with '_m' (MySQL), '_p' (PG), or '_i' (InfluxDB)
-            twstart_divisor = 1_000_000 if src_name.endswith("_i") else 1_000
+            nano = src_name.endswith("_i")
+            db = self.NS_DB if nano else self.DB
             # InfluxDB's implicit timestamp column is named "time"; MySQL/PG use "ts".
-            ts_col = "time" if src_name.endswith("_i") else "ts"
-            partitionby = partition if src_name.endswith("_i") else ""
+            ts_col = "time" if nano else "ts"
+            partitionby = partition if nano else ""
             # trigger_clause may reference the trigger-source ts column via the
             # "{ts_col}" placeholder (e.g. SESSION) -- resolve it per source.
             resolved_trigger_clause = trigger_clause.format(ts_col=ts_col)
@@ -318,8 +322,8 @@ class TestFsTriggerMatrix(FederatedQueryTestMixin):
                 f"CREATE STREAM {stream} {resolved_trigger_clause} "
                 f"FROM {src_name}.{mid}.src_t "
                 f"{partitionby} "
-                f"INTO {self.DB}.{sink} AS "
-                f"SELECT cast({ts_col}/{twstart_divisor} as timestamp), val FROM {calc_source}"
+                f"INTO {db}.{sink} AS "
+                f"SELECT {ts_col} AS ts, val FROM {calc_source}"
             )
             tdLog.info(f"trigger SQL: {sql}")
             # The external reader samples its history cutoff - the source's
@@ -342,15 +346,15 @@ class TestFsTriggerMatrix(FederatedQueryTestMixin):
             # for exactly this decision.
             attempts = 2 if (post_create_rows is not None and src_name[-1] != "i") else 1
             for attempt in range(attempts):
-                tdSql.execute(f"USE {self.DB}")
+                tdSql.execute(f"USE {db}")
                 tdSql.execute(f"DROP STREAM IF EXISTS {stream}")
-                tdSql.execute(f"DROP TABLE IF EXISTS {self.DB}.{sink}")
+                tdSql.execute(f"DROP TABLE IF EXISTS {db}.{sink}")
                 tdSql.execute(sql)
                 if post_create_rows is not None:
                     tdStream.checkStreamStatus(stream)
                     self._insert_ext_rows(prefix, src_name, post_create_rows)
                 try:
-                    wait_stream_window_closed(stream, self.DB, sink,
+                    wait_stream_window_closed(stream, db, sink,
                                               expected_rows=expected_rows, timeout=wait_timeout)
                     break
                 except StreamWindowNotClosed as exc:
@@ -365,18 +369,17 @@ class TestFsTriggerMatrix(FederatedQueryTestMixin):
                         f"[{stream}] no window closed in {wait_timeout}s: retrying with a "
                         f"fresh reader after deleting the batch (history-cutoff race)")
                     tdSql.execute(f"DROP STREAM IF EXISTS {stream}")
-                    tdSql.execute(f"DROP TABLE IF EXISTS {self.DB}.{sink}")
+                    tdSql.execute(f"DROP TABLE IF EXISTS {db}.{sink}")
                     self._delete_ext_rows(prefix, src_name, post_create_rows)
             if expected is not None:
-                res = tdSql.getResult(f"SELECT _c0,val FROM {self.DB}.{sink} ORDER BY 1")
-                tdSql.checkEqual(res, expected)
+                check_sink_rows(db, sink, expected, "val", nano)
                 tdLog.info(f"[{stream}] verified {len(expected)} sink rows OK")
             else:
-                verify_sink_data(stream, self.DB, sink,
+                verify_sink_data(stream, db, sink,
                                  expected_total_rows=expected_rows,
                                  expected_cnt_sum=expected_cnt_sum)
             tdSql.execute(f"DROP STREAM {stream}")
-            tdSql.execute(f"DROP TABLE IF EXISTS {self.DB}.{sink}")
+            tdSql.execute(f"DROP TABLE IF EXISTS {db}.{sink}")
 
         # Streams over external sources include Oracle; every standard source
         # is provisioned for this matrix.

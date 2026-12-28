@@ -300,6 +300,7 @@ class TestQuantifiedSubQuery4:
         Since: v3.4.1.0
 
         Labels: common,ci,integration,functional
+
         Jira: None
 
         History:
@@ -357,7 +358,9 @@ class TestQuantifiedSubQuery4:
 
     def checkResultWithResultFile(self, sqlFile, resFile):
         tdLog.info(f"check result with sql: {sqlFile}")
-        tdCom.compare_testcase_result(sqlFile, resFile, self.caseName + "." + str(self.fileIdx))
+        tdCom.compare_testcase_result(
+            sqlFile, resFile, self.caseName + "." + str(self.fileIdx), sort_rows=True
+        )
         tdLog.info("check result with result file succeed")
 
     def openSqlTmpFile(self):

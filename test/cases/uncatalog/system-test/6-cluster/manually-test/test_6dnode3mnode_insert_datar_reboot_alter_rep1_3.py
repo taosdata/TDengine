@@ -211,6 +211,7 @@ class Test6dnode3mnodeInsertDatarRebootAlterRep13:
         Since: xxx
 
         Labels: common,ci,integration,functional
+
         Jira: xxx
 
         Catalog:

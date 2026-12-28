@@ -23,6 +23,7 @@ extern "C" {
 #endif
 
 #include "streamMsg.h"
+#include "tlist.h"
 #include "tlog.h"
 #include "executor.h"
 
@@ -36,12 +37,18 @@ extern "C" {
 
 #define STREAM_ACT_MIN_DELAY_MSEC (STREAM_MAX_GROUP_NUM * STREAM_HB_INTERVAL_MS)
 #define STREAM_PULL_TASK_NOT_EXIST_RETRY_LIMIT 10
+// MNode detects a stale Reader after one 30-second isolation window and may need
+// a second vgroup health-check slot before it can redeploy the Reader.  Forty
+// pull retries cover two health-check cycles and leave deployment time to spare.
+#define STREAM_PULL_READER_RECOVERY_RETRY_LIMIT 40
 
 #define STREAM_FLAG_TRIGGER_READER  (1 << 0)
 #define STREAM_FLAG_TOP_RUNNER      (1 << 1)
 #define STREAM_FLAG_REDEPLOY_RUNNER (1 << 2)
 #define STREAM_FLAG_REF_EXT_SOURCE  (1 << 3)  // stream references at least one external source
 #define STREAM_FLAG_REMOTE_READER_DEPLOY (1 << 4)  // Heartbeat action flag for a replayable remote Reader.
+#define STREAM_FLAG_EXTEND_ARCHIVE_BUDGET (1 << 5)  // Reader may combine archive pages across the 4 MiB boundary.
+#define STREAM_FLAG_RELOAD_FROZEN (1 << 6)  // Heartbeat only. The Trigger is retained for handoff cleanup.
 // Stored on SStreamObj.flags only (never on task status): while a START / STOP STREAM is pending in a
 // transaction, the stream is in META_TXN_PRE_ALTER and this bit holds the target state, set = "stopped".
 // It is meaningful only in that state. The bit is persisted with the stream object, so keep its value.
@@ -160,6 +167,15 @@ typedef enum sinkHandleInitState {
 typedef struct SStreamRunnerGroupedContinuation SStreamRunnerGroupedContinuation;
 typedef struct SStreamRunnerResultState         SStreamRunnerResultState;
 
+typedef struct SStreamRunnerFetchAbort {
+  int64_t streamId;
+  int64_t taskId;
+  int64_t seriousId;
+  int32_t execId;
+  bool    queued;  // Linked in the runner pending-abort queue.
+  TD_DLIST_NODE(SStreamRunnerFetchAbort);
+} SStreamRunnerFetchAbort;
+
 // Owned by one local calculation. The snode serializes execution and timer wakes until completion.
 typedef struct SStreamResultWait {
   void   *runnerState;
@@ -171,7 +187,7 @@ typedef struct SStreamResultWait {
 typedef struct SStreamRunnerTaskExecution {
   const char        *pPlan;
   void              *pExecutor;
-  void              *notifyEventSup;
+  struct SStreamNotifyPersistRound *pNotifyRound;
   void              *pQueryPlan;
   SStreamRuntimeInfo runtimeInfo;
   char               tbname[TSDB_TABLE_NAME_LEN];
@@ -183,10 +199,18 @@ typedef struct SStreamRunnerTaskExecution {
   SStreamRunnerResultState         *pResultState;
   int64_t            outputMemoryBytes;
   int64_t            executorMemoryBytes;
+  // Guarded by execMgr.lock (the recycle path also holds stateLock). Both
+  // fields must be zero/false in the slot template: a newly appended slot must
+  // not be mistaken for an idle, previously built executor.
+  int64_t            idleSinceMonoUs;  // 0 while running/never built; set when returned to the free list
+  bool               everBuilt;        // executor was built before, so the next build is a post-recycle rebuild
+  bool               resetFailed;      // failed recursive reset; destroy before returning to the free pool
   int64_t            memorySnapshotAtMonoUs;
   bool               outputMemoryValid;
   bool               executorMemoryValid;
   bool               memorySnapshotPublished;
+  bool               fetchAbortPending;  // Guarded by execMgr.lock while the slot is live.
+  SStreamRunnerFetchAbort fetchAbort;
   SStreamResultAdmission            resultAdmission;
 } SStreamRunnerTaskExecution;
 
@@ -410,22 +434,46 @@ void    streamCleanup(void);
 // streamInit(), so callers that touch gStreamMgmt must check this first.
 bool    streamMgmtInited(void);
 int32_t streamAcquireTask(int64_t streamId, int64_t taskId, SStreamTask** ppTask, void** ppAddr);
+bool    streamTaskExists(int64_t streamId, int64_t taskId);
 void    streamReleaseTask(void* taskAddr);
 int32_t streamAcquireTriggerTask(int64_t streamId, SStreamTask** ppTask, void** ppAddr);
 void    streamHandleTaskError(int64_t streamId, int64_t taskId, int32_t errCode);
 void smUndeploySnodeTasks(bool cleanup);
+
+typedef enum {
+  // Final verification allows two RPC intervals per checkpoint peer and one for validation and reply.
+  STREAM_RELOAD_VERIFY_INTERVALS = 2 * 2 + 1,
+  // Detached validation initializes the draft, reads the checkpoint and decodes its state.
+  STREAM_RELOAD_VALIDATE_INTERVALS = 3,
+  // ARM also authorizes the probe, generates the local checkpoint and reads it back before final verification.
+  STREAM_RELOAD_ARM_INTERVALS = 1 + 2 + STREAM_RELOAD_VERIFY_INTERVALS,
+} EStreamReloadWait;
+
+static inline int32_t streamReloadWaitMs(int32_t rpcTimeoutMs, EStreamReloadWait intervals) {
+  int64_t waitMs = (int64_t)rpcTimeoutMs * intervals;
+  return waitMs > INT32_MAX ? INT32_MAX : (int32_t)waitMs;
+}
+
+int32_t streamProbeReloadTrigger(const SStreamReloadProbe *probe, int32_t *version);
+int32_t streamProbeReloadTriggerWithStatus(const SStreamReloadProbe *probe, int32_t *version, int32_t *wait,
+                                           int32_t *taskError);
+int32_t streamPrepareReloadTrigger(SStmTaskDeploy *deployment, const SStreamReloadProbe *probe);
+// TDMT_STREAM_RELOAD_CHECKPOINT envelope: zero, command, streamId, operation, version, checkpoint bytes.
+#define STREAM_RELOAD_STAGE_CHECKPOINT     (-2)
+#define STREAM_RELOAD_PROMOTE_CHECKPOINT   (-3)
+#define STREAM_RELOAD_REPAIR_CHECKPOINT    (-4)
+#define STREAM_RELOAD_CANCEL_CHECKPOINT    (-5)
+#define STREAM_RELOAD_CHECKPOINT_HEADER_SIZE (3 * INT_BYTES + 2 * LONG_BYTES)
+int32_t streamMigrateCheckpointFiles(void);
+int32_t streamProcessReloadCheckpoint(const void* request, int32_t size);
+int32_t streamMergePeerCheckpoint(int64_t streamId, void* data, int32_t size, void** newer, int64_t* newerSize);
 int32_t streamWriteCheckPoint(int64_t streamId, void* data, int64_t dataLen);
 int32_t streamReadCheckPoint(int64_t streamId, void** data, int64_t* dataLen);
 void    streamDeleteCheckPoint(int64_t streamId);
 int32_t streamSyncWriteCheckpoint(int64_t streamId, SEpSet* epSet, void* data, int64_t dataLen);
 int32_t streamSyncDeleteCheckpoint(int64_t streamId, SEpSet* epSet);
-/**
- * @param result Correlated peer I/O or local checkpoint persistence result.
- * Pending tasks retry I/O failures; file corruption fails startup on the next resume.
- * Success marks pending/retrying tasks ready without clearing a corruption error.
- * @return The original failure, or the task lookup result on success.
- */
-int32_t streamCheckpointSyncComplete(int64_t streamId, int32_t result);
+bool    streamCheckpointPeerUnavailable(int32_t code);
+int32_t streamApplyCheckpointSyncResponse(int64_t streamId, int64_t requestId, int32_t result, void* data, int32_t len);
 // int32_t streamCheckpointSetNotReady(int64_t streamId);
 // bool    streamCheckpointIsReady(int64_t streamId);
 int32_t streamSyncAllCheckpoints(SEpSet* epSet);

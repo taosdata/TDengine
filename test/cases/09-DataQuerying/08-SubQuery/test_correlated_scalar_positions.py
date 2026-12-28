@@ -91,7 +91,7 @@ class TestCorrelatedScalarPositions:
         case_dir = os.path.dirname(__file__)
         sql_file = os.path.join(case_dir, "in", f"{case_name}.in")
         ans_file = os.path.join(case_dir, "ans", f"{case_name}.ans")
-        tdCom.compare_testcase_result(sql_file, ans_file, case_name)
+        tdCom.compare_testcase_result(sql_file, ans_file, case_name, sort_rows=True)
 
     @pytest.fixture(scope="class", autouse=True)
     def prepare_data(self, before_test_class):

@@ -1013,7 +1013,8 @@ TEST(sessionTest, session1) {
   }
 
   SSessParam para = {}; para.type = SESSION_PER_USER; para.value = 1;
-  for (int32_t i = 0; i <= 1000; i++) {
+  // limit is 1000: the first 1000 increments succeed, the 1001st must fail.
+  for (int32_t i = 0; i < 1000; i++) {
     for (int32_t i = 0; i < sizeof(users) / sizeof(users[0]); i++) {
       code = sessMgtUpdateUserMetric(users[i], &para);
       ASSERT(code == 0);

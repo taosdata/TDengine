@@ -35,6 +35,7 @@ class TestStableQueryColumnDatatypes:
         Since: v3.0.0.0
 
         Labels: common,ci,integration,functional
+
         Jira: None
 
         History:
@@ -251,13 +252,13 @@ class TestStableQueryColumnDatatypes:
         tdSql.checkRows(75)
 
         tdSql.error(
-            f"select count(tbcol), avg(tbcol), sum(tbcol), min(tbcol), max(tbcol), first(tbcol), last(tbcol) from {mt} where tbcol = '1' group by tgcol"
+            f"select count(tbcol), avg(tbcol), sum(tbcol), min(tbcol), max(tbcol), first(tbcol), last(tbcol) from {mt} where tbcol = '1' group by tgcol order by count(tbcol) desc"
         )
         tdSql.error(
-            f"select count(tbcol), avg(tbcol), sum(tbcol), min(tbcol), max(tbcol), first(tbcol), last(tbcol) from {mt} where ts < 1626739440001 and tbcol = '1' group by tgcol"
+            f"select count(tbcol), avg(tbcol), sum(tbcol), min(tbcol), max(tbcol), first(tbcol), last(tbcol) from {mt} where ts < 1626739440001 and tbcol = '1' group by tgcol order by count(tbcol) desc"
         )
         tdSql.error(
-            f"select count(tbcol), avg(tbcol), sum(tbcol), min(tbcol), max(tbcol), first(tbcol), last(tbcol) from {mt} where tbcol = '1' interval(1d) group by tgcol"
+            f"select count(tbcol), avg(tbcol), sum(tbcol), min(tbcol), max(tbcol), first(tbcol), last(tbcol) from {mt} where tbcol = '1' interval(1d) group by tgcol order by count(tbcol) desc"
         )
 
         # can't filter binary fields
@@ -373,13 +374,13 @@ class TestStableQueryColumnDatatypes:
 
         tdLog.info(f"=============== step6")
         tdSql.query(
-            f"select count(tbcol), first(tbcol), last(tbcol) from {mt} where tbcol = true group by tgcol"
+            f"select count(tbcol), first(tbcol), last(tbcol) from {mt} where tbcol = true group by tgcol order by count(tbcol) desc"
         )
         tdSql.checkData(0, 0, 100)
 
         tdLog.info(f"=============== step7")
         tdSql.query(
-            f"select count(tbcol), first(tbcol), last(tbcol) from {mt} where ts < 1626739440001 and tbcol = true group by tgcol"
+            f"select count(tbcol), first(tbcol), last(tbcol) from {mt} where ts < 1626739440001 and tbcol = true group by tgcol order by count(tbcol) desc"
         )
         tdSql.checkData(0, 0, 25)
 
@@ -638,13 +639,13 @@ class TestStableQueryColumnDatatypes:
 
         tdLog.info(f"=============== step6")
         tdSql.query(
-            f"select count(tbcol), avg(tbcol), sum(tbcol), min(tbcol), max(tbcol), first(tbcol), last(tbcol) from {mt} where tbcol = 1 group by tgcol"
+            f"select count(tbcol), avg(tbcol), sum(tbcol), min(tbcol), max(tbcol), first(tbcol), last(tbcol) from {mt} where tbcol = 1 group by tgcol order by count(tbcol) desc"
         )
         tdSql.checkData(0, 0, 100)
 
         tdLog.info(f"=============== step7")
         tdSql.query(
-            f"select count(tbcol), avg(tbcol), sum(tbcol), min(tbcol), max(tbcol), first(tbcol), last(tbcol) from {mt} where ts < 1626739440001 and tbcol = 1 group by tgcol"
+            f"select count(tbcol), avg(tbcol), sum(tbcol), min(tbcol), max(tbcol), first(tbcol), last(tbcol) from {mt} where ts < 1626739440001 and tbcol = 1 group by tgcol order by count(tbcol) desc"
         )
         tdSql.checkData(0, 0, 25)
 
@@ -767,13 +768,13 @@ class TestStableQueryColumnDatatypes:
 
         tdLog.info(f"=============== step6")
         tdSql.query(
-            f"select count(tbcol), avg(tbcol), sum(tbcol), min(tbcol), max(tbcol), first(tbcol), last(tbcol) from {mt} where tbcol = 1 group by tgcol"
+            f"select count(tbcol), avg(tbcol), sum(tbcol), min(tbcol), max(tbcol), first(tbcol), last(tbcol) from {mt} where tbcol = 1 group by tgcol order by count(tbcol) desc"
         )
         tdSql.checkData(0, 0, 100)
 
         tdLog.info(f"=============== step7")
         tdSql.query(
-            f"select count(tbcol), avg(tbcol), sum(tbcol), min(tbcol), max(tbcol), first(tbcol), last(tbcol) from {mt} where ts < 1626739440001 and tbcol = 1 group by tgcol"
+            f"select count(tbcol), avg(tbcol), sum(tbcol), min(tbcol), max(tbcol), first(tbcol), last(tbcol) from {mt} where ts < 1626739440001 and tbcol = 1 group by tgcol order by count(tbcol) desc"
         )
         tdSql.checkData(0, 0, 25)
 
@@ -1029,13 +1030,13 @@ class TestStableQueryColumnDatatypes:
 
         tdLog.info(f"=============== step6")
         tdSql.query(
-            f"select count(tbcol), avg(tbcol), sum(tbcol), min(tbcol), max(tbcol), first(tbcol), last(tbcol) from {mt} where tbcol = 1 group by tgcol"
+            f"select count(tbcol), avg(tbcol), sum(tbcol), min(tbcol), max(tbcol), first(tbcol), last(tbcol) from {mt} where tbcol = 1 group by tgcol order by count(tbcol) desc"
         )
         tdSql.checkData(0, 0, 100)
 
         tdLog.info(f"=============== step7")
         tdSql.query(
-            f"select count(tbcol), avg(tbcol), sum(tbcol), min(tbcol), max(tbcol), first(tbcol), last(tbcol) from {mt} where ts < 1626739440001 and tbcol = 1 group by tgcol"
+            f"select count(tbcol), avg(tbcol), sum(tbcol), min(tbcol), max(tbcol), first(tbcol), last(tbcol) from {mt} where ts < 1626739440001 and tbcol = 1 group by tgcol order by count(tbcol) desc"
         )
         tdSql.checkData(0, 0, 25)
 

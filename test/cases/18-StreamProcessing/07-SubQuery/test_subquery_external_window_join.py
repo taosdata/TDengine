@@ -119,7 +119,7 @@ class TestStreamSubqueryExternalWindowJoin:
             "insert into ewj_tdb.trigger_src values "
             "('2025-01-01 00:00:00.000', 0) "
             "('2025-01-01 00:00:10.000', 1) "
-            "('2025-01-01 00:00:20.000', 2)"
+            "('2025-01-01 00:00:29.999', 2)"
         )
 
     def _check_stream_results(self):

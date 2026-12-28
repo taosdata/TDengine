@@ -26,6 +26,7 @@ extern "C" {
 #include "parToken.h"
 #include "parUtil.h"
 #include "parser.h"
+#include "tsimplehash.h"
 
 typedef struct SCorrelationSemanticContext SCorrelationSemanticContext;
 
@@ -46,6 +47,7 @@ typedef struct STranslateContext {
   SHashObj*                pTargetTables;
   SExplainOptions*         pExplainOpt;
   SParseMetaCache*         pMetaCache;
+  SSHashObj*               fetchedVstRefs;
   int64_t                  statementTimeNs;  // Shared by time functions in this translation.
   bool                     isExprSubQ;
   bool                     isCorrelatedSubQ;
@@ -56,6 +58,7 @@ typedef struct STranslateContext {
   bool                     hasVolatileFunc;  // query/statement contains a volatile function (e.g. SLEEP)
   bool                     stableQuery;
   bool                     inInsertQuery;  // translating the SELECT of INSERT INTO ... SELECT
+  SInsertStmt*             pInsertTarget;  // borrowed while translating the INSERT query
   bool                     showRewrite;
   bool                     withOpt;
   SNode*                   pPrevRoot;
@@ -63,6 +66,7 @@ typedef struct STranslateContext {
   bool                     dual;  // whether select stmt without from stmt, true for without.
   bool                     skipCheck;
   bool                     refTable;
+  bool                     streamTimeAlignInput;  // Only local scan operators may be built for this input.
   bool                     isCurrOpIn;
   bool                     inJoinOnCond;
   SNode*                   pStreamCalcRoot;  // borrowed root query while translating CREATE STREAM AS
@@ -89,7 +93,23 @@ typedef struct STranslateContext {
   // inner (more precise) message.
   bool vtbRefErrMsgSet;
   int32_t virtualTableDepth;  // Active nested virtual-table translations.
+  // Remote-side detail of the external source error hit while resolving an
+  // external table's metadata (source/type/remote code and message).  It is
+  // appended to the client-visible message by parFlushExtErrMsg() so the user
+  // sees the external source's own diagnostics, not only the TDengine code.
+  char extErrMsg[TSDB_EXT_ERR_MSG_LEN];
 } STranslateContext;
+
+// Record the external source's remote-side error detail for this translation.
+// Later records are ignored: the first failure is the one closest to the root
+// cause and matches the TDengine error code reported to the client.
+void parRecordExtErrMsg(STranslateContext* pCxt, const char* errMsg);
+
+// Append the recorded external detail to the client-visible message buffer when
+// the translation failed with `code`.  A caller-specific message already in the
+// buffer is kept and the detail is appended after it; an empty buffer receives
+// the TDengine error text plus the detail.
+void parFlushExtErrMsg(STranslateContext* pCxt, int32_t code);
 
 int32_t normalizeCreateStreamSql(STranslateContext* pCxt, const SCreateStreamStmt* pStmt, char** ppSql);
 int32_t biRewriteToTbnameFunc(STranslateContext* pCxt, SNode** ppNode, bool* pRet);

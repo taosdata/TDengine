@@ -25,16 +25,16 @@ CREATE [OR REPLACE] FUNCTION function_name AS library_path OUTPUTTYPE output_typ
 For example, the following statement can create libbitand.so as a UDF available in the system:
 
   ```sql
-  CREATE FUNCTION bit_and
+  CREATE FUNCTION bitand
     AS "/home/taos/udf_example/libbitand.so"
     OUTPUTTYPE INT;
   ```
 
-For example, the following statement can modify the already defined bit_and function, with the output type as BIGINT, implemented in Python.
+For example, the following statement can modify the already defined bitand function, with the output type as BIGINT, implemented in Python.
 
   ```sql
-  CREATE OR REPLACE FUNCTION bit_and
-    AS "/home/taos/udf_example/bit_and.py"
+  CREATE OR REPLACE FUNCTION bitand
+    AS "/home/taos/udf_example/bitand.py"
     OUTPUTTYPE BIGINT
     LANGUAGE 'Python';
   ```
@@ -80,10 +80,10 @@ About how to develop custom functions, please refer to [UDF Usage Instructions](
 DROP FUNCTION function_name;
 ```
 
-- function_name: The meaning of this parameter is consistent with the function_name parameter in the CREATE command, that is, the name of the function to be deleted, such as bit_and, l2norm
+- function_name: The meaning of this parameter is consistent with the function_name parameter in the CREATE command, that is, the name of the function to be deleted, such as bitand, l2norm
 
 ```sql
-DROP FUNCTION bit_and;
+DROP FUNCTION bitand;
 ```
 
 - Display all the UDFs currently available in the system:
@@ -97,8 +97,8 @@ SHOW FUNCTIONS;
 In SQL commands, you can directly call the user-defined function using the function name assigned when the UDF was created in the system. For example:
 
 ```sql
-SELECT bit_and(c1, c2)
+SELECT bitand(c1, c2)
 FROM TABLE;
 ```
 
-This means calling the user-defined function named bit_and on the data columns named c1 and c2 in the table. User-defined functions in SQL commands can be used in conjunction with query features such as WHERE.
+This means calling the user-defined function named bitand on the data columns named c1 and c2 in the table. User-defined functions in SQL commands can be used in conjunction with query features such as WHERE.

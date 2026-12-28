@@ -1,0 +1,46 @@
+import Link from '@docusaurus/Link';
+
+## 15. KingHistorian 读取参数 {#kinghistorian-读取参数}
+
+下面 16 个名称中包含连接别名和只用于点位浏览的键，并不对应 16 个独立的采集功能，也不是同名的 CLI 参数。共享的高级、点表字段和目标写入参数不在本表范围内；操作、依赖和模型见 [KingHistorian](../03-data-ingestion/06-industrial/05-kinghistorian.md)。
+
+源地址为 `kinghist://USER:PASSWORD@host:5678`，只取第一个地址，端口默认 5678，主机和凭据必需。实际读取需要 Windows 和匹配的 SDK；Linux 管理服务要经满足条件的 Windows 代理读取。整个 DSN 要加 shell 引号，CSV 内容、路径和日期偏移中的加号等仍要按 URL 规则编码。
+
+### 15.1 连接与重试 {#连接与重试}
+
+| 参数与类型 | 未设置时与单位 | 必填性及生效条件 | 使用说明 |
+| --- | --- | --- | --- |
+| <Link id="kinghistorian-source-conn-timeout" /> `conn_timeout`<br />非负时长，毫秒结果须可转换为 32 位无符号数 | 未设置时向 SDK 传入 0，含义由匹配 SDK 确认<br />单位：显式时长；裸数字为秒 | 按源端要求设置；正式采集与点位浏览的源连接 | 网络超时配置，优先于 connect_timeout；两个别名都会解析，不要同时填写。小于 1 毫秒的部分在转换时会截断。连通性检查固定使用 3000 毫秒，不用这个值；检查成功不能证明正式的超时配置、点表和读取都正确，也不要把它当成整个任务的超时。 |
+| <Link id="kinghistorian-source-connect-timeout" /> `connect_timeout`<br />conn_timeout 的时长别名 | 无独立默认<br />单位：显式时长；裸数字为秒 | 否；conn_timeout 未设置或为空字符串时 | 取值以及 SDK、检查入口的限制见 conn_timeout。即使第一个键已有值，另一个别名填错仍可能导致解析失败；不要用两个别名配置不同的超时。 |
+| <Link id="kinghistorian-source-max-retries" /> `max_retries`<br />非负整数 | 10<br />单位：初次历史查询之外的重试次数 | 否；历史查询失败后的重连重查路径 | 0 表示不重试，不会像 AVEVA 那样提升到 1。每次历史查询先执行一次，失败后在预算内等待、重新建立连接再查询；重新建连本身失败时可以直接返回。首次连接和实时订阅不使用这套历史重试机制，不保证任意断线都能自动恢复。 |
+| <Link id="kinghistorian-source-retry-interval" /> `retry_interval`<br />非负整数 | 5<br />单位：秒 | 否；历史查询失败后重试前 | 0 表示不等待。它不是窗口之间的等待 interval，也不是实时的 min_elapsed；缩短会增加故障期间的源连接压力。不要把它当成实时断线恢复或历史补齐的承诺。 |
+
+### 15.2 采集与点表 {#采集与点表}
+
+| 参数与类型 | 未设置时与单位 | 必填性及生效条件 | 使用说明 |
+| --- | --- | --- | --- |
+| <Link id="kinghistorian-source-mode" /> `mode`<br />history 或 realtime，不区分大小写，不去除空白 | 无默认<br />单位：无 | 是；选择有界历史读取或实时订阅 | history 读取配置的起止范围，realtime 建立源订阅。两种模式不会同时运行；历史 end 默认是本次解析的时刻，不会因此自动持续读取未来的记录。改变模式后要单独验收，不要把前一个模式的结果当成后一个模式的保证。 |
+| <Link id="kinghistorian-source-csv-config-file" /> `csv_config_file`<br />@文件路径或标准 Base64 编码的 CSV 内容 | 无默认<br />单位：无 | 正式采集必需；实际采集对象与目标映射 | 以 @ 开头时读取实际 Windows 采集进程可见的 UTF-8 文件，相对路径相对于它的工作目录；否则先按标准 Base64 解码，并检查 UTF-8 或 UTF-8 BOM，不要把普通路径或只做 URL 编码的原文当成文件名或内容。Base64 中的加号等仍要在 DSN 中 URL 编码。代理和浏览器的文件系统不同，上传不代表路径已经复制到所有节点。要审核 tag_name、目标表、每个点的 type 和 enabled，缺类型的正式入口会报错。 |
+| <Link id="kinghistorian-source-start" /> `start`<br />RFC 3339 时间点或 now，now 不区分大小写 | 无默认<br />单位：时间点 | history 必填；历史窗口的基准起点 | 日期输入要有 Z 或明确的偏移，并转换成读取主机的本地时区。实际首窗从 start 减 restro 开始，非零回溯会读到名义起点之前；验收范围要包含这部分，不能说严格不读 start 之前的数据。 |
+| <Link id="kinghistorian-source-end" /> `end`<br />RFC 3339 时间点或 now | 配置解析当时的时间<br />单位：时间点 | 首次显式填写已知边界；history 的终止上界 | 结束应晚于 start，相等或反向可能生成零窗口而没有数据，不一定在配置阶段报错。它不是持续同步中移动的上界；SDK 查询定义起点包含、终点不包含，实际时间精度还要与源端核对。realtime 不用这个键回读或限时结束。 |
+| <Link id="kinghistorian-source-time-range" /> `time_range`<br />非负时长 | 1d<br />单位：显式时长；裸数字为秒 | 否；history 的窗口步长 | 最后一个窗口截止到 end，各窗的左边界再减去 restro；它不是并发数，也不是每次最多的行数。0 在本源会生成从 start 减 restro 到 end 的单一整段窗口，不是暂停，也和 AVEVA 的零窗口行为不同。首次使用较短的正窗口，避免整段读取和过多窗口给源端和主机带来压力。 |
+| <Link id="kinghistorian-source-restro" /> `restro`<br />非负时长，保留键名拼写 restro | 0<br />单位：显式时长；裸数字为秒 | 否；history 每个窗口向前扩展 | 它既把首窗扩展到 start 之前，也让相邻窗口重叠，不是 AVEVA tolerance 那种延后查询上界。可能重复读取并覆盖相同的目标主键；它不是断点、缓存或无限的迟到保障，先用 0 建立基线再评估。 |
+| <Link id="kinghistorian-source-interval" /> `interval`<br />非负整数 | 1000<br />单位：毫秒 | 否；history 处理完一窗口后等待 | 0 表示不等待；它不是 time_range 的单位，也不接受 1s 这类时长字符串。实际间隔还包含源查询和处理时间，不是严格固定的频率，也不控制 realtime 的订阅间隔。 |
+| <Link id="kinghistorian-source-min-elapsed" /> `min_elapsed`<br />非负整数，使用不超过 4294967295 的 SDK 可用值 | 1000<br />单位：毫秒 | 否；realtime 的源订阅最小间隔 | 直接传给 SDK 的订阅请求，不是主动生成等间隔的样本，也不保证每个间隔都有一行。过大的整数转成 32 位时可能截断，不能只看它可以解析就当成有效范围；实际最小值和 0 的含义要按厂商 SDK 确认，不要擅自说成关闭限流。history 不使用。 |
+
+### 15.3 点位浏览 {#点位浏览}
+
+| 参数与类型 | 未设置时与单位 | 必填性及生效条件 | 使用说明 |
+| --- | --- | --- | --- |
+| <Link id="kinghistorian-source-only-groups" /> `only_groups`<br />可选字符串，不是布尔解析 | 未设置，浏览测点<br />单位：无 | 否；列举点位接口的测点组分支 | 只要存在非空字符串，就会走仅列举组的分支，即使值是 false 或 0；要关闭就省略这个键，或使用界面的对应操作。它不是正式采集参数，也不会改变已上传 CSV 的对象。 |
+| <Link id="kinghistorian-source-groups" /> `groups`<br />英文逗号分隔的 32 位无符号组 ID，或小写 all | 未设置或 all 时不限定组<br />单位：组 ID | 否；浏览和下载数据点位 | 不使用显示组名，不逐项 trim，空项或非数字会报错。浏览的组和名称掩码并不能可靠地取交集：没有指定具体组时，mask 不参与查询；指定了有点的组并加上 mask 时，按 mask 查到的点可能在组外。下载后逐项核对获准的点名，不符就停止，不要上传或启动；正式对象仍由 CSV 决定。 |
+| <Link id="kinghistorian-source-tag-name-mask" /> `tag_name_mask`<br />源测点名称掩码字符串 | 未设置<br />单位：无 | 否；浏览和下载点位时调用厂商筛选 | 例如 `OPC*`；没有指定具体组时，本路径不应用这个掩码；指定了有点的组时，按掩码查询，但不再保证限于所选组。不能把它当成权限或采集范围的边界，必须核对下载的点名。它不是 SQL、正则或正式采集的过滤表达式，也不同于 tags 的附加属性选项。 |
+| <Link id="kinghistorian-source-tags" /> `tags`<br />英文逗号分隔的整数属性 ID，或小写 all | 全部默认属性<br />单位：属性选项 ID，不是点名 | 否；浏览/下载时选择附加标签属性 | 它不是要采集的测点名称列表，不要照搬 AVEVA 的 tags。是数值但未知的属性 ID 会被忽略，非数字或含空格可能报错；它不限定正式采集对象，也不保证每个请求的属性都出现在实际模板中。 |
+
+### 15.4 入口、时间与恢复 {#入口时间与恢复}
+
+浏览用的 `tags` 是属性标识，不是源点名列表；正式采集对象由审核后的 CSV 决定。CSV 中每个点都要明确 `type`，`enabled=0` 可能删除对应的目标子表，不要把禁用当成安全的暂停。文件存在或 CSV 可以解析，不代表 DLL、源数据和目标写入都可用。
+
+历史范围应结束晚于开始；回溯会让首窗读到 start 之前，并使相邻窗口重叠。`time_range`、`restro` 和连接超时接受带单位的时长，裸数字按秒；`interval`、`min_elapsed` 则是整数毫秒，`retry_interval` 是整数秒，不要互换单位。零 time_range 是一个覆盖全范围的窗口，不是零行、暂停或定时开关。
+
+历史模式不会因为省略 end 就自动变成持续同步，实时订阅也不会自动补读停机期间的历史。本表参数不保证历史已确认窗口能自动继续运行；要保留原 CSV、任务和已验收的边界，恢复后分别核对中断范围和新值。日志、补读和回退的选择见指南和 [重启、断点与存储转发](../08-operations/04-restart-and-recovery.md)。

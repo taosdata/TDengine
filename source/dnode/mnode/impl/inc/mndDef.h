@@ -139,6 +139,7 @@ typedef enum {
   MND_OPER_FLUSH_MNODE,
   MND_OPER_RESTART_XNODE,
   MND_OPER_ASSIGN_LEADER,  // cluster-level ASSIGN LEADER FORCE (2-replica arbitrator DR)
+  MND_OPER_UNDRAIN_XNODE,  // appended to preserve persisted transaction values
   MND_OPER_MAX             // the max operation type
 } EOperType;
 
@@ -170,6 +171,8 @@ typedef enum {
   TRN_CONFLICT_ARBGROUP = 6,
   TRN_CONFLICT_TSMA = 7,
   TRN_CONFLICT_ROLE = 8,
+  TRN_CONFLICT_XNODE_RDB = 9,
+  TRN_CONFLICT_RELOAD_BATCH = 10,
 } ETrnConflct;
 
 typedef enum {
@@ -180,7 +183,8 @@ typedef enum {
   TRN_STAGE_COMMIT = 4,
   TRN_STAGE_COMMIT_ACTION = 5,
   TRN_STAGE_FINISH = 6,
-  TRN_STAGE_PRE_FINISH = 7
+  TRN_STAGE_PRE_FINISH = 7,
+  TRN_STAGE_POST_COMMIT_ACTION = 8
 } ETrnStage;
 
 typedef enum {
@@ -248,6 +252,7 @@ typedef struct {
   ETrnExec      exec;
   EOperType     oper;
   bool          changeless;
+  bool          postCommitDone;
   int32_t       code;
   int32_t       failedTimes;
   void*         rpcRsp;
@@ -262,6 +267,29 @@ typedef struct {
   int32_t       errRspLen;
   int32_t       errRspCode;
   int32_t       actionPos;
+  // Runtime mirrors of replicated reload progress. actionPos advances before its Raft proposal returns.
+  int32_t       appliedReloadStep;
+  int32_t       loggedReloadStep;     // Local cursor, so a new leader can re-emit the latest durable result.
+  int32_t       reloadBatchAccounted; // Persisted number of dispatched steps when cancellation skips the tail.
+  int32_t       appliedReloadUndoError;
+  bool          appliedReloadStartBlocked;
+  int8_t        reloadCancelRequested;
+  int8_t        reloadStopRequested;
+  int8_t        reloadSafeStopped;
+  bool          reloadStopReady;  // Local drain acknowledgement consumed by the write worker.
+  int8_t        reloadApplyStop;  // Control record only.
+  int64_t       reloadUndoMsgId;  // Local RPC attempt, protected by the transaction mutex.
+  int64_t       reloadRollbackAt;
+  int64_t       reloadSnodeVersion;
+  int64_t       reloadDnodeVersion;
+  int32_t       reloadWaitAction;
+  ETrnStage     reloadWaitStage;
+  int64_t       reloadWaitSince;
+  int64_t       reloadWaitLogAt;
+  bool          reloadWaitLogPending;
+  char          reloadWaitInfo[280];
+  int32_t       reloadWaitTaskError;
+  int32_t       reloadUndoSourceError;  // Local failure to read the old Trigger's freeze receipt.
   SArray*       prepareActions;
   SArray*       redoActions;
   SArray*       undoActions;
@@ -275,6 +303,7 @@ typedef struct {
   tmsg_t        originRpcType;
   char          dbname[TSDB_TABLE_FNAME_LEN];
   char          stbname[TSDB_TABLE_FNAME_LEN];
+  SArray*       pConflictDbs;
   SHashObj*     arbGroupIds;
   int32_t       startFunc;
   int32_t       stopFunc;
@@ -490,6 +519,13 @@ typedef struct {
   // SArray** labels;
   // int32_t  numOfLabels;
   int8_t   type;
+  int64_t  executionVersion;  // Zero only for pre-contract rows; never authorizes execution.
+  char     xnodeInstanceId[TSDB_XNODE_INSTANCE_BYTES];
+  int32_t  planSize;          // Unplanned (-1), direct (0), or the required number of Jobs.
+  int32_t  jobCount;          // Derived in memory; only meaningful after the pending transaction barrier.
+  // SDB row storage need not be 8-byte aligned. Access under lock, never
+  // with 64-bit atomics. This local revision only invalidates reads.
+  uint8_t  viewRevision[sizeof(int64_t)];
 } SXnodeTaskObj;
 
 typedef struct {
@@ -507,6 +543,8 @@ typedef struct {
   int64_t  updateTime;
   int8_t   desiredState;
   SRWLatch lock;
+  int64_t  executionVersion;  // Independent of the parent Task's version.
+  char     xnodeInstanceId[TSDB_XNODE_INSTANCE_BYTES];
 } SXnodeJobObj;
 
 typedef struct {
@@ -984,6 +1022,7 @@ typedef struct {
   void*     pTsma;
   int32_t   numOfCachedTables;
   int32_t   syncConfChangeVer;
+  int32_t   initialVgId;  // Immutable creation identity; split children retain their ancestor ID, 0 for legacy rows.
   int32_t   mountVgId;  // TS-5868
   int64_t   keepVersion;  // WAL keep version, -1 for disabled
   int64_t   keepVersionTime;  // WAL keep version time
@@ -1108,7 +1147,8 @@ typedef struct {
     uint32_t flags;
     struct {
       uint32_t securityLevel : 3;  // TD: 6671585124
-      uint32_t padding : 29;
+      uint32_t recordRecvTime : 1;  // RECORD_RECV_TIME: 0 off (also legacy objects), 1 on
+      uint32_t padding : 28;
     };
   };
   // VST inheritance
@@ -1163,12 +1203,16 @@ typedef struct {
   char           filterTb[TSDB_TABLE_NAME_LEN];
   int64_t        txnId;  // batch meta txn: same-txn visibility
   int8_t         xnodeOutputMode;
+  const SSchema *xnodeControlColumns;
   int8_t         xnodeRetrieveFilterType;
   int64_t        xnodeRetrieveFilterValue;
   bool           xnodeProtectionFailed;
   void*          pXnodeBatch;
   bool           colMaskSet;
   uint8_t        colMask[TSDB_RETRIEVE_COL_MASK_BYTES];
+  void*          pShowCache;      // opaque per-show cache owned by a retrieve function
+  void (*freeShowCache)(void*);   // optional destructor for pShowCache
+  bool           pointConsumed;   // a name/id point lookup already returned its object
 } SShowObj;
 
 typedef struct {
@@ -1288,12 +1332,21 @@ typedef struct SStreamRecalcPersistReq {
   TSKEY   start;
   TSKEY   end;
   int64_t requestTimeMs;
+  bool    notifyHistory;
 } SStreamRecalcPersistReq;
+
+// force: write the options even when none is set, for callers that append another field after them.
+int32_t tEncodeStreamRecalcNotifyOptions(SEncoder *pEncoder, const SArray *pRequests, bool force);
+int32_t tDecodeStreamRecalcNotifyOptions(SDecoder *pDecoder, SArray *pRequests);
 
 typedef struct {
   char                name[TSDB_STREAM_FNAME_LEN];
   char                createUser[TSDB_USER_LEN];
   SCMCreateStreamReq* pCreate;
+  uint64_t            planRevision;
+  int64_t             lastReloadOperation;
+  int32_t             reloadCheckpointVersion;
+  char                reloadMessage[TSDB_RESERVE_VALUE_LEN];
 
   SRWLatch lock;
   // dynamic info
@@ -1322,6 +1375,7 @@ typedef struct {
   // would resurrect a stream the txn had already dropped. See DS 5.2.
   txn_id_t txnId;      // 0 = no associated txn; >0 = owning txn
   int8_t   txnStatus;  // EMetaTxnStatus: NORMAL / PRE_CREATE / PRE_CREATE_DROP / PRE_DROP / PRE_ALTER
+  int32_t  txnNotifyDropVgId;
 } SStreamObj;
 // The START/STOP an owning txn wants applied at COMMIT is kept in the already-persisted
 // SStreamObj.flags as STREAM_FLAG_TXN_TARGET_STOPPED (libs/new-stream/stream.h, together with every
@@ -1422,7 +1476,7 @@ typedef struct SStreamSeq {
   uint64_t seq;
   SRWLatch lock;
 } SStreamSeq;
-int32_t tEncodeSStreamObj(SEncoder* pEncoder, const SStreamObj* pObj);
+int32_t tEncodeSStreamObj(SEncoder* pEncoder, const SStreamObj* pObj, bool lifecycleOnly);
 int32_t tDecodeSStreamObj(SDecoder* pDecoder, SStreamObj* pObj, int32_t sver);
 void    tFreeStreamObj(SStreamObj* pObj);
 

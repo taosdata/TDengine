@@ -23,6 +23,7 @@ import sys
 import time
 
 from new_test_framework.utils import tdLog, tdSql, sc, clusterComCheck,tdDnodes
+from new_test_framework.utils import etool
 from wsgiref.headers import tspecials
 
 msec_per_min=60*1000
@@ -1528,6 +1529,294 @@ class TestFunDiff:
         finally:
             tdSql.execute(f"drop database {db}")
         print("do_integer_block_regression .......... [passed]")
+
+    def diff_pushdown_tables(self, db):
+        by_vgroup = {}
+        for start in range(0, 64, 8):
+            tables = " ".join(
+                f"t{i} using meters tags ('shared')"
+                for i in range(start, start + 8)
+            )
+            tdSql.execute(f"create table {tables}")
+            tdSql.query(
+                "select table_name, vgroup_id "
+                "from information_schema.ins_tables"
+                f" where db_name = '{db}' and stable_name = 'meters'"
+            )
+            by_vgroup = {}
+            for table, vgroup in tdSql.queryResult:
+                by_vgroup.setdefault(vgroup, []).append(table)
+            if len(by_vgroup) == 2 and min(map(len, by_vgroup.values())) >= 2:
+                return tuple(by_vgroup.values())
+        raise AssertionError(f"Expected two populated vgroups: {by_vgroup}")
+
+    def check_diff_partition(self, partition, suffix, count, local,
+                             outer="partition by label"):
+        sql = (
+            "select count(*), label from (select ts, diff(c) as d, label "
+            f"from meters partition by {partition} {suffix}) "
+            f"where d <> 1 {outer}"
+        )
+        tdSql.query(sql)
+        tdSql.checkRows(1)
+        tdSql.checkData(0, 0, count)
+        tdSql.checkData(0, 1, "shared")
+        tdSql.query(f"explain verbose true {sql}")
+        plan = "\n".join(row[0] for row in tdSql.queryResult)
+        if local is None:
+            assert "Data Exchange" not in plan, plan
+            assert plan.index("GroupAggregate") < plan.index("Indefinite"), plan
+            return
+        exchange = plan.index("Data Exchange")
+        diff = plan.index("Indefinite Rows Function")
+        assert (exchange < diff) == local, plan
+        assert plan.index("GroupAggregate") < exchange, plan
+        if local:
+            for subtree in plan.split("-> Indefinite Rows Function")[1:]:
+                details = subtree.split("->", 1)[0]
+                assert "Filter: conditions=(`d` <> 1)" in details, plan
+
+    def check_table_function_result(self, sql, expected, consumer):
+        tdSql.query(sql)
+        tdSql.checkEqual(tdSql.queryResult, expected)
+        self.check_table_function_plan(sql, consumer)
+
+    def check_table_function_plan(self, sql, consumer):
+        tdSql.query(f"explain verbose true {sql}")
+        plan = "\n".join(row[0] for row in tdSql.queryResult)
+        function = plan.index("Indefinite Rows Function")
+        exchange = plan.index("Data Exchange")
+        if consumer is None:
+            assert function < exchange, plan
+        else:
+            assert plan.index(f"-> {consumer} ") < exchange < function, plan
+
+    def check_table_function_consumers(self):
+        source = (
+            "(select ts, diff(c) as d, label from meters partition by tbname) "
+            "where d <> 1"
+        )
+        mixed = (
+            "select count(*), label from (select ts, diff(c) as d, "
+            "derivative(c, 1s, 0) as rate, label from meters "
+            "where c is not null partition by tbname) "
+            "where d <> 1 and rate > 0 partition by label"
+        )
+        cumulative = (
+            "select count(*), label from (select ts, csum(c) as total, label "
+            "from meters where c is not null partition by {}) "
+            "where total > 50 partition by label"
+        )
+        by_table = (
+            "select count(*), label from (select ts, {} as v, label "
+            "from meters partition by tbname) where {} partition by label"
+        )
+        ordered = [(3, "shared"), (5, "shared"), (5, "shared")]
+        cases = [
+            (f"select d, label from {source} order by d, label, ts",
+             ordered, "Sort"),
+            (f"select first(d), last(d) from {source}", [(5, 3)], None),
+            (mixed, [(3, "shared")], "GroupAggregate"),
+            # Per-table cumulative sums exceed 50 on two rows of b, one of c.
+            (cumulative.format("tbname"), [(3, "shared")], "GroupAggregate"),
+            (cumulative.format("label"), [(9, "shared")], None),
+            (by_table.format("fill_next(c)", "v = 14"), [(2, "shared")], None),
+            (by_table.format("csum(c + rand())", "v > 0"),
+             [(10, "shared")], None),
+        ]
+        for sql, expected, consumer in cases:
+            self.check_table_function_result(sql, expected, consumer)
+
+    def check_table_function_aggregates(self, ts):
+        lag = (
+            "(select ts, lag(c) as d, label from meters partition by tbname)"
+        )
+        floating = (
+            "(select diff(cast(c as double)) as d from meters "
+            "partition by tbname)"
+        )
+        mixed = "select count(*), count(d), min(d), max(d)"
+        cases = [
+            (f"select count(*), count(d) from {lag}", [(11, 6)], "Aggregate"),
+            (f"select min(d), max(d) from {lag}", [(10, 55)], "Aggregate"),
+            (f"select cast(max(ts) as bigint), count(*) from {lag}",
+             [(ts + 24, 11)], "Aggregate"),
+            (f"{mixed}, label from {lag} group by label",
+             [(11, 6, 10, 55, "shared")], "GroupAggregate"),
+            (f"{mixed} from {lag} where d is null", [(5, 0, None, None)],
+             "Aggregate"),
+            (f"{mixed} from {lag} where d > 100", [(0, 0, None, None)],
+             "Aggregate"),
+            (f"{mixed}, label from {lag} where d > 100 group by label", [],
+             "GroupAggregate"),
+            (f"select max(d) from {floating} where d <> 1", [(5.0,)], None),
+        ]
+        for sql, expected, consumer in cases:
+            self.check_table_function_result(sql, expected, consumer)
+
+        attached = f"select max(d) as vmax, ts from {lag}"
+        self.check_table_function_plan(attached, None)
+        tdSql.query(f"select vmax, cast(ts as bigint) from ({attached})")
+        tdSql.checkEqual(tdSql.queryResult, [(55, ts + 17)])
+
+    def do_diff_tbname_pushdown(self):
+        db = "diff_pushdown_regression"
+        tdSql.execute(f"create database {db} vgroups 2 minrows 100 maxrows 200")
+        try:
+            tdSql.execute(f"use {db}")
+            tdSql.execute(
+                "create stable meters(ts timestamp, c int) "
+                "tags(label varchar(20))"
+            )
+            left, right = self.diff_pushdown_tables(db)
+            a, b, c, single = left[0], left[1], right[0], right[1]
+            ts = 1750046400000
+            tdSql.execute(
+                f"insert into {a} values ({ts},10) ({ts+8},11) "
+                f"({ts+16},null) ({ts+24},14) "
+                f"{b} values ({ts+1},50) ({ts+9},55) ({ts+17},60) "
+                f"{c} values ({ts+2},20) ({ts+10},21) ({ts+18},22) "
+                f"{single} values ({ts+3},42)"
+            )
+            # Three deltas survive on the left, zero on the right.
+            self.check_diff_partition("tbname", "", 3, True)
+            self.check_diff_partition("tbname", "", 3, True, "group by label")
+            self.check_table_function_consumers()
+            self.check_table_function_aggregates(ts)
+            # All ten non-null values form a single timeline across vgroups.
+            self.check_diff_partition("label", "", 9, False)
+            self.check_diff_partition("tbname", "limit 5", 3, False)
+            self.check_diff_partition("tbname", "slimit 32", 3, False)
+
+            # Both producers span storage blocks and the 4096-row output block.
+            rows_per_table = 4101
+            with etool.data_write_log():
+                for table, last, offset in ((a, 14, 0), (c, 22, 2)):
+                    for start in range(0, rows_per_table, 500):
+                        end = min(start + 500, rows_per_table)
+                        rows = " ".join(
+                            f"({ts + 100 + 8*i + offset},{last + 2*(i+1)})"
+                            for i in range(start, end)
+                        )
+                        tdSql.execute(f"insert into {table} values {rows}")
+            tdSql.execute(f"flush database {db}")
+            expected = 3 + 2 * rows_per_table
+            self.check_diff_partition("tbname", "", expected, True)
+        finally:
+            tdSql.execute(f"drop database {db}")
+        print("diff partition by tbname ..................... [passed]")
+
+    def do_mixed_table_functions_across_vgroups(self):
+        db = "table_funcs_pushdown_regression"
+        rows = 4101
+        ts = 1750046400000
+        tdSql.execute(f"create database {db} vgroups 2 minrows 100 maxrows 200")
+        try:
+            tdSql.execute(f"use {db}")
+            tdSql.execute(
+                "create stable meters(ts timestamp, c int, signal int) "
+                "tags(label varchar(20))"
+            )
+            left, right = self.diff_pushdown_tables(db)
+            tables = sorted((left[0], right[0]))
+            signals = [int(i % 128 >= 64) for i in range(rows)]
+            with etool.data_write_log():
+                for table in tables:
+                    for start in range(0, rows, 500):
+                        points = []
+                        for i in range(start, min(start + 500, rows)):
+                            value = "null" if i % 17 == 0 else str(i)
+                            points.append(f"({ts+1000*i},{value},{signals[i]})")
+                        values = " ".join(points)
+                        tdSql.execute(f"insert into {table} values {values}")
+            tdSql.execute(f"flush database {db}")
+
+            state_sql = (
+                "select count(*), label from (select "
+                "statecount(signal, 'EQ', 1) as sc, "
+                "stateduration(signal, 'EQ', 1, 1s) as sd, label from meters "
+                "partition by tbname) where sc between 33 and 35 "
+                "and sd between 32 and 34 group by label"
+            )
+            state_count = sum(96 <= i % 128 <= 98 for i in range(rows))
+            self.check_table_function_result(
+                state_sql, [(len(tables) * state_count, "shared")],
+                "GroupAggregate",
+            )
+
+            fill_sql = (
+                "select count(*), label from (select fill_forward(c) as f, "
+                "label from meters partition by tbname) where f in (16, 4096) "
+                "group by label"
+            )
+            self.check_table_function_result(
+                fill_sql, [(4 * len(tables), "shared")], "GroupAggregate",
+            )
+
+            offsets_sql = (
+                "select cast(ts as bigint) as stamp, src_table, prev_v, next_v "
+                "from (select ts, tbname as src_table, "
+                "lag(signal, 3, -1) as prev_v, lead(signal, 3, -1) as next_v "
+                "from meters partition by tbname) "
+                "where prev_v = -1 or next_v = -1 or prev_v > next_v "
+                "order by stamp, src_table"
+            )
+            expected = []
+            for i in range(rows):
+                prev = signals[i - 3] if i >= 3 else -1
+                following = signals[i + 3] if i + 3 < rows else -1
+                if prev == -1 or following == -1 or prev > following:
+                    for table in tables:
+                        expected.append((ts + 1000 * i, table, prev, following))
+            self.check_table_function_result(offsets_sql, expected, "Sort")
+        finally:
+            tdSql.execute(f"drop database {db}")
+        print("mixed functions across vgroups ..................... [passed]")
+
+    def do_diff_single_vgroup(self):
+        db = "diff_pushdown_single_vgroup"
+        tdSql.execute(f"create database {db} vgroups 1")
+        try:
+            tdSql.execute(f"use {db}")
+            tdSql.execute(
+                "create stable meters(ts timestamp, c int) "
+                "tags(label varchar(20))"
+            )
+            tdSql.execute(
+                "insert into t using meters tags('shared') "
+                "values (1750046400000, 10) (1750046400010, 13)"
+            )
+            self.check_diff_partition("tbname", "", 1, None)
+        finally:
+            tdSql.execute(f"drop database {db}")
+        print("diff on a single vgroup ....................... [passed]")
+
+    def test_diff_tbname_pushdown(self):
+        """DIFF execution across two vgroups
+
+        Verify per-table state across blocks, filtered and empty groups,
+        and centralized execution for shared tag groups and query limits.
+        Check CSUM, mixed DIFF/DERIVATIVE, and state and offset functions.
+        Verify forward filling and mixed function state across block boundaries.
+        Check unordered COUNT and extrema, including NULL and empty input.
+
+        Catalog:
+            - Query
+
+        Since: v3.4.4.2
+
+        Labels: common,ci
+
+        Jira: None
+
+        History:
+            - 2026-12-04 Tony Zhang Added per-table DIFF plan regressions
+            - 2026-12-09 Tony Zhang Added mixed functions across vgroups
+            - 2026-12-09 Tony Zhang Added unordered aggregate consumers
+        """
+        self.do_diff_tbname_pushdown()
+        self.do_mixed_table_functions_across_vgroups()
+        self.do_diff_single_vgroup()
 
     #
     # ------------------ main ------------------

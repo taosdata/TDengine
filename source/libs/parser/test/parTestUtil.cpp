@@ -96,10 +96,13 @@ class ParserTestBaseImpl {
 
   int32_t getLastExecMode() const { return lastExecMode_; }
 
+  string getLastMsg() const { return string(stmtEnv_.msgBuf_.data()); }
+
   void useDb(const string& acctId, const string& db) {
     caseEnv_.acctId_ = acctId;
     caseEnv_.db_ = db;
   }
+
 
   void run(const string& sql, int32_t expect, ParserStage checkStage) {
     ++sqlNo_;
@@ -223,9 +226,17 @@ class ParserTestBaseImpl {
   }
 
   bool checkResultCode(const string& pFunc, int32_t resultCode) {
-    return !(stmtEnv_.checkFunc_.empty())
-               ? ((stmtEnv_.checkFunc_ == pFunc) ? stmtEnv_.expect_ == resultCode : TSDB_CODE_SUCCESS == resultCode)
-               : true;
+    if (stmtEnv_.checkFunc_.empty()) {
+      return true;
+    }
+    if (stmtEnv_.checkFunc_ == pFunc) {
+      return stmtEnv_.expect_ == resultCode;
+    }
+    // INSERT VALUES/FILE can fail in parseInsertSql or qParseSqlSyntax before translate.
+    if (stmtEnv_.expect_ != TSDB_CODE_SUCCESS && stmtEnv_.expect_ == resultCode) {
+      return true;
+    }
+    return TSDB_CODE_SUCCESS == resultCode;
   }
 
   string stageFunc(ParserStage stage, TestInterfaceType type) {
@@ -307,6 +318,7 @@ class ParserTestBaseImpl {
     pCxt->msgLen = stmtEnv_.msgBuf_.max_size();
     pCxt->async = async;
     pCxt->svrVer = "3.0.0.0";
+    pCxt->streamTriggerSourceCols = true;
     pCxt->pCatalog = (SCatalog*)&g_dummyCatalog;  // non-NULL dummy catalog for privilege checks
     // Non-NULL transporter so that normal/virtual-normal table RENAME COLUMN /
     // RENAME TAG reaches the (stubbed) catalogChkColRefByPriv mnode round trip
@@ -348,7 +360,7 @@ class ParserTestBaseImpl {
   }
 
   void doCalculateConstant(SParseContext* pCxt, SQuery* pQuery) {
-    DO_WITH_THROW(calculateConstant, pCxt, pQuery);
+    DO_WITH_THROW(calculateConstant, pCxt, pQuery, nullptr);
     checkQuery(pQuery, PARSER_STAGE_CALC_CONST);
     lastExecMode_ = pQuery->execMode;
     res_.calcConstAst_ = toString(pQuery->pRoot);
@@ -378,6 +390,9 @@ class ParserTestBaseImpl {
   void doParseInsertSql(SParseContext* pCxt, SQuery** pQuery, SCatalogReq* pCatalogReq, const SMetaData* pMetaData) {
     DO_WITH_THROW(parseInsertSql, pCxt, pQuery, pCatalogReq, pMetaData);
     ASSERT_NE(*pQuery, nullptr);
+    if ((*pQuery)->execStage == QUERY_EXEC_STAGE_SCHEDULE) {
+      checkQuery(*pQuery, PARSER_STAGE_TRANSLATE);
+    }
     res_.parsedAst_ = toString((*pQuery)->pRoot);
   }
 
@@ -703,6 +718,8 @@ void ParserTestBase::runClonedAst(const std::string& sql, int32_t expect, Parser
 }
 
 int32_t ParserTestBase::getLastExecMode() const { return impl_->getLastExecMode(); }
+
+std::string ParserTestBase::getLastMsg() const { return impl_->getLastMsg(); }
 
 void ParserTestBase::checkDdl(const SQuery* pQuery, ParserStage stage) { return; }
 

@@ -96,6 +96,7 @@ typedef struct SHJoinColInfo {
   bool             vardata;
   bool             isExpr;
   bool             isProjected;  // Keep this key in unmatched build rows.
+  bool             timestampKey;
   int32_t*         offset;
   int32_t          bytes;
   int32_t          bufOffset;
@@ -170,6 +171,7 @@ typedef struct SHJoinTableCtx {
   SHJoinColInfo* keyCols;
   char*          keyBuf;
   size_t         keyBufCap;
+  bool           hasTimestampKeys;
   char*          keyData;
   
   int32_t        valNum;
@@ -214,6 +216,7 @@ typedef struct SHJoinOperatorInfo {
   // Owns variable keys referenced by unmatched row pages until group cleanup.
   SSHashObj*       pUnmatchedVarKeys;
   bool             keyHashBuilt;
+  bool             compactKeys;
   bool                  multiGroupJoin;
   SBlockID              probeId;
   bool                  probeIdSet;
@@ -237,7 +240,45 @@ typedef struct SHJoinOperatorInfo {
   hJoinImplFp      joinFp;
   hJoinBuildFp     buildFp;
   hJoinProbeEndFp  probeEndFp;
+
+  // Count-only join: the operator publishes one BIGINT row (the joined row count) in
+  // pCountBlk instead of the joined rows. countRowOnly is set when no filter needs the
+  // joined row, so the strategies count groups directly and finBlk never holds data.
+  bool             countOnly;
+  bool             countRowOnly;
+  int16_t          countSlotId;
+  int64_t          countRows;
+  int64_t          buildNullRowCount;  // countRowOnly: unmatched build rows, no row storage
+  SSDataBlock*     pCountBlk;
+  /*
+   * countOnlyTsSet fast path (planner proof): both inputs scan the same sub-table, so equal
+   * primary ts identifies the same physical row and every build key has multiplicity one. The
+   * build keeps an open-addressed set of ts values instead of a key -> rows hash: no per-key
+   * allocation, no key copies, one 8-byte comparison, and the slot comes from the ts itself.
+   */
+  bool             tsSetMode;
+  // Same-stable proof: a ts value may repeat across child tables, so every occupied slot also
+  // carries the number of build rows holding that ts and a probe contributes that count.
+  bool             tsSetCounted;
+  int64_t*         tsSlots;      // power-of-two capacity; INT64_MIN marks an empty slot
+  uint32_t*        tsCounts;     // counted mode: rows per occupied slot, indexed like tsSlots
+  uint8_t*         tsMatched;    // FULL only: per-slot matched mark for unmatched-build accounting
+  int32_t          tsSlotCap;
+  int64_t          tsSlotUsed;
+  int64_t          tsBuildRows;  // inserted build rows (unique ts by the plan proof)
 } SHJoinOperatorInfo;
+
+// The original key and column offsets remain live for probe-side output.
+static FORCE_INLINE int32_t hJoinIndexKey(const SHJoinOperatorInfo* join,
+                                         const SHJoinTableCtx* table,
+                                         size_t len, SCompactHashKey* key) {
+  if (join->compactKeys) {
+    return taosEncodeHashKey(table->keyData, len, 0, key);
+  }
+  key->data = table->keyData;
+  key->len = len;
+  return TSDB_CODE_SUCCESS;
+}
 
 #define IS_HASH_JOIN_KEY_COL(_keyIdx) ((_keyIdx) >= 0)
 

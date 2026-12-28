@@ -36,6 +36,15 @@
 #include "tref.h"
 #include "tutil.h"
 
+const SSchema describeStreamResultSchema[DESCRIBE_STREAM_RESULT_COLS] = {
+    {.name = "field", .type = TSDB_DATA_TYPE_VARCHAR, .bytes = TSDB_COL_NAME_LEN - 1 + VARSTR_HEADER_SIZE, .colId = 1},
+    {.name = "type", .type = TSDB_DATA_TYPE_VARCHAR, .bytes = DESCRIBE_RESULT_TYPE_LEN, .colId = 2},
+    {.name = "length", .type = TSDB_DATA_TYPE_INT, .bytes = sizeof(int32_t), .colId = 3},
+    {.name = "precision", .type = TSDB_DATA_TYPE_INT, .bytes = sizeof(int32_t), .colId = 4},
+    {.name = "scale", .type = TSDB_DATA_TYPE_INT, .bytes = sizeof(int32_t), .colId = 5},
+    {.name = "is_timestamp", .type = TSDB_DATA_TYPE_BOOL, .bytes = sizeof(bool), .colId = 6},
+};
+
 typedef struct SNodeMemChunk {
   int32_t               availableSize;
   int32_t               usedSize;
@@ -61,6 +70,64 @@ static threadlocal bool g_nodesTestCollectColumnsHashFailOnce = false;
 static threadlocal int64_t g_nodesTestLiveAllocations = 0;
 #endif
 
+int32_t nodesGetLocalSubplanNum(const SQueryPlan* pPlan, int32_t* pNum) {
+  if (NULL == pPlan || NULL == pNum) {
+    return TSDB_CODE_PLAN_INTERNAL_ERROR;
+  }
+
+  int64_t      num = 0;
+  const SNode* pLevel = NULL;
+  FOREACH(pLevel, pPlan->pSubplans) {
+    if (QUERY_NODE_NODE_LIST != nodeType(pLevel)) {
+      nodesError("invalid subplan level node type %d, queryId:%" PRIu64, nodeType(pLevel), pPlan->queryId);
+      return TSDB_CODE_PLAN_INTERNAL_ERROR;
+    }
+
+    const SNode* pSubplan = NULL;
+    FOREACH(pSubplan, ((const SNodeListNode*)pLevel)->pNodeList) {
+      if (QUERY_NODE_PHYSICAL_SUBPLAN != nodeType(pSubplan)) {
+        nodesError("invalid subplan node type %d, queryId:%" PRIu64, nodeType(pSubplan), pPlan->queryId);
+        return TSDB_CODE_PLAN_INTERNAL_ERROR;
+      }
+      if (num >= INT32_MAX) {
+        nodesError("too many local subplans, queryId:%" PRIu64, pPlan->queryId);
+        return TSDB_CODE_PLAN_INTERNAL_ERROR;
+      }
+      ++num;
+    }
+  }
+
+  *pNum = (int32_t)num;
+  return TSDB_CODE_SUCCESS;
+}
+
+int32_t nodesGetTotalSubplanNum(const SQueryPlan* pPlan, int32_t* pNum) {
+  int32_t code = nodesGetLocalSubplanNum(pPlan, pNum);
+  if (TSDB_CODE_SUCCESS != code) {
+    return code;
+  }
+
+  int64_t      num = *pNum;
+  const SNode* pChild = NULL;
+  FOREACH(pChild, pPlan->pChildren) {
+    if (QUERY_NODE_PHYSICAL_PLAN != nodeType(pChild)) {
+      nodesError("invalid child query plan node type %d, queryId:%" PRIu64, nodeType(pChild), pPlan->queryId);
+      return TSDB_CODE_PLAN_INTERNAL_ERROR;
+    }
+
+    int32_t childNum = ((const SQueryPlan*)pChild)->numOfSubplans;
+    if (childNum < 0 || num > INT32_MAX - childNum) {
+      nodesError("invalid total subplan number, queryId:%" PRIu64 ", childSubplans:%d", pPlan->queryId,
+                 childNum);
+      return TSDB_CODE_PLAN_INTERNAL_ERROR;
+    }
+    num += childNum;
+  }
+
+  *pNum = (int32_t)num;
+  return TSDB_CODE_SUCCESS;
+}
+
 bool nodesIsValidPhysiJoin(ENodeType type, int32_t joinType, int32_t subType) {
   if ((QUERY_NODE_PHYSICAL_PLAN_MERGE_JOIN != type && QUERY_NODE_PHYSICAL_PLAN_HASH_JOIN != type &&
        QUERY_NODE_PHYSICAL_PLAN_THETA_JOIN != type) ||
@@ -70,7 +137,11 @@ bool nodesIsValidPhysiJoin(ENodeType type, int32_t joinType, int32_t subType) {
   }
   switch (joinType) {
     case JOIN_TYPE_INNER:
-      return JOIN_STYPE_NONE == subType;
+      /* A null-rejecting post-join filter rewrites a LEFT ASOF to INNER; the ASOF match
+       * itself is merge-only and does not depend on the join type. */
+      return JOIN_STYPE_NONE == subType ||
+             (QUERY_NODE_PHYSICAL_PLAN_MERGE_JOIN == type &&
+              (JOIN_STYPE_ASOF == subType || JOIN_STYPE_WIN == subType));
     case JOIN_TYPE_FULL:
       return JOIN_STYPE_OUTER == subType;
     case JOIN_TYPE_LEFT:
@@ -198,6 +269,182 @@ int32_t nodesBuildPlanExportView(const SQueryPlan* plan, SPlanExportView* view) 
 _return:
   taosHashCleanup(byPlan);
   return code;
+}
+
+/*
+ * The one place that answers "may this physical operator hand its output blocks over by
+ * ownership transfer?".
+ *
+ * A node is listed here only when its executor constructor registers the output-block fields its
+ * getNextFn hands out (optrRegisterResField) or installs a bespoke refill hook
+ * (setOperatorRefillResultFn). The two must move together: the planner uses this table to decide
+ * whether to write BLOCK_HANDOFF_TRANSFER, and the executor fails the query when a TRANSFER node
+ * turns out to have no refill hook. There is no fallback -- a missing implementation is an
+ * error, not a silent copy.
+ *
+ * Deliberately absent:
+ *   - sinks and control nodes (DISPATCH / INSERT / QUERY_INSERT / DELETE / DYN_QUERY_CTRL):
+ *     they never return a block, so there is nothing to hand over;
+ *   - operators whose result block belongs to a child or to an external component and is
+ *     therefore not theirs to transfer (DISTINCT_FILTER pass-through, GROUP_CACHE, MERGE_JOIN,
+ *     ROWSET_SOURCE, FEDERATED_SCAN);
+ *   - the external-window family (HASH_EXTERNAL / MERGE_ALIGNED_EXTERNAL):
+ *     a scalar external window returns blocks popped from pOutputBlocks, which the window owns
+ *     and recycles through pLastBlkNode, so the pointer that reaches getNext is not a per-operator
+ *     output field and needs a bespoke refill hook;
+ *   - TABLE_SEQ_SCAN: no constructor path creates it (its factory has no callers), so there is
+ *     nothing that could implement a refill hook;
+ *   - every stream-only operator (STREAM_SCAN, STREAM_INSERT, EXCHANGE): stream tasks are forced
+ *     to COPY by the planner and rejected by the executor, so they must never appear here.
+ */
+bool qNodeSupportsBlockHandoff(ENodeType type) {
+  switch (type) {
+    // scans
+    case QUERY_NODE_PHYSICAL_PLAN_TABLE_SCAN:
+    case QUERY_NODE_PHYSICAL_PLAN_TABLE_MERGE_SCAN:
+    case QUERY_NODE_PHYSICAL_PLAN_TABLE_COUNT_SCAN:
+    case QUERY_NODE_PHYSICAL_PLAN_TABLE_COUNT_SCAN_BY_TYPE:
+    case QUERY_NODE_PHYSICAL_PLAN_TAG_SCAN:
+    case QUERY_NODE_PHYSICAL_PLAN_SYSTABLE_SCAN:
+    case QUERY_NODE_PHYSICAL_PLAN_BLOCK_DIST_SCAN:
+    case QUERY_NODE_PHYSICAL_PLAN_LAST_ROW_SCAN:
+    case QUERY_NODE_PHYSICAL_PLAN_VIRTUAL_TABLE_SCAN:
+    case QUERY_NODE_PHYSICAL_PLAN_TAG_REF_SOURCE:
+    // projection and aggregation
+    case QUERY_NODE_PHYSICAL_PLAN_PROJECT:
+    case QUERY_NODE_PHYSICAL_PLAN_HASH_AGG:
+    case QUERY_NODE_PHYSICAL_PLAN_PARTITION:
+    // window operators
+    case QUERY_NODE_PHYSICAL_PLAN_HASH_INTERVAL:
+    case QUERY_NODE_PHYSICAL_PLAN_MERGE_INTERVAL:
+    case QUERY_NODE_PHYSICAL_PLAN_MERGE_ALIGNED_INTERVAL:
+    case QUERY_NODE_PHYSICAL_PLAN_MERGE_SESSION:
+    case QUERY_NODE_PHYSICAL_PLAN_MERGE_STATE:
+    case QUERY_NODE_PHYSICAL_PLAN_MERGE_EVENT:
+    case QUERY_NODE_PHYSICAL_PLAN_MERGE_COUNT:
+    case QUERY_NODE_PHYSICAL_PLAN_MERGE_ANOMALY:
+    case QUERY_NODE_PHYSICAL_PLAN_WINDOW_FUNC:
+    case QUERY_NODE_PHYSICAL_PLAN_INDEF_ROWS_FUNC:
+    case QUERY_NODE_PHYSICAL_PLAN_INTERP_FUNC:
+    // merge / sort / join / fill
+    case QUERY_NODE_PHYSICAL_PLAN_MERGE:
+    case QUERY_NODE_PHYSICAL_PLAN_SORT:
+    case QUERY_NODE_PHYSICAL_PLAN_GROUP_SORT:
+    case QUERY_NODE_PHYSICAL_PLAN_HASH_JOIN:
+    case QUERY_NODE_PHYSICAL_PLAN_THETA_JOIN:
+    case QUERY_NODE_PHYSICAL_PLAN_FILL:
+    // function operators
+    case QUERY_NODE_PHYSICAL_PLAN_FORECAST_FUNC:
+    case QUERY_NODE_PHYSICAL_PLAN_ANALYSIS_FUNC:
+      return true;
+    default:
+      return false;
+  }
+}
+
+static int32_t qPlanValidateBlockHandoffNode(const SPhysiNode* pNode, const SSubplan* pSub) {
+  if (pNode == NULL) {
+    return TSDB_CODE_SUCCESS;
+  }
+
+  if (pNode->blockHandoff == BLOCK_HANDOFF_UNSET) {
+    nodesError("physical node %s(%d) left the planner with an undecided block handoff mode",
+               nodesNodeName(nodeType(pNode)), (int32_t)nodeType(pNode));
+    return TSDB_CODE_QRY_BLOCK_HANDOFF_INVALID_PLAN;
+  }
+
+  if (pNode->blockHandoff == BLOCK_HANDOFF_TRANSFER && !qNodeSupportsBlockHandoff(nodeType(pNode))) {
+    nodesError("physical node %s(%d) is planned for block handoff but does not implement it",
+               nodesNodeName(nodeType(pNode)), (int32_t)nodeType(pNode));
+    return TSDB_CODE_QRY_BLOCK_HANDOFF_UNSUPPORTED;
+  }
+
+  if (nodeType(pNode) == QUERY_NODE_PHYSICAL_PLAN_EXCHANGE) {
+    // An exchange is the consumer half of the contract. Every source it will build must carry a
+    // decided mode, and all of them must agree with the exchange's own decision: half a source list
+    // transferring blocks and half copying them is not a mode, it is a bug.
+    const SExchangePhysiNode* pExchange = (const SExchangePhysiNode*)pNode;
+    EBlockHandoffMode         expected =
+        pExchange->localBlockExchange ? BLOCK_HANDOFF_TRANSFER : BLOCK_HANDOFF_COPY;
+
+    if (pExchange->localBlockExchange && (pSub == NULL || !pSub->execOnChildNode)) {
+      // The consumer must run where the producer runs, otherwise a transferred block would have to
+      // cross a process boundary and could not stay a pointer. The scheduler reads this flag off
+      // the subplan that owns the exchange (schTask.c), so the requirement belongs to that subplan
+      // -- not to the producer below it, which carries localBlockExchange instead.
+      nodesError("subplan %d hosts a local block exchange but is not pinned to its child's execution node",
+                 pSub == NULL ? -1 : pSub->id.groupId);
+      return TSDB_CODE_QRY_BLOCK_HANDOFF_INVALID_PLAN;
+    }
+
+    const SNode* pSource = NULL;
+    FOREACH(pSource, pExchange->pSrcEndPoints) {
+      const SDownstreamSourceNode* pSrc = (const SDownstreamSourceNode*)pSource;
+      if (pSrc->blockHandoff == BLOCK_HANDOFF_UNSET) {
+        nodesError("exchange source %" PRId64 " left the planner with an undecided block handoff mode",
+                   pSrc->taskId);
+        return TSDB_CODE_QRY_BLOCK_HANDOFF_INVALID_PLAN;
+      }
+      if (pSrc->blockHandoff != expected) {
+        nodesError("exchange source %" PRId64 " is planned for %d but the exchange is planned for %d", pSrc->taskId,
+                   (int32_t)pSrc->blockHandoff, (int32_t)expected);
+        return TSDB_CODE_QRY_BLOCK_HANDOFF_INVALID_PLAN;
+      }
+    }
+  }
+
+  const SNode* pChild = NULL;
+  FOREACH(pChild, pNode->pChildren) {
+    int32_t code = qPlanValidateBlockHandoffNode((const SPhysiNode*)pChild, pSub);
+    if (code != TSDB_CODE_SUCCESS) {
+      return code;
+    }
+  }
+
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t qPlanValidateBlockHandoffPlan(const SQueryPlan* pPlan) {
+  if (pPlan == NULL) {
+    return TSDB_CODE_SUCCESS;
+  }
+
+  const SNode* pLevel = NULL;
+  FOREACH(pLevel, pPlan->pSubplans) {
+    if (nodeType(pLevel) != QUERY_NODE_NODE_LIST) {
+      continue;
+    }
+
+    const SNode* pSubplan = NULL;
+    FOREACH(pSubplan, ((const SNodeListNode*)pLevel)->pNodeList) {
+      if (nodeType(pSubplan) != QUERY_NODE_PHYSICAL_SUBPLAN) {
+        continue;
+      }
+
+      const SSubplan* pSub = (const SSubplan*)pSubplan;
+      // The producer (scan) subplan carries localBlockExchange; the consumer above it carries
+      // execOnChildNode and hosts the exchange. They are never the same subplan, so the locality
+      // requirement is checked where the exchange actually lives -- inside the node walk below.
+      int32_t code = qPlanValidateBlockHandoffNode(pSub->pNode, pSub);
+      if (code != TSDB_CODE_SUCCESS) {
+        return code;
+      }
+    }
+  }
+
+  const SNode* pChildPlan = NULL;
+  FOREACH(pChildPlan, pPlan->pChildren) {
+    int32_t code = qPlanValidateBlockHandoffPlan((const SQueryPlan*)pChildPlan);
+    if (code != TSDB_CODE_SUCCESS) {
+      return code;
+    }
+  }
+
+  return TSDB_CODE_SUCCESS;
+}
+
+int32_t qPlanValidateBlockHandoff(const SQueryPlan* pPlan) {
+  return qPlanValidateBlockHandoffPlan(pPlan);
 }
 
 int32_t nodesRestoreSubplanDag(SQueryPlan* pPlan, const SArray* pLinks) {
@@ -1318,11 +1565,17 @@ int32_t nodesMakeNode(ENodeType type, SNode** ppNodeOut) {
     case QUERY_NODE_DROP_FUNCTION_STMT:
       code = makeNode(type, sizeof(SDropFunctionStmt), &pNode);
       break;
+    case QUERY_NODE_DESCRIBE_STREAM_STMT:
+      code = makeNode(type, sizeof(SDescribeStreamStmt), &pNode);
+      break;
     case QUERY_NODE_CREATE_STREAM_STMT:
       code = makeNode(type, sizeof(SCreateStreamStmt), &pNode);
       break;
     case QUERY_NODE_DROP_STREAM_STMT:
       code = makeNode(type, sizeof(SDropStreamStmt), &pNode);
+      break;
+    case QUERY_NODE_RELOAD_STREAM_STMT:
+      code = makeNode(type, sizeof(SReloadStreamStmt), &pNode);
       break;
     case QUERY_NODE_PAUSE_STREAM_STMT:
       code = makeNode(type, sizeof(SPauseStreamStmt), &pNode);
@@ -1490,6 +1743,15 @@ int32_t nodesMakeNode(ENodeType type, SNode** ppNodeOut) {
     case QUERY_NODE_SHOW_COMPACTS_STMT:
       code = makeNode(type, sizeof(SShowCompactsStmt), &pNode);
       break;
+    case QUERY_NODE_SHOW_REBUILDS_STMT:
+      code = makeNode(type, sizeof(SShowCompactsStmt), &pNode);
+      break;
+    case QUERY_NODE_SHOW_REBUILD_DETAILS_STMT:
+      code = makeNode(type, sizeof(SShowCompactDetailsStmt), &pNode);
+      break;
+    case QUERY_NODE_REBUILD_LAST_CACHE_STMT:
+      code = makeNode(type, sizeof(SRebuildLastCacheStmt), &pNode);
+      break;
     case QUERY_NODE_SHOW_BACKUPS_STMT:
       code = makeNode(type, sizeof(SShowBackupsStmt), &pNode);
       break;
@@ -1525,6 +1787,7 @@ int32_t nodesMakeNode(ENodeType type, SNode** ppNodeOut) {
       break;
     case QUERY_NODE_KILL_CONNECTION_STMT:
     case QUERY_NODE_KILL_COMPACT_STMT:
+    case QUERY_NODE_KILL_REBUILD_STMT:
     case QUERY_NODE_KILL_RETENTION_STMT:
     case QUERY_NODE_KILL_SCAN_STMT:
     case QUERY_NODE_KILL_SSMIGRATE_STMT:
@@ -1743,6 +2006,9 @@ int32_t nodesMakeNode(ENodeType type, SNode** ppNodeOut) {
     case QUERY_NODE_PHYSICAL_PLAN_DISPATCH:
       code = makeNode(type, sizeof(SDataDispatcherNode), &pNode);
       break;
+    case QUERY_NODE_PHYSICAL_PLAN_SHARDER:
+      code = makeNode(type, sizeof(SDataSharderNode), &pNode);
+      break;
     case QUERY_NODE_PHYSICAL_PLAN_INSERT:
       code = makeNode(type, sizeof(SDataInserterNode), &pNode);
       break;
@@ -1770,7 +2036,6 @@ int32_t nodesMakeNode(ENodeType type, SNode** ppNodeOut) {
     case QUERY_NODE_PHYSICAL_PLAN_TAG_REF_SOURCE:
       code = makeNode(type, sizeof(STagRefSourcePhysiNode), &pNode);
       break;
-    case QUERY_NODE_PHYSICAL_PLAN_EXTERNAL_WINDOW:
     case QUERY_NODE_PHYSICAL_PLAN_HASH_EXTERNAL:
     case QUERY_NODE_PHYSICAL_PLAN_MERGE_ALIGNED_EXTERNAL:
       code = makeNode(type, sizeof(SExternalWindowPhysiNode), &pNode);
@@ -1794,6 +2059,7 @@ int32_t nodesMakeNode(ENodeType type, SNode** ppNodeOut) {
       code = makeNode(type, sizeof(SDropXnodeStmt), &pNode);
       break;
     case QUERY_NODE_DRAIN_XNODE_STMT:
+    case QUERY_NODE_UNDRAIN_XNODE_STMT:
       code = makeNode(type, sizeof(SDrainXnodeStmt), &pNode);
       break;
     case QUERY_NODE_RESTART_XNODE_STMT:
@@ -1920,6 +2186,11 @@ static void destroyLogicNode(SLogicNode* pNode) {
   nodesDestroyNode(pNode->pLimit);
   nodesDestroyNode(pNode->pSlimit);
   nodesDestroyList(pNode->pHint);
+  if (pNode->paraPlan.para.pRangeBoundsOwned && pNode->paraPlan.para.pRangeBounds != NULL) {
+    taosArrayDestroy(pNode->paraPlan.para.pRangeBounds);
+    pNode->paraPlan.para.pRangeBounds = NULL;
+    pNode->paraPlan.para.pRangeBoundsOwned = false;
+  }
 }
 
 static void destroyPhysiNode(SPhysiNode* pNode) {
@@ -1928,6 +2199,11 @@ static void destroyPhysiNode(SPhysiNode* pNode) {
   nodesDestroyNode((SNode*)pNode->pOutputDataBlockDesc);
   nodesDestroyNode(pNode->pLimit);
   nodesDestroyNode(pNode->pSlimit);
+  if (pNode->paraPlan.para.pRangeBoundsOwned && pNode->paraPlan.para.pRangeBounds != NULL) {
+    taosArrayDestroy(pNode->paraPlan.para.pRangeBounds);
+    pNode->paraPlan.para.pRangeBounds = NULL;
+    pNode->paraPlan.para.pRangeBoundsOwned = false;
+  }
 }
 
 static void destroyWinodwPhysiNode(SWindowPhysiNode* pNode) {
@@ -1955,6 +2231,8 @@ static void destroyScanPhysiNode(SScanPhysiNode* pNode) {
   destroyPhysiNode((SPhysiNode*)pNode);
   nodesDestroyList(pNode->pScanCols);
   nodesDestroyList(pNode->pScanPseudoCols);
+  nodesDestroyNode(pNode->pTagCond);
+  nodesDestroyNode(pNode->pTagIndexCond);
 }
 
 static void destroyDataSinkNode(SDataSinkNode* pNode) { nodesDestroyNode((SNode*)pNode->pInputDataBlockDesc); }
@@ -1980,6 +2258,30 @@ static void destroyTableCfg(STableCfg* pCfg) {
 void destroyFuncParam(void* pValue) { taosMemoryFree(((SFunctParam*)pValue)->pCol); }
 
 static void destroyHintParam(void* pParam) { taosMemoryFree(((SHintParam*)pParam)->value); }
+
+static void destroyHintValue(EHintOption option, void* value) {
+  switch (option) {
+    case HINT_PARA_CONTROL: {
+      SParaControlHint* hint = (SParaControlHint*)value;
+      if (hint != NULL) {
+        taosMemoryFreeClear(hint->rawRules);
+        if (hint->pOperatorRules != NULL) {
+          for (int32_t i = 0; i < taosArrayGetSize(hint->pOperatorRules); ++i) {
+            SParaOperatorRuleHint* pRule = taosArrayGet(hint->pOperatorRules, i);
+            taosArrayDestroy(pRule->pOrdinals);
+          }
+          taosArrayDestroy(hint->pOperatorRules);
+          hint->pOperatorRules = NULL;
+        }
+      }
+      break;
+    }
+    default:
+      break;
+  }
+
+  taosMemoryFree(value);
+}
 
 void destroySSDataBlock(void* param) {
   if (NULL == param) {
@@ -2217,6 +2519,7 @@ void nodesDestroyNode(SNode* pNode) {
       STimeRangeNode* pTimeRange = (STimeRangeNode*)pNode;
       nodesDestroyNode((SNode*)pTimeRange->pStart);
       nodesDestroyNode((SNode*)pTimeRange->pEnd);
+      nodesDestroyList(pTimeRange->pAlignRangeCols);
       break;
     }
     case QUERY_NODE_STREAM: {
@@ -2277,6 +2580,7 @@ void nodesDestroyNode(SNode* pNode) {
       nodesDestroyNode(pInterval->pOffset);
       nodesDestroyNode(pInterval->pSliding);
       nodesDestroyNode(pInterval->pSOffset);
+      nodesDestroyList(pInterval->pSourceCols);
       nodesDestroyNode(pInterval->pFill);
       break;
     }
@@ -2284,6 +2588,7 @@ void nodesDestroyNode(SNode* pNode) {
       SSlidingWindowNode* pSliding = (SSlidingWindowNode*)pNode;
       nodesDestroyNode(pSliding->pSlidingVal);
       nodesDestroyNode(pSliding->pOffset);
+      nodesDestroyList(pSliding->pSourceCols);
       break;
     }
     case QUERY_NODE_PERIOD_WINDOW: {
@@ -2478,6 +2783,7 @@ void nodesDestroyNode(SNode* pNode) {
     case QUERY_NODE_HINT: {
       SHintNode* pHint = (SHintNode*)pNode;
       taosArrayDestroyEx(pHint->pParams, destroyHintParam);
+      destroyHintValue(pHint->option, pHint->value);
       break;
     }
     case QUERY_NODE_VIEW: {
@@ -2844,6 +3150,12 @@ void nodesDestroyNode(SNode* pNode) {
     case QUERY_NODE_CREATE_FUNCTION_STMT:  // no pointer field
     case QUERY_NODE_DROP_FUNCTION_STMT:    // no pointer field
       break;
+    case QUERY_NODE_DESCRIBE_STREAM_STMT: {
+      SDescribeStreamStmt* pStmt = (SDescribeStreamStmt*)pNode;
+      nodesDestroyNode(pStmt->pCreate);
+      nodesDestroyList(pStmt->pResultCols);
+      break;
+    }
     case QUERY_NODE_CREATE_STREAM_STMT: {
       SCreateStreamStmt* pStmt = (SCreateStreamStmt*)pNode;
       ;
@@ -2966,9 +3278,12 @@ void nodesDestroyNode(SNode* pNode) {
       nodesDestroyNode(((SShowDnodeVariablesStmt*)pNode)->pLikePattern);
       break;
     case QUERY_NODE_SHOW_COMPACTS_STMT:
+    case QUERY_NODE_SHOW_REBUILDS_STMT:
     case QUERY_NODE_SHOW_BACKUPS_STMT:
     case QUERY_NODE_SHOW_SCANS_STMT:
+    case QUERY_NODE_REBUILD_LAST_CACHE_STMT:
       break;
+    case QUERY_NODE_SHOW_REBUILD_DETAILS_STMT:
     case QUERY_NODE_SHOW_COMPACT_DETAILS_STMT:
     case QUERY_NODE_SHOW_RETENTION_DETAILS_STMT: {
       SShowCompactDetailsStmt* pStmt = (SShowCompactDetailsStmt*)pNode;
@@ -3004,6 +3319,7 @@ void nodesDestroyNode(SNode* pNode) {
     case QUERY_NODE_KILL_QUERY_STMT:              // no pointer field
     case QUERY_NODE_KILL_TRANSACTION_STMT:        // no pointer field
     case QUERY_NODE_KILL_COMPACT_STMT:            // no pointer field
+    case QUERY_NODE_KILL_REBUILD_STMT:            // no pointer field
     case QUERY_NODE_KILL_BACKUP_STMT:             // no pointer field
     case QUERY_NODE_KILL_RETENTION_STMT:          // no pointer field
     case QUERY_NODE_KILL_SCAN_STMT:
@@ -3012,6 +3328,7 @@ void nodesDestroyNode(SNode* pNode) {
     case QUERY_NODE_SHOW_VALIDATE_VTABLE_STMT:
       taosMemoryFreeClear(((SShowValidateVirtualTable*)pNode)->pDbCfg);
       destroyTableCfg((STableCfg*)(((SShowValidateVirtualTable*)pNode)->pTableCfg));
+      nodesDestroyNode(((SShowValidateVirtualTable*)pNode)->pLikePattern);
       break;
     case QUERY_NODE_SHOW_CREATE_RSMA_STMT: {
       SRsmaInfoRsp* pMeta = ((SShowCreateRsmaStmt*)pNode)->pRsmaMeta;
@@ -3095,11 +3412,14 @@ void nodesDestroyNode(SNode* pNode) {
       nodesDestroyList(pLogicNode->pScanCols);
       nodesDestroyList(pLogicNode->pScanPseudoCols);
       nodesDestroyList(pLogicNode->pAlignCols);
+      taosArrayDestroy(pLogicNode->pAlignSeedPrevCols);
+      taosArrayDestroy(pLogicNode->pAlignSeedNextCols);
       taosMemoryFreeClear(pLogicNode->pVgroupList);
       nodesDestroyList(pLogicNode->pDynamicScanFuncs);
       nodesDestroyNode(pLogicNode->pTagCond);
       nodesDestroyNode(pLogicNode->pTagIndexCond);
       nodesDestroyList(pLogicNode->pGroupTags);
+      nodesDestroyList(pLogicNode->pEmptyGroupTags);
       taosArrayDestroyEx(pLogicNode->pFuncTypes, destroyFuncParam);
       taosArrayDestroyP(pLogicNode->pTsmaTargetTbVgInfo, NULL);
       taosArrayDestroy(pLogicNode->pTsmaTargetTbInfo);
@@ -3204,6 +3524,7 @@ void nodesDestroyNode(SNode* pNode) {
       nodesDestroyNode(pLogicNode->pTimeRange);
       nodesDestroyNode(pLogicNode->pTsEnd);
       nodesDestroyList(pLogicNode->pStateExprs);
+      nodesDestroyList(pLogicNode->pStateZeroths);
       nodesDestroyList(pLogicNode->pAnomalyExpr);
       nodesDestroyNode(pLogicNode->pStartCond);
       nodesDestroyNode(pLogicNode->pEndCond);
@@ -3331,7 +3652,12 @@ void nodesDestroyNode(SNode* pNode) {
       taosMemoryFreeClear(((SSystemTableScanPhysiNode*)pNode)->pTxnStbSchemas);
       destroyScanPhysiNode((SScanPhysiNode*)pNode);
       break;
-    case QUERY_NODE_PHYSICAL_PLAN_TAG_SCAN:
+    case QUERY_NODE_PHYSICAL_PLAN_TAG_SCAN: {
+      STagScanPhysiNode* pPhyNode = (STagScanPhysiNode*)pNode;
+      destroyScanPhysiNode((SScanPhysiNode*)pNode);
+      nodesDestroyList(pPhyNode->pGroupTags);
+      break;
+    }
     case QUERY_NODE_PHYSICAL_PLAN_BLOCK_DIST_SCAN:
       destroyScanPhysiNode((SScanPhysiNode*)pNode);
       break;
@@ -3404,7 +3730,6 @@ void nodesDestroyNode(SNode* pNode) {
     case QUERY_NODE_ALTER_EXT_SOURCE_STMT:
       nodesDestroyList(((SAlterExtSourceStmt*)pNode)->pAlterItems);
       break;
-    case QUERY_NODE_PHYSICAL_PLAN_EXTERNAL_WINDOW:
     case QUERY_NODE_PHYSICAL_PLAN_HASH_EXTERNAL:
     case QUERY_NODE_PHYSICAL_PLAN_MERGE_ALIGNED_EXTERNAL: {
       SExternalWindowPhysiNode* pPhyNode = (SExternalWindowPhysiNode*)pNode;
@@ -3445,8 +3770,11 @@ void nodesDestroyNode(SNode* pNode) {
       }
       destroyScanPhysiNode((SScanPhysiNode*)pNode);
       nodesDestroyList(pPhyNode->pAlignCols);
+      taosArrayDestroy(pPhyNode->pAlignSeedPrevCols);
+      taosArrayDestroy(pPhyNode->pAlignSeedNextCols);
       nodesDestroyList(pPhyNode->pDynamicScanFuncs);
       nodesDestroyList(pPhyNode->pGroupTags);
+      nodesDestroyList(pPhyNode->pEmptyGroupTags);
       nodesDestroyList(pPhyNode->pTags);
       nodesDestroyNode(pPhyNode->pSubtable);
       taosMemoryFreeClear(pPhyNode->pExtScanRange);
@@ -3562,6 +3890,7 @@ void nodesDestroyNode(SNode* pNode) {
       SStateWindowPhysiNode* pPhyNode = (SStateWindowPhysiNode*)pNode;
       destroyWinodwPhysiNode((SWindowPhysiNode*)pPhyNode);
       nodesDestroyList(pPhyNode->pStateKeys);
+      nodesDestroyList(pPhyNode->pStateZeroths);
       break;
     }
     case QUERY_NODE_PHYSICAL_PLAN_MERGE_EVENT: {
@@ -3636,6 +3965,15 @@ void nodesDestroyNode(SNode* pNode) {
     case QUERY_NODE_PHYSICAL_PLAN_DISPATCH:
       destroyDataSinkNode((SDataSinkNode*)pNode);
       break;
+    case QUERY_NODE_PHYSICAL_PLAN_SHARDER: {
+      SDataSharderNode* pSharder = (SDataSharderNode*)pNode;
+      destroyDataSinkNode((SDataSinkNode*)pSharder);
+      taosArrayDestroy(pSharder->pGroupKeySlots);
+      pSharder->pGroupKeySlots = NULL;
+      taosArrayDestroy(pSharder->pRangeBounds);
+      pSharder->pRangeBounds = NULL;
+      break;
+    }
     case QUERY_NODE_PHYSICAL_PLAN_INSERT: {
       SDataInserterNode* pSink = (SDataInserterNode*)pNode;
       destroyDataSinkNode((SDataSinkNode*)pSink);
@@ -3696,6 +4034,16 @@ void nodesDestroyNode(SNode* pNode) {
       taosArrayDestroy(pSubplan->pSubqueryDeps);
       nodesDestroyNode((SNode*)pSubplan->pTagCond);
       nodesDestroyNode((SNode*)pSubplan->pTagIndexCond);
+      taosArrayDestroy(pSubplan->para.pGroupKeySlots);
+      if (pSubplan->para.pRangeBoundsOwned) {
+        taosArrayDestroy(pSubplan->para.pRangeBounds);
+      }
+      pSubplan->para.pRangeBounds = NULL;
+      pSubplan->para.pRangeBoundsOwned = false;
+      if (NULL != pSubplan->pLocalMergeContract) {
+        taosArrayDestroy(pSubplan->pLocalMergeContract->pProducerIds);
+        taosMemoryFreeClear(pSubplan->pLocalMergeContract);
+      }
       tSimpleHashCleanup(pSubplan->pVTables);
       nodesClearList(pSubplan->pParents);
       break;
@@ -4662,6 +5010,26 @@ static int32_t validateExternalFilterBinding(SExternalFilterCxt* pCxt, SNode* pF
                               "external column filters are supported only for direct MySQL, PostgreSQL, SQL Server or Oracle references");
       QUERY_CHECK_CODE(code, lino, _return);
     }
+    // Connector metadata may expose multiple keys before normalization.
+    for (int32_t i = 0; i < pExtMeta->numOfCols; ++i) {
+      const SExtColumnDef* col = &pExtMeta->pCols[i];
+      if (col->isTag || (!col->isPrimaryKey && !col->isRemotePrimaryKey)) {
+        continue;
+      }
+      SDataType type = {0};
+      code = extTypeNameToTDengineType(pCxt->sourceType, col->extTypeName,
+                                       col->extCharsetName, &type);
+      if (code == TSDB_CODE_EXT_TYPE_NOT_MAPPABLE) continue;
+      QUERY_CHECK_CODE(code, lino, _return);
+      if (IS_TIMESTAMP_TYPE(type.type)) {
+        *pTsPrimaryKeyIndex = i;
+        break;
+      }
+    }
+    if (*pTsPrimaryKeyIndex < 0) {
+      code = externalFilterError(pCxt, TSDB_CODE_EXT_NO_TS_PRIMARY_KEY,
+                                 "external table has no timestamp primary key");
+    }
     goto _return;
   }
 
@@ -5033,7 +5401,70 @@ int32_t nodesSetValueNodeValueExt(SValueNode* pNode, void* value, bool* needFree
   return TSDB_CODE_SUCCESS;
 }
 
+static char* nodesBinaryDatumToSql(const SValueNode* pNode) {
+  int8_t type = pNode->node.resType.type;
+  bool blob = IS_STR_DATA_BLOB(type);
+  int32_t header = blob ? BLOBSTR_HEADER_SIZE : VARSTR_HEADER_SIZE;
+  int32_t capacity = pNode->node.resType.bytes;
+  int32_t limit = blob ? TSDB_MAX_BLOB_LEN : TSDB_MAX_BINARY_LEN;
+  if (pNode->datum.p == NULL || capacity < header || capacity > limit || IS_VAL_UNSET(pNode->flag)) {
+    terrno = TSDB_CODE_INVALID_PARA;
+    return NULL;
+  }
+  uint32_t len = blob ? blobDataLen(pNode->datum.p) : varDataLen(pNode->datum.p);
+  if (len > (uint32_t)(capacity - header) || (type == TSDB_DATA_TYPE_NCHAR && len % TSDB_NCHAR_SIZE != 0)) {
+    terrno = TSDB_CODE_INVALID_PARA;
+    return NULL;
+  }
+
+  const unsigned char* data = (const unsigned char*)(blob ? blobDataVal(pNode->datum.p)
+                                                          : varDataVal(pNode->datum.p));
+  char* converted = NULL;
+  if (type == TSDB_DATA_TYPE_NCHAR) {
+    converted = taosMemoryCalloc(1, (size_t)len + 1);
+    if (converted == NULL) return NULL;
+    int32_t convertedLen = taosUcs4ToMbs((TdUcs4*)data, len, converted, pNode->charsetCxt);
+    if (convertedLen < 0) {
+      taosMemoryFree(converted);
+      return NULL;
+    }
+    data = (const unsigned char*)converted;
+    len = convertedLen;
+  }
+
+  const char* prefix = type == TSDB_DATA_TYPE_VARBINARY ? "X'" : "CAST(X'";
+  char suffix[64] = "'";
+  if (type == TSDB_DATA_TYPE_VARCHAR || type == TSDB_DATA_TYPE_NCHAR) {
+    int32_t width = capacity - header;
+    if (type == TSDB_DATA_TYPE_NCHAR) width /= TSDB_NCHAR_SIZE;
+    (void)snprintf(suffix, sizeof(suffix), "' AS %s(%d))",
+                   type == TSDB_DATA_TYPE_NCHAR ? "NCHAR" : "VARCHAR", TMAX(width, 1));
+  } else if (blob) {
+    (void)snprintf(suffix, sizeof(suffix), "' AS %s)",
+                   type == TSDB_DATA_TYPE_BLOB ? "BLOB" : "MEDIUMBLOB");
+  }
+
+  size_t prefixLen = strlen(prefix);
+  size_t suffixLen = strlen(suffix);
+  size_t size = prefixLen + (size_t)len * 2 + suffixLen + 1;
+  char* result = taosMemoryMalloc(size);
+  if (result != NULL) {
+    memcpy(result, prefix, prefixLen);
+    int32_t code = taosHexEncode(data, result + prefixLen, len, len * 2 + 1);
+    if (code != TSDB_CODE_SUCCESS) {
+      taosMemoryFree(result);
+      result = NULL;
+      terrno = code;
+    } else {
+      memcpy(result + prefixLen + (size_t)len * 2, suffix, suffixLen + 1);
+    }
+  }
+  taosMemoryFree(converted);
+  return result;
+}
+
 char* nodesGetStrValueFromNode(SValueNode* pNode) {
+  if (nodesIsBinaryLiteralDatum(pNode)) return nodesBinaryDatumToSql(pNode);
   switch (pNode->node.resType.type) {
     case TSDB_DATA_TYPE_NULL: {
       return tstrdup("NULL");
@@ -5298,7 +5729,6 @@ int32_t nodesValidateCorrelationNode(const SNode* pNode) {
         case QUERY_NODE_PHYSICAL_PLAN_HASH_INTERVAL:
         case QUERY_NODE_PHYSICAL_PLAN_MERGE_INTERVAL:
         case QUERY_NODE_PHYSICAL_PLAN_MERGE_ALIGNED_INTERVAL:
-        case QUERY_NODE_PHYSICAL_PLAN_EXTERNAL_WINDOW:
         case QUERY_NODE_PHYSICAL_PLAN_HASH_EXTERNAL:
         case QUERY_NODE_PHYSICAL_PLAN_MERGE_ALIGNED_EXTERNAL:
         case QUERY_NODE_PHYSICAL_PLAN_INTERP_FUNC:
@@ -5325,6 +5755,7 @@ int32_t nodesValidateCorrelationNode(const SNode* pNode) {
 bool nodesIsUnaryOp(const SOperatorNode* pOp) {
   switch (pOp->opType) {
     case OP_TYPE_MINUS:
+    case OP_TYPE_BIT_NOT:
     case OP_TYPE_IS_NULL:
     case OP_TYPE_IS_NOT_NULL:
     case OP_TYPE_IS_TRUE:
@@ -5347,6 +5778,7 @@ bool nodesIsArithmeticOp(const SOperatorNode* pOp) {
     case OP_TYPE_MULTI:
     case OP_TYPE_DIV:
     case OP_TYPE_REM:
+    case OP_TYPE_INT_DIV:
       return true;
     default:
       break;
@@ -5438,6 +5870,10 @@ bool nodesIsBitwiseOp(const SOperatorNode* pOp) {
   switch (pOp->opType) {
     case OP_TYPE_BIT_AND:
     case OP_TYPE_BIT_OR:
+    case OP_TYPE_BIT_XOR:
+    case OP_TYPE_BIT_LSHIFT:
+    case OP_TYPE_BIT_RSHIFT:
+    case OP_TYPE_BIT_NOT:
       return true;
     default:
       break;
@@ -5856,6 +6292,24 @@ bool nodesExprHasCorrelation(SNode* pNode) {
   return found;
 }
 
+static EDealRes hasBinaryLiteral(SNode* pNode, void* pContext) {
+  if ((nodeType(pNode) == QUERY_NODE_VALUE &&
+       (((SValueNode*)pNode)->flag & (VALUE_FLAG_BINARY_LITERAL | VALUE_FLAG_BINARY_LITERAL_RESULT))) ||
+      (nodeType(pNode) == QUERY_NODE_OPERATOR &&
+        (((SOperatorNode*)pNode)->flag &
+         (OPERATOR_FLAG_BINARY_LITERAL_COMPARE | OPERATOR_FLAG_BINARY_LITERAL_RESULT)))) {
+    *(bool*)pContext = true;
+    return DEAL_RES_END;
+  }
+  return DEAL_RES_CONTINUE;
+}
+
+bool nodesExprHasBinaryLiteral(SNode* pNode) {
+  bool found = false;
+  nodesWalkExpr(pNode, hasBinaryLiteral, &found);
+  return found;
+}
+
 bool nodesExprsHasCorrelation(SNodeList* pList) {
   bool found = false;
   nodesWalkExprs(pList, hasCorrelation, &found);
@@ -5981,6 +6435,7 @@ int32_t nodesValueNodeToVariant(const SValueNode* pNode, SVariant* pVal) {
       memcpy(pVal->pz, pNode->datum.p, pVal->nLen);
       break;
     case TSDB_DATA_TYPE_BLOB:
+    case TSDB_DATA_TYPE_MEDIUMBLOB:
       // Keep the BLOBSTR_HEADER_SIZE prefix.  Consumers read the length out of the buffer
       // itself (colDataSetVal -> getDataLen -> blobDataTLen), so storing the bare payload
       // here made them interpret the payload's first 4 bytes as a length and copy from a
@@ -6074,7 +6529,7 @@ int32_t nodesMakeValueNodeFromString(char* literal, SValueNode** ppValNode) {
     pValNode->datum.p = p;
     pValNode->literal = tstrdup(literal);
     if(pValNode->literal == NULL) {
-      taosMemoryFree(p);
+      // nodesDestroyNode releases datum.p, so it must not be freed here as well.
       nodesDestroyNode((SNode*)pValNode);
       return terrno;
     }

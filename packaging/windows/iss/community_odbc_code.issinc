@@ -1,0 +1,121 @@
+; Copyright (c) 2022 TAOS Data, Inc. <jhtao@taosdata.com>
+;
+; SPDX-License-Identifier: AGPL-3.0-or-later
+;
+; This program is free software: you can use, redistribute, and/or modify
+; it under the terms of the GNU Affero General Public License, version 3
+; or later ("AGPL"), as published by the Free Software Foundation.
+;
+; This program is distributed in the hope that it will be useful, but WITHOUT
+; ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+; FITNESS FOR A PARTICULAR PURPOSE.
+;
+; You should have received a copy of the GNU Affero General Public License
+; along with this program. If not, see <http://www.gnu.org/licenses/>.
+
+{ Write Unicode registry values directly; an ANSI INI loses characters in installation paths. }
+procedure WriteCommunityOdbcString(RegistryRoot: Integer; Key, Name, Value: String);
+begin
+  if not RegWriteStringValue(RegistryRoot, Key, Name, Value) then
+    RaiseException('Cannot configure ODBC registry value ' + Key + '\' + Name + '.');
+end;
+
+procedure RegisterCommunityOdbcDriver(RegistryRoot: Integer; DriverPath: String);
+var
+  DriverRoot: String;
+  UsageCount: Cardinal;
+begin
+  if not FileExists(DriverPath) then
+    RaiseException('Missing ODBC driver ' + DriverPath + '.');
+  DriverRoot := 'SOFTWARE\ODBC\ODBCINST.INI\TDengine';
+  if not RegQueryDWordValue(RegistryRoot, DriverRoot, 'UsageCount', UsageCount) then
+    UsageCount := 1;
+  WriteCommunityOdbcString(RegistryRoot, DriverRoot, 'Driver', DriverPath);
+  WriteCommunityOdbcString(RegistryRoot, DriverRoot, 'Setup', DriverPath);
+  WriteCommunityOdbcString(RegistryRoot, DriverRoot, 'APILevel', '2');
+  WriteCommunityOdbcString(RegistryRoot, DriverRoot, 'ConnectFunctions', 'YYN');
+  WriteCommunityOdbcString(RegistryRoot, DriverRoot, 'DriverODBCVer', '03.51');
+  WriteCommunityOdbcString(RegistryRoot, DriverRoot, 'FileUsage', '0');
+  WriteCommunityOdbcString(RegistryRoot, DriverRoot, 'SQLLevel', '0');
+  WriteCommunityOdbcString(RegistryRoot, DriverRoot, 'CPTimeout', '60');
+  if not RegWriteDWordValue(RegistryRoot, DriverRoot, 'UsageCount', UsageCount) then
+    RaiseException('Cannot configure ODBC driver usage count.');
+  WriteCommunityOdbcString(RegistryRoot, 'SOFTWARE\ODBC\ODBCINST.INI\ODBC Drivers', 'TDengine', 'Installed');
+end;
+
+procedure RegisterCommunityOdbcDrivers;
+var
+  DsnRoot, DriverPath, ExistingDriver, Name: String;
+  Names: TArrayOfString;
+  Index: Integer;
+begin
+  if not FileExists(ExpandConstant('{app}\taos_odbc\x64\bin\taos_odbc.dll')) or
+     not FileExists(ExpandConstant('{app}\taos_odbc\x86\bin\taos_odbc.dll')) then
+    RaiseException('Cannot configure ODBC: both x64 and x86 driver files are required.');
+  RegisterCommunityOdbcDriver(HKLM64, ExpandConstant('{app}\taos_odbc\x64\bin\taos_odbc.dll'));
+  DriverPath := ExpandConstant('{app}\taos_odbc\x86\bin\taos_odbc.dll');
+  RegisterCommunityOdbcDriver(HKLM32, DriverPath);
+  DsnRoot := 'SOFTWARE\ODBC\ODBC.INI';
+  if RegKeyExists(HKCU, DsnRoot + '\MyTDengine') then
+    if not RegQueryStringValue(HKCU, DsnRoot + '\ODBC Data Sources', 'MyTDengine', ExistingDriver) or
+       (CompareText(ExistingDriver, 'TDengine') <> 0) then
+    begin
+      Log('Preserving existing MyTDengine DSN owned by another driver.');
+      exit;
+    end;
+  WriteCommunityOdbcString(HKCU, DsnRoot + '\ODBC Data Sources', 'MyTDengine', 'TDengine');
+  DsnRoot := DsnRoot + '\MyTDengine';
+  WriteCommunityOdbcString(HKCU, DsnRoot, 'Driver', DriverPath);
+  if not RegValueExists(HKCU, DsnRoot, 'URL') then
+    WriteCommunityOdbcString(HKCU, DsnRoot, 'URL', 'http://localhost:6041');
+  SetArrayLength(Names, 7);
+  Names[0] := 'DB';
+  Names[1] := 'CHARSET_ENCODER_FOR_PARAM_BIND';
+  Names[2] := 'CHARSET_ENCODER_FOR_COL_BIND';
+  Names[3] := 'UNSIGNED_PROMOTION';
+  Names[4] := 'TIMESTAMP_AS_IS';
+  Names[5] := 'CONN_MODE';
+  Names[6] := 'CUSTOMPRODUCT';
+  for Index := 0 to GetArrayLength(Names) - 1 do
+  begin
+    Name := Names[Index];
+    if not RegValueExists(HKCU, DsnRoot, Name) then
+      WriteCommunityOdbcString(HKCU, DsnRoot, Name, '');
+  end;
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if CurStep = ssPostInstall then
+    RegisterCommunityOdbcDrivers;
+end;
+
+{ Match the DLL, not merely the shared TDengine registration name. Another
+  installation may have taken ownership since this package was installed. }
+procedure RemoveCommunityOdbcView(MachineRoot, UserRoot: Integer; Architecture: String);
+var
+  DriverPath, RegisteredPath: String;
+begin
+  DriverPath := ExpandConstant('{app}\taos_odbc\') + Architecture + '\bin\taos_odbc.dll';
+  if RegQueryStringValue(UserRoot, 'SOFTWARE\ODBC\ODBC.INI\MyTDengine', 'Driver', RegisteredPath) and
+     (CompareText(RegisteredPath, DriverPath) = 0) then
+  begin
+    RegDeleteKeyIncludingSubkeys(UserRoot, 'SOFTWARE\ODBC\ODBC.INI\MyTDengine');
+    RegDeleteValue(UserRoot, 'SOFTWARE\ODBC\ODBC.INI\ODBC Data Sources', 'MyTDengine');
+  end;
+  if RegQueryStringValue(MachineRoot, 'SOFTWARE\ODBC\ODBCINST.INI\TDengine', 'Driver', RegisteredPath) and
+     (CompareText(RegisteredPath, DriverPath) = 0) then
+  begin
+    RegDeleteKeyIncludingSubkeys(MachineRoot, 'SOFTWARE\ODBC\ODBCINST.INI\TDengine');
+    RegDeleteValue(MachineRoot, 'SOFTWARE\ODBC\ODBCINST.INI\ODBC Drivers', 'TDengine');
+  end;
+end;
+
+procedure RemoveCommunityOdbc;
+begin
+  { User DSNs are shared across WOW64 views. Keep both passes: MyTDengine's
+    Driver stores the registered DLL path and may refer to either architecture.
+    Machine driver registrations remain separate in HKLM64 and HKLM32. }
+  RemoveCommunityOdbcView(HKLM64, HKCU64, 'x64');
+  RemoveCommunityOdbcView(HKLM32, HKCU32, 'x86');
+end;

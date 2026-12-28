@@ -66,12 +66,48 @@ int32_t tSimpleHashPrint(const SSHashObj *pHashObj);
  * @param dataLen
  * @return int32_t
  */
-int32_t tSimpleHashPut(SSHashObj *pHashObj, const void *key, size_t keyLen, const void *data, size_t dataLen);
+// An update supplying more bytes than the original value capacity returns
+// TSDB_CODE_INVALID_PARA and preserves the existing key and value.
+int32_t tSimpleHashPut(SSHashObj *pHashObj, const void *key, size_t keyLen,
+                       const void *data, size_t dataLen);
+
+// Only copy data on insertion. The returned value and its key remain valid
+// across resizes until the entry is removed or the table cleared or freed.
+int32_t tSimpleHashGetOrPut(SSHashObj *hash, const void *key, size_t keyLen,
+                            const void *data, size_t dataLen, void **storedData,
+                            bool *inserted);
 
 // The stored key remains valid across resizes until removal or cleanup.
 int32_t tSimpleHashGetOrPutKey(SSHashObj *pHashObj, const void *key,
                                size_t keyLen, const void **storedKey,
                                bool *inserted);
+
+/**
+ * @brief single search that inserts when the key is absent and returns the node payload.
+ *
+ * The payload is overwritten only when data != NULL. When inserted is true and data == NULL,
+ * the payload bytes are uninitialized and belong to the caller.
+ */
+int32_t tSimpleHashGetOrPut(SSHashObj *pHashObj, const void *key, size_t keyLen,
+                            const void *data, size_t dataLen, void **ppData,
+                            bool *pInserted);
+/*
+ * Fetch the node payload for key, inserting a zeroed payload of dataLen bytes when the key is
+ * absent. Unlike tSimpleHashGetOrPut a payload already stored for the key is never overwritten.
+ */
+int32_t tSimpleHashGetOrInsert(SSHashObj *pHashObj, const void *key, size_t keyLen,
+                               size_t dataLen, void **ppData, bool *pInserted);
+
+/**
+ * @brief opt-in arena allocation for hash nodes.
+ *
+ * Nodes are bump-allocated from pages of pageSize bytes and released in bulk by
+ * tSimpleHashCleanup; tSimpleHashClear resets the bump cursor so the pages are reused.
+ * Must be called before the first insert. Removal does not reclaim node memory in this mode.
+ */
+int32_t tSimpleHashEnableArena(SSHashObj *pHashObj, size_t pageSize);
+void   *tSimpleHashGetUserData(const SSHashObj *pHashObj);
+void    tSimpleHashSetUserData(SSHashObj *pHashObj, void *userData);
 
 /**
  * return the payload data with the specified key
@@ -115,12 +151,11 @@ void tSimpleHashClear(SSHashObj *pHashObj);
  */
 void tSimpleHashCleanup(SSHashObj *pHashObj);
 
-/**
- * Get the hash table size
- * @param pHashObj
- * @return
- */
+// Table, buckets, node headers and extended length prefixes only.
 size_t tSimpleHashGetMemSize(const SSHashObj *pHashObj);
+
+// Allocated key and value bytes. A shorter update retains the old capacity.
+size_t tSimpleHashGetPayloadSize(const SSHashObj *pHashObj);
 
 #pragma pack(push, 4)
 typedef struct SHNode {
@@ -132,6 +167,35 @@ typedef struct SHNode {
 } SHNode;
 #pragma pack(pop)
 
+#define SHASH_INLINE_KEY_MAX  ((1U << 20) - 1)
+#define SHASH_INLINE_DATA_MAX ((1U << 12) - 1)
+
+// Both marker fields together locate this prefix immediately before SHNode.
+// Its size preserves the alignment of the payload and the stored key.
+typedef struct {
+  uint64_t keyLen;
+  uint64_t dataLen;
+} SHNodeLengths;
+
+static FORCE_INLINE bool tSimpleHashHasLengthPrefix(size_t keyLen,
+                                                    size_t dataLen) {
+  return keyLen > SHASH_INLINE_KEY_MAX || dataLen > SHASH_INLINE_DATA_MAX ||
+         (keyLen == SHASH_INLINE_KEY_MAX && dataLen == SHASH_INLINE_DATA_MAX);
+}
+
+static FORCE_INLINE SHNodeLengths tSimpleHashNodeLengths(const SHNode *node) {
+  SHNodeLengths lengths = {node->keyLen, node->dataLen};
+  if (tSimpleHashHasLengthPrefix(node->keyLen, node->dataLen)) {
+    memcpy(&lengths, (const char *)node - sizeof(lengths), sizeof(lengths));
+  }
+  return lengths;
+}
+
+static FORCE_INLINE size_t tSimpleHashGetDataLen(const void *data) {
+  const char *header = (const char *)data - offsetof(SHNode, data);
+  return (size_t)tSimpleHashNodeLengths((const SHNode *)header).dataLen;
+}
+
 /**
  * Get the corresponding key information for a given data in hash table
  * @param data
@@ -140,9 +204,9 @@ typedef struct SHNode {
  */
 static FORCE_INLINE void *tSimpleHashGetKey(void *data, size_t *keyLen) {
   SHNode *node = (SHNode *)((char *)data - offsetof(SHNode, data));
-  if (keyLen) *keyLen = node->keyLen;
-
-  return POINTER_SHIFT(data, node->dataLen);
+  SHNodeLengths lengths = tSimpleHashNodeLengths(node);
+  if (keyLen) *keyLen = (size_t)lengths.keyLen;
+  return (char *)data + (size_t)lengths.dataLen;
 }
 
 /**

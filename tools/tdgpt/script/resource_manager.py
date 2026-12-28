@@ -441,10 +441,11 @@ class DynamicResourceManager:
                 validate_tsfm_runtime(self.runtime_root)
                 completion = load_manifest(self.runtime_root / COMPLETION_FILE)
                 return completion.get("archive_sha256", "").lower() == digest
-            name = str(item["name"])
-            validate_tsfm_model(self.model_root / name, name, {})
-            state = load_manifest(self.state_root / f"{name}.json")
-            return state.get("archive_sha256", "").lower() == digest
+            else:
+                name = str(item["name"])
+                validate_tsfm_model(self.model_root / name, name, {})
+                state = load_manifest(self.state_root / f"{name}.json")
+                return state.get("archive_sha256", "").lower() == digest
         except (OSError, ValueError, KeyError, json.JSONDecodeError):
             return False
 

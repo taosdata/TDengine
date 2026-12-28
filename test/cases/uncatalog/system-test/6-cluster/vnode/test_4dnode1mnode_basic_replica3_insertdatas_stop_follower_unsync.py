@@ -502,6 +502,7 @@ class Test4dnode1mnodeBasicReplica3InsertdatasStopFollowerUnsync:
         Since: xxx
 
         Labels: common,ci,integration,functional
+
         Jira: xxx
 
         Catalog:

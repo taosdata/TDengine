@@ -26,3 +26,9 @@ if(NOT TD_WINDOWS)
         COMMAND stbTest
     )
 endif(NOT TD_WINDOWS)
+
+# the col id cases call mndAddSuperTableTag / mndAddSuperTableColumn directly and need the mnode private headers
+target_include_directories(
+    stbTest
+    PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../../inc"
+)

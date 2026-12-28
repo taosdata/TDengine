@@ -21,12 +21,48 @@
 #include "scalar.h"
 #include "executor.h"
 #include "ttime.h"
+#include "tglobal.h"
 #include "os.h"
 #include "mockCatalogService.h"
+#include "influxql.h"
 
 using namespace std;
 
 class PlanSubqeuryTest : public PlannerTestBase {};
+
+TEST_F(PlanSubqeuryTest, StreamScalarSubqueryMarksThreeVgroupResultExchange) {
+  useDb("root", "stream_streamdb");
+  const char* db = "subquery_lookup";
+  g_mockCatalogService->createDatabase(db);
+  g_mockCatalogService->createTableBuilder(db, "filters", TSDB_SUPER_TABLE, 2, 1)
+      .addColumn("ts", TSDB_DATA_TYPE_TIMESTAMP)
+      .addColumn("cutoff", TSDB_DATA_TYPE_INT)
+      .addTag("part", TSDB_DATA_TYPE_INT)
+      .done();
+  for (int vg : {2, 3, 4}) {
+    g_mockCatalogService->createSubTable(db, "filters", "f" + to_string(vg), vg);
+  }
+  runCreateStream(
+      "create stream stream_streamdb.s_fetch interval(1d) sliding(1d) "
+      "from stream_triggerdb.st1 partition by tbname, tag1 into stream_outdb.stream_out as "
+      "select _twstart as ts, sum(c1) as total from %%tbname where ts >= _twstart and ts < _twend "
+      "and c1 > (select cutoff from subquery_lookup.filters where cutoff = %%2)",
+      [](const SQueryPlan& plan, const SArray*) {
+        ASSERT_EQ(1, LIST_LENGTH(plan.pChildren));
+        auto* subquery = reinterpret_cast<const SQueryPlan*>(nodesListGetNode(plan.pChildren, 0));
+        ASSERT_GE(LIST_LENGTH(subquery->pSubplans), 2);
+        auto* roots = reinterpret_cast<const SNodeListNode*>(nodesListGetNode(subquery->pSubplans, 0));
+        ASSERT_EQ(1, LIST_LENGTH(roots->pNodeList));
+        auto* root = reinterpret_cast<const SSubplan*>(nodesListGetNode(roots->pNodeList, 0));
+        EXPECT_EQ(0, root->level);
+        EXPECT_TRUE(root->streamSubquery);
+        EXPECT_TRUE(root->streamScalarSubquery);
+        ASSERT_NE(nullptr, root->pNode);
+        ASSERT_EQ(QUERY_NODE_PHYSICAL_PLAN_EXCHANGE, nodeType(root->pNode));
+        EXPECT_FALSE(reinterpret_cast<const SExchangePhysiNode*>(root->pNode)->seqRecvData);
+        EXPECT_EQ(3, LIST_LENGTH(root->pChildren));
+      });
+}
 
 TEST_F(PlanSubqeuryTest, joinFieldWalkPreservesFirstDependencyError) {
   SJoinLogicNode join = {};
@@ -201,6 +237,160 @@ static const SPhysiNode* findPhysiNodeInPlan(const SQueryPlan* pPlan, ENodeType 
     }
   }
   return NULL;
+}
+
+TEST_F(PlanSubqeuryTest, binaryLiteralFederatedFiltersStayLocal) {
+#ifndef TD_ENTERPRISE
+  GTEST_SKIP() << "External tables require the enterprise SQL parser";
+#else
+  struct FederatedQueryGuard {
+    bool previous = tsFederatedQueryEnable;
+    ~FederatedQueryGuard() { tsFederatedQueryEnable = previous; }
+  } guard;
+  tsFederatedQueryEnable = true;
+  useDb("root", "test");
+  g_mockCatalogService->createExtSource("binary_remote", EXT_SOURCE_MYSQL, "127.0.0.1", 1, "user", "db");
+  g_mockCatalogService->createExtTable("binary_remote", "db", "", "metrics", {
+      {"ts", TSDB_DATA_TYPE_TIMESTAMP, true, false, false, "timestamp"},
+      {"v", TSDB_DATA_TYPE_BIGINT, false, true, false, "bigint"}});
+
+  for (const auto& test : {
+           std::make_pair("v = X'07'", false),
+           std::make_pair("v = X'07' + 0 AND v > 100", true),
+           std::make_pair("v = LENGTH(X'0102') AND v > 100", true),
+           std::make_pair("v IN (1, X'07') AND v > 100", true),
+           std::make_pair("v = X'07' OR v > 100", false)}) {
+    SCOPED_TRACE(test.first);
+    runFullPlan(std::string("SELECT v FROM binary_remote.db.metrics WHERE ") + test.first,
+                [&](const SQueryPlan* plan) {
+      auto* scan = (const SFederatedScanPhysiNode*)findPhysiNodeInPlan(
+          plan, QUERY_NODE_PHYSICAL_PLAN_FEDERATED_SCAN);
+      ASSERT_NE(nullptr, scan);
+      ASSERT_NE(nullptr, scan->node.pConditions);
+      EXPECT_TRUE(nodesExprHasBinaryLiteral(scan->node.pConditions));
+      ASSERT_NE(nullptr, scan->pRemotePlan);
+      char* text = nullptr;
+      ASSERT_EQ(TSDB_CODE_SUCCESS,
+                nodesRemotePlanToSQL((const SLogicNode*)scan->pRemotePlan, EXT_SOURCE_MYSQL, nullptr, &text));
+      ASSERT_NE(nullptr, text);
+      std::string remote(text);
+      taosMemoryFree(text);
+      EXPECT_EQ(test.second, remote.find("100") != std::string::npos) << remote;
+      EXPECT_EQ(std::string::npos, remote.find(" = 7")) << remote;
+      EXPECT_EQ(std::string::npos, remote.find(" = 2")) << remote;
+    });
+  }
+
+  {
+    for (const auto& test : {std::make_pair("binary_vms", TSDB_TIME_PRECISION_MILLI),
+                             std::make_pair("binary_vus", TSDB_TIME_PRECISION_MICRO)}) {
+      SCOPED_TRACE(test.first);
+      g_mockCatalogService->createDatabase(test.first, false, 0, test.second);
+      g_mockCatalogService->createTableBuilder(test.first, "source_metrics", TSDB_NORMAL_TABLE, 2)
+          .setPrecision(test.second)
+          .setVgid(1)
+          .addColumn("ts", TSDB_DATA_TYPE_TIMESTAMP)
+          .addColumn("v", TSDB_DATA_TYPE_BIGINT)
+          .done();
+      g_mockCatalogService->createTableBuilder(test.first, "vmetrics", TSDB_VIRTUAL_NORMAL_TABLE, 2)
+          .setPrecision(test.second)
+          .setVgid(1)
+          .addColumn("ts", TSDB_DATA_TYPE_TIMESTAMP)
+          .addColumn("v", TSDB_DATA_TYPE_BIGINT)
+          .done();
+      SColRef ref = {};
+      ref.id = 2;
+      ref.hasRef = true;
+      strcpy(ref.refDbName, test.first);
+      strcpy(ref.refTableName, "source_metrics");
+      strcpy(ref.refColName, "v");
+      g_mockCatalogService->setTableRefs(test.first, "vmetrics", {ref}, {});
+      useDb("root", test.first);
+      for (const char* predicate : {"ts >= X'07'", "ts >= X'07' + 0"}) {
+        SCOPED_TRACE(predicate);
+        runFullPlan(std::string("SELECT v FROM vmetrics WHERE ") + predicate, [](const SQueryPlan* plan) {
+          auto* virtualScan = (const SVirtualScanPhysiNode*)findPhysiNodeInPlan(
+              plan, QUERY_NODE_PHYSICAL_PLAN_VIRTUAL_TABLE_SCAN);
+          ASSERT_NE(nullptr, virtualScan);
+          ASSERT_NE(nullptr, virtualScan->scan.node.pConditions);
+          EXPECT_TRUE(nodesExprHasBinaryLiteral(virtualScan->scan.node.pConditions));
+        });
+      }
+    }
+  }
+
+  useDb("root", "test");
+  for (const char* sql : {
+           "SELECT v + X'07' FROM binary_remote.db.metrics WHERE v > 100",
+           "SELECT v FROM (SELECT v FROM binary_remote.db.metrics WHERE v = X'07') a",
+           "SELECT t.c1 FROM t1 t JOIN binary_remote.db.metrics e ON t.ts = e.ts "
+           "WHERE e.v = X'07' AND e.v > 100"}) {
+    SCOPED_TRACE(sql);
+    runFullPlan(sql, [sql](const SQueryPlan* plan) {
+      auto* scan = (const SFederatedScanPhysiNode*)findPhysiNodeInPlan(
+          plan, QUERY_NODE_PHYSICAL_PLAN_FEDERATED_SCAN);
+      ASSERT_NE(nullptr, scan);
+      char* text = nullptr;
+      ASSERT_EQ(TSDB_CODE_SUCCESS,
+                nodesRemotePlanToSQL((const SLogicNode*)scan->pRemotePlan, EXT_SOURCE_MYSQL, nullptr, &text));
+      ASSERT_NE(nullptr, text);
+      std::string remote(text);
+      taosMemoryFree(text);
+      if (std::string(sql).find(" JOIN ") != std::string::npos) {
+        EXPECT_NE(std::string::npos, remote.find("100")) << remote;
+      }
+      EXPECT_EQ(std::string::npos, remote.find(" = 7")) << remote;
+      EXPECT_EQ(std::string::npos, remote.find(" + 7")) << remote;
+    });
+  }
+
+  runFullPlan("SELECT EXISTS (SELECT v FROM binary_remote.db.metrics "
+              "WHERE v = X'07' AND v > 100) FROM t1",
+              [](const SQueryPlan* plan) {
+    ASSERT_EQ(1, LIST_LENGTH(plan->pChildren));
+    const auto* child = (const SQueryPlan*)nodesListGetNode(plan->pChildren, 0);
+    auto* scan = (const SFederatedScanPhysiNode*)findPhysiNodeInPlan(
+        child, QUERY_NODE_PHYSICAL_PLAN_FEDERATED_SCAN);
+    ASSERT_NE(nullptr, scan);
+    ASSERT_NE(nullptr, scan->node.pConditions);
+    EXPECT_TRUE(nodesExprHasBinaryLiteral(scan->node.pConditions));
+    char* text = nullptr;
+    ASSERT_EQ(TSDB_CODE_SUCCESS,
+              nodesRemotePlanToSQL((const SLogicNode*)scan->pRemotePlan, EXT_SOURCE_MYSQL, nullptr, &text));
+    ASSERT_NE(nullptr, text);
+    std::string remote(text);
+    taosMemoryFree(text);
+    EXPECT_NE(std::string::npos, remote.find("100")) << remote;
+    EXPECT_EQ(std::string::npos, remote.find(" = 7")) << remote;
+  });
+
+  g_mockCatalogService->createExtSource("binary_influx", EXT_SOURCE_INFLUXDB, "127.0.0.1", 1, "user", "db", "",
+                                        R"({"version":"1.8"})");
+  g_mockCatalogService->createExtTable("binary_influx", "", "", "metrics", {
+      {"ts", TSDB_DATA_TYPE_TIMESTAMP, true, false, false, "Timestamp"},
+      {"v", TSDB_DATA_TYPE_BIGINT, false, true, false, "Int64"}});
+  for (const auto& test : {
+           std::make_pair("v = X'07' AND v > 100", true),
+           std::make_pair("v = LENGTH(X'0102') OR v > 100", false)}) {
+    SCOPED_TRACE(test.first);
+    runFullPlan(std::string("SELECT v FROM binary_influx.metrics WHERE ") + test.first,
+                [&](const SQueryPlan* plan) {
+      auto* scan = (const SFederatedScanPhysiNode*)findPhysiNodeInPlan(
+          plan, QUERY_NODE_PHYSICAL_PLAN_FEDERATED_SCAN);
+      ASSERT_NE(nullptr, scan);
+      ASSERT_NE(nullptr, scan->node.pConditions);
+      EXPECT_TRUE(nodesExprHasBinaryLiteral(scan->node.pConditions));
+      SInfluxQLRender* render = nullptr;
+      ASSERT_EQ(TSDB_CODE_SUCCESS, nodesRemotePlanToInfluxQL((const SLogicNode*)scan->pRemotePlan, &render));
+      ASSERT_NE(nullptr, render);
+      std::string where = render->pWhere ? render->pWhere : "";
+      nodesDestroyInfluxQLRender(render);
+      EXPECT_EQ(test.second, where.find("100") != std::string::npos) << where;
+      EXPECT_EQ(std::string::npos, where.find(" = 7")) << where;
+      EXPECT_EQ(std::string::npos, where.find(" = 2")) << where;
+    });
+  }
+#endif
 }
 
 static int32_t countPhysiNodesInTree(const SPhysiNode* pNode, ENodeType type) {
@@ -1601,7 +1791,6 @@ TEST_F(PlanSubqeuryTest, duplicateExpressionSubqueriesShareAcrossOperatorStages)
 TEST_F(PlanSubqeuryTest, duplicatePredicateSubqueriesShareAcrossOperatorStages) {
   useDb("root", "test");
   for (const char* sql : {
-           "SELECT c1 IN (SELECT c1 FROM t1) FROM t1 WHERE c1 IN (SELECT c1 FROM t1)",
            "SELECT EXISTS (SELECT c1 FROM t1) FROM t1 WHERE EXISTS (SELECT c1 FROM t1)",
            "SELECT c1 IN (SELECT c1 FROM t1) FROM t1 GROUP BY c1 HAVING c1 IN (SELECT c1 FROM t1)",
            "SELECT CASE WHEN c1 IN (SELECT c1 FROM t1) THEN 1 "
@@ -1668,7 +1857,7 @@ TEST_F(PlanSubqeuryTest, duplicateExpressionSubqueriesShareNormalizedVariants) {
            "SELECT c1 <> ALL (SELECT c1 FROM t1), c1 NOT IN (SELECT c1 FROM t1) FROM t1",
            "SELECT c1 IN (SELECT c1 FROM t1 UNION ALL SELECT c1 FROM t1), "
            "c1 = ANY (SELECT c1 FROM t1 UNION ALL SELECT c1 FROM t1) FROM t1",
-           "SELECT c1 = ALL (SELECT c1 FROM t1), c1 IN (SELECT c1 FROM t1), "
+           "SELECT c1 = ALL (SELECT c1 FROM t1), "
            "c1 <> ANY (SELECT c1 FROM t1) FROM t1"}) {
     SCOPED_TRACE(sql);
     runFullPlan(sql, [](const SQueryPlan* pPlan) {
@@ -1948,4 +2137,382 @@ TEST_F(PlanSubqeuryTest, noDecorrelateHintScope) {
       EXPECT_EQ(!hintOuter, findPhysiNodeInPlan(plan, QUERY_NODE_PHYSICAL_PLAN_HASH_JOIN) != nullptr);
     });
   }
+}
+
+TEST_F(PlanSubqeuryTest, preprocessQuantifierTypesAndSharing) {
+  useDb("root", "test");
+  for (const auto& example : std::vector<std::pair<std::string, ESubQueryType>>{
+           {"c1 = all (select c1 from t1)", E_SUB_QUERY_COLUMN_NEG},
+           {"c1 != some (select c1 from t1)", E_SUB_QUERY_COLUMN_NEG},
+           {"c3 != any (select c1 from t1)", E_SUB_QUERY_COLUMN_NEG},
+           {"c1 = all (select c2 from t1)", E_SUB_QUERY_COLUMN_DEDUP},
+           {"c1 in (select c2 from t1)", E_SUB_QUERY_COLUMN_DEDUP},
+           {"cast(c1 as tinyint) in (select cast(c1 as bigint unsigned) from t1)", E_SUB_QUERY_COLUMN},
+           {"cast(c1 as bigint unsigned) in (select c1 from t1)", E_SUB_QUERY_COLUMN},
+           {"cast(1 as bigint unsigned) = all (select cast(c1 as bigint unsigned) from t1)", E_SUB_QUERY_COLUMN},
+           {"c4 in (select c4 from t1)", E_SUB_QUERY_COLUMN},
+           {"cast(c1 as float) not in (select cast(c1 as float) from t1)", E_SUB_QUERY_COLUMN},
+           {"c4 in (select c1 from t1)", E_SUB_QUERY_COLUMN},
+           {"c4 = all (select c4 from t1)", E_SUB_QUERY_COLUMN},
+           {"c4 != any (select c2 from t1)", E_SUB_QUERY_COLUMN},
+           {"c1 in (select c1 from t1)", E_SUB_QUERY_COLUMN_DEDUP}}) {
+    SCOPED_TRACE(example.first);
+    runFullPlan("select " + example.first + " from t1", [&](const SQueryPlan* plan) {
+      ASSERT_EQ(1, LIST_LENGTH(plan->pChildren));
+      EXPECT_EQ(example.second, ((SQueryPlan*)nodesListGetNode(plan->pChildren, 0))->subQType);
+    });
+  }
+  runFullPlan("select c1 in (select c1 from t1), c1 = all (select c1 from t1), "
+              "c1 != any (select c1 from t1) from t1", [](const SQueryPlan* plan) {
+    ASSERT_EQ(2, LIST_LENGTH(plan->pChildren));
+    SNode* child;
+    int neg = 0;
+    FOREACH(child, plan->pChildren) neg += ((SQueryPlan*)child)->subQType == E_SUB_QUERY_COLUMN_NEG;
+    EXPECT_EQ(1, neg);
+  });
+}
+
+TEST_F(PlanSubqeuryTest, preprocessPositiveWhereConsumerModes) {
+  useDb("root", "test");
+  const std::string rhs = "(select c1 from t1)";
+  for (const auto& item : std::vector<std::pair<std::string, ESubQueryType>>{
+           {"(c1 in " + rhs + ") or c1 > 2", E_SUB_QUERY_COLUMN_IN_TRUE_ONLY},
+           {"c1 != any " + rhs, E_SUB_QUERY_COLUMN_NEG_ANY_TRUE_ONLY},
+           {"c1 = all " + rhs, E_SUB_QUERY_COLUMN_NEG_ALL_TRUE_ONLY},
+           {"c1 not in " + rhs + " and c1 > 2", E_SUB_QUERY_COLUMN_NOT_IN_TRUE_ONLY},
+           {"not (c1 not in " + rhs + ")", E_SUB_QUERY_COLUMN_DEDUP},
+           {"(case when c1 in " + rhs + " then 1 end) is null", E_SUB_QUERY_COLUMN_DEDUP},
+           {"(case when c1 in " + rhs + " then true else false end) = false", E_SUB_QUERY_COLUMN_DEDUP},
+           {"case when c1 in " + rhs + " then 1 else 0 end = 1", E_SUB_QUERY_COLUMN_DEDUP}}) {
+    SCOPED_TRACE(item.first);
+    runFullPlan("select c1 from t1 where " + item.first, [&](const SQueryPlan* plan) {
+      ASSERT_EQ(1, LIST_LENGTH(plan->pChildren));
+      EXPECT_EQ(item.second, ((SQueryPlan*)nodesListGetNode(plan->pChildren, 0))->subQType);
+    });
+  }
+  for (const auto& item : std::vector<std::pair<std::string, int>>{
+           {"select c1 in " + rhs + " from t1 where c1 in " + rhs, 2},
+           {"select ts from t1 where c1 in " + rhs + " or c1 not in " + rhs, 2},
+           {"select ts from t1 where c1 = all " + rhs + " or c1 != any " + rhs, 2},
+           {"select ts from t1 where c1 not in " + rhs + " and cast(c1 + 1 as int) not in " + rhs, 1}}) {
+    SCOPED_TRACE(item.first);
+    runFullPlan(item.first, [&](const SQueryPlan* plan) { EXPECT_EQ(item.second, LIST_LENGTH(plan->pChildren)); });
+  }
+}
+
+static void inspectSubquerySortLimit(const SPhysiNode* node, bool* sort, int64_t* limit) {
+  if (!node) return;
+  if (nodeType(node) == QUERY_NODE_PHYSICAL_PLAN_SORT) *sort = true;
+  if (node->pLimit) {
+    // A distributed TOP-N also has a local limit of limit + offset.
+    auto value = ((SLimitNode*)node->pLimit)->limit->datum.i;
+    if (*limit < 0 || value < *limit) *limit = value;
+  }
+  SNode* child;
+  FOREACH(child, node->pChildren) inspectSubquerySortLimit((const SPhysiNode*)child, sort, limit);
+}
+
+TEST_F(PlanSubqeuryTest, preprocessSortAndLimit) {
+  useDb("root", "test");
+  struct Example {
+    const char* expr;
+    bool sort;
+    int64_t limit;
+  };
+  for (const Example& e : {
+           Example{"exists (select c1 from t1 order by c1)", false, 1},
+           Example{"not exists (select c1 from t1 order by c1 limit 5 offset 2)", true, 1},
+           Example{"exists (select c1 from t1 union all select c1 from t1 order by c1 limit 5)", false, 1},
+           Example{"exists (select c1 from t1 union all select c1 from t1 order by c1 limit 5 offset 2)", true, 1},
+           Example{"c1 in (select c1 from t1 order by c1)", false, -1},
+           Example{"c1 != any (select c1 from t1 order by c1)", false, -1},
+           Example{"c1 < all (select c1 from t1 order by c1)", false, -1},
+           Example{"c4 in (select c4 from t1 order by c1)", true, -1},
+           Example{"c4 in (select c1 from t1 order by c1)", true, -1},
+           Example{"c4 != any (select c4 from t1 order by c1)", true, -1},
+           Example{"c1 in (select cast(c1 + rand(1) * 100 as int) from t1 order by c1 desc)", true, -1},
+           Example{"c1 < all (select c1 + rand(1) from t1 order by c1 desc)", true, -1},
+           Example{"c1 < all (select c1 from t1 order by c1 limit 2 offset 1)", true, 2},
+           Example{"c1 in (select c1 from t1 order by c1 limit 5)", true, 5}}) {
+    SCOPED_TRACE(e.expr);
+    runFullPlan(std::string("select ") + e.expr + " from t1", [&](const SQueryPlan* plan) {
+      ASSERT_EQ(1, LIST_LENGTH(plan->pChildren));
+      auto* sub = (const SQueryPlan*)nodesListGetNode(plan->pChildren, 0);
+      bool sort = false;
+      int64_t limit = -1;
+      SNode* level;
+      FOREACH(level, sub->pSubplans) {
+        SNode* fragment;
+        FOREACH(fragment, ((SNodeListNode*)level)->pNodeList) {
+          inspectSubquerySortLimit(((SSubplan*)fragment)->pNode, &sort, &limit);
+        }
+      }
+      EXPECT_EQ(e.sort, sort);
+      EXPECT_EQ(e.limit, limit);
+    });
+  }
+}
+
+TEST_F(PlanSubqeuryTest, preprocessExistsRetainsRequiredAggregates) {
+  useDb("root", "test");
+  for (const auto& example : std::vector<std::pair<std::string, bool>>{
+           {"select distinct c1 from t1", false},
+           {"select distinct c1 + 1 from t1", true},
+           {"select distinct c1 from t1 limit 1 offset 1", true},
+           {"select count(*) from t1", true}}) {
+    SCOPED_TRACE(example.first);
+    runFullPlan("select exists (" + example.first + ") from t1", [&](const SQueryPlan* plan) {
+      ASSERT_EQ(1, LIST_LENGTH(plan->pChildren));
+      auto* sub = (const SQueryPlan*)nodesListGetNode(plan->pChildren, 0);
+      EXPECT_EQ(example.second, findPhysiNodeInPlan(sub, QUERY_NODE_PHYSICAL_PLAN_HASH_AGG) != nullptr);
+    });
+  }
+}
+
+TEST_F(PlanSubqeuryTest, preprocessSetMembershipAggregation) {
+  useDb("root", "test");
+  for (const auto& example : std::vector<std::pair<std::string, bool>>{
+           {"c1 in (select distinct c1 from t1)", false},
+           {"c1 in (select distinct c1 from st1)", true},
+           {"c1 = all (select distinct c1 from st1)", false},
+           {"c1 not in (select c1 from t1 group by c1)", false},
+           {"c1 = all (select distinct c1 from t1)", false},
+           {"c1 != any (select c1 from t1 union select c1 from t1)", false},
+           {"exists (select c1 from t1 union select c1 from t1)", false},
+           {"c1 in (select c1 from t1 union select c1 from t1 limit 2 offset 1)", true},
+           {"c1 in (select distinct c1 from t1 limit 2)", true},
+           {"c1 in (select c1 from t1 group by c1 having count(*) > 1)", true},
+           {"c4 in (select distinct c4 from t1)", true}}) {
+    SCOPED_TRACE(example.first);
+    runFullPlan("select " + example.first + " from t1", [&](const SQueryPlan* plan) {
+      ASSERT_EQ(1, LIST_LENGTH(plan->pChildren));
+      auto* child = (const SQueryPlan*)nodesListGetNode(plan->pChildren, 0);
+      EXPECT_EQ(example.second, findPhysiNodeInPlan(child, QUERY_NODE_PHYSICAL_PLAN_HASH_AGG) != nullptr);
+    });
+  }
+}
+
+TEST_F(PlanSubqeuryTest, preprocessFederatedSubqueryLimits) {
+#ifndef TD_ENTERPRISE
+  GTEST_SKIP() << "External tables require the enterprise SQL parser";
+#else
+  useDb("root", "test");
+  struct FederatedQueryGuard {
+    bool previous = tsFederatedQueryEnable;
+    ~FederatedQueryGuard() { tsFederatedQueryEnable = previous; }
+  } guard;
+  tsFederatedQueryEnable = true;
+  g_mockCatalogService->createExtSource("limit_remote", EXT_SOURCE_MYSQL, "127.0.0.1", 1, "user", "db");
+  g_mockCatalogService->createExtTable("limit_remote", "db", "", "metrics", {
+      {"ts", TSDB_DATA_TYPE_TIMESTAMP, true, false, false, "timestamp"},
+      {"v", TSDB_DATA_TYPE_INT, false, true, false, "int"}});
+  for (const std::string& suffix : {std::string(), std::string(" LIMIT 5"), std::string(" ORDER BY v DESC")}) {
+    std::string sql = "SELECT EXISTS (SELECT v FROM limit_remote.db.metrics WHERE v > 220" + suffix + ") FROM t1";
+    SCOPED_TRACE(sql);
+    runFullPlan(sql, [](const SQueryPlan* plan) {
+      ASSERT_EQ(1, LIST_LENGTH(plan->pChildren));
+      auto* producer = (const SQueryPlan*)nodesListGetNode(plan->pChildren, 0);
+      auto* scan = (const SFederatedScanPhysiNode*)findPhysiNodeInPlan(producer, QUERY_NODE_PHYSICAL_PLAN_FEDERATED_SCAN);
+      ASSERT_NE(nullptr, scan);
+      char* sql = nullptr;
+      ASSERT_EQ(0, nodesRemotePlanToSQL((const SLogicNode*)scan->pRemotePlan, EXT_SOURCE_MYSQL, nullptr, &sql));
+      ASSERT_NE(nullptr, sql);
+      std::string statement(sql);
+      taosMemoryFree(sql);
+      EXPECT_NE(std::string::npos, statement.find(" LIMIT 1")) << statement;
+      EXPECT_EQ(std::string::npos, statement.find("ORDER BY")) << statement;
+    });
+  }
+  for (const char* setOp : {"UNION", "UNION ALL"}) {
+    std::string sql = std::string("SELECT EXISTS (SELECT v FROM limit_remote.db.metrics ") + setOp +
+                      " SELECT v FROM limit_remote.db.metrics ORDER BY v LIMIT 5) FROM t1";
+    SCOPED_TRACE(sql);
+    runFullPlan(sql, [](const SQueryPlan* plan) {
+      ASSERT_EQ(1, LIST_LENGTH(plan->pChildren));
+      auto* producer = (const SQueryPlan*)nodesListGetNode(plan->pChildren, 0);
+      auto* scan = (const SFederatedScanPhysiNode*)findPhysiNodeInPlan(producer, QUERY_NODE_PHYSICAL_PLAN_FEDERATED_SCAN);
+      ASSERT_NE(nullptr, scan);
+      char* sql = nullptr;
+      ASSERT_EQ(0, nodesRemotePlanToSQL((const SLogicNode*)scan->pRemotePlan, EXT_SOURCE_MYSQL, nullptr, &sql));
+      ASSERT_NE(nullptr, sql);
+      std::string statement(sql);
+      taosMemoryFree(sql);
+      EXPECT_NE(std::string::npos, statement.find("UNION ALL")) << statement;
+      EXPECT_NE(std::string::npos, statement.find(" LIMIT 1")) << statement;
+      EXPECT_EQ(std::string::npos, statement.find("ORDER BY")) << statement;
+    });
+  }
+  struct DialectCase {
+    const char* name;
+    EExtSourceType type;
+    const char* expected;
+  };
+  for (const auto& item : {DialectCase{"limit_pg", EXT_SOURCE_POSTGRESQL, " LIMIT 1"},
+                           DialectCase{"limit_oracle", EXT_SOURCE_ORACLE, " FETCH FIRST 1 ROWS ONLY"},
+                           DialectCase{"limit_sqlserver", EXT_SOURCE_SQLSERVER, "TOP (1)"}}) {
+    g_mockCatalogService->createExtSource(item.name, item.type, "127.0.0.1", 1, "user", "db", "public");
+    g_mockCatalogService->createExtTable(item.name, "", "", "metrics", {
+        {"ts", TSDB_DATA_TYPE_TIMESTAMP, true, false, false, "timestamp"},
+        {"v", TSDB_DATA_TYPE_INT, false, true, false, "int"}});
+    runFullPlan(std::string("select exists (select v from ") + item.name + ".metrics) from t1",
+                [&](const SQueryPlan* plan) {
+      ASSERT_EQ(1, LIST_LENGTH(plan->pChildren));
+      auto* producer = (const SQueryPlan*)nodesListGetNode(plan->pChildren, 0);
+      auto* scan = (const SFederatedScanPhysiNode*)findPhysiNodeInPlan(producer, QUERY_NODE_PHYSICAL_PLAN_FEDERATED_SCAN);
+      ASSERT_NE(nullptr, scan);
+      char* text = nullptr;
+      ASSERT_EQ(0, nodesRemotePlanToSQL((const SLogicNode*)scan->pRemotePlan, item.type, nullptr, &text));
+      ASSERT_NE(nullptr, text);
+      std::string statement(text);
+      taosMemoryFree(text);
+      EXPECT_NE(std::string::npos, statement.find(item.expected)) << statement;
+    });
+  }
+  g_mockCatalogService->createExtSource("limit_influx", EXT_SOURCE_INFLUXDB, "127.0.0.1", 1, "user", "db", "",
+                                        R"({"version":"1.8"})");
+  g_mockCatalogService->createExtTable("limit_influx", "", "", "metrics", {
+      {"ts", TSDB_DATA_TYPE_TIMESTAMP, true, false, false, "Timestamp"},
+      {"v", TSDB_DATA_TYPE_BIGINT, false, true, false, "Int64"},
+      {"region", TSDB_DATA_TYPE_NCHAR, false, true, true, "Utf8"}});
+  struct LimitCase {
+    const char* subquery;
+    EExtSourceType source;
+    const char* remoteLimit;
+    int64_t localLimit;
+  };
+  for (const auto& item : {
+           LimitCase{"select v from limit_sqlserver.metrics union select v from limit_sqlserver.metrics",
+                     EXT_SOURCE_SQLSERVER, "", 1},
+           LimitCase{"select v from limit_influx.metrics", EXT_SOURCE_INFLUXDB, "LIMIT 1", -1},
+           LimitCase{"select max(v) from limit_influx.metrics group by region", EXT_SOURCE_INFLUXDB, "", 1},
+           LimitCase{"select v from limit_remote.db.metrics order by v desc limit 5 offset 2",
+                     EXT_SOURCE_MYSQL, "OFFSET 2", -1}}) {
+    SCOPED_TRACE(item.subquery);
+    runFullPlan(std::string("select exists (") + item.subquery + ") from t1", [&](const SQueryPlan* plan) {
+      ASSERT_EQ(1, LIST_LENGTH(plan->pChildren));
+      auto* child = (const SQueryPlan*)nodesListGetNode(plan->pChildren, 0);
+      auto* scan = (const SFederatedScanPhysiNode*)findPhysiNodeInPlan(child, QUERY_NODE_PHYSICAL_PLAN_FEDERATED_SCAN);
+      ASSERT_NE(nullptr, scan);
+      char* text = nullptr;
+      ASSERT_EQ(0, nodesRemotePlanToSQL((const SLogicNode*)scan->pRemotePlan, item.source, nullptr, &text));
+      ASSERT_NE(nullptr, text);
+      std::string statement(text);
+      taosMemoryFree(text);
+      if (*item.remoteLimit) {
+        EXPECT_NE(std::string::npos, statement.find(item.remoteLimit)) << statement;
+      } else {
+        EXPECT_EQ(std::string::npos, statement.find("TOP (1)")) << statement;
+        EXPECT_EQ(std::string::npos, statement.find("LIMIT 1")) << statement;
+        bool sorted = false;
+        int64_t limit = -1;
+        SNode* level;
+        FOREACH(level, child->pSubplans) {
+          SNode* entry;
+          FOREACH(entry, ((const SNodeListNode*)level)->pNodeList) {
+            inspectSubquerySortLimit(((const SSubplan*)entry)->pNode, &sorted, &limit);
+          }
+        }
+        EXPECT_EQ(item.localLimit, limit);
+      }
+    });
+  }
+  struct OverlayGuard {
+    SExtCapSessionOverlay overlay = {};
+    ~OverlayGuard() { extCapSessionOverlayDestroy(&overlay); }
+  } session;
+  ASSERT_EQ(0, extCapSessionOverlayInit(&session.overlay));
+  SExtCapDemoteSpec demote = {};
+  demote.kind = EXT_DEMOTE_KIND_CLAUSE;
+  demote.detail.clauseKind = EXT_CLAUSE_LIMIT;
+  ASSERT_EQ(0, extCapOverlayDemote(&session.overlay, &demote));
+  runFullPlan("select exists (select v from limit_remote.db.metrics) from t1", [](const SQueryPlan* plan) {
+    auto* producer = (const SQueryPlan*)nodesListGetNode(plan->pChildren, 0);
+    auto* scan = (const SFederatedScanPhysiNode*)findPhysiNodeInPlan(producer, QUERY_NODE_PHYSICAL_PLAN_FEDERATED_SCAN);
+    ASSERT_NE(nullptr, scan);
+    ASSERT_NE(nullptr, scan->node.pLimit);
+    EXPECT_EQ(1, ((const SLimitNode*)scan->node.pLimit)->limit->datum.i);
+    ASSERT_NE(nullptr, scan->pRemotePlan);
+    EXPECT_EQ(nullptr, ((const SLogicNode*)scan->pRemotePlan)->pLimit);
+  }, &session.overlay);
+#endif
+}
+
+TEST_F(PlanSubqeuryTest, preprocessMarksOnlyTransparentExchangeConsumers) {
+  useDb("root", "test");
+  // Local reduction is only valid for an unmodified column slot; a computed
+  // expression such as c1 + 1 must not be marked.
+  for (const auto& entry : std::vector<std::pair<std::string, bool>>{
+           {"select c1 from st1", true},
+           // A computed slot on either side of the exchange prevents local reduction.
+           {"select c1 + 1 from st1", false}, {"select c1 + 1 from t1", false},
+           {"select c1 * 1.0 from st1", false},
+           {"select -c1 from st1", false},
+           {"select cast(c1 as bigint) from st1", false},
+           {"select sum(c1) from st1 group by c2", false},
+           {"select c1 from st1 order by ts limit 3 offset 1", false}}) {
+    SCOPED_TRACE(entry.first);
+    runFullPlan("select /*+ SPLIT_SCAN() */ count(*) from t1 where c1 in (" + entry.first + ")",
+                [&](const SQueryPlan* plan) {
+      ASSERT_EQ(1, LIST_LENGTH(plan->pChildren));
+      auto* producer = (const SQueryPlan*)nodesListGetNode(plan->pChildren, 0);
+      int localSources = 0;
+      int marked = 0;
+      SNode* level;
+      FOREACH(level, producer->pSubplans) {
+        SNode* fragment;
+        FOREACH(fragment, ((const SNodeListNode*)level)->pNodeList) {
+          auto* subplan = (const SSubplan*)fragment;
+          if (subplan->localBlockExchange) {
+            ++localSources;
+          }
+          if (subplan->localPreprocSubQType != E_SUB_QUERY_NOT_SET) {
+            EXPECT_TRUE(subplan->localBlockExchange);
+            EXPECT_EQ(producer->subQType, subplan->localPreprocSubQType);
+            ++marked;
+          }
+        }
+      }
+      ASSERT_GT(localSources, 0);
+      EXPECT_EQ(entry.second ? localSources : 0, marked);
+    });
+  }
+}
+
+TEST_F(PlanSubqeuryTest, preprocessPreservesLegacyColumnProducerSort) {
+  SPlanContext context = {};
+  SLogicSubplan subplan = {};
+  SSortLogicNode* sort = nullptr;
+  ASSERT_EQ(0, nodesMakeNode(QUERY_NODE_LOGIC_PLAN_SORT, (SNode**)&sort));
+  subplan.pNode = &sort->node;
+  SNode* scan = nullptr;
+  ASSERT_EQ(0, nodesMakeNode(QUERY_NODE_LOGIC_PLAN_SCAN, &scan));
+  ASSERT_EQ(0, nodesListMakeStrictAppend(&sort->node.pChildren, scan));
+  ((SLogicNode*)scan)->pParent = &sort->node;
+
+  EXPECT_EQ(0, planPreprocessSubqueryLogic(&context, &subplan, E_SUB_QUERY_COLUMN));
+  EXPECT_EQ(QUERY_NODE_LOGIC_PLAN_SORT, nodeType(subplan.pNode));
+  nodesDestroyNode((SNode*)subplan.pNode);
+}
+
+TEST_F(PlanSubqeuryTest, preprocessSkipsPushedDownStreamAndZeroLimit) {
+  SPlanContext context = {};
+  SProjectLogicNode root = {};
+  root.node.type = QUERY_NODE_LOGIC_PLAN_PROJECT;
+  SLogicSubplan subplan = {};
+  subplan.pNode = &root.node;
+  subplan.pushedDown = true;
+  EXPECT_EQ(0, planPreprocessSubqueryLogic(&context, &subplan, E_SUB_QUERY_ROWNUM));
+  EXPECT_EQ(nullptr, root.node.pLimit);
+  subplan.pushedDown = false;
+  context.streamCxt.isCalc = true;
+  EXPECT_EQ(0, planPreprocessSubqueryLogic(&context, &subplan, E_SUB_QUERY_ROWNUM));
+  EXPECT_EQ(nullptr, root.node.pLimit);
+  context.streamCxt.isCalc = false;
+  SValueNode zero = {};
+  SLimitNode limit = {};
+  limit.type = QUERY_NODE_LIMIT;
+  limit.limit = &zero;
+  root.node.pLimit = (SNode*)&limit;
+  EXPECT_EQ(0, planPreprocessSubqueryLogic(&context, &subplan, E_SUB_QUERY_ROWNUM));
+  EXPECT_EQ(0, zero.datum.i);
 }

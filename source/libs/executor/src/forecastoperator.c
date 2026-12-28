@@ -418,7 +418,7 @@ static int32_t forecastAggregateBlocks(SForecastSupp* pSupp, SSDataBlock* pResBl
   code = forecastAnalysis(pSupp, pResBlock, pId);
   QUERY_CHECK_CODE(code, lino, _end);
 
-  uInfo("%s block:%d, forecast finalize", pId, pSupp->numOfBlocks);
+  uDebug("%s block:%d, forecast finalize", pId, pSupp->numOfBlocks);
 
 _end:
   pSupp->numOfBlocks = 0;
@@ -1280,6 +1280,8 @@ int32_t createForecastOperatorInfo(SOperatorInfo* downstream, SPhysiNode* pPhyNo
                                          NULL, optrDefaultGetNextExtFn, NULL);
 
   setOperatorResetStateFn(pOperator, resetForecastOperState);
+  // forecastNext always returns pInfo->pRes.
+  optrRegisterResField(pOperator, &pInfo->pRes);
 
   code = blockDataEnsureCapacity(pInfo->pRes, pOperator->resultInfo.capacity);
   QUERY_CHECK_CODE(code, lino, _error);

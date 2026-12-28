@@ -100,7 +100,10 @@ static int32_t buildRetrieveTableRsp(SSDataBlock* pBlock, int32_t numOfCols, SRe
   if (NULL == pBlock || NULL == pRsp) {
     return TSDB_CODE_INVALID_PARA;
   }
-  size_t dataEncodeBufSize = blockGetEncodeSize(pBlock);
+  int32_t dataEncodeBufSize = blockGetEncodeSize(pBlock);
+  if (dataEncodeBufSize < 0) {
+    return terrno;
+  }
   size_t rspSize = sizeof(SRetrieveTableRsp) + dataEncodeBufSize + PAYLOAD_PREFIX_LEN;
   *pRsp = taosMemoryCalloc(1, rspSize);
   if (NULL == *pRsp) {
@@ -1413,6 +1416,14 @@ static int32_t appendTableOptions(char* buf, int32_t bufSize, int32_t* len, SDbC
 
   if (TSDB_SUPER_TABLE == pCfg->tableType) {
     APPEND_OPTION(" SECURE_DELETE %d", pCfg->secureDelete);
+    // super table level RECORD_RECV_TIME is always emitted: 0 off, 1 on
+    if (!pCfg->virtualStb) {
+      APPEND_OPTION(" RECORD_RECV_TIME %d", (int32_t)pCfg->recordRecvTime);
+    }
+  } else if (TSDB_NORMAL_TABLE == pCfg->tableType && pCfg->recordRecvTime == RECV_TIME_ON) {
+    // the vnode does not store the table level value of a normal table, it only reports whether the hidden column
+    // exists (RECV_TIME_ON), so emit the option only when it is on to keep the output replayable
+    APPEND_OPTION(" RECORD_RECV_TIME 1");
   }
 #undef APPEND_OPTION
   return TSDB_CODE_SUCCESS;
@@ -2453,6 +2464,18 @@ static void extCapOperatorToText(EOperatorType opType, char* buf, int32_t bufLen
     case OP_TYPE_BIT_OR:
       name = "BIT_OR";
       break;
+    case OP_TYPE_BIT_XOR:
+      name = "BIT_XOR";
+      break;
+    case OP_TYPE_BIT_LSHIFT:
+      name = "BIT_LSHIFT";
+      break;
+    case OP_TYPE_BIT_RSHIFT:
+      name = "BIT_RSHIFT";
+      break;
+    case OP_TYPE_BIT_NOT:
+      name = "BIT_NOT";
+      break;
     case OP_TYPE_GREATER_THAN:
       name = "GREATER_THAN";
       break;
@@ -2783,9 +2806,52 @@ static int32_t execShowCreateStream(SShowCreateStreamStmt* pStmt, SRetrieveTable
   return code;
 }
 
+static int32_t execDescribeStream(const SDescribeStreamStmt* pStmt, SRetrieveTableRsp** pRsp) {
+  int32_t      lino = 0;
+  SSDataBlock* pBlock = NULL;
+  int32_t      code = createDataBlock(&pBlock);
+  if (code != TSDB_CODE_SUCCESS) return code;
+  for (int32_t i = 0; i < DESCRIBE_STREAM_RESULT_COLS; ++i) {
+    const SSchema*  schema = &describeStreamResultSchema[i];
+    SColumnInfoData col = createColumnInfoData(schema->type, schema->bytes, schema->colId);
+    TAOS_CHECK_EXIT(blockDataAppendColInfo(pBlock, &col));
+  }
+  int32_t rows = LIST_LENGTH(pStmt->pResultCols);
+  if (rows > 0) {
+    TAOS_CHECK_EXIT(blockDataEnsureCapacity(pBlock, rows));
+  }
+  SNode* pNode = NULL;
+  FOREACH(pNode, pStmt->pResultCols) {
+    const SColumnDefNode* pCol = (const SColumnDefNode*)pNode;
+    const SDataType*      type = &pCol->dataType;
+    bool                  timestamp = type->type == TSDB_DATA_TYPE_TIMESTAMP;
+    bool                  decimal = IS_DECIMAL_TYPE(type->type);
+    const char*           typeName = decimal ? "DECIMAL" : tDataTypes[type->type].name;
+    SSchema               schema = {.type = type->type, .bytes = type->bytes};
+    int32_t               length = getSchemaBytes(&schema);
+    int32_t               precision = timestamp ? 3 * (1 + type->precision) : type->precision;
+    int32_t               scale = type->scale;
+    int32_t               row = pBlock->info.rows;
+    TAOS_CHECK_EXIT(setResultStrCol(pBlock, 0, row, pCol->colName, TSDB_COL_NAME_LEN - 1));
+    TAOS_CHECK_EXIT(setResultStrCol(pBlock, 1, row, typeName, DESCRIBE_RESULT_TYPE_LEN - VARSTR_HEADER_SIZE));
+    TAOS_CHECK_EXIT(setResultColVal(pBlock, 2, row, (const char*)&length, false));
+    TAOS_CHECK_EXIT(setResultColVal(pBlock, 3, row, (const char*)&precision, !timestamp && !decimal));
+    TAOS_CHECK_EXIT(setResultColVal(pBlock, 4, row, (const char*)&scale, !decimal));
+    TAOS_CHECK_EXIT(setResultColVal(pBlock, 5, row, (const char*)&timestamp, false));
+    ++pBlock->info.rows;
+  }
+  code = buildRetrieveTableRsp(pBlock, DESCRIBE_STREAM_RESULT_COLS, pRsp);
+_exit:
+  if (code != TSDB_CODE_SUCCESS) qError("%s failed at line %d: %s", __func__, lino, tstrerror(code));
+  blockDataDestroy(pBlock);
+  return code;
+}
+
 int32_t qExecCommand(int64_t* pConnId, bool sysInfoUser, uint8_t showVarPrivMask, SNode* pStmt,
                      SRetrieveTableRsp** pRsp, int8_t biMode, void* charsetCxt) {
   switch (nodeType(pStmt)) {
+    case QUERY_NODE_DESCRIBE_STREAM_STMT:
+      return execDescribeStream((const SDescribeStreamStmt*)pStmt, pRsp);
     case QUERY_NODE_DESCRIBE_STMT:
       return execDescribe(sysInfoUser, pStmt, pRsp, biMode);
     case QUERY_NODE_DESCRIBE_EXT_SOURCE_STMT:

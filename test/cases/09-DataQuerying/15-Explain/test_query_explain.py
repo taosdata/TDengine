@@ -323,7 +323,7 @@ class TestExplain:
 
         # TD-20582
         tdSql.query("explain analyze verbose true select count(*) from ac_stb where T1=1")
-        tdSql.checkRows(22)
+        tdSql.checkRows(26)
 
         # TD-20581
         tdSql.execute("insert into ntb0 select * from ntb0")

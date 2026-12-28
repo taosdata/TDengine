@@ -20,14 +20,24 @@ import logging
 import subprocess
 import sys
 import uuid
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from lib.conf import Configure
 from lib.log import AppLogger
 from lib.tsfm.mgmt.foundation_models_db import get_dao
-from lib.tsfm.mgmt.response_event import DOWNLOAD_FAMILY, TaskStatus
+from lib.tsfm.mgmt.response_event import DOWNLOAD_FAMILY, TaskStatus, parse_resource_timestamp, read_resource_task_states
 
 _DEFAULT_MODEL_START_TIMEOUT = 300
+
+# CLI resource task statuses that indicate in-flight operations
+CLI_INFLIGHT_STATUSES = frozenset({"downloading", "verifying", "importing"})
+
+# Exit codes returned by the lifecycle worker CLI to signal distinct outcomes.
+# 75 (EX_TEMPFAIL) means another operation holds the lock; the caller should
+# retry.  3 means a permanent conflict (live worker, unsafe target, etc.).
+CLI_EXIT_TEMPFAIL = 75
+CLI_EXIT_CONFLICT = 3
 
 
 def make_task_id(operation: str, model_name: str) -> str:
@@ -405,3 +415,72 @@ def get_active_download_op(model_name):
         ):
             return op
     return None
+
+
+def cli_inflight_downloads():
+    """Return the resources the CLI is still applying, according to its task files.
+
+    `async_operations` is written by this API, so a restart turns a running
+    download into `interrupted` while the detached `resource apply` child keeps
+    writing the model directory (see fail_stale_running_operations). The task file
+    that child maintains is the only record that survives that, and it is the same
+    source the phase view reads.
+
+    One scan per request is enough: the delete and stop guards are on mutually
+    exclusive routes, and the runtime guard replaces the model guard rather than
+    adding to it.
+
+    Returns:
+        list[str]: Names of resources with a live, in-flight task file (sorted).
+    """
+    stale_after = timedelta(seconds=resource_task_stale_seconds())
+    inflight = set()
+    for state in read_resource_task_states():
+        if state.get("status") not in CLI_INFLIGHT_STATUSES:
+            continue
+        updated_at = parse_resource_timestamp(state.get("updated_at"))
+        if updated_at is None or datetime.now(timezone.utc) - updated_at > stale_after:
+            continue
+        name = state.get("name")
+        if name:
+            inflight.add(str(name))
+    return sorted(inflight)
+
+
+def cli_task_file_resources():
+    """Return resources whose task file reports an in-flight status, ignoring staleness.
+
+    Unlike cli_inflight_downloads, this does not filter on updated_at. It is used
+    as a conservative guard: if the file exists with an in-flight status we cannot
+    prove the process has finished, even if the timestamp is missing or unparseable.
+    """
+    present = set()
+    for state in read_resource_task_states():
+        if state.get("status") not in CLI_INFLIGHT_STATUSES:
+            continue
+        name = state.get("name")
+        if name:
+            present.add(str(name))
+    return sorted(present)
+
+
+def cli_reason(*streams):
+    """Return the CLI's own one-line explanation of a refusal, as text.
+
+    Takes the child's captured streams in preference order (stderr first, then
+    stdout) in either form the two invocation styles produce: ``str`` from
+    ``subprocess.run(text=True)`` and ``bytes`` from ``Popen.communicate()``.
+    Decoding happens here, once, because the value is stored in the operation's
+    JSON ``data`` -- bytes would not survive json.dumps.
+
+    Returns:
+        str: The last non-empty line, or "" when the child said nothing.
+    """
+    for stream in streams:
+        if not stream:
+            continue
+        text = stream.decode("utf-8", errors="replace") if isinstance(stream, bytes) else stream
+        text = text.strip()
+        if text:
+            return text.splitlines()[-1].strip()
+    return ""

@@ -52,8 +52,15 @@ static void vmFreeVnodeObj(SVnodeObj **ppVnode) {
   ppVnode[0] = NULL;
 }
 
-static int32_t vmRegisterCreatingState(SVnodeMgmt *pMgmt, int32_t vgId, int32_t diskId) {
+bool vmIsPrimaryDiskIdValid(int32_t diskPrimary, int32_t numOfDisks) {
+  return diskPrimary >= 0 && diskPrimary < numOfDisks;
+}
+
+int32_t vmReserveVnodeCreation(SVnodeMgmt *pMgmt, int32_t vgId, int32_t diskId, bool replaceFailed) {
   int32_t    code = 0;
+  int32_t    r = 0;
+  SVnodeObj *pRunning = NULL;
+  SVnodeObj *pExisting = NULL;
   SVnodeObj *pCreatingVnode = taosMemoryCalloc(1, sizeof(SVnodeObj));
   if (pCreatingVnode == NULL) {
     dError("failed to alloc vnode since %s", terrstr());
@@ -70,6 +77,37 @@ static int32_t vmRegisterCreatingState(SVnodeMgmt *pMgmt, int32_t vgId, int32_t 
     return code;
   }
 
+  // Keep the first reservation for a vgId. The request that owns it is the
+  // only one allowed to clear the creating state after the vnode is closed.
+  // runningHash must be checked under the same lock. Otherwise a request can
+  // observe an empty runningHash, wait for another request to finish, and then
+  // reserve the same vgId after that vnode has become live.
+  r = taosHashGetDup(pMgmt->runngingHash, &vgId, sizeof(int32_t), (void *)&pRunning);
+  if (pRunning != NULL && (!replaceFailed || !pRunning->failed)) {
+    dInfo("vgId:%d, vnode is already running, failed:%d, replace failed:%d", vgId, pRunning->failed, replaceFailed);
+    code = TSDB_CODE_VND_ALREADY_EXIST;
+    taosMemoryFree(pCreatingVnode);
+    goto _unlock;
+  }
+  if (r != 0 && r != TSDB_CODE_NOT_FOUND) {
+    code = r;
+    taosMemoryFree(pCreatingVnode);
+    goto _unlock;
+  }
+
+  r = taosHashGetDup(pMgmt->creatingHash, &vgId, sizeof(int32_t), (void *)&pExisting);
+  if (pExisting != NULL) {
+    dInfo("vgId:%d, vnode creation is already in progress on disk:%d", vgId, pExisting->diskPrimary);
+    code = TSDB_CODE_VND_ALREADY_EXIST;
+    taosMemoryFree(pCreatingVnode);
+    goto _unlock;
+  }
+  if (r != 0 && r != TSDB_CODE_NOT_FOUND) {
+    code = r;
+    taosMemoryFree(pCreatingVnode);
+    goto _unlock;
+  }
+
   dTrace("vgId:%d, put vnode into creating hash, pCreatingVnode:%p", vgId, pCreatingVnode);
   code = taosHashPut(pMgmt->creatingHash, &vgId, sizeof(int32_t), &pCreatingVnode, sizeof(SVnodeObj *));
   if (code != 0) {
@@ -77,7 +115,8 @@ static int32_t vmRegisterCreatingState(SVnodeMgmt *pMgmt, int32_t vgId, int32_t 
     taosMemoryFree(pCreatingVnode);
   }
 
-  int32_t r = taosThreadRwlockUnlock(&pMgmt->hashLock);
+_unlock:
+  r = taosThreadRwlockUnlock(&pMgmt->hashLock);
   if (r != 0) {
     dError("vgId:%d, failed to unlock since %s", vgId, tstrerror(r));
   }
@@ -111,12 +150,13 @@ _OVER:
   }
 }
 
-int32_t vmAllocPrimaryDisk(SVnodeMgmt *pMgmt, int32_t vgId) {
+int32_t vmAllocAndReservePrimaryDisk(SVnodeMgmt *pMgmt, int32_t vgId, bool replaceFailed) {
   int32_t code = 0;
+  bool    reserved = false;
   STfs   *pTfs = pMgmt->pTfs;
   int32_t diskId = 0;
   if (!pTfs) {
-    return diskId;
+    return vmReserveVnodeCreation(pMgmt, vgId, diskId, replaceFailed);
   }
 
   // search fs
@@ -129,11 +169,13 @@ int32_t vmAllocPrimaryDisk(SVnodeMgmt *pMgmt, int32_t vgId) {
 
   diskId = tfsSearch(pTfs, 0, fname);
   if (diskId >= 0) {
-    return diskId;
+    code = vmReserveVnodeCreation(pMgmt, vgId, diskId, replaceFailed);
+    return code == 0 ? diskId : code;
   }
   diskId = tfsSearch(pTfs, 0, fnameTmp);
   if (diskId >= 0) {
-    return diskId;
+    code = vmReserveVnodeCreation(pMgmt, vgId, diskId, replaceFailed);
+    return code == 0 ? diskId : code;
   }
 
   // alloc
@@ -155,13 +197,18 @@ int32_t vmAllocPrimaryDisk(SVnodeMgmt *pMgmt, int32_t vgId) {
     return code;
   }
 
+  int32_t ndisk = tfsGetDisksAtLevel(pTfs, 0);
   for (int32_t v = 0; v < numOfVnodes; v++) {
     SVnodeObj *pVnode = ppVnodes[v];
+    if (!vmIsPrimaryDiskIdValid(pVnode->diskPrimary, ndisk)) {
+      dWarn("vgId:%d, skip vnode with invalid primary disk id:%d while allocating disk", pVnode->vgId,
+            pVnode->diskPrimary);
+      continue;
+    }
     disks[pVnode->diskPrimary] += 1;
   }
 
   int32_t minVal = INT_MAX;
-  int32_t ndisk = tfsGetDisksAtLevel(pTfs, 0);
   diskId = 0;
   for (int32_t id = 0; id < ndisk; id++) {
     if (minVal > disks[id]) {
@@ -169,7 +216,7 @@ int32_t vmAllocPrimaryDisk(SVnodeMgmt *pMgmt, int32_t vgId) {
       diskId = id;
     }
   }
-  code = vmRegisterCreatingState(pMgmt, vgId, diskId);
+  code = vmReserveVnodeCreation(pMgmt, vgId, diskId, replaceFailed);
   if (code != 0) {
     int32_t r = taosThreadMutexUnlock(&pMgmt->mutex);
     if (r != 0) {
@@ -177,6 +224,7 @@ int32_t vmAllocPrimaryDisk(SVnodeMgmt *pMgmt, int32_t vgId) {
     }
     goto _OVER;
   }
+  reserved = true;
 
   code = taosThreadMutexUnlock(&pMgmt->mutex);
   if (code != 0) {
@@ -194,6 +242,9 @@ _OVER:
   }
 
   if (code != 0) {
+    if (reserved) {
+      vmCleanPrimaryDisk(pMgmt, vgId);
+    }
     dError("vgId:%d, failed to alloc disk since %s", vgId, tstrerror(code));
     return code;
   } else {
@@ -235,7 +286,7 @@ void vmReleaseVnode(SVnodeMgmt *pMgmt, SVnodeObj *pVnode) {
 
 static int32_t vmRegisterRunningState(SVnodeMgmt *pMgmt, SVnodeObj *pVnode) {
   SVnodeObj *pOld = NULL;
-  dInfo("vgId:%d, put vnode into running hash", pVnode->vgId);
+  dDebug("vgId:%d, put vnode into running hash", pVnode->vgId);
 
   int32_t r = taosHashGetDup(pMgmt->runngingHash, &pVnode->vgId, sizeof(int32_t), (void *)&pOld);
   if (r != 0) {
@@ -250,7 +301,7 @@ static int32_t vmRegisterRunningState(SVnodeMgmt *pMgmt, SVnodeObj *pVnode) {
 }
 
 static void vmUnRegisterRunningState(SVnodeMgmt *pMgmt, int32_t vgId) {
-  dInfo("vgId:%d, remove from hash", vgId);
+  dDebug("vgId:%d, remove from hash", vgId);
   int32_t r = taosHashRemove(pMgmt->runngingHash, &vgId, sizeof(int32_t));
   if (r != 0) {
     dError("vgId:%d, failed to remove vnode since %s", vgId, tstrerror(r));
@@ -259,7 +310,7 @@ static void vmUnRegisterRunningState(SVnodeMgmt *pMgmt, int32_t vgId) {
 
 static int32_t vmRegisterClosedState(SVnodeMgmt *pMgmt, SVnodeObj *pVnode) {
   int32_t    code = 0;
-  dInfo("vgId:%d, put into closed hash", pVnode->vgId);
+  dDebug("vgId:%d, put into closed hash", pVnode->vgId);
   SVnodeObj *pClosedVnode = taosMemoryCalloc(1, sizeof(SVnodeObj));
   if (pClosedVnode == NULL) {
     dError("failed to alloc vnode since %s", terrstr());
@@ -282,7 +333,7 @@ static int32_t vmRegisterClosedState(SVnodeMgmt *pMgmt, SVnodeObj *pVnode) {
   if (pOld) {
     vmFreeVnodeObj(&pOld);
   }
-  dInfo("vgId:%d, put vnode to closedHash", pVnode->vgId);
+  dDebug("vgId:%d, put vnode to closedHash", pVnode->vgId);
   r = taosHashPut(pMgmt->closedHash, &pVnode->vgId, sizeof(int32_t), &pClosedVnode, sizeof(SVnodeObj *));
   if (r != 0) {
     dError("vgId:%d, failed to put vnode to closedHash", pVnode->vgId);
@@ -293,14 +344,14 @@ static int32_t vmRegisterClosedState(SVnodeMgmt *pMgmt, SVnodeObj *pVnode) {
 
 static void vmUnRegisterClosedState(SVnodeMgmt *pMgmt, SVnodeObj *pVnode) {
   SVnodeObj *pOld = NULL;
-  dInfo("vgId:%d, remove from closed hash", pVnode->vgId);
+  dDebug("vgId:%d, remove from closed hash", pVnode->vgId);
   int32_t r = taosHashGetDup(pMgmt->closedHash, &pVnode->vgId, sizeof(int32_t), (void *)&pOld);
   if (r != 0) {
     dError("vgId:%d, failed to get vnode from closedHash", pVnode->vgId);
   }
   if (pOld != NULL) {
     vmFreeVnodeObj(&pOld);
-    dInfo("vgId:%d, remove from closedHash", pVnode->vgId);
+    dDebug("vgId:%d, remove from closedHash", pVnode->vgId);
     r = taosHashRemove(pMgmt->closedHash, &pVnode->vgId, sizeof(int32_t));
     if (r != 0) {
       if (r == TSDB_CODE_NOT_FOUND) {
@@ -477,7 +528,7 @@ void vmCloseVnode(SVnodeMgmt *pMgmt, SVnodeObj *pVnode, bool commitAndRemoveWal,
   if (pVnode->failed) {
     goto _closed;
   }
-  dInfo("vgId:%d, pre close", pVnode->vgId);
+  dDebug("vgId:%d, pre close", pVnode->vgId);
   vnodePreClose(pVnode->pImpl);
 
   dInfo("vgId:%d, wait for vnode ref become 0", pVnode->vgId);
@@ -513,9 +564,9 @@ void vmCloseVnode(SVnodeMgmt *pMgmt, SVnodeObj *pVnode, bool commitAndRemoveWal,
   dInfo("vgId:%d, wait for vnode stream reader queue:%p is empty", pVnode->vgId, pVnode->pStreamReaderQ);
   while (!taosQueueEmpty(pVnode->pStreamReaderQ)) taosMsleep(10);
 
-  dInfo("vgId:%d, all vnode queues are empty", pVnode->vgId);
+  dDebug("vgId:%d, all vnode queues are empty", pVnode->vgId);
 
-  dInfo("vgId:%d, post close", pVnode->vgId);
+  dDebug("vgId:%d, post close", pVnode->vgId);
   vnodePostClose(pVnode->pImpl);
 
   vmFreeQueue(pMgmt, pVnode);
@@ -563,18 +614,30 @@ _closed:
   vmFreeVnodeObj(&pVnode);
 }
 
-void vmCloseFailedVnode(SVnodeMgmt *pMgmt, int32_t vgId) {
-  int32_t r = 0;
-  r = taosThreadRwlockWrlock(&pMgmt->hashLock);
-  if (r != 0) {
-    dError("vgId:%d, failed to lock since %s", vgId, tstrerror(r));
+void vmCloseFailedVnode(SVnodeMgmt *pMgmt, int32_t vgId, SVnode *pImpl) {
+  SVnodeObj *pVnode = NULL;
+  int32_t    code = 0;
+  int32_t    r = 0;
+  code = taosThreadRwlockWrlock(&pMgmt->hashLock);
+  if (code != 0) {
+    dError("vgId:%d, failed to lock since %s", vgId, tstrerror(code));
   }
-  if (r == 0) {
-    vmUnRegisterRunningState(pMgmt, vgId);
-  }
-  r = taosThreadRwlockUnlock(&pMgmt->hashLock);
-  if (r != 0) {
-    dError("vgId:%d, failed to unlock since %s", vgId, tstrerror(r));
+  if (code == 0) {
+    r = taosHashGetDup(pMgmt->runngingHash, &vgId, sizeof(int32_t), (void *)&pVnode);
+    if (pVnode != NULL && pVnode->pImpl == pImpl) {
+      vmUnRegisterRunningState(pMgmt, vgId);
+    } else {
+      if (r != 0 && r != TSDB_CODE_NOT_FOUND) {
+        dWarn("vgId:%d, failed to find the failed running vnode since %s", vgId, tstrerror(r));
+      } else {
+        dWarn("vgId:%d, skip unregistering failed vnode because the running entry is no longer owned by this request",
+              vgId);
+      }
+    }
+    r = taosThreadRwlockUnlock(&pMgmt->hashLock);
+    if (r != 0) {
+      dError("vgId:%d, failed to unlock since %s", vgId, tstrerror(r));
+    }
   }
 }
 

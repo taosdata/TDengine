@@ -514,8 +514,6 @@ static int32_t mndProcessCreateEncryptAlgrReq(SRpcMsg *pReq) {
 
   TAOS_CHECK_GOTO(mndCheckEncryptAlgrPrivilege(pMnode, pReq), &lino, _OVER);
 
-  // TAOS_CHECK_GOTO(grantCheck(TSDB_GRANT_USER), &lino, _OVER);
-
   SEncryptAlgrObj *exist = mndAcquireEncryptAlgrByAId(pMnode, createReq.algorithmId);
   if (exist != NULL) {
     mndReleaseEncryptAlgr(pMnode, exist);
@@ -565,9 +563,13 @@ static int32_t mndProcessCreateEncryptAlgrReq(SRpcMsg *pReq) {
     double  duration = (double)(tse - tss);
     duration = duration / 1000;
     auditRecord(pReq, pMnode->clusterId, "createEncryptAlgr", "", createReq.algorithmId, createReq.sql,
-                strlen(createReq.sql), duration, 0);
+                createReq.sqlLen, duration, 0);
   }
 
+  // The prepared transaction no longer needs the local handle, and sql is a length-prefixed buffer without a
+  // terminator that has to be released on the success path too.
+  mndTransDrop(pTrans);
+  tFreeSCreateEncryptAlgrReq(&createReq);
   return code;
 _OVER:
   if (code < 0 && code != TSDB_CODE_ACTION_IN_PROGRESS) {

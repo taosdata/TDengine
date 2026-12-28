@@ -3097,7 +3097,7 @@ class TDCom:
     # disagree, and the line it matches is not part of any expected result --
     # a grep of the test tree finds the token only in this file.
     _RESULT_NOISE_REWRITES = (
-        ("[ \t\r\v\f]*\\([0-9]+\\.[0-9]+s\\)", " "),
+        ("[ \t\r\v\f]*\\(-?[0-9]+\\.[0-9]+s\\)", " "),
         (r"cost=[0-9]+\.[0-9]+\.\.[0-9]+\.[0-9]+", ""),
         (r"cost=[0-9]+\.[0-9]+\([0-9]+\.[0-9]+\)\.\.[0-9]+\.[0-9]+\([0-9]+\.[0-9]+\)", ""),
         (r"file_load_elapsed=[0-9]+\.[0-9]+\([0-9]+\.[0-9]+\)", ""),
@@ -3767,37 +3767,91 @@ class TDCom:
             for line in result.splitlines(keepends=True)
         )
 
+    @staticmethod
+    def sort_result_rows_by_block(text):
+        """Sort the data rows of every table result block.
+
+        DISTINCT, GROUP BY and UNION do not promise a row order, and the
+        parallel plan returns the same rows in an order that depends on how
+        the exchange blocks arrive. Sorting each block keeps the comparison
+        focused on the row set instead of that arrival order.
+        """
+        lines = text.splitlines(keepends=True)
+        out = []
+        i = 0
+        while i < len(lines):
+            line = lines[i]
+            out.append(line)
+            stripped = line.strip()
+            if stripped and set(stripped) == {"="}:
+                rows = []
+                j = i + 1
+                while j < len(lines):
+                    nxt = lines[j]
+                    if nxt.strip() == "" or nxt.lstrip().startswith("taos>"):
+                        break
+                    rows.append(nxt)
+                    j += 1
+                out.extend(sorted(rows))
+                i = j
+                continue
+            i += 1
+        return "".join(out)
+
     def compare_testcase_result(
         self, inputfile, expected_file, test_case, float_tolerance=0.0,
-        result_transform=None,
+        result_transform=None, sort_rows=False,
     ):
         test_reulst_file = self.generate_query_result(inputfile, test_case)
+        expected_label = expected_file
         if result_transform is not None:
             with open(test_reulst_file, "r", encoding="utf-8", newline="") as result:
                 transformed = result_transform(result.read())
             with open(test_reulst_file, "w", encoding="utf-8", newline="") as result:
                 result.write(transformed)
 
-        if self.compare_result_files(
-            expected_file, test_reulst_file, float_tolerance=float_tolerance
-        ):
-            tdLog.info("Test passed: Result files are identical.")
-            # Removed through the os module rather than "rm -f": cmd.exe has no
-            # rm, so the shell form failed on every Windows case (printing an
-            # error and leaving both files behind).
-            for path in (test_reulst_file,
-                         os.path.splitext(test_reulst_file)[0] + ".diff"):
+        sorted_expected = None
+        try:
+            if sort_rows:
+                with open(test_reulst_file, "r", encoding="utf-8", newline="") as result:
+                    normalized = self.sort_result_rows_by_block(result.read())
+                with open(test_reulst_file, "w", encoding="utf-8", newline="") as result:
+                    result.write(normalized)
+                with open(expected_file, "r", encoding="utf-8", newline="") as expected:
+                    normalized_expected = self.sort_result_rows_by_block(expected.read())
+                with tempfile.NamedTemporaryFile(
+                    mode="w", delete=False, encoding="utf-8", newline=""
+                ) as expected_sorted:
+                    expected_sorted.write(normalized_expected)
+                sorted_expected = expected_sorted.name
+                expected_file = sorted_expected
+
+            if self.compare_result_files(
+                expected_file, test_reulst_file, float_tolerance=float_tolerance
+            ):
+                tdLog.info("Test passed: Result files are identical.")
+                # Removed through the os module rather than "rm -f": cmd.exe has no
+                # rm, so the shell form failed on every Windows case (printing an
+                # error and leaving both files behind).
+                for path in (test_reulst_file,
+                             os.path.splitext(test_reulst_file)[0] + ".diff"):
+                    try:
+                        os.remove(path)
+                    except OSError:
+                        pass
+            else:
+                caller = inspect.getframeinfo(inspect.stack()[1][0])
+                tdLog.exit(
+                    f"{caller.lineno}(line:{caller.lineno}) failed: sqlfile is {inputfile}, expect_file:{expected_label}  != reult_file:{test_reulst_file} "
+                )
+
+                tdLog.exit("Test failed: Result files are different.")
+        finally:
+            if sorted_expected is not None:
                 try:
-                    os.remove(path)
+                    os.remove(sorted_expected)
                 except OSError:
                     pass
-        else:
-            caller = inspect.getframeinfo(inspect.stack()[1][0])
-            tdLog.exit(
-                f"{caller.lineno}(line:{caller.lineno}) failed: sqlfile is {inputfile}, expect_file:{expected_file}  != reult_file:{test_reulst_file} "
-            )
-
-            tdLog.exit("Test failed: Result files are different.")
 
     def get_subtable(self, tbname_pre):
         tdSql.query(f"show tables")

@@ -78,6 +78,7 @@ static void snapSendFreeVnodeInfo(SSnapSendVnodeInfo *pInfo) {
   if (pInfo) {
     taosMemoryFree(pInfo->pFileSetInfos);
     pInfo->pFileSetInfos = NULL;
+    pInfo->fileSetCount = 0;
   }
 }
 
@@ -263,20 +264,118 @@ void mndSnapSendPullup(SMnode *pMnode) {
 }
 
 /* ====================================================================
- * Retrieve: ins_snap_send_vnodes
+ * Retrieve: ins_snap_send_vnodes / ins_snap_send_filesets
  * ==================================================================== */
-int32_t mndRetrieveSnapSendVnodes(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBlock, int32_t rows) {
-  int32_t numOfRows = 0;
-  int32_t code = 0;
+
+/* Query-owned deep-copy snapshot. A raw taosHashIterate pointer cannot be
+ * kept across pages: a progress response upserts the entry (freeing the old
+ * pFileSetInfos) and stale cleanup removes entries between two page
+ * requests. Copying under the mutex once per SHOW keeps every page stable
+ * and independent of later hash mutations. */
+typedef struct {
+  SSnapSendVnodeInfo *pNodes;
+  int32_t             count;
+  int32_t             nodeIdx;
+  int32_t             fileSetIdx;
+} SSnapSendShowSnap;
+
+static void snapSendFreeShowSnap(void *param) {
+  SSnapSendShowSnap *pSnap = (SSnapSendShowSnap *)param;
+  if (pSnap == NULL) return;
+  for (int32_t i = 0; i < pSnap->count; ++i) {
+    taosMemoryFree(pSnap->pNodes[i].pFileSetInfos);
+  }
+  taosMemoryFree(pSnap->pNodes);
+  taosMemoryFree(pSnap);
+}
+
+static int32_t snapSendCaptureVnodeInfo(const SSnapSendVnodeInfo *pSrc, SSnapSendVnodeInfo *pDst) {
+  *pDst = *pSrc;
+  pDst->pFileSetInfos = NULL;
+  if (pDst->fileSetCount <= 0) {
+    pDst->fileSetCount = 0;
+    return TSDB_CODE_SUCCESS;
+  }
+  if (pSrc->pFileSetInfos == NULL) {
+    // Defensive: never let a row dereference a NULL fileset array.
+    pDst->fileSetCount = 0;
+    return TSDB_CODE_SUCCESS;
+  }
+  size_t bytes = (size_t)pDst->fileSetCount * sizeof(SSnapSendFileSetInfo);
+  pDst->pFileSetInfos = taosMemoryMalloc(bytes);
+  if (pDst->pFileSetInfos == NULL) {
+    pDst->fileSetCount = 0;
+    return terrno != TSDB_CODE_SUCCESS ? terrno : TSDB_CODE_OUT_OF_MEMORY;
+  }
+  (void)memcpy(pDst->pFileSetInfos, pSrc->pFileSetInfos, bytes);
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t snapSendEnsureShowSnap(SShowObj *pShow, SSnapSendShowSnap **ppSnap) {
+  if (pShow->pShowCache != NULL) {
+    *ppSnap = (SSnapSendShowSnap *)pShow->pShowCache;
+    return TSDB_CODE_SUCCESS;
+  }
+
+  int32_t            code = TSDB_CODE_SUCCESS;
+  SSnapSendShowSnap *pSnap = taosMemoryCalloc(1, sizeof(*pSnap));
+  if (pSnap == NULL) {
+    return terrno != TSDB_CODE_SUCCESS ? terrno : TSDB_CODE_OUT_OF_MEMORY;
+  }
 
   (void)taosThreadMutexLock(&gSnapSendMgmt.mutex);
+  int32_t count = (gSnapSendMgmt.pHash != NULL) ? taosHashGetSize(gSnapSendMgmt.pHash) : 0;
+  if (count > 0) {
+    pSnap->pNodes = taosMemoryCalloc((size_t)count, sizeof(SSnapSendVnodeInfo));
+    if (pSnap->pNodes == NULL) {
+      code = terrno != TSDB_CODE_SUCCESS ? terrno : TSDB_CODE_OUT_OF_MEMORY;
+    }
+  }
+  if (code == TSDB_CODE_SUCCESS && pSnap->pNodes != NULL) {
+    void *pIter = taosHashIterate(gSnapSendMgmt.pHash, NULL);
+    while (pIter != NULL && pSnap->count < count) {
+      const SSnapSendVnodeInfo *pSrc = (const SSnapSendVnodeInfo *)pIter;
+      code = snapSendCaptureVnodeInfo(pSrc, &pSnap->pNodes[pSnap->count]);
+      if (code != TSDB_CODE_SUCCESS) {
+        taosHashCancelIterate(gSnapSendMgmt.pHash, pIter);
+        pIter = NULL;
+        break;
+      }
+      pSnap->count++;
+      pIter = taosHashIterate(gSnapSendMgmt.pHash, pIter);
+    }
+  }
+  (void)taosThreadMutexUnlock(&gSnapSendMgmt.mutex);
 
-  void *pIter = taosHashIterate(gSnapSendMgmt.pHash, NULL);
-  while (pIter != NULL && numOfRows < rows) {
-    SSnapSendVnodeInfo *pInfo = (SSnapSendVnodeInfo *)pIter;
-    SColumnInfoData    *pColInfo;
-    int32_t             cols = 0;
-    char                elapsedBuf[32];
+  if (code != TSDB_CODE_SUCCESS) {
+    snapSendFreeShowSnap(pSnap);
+    return code;
+  }
+  pShow->pShowCache = pSnap;
+  pShow->freeShowCache = snapSendFreeShowSnap;
+  *ppSnap = pSnap;
+  return TSDB_CODE_SUCCESS;
+}
+
+int32_t mndRetrieveSnapSendVnodes(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBlock, int32_t rows) {
+  int32_t            numOfRows = 0;
+  int32_t            code = 0;
+  SSnapSendShowSnap *pSnap = NULL;
+
+  code = snapSendEnsureShowSnap(pShow, &pSnap);
+  if (code != 0) {
+    mError("snap-send-progress: failed to build show snapshot, code:%s", tstrerror(code));
+    return code;
+  }
+
+  // Non-NULL while the snapshot still has rows to emit (checked by mndShow).
+  pShow->pIter = pSnap;
+
+  while (numOfRows < rows && pSnap->nodeIdx < pSnap->count) {
+    const SSnapSendVnodeInfo *pInfo = &pSnap->pNodes[pSnap->nodeIdx];
+    SColumnInfoData          *pColInfo;
+    int32_t                   cols = 0;
+    char                      elapsedBuf[32];
 
     pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
     if (colDataSetVal(pColInfo, numOfRows, (const char *)&pInfo->vgId, false) != 0) {
@@ -313,69 +412,84 @@ int32_t mndRetrieveSnapSendVnodes(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *p
     }
 
     numOfRows++;
-    pIter = taosHashIterate(gSnapSendMgmt.pHash, pIter);
+    pSnap->nodeIdx++;
   }
 
-  (void)taosThreadMutexUnlock(&gSnapSendMgmt.mutex);
+  if (pSnap->nodeIdx >= pSnap->count) {
+    pShow->pIter = NULL;
+  }
 
   pShow->numOfRows += numOfRows;
-  if (code != 0) mError("snap-send-progress: retrieve vnodes failed, code:%s", tstrerror(code));
+  if (code != 0) {
+    mError("snap-send-progress: retrieve vnodes failed, code:%s", tstrerror(code));
+    pShow->pIter = NULL;
+    return code;
+  }
   return numOfRows;
 }
 
-/* ====================================================================
- * Retrieve: ins_snap_send_filesets
- * ==================================================================== */
 int32_t mndRetrieveSnapSendFilesets(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBlock, int32_t rows) {
-  int32_t numOfRows = 0;
-  int32_t code = 0;
+  int32_t            numOfRows = 0;
+  int32_t            code = 0;
+  SSnapSendShowSnap *pSnap = NULL;
 
-  (void)taosThreadMutexLock(&gSnapSendMgmt.mutex);
+  code = snapSendEnsureShowSnap(pShow, &pSnap);
+  if (code != 0) {
+    mError("snap-send-progress: failed to build show snapshot, code:%s", tstrerror(code));
+    return code;
+  }
 
-  void *pIter = taosHashIterate(gSnapSendMgmt.pHash, NULL);
-  while (pIter != NULL && numOfRows < rows) {
-    SSnapSendVnodeInfo *pInfo = (SSnapSendVnodeInfo *)pIter;
+  pShow->pIter = pSnap;
 
-    for (int32_t fi = 0; fi < pInfo->fileSetCount && numOfRows < rows; fi++) {
-      SSnapSendFileSetInfo *pFs = &pInfo->pFileSetInfos[fi];
-      SColumnInfoData      *pColInfo;
-      int32_t               cols = 0;
-      char                  elapsedBuf[32];
+  while (numOfRows < rows && pSnap->nodeIdx < pSnap->count) {
+    const SSnapSendVnodeInfo *pInfo = &pSnap->pNodes[pSnap->nodeIdx];
+    if (pSnap->fileSetIdx >= pInfo->fileSetCount) {
+      pSnap->nodeIdx++;
+      pSnap->fileSetIdx = 0;
+      continue;
+    }
+
+    while (pSnap->fileSetIdx < pInfo->fileSetCount && numOfRows < rows) {
+      int32_t                      fi = pSnap->fileSetIdx;
+      const SSnapSendFileSetInfo  *pFs = &pInfo->pFileSetInfos[fi];
+      SColumnInfoData             *pColInfo;
+      int32_t                      cols = 0;
+      char                         elapsedBuf[32];
 
       pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
       if (colDataSetVal(pColInfo, numOfRows, (const char *)&pInfo->vgId, false) != 0) {
-        code = TSDB_CODE_OUT_OF_MEMORY; goto _done;
+        code = TSDB_CODE_OUT_OF_MEMORY; break;
       }
 
       pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
       if (colDataSetVal(pColInfo, numOfRows, (const char *)&pFs->fid, false) != 0) {
-        code = TSDB_CODE_OUT_OF_MEMORY; goto _done;
+        code = TSDB_CODE_OUT_OF_MEMORY; break;
       }
 
       pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
       if (colDataSetVal(pColInfo, numOfRows, (const char *)&pFs->fileCount, false) != 0) {
         code = TSDB_CODE_OUT_OF_MEMORY;
-        goto _done;
+        break;
       }
 
       pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
       if (colDataSetVal(pColInfo, numOfRows, (const char *)&pFs->finishedFileCount, false) != 0) {
-        code = TSDB_CODE_OUT_OF_MEMORY; goto _done;
+        code = TSDB_CODE_OUT_OF_MEMORY; break;
       }
 
       pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
       if (colDataSetVal(pColInfo, numOfRows, (const char *)&pFs->totalSize, false) != 0) {
-        code = TSDB_CODE_OUT_OF_MEMORY; goto _done;
+        code = TSDB_CODE_OUT_OF_MEMORY; break;
       }
 
       pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
       if (colDataSetVal(pColInfo, numOfRows, (const char *)&pFs->readSize, false) != 0) {
-        code = TSDB_CODE_OUT_OF_MEMORY; goto _done;
+        code = TSDB_CODE_OUT_OF_MEMORY; break;
       }
 
       pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
       if (colDataSetVal(pColInfo, numOfRows, (const char *)&pFs->startTime, false) != 0) {
-        code = TSDB_CODE_OUT_OF_MEMORY; goto _done;
+        code = TSDB_CODE_OUT_OF_MEMORY; break;
       }
 
       // elapsed
@@ -384,17 +498,17 @@ int32_t mndRetrieveSnapSendFilesets(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock 
       STR_TO_VARSTR(varElapsed, elapsedBuf);
       pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
       if (colDataSetVal(pColInfo, numOfRows, varElapsed, false) != 0) {
-        code = TSDB_CODE_OUT_OF_MEMORY; goto _done;
+        code = TSDB_CODE_OUT_OF_MEMORY; break;
       }
 
       pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
       if (colDataSetVal(pColInfo, numOfRows, (const char *)&pFs->sver, false) != 0) {
-        code = TSDB_CODE_OUT_OF_MEMORY; goto _done;
+        code = TSDB_CODE_OUT_OF_MEMORY; break;
       }
 
       pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
       if (colDataSetVal(pColInfo, numOfRows, (const char *)&pFs->ever, false) != 0) {
-        code = TSDB_CODE_OUT_OF_MEMORY; goto _done;
+        code = TSDB_CODE_OUT_OF_MEMORY; break;
       }
 
       // transfer_type: "raw" or "row"
@@ -403,19 +517,32 @@ int32_t mndRetrieveSnapSendFilesets(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock 
       STR_TO_VARSTR(varType, typeStr);
       pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
       if (colDataSetVal(pColInfo, numOfRows, varType, false) != 0) {
-        code = TSDB_CODE_OUT_OF_MEMORY; goto _done;
+        code = TSDB_CODE_OUT_OF_MEMORY; break;
       }
 
       numOfRows++;
+      pSnap->fileSetIdx++;
     }
 
-    pIter = taosHashIterate(gSnapSendMgmt.pHash, pIter);
+    if (code != 0) break;
+    if (pSnap->fileSetIdx >= pInfo->fileSetCount) {
+      pSnap->nodeIdx++;
+      pSnap->fileSetIdx = 0;
+    } else {
+      break;  // page full in the middle of this node's filesets
+    }
   }
 
-_done:
-  (void)taosThreadMutexUnlock(&gSnapSendMgmt.mutex);
+  if (pSnap->nodeIdx >= pSnap->count) {
+    pShow->pIter = NULL;
+  }
+
   pShow->numOfRows += numOfRows;
-  if (code != 0) mError("snap-send-progress: retrieve filesets failed, code:%s", tstrerror(code));
+  if (code != 0) {
+    mError("snap-send-progress: retrieve filesets failed, code:%s", tstrerror(code));
+    pShow->pIter = NULL;
+    return code;
+  }
   return numOfRows;
 }
 

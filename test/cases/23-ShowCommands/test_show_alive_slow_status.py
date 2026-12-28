@@ -24,7 +24,9 @@ class TestShowAliveSlowStatus:
     # syncState" window becomes seconds instead of milliseconds. This lives in a separate
     # file because updatecfgDict is read per test class (conftest.py reads
     # request.cls.updatecfgDict), so it cannot be scoped to a single test method.
-    updatecfgDict = {"statusInterval": "5"}
+    # mDebugFlag=135 turns on verbose mnode logging (mnode is where show cluster alive
+    # and the status-report handling live) to aid debugging of this test.
+    updatecfgDict = {"statusInterval": "5", "mDebugFlag": "135"}
 
     def setup_class(cls):
         tdLog.debug(f"start to execute {__file__}")
@@ -102,7 +104,15 @@ class TestShowAliveSlowStatus:
                         value = result[0][0]
                         samples.append(value)
                         if value != 1:
-                            bad.append(value)
+                            # Record the wall-clock time of the sample (with milliseconds)
+                            # next to the value, so the window in which show cluster alive
+                            # was not 1 can be read off the log.
+                            now = time.time()
+                            sample_time = (
+                                time.strftime("%H:%M:%S", time.localtime(now))
+                                + f".{int(now * 1000) % 1000:03d}"
+                            )
+                            bad.append((sample_time, value))
                 except Exception as e:
                     # A failing query is not the signal we are after; keep polling.
                     errors.append(str(e))
@@ -137,9 +147,11 @@ class TestShowAliveSlowStatus:
                 straggler = True
                 tdLog.warning("observer thread did not stop within 10s")
 
+            # Print each non-1 sample as "time -> value" so the exact moments are visible.
+            bad_desc = [f"{t} -> {v}" for t, v in bad[:20]]
             tdLog.info(
                 f"observer took {len(samples)} samples, {len(errors)} failed, "
-                f"{len(bad)} not equal to 1: {bad[:20]}"
+                f"{len(bad)} not equal to 1: {bad_desc}"
             )
 
             # An observer that mostly failed proves nothing either way; say so rather
@@ -151,7 +163,7 @@ class TestShowAliveSlowStatus:
                 )
             elif len(bad) > 0:
                 failure = (
-                    f"another client saw show cluster alive = {bad[0]} while database "
+                    f"another client saw show cluster alive = {bad[0][1]} while database "
                     f"{dbname} was being created with statusInterval=5 "
                     f"({len(bad)} of {len(samples)} samples)"
                 )

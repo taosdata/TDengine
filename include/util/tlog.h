@@ -86,6 +86,7 @@ extern int32_t tqClientDebugFlag;
 int32_t        taosInitLogOutput(const char **ppLogName);
 int32_t        taosInitLog(const char *logName, int32_t maxFiles, bool tsc);
 void           taosCloseLog();
+void           taosFlushLog();
 void           taosResetLog();
 void           taosDumpData(uint8_t *msg, int32_t len);
 void           taosSetNoNewFile();

@@ -76,11 +76,6 @@
 #define EXT_BATCH_SQL_BUF_LEN   (4096 * 4)
 #define EXT_META_BLOCK_INITIAL_ROWS 64U
 
-/* Length limits for the tagset key string used as pTagsetIndex key
- * ("col1=val1|col2=val2|...").  EXT_TAGSET_KEY_MAX is the escaped storage size and
- * EXT_TAGSET_KEY_RAW_MAX the unescaped budget; both live in streamReaderExt.h because the
- * persistent SUidIndexEntry copies share them. */
-
 /* Bound the re-enumeration skip after an Influx SERIES condition matched no tag
  * combinations (see SStreamExtReaderInfo.influxEmptyEnumTsMs). */
 #define EXT_INFLUX_EMPTY_ENUM_RECHECK_MS 60000
@@ -1084,7 +1079,10 @@ static int32_t extNormalizeTimestampBlockPrecision(int8_t fallbackPrecision, SSD
           continue;
         }
         int64_t *pTs = (int64_t *)colDataGetNumData(pCol, r);
-        *pTs = convertTimePrecision(*pTs, srcPrecision, targetPrecision);
+        int32_t code = convertTimePrecisionChecked(*pTs, srcPrecision, targetPrecision, pTs);
+        if (code != TSDB_CODE_SUCCESS) {
+          return code;
+        }
       }
       stDebug("ext: normalized timestamp column phase:%s col:%d rows:%" PRId64
               " precision:%d->%d",
@@ -1349,11 +1347,13 @@ static int32_t extOpenReaderConnector(const SStreamTask *pTask, const SStreamExt
   extBuildSourceCfg(pExtSpec, plainPwd, &cfg);
   memset(plainPwd, 0, sizeof(plainPwd));
 
-  code = extConnectorOpen(&cfg, ppConn);
+  SExtConnectorError connErr = {0};
+  code = extConnectorOpenEx(&cfg, ppConn, &connErr);
   memset(cfg.password, 0, sizeof(cfg.password));
   if (code != TSDB_CODE_SUCCESS) {
-    ST_TASK_ELOG("ext: extConnectorOpen failed code:%d source=%s host=%s port=%d",
-                 code, pExtSpec->sourceName, pExtSpec->host, (int)pExtSpec->port);
+    ST_TASK_ELOG("ext: extConnectorOpen failed code:%d source=%s host=%s port=%d remoteMessage=%s",
+                 code, pExtSpec->sourceName, pExtSpec->host, (int)pExtSpec->port,
+                 connErr.remoteMessage[0] != '\0' ? connErr.remoteMessage : "(none)");
     return code;
   }
 
@@ -1932,22 +1932,6 @@ static int32_t extEnsureGroupUidArray(SStreamExtReaderInfo *pInfo, uint64_t grou
   return TSDB_CODE_SUCCESS;
 }
 
-static int32_t extPublishTagsetUid(SStreamExtReaderInfo *pInfo, uint64_t uid,
-                                   const char *tagsetKey, int32_t tagsetKeyLen) {
-  const SStreamTask *pTask = pInfo->pTask;
-  if (tagsetKey == NULL || tagsetKeyLen <= 0) {
-    return TSDB_CODE_SUCCESS;
-  }
-
-  int32_t code = tSimpleHashPut(pInfo->pTagsetIndex, tagsetKey, tagsetKeyLen, &uid, sizeof(uid));
-  if (code != TSDB_CODE_SUCCESS) {
-    ST_TASK_ELOG("ext: initTableList pTagsetIndex put failed uid=%" PRIu64, uid);
-  }
-  return code;
-}
-
-/* Insert one uid entry into all three hashes atomically.
- * uid == groupId for now (no separate groupId derivation needed). */
 static int32_t extTableListInsertEntry(SStreamExtReaderInfo *pInfo,
                                        uint64_t uid, uint64_t groupId,
                                        const char *tagsetKey, int32_t tagsetKeyLen,
@@ -1969,18 +1953,25 @@ static int32_t extTableListInsertEntry(SStreamExtReaderInfo *pInfo,
     goto _exit;
   }
 
-  code = extPublishTagsetUid(pInfo, uid, tagsetKey, tagsetKeyLen);
-  if (code != TSDB_CODE_SUCCESS) {
-    goto _exit;
-  }
-  tagsetInserted = (tagsetKey != NULL && tagsetKeyLen > 0);
-
-  SUidIndexEntry entry = {.groupId = groupId, .partitionValues = pPartitionValues};
+  SUidIndexEntry entry = {.groupId = groupId,
+                          .partitionValues = pPartitionValues};
   if (tagsetKey != NULL && tagsetKeyLen > 0) {
-    tstrncpy(entry.tagsetKey, tagsetKey,
-             TMIN((int32_t)sizeof(entry.tagsetKey), tagsetKeyLen + 1));
+    // Include the terminator only in the index key, never in the UID hash.
+    void *stored = NULL;
+    code = tSimpleHashGetOrPut(pInfo->pTagsetIndex, tagsetKey, tagsetKeyLen + 1,
+                               &uid, sizeof(uid), &stored, &tagsetInserted);
+    if (code != TSDB_CODE_SUCCESS) {
+      ST_TASK_ELOG("ext: index tagset failed uid=%" PRIu64, uid);
+      goto _exit;
+    }
+    if (*(uint64_t *)stored != uid) {
+      code = TSDB_CODE_INTERNAL_ERROR;
+      goto _exit;
+    }
+    entry.tagsetKey = tSimpleHashGetKey(stored, NULL);
   }
-  code = tSimpleHashPut(pInfo->pUidIndex, &uid, sizeof(uid), &entry, sizeof(entry));
+  code = tSimpleHashPut(pInfo->pUidIndex, &uid, sizeof(uid), &entry,
+                        sizeof(entry));
   if (code != TSDB_CODE_SUCCESS) {
     ST_TASK_ELOG("ext: initTableList pUidIndex put failed uid=%" PRIu64 " code:%d", uid, code);
     goto _exit;
@@ -1993,7 +1984,8 @@ static int32_t extTableListInsertEntry(SStreamExtReaderInfo *pInfo,
 _exit:
   if (code != TSDB_CODE_SUCCESS) {
     if (tagsetInserted) {
-      int32_t rollbackCode = tSimpleHashRemove(pInfo->pTagsetIndex, tagsetKey, tagsetKeyLen);
+      int32_t rollbackCode = tSimpleHashRemove(pInfo->pTagsetIndex, tagsetKey,
+                                               tagsetKeyLen + 1);
       if (rollbackCode != TSDB_CODE_SUCCESS) {
         ST_TASK_ELOG("ext: initTableList pTagsetIndex rollback failed uid=%" PRIu64 " code:%d",
                      uid, rollbackCode);
@@ -2777,10 +2769,12 @@ static int32_t extInflux18EnsureSchema(SStreamExtReaderInfo *pInfo, SExtConnecto
     return TSDB_CODE_SUCCESS;
   }
   SExtTableMeta *pMeta = NULL;
-  code = extConnectorGetTableSchema(pConn, pInfo->pInflux18Table, &pMeta);
+  SExtConnectorError schemaErr = {0};
+  code = extConnectorGetTableSchemaEx(pConn, pInfo->pInflux18Table, &pMeta, &schemaErr);
   if (code != TSDB_CODE_SUCCESS) {
-    ST_TASK_ELOG("ext: influx18 getTableSchema failed code:%d source:%s table:%s",
-                 code, pInfo->spec.sourceName, pInfo->spec.extTable);
+    ST_TASK_ELOG("ext: influx18 getTableSchema failed code:%d source:%s table:%s remoteMessage=%s",
+                 code, pInfo->spec.sourceName, pInfo->spec.extTable,
+                 schemaErr.remoteMessage[0] != '\0' ? schemaErr.remoteMessage : "(none)");
     return code;
   }
   pInfo->pInflux18Meta = pMeta;
@@ -4976,7 +4970,7 @@ static int32_t extResolveInfluxAccumSlot(SInfluxAccumCtx *pACtx, const char **co
     return keyLen;
   }
 
-  uint64_t *pUid = (uint64_t *)tSimpleHashGet(pInfo->pTagsetIndex, tagsetKey, keyLen);
+  uint64_t *pUid = tSimpleHashGet(pInfo->pTagsetIndex, tagsetKey, keyLen + 1);
   if (pUid == NULL) {
     return TSDB_CODE_SUCCESS;
   }
@@ -5046,8 +5040,12 @@ static int32_t influxAccumBlockCb(SSDataBlock *pBlk, void *pCtx) {
 
     int8_t sourcePrecision = extIsValidTimePrecision(pTsCol->info.precision)
                                  ? pTsCol->info.precision : TSDB_TIME_PRECISION_NANO;
-    int64_t ts = convertTimePrecision(*(int64_t *)colDataGetData(pTsCol, r),
-                                      sourcePrecision, pACtx->pInfo->spec.precision);
+    int64_t ts = 0;
+    code = convertTimePrecisionChecked(*(int64_t *)colDataGetData(pTsCol, r),
+                                       sourcePrecision, pACtx->pInfo->spec.precision, &ts);
+    if (code != TSDB_CODE_SUCCESS) {
+      goto _exit;
+    }
     if (ts < pACtx->pAgg[slot].skey) {
       pACtx->pAgg[slot].skey = ts;
     }
@@ -5375,7 +5373,7 @@ static int32_t extBuildInfluxFetchSql(SStreamExtReaderInfo *pInfo, const char *c
   SUidIndexEntry *pEntry = tSimpleHashGet(pInfo->pUidIndex, &uid, sizeof(uid));
   char tagWhere[EXT_TAG_WHERE_BUF_LEN] = {0};
 
-  if (pEntry != NULL && pEntry->tagsetKey[0] != '\0') {
+  if (pEntry != NULL && pEntry->tagsetKey != NULL) {
     int32_t tagCode = buildInfluxTagWhereClause(&pInfo->spec, pEntry->tagsetKey, tagWhere, sizeof(tagWhere));
     if (tagCode < 0) {
       ST_TASK_ELOG("ext: fetchDataForUid tag WHERE exceeds %d bytes uid=%" PRIu64,
@@ -5712,7 +5710,7 @@ static int32_t influxDataDemuxBlockCb(SSDataBlock *pBlk, void *pCtxArg) {
 
     int32_t keyLen = buildTagsetKey(tagsetKey, sizeof(tagsetKey), colNames, colVals, nt);
     if (keyLen < 0) continue;
-    int64_t *pUid = (int64_t *)tSimpleHashGet(pInfo->pTagsetIndex, tagsetKey, keyLen);
+    int64_t *pUid = tSimpleHashGet(pInfo->pTagsetIndex, tagsetKey, keyLen + 1);
     if (pUid == NULL) continue; /* row's tagset not in this stream's partition set */
 
     pCtx->code = influxDemuxAppendRow(pCtx, pBlk, r, *pUid);
@@ -5798,7 +5796,7 @@ static int32_t extBuildInfluxFetchBatchSql(SStreamExtReaderInfo *pInfo, const ch
     SUidIndexEntry *pEntry = tSimpleHashGet(pInfo->pUidIndex, &uid, sizeof(uid));
     char            tagWhere[EXT_TAG_WHERE_BUF_LEN] = {0};
 
-    if (pEntry != NULL && pEntry->tagsetKey[0] != '\0') {
+    if (pEntry != NULL && pEntry->tagsetKey != NULL) {
       int32_t twLen = buildInfluxTagWhereClause(&pInfo->spec, pEntry->tagsetKey, tagWhere, sizeof(tagWhere));
       if (twLen < 0) {
         ST_TASK_ELOG("ext: influx data batch tag WHERE exceeds %d bytes uid=%" PRIu64,
@@ -6920,7 +6918,7 @@ static int32_t handleGroupColValuePull(SStreamExtReaderInfo *pInfo,
   }
 
   SUidIndexEntry *pEntry = (SUidIndexEntry *)tSimpleHashGet(pInfo->pUidIndex, &ctx.uid, sizeof(ctx.uid));
-  bool hadTagsetKey = (pEntry != NULL && pEntry->tagsetKey[0] != '\0');
+  bool hadTagsetKey = (pEntry != NULL && pEntry->tagsetKey != NULL);
   if (!hadTagsetKey) {
     /* MySQL/PG (no tag concept) or no tag columns: nothing to report from
      * the tagsetKey path; still fall through to the tbname branch below. */
@@ -7026,27 +7024,17 @@ static int32_t extCalcParamsRange(STimeRangeNode *node, const SStreamRuntimeFunc
 
     STimeWindow cur   = {0};
     bool        valid = false;
-    int32_t     code  = streamCalcCurrWinTimeRange(node, &tmp, &cur, &valid, first == last ? 3 : 1);
+    int32_t code = streamCalcReaderWinTimeRange(node, &tmp, &cur, &valid,
+                                                first == last ? 3 : 1);
     if (code != TSDB_CODE_SUCCESS) return code;
     win.skey   = cur.skey;
     if (first != last) {
       tmp.curIdx = last;
-      code = streamCalcCurrWinTimeRange(node, &tmp, &cur, &valid, 2);
+      code = streamCalcReaderWinTimeRange(node, &tmp, &cur, &valid, 2);
       if (code != TSDB_CODE_SUCCESS) return code;
     }
-    /* streamCalcCurrWinTimeRange returns a half-open end; INT64_MAX = unbounded. */
+    if (!valid) return TSDB_CODE_STREAM_INTERNAL_ERROR;
     win.ekey = cur.ekey;
-    if (win.ekey != INT64_MAX) {
-      if (win.ekey == INT64_MIN) {
-        /* The evaluated end bound collapsed to the sentinel: the window is
-         * invalid.  Fail loudly instead of silently fetching an empty range,
-         * mirroring vnodeCalculateNodeGroupReadRange's !currentValid ||
-         * current.ekey == INT64_MIN check. */
-        stError("ext: extCalcParamsRange evaluated end bound is INT64_MIN, invalid window");
-        return TSDB_CODE_STREAM_INTERNAL_ERROR;
-      }
-      win.ekey--;
-    }
   }
 
   *pEmpty = win.skey > win.ekey;

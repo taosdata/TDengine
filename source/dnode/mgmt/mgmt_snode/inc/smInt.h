@@ -26,6 +26,8 @@
 extern "C" {
 #endif
 
+#define SNODE_HISTORY_RUNNER_QUEUES 16
+
 typedef struct SSnodeMgmt {
   SDnodeData         *pData;
   SSnode             *pSnode;
@@ -33,6 +35,10 @@ typedef struct SSnodeMgmt {
   const char         *path;
   const char         *name;
   SSingleWorker       runnerWorker;
+  STaosQueue         *historyRunnerQueues[SNODE_HISTORY_RUNNER_QUEUES];
+  SSingleWorker       reloadWorker;
+  SSingleWorker       reloadStatusWorker;
+  SSingleWorker       checkpointWorker;
   SDispatchWorkerPool triggerWorkerPool;
 } SSnodeMgmt;
 
@@ -60,6 +66,8 @@ void    smStopWorker(SSnodeMgmt *pMgmt);
 void    smFreeRpcQitem(void *pItem);
 int32_t smPutMsgToQueue(SSnodeMgmt *pMgmt, EQueueType qtype, SRpcMsg *pMsg);
 int32_t smPutMsgToRunnerQueue(SSnodeMgmt *pMgmt, SRpcMsg *pMsg);
+int32_t smPutMsgToReloadQueue(SSnodeMgmt *pMgmt, SRpcMsg *pMsg);
+int32_t smPutMsgToCheckpointQueue(SSnodeMgmt *pMgmt, SRpcMsg *pMsg);
 int32_t smPutMsgToTriggerQueue(SSnodeMgmt *pMgmt, SRpcMsg *pMsg);
 
 #ifdef __cplusplus

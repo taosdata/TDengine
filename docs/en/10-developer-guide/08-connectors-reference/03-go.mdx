@@ -31,6 +31,7 @@ Supports Go 1.14 and above.
 
 | driver-go Version | Major Changes                                                                                   | TDengine Version   |
 |-------------------|-------------------------------------------------------------------------------------------------|--------------------|
+| v3.9.0            | REST connections support configuring the idle connection timeout (`idleConnTimeout`); fix unreleased TMQ consumer raw buffer; return typed TDengine errors on non-200 REST responses; support 16 MB single BLOB values. | -                  |
 | v3.8.2            | WebSocket connections support taosAdapter high availability. | - |
 | v3.8.1            | WebSocket connections support `skipVerify` to skip TLS certificate verification.                | -                  |
 | v3.8.0 | Introduce `ws/unified` as the unified WebSocket interface; support multi-endpoint DSN, auto reconnect, and failover; `ws/stmt` and `ws/schemaless` are marked as deprecated since this version. | -                  |

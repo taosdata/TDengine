@@ -17,9 +17,10 @@ package log
 
 import (
 	"bytes"
+	"errors"
 	"net/http"
 	"net/http/httptest"
-	"strings"
+	"reflect"
 	"testing"
 
 	"github.com/gin-gonic/gin"
@@ -51,6 +52,14 @@ func TestGinLog_StatusNot200_TriggersErrorPath(t *testing.T) {
 }
 
 func TestGinLog_Status200_TriggersDebugPath(t *testing.T) {
+	var output bytes.Buffer
+	originalOutput, originalLevel := logger.Out, logger.GetLevel()
+	logger.SetOutput(&output)
+	logger.SetLevel(logrus.DebugLevel)
+	t.Cleanup(func() {
+		logger.SetOutput(originalOutput)
+		logger.SetLevel(originalLevel)
+	})
 	gin.SetMode(gin.TestMode)
 	r := gin.New()
 
@@ -59,7 +68,7 @@ func TestGinLog_Status200_TriggersDebugPath(t *testing.T) {
 		c.Status(http.StatusOK)
 	})
 
-	req := httptest.NewRequest(http.MethodGet, "/ok", nil)
+	req := httptest.NewRequest(http.MethodGet, "/ok?token=request-test-token&db=audit", nil)
 	req.Header.Set("X-QID", "456")
 	w := httptest.NewRecorder()
 
@@ -68,40 +77,84 @@ func TestGinLog_Status200_TriggersDebugPath(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Fatalf("status=%d, want=%d", w.Code, http.StatusOK)
 	}
+	assert.Contains(t, output.String(), "uri:/ok")
+	assert.NotContains(t, output.String(), "token=")
+	assert.NotContains(t, output.String(), "request-test-token")
+	assert.NotContains(t, output.String(), "db=audit")
 }
 
-func Test_recoverLogWrite_LogsErrorAndReturnsLen(t *testing.T) {
-	var buf bytes.Buffer
-	lg := logrus.New()
-	lg.SetOutput(&buf)
-	lg.SetLevel(logrus.ErrorLevel)
+type credentialPanic struct{ error }
 
-	r := &recoverLog{logger: lg}
-	msg := "panic: something went wrong"
-	n, err := r.Write([]byte(msg))
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if n != len(msg) {
-		t.Fatalf("n=%d, want=%d", n, len(msg))
-	}
+func (credentialPanic) RuntimeError() {}
 
-	out := buf.String()
-	if !strings.Contains(out, msg) {
-		t.Fatalf("logged output missing message; got: %q", out)
-	}
-}
-
-func TestGinRecoverLog_HandlesPanicWithWriter(t *testing.T) {
+func TestGinRecoverLog_RedactsRequestCredentials(t *testing.T) {
+	var output bytes.Buffer
+	original := logger.Out
+	logger.SetOutput(&output)
+	t.Cleanup(func() { logger.SetOutput(original) })
 	gin.SetMode(gin.TestMode)
-	r := gin.New()
-	r.Use(GinRecoverLog())
+	for _, test := range []struct {
+		name      string
+		trigger   func()
+		panicType string
+		reason    string
+	}{
+		{
+			name:      "string",
+			trigger:   func() { panic("panic-test-token") },
+			panicType: "string",
+		},
+		{
+			name:      "custom runtime error",
+			trigger:   func() { panic(credentialPanic{errors.New("error-test-token")}) },
+			panicType: "log.credentialPanic",
+		},
+		{
+			name: "nil pointer",
+			trigger: func() {
+				var address *int
+				_ = *address
+			},
+			panicType: "runtime.errorString",
+			reason:    "runtime error: invalid memory address or nil pointer dereference",
+		},
+		{
+			name: "type assertion with a dynamic type",
+			trigger: func() {
+				structType := reflect.StructOf([]reflect.StructField{{
+					Name: "Value",
+					Type: reflect.TypeFor[string](),
+					Tag:  `credential:"type-test-token"`,
+				}})
+				_ = reflect.Zero(structType).Interface().(string)
+			},
+			panicType: "*runtime.TypeAssertionError",
+			reason:    "interface conversion failed",
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			output.Reset()
+			router := gin.New()
+			router.Use(GinLog(), GinRecoverLog())
+			router.GET("/panic", func(c *gin.Context) { test.trigger() })
 
-	r.GET("/panic", func(c *gin.Context) { panic("boom") })
+			request := httptest.NewRequest(http.MethodGet, "/panic?token=request-test-token&db=audit", nil)
+			request.Header.Set("Authorization", "Bearer header-test-token")
+			response := httptest.NewRecorder()
+			router.ServeHTTP(response, request)
 
-	req := httptest.NewRequest(http.MethodGet, "/panic", nil)
-	w := httptest.NewRecorder()
-	r.ServeHTTP(w, req)
-
-	assert.Equal(t, http.StatusInternalServerError, w.Code)
+			logged := output.String()
+			assert.Equal(t, http.StatusInternalServerError, response.Code)
+			assert.Contains(t, logged, "panic handling GET /panic (type "+test.panicType+")")
+			assert.Contains(t, logged, "runtime/debug.Stack()")
+			if test.reason == "" {
+				assert.NotContains(t, logged, "panic_reason:")
+			} else {
+				assert.Contains(t, logged, "panic_reason:"+test.reason)
+			}
+			assert.NotContains(t, logged, "test-token")
+			assert.NotContains(t, logged, "token=")
+			assert.NotContains(t, logged, "db=audit")
+		})
+	}
 }

@@ -36,11 +36,6 @@
 #include "osInt.h"
 #include "taoserror.h"
 
-#ifdef WINDOWS
-// Declare timezone variable for Windows (not available in Windows CRT)
-long timezone = 0;
-#endif
-
 #if defined(WINDOWS) || defined(TD_ASTRA)
 
 #include <stdlib.h>
@@ -553,15 +548,12 @@ time_t taosMktime(struct tm *timep, timezone_t tz) {
   if (owned) tz = taosAcquireDefaultTimezone();
   if (tz == NULL) return (time_t)-1;
   errno = 0;
-  long offset = 0;
-  time_t result = taosTzMktime(taosTimezoneRules(tz), timep, &offset);
+  time_t result = taosTzMktime(taosTimezoneRules(tz), timep, NULL);
   int savedErrno = errno;
   if (owned) tzfree(tz);
   errno = savedErrno;
   if (result == (time_t)-1 && errno != 0) {
     terrno = TAOS_SYSTEM_ERROR(ERRNO);
-  } else {
-    timezone = -offset;
   }
   return result;
 #elif defined(TD_ASTRA)
@@ -599,7 +591,6 @@ time_t taosMktime(struct tm *timep, timezone_t tz) {
   if (r == (time_t)-1 && errno != TSDB_CODE_SUCCESS) {
     terrno = TAOS_SYSTEM_ERROR(ERRNO);
   }
-  timezone = -timep->tm_gmtoff;
   return r;
 #endif
 }
@@ -654,14 +645,12 @@ struct tm *taosLocalTime(const time_t *timep, struct tm *result, char *buf, int3
 #ifdef WINDOWS
   bool owned = tz == NULL;
   if (owned) tz = taosAcquireDefaultTimezone();
-  long offset = 0;
   res = tz != NULL
-      ? taosTzLocaltime(taosTimezoneRules(tz), timep, result, &offset) : NULL;
+      ? taosTzLocaltime(taosTimezoneRules(tz), timep, result, NULL) : NULL;
   if (owned) tzfree(tz);
   if (res == NULL && buf != NULL) {
     (void)snprintf(buf, bufSize, "NaN");
   }
-  if (res != NULL) timezone = -offset;
   return res;
 #elif defined(TD_ASTRA)
   res = localtime_r(timep, result);
@@ -677,7 +666,6 @@ struct tm *taosLocalTime(const time_t *timep, struct tm *result, char *buf, int3
   if (res == NULL && buf != NULL) {
     (void)snprintf(buf, bufSize, "NaN");
   }
-  timezone = -result->tm_gmtoff;
   return res;
 #endif
 }

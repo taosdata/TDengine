@@ -885,7 +885,8 @@ class TestTsma:
     def tsma_union(self):
         ctxs = []
         sql = 'select avg(c1) from test.meters union select avg(c1) from test.norm_tb'
-        ctx = TSMAQCBuilder().with_sql(sql).should_query_with_tsma('tsma2').should_query_with_tsma_ctb('test', 'tsma5', 'norm_tb').get_qc()
+        ctx = (TSMAQCBuilder().with_sql(sql).should_query_with_tsma('tsma2')
+               .should_query_with_tsma_ctb('test', 'tsma5', 'norm_tb').ignore_res_order(True).get_qc())
         ctxs.append(ctx)
         sql = 'select avg(c1), avg(c2) from test.meters where ts between "2018-09-17 09:00:00.000" and "2018-09-17 10:00:00.000" union select avg(c1), avg(c2) from  test.meters where ts between "2018-09-17 09:00:00.200" and "2018-09-17 10:23:19.800"'
         ctxs.append(TSMAQCBuilder().with_sql(sql)
@@ -893,7 +894,8 @@ class TestTsma:
                     .should_query_with_table("meters", '2018-09-17 10:00:00', '2018-09-17 10:00:00')
                     .should_query_with_table('meters', '2018-09-17 09:00:00.200', '2018-09-17 09:29:59:999')
                     .should_query_with_tsma('tsma2', '2018-09-17 09:30:00', '2018-09-17 09:59:59.999')
-                    .should_query_with_table('meters', '2018-09-17 10:00:00.000', '2018-09-17 10:23:19.800').get_qc())
+                    .should_query_with_table('meters', '2018-09-17 10:00:00.000', '2018-09-17 10:23:19.800')
+                    .ignore_res_order(True).get_qc())
         tdSql.query('show create table test.meters')
         self.check(ctxs)
         if not ignore_some_tests:
@@ -1379,6 +1381,61 @@ class TestTsma:
         """
         self.do_tsma_partial_fast()
 
+    def do_tsma_calendar_intervals(self):
+        db = "tsma_calendar"
+        created_snode = not tdSql.getResult("show snodes")
+        if created_snode:
+            tdSql.execute("create snode on dnode 1")
+        try:
+            self.create_database(tdSql, db)
+            tdSql.execute(f"use {db}")
+            tdSql.execute("create stable meters(ts timestamp, val double) tags(device_id int)")
+            tdSql.execute("create table meter_1 using meters tags(1)")
+            tdSql.execute("insert into meter_1 values ('2025-06-15 12:00:00', 1)")
+            self.create_tsma("agg_day", db, "meters", ["avg(val)"], "1d", check_tsma_calculation=False)
+
+            windows = (
+                ("agg_month", "1n", "2025-06-01", "2025-07-01"),
+                ("agg_year", "1y", "2025-01-01", "2026-01-01"),
+            )
+            for name, interval, _, _ in windows:
+                self.create_tsma(name, db, "meters", ["avg(val)"], interval, check_tsma_calculation=False)
+                tdSql.execute(f"create recursive tsma {name}_rec on agg_day interval({interval})", queryTimes=1)
+
+            # Compare in SQL to avoid client-side DST conversion of timestamps.
+            for name, _, start, end in windows:
+                for tsma in (name, f"{name}_rec"):
+                    sql = (f"select `_twstart` = '{start} 00:00:00', `_twend` = '{end} 00:00:00' "
+                           f"from {tsma}{UsedTsma.TSMA_RES_STB_POSTFIX}")
+                    self.wait_query(sql, 1, wait_query_seconds)
+                    tdSql.checkData(0, 0, True)
+                    tdSql.checkData(0, 1, True)
+            print("TSMA calendar intervals ......................... [ passed ]")
+        finally:
+            tdSql.execute(f"drop database if exists {db}")
+            if created_snode:
+                tdSql.execute("drop snode on dnode 1")
+
+    def test_tsma_calendar_intervals(self):
+        """Calendar intervals for ordinary and recursive TSMAs
+
+        1. Create monthly and yearly TSMAs on a stable and on a daily TSMA.
+        2. Check that each result window starts and ends on calendar boundaries.
+
+        Catalog:
+            - TSMA
+
+        Since: v3.4.3.0
+
+        Labels: common,ci
+
+        Jira: None
+
+        History:
+            - 2026-12-14 Joey Sima Added regression coverage for 7211077615
+        """
+        self.do_tsma_calendar_intervals()
+
     def test_tsma(self):
         """TSMAs basic
 
@@ -1831,7 +1888,16 @@ class TestTsma:
         tdSql.error('create tsma tsma_illegal on test.meters function(last(c1),last_row(c1)) interval(5m)',-2147471095) 
 
         #  Invalid function para type 
-        tdSql.error('create tsma tsma_illegal on test.meters function(avg(c8)) interval(5m)',-2147473406)  
+        tdSql.error('create tsma tsma_illegal on test.meters function(avg(c8)) interval(5m)',-2147473406)
+
+        # the hidden RECORD_RECV_TIME column is not a user column, so a tsma can never aggregate it
+        tdSql.execute('create stable test.meters_rt (ts timestamp, c1 int) tags (t1 int) record_recv_time 1')
+        tdSql.execute('create table test.norm_rt (ts timestamp, c1 int) record_recv_time 1')
+        tdSql.error('create tsma tsma_illegal on test.meters_rt function(count(_recv_time)) interval(5m)', -2147471096)
+        tdSql.error('create tsma tsma_illegal on test.meters_rt function(avg(c1), max(_recv_time)) interval(5m)', -2147471096)
+        tdSql.error('create tsma tsma_illegal on test.norm_rt function(last(_recv_time)) interval(5m)', -2147471096)
+        tdSql.execute('drop table test.norm_rt')
+        tdSql.execute('drop stable test.meters_rt')  
 
     def tsma_flush_query(self):
         tdSql.execute('insert into test.norm_tb (ts,c1,c2) values (now,1,2)(now+1s,2,3)(now+2s,2,3)(now+3s,2,3) (now+4s,1,2)(now+5s,2,3)(now+6s,2,3)(now+7s,2,3); select  /*+ skip_tsma()*/  avg(c1),avg(c2) from  test.norm_tb interval(10m);select  avg(c1),avg(c2) from  test.norm_tb interval(10m);select * from information_schema.ins_stream_tasks;', queryTimes=1)

@@ -573,7 +573,8 @@ class TestTxnConsumerDataCorrectness:
         tdLog.info("sB1: 3 CTBs committed successfully")
 
         # Step 4: Insert known score values into each CTB
-        t0 = "2025-01-01T00:00:00"
+        # Each child table needs to reach the end of its own one-second window.
+        t0 = "2025-01-01T00:00:00.999"
         tdSql.execute(f"INSERT INTO ct_b1_north VALUES ('{t0}', 10)")
         tdSql.execute(f"INSERT INTO ct_b1_south VALUES ('{t0}', 20)")
         tdSql.execute(f"INSERT INTO ct_b1_east  VALUES ('{t0}', 30)")
@@ -680,7 +681,7 @@ class TestTxnConsumerDataCorrectness:
         assert tdSql.queryRows == 0, "sB2: ct_b2_rb2 wrongly visible after ROLLBACK"
 
         # Insert into committed CTBs
-        t0 = "2025-01-02T00:00:00"
+        t0 = "2025-01-02T00:00:00.999"
         tdSql.execute(f"INSERT INTO ct_b2_ok1 VALUES ('{t0}', 100)")
         tdSql.execute(f"INSERT INTO ct_b2_ok2 VALUES ('{t0}', 200)")
 
@@ -773,7 +774,7 @@ class TestTxnConsumerDataCorrectness:
         tdLog.info(f"sB3: {N} CTBs committed in single batch txn")
 
         # Insert unique score = i*10 into each CTB
-        t0 = "2025-01-03T00:00:00"
+        t0 = "2025-01-03T00:00:00.999"
         for i in range(N):
             tdSql.execute(f"INSERT INTO ct_b3_{i:02d} VALUES ('{t0}', {i * 10})")
 
@@ -836,7 +837,9 @@ class TestTxnConsumerDataCorrectness:
           sB3: Stream aggregates all 10 CTBs from large batch txn; no partial delivery.
 
         Since: v3.3.6.0
+
         Labels: common,ci
+
         Jira: TD-XXXXX
         """
         # Part A: TMQ

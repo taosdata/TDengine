@@ -1010,9 +1010,15 @@ int32_t queryCreateTableMetaFromMsg(STableMetaRsp *msg, bool isStb, STableMeta *
   pTableMeta->tversion = msg->tversion;
   pTableMeta->rversion = msg->rversion;
   pTableMeta->ownerId = msg->ownerId;
-  pTableMeta->flag = msg->flag;
-  pTableMeta->secLvl = msg->secLvl;  // explicit copy: bit-field positions differ between STableMetaRsp and STableMeta
+  // STableMetaRsp.flag and STableMeta.flag use different bit-field layouts:
+  // STableMetaRsp secLvl sits at bits 5-7, while STableMeta uses bit 6 for
+  // extSrcSynthetic. Copy only the fields with matching semantics so secLvl
+  // never pollutes extSrcSynthetic/reserved on local tables.
+  pTableMeta->isAudit = msg->isAudit;
+  pTableMeta->secLvl = msg->secLvl;
   pTableMeta->secureDelete = msg->secureDelete;
+  // explicit set: the bit position differs from STableMetaRsp.flag, which was copied wholesale above
+  pTableMeta->recordRecvTime = msg->recordRecvTime ? 1 : 0;
   if (msg->virtualStb) {
     pTableMeta->virtualStb = 1;
     pTableMeta->hasInheritors = msg->hasInheritors ? 1 : 0;
@@ -1722,7 +1728,7 @@ int32_t queryProcessGetExtSourceRsp(void* output, char* msg, int32_t msgSize) {
   return TSDB_CODE_SUCCESS;
 }
 
-void initQueryModuleMsgHandle() {
+static void initQueryMsgHandlers(void) {
   queryBuildMsg[TMSG_INDEX(TDMT_VND_TABLE_META)] = queryBuildTableMetaReqMsg;
   queryBuildMsg[TMSG_INDEX(TDMT_VND_TABLE_NAME)] = queryBuildTableMetaReqMsg;
   queryBuildMsg[TMSG_INDEX(TDMT_MND_TABLE_META)] = queryBuildTableMetaReqMsg;
@@ -1770,6 +1776,11 @@ void initQueryModuleMsgHandle() {
   queryProcessMsgRsp[TMSG_INDEX(TDMT_VND_VSTB_REF_DBS)] = queryProcessVStbRefDbsRsp;
   queryBuildMsg[TMSG_INDEX(TDMT_MND_GET_EXT_SOURCE)]           = queryBuildGetExtSourceMsg;
   queryProcessMsgRsp[TMSG_INDEX(TDMT_MND_GET_EXT_SOURCE)]      = queryProcessGetExtSourceRsp;
+}
+
+void initQueryModuleMsgHandle(void) {
+  static TdThreadOnce once = PTHREAD_ONCE_INIT;
+  (void)taosThreadOnce(&once, initQueryMsgHandlers);
 }
 
 #pragma GCC diagnostic pop

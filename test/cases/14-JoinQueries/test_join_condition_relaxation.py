@@ -93,27 +93,43 @@ class TestJoinConditionRelaxation:
 
     # --- impl ---
 
-    def do_hash_arithmetic_keys(self):
+    def do_arithmetic_keys(self):
+        # Integer addition yields an exact BIGINT key here, so native arithmetic
+        # keys are hashable; CAST to DOUBLE keeps the floating-key fallback covered.
         cases = [
             (
                 "a.k + 1 = b.k",
                 "(select id, k + 1 as ek from l_expr) a join r_expr b on a.ek = b.k",
+                "Hash",
             ),
             (
                 "a.x + a.y = b.x",
                 "(select id, x + y as ek from l_expr) a join r_expr b on a.ek = b.x",
+                "Hash",
+            ),
+            (
+                "cast(a.k as double) + 1 = b.k",
+                "(select id, cast(k as double) + 1 as ek from l_expr) a join r_expr b on a.ek = b.k",
+                "Theta(BlockNestedLoop)",
+            ),
+            (
+                "a.x + cast(a.y as double) = b.x",
+                "(select id, x + cast(y as double) as ek from l_expr) a join r_expr b on a.ek = b.x",
+                "Theta(BlockNestedLoop)",
             ),
             (
                 "abs(a.x) = b.x",
                 "(select id, abs(x) as ek from l_expr) a join r_expr b on a.ek = b.x",
+                "Hash",
             ),
             (
                 "cast(a.k as bigint) = cast(b.k - 1 as bigint)",
                 "(select id, cast(k as bigint) as ek from l_expr) a join "
                 "(select id, cast(k - 1 as bigint) as ek from r_expr) b on a.ek = b.ek",
+                "Hash",
             ),
         ]
-        for condition, reference_from in cases:
+        for condition, reference_from, algorithm in cases:
             actual = (
                 "select /*+ join_algo(hash) */ a.id, b.id from l_expr a join r_expr b on "
                 + condition
@@ -121,8 +137,8 @@ class TestJoinConditionRelaxation:
             )
             reference = "select a.id, b.id from " + reference_from + " order by 1, 2"
             self.check_query_equal(actual, reference)
-            self.check_plan(actual.removesuffix(" order by 1, 2"), "Hash")
-        print("L1 Hash arithmetic expression keys ........ [ passed ]")
+            self.check_plan(actual.removesuffix(" order by 1, 2"), algorithm)
+        print("L1 arithmetic expression keys ........ [ passed ]")
 
     def do_hash_timestamp_and_string_keys(self):
         cases = [
@@ -183,10 +199,10 @@ class TestJoinConditionRelaxation:
                 order_by = " order by 1, 2"
             actual = (
                 f"select {select_list} from l_expr a {join_type} r_expr b "
-                f"on a.k + 1 = b.k{order_by}"
+                f"on cast(a.k + 1 as bigint) = b.k{order_by}"
             )
             reference = (
-                f"select {select_list} from (select id, k + 1 as ek from l_expr) a "
+                f"select {select_list} from (select id, cast(k + 1 as bigint) as ek from l_expr) a "
                 f"{join_type} r_expr b on a.ek = b.k{order_by}"
             )
             self.check_query_equal(actual, reference)
@@ -212,10 +228,10 @@ class TestJoinConditionRelaxation:
                 order_by = " order by 1, 2"
             actual = (
                 f"select /*+ join_algo(hash) */ {select_list} from l_expr a {join_type} r_expr b "
-                f"on a.k + 1 = b.k and a.y < b.y + 4{order_by}"
+                f"on cast(a.k + 1 as bigint) = b.k and a.y < b.y + 4{order_by}"
             )
             reference = (
-                f"select {select_list} from (select id, k + 1 as ek, y from l_expr) a "
+                f"select {select_list} from (select id, cast(k + 1 as bigint) as ek, y from l_expr) a "
                 f"{join_type} r_expr b on a.ek = b.k and a.y < b.y + 4{order_by}"
             )
             self.check_query_equal(actual, reference)
@@ -224,14 +240,14 @@ class TestJoinConditionRelaxation:
         empty_side_cases = [
             (
                 "select a.id, b.id from (select * from l_expr where 1 = 0) a "
-                "full join r_expr b on a.k + 1 = b.k order by 1, 2",
-                "select a.id, b.id from (select id, k + 1 as ek from l_expr where 1 = 0) a "
+                "full join r_expr b on cast(a.k + 1 as bigint) = b.k order by 1, 2",
+                "select a.id, b.id from (select id, cast(k + 1 as bigint) as ek from l_expr where 1 = 0) a "
                 "full join r_expr b on a.ek = b.k order by 1, 2",
             ),
             (
                 "select a.id, b.id from l_expr a full join "
-                "(select * from r_expr where 1 = 0) b on a.k + 1 = b.k order by 1, 2",
-                "select a.id, b.id from (select id, k + 1 as ek from l_expr) a full join "
+                "(select * from r_expr where 1 = 0) b on cast(a.k + 1 as bigint) = b.k order by 1, 2",
+                "select a.id, b.id from (select id, cast(k + 1 as bigint) as ek from l_expr) a full join "
                 "(select * from r_expr where 1 = 0) b on a.ek = b.k order by 1, 2",
             ),
         ]
@@ -336,6 +352,7 @@ class TestJoinConditionRelaxation:
             for condition, algorithm in (
                 ("lower(a.name) = lower(b.name)", "Hash"),
                 ("a.k + 1 = b.k", "Hash"),
+                ("cast(a.k as double) + 1 = b.k", "Theta(BlockNestedLoop)"),
                 ("a.x < b.x", "Theta(BlockNestedLoop)"),
             ):
                 sql = f"select /*+ {hint} */ a.id, b.id from l_expr a join r_expr b on {condition}"
@@ -408,7 +425,7 @@ class TestJoinConditionRelaxation:
         tdSql.error("select a.id from l_expr a, r_expr b on a.id = b.id")
         print("Cross Join syntax and semantics .......... [ passed ]")
 
-    def do_l2_integer_add_normalization(self):
+    def do_l2_addition_predicates(self):
         join_types = ["join", "left join", "right join", "full join"]
         for join_type in join_types:
             actual = (
@@ -423,12 +440,12 @@ class TestJoinConditionRelaxation:
             self.check_query_equal(actual, reference)
         self.check_plan(
             "select a.id, b.id from l_expr a join r_expr b on a.x + b.k = b.x",
-            "Hash",
+            "Theta(BlockNestedLoop)",
         )
         self.check_plan(
             "select /*+ join_algo(hash) */ a.id, b.id from l_expr a join r_expr b "
             "on a.x + abs(b.k) = b.x",
-            "Hash",
+            "Theta(BlockNestedLoop)",
         )
         self.check_plan(
             "select /*+ join_algo(merge) */ a.id, b.id from l_expr a join r_expr b "
@@ -436,9 +453,26 @@ class TestJoinConditionRelaxation:
             "Merge",
             require_sort=True,
         )
-        print("L2 signed integer add normalization ...... [ passed ]")
+        # Integer addition is exact at 2^53, so native BIGINT keys match no row.
+        # Cast to DOUBLE to keep covering the rounding hazard where adding one
+        # rounds back to the same DOUBLE; subtracting the operands first gives zero.
+        tdSql.execute("create table l_add(ts timestamp, id int, grp int, x bigint)")
+        tdSql.execute("create table r_add(ts timestamp, id int, k bigint, x bigint)")
+        tdSql.execute("insert into l_add values (1767225600000, 1, 1, 1) (1767225600001, 2, 1, 64)")
+        tdSql.execute("insert into r_add values (1767225600000, 1, 9007199254740992, 9007199254740992)")
+        for condition, algorithm, expected in (
+            ("a.x + b.k = b.x", "Theta(BlockNestedLoop)", []),
+            ("a.grp = b.id and a.x + b.k = b.x", "Hash", []),
+            ("cast(a.x as double) + b.k = b.x", "Theta(BlockNestedLoop)", [(1, 1)]),
+            ("a.grp = b.id and cast(a.x as double) + b.k = b.x", "Hash", [(1, 1)]),
+        ):
+            sql = f"select a.id, b.id from l_add a join r_add b on {condition}"
+            self.check_plan(sql, algorithm)
+            tdSql.query(sql)
+            tdSql.checkEqual(tdSql.queryResult, expected)
+        print("L2 arithmetic equality and timestamp offsets ...... [ passed ]")
 
-    def do_l2_hash_join_type_edges(self):
+    def do_l2_join_type_edges(self):
         join_types = [
             "join",
             "left join",
@@ -466,8 +500,8 @@ class TestJoinConditionRelaxation:
                 f"on a.x = b.ek and a.y < b.y + 4{order_by}"
             )
             self.check_query_equal(actual, reference)
-            self.check_plan(actual.removesuffix(order_by), "Hash")
-        print("L2 Hash Join-type edge matrix ............. [ passed ]")
+            self.check_plan(actual.removesuffix(order_by), "Theta(BlockNestedLoop)")
+        print("L2 arithmetic Join-type edge matrix ............. [ passed ]")
 
     def do_l2_reference_oracle(self):
         join_types = [
@@ -566,7 +600,7 @@ class TestJoinConditionRelaxation:
                 "(select id, ts2 - y ek from r_expr) b on a.ts2 = b.ek order by 1, 2"
             )
             self.check_query_equal(actual, reference)
-        print("L2 normalized L1 reference oracle ......... [ passed ]")
+        print("L2 small-integer and timestamp reference cases ......... [ passed ]")
 
     def do_hash_key_evaluation_types(self):
         # Fractional input distinguishes CAST-to-BIGINT followed by key
@@ -935,7 +969,7 @@ class TestJoinConditionRelaxation:
 
     def do_l2_three_dnode_join(self):
         sql = "select a.id, b.id from l_dist a join r_dist b on a.v + b.k = b.v"
-        self.check_plan(sql, "Hash")
+        self.check_plan(sql, "Theta(BlockNestedLoop)")
         tdSql.query(sql + " order by 1, 2")
         tdSql.checkEqual(list(tdSql.queryResult), [(1, 11), (2, 12), (3, 13)])
         print("L2 three-dnode distributed Join .......... [ passed ]")
@@ -1034,7 +1068,7 @@ class TestJoinConditionRelaxation:
         """Validate L2, L3 and L4 Join across three dnodes
 
         1. Place both Join inputs across dnodes 1, 2 and 3
-        2. Verify L2 normalized equality Join across all distributed inputs
+        2. Verify cross-table addition equality across all distributed inputs
         3. Verify L3 range Join across all distributed inputs
         4. Verify L4 general predicates across all distributed inputs
 
@@ -1058,16 +1092,16 @@ class TestJoinConditionRelaxation:
         self.do_three_dnode_result_snapshot_matrix()
 
     def test_join_condition_relaxation(self):
-        """Validate L1 and L2 Join condition relaxation for Hash and Merge Join
+        """Validate L1 and L2 Join conditions for Hash, Merge and Theta Join
 
         1. Cover arithmetic, cast, scalar function, timestamp and string expression keys
         2. Cover composite keys, residual ON predicates, NULLs and duplicate keys
         3. Cover inner, outer, semi and anti Hash Join semantics
         4. Cover forced Merge Join with timestamp expressions and inserted Sort nodes
-        5. Cover the L2 signed-integer and timestamp-offset normalization whitelist
+        5. Cover exact BIGINT integer addition, the DOUBLE rounding boundary and timestamp-offset normalization
         6. Cover nested expressions, nested joins, subqueries, clauses and predicate placement
         7. Support statement time constants and TIMEDIFF in Join conditions
-        8. Verify lower-level Hash and Merge behavior independently of Theta fallback
+        8. Verify exact keys use Hash or Merge and floating arithmetic falls back to Theta
 
         Catalog:
             - Query
@@ -1079,6 +1113,7 @@ class TestJoinConditionRelaxation:
         Jira: None
 
         History:
+            - 2026-12-08 Aligned arithmetic-key plans with exact BIGINT integer addition
             - 2026-09-10 Added hint fallback, unconditional Join and statement time coverage
             - 2026-08-11 Added L1 Join condition relaxation acceptance coverage
             - 2026-08-11 Added initial L2 signed-integer addition normalization coverage
@@ -1089,7 +1124,7 @@ class TestJoinConditionRelaxation:
 
         """
         self.prepare()
-        self.do_hash_arithmetic_keys()
+        self.do_arithmetic_keys()
         self.do_hash_timestamp_and_string_keys()
         self.do_hash_composite_and_residual_keys()
         self.do_hash_join_types()
@@ -1098,8 +1133,8 @@ class TestJoinConditionRelaxation:
         self.do_merge_timestamp_keys()
         self.do_hint_fallback_and_statement_time()
         self.do_unconditional_join()
-        self.do_l2_integer_add_normalization()
-        self.do_l2_hash_join_type_edges()
+        self.do_l2_addition_predicates()
+        self.do_l2_join_type_edges()
         self.do_l2_reference_oracle()
         self.do_hash_key_evaluation_types()
         self.do_result_snapshot_matrix()

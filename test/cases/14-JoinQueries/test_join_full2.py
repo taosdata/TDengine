@@ -2304,6 +2304,31 @@ class TestJoin:
                     }
                 },
                 {
+                    "id": "las_c1_2_non_primary_ts",
+                    "desc": "left asof join on non-primary timestamp columns",
+                    "is_ci": True,
+                    "exception": False,
+                    "sql": [
+                        "select t1.ts, t2.ts from db1_st1 t1 "
+                        "left asof join db1_st2 t2 on t1.v_ts > t2.v_ts "
+                        "order by t1.ts;",
+                    ],
+                    "res": {
+                        "total_rows": 10,
+                        "value_check": {
+                            "type": "contain",
+                            "values": [
+                                [(0, 0), (0, 1), (9, 0), (9, 1)],
+                                [
+                                    '2024-01-01 12:00:00.000', None,
+                                    '2024-01-01 12:00:01.800',
+                                    '2024-01-01 12:00:01.900',
+                                ],
+                            ],
+                        },
+                    },
+                },
+                {
                     "id": "las_c1_3",
                     "desc": "left asof join for super table with master connection condition =",
                     "is_ci": True,
@@ -2547,7 +2572,6 @@ class TestJoin:
                     "sql": ["select * from db1_st1 t1 left asof join db1_st2 t2 on t1.ts = t2.ts and t1.v_int > 0;",
                             "select * from db1_st1 t1 left asof join db1_st2 t2 on t1.ts = t2.ts and t1.ts <= now;",
                             "select * from db1_st1 t1 left asof join db1_st2 t2 on t1.ts != t2.ts;",
-                            "select * from db1_st1 t1 left asof join db1_st2 t2 on t1.v_ts > t2.v_ts;",
                             "select * from db1_st1 t1 left asof join db1_st2 t2 jlimit -1;",
                             "select * from db1_st1 t1 left asof join db1_st2 t2 jlimit 1025;",
                             "select * from db1_st1_ct1 t1 left asof join db1_st2_ct1 t2 on t1.ts != t2.ts;",
@@ -2600,6 +2624,32 @@ class TestJoin:
                             "values": [[(0,0), (0,1), (9,0), (9,1)], [(None), ('2024-01-01 12:00:00.000'), ('2024-01-01 12:00:01.800'), ('2024-01-01 12:00:01.900')]]
                         }
                     }
+                },
+                {
+                    "id": "ras_c1_2_non_primary_ts",
+                    "desc": "right asof join on non-primary timestamp columns",
+                    "is_ci": True,
+                    "exception": False,
+                    "sql": [
+                        "select t1.ts, t2.ts from db1_st1 t1 "
+                        "right asof join db1_st2 t2 on t1.v_ts > t2.v_ts "
+                        "order by t2.ts;",
+                    ],
+                    "res": {
+                        "total_rows": 10,
+                        "value_check": {
+                            "type": "contain",
+                            "values": [
+                                [(0, 0), (0, 1), (9, 0), (9, 1)],
+                                [
+                                    '2024-01-01 12:00:00.200',
+                                    '2024-01-01 12:00:00.000',
+                                    '2024-01-01 12:00:01.000',
+                                    '2024-01-01 12:00:01.900',
+                                ],
+                            ],
+                        },
+                    },
                 },
                 {
                     "id": "ras_c1_3",
@@ -2843,7 +2893,6 @@ class TestJoin:
                     "sql": ["select * from db1_st1 t1 right asof join db1_st2 t2 on t1.ts = t2.ts and t1.v_int > 0;",
                             "select * from db1_st1 t1 right asof join db1_st2 t2 on t1.ts = t2.ts and t1.ts <= now;",
                             "select * from db1_st1 t1 right asof join db1_st2 t2 on t1.ts != t2.ts;",
-                            "select * from db1_st1 t1 right asof join db1_st2 t2 on t1.v_ts > t2.v_ts;",
                             "select * from db1_st1 t1 right asof join db1_st2 t2 jlimit -1;",
                             "select * from db1_st1 t1 right asof join db1_st2 t2 jlimit 1025;",
                             "select * from db1_st1_ct1 t1 right asof join db1_st2_ct1 t2 on t1.ts != t2.ts;",
@@ -3137,6 +3186,20 @@ class TestJoin:
                     }
                 },
                 {
+                    "id": "lw_mixed_precision",
+                    "desc": "left window join with us and ns inputs",
+                    "is_ci": True,
+                    "exception": False,
+                    "sql": [
+                        "select count(*), count(lts), count(rts) from ("
+                        "select t1.ts lts, t2.ts rts from db1.db1_st1 t1 "
+                        f"left window join db_{unit}.db_{unit}_t t2 "
+                        "window_offset(-100a, 100a))"
+                        for unit in ("us", "ns")
+                    ],
+                    "res": {"total_rows": 1, "rows": [[18, 18, 10]]},
+                },
+                {
                     "id": "lw_c4_1",
                     "desc": "left window join for super table with exceptions",
                     "is_ci": True,
@@ -3154,8 +3217,6 @@ class TestJoin:
                             "select _wstart, count(t2.*) from db1_st1 t1 left window join db1_st2 t2 window_offset(-1a, 1a) partition by t1.tbname;",
                             "select first(t1.ts), count(t2.*) from db1_st1 t1 left window join db1_st2 t2 on t1.v_int = t2.v_int window_offset(-1a, 1a) slimit 1;",
                             "select * from db1_st1 t1 left window join db1_st2 t2 window_offset(-1y, 1y);",
-                            "select * from db1.db1_st1 t1 left window join db_us.db_us_t t2 window_offset(-100a, 100a);",
-                            "select * from db1.db1_st1 t1 left window join db_ns.db_ns_t t2 window_offset(-100a, 100a);",
                         ]
                 }
             ],
@@ -3444,6 +3505,20 @@ class TestJoin:
                     }
                 },
                 {
+                    "id": "rw_mixed_precision",
+                    "desc": "right window join with us and ns inputs",
+                    "is_ci": True,
+                    "exception": False,
+                    "sql": [
+                        "select count(*), count(lts), count(rts) from ("
+                        "select t1.ts lts, t2.ts rts from db1.db1_st1 t1 "
+                        f"right window join db_{unit}.db_{unit}_t t2 "
+                        "window_offset(-100a, 100a))"
+                        for unit in ("us", "ns")
+                    ],
+                    "res": {"total_rows": 1, "rows": [[10, 10, 10]]},
+                },
+                {
                     "id": "rw_c4_1",
                     "desc": "right window join for super table with exceptions",
                     "is_ci": True,
@@ -3461,8 +3536,6 @@ class TestJoin:
                             "select _wstart, count(t2.*) from db1_st1 t1 right window join db1_st2 t2 window_offset(-1a, 1a) partition by t1.tbname;",
                             "select first(t1.ts), count(t2.*) from db1_st1 t1 right window join db1_st2 t2 on t1.v_int = t2.v_int window_offset(-1a, 1a) slimit 1;",
                             "select * from db1_st1 t1 right window join db1_st2 t2 window_offset(-1y, 1y);",
-                            "select * from db1.db1_st1 t1 right window join db_us.db_us_t t2 window_offset(-100a, 100a);",
-                            "select * from db1.db1_st1 t1 right window join db_ns.db_ns_t t2 window_offset(-100a, 100a);",
                         ]
                 }
             ],

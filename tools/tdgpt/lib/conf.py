@@ -20,8 +20,10 @@ import logging
 import os.path
 import platform
 from pathlib import Path
+from typing import Optional
 
 from lib.custom_algorithms import custom_directory
+from lib.util import to_float, to_int
 
 os.environ.setdefault("KERAS_BACKEND", "torch")
 try:
@@ -33,6 +35,33 @@ try:
     import keras
 except Exception:  # pragma: no cover
     keras = None
+
+
+# Fallbacks for installations whose config file predates the request-limiter
+# settings. An upgrade keeps the existing taosanode.config.py, so these must match
+# cfg/taosanode.config.py: otherwise an upgraded install and a fresh one admit a
+# different number of requests. tests/request_limiter_threads_test.py pins that.
+DEFAULT_REQUEST_LIMITER_ENABLED = False
+DEFAULT_MAX_CONCURRENT_REQUESTS = 8
+DEFAULT_MAX_QUEUED_REQUESTS = 32
+DEFAULT_QUEUE_WAIT_RATIO = 0.9
+DEFAULT_QUEUE_WAIT_MIN = 5.0
+DEFAULT_CALLER_TIMEOUT = 60
+
+# Head-room the shipped config keeps beyond the concurrency cap and the queue, for the
+# accept loop and for endpoints that hold a thread for their whole lifetime.
+DEFAULT_LIMIT_RESERVE_THREADS = 2
+
+# Mirrors ANALY_MAX_TIMEOUT in source/taos-community/include/common/tanalytics.h:
+# the largest per-request timeout taosd accepts, and therefore the largest caller
+# tolerance this service can be asked to honour.
+ANALY_MAX_TIMEOUT = 1200
+
+# TDGPT_REQUEST_LIMITER turns admission control off without editing the config file,
+# which is the fastest way out when a bad limit value should not be able to block the
+# service from starting.
+_REQUEST_LIMITER_OFF_VALUES = frozenset({"off", "false", "0", "no", "disable", "disabled"})
+_REQUEST_LIMITER_ON_VALUES = frozenset({"on", "true", "1", "yes", "enable", "enabled"})
 
 
 class Configure:
@@ -105,6 +134,10 @@ class Configure:
             "tsfm_resource_exec_timeout": 120,
             "tsfm_query_exec_timeout": 120,
             "tsfm_model_start_timeout": 300,
+            "tls_enabled": False,
+            "tls_cert_file": None,
+            "tls_key_file": None,
+            "tls_ca_file": None,
         }
 
     def _get_default_conf_linux(self):
@@ -126,6 +159,10 @@ class Configure:
             "tsfm_resource_exec_timeout": 120,
             "tsfm_query_exec_timeout": 120,
             "tsfm_model_start_timeout": 300,
+            "tls_enabled": False,
+            "tls_cert_file": None,
+            "tls_key_file": None,
+            "tls_ca_file": None,
         }
 
     def _get_default_conf(self) -> dict:
@@ -187,12 +224,171 @@ class Configure:
     def get_tsfm_exec_timeout(self) -> int:
         return int(self._conf.get("tsfm_query_exec_timeout", 120))
 
+    def _get_int_setting(self, name: str, default: int) -> int:
+        val = self._conf.get(name, default)
+        return to_int(val, name, "an integer")
+
+    def get_max_concurrent_requests(self) -> int:
+        return self._get_int_setting("max_concurrent_requests", DEFAULT_MAX_CONCURRENT_REQUESTS)
+
+    def get_max_queued_requests(self) -> int:
+        return self._get_int_setting("max_queued_requests", DEFAULT_MAX_QUEUED_REQUESTS)
+
+    def get_request_limiter_enabled(self) -> bool:
+        """Return whether analysis requests are subject to admission control.
+
+        ``TDGPT_REQUEST_LIMITER`` wins over the config file so the feature can be
+        switched off without touching a file that may itself be the problem.
+        """
+        override = os.environ.get("TDGPT_REQUEST_LIMITER", "").strip().lower()
+        if override:
+            if override in _REQUEST_LIMITER_OFF_VALUES:
+                return False
+            if override in _REQUEST_LIMITER_ON_VALUES:
+                return True
+            raise ValueError(f"TDGPT_REQUEST_LIMITER must be on or off, got: {override!r}")
+
+        value = self._conf.get("request_limiter_enabled", DEFAULT_REQUEST_LIMITER_ENABLED)
+        if not isinstance(value, bool):
+            raise ValueError(f"request_limiter_enabled must be a bool, got: {value!r}")
+        return value
+
+    def get_queue_wait_ratio(self) -> float:
+        val = self._conf.get("queue_wait_ratio", DEFAULT_QUEUE_WAIT_RATIO)
+        return to_float(val, "queue_wait_ratio")
+
+    def get_queue_wait_min(self) -> float:
+        val = self._conf.get("queue_wait_min", DEFAULT_QUEUE_WAIT_MIN)
+        return to_float(val, "queue_wait_min")
+
+    def get_caller_default_timeout(self) -> int:
+        return self._get_int_setting("caller_default_timeout", DEFAULT_CALLER_TIMEOUT)
+
+    def get_limit_reserve_threads(self) -> int:
+        return self._get_int_setting("limit_reserve_threads", DEFAULT_LIMIT_RESERVE_THREADS)
+
+    def get_legacy_queue_wait_timeout(self) -> float | None:
+        """Return the deprecated ``queue_wait_timeout`` value, or None when unset.
+
+        It used to be the waiting limit itself. A request's budget is now derived
+        from its own tolerance, so an existing value is kept as an upper bound to
+        honour the operator's original intent instead of silently widening it.
+        """
+        if "queue_wait_timeout" not in self._conf:
+            return None
+        return to_float(self._conf["queue_wait_timeout"], "queue_wait_timeout")
+
+    def validate_request_limiter_settings(self) -> None:
+        """Reject nonsense limits before the first request, not on the first burst.
+
+        Only called when admission control is enabled: a disabled limiter must not
+        keep the service from starting over values that no longer do anything.
+        """
+        if self.get_max_concurrent_requests() < 1:
+            raise ValueError("max_concurrent_requests must be at least 1")
+        if self.get_max_queued_requests() < 0:
+            raise ValueError("max_queued_requests must not be negative")
+
+        ratio = self.get_queue_wait_ratio()
+        if not 0 < ratio < 1:
+            raise ValueError(f"queue_wait_ratio must be between 0 and 1, got: {ratio}")
+
+        wait_min = self.get_queue_wait_min()
+        if not 0 <= wait_min <= ANALY_MAX_TIMEOUT:
+            raise ValueError(
+                f"expected 0 <= queue_wait_min <= {ANALY_MAX_TIMEOUT}, got: {wait_min}"
+            )
+
+        caller_timeout = self.get_caller_default_timeout()
+        if not 1 <= caller_timeout <= ANALY_MAX_TIMEOUT:
+            raise ValueError(
+                f"caller_default_timeout must be between 1 and {ANALY_MAX_TIMEOUT}, got: {caller_timeout}"
+            )
+
+        reserve = self.get_limit_reserve_threads()
+        if reserve < 1:
+            raise ValueError(f"limit_reserve_threads must be at least 1, got: {reserve}")
+
+    def get_inert_request_limiter_settings(self) -> dict:
+        """Raw request-limiter values, reported but never validated while disabled."""
+        keys = (
+            "max_concurrent_requests",
+            "max_queued_requests",
+            "queue_wait_ratio",
+            "queue_wait_min",
+            "caller_default_timeout",
+            "limit_reserve_threads",
+            "queue_wait_timeout",
+        )
+        return {key: self._conf[key] for key in keys if key in self._conf}
+
+    def get_server_threads(self) -> int | None:
+        """Return the HTTP server thread-pool size declared by the config file.
+
+        gunicorn reads the module-level ``threads``; waitress reads
+        ``waitress_config['threads']``. Both are evaluated inside the config file
+        from its own ``max_concurrent_requests`` and ``max_queued_requests``, so a
+        change to those values in that file recomputes the pool as well. Returns
+        ``None`` when the file declares no pool size, which keeps a bare config
+        working.
+        """
+        if platform.system().lower() == "windows":
+            waitress_conf = self._conf.get("waitress_config")
+            value = waitress_conf.get("threads") if isinstance(waitress_conf, dict) else None
+        else:
+            value = self._conf.get("threads")
+
+        if value is None:
+            return None
+        return to_int(value, "threads", "an integer")
+
     def get_server_bind(self) -> tuple:
         """return (host, port) for the HTTP server"""
         return self._conf["host"], self._conf["port"]
 
     def get_img_dir(self) -> str:
         return self._conf["img_dir"]
+
+    def get_tls_enabled(self) -> bool:
+        return self._conf.get('tls_enabled', False)
+
+    def get_tls_cert_file(self) -> Optional[str]:
+        return self._conf.get('tls_cert_file')
+
+    def get_tls_key_file(self) -> Optional[str]:
+        return self._conf.get('tls_key_file')
+
+    def get_tls_ca_file(self) -> Optional[str]:
+        return self._conf.get('tls_ca_file')
+
+    def get_tls_config(self) -> dict:
+        return {
+            'enabled': self._conf.get('tls_enabled', False),
+            'cert_file': self._conf.get('tls_cert_file'),
+            'key_file': self._conf.get('tls_key_file'),
+            'ca_file': self._conf.get('tls_ca_file'),
+        }
+
+    def override_tls(
+        self,
+        enabled: Optional[bool] = None,
+        cert_file: Optional[str] = None,
+        key_file: Optional[str] = None,
+        ca_file: Optional[str] = None,
+    ):
+        """Override TLS settings with command line values.
+
+        ``None`` means the option was not given on the command line, so the value
+        loaded from the config file is kept.
+        """
+        if enabled is not None:
+            self._conf['tls_enabled'] = bool(enabled)
+        if cert_file is not None:
+            self._conf['tls_cert_file'] = cert_file
+        if key_file is not None:
+            self._conf['tls_key_file'] = key_file
+        if ca_file is not None:
+            self._conf['tls_ca_file'] = ca_file
 
     def reload(self):
         """load the info from config file"""
@@ -242,6 +438,12 @@ class Configure:
             if port.isdigit():
                 self._conf["port"] = int(port)
             conf_vars.pop("bind")
+
+        tls_params = ['tls_enabled', 'tls_cert_file', 'tls_key_file', 'tls_ca_file']
+        for param in tls_params:
+            if param in conf_vars:
+                self._conf[param] = conf_vars[param]
+                conf_vars.pop(param)
 
         self.custom_algo_explicit = "custom_algo_dir" in conf_vars
         self._conf.update(conf_vars)

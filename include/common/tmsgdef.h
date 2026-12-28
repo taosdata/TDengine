@@ -193,6 +193,8 @@
   TD_DEF_MSG_TYPE(TDMT_DND_KILL_BACKUP, "dnode-kill-backup", SBackupProgressReq, NULL)
   // dnode backup agent -> SNode dnode: package requested stream checkpoints
   TD_DEF_MSG_TYPE(TDMT_DND_BACKUP_SNODE, "dnode-backup-snode", SBackupSnodeReq, SBackupSnodeRsp)
+  // dnode -> authority dnode: startup encryption key sync, served by the dnode itself (no mnode leader needed)
+  TD_DEF_MSG_TYPE(TDMT_DND_KEY_SYNC, "dnode-key-sync", SKeySyncReq, SKeySyncRsp)
   TD_CLOSE_MSG_SEG(TDMT_DND_MSG)
 
   TD_NEW_MSG_SEG(TDMT_MND_MSG)  // 1<<8
@@ -408,6 +410,11 @@
   TD_DEF_MSG_TYPE(TDMT_VND_BACKUP_SNAP, "vnode-backup-snap", SBackupVnodeSnapReq, SBackupVnodeSnapRsp)
   // vnode leader write queue: establish a committed boundary
   TD_DEF_MSG_TYPE(TDMT_VND_SYNC_COMMIT, "vnode-sync-commit", SVnodeSyncCommitReq, NULL)
+  // stream-notification object persistence (strict create/drop of result child table)
+  TD_DEF_MSG_TYPE(TDMT_VND_STREAM_NOTIFY_OBJECT, "vnode-stream-notify-object", SStreamNotifyObjectReq, SStreamNotifyObjectRsp)
+  TD_DEF_MSG_TYPE(TDMT_VND_REBUILD_LAST_CACHE, "vnode-rebuild-last-cache", SVLastCacheBuildReq, SVLastCacheBuildRsp)
+  TD_DEF_MSG_TYPE(TDMT_VND_KILL_LAST_CACHE, "vnode-kill-last-cache", SVLastCacheKillReq, NULL)
+  TD_DEF_MSG_TYPE(TDMT_VND_QUERY_LAST_CACHE_PROGRESS, "vnode-query-last-cache-progress", SVQueryLastCacheProgressReq, SVQueryLastCacheProgressRsp)
   TD_CLOSE_MSG_SEG(TDMT_VND_MSG)
 
   TD_NEW_MSG_SEG(TDMT_SCH_MSG)  // 3<<8
@@ -457,6 +464,8 @@
   TD_DEF_MSG_TYPE(TDMT_STREAM_FETCH_EXT, "stream-fetch-ext", NULL, NULL)
   TD_DEF_MSG_TYPE(TDMT_STREAM_VALIDATE_RESULT, "stream-validate-result", NULL, NULL)
   
+  TD_DEF_MSG_TYPE(TDMT_STREAM_RELOAD_PROBE, "stream-reload-probe", NULL, NULL)
+  TD_DEF_MSG_TYPE(TDMT_STREAM_RELOAD_CHECKPOINT, "stream-reload-checkpoint", NULL, NULL)
   TD_CLOSE_MSG_SEG(TDMT_STREAM_MSG)
 
   // Reserved EXCLUSIVELY for messages that must be defined
@@ -575,6 +584,23 @@
   // client parser -> mnode: check whether a column/tag is referenced by user/role privilege
   // (RENAME COLUMN / RENAME TAG on normal / virtual-normal tables, which go to the vnode directly)
   TD_DEF_MSG_TYPE(TDMT_MND_CHECK_COL_REF_BY_PRIV, "check-col-ref-by-priv", SMndCheckColRefReq, SMndCheckColRefRsp)
+  // cls heartbeat thread -> mnode write thread: apply/save a CLS response (everything of cls that creates a transaction)
+  TD_DEF_MSG_TYPE(TDMT_MND_CLS_APPLY, "cls-apply", NULL, NULL)
+  TD_DEF_MSG_TYPE(TDMT_MND_RELOAD_STREAM, "reload-stream", SMReloadStreamReq, NULL)
+  TD_DEF_MSG_TYPE(TDMT_MND_RELOAD_STREAM_STEP, "reload-stream-step", NULL, NULL)
+  TD_DEF_MSG_TYPE(TDMT_MND_STREAM_HANDOFF, "mnode-stream-handoff", NULL, NULL)
+  TD_DEF_MSG_TYPE(TDMT_MND_STREAM_HANDOFF_UNDO, "mnode-stream-handoff-undo", NULL, NULL)
+  TD_DEF_MSG_TYPE(TDMT_MND_VERIFY_RELOAD_PROBE, "verify-reload-probe", NULL, NULL)
+  // Notification persistence needs its own create-stream type so that a peer which does not know
+  // the feature can never interpret a persistence request as a plain stream creation.
+  // Keep it after VERIFY_RELOAD_PROBE: message numbers are persisted in mnode transaction records, so
+  // it must not shift the types already released in 3.4.4.x.
+  TD_DEF_MSG_TYPE(TDMT_MND_CREATE_STREAM_NOTIFY_PERSIST, "create-stream-notify-persist", SCMCreateStreamReq,
+                  SCMCreateStreamRsp)
+  // Append last-cache mnode messages after published types so 3.4.5.0 message numbers stay stable.
+  TD_DEF_MSG_TYPE(TDMT_MND_REBUILD_LAST_CACHE, "rebuild-last-cache", SRebuildLastCacheReq, NULL)
+  TD_DEF_MSG_TYPE(TDMT_MND_KILL_LAST_CACHE, "kill-last-cache", SKillLastCacheReq, NULL)
+  TD_DEF_MSG_TYPE(TDMT_MND_LAST_CACHE_TIMER, "last-cache-tmr", NULL, NULL)
   TD_CLOSE_MSG_SEG(TDMT_MND_EXT_MSG)
 
   TD_NEW_MSG_SEG(TDMT_MND_XNODE_MSG)  //10 << 8
@@ -596,6 +622,10 @@
   TD_DEF_MSG_TYPE(TDMT_MND_DROP_XNODE_JOB, "drop-xnode-job", NULL, NULL)
   TD_DEF_MSG_TYPE(TDMT_MND_UPDATE_XNODE_AGENT, "update-xnode-agent", NULL, NULL)
   TD_DEF_MSG_TYPE(TDMT_MND_RESTART_XNODE, "restart-xnode", NULL, NULL)
+  TD_DEF_MSG_TYPE(TDMT_MND_UNDRAIN_XNODE, "undrain-xnode", NULL, NULL)
+  TD_DEF_MSG_TYPE(TDMT_MND_XNODE_CHECK_REPLICA, "xnode-check-replica", NULL, NULL)
+  TD_DEF_MSG_TYPE(TDMT_MND_XNODE_CONFIRM_CONTROLLER, "xnode-confirm-controller", NULL, NULL)
+  TD_DEF_MSG_TYPE(TDMT_MND_EDIT_XNODE_TASK, "edit-xnode-task", NULL, NULL)
   TD_CLOSE_MSG_SEG(TDMT_MND_XNODE_MSG)
 
   TD_NEW_MSG_SEG(TDMT_MAX_MSG)  // msg end mark
