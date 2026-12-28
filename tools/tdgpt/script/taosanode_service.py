@@ -388,8 +388,6 @@ class Config:
 
     def _load_config(self, config_path: Optional[str] = None):
         """从 taosanode.config.py 加载配置"""
-        self.log_dir = DEFAULT_LOG_DIR
-        self.data_dir = DEFAULT_DATA_DIR
         if config_path is None:
             config_path = os.path.join(self.cfg_dir, "taosanode.config.py")
 
@@ -537,8 +535,6 @@ class Config:
                 f"Failed to load config {config_path}: {e}; falling back to built-in defaults",
                 exc_info=True,
             )
-            self.log_dir = DEFAULT_LOG_DIR
-            self.data_dir = DEFAULT_DATA_DIR
             self.pid_file = PID_FILE
             self.app_log = os.path.join(self.log_dir, "taosanode.app.log")
             self.model_dir = _default_model_dir(self.install_dir, self.data_dir)
