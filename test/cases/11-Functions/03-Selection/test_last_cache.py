@@ -53,6 +53,7 @@ Additional cold-restart / block-reuse coverage:
 """
 
 import os
+import struct
 
 from new_test_framework.utils import tdLog, tdSql, tdDnodes, sc, clusterComCheck
 
@@ -722,6 +723,137 @@ class TestLastCache:
         tdSql.execute(f"drop database if exists {dbname}")
         print("last cache boundary after restart ......... [ passed ]")
 
+
+    def _db_vgroups(self, dbname):
+        tdSql.query(
+            f"select vgroup_id from information_schema.ins_vgroups "
+            f"where db_name='{dbname}'"
+        )
+        return sorted(int(row[0]) for row in tdSql.queryResult)
+
+    def _last_db_paths(self, dbname):
+        paths = []
+        for vg in self._db_vgroups(dbname):
+            paths.append(
+                os.path.join(
+                    self._primary_data_dir(), "vnode", f"vnode{vg}", "tsdb", "last", "last.db"
+                )
+            )
+        return paths
+
+    # ------------------------------------------------------------------
+    # --- out-of-order / delete-floor / version recovery ---
+    # ------------------------------------------------------------------
+
+    def do_last_cache_out_of_order_and_delete(self):
+        dbname = "db_lc_ooo"
+        self._create_db(dbname, cachemodel="both", cachesize=16, vgroups=2)
+
+        tdSql.execute("create stable st(ts timestamp, c1 int) tags(t1 int)")
+        tdSql.execute("create table tb0 using st tags(0)")
+        tdSql.execute("create table tb1 using st tags(1)")
+
+        # Newer row is committed first; an out-of-order older row afterwards must
+        # not replace the cached last/last_row value.
+        tdSql.execute("insert into tb0 values(1700000002000, 20)")
+        tdSql.execute(f"flush database {dbname}")
+        tdSql.execute("insert into tb0 values(1700000001000, 10)")
+        tdSql.execute(f"flush database {dbname}")
+        tdSql.query("select last(c1), last_row(c1) from tb0")
+        tdSql.checkRows(1)
+        tdSql.checkData(0, 0, 20)
+        tdSql.checkData(0, 1, 20)
+
+        # Delete range covering the newest rows, then write an older row: the
+        # query must fall back to raw data and never revive the deleted value.
+        tdSql.execute("insert into tb1 values(1700000001000, 1)")
+        tdSql.execute("insert into tb1 values(1700000002000, 2)")
+        tdSql.execute("insert into tb1 values(1700000003000, 3)")
+        tdSql.execute(f"flush database {dbname}")
+        tdSql.query("select last(c1) from tb1")
+        tdSql.checkData(0, 0, 3)
+        tdSql.execute("delete from tb1 where ts >= 1700000002000")
+        tdSql.execute("insert into tb1 values(1700000001500, 15)")
+        tdSql.execute(f"flush database {dbname}")
+        tdSql.query("select last(c1) from tb1")
+        tdSql.checkRows(1)
+        tdSql.checkData(0, 0, 15)
+
+        # Restart: persisted last.db must still return the same values.
+        self._restart_dnode()
+        tdSql.execute(f"use {dbname}")
+        tdSql.query("select last(c1), last_row(c1) from tb0")
+        tdSql.checkRows(1)
+        tdSql.checkData(0, 0, 20)
+        tdSql.checkData(0, 1, 20)
+        tdSql.query("select last(c1) from tb1")
+        tdSql.checkRows(1)
+        tdSql.checkData(0, 0, 15)
+
+        tdSql.execute(f"drop database if exists {dbname}")
+        print("last cache out-of-order and delete ...... [ passed ]")
+
+    def do_last_cache_unknown_version_discarded(self):
+        dbname = "db_lc_ver"
+        self._create_db(dbname, cachemodel="both", cachesize=16, vgroups=1)
+
+        tdSql.execute("create stable st(ts timestamp, c1 int) tags(t1 int)")
+        tdSql.execute("create table tb0 using st tags(0)")
+        tdSql.execute("insert into tb0 values(1700000001000, 10)")
+        tdSql.execute("insert into tb0 values(1700000002000, 20)")
+        tdSql.execute(f"flush database {dbname}")
+        tdSql.query("select last(c1) from tb0")
+        tdSql.checkData(0, 0, 20)
+
+        paths = self._last_db_paths(dbname)
+        assert paths and all(os.path.isfile(p) for p in paths), f"last.db missing: {paths}"
+
+        # Plant an unknown version header while taosd is stopped: the store
+        # must be discarded and rewritten instead of writing at offset 0.
+        sc.dnodeStop(1)
+        for path in paths:
+            with open(path, "r+b") as f:
+                f.seek(4)
+                f.write(struct.pack("<I", 0x7FFFFFFF))
+        sc.dnodeStart(1)
+        clusterComCheck.checkDnodes(1)
+        tdSql.execute(f"use {dbname}")
+
+        # The unknown-format file must have been discarded and rewritten as an empty
+        # current-format store: magic LSTC, version 2, complete flag cleared.
+        for path in paths:
+            assert os.path.getsize(path) == 12, f"last.db was not reset to an empty header: {path}"
+            with open(path, "rb") as f:
+                hdr = f.read(12)
+            assert hdr[:4] == b"LSTC", f"bad last.db magic: {path} {hdr[:4]!r}"
+            assert struct.unpack("<I", hdr[4:8])[0] == 2, f"last.db version not rewritten: {path}"
+            assert struct.unpack("<I", hdr[8:12])[0] & 1 == 0, (
+                f"discarded store must stay incomplete until rebuild: {path}")
+
+        tdSql.query("select last(c1) from tb0")
+        tdSql.checkRows(1)
+        tdSql.checkData(0, 0, 20)
+        tdSql.execute("insert into tb0 values(1700000003000, 30)")
+        tdSql.execute(f"flush database {dbname}")
+        # Incomplete store does not cache new writes; results still come from raw data.
+        tdSql.query("select last(c1), last_row(c1) from tb0")
+        tdSql.checkRows(1)
+        tdSql.checkData(0, 0, 30)
+        tdSql.checkData(0, 1, 30)
+        for path in paths:
+            assert os.path.getsize(path) == 12, f"incomplete store should not log values: {path}"
+
+        # Restart again: the rewritten store must load cleanly and stay incomplete.
+        self._restart_dnode()
+        tdSql.execute(f"use {dbname}")
+        tdSql.query("select last(c1), last_row(c1) from tb0")
+        tdSql.checkRows(1)
+        tdSql.checkData(0, 0, 30)
+        tdSql.checkData(0, 1, 30)
+
+        tdSql.execute(f"drop database if exists {dbname}")
+        print("last cache unknown version discarded .... [ passed ]")
+
     # ------------------------------------------------------------------
     # --- main ---
     # ------------------------------------------------------------------
@@ -956,3 +1088,41 @@ class TestLastCache:
 
         """
         self.do_last_cache_boundary_after_restart()
+
+    def test_last_cache_out_of_order_and_delete(self):
+        """Out-of-order writes and deletes must not leave stale last cache values
+
+        1. Commit a newer row, then an out-of-order older row, and verify
+           last()/last_row() keep the newer value.
+        2. Delete a range covering the newest rows, insert an older row, and
+           verify the result matches raw data (no deleted value revived).
+        3. Restart taosd and verify the persisted last.db returns the same values.
+
+        Catalog:
+            - Functions:Selection
+
+        Since: v3.5.0.0
+
+        Labels: common,ci,integration,functional
+
+        """
+        self.do_last_cache_out_of_order_and_delete()
+
+    def test_last_cache_unknown_version_discarded(self):
+        """An unknown-version last.db is discarded and rewritten safely
+
+        1. Create a cached database, insert data, flush and warm the last cache.
+        2. Stop taosd, rewrite each last.db header version to an unknown value.
+        3. Start taosd and verify the file is rewritten as an empty incomplete
+           store, last() falls back to raw data, new writes are not cached while
+           the store stays incomplete, and results survive a restart.
+
+        Catalog:
+            - Functions:Selection
+
+        Since: v3.5.0.0
+
+        Labels: common,ci,integration,functional
+
+        """
+        self.do_last_cache_unknown_version_discarded()

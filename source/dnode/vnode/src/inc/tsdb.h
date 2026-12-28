@@ -430,6 +430,9 @@ struct STsdb {
   bool                 lastStoreReady;
   bool                 lastStoreComplete;  // true when last.db covers all historical data
   bool                 lastStoreBuilding;  // true while an explicit last.db rebuild is running
+  bool                 lastStoreCommitting;  // a memtable is being merged into last.db, protected by lruMutex
+  bool                 lastStoreLost;      // an update could not be logged, reset at next commit, protected by lruMutex
+  int64_t              lastStoreResetGen;  // bumped by every reset, protected by lastStoreCommitMutex
   void                *lastStoreBuild;     // SLastStoreBuild* rebuild state/progress
   void                *lastStoreMap;      // SLastStoreMap* (mmap view of last.db)
   int64_t              lastStoreMapGen;
@@ -1175,7 +1178,9 @@ int32_t  tsdbLastStoreTestIdxUsed(void *pIdx);
 int32_t  tsdbLastStoreTestOpen(STsdb *pTsdb);
 void     tsdbLastStoreTestClose(STsdb *pTsdb);
 void     tsdbLastStoreTestMarkDirty(STsdb *pTsdb, const void *key, uint8_t op, const SLastCol *col);
+void     tsdbLastStoreTestDeleteRange(STsdb *pTsdb, const void *key, TSKEY sKey, TSKEY eKey);
 int32_t  tsdbLastStoreTestCommit(STsdb *pTsdb);
+int32_t  tsdbLastStoreTestCompact(STsdb *pTsdb);
 int32_t  tsdbLastStoreTestGet(STsdb *pTsdb, const void *key, SLastCol **ppCol);
 int32_t  tsdbLastStoreTestSetComplete(STsdb *pTsdb, bool complete);
 #endif

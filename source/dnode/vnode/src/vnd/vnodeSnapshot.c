@@ -1071,6 +1071,11 @@ int32_t vnodeSnapWriterClose(SVSnapWriter *pWriter, int8_t rollback, SSnapshot *
 #endif
   // commit json
   if (!rollback) {
+    // last.db describes the data files that are about to be replaced. Drop it before anything is
+    // committed, so that a crash halfway cannot bring the old values back.
+    code = tsdbLastStoreReset(pVnode->pTsdb);
+    if (code) goto _exit;
+
     pWriter->info.state.committed = pWriter->ever;
     pVnode->config = pWriter->info.config;
     // vnode.json and the tsdb runtime keep cache must be updated together.
@@ -1111,6 +1116,12 @@ int32_t vnodeSnapWriterClose(SVSnapWriter *pWriter, int8_t rollback, SSnapshot *
 
   if (pWriter->pTsdbSnapMEDIUMWriter) {
     code = tsdbSnapMediumWriterClose(&pWriter->pTsdbSnapMEDIUMWriter, rollback);
+    if (code) goto _exit;
+  }
+
+  if (!rollback) {
+    // A rebuild started since the first reset may have read the old files; this invalidates it.
+    code = tsdbLastStoreReset(pVnode->pTsdb);
     if (code) goto _exit;
   }
 #ifdef USE_TQ

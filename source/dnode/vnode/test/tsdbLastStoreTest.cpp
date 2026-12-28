@@ -389,6 +389,8 @@ TEST_F(TsdbLastStoreTest, FileCommitDeleteReloadAndCompleteFlag) {
   EXPECT_FALSE(tsdb.lastStoreComplete);
   EXPECT_FALSE(taosCheckExistFile(stale.c_str()));
   EXPECT_GT(tsdb.lastStoreFileSize, 0);
+  // An incomplete store never caches values; mark it complete like a rebuilt store.
+  ASSERT_EQ(tsdbLastStoreTestSetComplete(&tsdb, true), TSDB_CODE_SUCCESS);
 
   SLastStoreTestKey key1 = MakeKey(1001, 1, kLflagLastRow);
   SLastCol col1 = MakeFixedCol(100, 1, TSDB_DATA_TYPE_INT, 11);
@@ -449,6 +451,7 @@ TEST_F(TsdbLastStoreTest, FileRecoversTruncatedTail) {
   tsdb.pVnode = &vnode;
   strncpy(tsdb.name, "tsdb", sizeof(tsdb.name) - 1);
   ASSERT_EQ(tsdbLastStoreTestOpen(&tsdb), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(tsdbLastStoreTestSetComplete(&tsdb, true), TSDB_CODE_SUCCESS);
   SLastStoreTestKey key = MakeKey(77, 3, kLflagLast);
   SLastCol col = MakeFixedCol(555, 3, TSDB_DATA_TYPE_BIGINT, 888);
   tsdbLastStoreTestMarkDirty(&tsdb, &key, 0, &col);
@@ -475,4 +478,272 @@ TEST_F(TsdbLastStoreTest, FileRecoversTruncatedTail) {
   EXPECT_EQ(got->colVal.value.val, 888);
   FreeCol(got);
   tsdbLastStoreTestClose(&reopened);
+}
+
+TEST_F(TsdbLastStoreTest, OutOfOrderWriteKeepsNewerRow) {
+  char tmpl[] = "/tmp/tsdb_last_store_ooo_XXXXXX";
+  char *dir = mkdtemp(tmpl);
+  ASSERT_NE(dir, nullptr);
+  tmpDir_ = dir;
+  std::string tsdbDir = tmpDir_ + "/tsdb";
+  ASSERT_EQ(taosMulMkDir(tsdbDir.c_str()), 0);
+
+  SVnode vnode{};
+  vnode.path = const_cast<char *>(tmpDir_.c_str());
+  STsdb tsdb{};
+  tsdb.pVnode = &vnode;
+  strncpy(tsdb.name, "tsdb", sizeof(tsdb.name) - 1);
+  ASSERT_EQ(tsdbLastStoreTestOpen(&tsdb), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(tsdbLastStoreTestSetComplete(&tsdb, true), TSDB_CODE_SUCCESS);
+
+  SLastStoreTestKey key = MakeKey(2001, 1, kLflagLastRow);
+  SLastCol newer = MakeFixedCol(100, 1, TSDB_DATA_TYPE_INT, 11);
+  SLastCol older = MakeFixedCol(50, 1, TSDB_DATA_TYPE_INT, 22);
+
+  tsdbLastStoreTestMarkDirty(&tsdb, &key, 0, &newer);
+  ASSERT_EQ(tsdbLastStoreTestCommit(&tsdb), TSDB_CODE_SUCCESS);
+  // A later commit with an older row must not replace the newer cached value.
+  tsdbLastStoreTestMarkDirty(&tsdb, &key, 0, &older);
+  ASSERT_EQ(tsdbLastStoreTestCommit(&tsdb), TSDB_CODE_SUCCESS);
+
+  SLastCol *got = nullptr;
+  ASSERT_EQ(tsdbLastStoreTestGet(&tsdb, &key, &got), TSDB_CODE_SUCCESS);
+  ASSERT_NE(got, nullptr);
+  EXPECT_EQ(got->rowKey.ts, 100);
+  EXPECT_EQ(got->colVal.value.val, 11);
+  FreeCol(got);
+
+  SLastCol newest = MakeFixedCol(150, 1, TSDB_DATA_TYPE_INT, 33);
+  tsdbLastStoreTestMarkDirty(&tsdb, &key, 0, &newest);
+  ASSERT_EQ(tsdbLastStoreTestCommit(&tsdb), TSDB_CODE_SUCCESS);
+  got = nullptr;
+  ASSERT_EQ(tsdbLastStoreTestGet(&tsdb, &key, &got), TSDB_CODE_SUCCESS);
+  ASSERT_NE(got, nullptr);
+  EXPECT_EQ(got->rowKey.ts, 150);
+  EXPECT_EQ(got->colVal.value.val, 33);
+  FreeCol(got);
+  tsdbLastStoreTestClose(&tsdb);
+}
+
+TEST_F(TsdbLastStoreTest, DeleteRangeKeepsFloorAndBlocksOlderWrites) {
+  char tmpl[] = "/tmp/tsdb_last_store_delr_XXXXXX";
+  char *dir = mkdtemp(tmpl);
+  ASSERT_NE(dir, nullptr);
+  tmpDir_ = dir;
+  std::string tsdbDir = tmpDir_ + "/tsdb";
+  ASSERT_EQ(taosMulMkDir(tsdbDir.c_str()), 0);
+
+  SVnode vnode{};
+  vnode.path = const_cast<char *>(tmpDir_.c_str());
+  STsdb tsdb{};
+  tsdb.pVnode = &vnode;
+  strncpy(tsdb.name, "tsdb", sizeof(tsdb.name) - 1);
+  ASSERT_EQ(tsdbLastStoreTestOpen(&tsdb), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(tsdbLastStoreTestSetComplete(&tsdb, true), TSDB_CODE_SUCCESS);
+
+  SLastStoreTestKey key = MakeKey(2002, 1, kLflagLast);
+  SLastCol col = MakeFixedCol(100, 1, TSDB_DATA_TYPE_INT, 11);
+  tsdbLastStoreTestMarkDirty(&tsdb, &key, 0, &col);
+  ASSERT_EQ(tsdbLastStoreTestCommit(&tsdb), TSDB_CODE_SUCCESS);
+
+  // Delete the cached row: the key must fall back to raw data (NOT_FOUND here), and
+  // a later write older than the deleted row must not revive a cached value.
+  tsdbLastStoreTestDeleteRange(&tsdb, &key, 90, 110);
+  ASSERT_EQ(tsdbLastStoreTestCommit(&tsdb), TSDB_CODE_SUCCESS);
+  SLastCol *got = nullptr;
+  EXPECT_EQ(tsdbLastStoreTestGet(&tsdb, &key, &got), TSDB_CODE_NOT_FOUND);
+  SLastCol older = MakeFixedCol(80, 1, TSDB_DATA_TYPE_INT, 44);
+  tsdbLastStoreTestMarkDirty(&tsdb, &key, 0, &older);
+  ASSERT_EQ(tsdbLastStoreTestCommit(&tsdb), TSDB_CODE_SUCCESS);
+  got = nullptr;
+  EXPECT_EQ(tsdbLastStoreTestGet(&tsdb, &key, &got), TSDB_CODE_NOT_FOUND);
+
+  // A newer row than the deleted one is cached again.
+  SLastCol newer = MakeFixedCol(120, 1, TSDB_DATA_TYPE_INT, 55);
+  tsdbLastStoreTestMarkDirty(&tsdb, &key, 0, &newer);
+  ASSERT_EQ(tsdbLastStoreTestCommit(&tsdb), TSDB_CODE_SUCCESS);
+  got = nullptr;
+  ASSERT_EQ(tsdbLastStoreTestGet(&tsdb, &key, &got), TSDB_CODE_SUCCESS);
+  ASSERT_NE(got, nullptr);
+  EXPECT_EQ(got->rowKey.ts, 120);
+  EXPECT_EQ(got->colVal.value.val, 55);
+  FreeCol(got);
+  tsdbLastStoreTestClose(&tsdb);
+}
+
+TEST_F(TsdbLastStoreTest, IncompleteStoreDoesNotCacheValues) {
+  char tmpl[] = "/tmp/tsdb_last_store_inc_XXXXXX";
+  char *dir = mkdtemp(tmpl);
+  ASSERT_NE(dir, nullptr);
+  tmpDir_ = dir;
+  std::string tsdbDir = tmpDir_ + "/tsdb";
+  ASSERT_EQ(taosMulMkDir(tsdbDir.c_str()), 0);
+
+  SVnode vnode{};
+  vnode.path = const_cast<char *>(tmpDir_.c_str());
+  STsdb tsdb{};
+  tsdb.pVnode = &vnode;
+  strncpy(tsdb.name, "tsdb", sizeof(tsdb.name) - 1);
+  ASSERT_EQ(tsdbLastStoreTestOpen(&tsdb), TSDB_CODE_SUCCESS);
+  EXPECT_FALSE(tsdb.lastStoreComplete);
+
+  SLastStoreTestKey key = MakeKey(2003, 1, kLflagLastRow);
+  SLastCol col = MakeFixedCol(100, 1, TSDB_DATA_TYPE_INT, 11);
+  tsdbLastStoreTestMarkDirty(&tsdb, &key, 0, &col);
+  ASSERT_EQ(tsdbLastStoreTestCommit(&tsdb), TSDB_CODE_SUCCESS);
+  SLastCol *got = nullptr;
+  EXPECT_EQ(tsdbLastStoreTestGet(&tsdb, &key, &got), TSDB_CODE_NOT_FOUND);
+  EXPECT_EQ(tsdb.lastStoreFileSize, (int64_t)12);
+
+  // After the store becomes complete, newly written values are cached again.
+  ASSERT_EQ(tsdbLastStoreTestSetComplete(&tsdb, true), TSDB_CODE_SUCCESS);
+  tsdbLastStoreTestMarkDirty(&tsdb, &key, 0, &col);
+  ASSERT_EQ(tsdbLastStoreTestCommit(&tsdb), TSDB_CODE_SUCCESS);
+  got = nullptr;
+  ASSERT_EQ(tsdbLastStoreTestGet(&tsdb, &key, &got), TSDB_CODE_SUCCESS);
+  ASSERT_NE(got, nullptr);
+  EXPECT_EQ(got->colVal.value.val, 11);
+  FreeCol(got);
+  tsdbLastStoreTestClose(&tsdb);
+}
+
+TEST_F(TsdbLastStoreTest, CompactKeepsNoCacheFloor) {
+  char tmpl[] = "/tmp/tsdb_last_store_cmp_XXXXXX";
+  char *dir = mkdtemp(tmpl);
+  ASSERT_NE(dir, nullptr);
+  tmpDir_ = dir;
+  std::string tsdbDir = tmpDir_ + "/tsdb";
+  ASSERT_EQ(taosMulMkDir(tsdbDir.c_str()), 0);
+
+  SVnode vnode{};
+  vnode.path = const_cast<char *>(tmpDir_.c_str());
+  STsdb tsdb{};
+  tsdb.pVnode = &vnode;
+  strncpy(tsdb.name, "tsdb", sizeof(tsdb.name) - 1);
+  ASSERT_EQ(tsdbLastStoreTestOpen(&tsdb), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(tsdbLastStoreTestSetComplete(&tsdb, true), TSDB_CODE_SUCCESS);
+
+  SLastStoreTestKey key = MakeKey(2004, 1, kLflagLast);
+  SLastCol col = MakeFixedCol(100, 1, TSDB_DATA_TYPE_INT, 11);
+  tsdbLastStoreTestMarkDirty(&tsdb, &key, 0, &col);
+  ASSERT_EQ(tsdbLastStoreTestCommit(&tsdb), TSDB_CODE_SUCCESS);
+  tsdbLastStoreTestDeleteRange(&tsdb, &key, 90, 110);
+  ASSERT_EQ(tsdbLastStoreTestCommit(&tsdb), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(tsdbLastStoreTestCompact(&tsdb), TSDB_CODE_SUCCESS);
+
+  // The NO_CACHE floor survives compaction: older writes stay ignored, reads fall back.
+  SLastCol older = MakeFixedCol(80, 1, TSDB_DATA_TYPE_INT, 44);
+  tsdbLastStoreTestMarkDirty(&tsdb, &key, 0, &older);
+  ASSERT_EQ(tsdbLastStoreTestCommit(&tsdb), TSDB_CODE_SUCCESS);
+  SLastCol *got = nullptr;
+  EXPECT_EQ(tsdbLastStoreTestGet(&tsdb, &key, &got), TSDB_CODE_NOT_FOUND);
+  tsdbLastStoreTestClose(&tsdb);
+}
+
+TEST_F(TsdbLastStoreTest, UnknownVersionFileIsDiscarded) {
+  char tmpl[] = "/tmp/tsdb_last_store_ver_XXXXXX";
+  char *dir = mkdtemp(tmpl);
+  ASSERT_NE(dir, nullptr);
+  tmpDir_ = dir;
+  std::string tsdbDir = tmpDir_ + "/tsdb";
+  ASSERT_EQ(taosMulMkDir(tsdbDir.c_str()), 0);
+  std::string lastDir = tsdbDir + "/last";
+  ASSERT_EQ(taosMulMkDir(lastDir.c_str()), 0);
+  std::string path = lastDir + "/last.db";
+  TdFilePtr f = taosOpenFile(path.c_str(), TD_FILE_CREATE | TD_FILE_READ | TD_FILE_WRITE | TD_FILE_TRUNC);
+  ASSERT_NE(f, nullptr);
+  uint8_t old[64] = {0};
+  memcpy(old, "LSTC", 4);
+  uint32_t ver = 0x7fffffff;
+  memcpy(old + 4, &ver, 4);
+  ASSERT_EQ(taosPWriteFile(f, old, sizeof(old), 0), (int64_t)sizeof(old));
+  taosCloseFile(&f);
+
+  SVnode vnode{};
+  vnode.path = const_cast<char *>(tmpDir_.c_str());
+  STsdb tsdb{};
+  tsdb.pVnode = &vnode;
+  strncpy(tsdb.name, "tsdb", sizeof(tsdb.name) - 1);
+  ASSERT_EQ(tsdbLastStoreTestOpen(&tsdb), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(tsdb.lastStoreFileSize, (int64_t)12);
+  EXPECT_FALSE(tsdb.lastStoreComplete);
+  ASSERT_EQ(tsdbLastStoreTestSetComplete(&tsdb, true), TSDB_CODE_SUCCESS);
+
+  // Updates written after discarding the old file must land at a sane offset and persist.
+  SLastStoreTestKey key = MakeKey(2005, 1, kLflagLastRow);
+  SLastCol col = MakeFixedCol(100, 1, TSDB_DATA_TYPE_INT, 11);
+  tsdbLastStoreTestMarkDirty(&tsdb, &key, 0, &col);
+  ASSERT_EQ(tsdbLastStoreTestCommit(&tsdb), TSDB_CODE_SUCCESS);
+  SLastCol *got = nullptr;
+  ASSERT_EQ(tsdbLastStoreTestGet(&tsdb, &key, &got), TSDB_CODE_SUCCESS);
+  ASSERT_NE(got, nullptr);
+  EXPECT_EQ(got->colVal.value.val, 11);
+  FreeCol(got);
+  tsdbLastStoreTestClose(&tsdb);
+
+  STsdb reopened{};
+  reopened.pVnode = &vnode;
+  strncpy(reopened.name, "tsdb", sizeof(reopened.name) - 1);
+  ASSERT_EQ(tsdbLastStoreTestOpen(&reopened), TSDB_CODE_SUCCESS);
+  got = nullptr;
+  ASSERT_EQ(tsdbLastStoreTestGet(&reopened, &key, &got), TSDB_CODE_SUCCESS);
+  ASSERT_NE(got, nullptr);
+  EXPECT_EQ(got->colVal.value.val, 11);
+  FreeCol(got);
+  tsdbLastStoreTestClose(&reopened);
+}
+
+TEST_F(TsdbLastStoreTest, CompositePkSameTsKeepsNewerPk) {
+  char tmpl[] = "/tmp/tsdb_last_store_pk_XXXXXX";
+  char *dir = mkdtemp(tmpl);
+  ASSERT_NE(dir, nullptr);
+  tmpDir_ = dir;
+  std::string tsdbDir = tmpDir_ + "/tsdb";
+  ASSERT_EQ(taosMulMkDir(tsdbDir.c_str()), 0);
+
+  SVnode vnode{};
+  vnode.path = const_cast<char *>(tmpDir_.c_str());
+  STsdb tsdb{};
+  tsdb.pVnode = &vnode;
+  strncpy(tsdb.name, "tsdb", sizeof(tsdb.name) - 1);
+  ASSERT_EQ(tsdbLastStoreTestOpen(&tsdb), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(tsdbLastStoreTestSetComplete(&tsdb, true), TSDB_CODE_SUCCESS);
+
+  auto makePkCol = [](int64_t ts, int64_t pkVal, int64_t dataVal) {
+    SLastCol c = MakeFixedCol(ts, 1, TSDB_DATA_TYPE_INT, dataVal);
+    c.rowKey.numOfPKs = 1;
+    c.rowKey.pks[0].type = TSDB_DATA_TYPE_INT;
+    c.rowKey.pks[0].val = pkVal;
+    return c;
+  };
+
+  SLastStoreTestKey key = MakeKey(3001, 1, kLflagLast);
+  SLastCol newerPk = makePkCol(100, 5, 50);
+  SLastCol olderPk = makePkCol(100, 2, 20);
+  SLastCol newestPk = makePkCol(100, 9, 90);
+
+  tsdbLastStoreTestMarkDirty(&tsdb, &key, 0, &newerPk);
+  ASSERT_EQ(tsdbLastStoreTestCommit(&tsdb), TSDB_CODE_SUCCESS);
+  // Same ts, smaller pk: must not replace the cached row.
+  tsdbLastStoreTestMarkDirty(&tsdb, &key, 0, &olderPk);
+  ASSERT_EQ(tsdbLastStoreTestCommit(&tsdb), TSDB_CODE_SUCCESS);
+
+  SLastCol *got = nullptr;
+  ASSERT_EQ(tsdbLastStoreTestGet(&tsdb, &key, &got), TSDB_CODE_SUCCESS);
+  ASSERT_NE(got, nullptr);
+  EXPECT_EQ(got->rowKey.numOfPKs, 1);
+  EXPECT_EQ(got->rowKey.pks[0].val, 5);
+  EXPECT_EQ(got->colVal.value.val, 50);
+  FreeCol(got);
+
+  // Same ts, larger pk: replaces the cached row.
+  tsdbLastStoreTestMarkDirty(&tsdb, &key, 0, &newestPk);
+  ASSERT_EQ(tsdbLastStoreTestCommit(&tsdb), TSDB_CODE_SUCCESS);
+  got = nullptr;
+  ASSERT_EQ(tsdbLastStoreTestGet(&tsdb, &key, &got), TSDB_CODE_SUCCESS);
+  ASSERT_NE(got, nullptr);
+  EXPECT_EQ(got->rowKey.pks[0].val, 9);
+  EXPECT_EQ(got->colVal.value.val, 90);
+  FreeCol(got);
+  tsdbLastStoreTestClose(&tsdb);
 }
