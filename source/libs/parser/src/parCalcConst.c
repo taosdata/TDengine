@@ -159,7 +159,10 @@ static EDealRes rewriteCalcConstValue(SNode** pNode, void* pContext) {
     return DEAL_RES_CONTINUE;
   } else if (QUERY_NODE_OPERATOR == nodeType(*pNode)) {
     SOperatorNode* pOp = (SOperatorNode*)*pNode;
-    if (OP_TYPE_EQUAL == pOp->opType && (TSDB_DATA_TYPE_TIMESTAMP == ((SExprNode*)pOp->pLeft)->resType.type || TSDB_DATA_TYPE_TIMESTAMP == ((SExprNode*)pOp->pRight)->resType.type)) {
+    if ((OP_TYPE_EQUAL == pOp->opType || OP_TYPE_NULL_SAFE_EQUAL == pOp->opType) && NULL != pOp->pLeft &&
+        NULL != pOp->pRight &&
+        (TSDB_DATA_TYPE_TIMESTAMP == ((SExprNode*)pOp->pLeft)->resType.type ||
+         TSDB_DATA_TYPE_TIMESTAMP == ((SExprNode*)pOp->pRight)->resType.type)) {
       code = calcConstNode(&pOp->pLeft);
       if (TSDB_CODE_SUCCESS == code) {
         code = calcConstNode(&pOp->pRight);

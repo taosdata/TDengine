@@ -2817,6 +2817,23 @@ int32_t vectorBitNot(SScalarParam *pLeft, SScalarParam *pRight, SScalarParam *pO
   return vectorBitDispatch(pLeft, NULL, pOut, _ord, OP_TYPE_BIT_NOT);
 }
 
+// Set the result of a NULL-safe comparison when at least one operand is NULL.
+// NULL <=> NULL is true; exactly one NULL is false. The result is never NULL.
+static void sclSetNullSafeNullResult(SScalarParam* pOut, int32_t row, bool leftNull, bool rightNull) {
+  // Use int8_t like the other bool-producing vector helpers, and clear any
+  // stale NULL mark so the result is always a real 0/1 value.
+  int8_t result = (leftNull && rightNull) ? 1 : 0;
+  colDataSetInt8(pOut->columnData, row, &result);
+  colDataClearNull_f(pOut->columnData->nullbitmap, row);
+  if (result) {
+    ++pOut->numOfQualified;
+  }
+}
+
+// Return true when the operator is the NULL-safe equal operator. SSclCompareCtx
+// already carries optr, so no extra flag is needed in the public structure.
+static bool sclIsNullSafeCompare(int32_t optr) { return optr == OP_TYPE_NULL_SAFE_EQUAL; }
+
 int32_t vectorCompareWithHashParam(SSclCompareCtx *pCtx) {
   int32_t     code = TSDB_CODE_SUCCESS, i = pCtx->startIndex;
   SHashParam *pHParam = &pCtx->pRight->hashParam;
@@ -2942,10 +2959,14 @@ int32_t vectorCompareBetweenMathTypes(SSclCompareCtx *pCtx) {
     return TSDB_CODE_QRY_INVALID_INPUT;
   }
   bool   *pRes = (bool *)pCtx->pOut->columnData->pData;
-  bool    chkTrue = pCtx->pRight->remoteParam.hasRemoteParam && !pCtx->isAny;
-  bool    chkFalse = pCtx->pRight->remoteParam.hasRemoteParam && pCtx->isAny;
-  bool    hasNull = pCtx->pRight->remoteParam.hasRemoteParam && pCtx->pRight->remoteParam.hasNull;
+  // Remote-parameter three-valued logic must not touch NULL-safe equal: its
+  // result is always 0/1, never NULL.
+  bool    nullSafe = sclIsNullSafeCompare(pCtx->optr);
+  bool    chkTrue = !nullSafe && pCtx->pRight->remoteParam.hasRemoteParam && !pCtx->isAny;
+  bool    chkFalse = !nullSafe && pCtx->pRight->remoteParam.hasRemoteParam && pCtx->isAny;
+  bool    hasNull = !nullSafe && pCtx->pRight->remoteParam.hasRemoteParam && pCtx->pRight->remoteParam.hasNull;
   int32_t code = TSDB_CODE_SUCCESS;
+  int32_t nullSafeNullRows = 0;
 
   if (!(pCtx->pLeft->columnData->hasNull || pCtx->pRight->columnData->hasNull)) {
     for (int32_t i = pCtx->startIndex; i < pCtx->endIndex && i >= 0; i++) {
@@ -2966,6 +2987,9 @@ int32_t vectorCompareBetweenMathTypes(SSclCompareCtx *pCtx) {
       }
     }
 
+    if (nullSafe) {
+      sclDebug("null-safe compare math fast path, qualified:%d", *pCtx->qualifiedNum);
+    }
     return code;
   }
 
@@ -2974,8 +2998,15 @@ int32_t vectorCompareBetweenMathTypes(SSclCompareCtx *pCtx) {
     int32_t rightIndex = (i >= pCtx->pRight->numOfRows) ? 0 : i;
 
     if (colDataIsNull_f(pCtx->pLeft->columnData, leftIndex) || colDataIsNull_f(pCtx->pRight->columnData, rightIndex)) {
-      pRes[i] = false;
-      colDataSetNULL(pCtx->pOut->columnData, i);
+      if (nullSafe) {
+        // Keep NULL operands: the NULL-safe result is 1/0 instead of NULL.
+        sclSetNullSafeNullResult(pCtx->pOut, i, colDataIsNull_f(pCtx->pLeft->columnData, leftIndex),
+                                 colDataIsNull_f(pCtx->pRight->columnData, rightIndex));
+        ++nullSafeNullRows;
+      } else {
+        pRes[i] = false;
+        colDataSetNULL(pCtx->pOut->columnData, i);
+      }
       continue;
     }
 
@@ -2993,22 +3024,36 @@ int32_t vectorCompareBetweenMathTypes(SSclCompareCtx *pCtx) {
     }
   }
 
+  if (nullSafe) {
+    sclDebug("null-safe compare math completed, nullRows:%d qualified:%d", nullSafeNullRows, *pCtx->qualifiedNum);
+  }
   return code;
 }
 
 int32_t vectorCompareIncludeVarTypes(SSclCompareCtx *pCtx) {
-  bool chkTrue = pCtx->pRight->remoteParam.hasRemoteParam && !pCtx->isAny;
-  bool chkFalse = pCtx->pRight->remoteParam.hasRemoteParam && pCtx->isAny;
-  bool hasNull = pCtx->pRight->remoteParam.hasRemoteParam && pCtx->pRight->remoteParam.hasNull;
+  // Remote-parameter three-valued logic must not touch NULL-safe equal: its
+  // result is always 0/1, never NULL.
+  bool nullSafe = sclIsNullSafeCompare(pCtx->optr);
+  bool chkTrue = !nullSafe && pCtx->pRight->remoteParam.hasRemoteParam && !pCtx->isAny;
+  bool chkFalse = !nullSafe && pCtx->pRight->remoteParam.hasRemoteParam && pCtx->isAny;
+  bool hasNull = !nullSafe && pCtx->pRight->remoteParam.hasRemoteParam && pCtx->pRight->remoteParam.hasNull;
+  int32_t nullSafeNullRows = 0;
 
   for (int32_t i = pCtx->startIndex; i < pCtx->endIndex; i++) {
     int32_t leftIndex = (i >= pCtx->pLeft->numOfRows) ? 0 : i;
     int32_t rightIndex = (i >= pCtx->pRight->numOfRows) ? 0 : i;
 
     if (IS_HELPER_NULL(pCtx->pLeft->columnData, leftIndex) || IS_HELPER_NULL(pCtx->pRight->columnData, rightIndex)) {
-      bool res = false;
-      colDataSetInt8(pCtx->pOut->columnData, i, (int8_t *)&res);
-      colDataSetNULL(pCtx->pOut->columnData, i);
+      if (nullSafe) {
+        // Keep NULL operands: the NULL-safe result is 1/0 instead of NULL.
+        sclSetNullSafeNullResult(pCtx->pOut, i, IS_HELPER_NULL(pCtx->pLeft->columnData, leftIndex),
+                                 IS_HELPER_NULL(pCtx->pRight->columnData, rightIndex));
+        ++nullSafeNullRows;
+      } else {
+        bool res = false;
+        colDataSetInt8(pCtx->pOut->columnData, i, (int8_t *)&res);
+        colDataSetNULL(pCtx->pOut->columnData, i);
+      }
       continue;
     }
 
@@ -3078,6 +3123,9 @@ int32_t vectorCompareIncludeVarTypes(SSclCompareCtx *pCtx) {
     }
   }
 
+  if (nullSafe) {
+    sclDebug("null-safe compare var types completed, nullRows:%d qualified:%d", nullSafeNullRows, *pCtx->qualifiedNum);
+  }
   return TSDB_CODE_SUCCESS;
 }
 
@@ -3085,6 +3133,13 @@ static int32_t vectorCompareTimestampPrecision(SScalarParam* pLeft, SScalarParam
                                                int32_t startIndex, int32_t numOfRows, int32_t optr);
 
 int32_t vectorCompareWithRemoteParam(SSclCompareCtx *pCtx) {
+  // This path implements SQL three-valued logic (broadcast NULL means the
+  // whole result is NULL). NULL-safe equal must never reach it: doVectorCompare
+  // routes those operators through the direct compare path instead.
+  if (sclIsNullSafeCompare(pCtx->optr)) {
+    sclError("NULL-safe equal must not use remote parameter compare path");
+    return TSDB_CODE_QRY_INVALID_INPUT;
+  }
   SRemoteParam *pRemote = &pCtx->pRight->remoteParam;
   int32_t       code = TSDB_CODE_SUCCESS, i = pCtx->startIndex;
 
@@ -3127,12 +3182,16 @@ int32_t vectorCompareWithRemoteParam(SSclCompareCtx *pCtx) {
 int32_t doVectorCompare(SSclCompareCtx *pCtx) {
   int32_t code = TSDB_CODE_SUCCESS;
 
-  if (pCtx->pRight->hashParam.hasHashParam) {
-    return vectorCompareWithHashParam(pCtx);
-  }
+  // Hash and remote parameter paths assume SQL three-valued logic. NULL-safe
+  // equal has different NULL semantics, so always use the direct compare path.
+  if (!sclIsNullSafeCompare(pCtx->optr)) {
+    if (pCtx->pRight->hashParam.hasHashParam) {
+      return vectorCompareWithHashParam(pCtx);
+    }
 
-  if (pCtx->pRight->remoteParam.hasRemoteParam) {
-    return vectorCompareWithRemoteParam(pCtx);
+    if (pCtx->pRight->remoteParam.hasRemoteParam) {
+      return vectorCompareWithRemoteParam(pCtx);
+    }
   }
 
   if (IS_MATHABLE_TYPE(GET_PARAM_TYPE(pCtx->pLeft)) && IS_MATHABLE_TYPE(GET_PARAM_TYPE(pCtx->pRight))) {
@@ -3146,12 +3205,20 @@ static int32_t vectorCompareTimestampPrecision(SScalarParam* pLeft, SScalarParam
                                                int32_t startIndex, int32_t numOfRows, int32_t optr) {
   int32_t start = startIndex < 0 ? 0 : startIndex;
   int32_t end = startIndex < 0 ? TMAX(pLeft->numOfRows, pRight->numOfRows) : start + numOfRows;
+  int32_t nullSafeNullRows = 0;
   pOut->numOfRows = startIndex < 0 ? end : pOut->numOfRows;
   for (int32_t row = start; row < end; ++row) {
     int32_t leftRow = pLeft->numOfRows == 1 ? 0 : row;
     int32_t rightRow = pRight->numOfRows == 1 ? 0 : row;
     if (colDataIsNull_s(pLeft->columnData, leftRow) || colDataIsNull_s(pRight->columnData, rightRow)) {
-      colDataSetNULL(pOut->columnData, row);
+      if (sclIsNullSafeCompare(optr)) {
+        // Keep NULL operands: the NULL-safe result is 1/0 instead of NULL.
+        sclSetNullSafeNullResult(pOut, row, colDataIsNull_s(pLeft->columnData, leftRow),
+                                 colDataIsNull_s(pRight->columnData, rightRow));
+        ++nullSafeNullRows;
+      } else {
+        colDataSetNULL(pOut->columnData, row);
+      }
       continue;
     }
     int64_t left = 0, right = 0;
@@ -3166,11 +3233,12 @@ static int32_t vectorCompareTimestampPrecision(SScalarParam* pLeft, SScalarParam
       case OP_TYPE_GREATER_EQUAL: result = comparison >= 0; break;
       case OP_TYPE_LOWER_THAN: result = comparison < 0; break;
       case OP_TYPE_LOWER_EQUAL: result = comparison <= 0; break;
+      case OP_TYPE_NULL_SAFE_EQUAL: result = comparison == 0; break;
       case OP_TYPE_EQUAL: result = comparison == 0; break;
       case OP_TYPE_NOT_EQUAL: result = comparison != 0; break;
       default: return TSDB_CODE_QRY_INVALID_INPUT;
     }
-    if (pRight->remoteParam.hasRemoteParam && pRight->remoteParam.hasNull) {
+    if (!sclIsNullSafeCompare(optr) && pRight->remoteParam.hasRemoteParam && pRight->remoteParam.hasNull) {
       bool isAny = ((optr == OP_TYPE_GREATER_EQUAL || optr == OP_TYPE_GREATER_THAN) &&
                     pRight->remoteParam.isMinVal) ||
                    ((optr == OP_TYPE_LOWER_EQUAL || optr == OP_TYPE_LOWER_THAN) &&
@@ -3182,6 +3250,10 @@ static int32_t vectorCompareTimestampPrecision(SScalarParam* pLeft, SScalarParam
     }
     colDataSetInt8(pOut->columnData, row, (int8_t*)&result);
     pOut->numOfQualified += result;
+  }
+  if (sclIsNullSafeCompare(optr)) {
+    sclDebug("null-safe compare timestamp completed, nullRows:%d qualified:%d", nullSafeNullRows,
+             pOut->numOfQualified);
   }
   return TSDB_CODE_SUCCESS;
 }
@@ -3249,7 +3321,14 @@ static int32_t vectorCompareBinaryLiteral(SScalarParam *left, SScalarParam *righ
     int32_t li = left->numOfRows == 1 ? 0 : row;
     int32_t ri = right->numOfRows == 1 ? 0 : row;
     if (IS_HELPER_NULL(left->columnData, li) || IS_HELPER_NULL(right->columnData, ri)) {
-      colDataSetNULL(out->columnData, row);
+      if (optr == OP_TYPE_NULL_SAFE_EQUAL) {
+        // NULL-safe equal is dispatched here before doVectorCompare(), so it
+        // must produce 1/0 instead of NULL just like the other compare paths.
+        sclSetNullSafeNullResult(out, row, IS_HELPER_NULL(left->columnData, li),
+                                 IS_HELPER_NULL(right->columnData, ri));
+      } else {
+        colDataSetNULL(out->columnData, row);
+      }
       continue;
     }
     int32_t lt = GET_PARAM_TYPE(left), rt = GET_PARAM_TYPE(right);
@@ -3276,6 +3355,7 @@ static int32_t vectorCompareBinaryLiteral(SScalarParam *left, SScalarParam *righ
     if (cmp == 0) cmp = (ll > rl) - (ll < rl);
     bool result = false;
     switch (optr) {
+      case OP_TYPE_NULL_SAFE_EQUAL: result = cmp == 0; break;
       case OP_TYPE_EQUAL: result = cmp == 0; break;
       case OP_TYPE_NOT_EQUAL: result = cmp != 0; break;
       case OP_TYPE_GREATER_THAN: result = cmp > 0; break;
@@ -3404,6 +3484,12 @@ int32_t vectorLowerEqual(SScalarParam *pLeft, SScalarParam *pRight, SScalarParam
 
 int32_t vectorEqual(SScalarParam *pLeft, SScalarParam *pRight, SScalarParam *pOut, int32_t _ord) {
   SCL_RET(vectorCompare(pLeft, pRight, pOut, _ord, OP_TYPE_EQUAL));
+}
+
+int32_t vectorNullSafeEqual(SScalarParam* pLeft, SScalarParam* pRight, SScalarParam* pOut, int32_t _ord) {
+  // Keep OP_TYPE_NULL_SAFE_EQUAL as optr so the NULL branches can see it.
+  // Do not reuse vectorEqual(): it hardcodes OP_TYPE_EQUAL.
+  SCL_RET(vectorCompare(pLeft, pRight, pOut, _ord, OP_TYPE_NULL_SAFE_EQUAL));
 }
 
 int32_t vectorNotEqual(SScalarParam *pLeft, SScalarParam *pRight, SScalarParam *pOut, int32_t _ord) {
@@ -3778,6 +3864,8 @@ _bin_scalar_fn_t getBinScalarOperatorFn(int32_t binFunctionId) {
       return vectorLower;
     case OP_TYPE_LOWER_EQUAL:
       return vectorLowerEqual;
+    case OP_TYPE_NULL_SAFE_EQUAL:
+      return vectorNullSafeEqual;
     case OP_TYPE_EQUAL:
       return vectorEqual;
     case OP_TYPE_NOT_EQUAL:

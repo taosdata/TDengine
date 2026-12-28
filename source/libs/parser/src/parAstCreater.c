@@ -2278,6 +2278,8 @@ _err:
 
 SNode* createOperatorNode(SAstCreateContext* pCxt, EOperatorType type, SNode* pLeft, SNode* pRight) {
   CHECK_PARSER_STATUS(pCxt);
+  // NULL-safe equal is a regular binary operator node. Its NULL semantics are
+  // implemented by the scalar evaluator, not by this generic AST builder.
   if (OP_TYPE_MINUS == type && QUERY_NODE_VALUE == nodeType(pLeft) &&
       !(((SValueNode*)pLeft)->flag & VALUE_FLAG_BINARY_LITERAL)) {
     SValueNode* pVal = (SValueNode*)pLeft;

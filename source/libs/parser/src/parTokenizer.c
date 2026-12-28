@@ -750,6 +750,14 @@ uint32_t tGetToken(const char* z, uint32_t* tokenId, char* dupQuoteChar) {
       return 1 + (z[1] == '=');
     }
     case '<': {
+      // NULL-safe equal "<=>" is three characters. Match it before the
+      // two-character operators so "<=" and "<>" keep their existing meaning.
+      // Check both look-ahead bytes explicitly instead of relying on C
+      // short-circuit order at the end of the input buffer.
+      if (z[1] != '\0' && z[2] != '\0' && z[1] == '=' && z[2] == '>') {
+        *tokenId = TK_NK_NULL_SAFE_EQ;
+        return 3;
+      }
       if (z[1] == '=') {
         *tokenId = TK_NK_LE;
         return 2;

@@ -528,6 +528,57 @@ TEST(columnTest, null_value_uses_scalar_filter) {
   blockDataDestroy(pBlock);
 }
 
+TEST(columnTest, null_safe_equal_scalar_filter_qualifies_null_rows) {
+  int32_t values[] = {1, 2};
+  SNode *pColumn = NULL;
+  SNode *pValue = NULL;
+  SNode *pPredicate = NULL;
+  SFilterInfo *pFilter = NULL;
+  SSDataBlock *pBlock = NULL;
+
+  ASSERT_EQ(flttMakeColumnNode(&pColumn, &pBlock, TSDB_DATA_TYPE_INT, sizeof(int32_t), 2, values),
+            TSDB_CODE_SUCCESS);
+  SColumnInfoData *pColumnData = (SColumnInfoData *)taosArrayGetLast(pBlock->pDataBlock);
+  ASSERT_NE(pColumnData, nullptr);
+  // NULL <=> NULL is true, so this row must survive the scalar filter.
+  ASSERT_EQ(colDataSetVal(pColumnData, 1, NULL, true), TSDB_CODE_SUCCESS);
+
+  ASSERT_EQ(nodesMakeNode(QUERY_NODE_VALUE, &pValue), TSDB_CODE_SUCCESS);
+  ((SValueNode *)pValue)->node.resType = ((SExprNode *)pColumn)->resType;
+  ((SValueNode *)pValue)->isNull = true;
+  ASSERT_EQ(flttMakeOpNode(&pPredicate, OP_TYPE_NULL_SAFE_EQUAL, TSDB_DATA_TYPE_BOOL, pColumn, pValue),
+            TSDB_CODE_SUCCESS);
+
+  // Enable scalar mode explicitly so this test does not depend on global
+  // filter options or on fltReviseRewriter's operator classification.
+  ASSERT_EQ(filterInitFromNode(pPredicate, &pFilter, FLT_OPTION_SCALAR_MODE, NULL), TSDB_CODE_SUCCESS);
+  ASSERT_NE(pFilter, nullptr);
+  EXPECT_TRUE(pFilter->scalarMode);
+  SFilterColumnParam param = {(int32_t)taosArrayGetSize(pBlock->pDataBlock), pBlock->pDataBlock};
+  ASSERT_EQ(filterSetDataFromSlotId(pFilter, &param), TSDB_CODE_SUCCESS);
+  SColumnInfoData *pResult = NULL;
+  int32_t resultStatus = 0;
+  ASSERT_EQ(filterExecute(pFilter, pBlock, &pResult, NULL, param.numOfCols, &resultStatus), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(resultStatus, FILTER_RESULT_PARTIAL_QUALIFIED);
+  ASSERT_NE(pResult, nullptr);
+  // SColumnInfoData does not carry a row count; the filter result has the
+  // same number of rows as the input block.
+  ASSERT_EQ(pBlock->info.rows, 2);
+  // The filter result is a bool column without NULL marks: false for the
+  // non-NULL row and true for the NULL row.
+  EXPECT_FALSE(colDataIsNull_s(pResult, 0));
+  EXPECT_FALSE(colDataIsNull_s(pResult, 1));
+  // Only the NULL row (index 1) satisfies NULL <=> NULL.
+  EXPECT_FALSE(*(bool *)colDataGetData(pResult, 0));
+  EXPECT_TRUE(*(bool *)colDataGetData(pResult, 1));
+
+  colDataDestroy(pResult);
+  taosMemoryFree(pResult);
+  filterFreeInfo(pFilter);
+  nodesDestroyNode(pPredicate);
+  blockDataDestroy(pBlock);
+}
+
 TEST(columnTest, blob_column_comparator_scope) {
   struct SBlobComparatorCase {
     EOperatorType opType;

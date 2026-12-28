@@ -70,7 +70,7 @@ int32_t taosParseShortWeekday(const char* str);
 %left UNION ALL MINUS EXCEPT INTERSECT.
 %left NK_PH.
 %right NOT.
-%left NK_LT NK_GT NK_LE NK_GE NK_EQ NK_NE NK_BANG_NE LIKE MATCH NMATCH REGEXP RLIKE CONTAINS BETWEEN IS IN.
+%left NK_LT NK_GT NK_LE NK_GE NK_EQ NK_NE NK_BANG_NE NK_NULL_SAFE_EQ LIKE MATCH NMATCH REGEXP RLIKE CONTAINS BETWEEN IS IN.
 %left NK_BITOR.
 %left NK_BITAND.
 %left NK_LSHIFT NK_RSHIFT.
@@ -3059,6 +3059,7 @@ quantified_compare_op(A) ::= NK_EQ.                                             
 %type compare_op                                                                  { EOperatorType }
 %destructor compare_op                                                            { }
 compare_op(A) ::= quantified_compare_op(B).                                       { A = B; }
+compare_op(A) ::= NK_NULL_SAFE_EQ.                                                { A = OP_TYPE_NULL_SAFE_EQUAL; }
 compare_op(A) ::= LIKE.                                                           { A = OP_TYPE_LIKE; }
 compare_op(A) ::= NOT LIKE.                                                       { A = OP_TYPE_NOT_LIKE; }
 compare_op(A) ::= MATCH.                                                          { A = OP_TYPE_MATCH; }

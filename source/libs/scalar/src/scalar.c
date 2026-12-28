@@ -3059,8 +3059,11 @@ EDealRes sclRewriteNonConstOperator(SNode **pNode, SScalarCtx *ctx) {
 
   if (node->pLeft && (QUERY_NODE_VALUE == nodeType(node->pLeft))) {
     SValueNode *valueNode = (SValueNode *)node->pLeft;
+    // NULL-safe equal must keep its NULL operands: the evaluator turns them
+    // into 1/0 instead of a typed NULL.
     if (SCL_IS_NULL_VALUE_NODE(valueNode) && 0 == valueNode->placeholderNo &&
         (node->opType != OP_TYPE_IS_NULL && node->opType != OP_TYPE_IS_NOT_NULL) &&
+        node->opType != OP_TYPE_NULL_SAFE_EQUAL &&
         (!sclContainsAggFuncNode(node->pRight)) && !SCL_IS_REMOTE_NODE(node->pRight)) {
       return sclRewriteNullInOptr(pNode, ctx, node->opType);
     }
@@ -3074,6 +3077,7 @@ EDealRes sclRewriteNonConstOperator(SNode **pNode, SScalarCtx *ctx) {
     SValueNode *valueNode = (SValueNode *)node->pRight;
     if (SCL_IS_NULL_VALUE_NODE(valueNode) && 0 == valueNode->placeholderNo &&
         (node->opType != OP_TYPE_IS_NULL && node->opType != OP_TYPE_IS_NOT_NULL) &&
+        node->opType != OP_TYPE_NULL_SAFE_EQUAL &&
         (!sclContainsAggFuncNode(node->pLeft)) && !SCL_IS_REMOTE_NODE(node->pLeft)) {
       return sclRewriteNullInOptr(pNode, ctx, node->opType);
     }
@@ -4944,6 +4948,7 @@ int32_t scalarGetOperatorResultType(SOperatorNode *pOp) {
     case OP_TYPE_GREATER_EQUAL:
     case OP_TYPE_LOWER_THAN:
     case OP_TYPE_LOWER_EQUAL:
+    case OP_TYPE_NULL_SAFE_EQUAL:
     case OP_TYPE_EQUAL:
     case OP_TYPE_NOT_EQUAL:
     case OP_TYPE_IS_NULL:

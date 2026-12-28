@@ -206,6 +206,10 @@ typedef enum EOperatorType {
   OP_TYPE_NOT_LIKE,
   OP_TYPE_MATCH,
   OP_TYPE_NMATCH,
+  // NULL-safe equal stays in the binary comparison section: 52 is inside
+  // SCL_IS_COMPARISON_OPERATOR's [40,108) range but outside the [40,45]
+  // equality-pruning range used by the planner.
+  OP_TYPE_NULL_SAFE_EQUAL = 52,
 
   // unary comparison operator
   OP_TYPE_IS_NULL = 100,
@@ -237,6 +241,7 @@ static const EOperatorType OPERATOR_ARRAY[] = {
 
     OP_TYPE_GREATER_THAN, OP_TYPE_GREATER_EQUAL, OP_TYPE_LOWER_THAN, OP_TYPE_LOWER_EQUAL, OP_TYPE_EQUAL,
     OP_TYPE_NOT_EQUAL, OP_TYPE_IN, OP_TYPE_NOT_IN, OP_TYPE_LIKE, OP_TYPE_NOT_LIKE, OP_TYPE_MATCH, OP_TYPE_NMATCH,
+    OP_TYPE_NULL_SAFE_EQUAL,
 
     OP_TYPE_IS_NULL, OP_TYPE_IS_NOT_NULL, OP_TYPE_IS_TRUE, OP_TYPE_IS_FALSE, OP_TYPE_IS_UNKNOWN, OP_TYPE_IS_NOT_TRUE,
     OP_TYPE_IS_NOT_FALSE, OP_TYPE_IS_NOT_UNKNOWN, OP_TYPE_EXISTS, OP_TYPE_NOT_EXISTS,

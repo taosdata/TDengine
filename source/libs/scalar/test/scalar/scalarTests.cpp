@@ -9627,6 +9627,189 @@ TEST(ScalarFunctionTest, stringBoundariesUseConnectionCharset) {
   colDataDestroy(&column);
 }
 
+TEST(ScalarCompareTest, NullSafeEqualUsesEqualityForNonNullValues) {
+  SColumnInfoData leftCol = createColumnInfoData(TSDB_DATA_TYPE_INT, 4, 0);
+  SColumnInfoData rightCol = createColumnInfoData(TSDB_DATA_TYPE_INT, 4, 1);
+  SColumnInfoData resultCol = createColumnInfoData(TSDB_DATA_TYPE_BOOL, sizeof(bool), 2);
+  SScalarParam left = {}, right = {}, output = {};
+  left.columnData = &leftCol;
+  left.numOfRows = 1;
+  right.columnData = &rightCol;
+  right.numOfRows = 1;
+  output.columnData = &resultCol;
+  ASSERT_EQ(colInfoDataEnsureCapacity(&leftCol, 1, true), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(colInfoDataEnsureCapacity(&rightCol, 1, true), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(colInfoDataEnsureCapacity(&resultCol, 1, true), TSDB_CODE_SUCCESS);
+  int32_t value = 7;
+  ASSERT_EQ(colDataSetVal(&leftCol, 0, reinterpret_cast<const char*>(&value), false), 0);
+  ASSERT_EQ(colDataSetVal(&rightCol, 0, reinterpret_cast<const char*>(&value), false), 0);
+
+  ASSERT_EQ(vectorCompareImpl(&left, &right, &output, -1, -1, OP_TYPE_NULL_SAFE_EQUAL), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(output.numOfRows, 1);
+  EXPECT_EQ(*reinterpret_cast<bool*>(colDataGetData(&resultCol, 0)), true);
+
+  // Also cover the public dispatch path so a missing registration in
+  // getBinScalarOperatorFn() cannot go unnoticed.
+  _bin_scalar_fn_t fn = getBinScalarOperatorFn(OP_TYPE_NULL_SAFE_EQUAL);
+  ASSERT_NE(nullptr, fn);
+  SScalarParam out2 = {};
+  out2.columnData = &resultCol;
+  ASSERT_EQ(fn(&left, &right, &out2, TSDB_ORDER_ASC), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(*reinterpret_cast<bool*>(colDataGetData(&resultCol, 0)), true);
+
+  colDataDestroy(&leftCol);
+  colDataDestroy(&rightCol);
+  colDataDestroy(&resultCol);
+}
+
+TEST(ScalarCompareTest, NullSafeEqualNullCombinations) {
+  const bool leftNulls[]  = {true,  true,  false, false};
+  const bool rightNulls[] = {true,  false, true,  false};
+  const bool expected[]   = {true,  false, false, true};
+
+  for (int32_t i = 0; i < 4; ++i) {
+    SColumnInfoData leftCol = createColumnInfoData(TSDB_DATA_TYPE_INT, 4, 0);
+    SColumnInfoData rightCol = createColumnInfoData(TSDB_DATA_TYPE_INT, 4, 1);
+    SColumnInfoData resultCol = createColumnInfoData(TSDB_DATA_TYPE_BOOL, sizeof(bool), 2);
+    SScalarParam left = {}, right = {}, output = {};
+    left.columnData = &leftCol;
+    left.numOfRows = 1;
+    right.columnData = &rightCol;
+    right.numOfRows = 1;
+    output.columnData = &resultCol;
+    ASSERT_EQ(colInfoDataEnsureCapacity(&leftCol, 1, true), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(colInfoDataEnsureCapacity(&rightCol, 1, true), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(colInfoDataEnsureCapacity(&resultCol, 1, true), TSDB_CODE_SUCCESS);
+    int32_t value = 7;
+    ASSERT_EQ(colDataSetVal(&leftCol, 0, reinterpret_cast<const char*>(&value), leftNulls[i]), 0);
+    ASSERT_EQ(colDataSetVal(&rightCol, 0, reinterpret_cast<const char*>(&value), rightNulls[i]), 0);
+
+    ASSERT_EQ(vectorCompareImpl(&left, &right, &output, -1, -1, OP_TYPE_NULL_SAFE_EQUAL), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(output.numOfRows, 1);
+    ASSERT_FALSE(colDataIsNull_s(&resultCol, 0));
+    EXPECT_EQ(*reinterpret_cast<bool*>(colDataGetData(&resultCol, 0)), expected[i]);
+
+    colDataDestroy(&leftCol);
+    colDataDestroy(&rightCol);
+    colDataDestroy(&resultCol);
+  }
+}
+
+TEST(ScalarConstantTest, NullSafeEqualConstantsFoldToBool) {
+  struct Case {
+    bool leftNull;
+    bool rightNull;
+    bool expected;
+  };
+  const Case cases[] = {{true, true, true}, {true, false, false}, {false, true, false}, {false, false, true}};
+
+  for (const auto& item : cases) {
+    SNode* left = NULL;
+    SNode* right = NULL;
+    SNode* op = NULL;
+    SNode* result = NULL;
+    // scltMakeValueNode() always calls assignVal(), so pass a valid buffer and
+    // mark the node NULL afterwards, matching the other scalar unit tests.
+    int32_t placeholder = 0;
+    ASSERT_EQ(scltMakeValueNode(&left, TSDB_DATA_TYPE_INT, &placeholder), TSDB_CODE_SUCCESS);
+    ((SValueNode*)left)->isNull = item.leftNull;
+    ASSERT_EQ(scltMakeValueNode(&right, TSDB_DATA_TYPE_INT, &placeholder), TSDB_CODE_SUCCESS);
+    ((SValueNode*)right)->isNull = item.rightNull;
+    ASSERT_EQ(scltMakeOpNode(&op, OP_TYPE_NULL_SAFE_EQUAL, TSDB_DATA_TYPE_BOOL, left, right), TSDB_CODE_SUCCESS);
+
+    ASSERT_EQ(scalarCalculateConstants(op, &result), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(nodeType(result), QUERY_NODE_VALUE);
+    EXPECT_EQ(((SValueNode*)result)->node.resType.type, TSDB_DATA_TYPE_BOOL);
+    EXPECT_FALSE(((SValueNode*)result)->isNull);
+    EXPECT_EQ(((SValueNode*)result)->datum.b, item.expected);
+    // scalarCalculateConstants() folds in place: it replaces the root operator
+    // node with the resulting value node (freeing op and its children), and
+    // returns that same root pointer. Destroy result only, never op as well.
+    nodesDestroyNode(result);
+  }
+}
+
+TEST(ScalarCompareTest, NullSafeEqualBroadcastsSingleRightRow) {
+  const int32_t rowNum = 3;
+  SColumnInfoData leftCol = createColumnInfoData(TSDB_DATA_TYPE_INT, 4, 0);
+  SColumnInfoData rightCol = createColumnInfoData(TSDB_DATA_TYPE_INT, 4, 1);
+  SColumnInfoData resultCol = createColumnInfoData(TSDB_DATA_TYPE_BOOL, sizeof(bool), 2);
+  SScalarParam left = {}, right = {}, output = {};
+  left.columnData = &leftCol;
+  left.numOfRows = rowNum;
+  right.columnData = &rightCol;
+  right.numOfRows = 1;
+  output.columnData = &resultCol;
+  ASSERT_EQ(colInfoDataEnsureCapacity(&leftCol, rowNum, true), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(colInfoDataEnsureCapacity(&rightCol, 1, true), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(colInfoDataEnsureCapacity(&resultCol, rowNum, true), TSDB_CODE_SUCCESS);
+
+  int32_t values[rowNum] = {7, 7, 7};
+  for (int32_t row = 0; row < rowNum; ++row) {
+    bool isNull = (row == 1);
+    ASSERT_EQ(colDataSetVal(&leftCol, row, reinterpret_cast<const char*>(&values[row]), isNull), 0);
+  }
+  int32_t rightValue = 7;
+  ASSERT_EQ(colDataSetVal(&rightCol, 0, reinterpret_cast<const char*>(&rightValue), false), 0);
+
+  ASSERT_EQ(vectorCompareImpl(&left, &right, &output, -1, -1, OP_TYPE_NULL_SAFE_EQUAL), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(output.numOfRows, rowNum);
+  // The NULL row is false; the two equal non-NULL rows are true.
+  EXPECT_EQ(output.numOfQualified, 2);
+  EXPECT_FALSE(colDataIsNull_s(&resultCol, 0));
+  EXPECT_FALSE(colDataIsNull_s(&resultCol, 1));
+  EXPECT_FALSE(colDataIsNull_s(&resultCol, 2));
+  EXPECT_TRUE(*reinterpret_cast<bool*>(colDataGetData(&resultCol, 0)));
+  EXPECT_FALSE(*reinterpret_cast<bool*>(colDataGetData(&resultCol, 1)));
+  EXPECT_TRUE(*reinterpret_cast<bool*>(colDataGetData(&resultCol, 2)));
+
+  colDataDestroy(&leftCol);
+  colDataDestroy(&rightCol);
+  colDataDestroy(&resultCol);
+}
+
+TEST(ScalarCompareTest, NullSafeEqualBinaryLiteralComparePath) {
+  // vectorCompareBinaryLiteral() is dispatched before doVectorCompare(), so
+  // the NULL-safe NULL semantics must be implemented there too.
+  const int32_t rowNum = 4;
+  SColumnInfoData leftCol = createColumnInfoData(TSDB_DATA_TYPE_VARCHAR, VARSTR_HEADER_SIZE + 8, 0);
+  SColumnInfoData rightCol = createColumnInfoData(TSDB_DATA_TYPE_VARCHAR, VARSTR_HEADER_SIZE + 8, 1);
+  SColumnInfoData resultCol = createColumnInfoData(TSDB_DATA_TYPE_BOOL, sizeof(bool), 2);
+  SScalarParam left = {}, right = {}, output = {};
+  left.columnData = &leftCol;
+  left.numOfRows = rowNum;
+  right.columnData = &rightCol;
+  right.numOfRows = rowNum;
+  output.columnData = &resultCol;
+  output.hashParam.binaryLiteralCompare = true;
+  ASSERT_EQ(colInfoDataEnsureCapacity(&leftCol, rowNum, true), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(colInfoDataEnsureCapacity(&rightCol, rowNum, true), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(colInfoDataEnsureCapacity(&resultCol, rowNum, true), TSDB_CODE_SUCCESS);
+
+  char buf[VARSTR_HEADER_SIZE + 8] = {};
+  varDataSetLen(buf, 3);
+  memcpy(varDataVal(buf), "abc", 3);
+  bool leftNulls[rowNum] = {true, true, false, false};
+  bool rightNulls[rowNum] = {true, false, true, false};
+  bool expected[rowNum] = {true, false, false, true};
+  for (int32_t row = 0; row < rowNum; ++row) {
+    ASSERT_EQ(colDataSetVal(&leftCol, row, buf, leftNulls[row]), 0);
+    ASSERT_EQ(colDataSetVal(&rightCol, row, buf, rightNulls[row]), 0);
+  }
+
+  ASSERT_EQ(vectorCompareImpl(&left, &right, &output, -1, -1, OP_TYPE_NULL_SAFE_EQUAL), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(output.numOfRows, rowNum);
+  EXPECT_EQ(output.numOfQualified, 2);
+  for (int32_t row = 0; row < rowNum; ++row) {
+    EXPECT_FALSE(colDataIsNull_s(&resultCol, row)) << "row " << row;
+    EXPECT_EQ(*reinterpret_cast<bool*>(colDataGetData(&resultCol, row)), expected[row]) << "row " << row;
+  }
+
+  colDataDestroy(&leftCol);
+  colDataDestroy(&rightCol);
+  colDataDestroy(&resultCol);
+}
+
 // INSTR(str, substr) has its own implementation; it must not depend on POSITION's argument order.
 TEST(ScalarFunctionTest, instrFindsSubstrWithOwnArgumentOrder) {
   void *utf8 = taosConvInit("UTF-8");

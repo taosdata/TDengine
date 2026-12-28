@@ -76,6 +76,8 @@ const char *operatorTypeStr(EOperatorType type) {
       return "<";
     case OP_TYPE_LOWER_EQUAL:
       return "<=";
+    case OP_TYPE_NULL_SAFE_EQUAL:
+      return "<=>";
     case OP_TYPE_EQUAL:
       return "=";
     case OP_TYPE_NOT_EQUAL:
