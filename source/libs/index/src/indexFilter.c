@@ -1002,15 +1002,23 @@ static bool sifUnsignedFitsType(uint64_t v, int8_t type) {
 
 // The tag index result is exact for a comparison only when both operands share
 // the same comparison domain, so the scalar re-check can never reject a row the
-// index returned.
+// index returned. String probes must match the column encoding exactly; numeric
+// probes may only widen within the same signed/unsigned domain; other fixed-width
+// types require an identical type.
 static bool sifIsExactCompareType(const SIFParam *left, const SIFParam *right) {
-  if (left->colValType == TSDB_DATA_TYPE_JSON || right->colValType == TSDB_DATA_TYPE_JSON) {
+  int8_t lType = left->colValType;
+  int8_t rType = right->colValType;
+  if (lType == TSDB_DATA_TYPE_JSON || rType == TSDB_DATA_TYPE_JSON) {
     return false;
   }
-  if (sifIsIndexStringType(left->colValType) || sifIsIndexStringType(right->colValType)) {
-    return left->colValType == right->colValType;
+  if (sifIsIndexStringType(lType) || sifIsIndexStringType(rType)) {
+    return lType == rType;
   }
-  return true;
+  if (lType == rType) {
+    return true;
+  }
+  // sifShouldUseIndexBasedOnType only allows same-domain signed widening.
+  return IS_SIGNED_NUMERIC_TYPE(lType) && IS_SIGNED_NUMERIC_TYPE(rType);
 }
 
 // An IN probe is exact only if its conversion to the column type is lossless;
@@ -1181,6 +1189,9 @@ static int8_t sifShouldUseIndexForInOperator(SIFParam *left, SIFParam *right) {
 
 // Predict the status that sifDoIndex will produce without touching the meta
 // API, so hint-only walks (idxGetFltStatus) agree with real execution.
+// The hint cannot inspect per-column index flags, so an unindexed same-type tag
+// column is predicted as indexed and sifDoIndex later returns NOT_INDEX; that is
+// harmless because doFilterTag reports the status of the real execution.
 static SIdxFltStatus sifPredictOperStatus(int8_t operType, SIFParam *left, SIFParam *right) {
   EIndexQueryType qtype = 0;
   if (sifGetFuncFromSql(operType, &qtype) != 0) {
