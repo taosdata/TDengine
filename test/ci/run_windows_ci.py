@@ -604,6 +604,18 @@ def require_command(name, environment):
                 environment["PATH"] = str(candidate.parent) + os.pathsep + environment["PATH"]
                 print(f"[windows-ci] using jom: {candidate}", flush=True)
                 return
+    if name == "gcc":
+        configured = os.environ.get("WIN_GCC")
+        candidates = [Path(configured)] if configured else []
+        candidates.extend((
+            Path(r"C:\ci-tools\windows-ci-runtime\mingw64\bin\gcc.exe"),
+            Path(r"C:\mingw64\bin\gcc.exe"),
+        ))
+        for candidate in candidates:
+            if candidate.exists():
+                environment["PATH"] = str(candidate.parent) + os.pathsep + environment["PATH"]
+                print(f"[windows-ci] using gcc: {candidate}", flush=True)
+                return
     fail(f"{name} is not available after loading Visual Studio environment")
 
 
@@ -1142,6 +1154,7 @@ def build(source_dir, debug_dir, artifact_dir):
     require_command("cargo", environment)
     cargo = shutil.which("cargo", path=environment["PATH"])
     prefetch_cargo_dependencies(source_dir, debug_dir, environment, cargo)
+    require_command("gcc", environment)
     ensure_libpq_runtime(environment)
     openssl_perl = ensure_openssl_perl(environment, source_dir)
 
