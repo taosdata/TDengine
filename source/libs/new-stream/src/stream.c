@@ -56,6 +56,8 @@ void streamMgmtCleanup() {
   streamHbResetReaderRole(&gStreamMgmt.hb, false);
   taosArrayDestroy(gStreamMgmt.vgLeaders);
   gStreamMgmt.vgLeaders = NULL;
+  taosHashCleanup(gStreamMgmt.reloadReceipts);
+  gStreamMgmt.reloadReceipts = NULL;
   taosHashCleanup(gStreamMgmt.taskMap);
   gStreamMgmt.taskMap = NULL;
   taosHashCleanup(gStreamMgmt.vgroupMap);
@@ -121,6 +123,9 @@ int32_t streamInit(void* pDnode, getDnodeId_f getDnode, getMnodeEpset_f getMnode
   gStreamMgmt.vgLeaders = taosArrayInit(20, sizeof(int32_t));
   TSDB_CHECK_NULL(gStreamMgmt.vgLeaders, code, lino, _exit, terrno);
 
+  gStreamMgmt.reloadReceipts =
+      taosHashInit(8, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT), true, HASH_ENTRY_LOCK);
+  TSDB_CHECK_NULL(gStreamMgmt.reloadReceipts, code, lino, _exit, terrno);
   gStreamMgmt.taskMap = taosHashInit(100, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BINARY), false, HASH_ENTRY_LOCK);
   TSDB_CHECK_NULL(gStreamMgmt.taskMap, code, lino, _exit, terrno);
 
@@ -204,7 +209,7 @@ void streamAddVnodeLeader(int32_t vgId) {
   }
 }
 
-int32_t streamAcquireTask(int64_t streamId, int64_t taskId, SStreamTask** ppTask, void** ppAddr) {
+int32_t streamAcquireTaskForReload(int64_t streamId, int64_t taskId, SStreamTask** ppTask, void** ppAddr) {
   int64_t key[2] = {streamId, taskId};
 
   SStreamTask** task = taosHashAcquire(gStreamMgmt.taskMap, key, sizeof(key));
@@ -224,6 +229,36 @@ int32_t streamAcquireTask(int64_t streamId, int64_t taskId, SStreamTask** ppTask
   *ppAddr = (void*)task;
 
   return TSDB_CODE_SUCCESS;
+}
+
+int32_t streamAcquireTask(int64_t streamId, int64_t taskId, SStreamTask** ppTask, void** ppAddr) {
+  SStreamTask* task = NULL;
+  void*        addr = NULL;
+  TAOS_CHECK_RETURN(streamAcquireTaskForReload(streamId, taskId, &task, &addr));
+  if (task->type == STREAM_TRIGGER_TASK) {
+    SStreamTriggerTask* trigger = (SStreamTriggerTask*)task;
+    taosRLockLatch(&trigger->reloadAdmission);
+    bool frozen = trigger->reloadHandoffOperation != 0;
+    taosRUnLockLatch(&trigger->reloadAdmission);
+    if (frozen) {
+      streamReleaseTask(addr);
+      return TSDB_CODE_STREAM_TASK_NOT_EXIST;
+    }
+  }
+  *ppTask = task;
+  *ppAddr = addr;
+  return 0;
+}
+
+bool streamTaskExists(int64_t streamId, int64_t taskId) {
+  if (gStreamMgmt.taskMap == NULL) return false;
+
+  int64_t      key[2] = {streamId, taskId};
+  SStreamTask** task = taosHashAcquire(gStreamMgmt.taskMap, key, sizeof(key));
+  if (task == NULL) return false;
+
+  taosHashRelease(gStreamMgmt.taskMap, task);
+  return true;
 }
 
 void streamReleaseTask(void* taskAddr) {
@@ -264,7 +299,7 @@ int32_t streamAcquireTriggerTask(int64_t streamId, SStreamTask** ppTask, void** 
     return TSDB_CODE_MND_STREAM_NOT_EXIST;
   }
 
-  TAOS_CHECK_EXIT(streamAcquireTask(streamId, pStream->triggerTaskId, ppTask, ppAddr));
+  TAOS_CHECK_EXIT(streamAcquireTask(streamId, atomic_load_64(&pStream->triggerTaskId), ppTask, ppAddr));
 
 _exit:
 

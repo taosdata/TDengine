@@ -190,20 +190,25 @@ class TestNestedWindowRecalc:
 
     def _assert_exact_rows_stable(self, sql, expected):
         for attempt in range(self.STABLE_RETRY):
-            actual = self._query_rows(sql)
-            if not tdSql.checkEqual(actual, expected):
+            self._query_rows(sql)
+            if not self._rows_equal(expected):
                 tdLog.exit(
                     f"result changed during stable period at attempt {attempt}: "
-                    f"expected={expected}, actual={actual}"
+                    f"expected={expected}, actual={self._current_rows()}"
                 )
             if attempt + 1 < self.STABLE_RETRY:
                 time.sleep(1)
 
     def _rows_equal(self, expected):
-        try:
-            return tdSql.checkEqual(self._current_rows(), expected)
-        except Exception:
+        if tdSql.getRows() != len(expected):
             return False
+        if tdSql.getCols() != (len(expected[0]) if expected else 0):
+            return False
+        for row, expected_row in enumerate(expected):
+            for col, expected_value in enumerate(expected_row):
+                if not tdSql.compareData(row, col, expected_value):
+                    return False
+        return True
 
     def _wait_value(self, sql, column, expected):
         tdSql.checkResultsByFunc(

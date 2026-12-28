@@ -181,9 +181,9 @@ Provides configuration and status information for user databases, such as replic
 | 16  | `status`               | VARCHAR(10) | Database status |
 | 17  | `retentions`           | VARCHAR(60) | Data aggregation interval and retention duration. This column is a keyword and must be escaped with backticks in queries (for example, `` `retentions` ``). |
 | 18  | `single_stable`        | BOOL        | Whether only one supertable can be created in this database. This column is a keyword and must be escaped with backticks in queries (for example, `` `single_stable` ``). |
-| 19  | `cachemodel`           | VARCHAR(11) | Whether recent subtable data is cached in memory. This column is a keyword and must be escaped with backticks in queries (for example, `` `cachemodel` ``). |
-| 20  | `cachesize`            | INT         | Amount of memory in each `vnode` used to cache recent subtable data. This column is a keyword and must be escaped with backticks in queries (for example, `` `cachesize` ``). |
-| 21  | `cacheshardbits`       | INT         | Number of shard bits for the last-value LRU cache. The actual number of shards is `2^cacheshardbits`; -1 means the system calculates it automatically from `cachesize`. This column is a keyword and must be escaped with backticks in queries (for example, `` `cacheshardbits` ``). |
+| 19  | `cachemodel`           | VARCHAR(11) | Whether the read cache is used to accelerate queries of recent subtable data. This column is a keyword and must be escaped with backticks in queries (for example, `` `cachemodel` ``). |
+| 20  | `cachesize`            | INT         | Compatibility parameter; no longer allocates read-cache memory. This column is a keyword and must be escaped with backticks in queries (for example, `` `cachesize` ``). |
+| 21  | `cacheshardbits`       | INT         | Compatibility parameter; no longer affects the read cache or query behavior. This column is a keyword and must be escaped with backticks in queries (for example, `` `cacheshardbits` ``). |
 | 22  | `wal_level`            | TINYINT     | WAL level. This column is a keyword and must be escaped with backticks in queries (for example, `` `wal_level` ``). |
 | 23  | `wal_fsync_period`     | INT         | Data flush period. This column is a keyword and must be escaped with backticks in queries (for example, `` `wal_fsync_period` ``). |
 | 24  | `wal_retention_period` | INT         | WAL retention duration, in seconds. This column is a keyword and must be escaped with backticks in queries (for example, `` `wal_retention_period` ``). |
@@ -218,7 +218,7 @@ Summarizes disk usage for WAL, multi-tier storage, cache, and metadata by databa
 | 4   | `data1`      | BIGINT      | Data-file size on primary storage, in KB |
 | 5   | `data2`      | BIGINT      | Data-file size on secondary storage, in KB |
 | 6   | `data3`      | BIGINT      | Data-file size on tertiary storage, in KB |
-| 7   | `cache_rdb`  | BIGINT      | Size of last/last_row files, in KB |
+| 7   | `cache_rdb`  | BIGINT      | Read-cache size, in KB |
 | 8   | `table_meta` | BIGINT      | Metadata file size, in KB |
 | 9   | `ss`         | BIGINT      | Space used on shared storage, in KB |
 | 10  | `raw_data`   | BIGINT      | Estimated raw-data size, in KB |
@@ -392,33 +392,45 @@ Provides the names of created indexes, their databases and tables, column names,
 
 ## INS_LAST_CACHE_STATS
 
-Provides, per `dnode` and `vgroup`, the runtime state of the RocksDB engine backing the last cache: block cache capacity and usage, memtable sizes, flush/compaction backlog, write-stall rate, and SST file statistics. Use it to observe and diagnose the effect of parameters such as `CACHESIZE` and `sLastCacheWriteBufferSize` (see [Databases](../02-ddl/01-database.md) and the [Configuration Parameter Scope Comparison Table](../../12-operations-and-tooling/03-components/10-config-scope.md)). Users with `SYSINFO` set to 0 cannot view this table.
+A compatibility table. Earlier versions used it to expose statistics of the engine backing the last cache. The table can still be queried, but all statistic columns except `dnode_id`, `vgroup_id`, `db_name`, and `update_time` are fixed at `0`. The column definitions are unchanged to keep existing queries working. Users with `SYSINFO` set to 0 cannot view this table.
 
-| #   | **Column Name** | **Data Type** | **Description** |
-| --- | ----------------------------------- | --------- | --- |
-| 1   | `dnode_id`                          | INT       | `dnode` ID |
-| 2   | `vgroup_id`                         | INT       | `vgroup` ID |
-| 3   | `db_name`                           | VARCHAR(32) | Database name |
-| 4   | `block_cache_capacity`              | BIGINT    | Block cache capacity, in bytes; resized dynamically with `CACHESIZE` without restarting or reopening the `vnode` |
-| 5   | `block_cache_usage`                 | BIGINT    | Current block cache usage, in bytes |
-| 6   | `block_cache_pinned_usage`          | BIGINT    | Portion of the block cache that is pinned (not evictable), in bytes |
-| 7   | `estimate_table_readers_mem`        | BIGINT    | Estimated memory used by table readers (index blocks, filter blocks, etc.), in bytes |
-| 8   | `cur_size_active_mem_table`         | BIGINT    | Size of the current active memtable, in bytes |
-| 9   | `cur_size_all_mem_tables`           | BIGINT    | Total size of all memtables (including immutable ones), in bytes |
-| 10  | `num_immutable_mem_table`           | INT       | Number of immutable (flush-pending) memtables |
-| 11  | `mem_table_flush_pending`           | BOOL      | Whether a memtable flush is pending |
-| 12  | `num_running_flushes`               | INT       | Number of flushes currently running |
-| 13  | `compaction_pending`                | BOOL      | Whether a compaction is pending |
-| 14  | `num_running_compactions`           | INT       | Number of compactions currently running |
-| 15  | `estimate_pending_compaction_bytes` | BIGINT    | Estimated bytes of pending compaction |
-| 16  | `is_write_stopped`                  | BOOL      | Whether writes have been stopped by the RocksDB engine (an extreme case of write throttling/stalling) |
-| 17  | `actual_delayed_write_rate`         | BIGINT    | Current actual write-throttling rate, in bytes/second; `0` means not throttled |
-| 18  | `num_files_at_level0`               | INT       | Number of SST files at Level 0; a continuously growing count usually means compaction is falling behind writes |
-| 19  | `total_sst_files_size`              | BIGINT    | Total size of all SST files, in bytes |
-| 20  | `estimate_num_keys`                 | BIGINT    | Estimated number of keys |
-| 21  | `num_live_versions`                 | INT       | Number of live versions |
-| 22  | `background_errors`                 | INT       | Cumulative number of background (flush/compaction) errors; non-zero indicates an issue that needs investigation (disk, system state) |
-| 23  | `update_time`                       | TIMESTAMP | Time this row's statistics were collected |
+Read-cache size is available in the `cache_rdb` column of `INS_DISK_USAGE`. Rebuild job status is available in [`INS_LAST_CACHE_BUILDS`](#ins_last_cache_builds) and [`INS_LAST_CACHE_BUILD_DETAILS`](#ins_last_cache_build_details).
+
+## INS_LAST_CACHE_BUILDS
+
+Shows the aggregate progress of database-level `REBUILD DATABASE ... LAST CACHE` jobs. Jobs are kept in mnode memory only, are removed automatically once they finish, and are lost when mnode restarts.
+
+| #   | **Column**       | **Type**    | **Description** |
+| --- | ---------------- | ----------- | --- |
+| 1   | `job_id`         | INT         | Rebuild job ID |
+| 2   | `db_name`        | VARCHAR(32) | Database name |
+| 3   | `source`         | VARCHAR(16) | Data source: `auto` (migrate the older read cache if present, otherwise compute from raw data) |
+| 4   | `status`         | VARCHAR(16) | Job status: `running`, `done`, `cancelled`, or `failed` |
+| 5   | `progress(%)`    | INT         | Overall progress percentage |
+| 6   | `total_tables`   | BIGINT      | Total number of subtables to process |
+| 7   | `done_tables`    | BIGINT      | Number of subtables processed |
+| 8   | `bytes_written`  | BIGINT      | Bytes written to the temporary file |
+| 9   | `start_time`     | TIMESTAMP   | Job start time |
+| 10  | `remain_time(s)` | BIGINT      | Estimated remaining time, in seconds |
+| 11  | `error`          | VARCHAR(128)| Failure reason; empty on success |
+
+## INS_LAST_CACHE_BUILD_DETAILS
+
+Shows per-`vgroup` rebuild details. Field meanings are the same as in [`INS_LAST_CACHE_BUILDS`](#ins_last_cache_builds), with the addition of `vg_id` and `dnode_id`.
+
+| #   | **Column**       | **Type**    | **Description** |
+| --- | ---------------- | ----------- | --- |
+| 1   | `job_id`         | INT         | Rebuild job ID |
+| 2   | `vg_id`          | INT         | vgroup ID |
+| 3   | `dnode_id`       | INT         | ID of the dnode hosting the vgroup leader |
+| 4   | `status`         | VARCHAR(16) | Status of this vgroup |
+| 5   | `progress(%)`    | INT         | Progress percentage of this vgroup |
+| 6   | `total_tables`   | BIGINT      | Number of subtables to process in this vgroup |
+| 7   | `done_tables`    | BIGINT      | Number of subtables processed in this vgroup |
+| 8   | `bytes_written`  | BIGINT      | Bytes written by this vgroup |
+| 9   | `start_time`     | TIMESTAMP   | Start time |
+| 10  | `remain_time(s)` | BIGINT      | Estimated remaining time, in seconds |
+| 11  | `error`          | VARCHAR(128)| Failure reason |
 
 ## INS_MACHINES
 
@@ -709,6 +721,7 @@ Provides the time range, progress, and IDs of stream recalculation tasks.
 | 7   | `status`      | VARCHAR(16)  | Recalculation status: `Pending`, `Running`, `Finished`, or `Failed` |
 | 8   | `request_time` | TIMESTAMP   | Time when the mnode accepted the recalculation request |
 | 9   | `message`     | VARCHAR(256) | Recalculation status or error message |
+| 10  | `finish_time` | TIMESTAMP    | Time when recalculation entered `Finished` or `Failed`. Returns `NULL` for unfinished requests or when the finish time is unavailable. |
 
 Terminal recalculation records are retained for one hour from the time the mnode first observes the terminal state, with a maximum of 100 terminal records per stream. `Pending` and `Running` records do not count toward this limit. Records are held in memory and are not guaranteed to survive a process restart.
 
@@ -1023,8 +1036,8 @@ Provides member distribution, replica status, cache information, and WAL-related
 | 14  | `v4_status`            | VARCHAR(9)   | Status of the fourth member |
 | 15  | `v4_applied/committed` | VARCHAR(100) | Applied/committed position of the fourth member |
 | 16  | `is_ready`             | BOOL         | Whether ready |
-| 17  | `cacheload`            | BIGINT       | Cache load |
-| 18  | `cacheelements`        | INT          | Number of cache elements |
+| 17  | `cacheload`            | BIGINT       | Compatibility field; fixed at 0 in the current version |
+| 18  | `cacheelements`        | INT          | Compatibility field; fixed at 0 in the current version |
 | 19  | `tsma`                 | TINYINT      | Whether this `vgroup` is dedicated to Time-range-wise SMA: 1 for yes, 0 for no |
 | 20  | `mount_vgroup_id`      | INT          | Mounted `vgroup` ID |
 | 21  | `keep_version`         | BIGINT       | WAL logs in this `vgroup` at or above `keep_version` are not automatically deleted |
@@ -1121,13 +1134,13 @@ Provides inheritance relationships between virtual supertables, including parent
 
 ## INS_XNODES
 
-Provides the address, status, creation time, and update time of Xnode data-ingestion nodes. The same information can also be queried using [`SHOW XNODES`](./03-show.md#show-xnodes). Users with `SYSINFO` set to 0 cannot view this table.
+Provides the address, status, creation time, and update time of Xnode data-ingestion nodes. [`SHOW XNODES`](./03-show.md#show-xnodes) returns the same information. Users with `SYSINFO` set to 0 cannot view this table.
 
 | #   | **Column Name** | **Data Type** | **Description** |
 | --- | ------------- | ------------ | --- |
 | 1   | `id`          | INT          | ID |
 | 2   | `url`         | VARCHAR(256) | URL |
-| 3   | `status`      | VARCHAR(16)  | Current status |
+| 3   | `status`      | VARCHAR(16)  | `drain` if draining; otherwise `online` or `offline` for a confirmed connection state, or `unknown` if unconfirmed |
 | 4   | `create_time` | TIMESTAMP    | Creation time |
 | 5   | `update_time` | TIMESTAMP    | Update time |
 
@@ -1159,6 +1172,7 @@ Provides the configuration, parent task, status, and failure reason of Xnode job
 | 7   | `reason`      | VARCHAR(1024) | Reason |
 | 8   | `create_time` | TIMESTAMP     | Creation time |
 | 9   | `update_time` | TIMESTAMP     | Update time |
+| 10  | `desired_state` | VARCHAR(16) | User-requested state |
 
 ## INS_XNODE_TASKS
 
@@ -1179,3 +1193,5 @@ Provides the source, target, status, labels, and creator of Xnode data-ingestion
 | 11  | `labels`      | VARCHAR(4096) | Labels |
 | 12  | `create_time` | TIMESTAMP     | Creation time |
 | 13  | `update_time` | TIMESTAMP     | Update time |
+| 14  | `desired_state` | VARCHAR(16) | User-requested state |
+| 15  | `type`        | VARCHAR(16)  | Task type |

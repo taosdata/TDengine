@@ -125,6 +125,8 @@ extern int64_t tsStreamVtResolveShareSize;  // bytes; 0 disables vtable resolve 
 extern int32_t tsQueryMinConcurrentTaskNum;
 extern int32_t tsQueryMaxConcurrentTaskNum;
 extern int32_t tsQueryConcurrentTaskNum;
+extern int32_t tsQueryParaMaxTaskCount;
+extern int8_t  tsQueryParaAutoEnable;
 extern int32_t tsSingleQueryMaxMemorySize;
 extern int8_t  tsQueryUseMemoryPool;
 extern int8_t  tsMemPoolFullFunc;
@@ -317,6 +319,11 @@ extern int32_t tsQueryRsmaTolerance;
 extern bool    tsQueryPlannerTrace;
 extern int32_t tsQueryNodeChunkSize;
 extern bool    tsQueryUseNodeAllocator;
+// Byte budget of a merged result block (queryResultMergeBytes). 0 disables result-block merging.
+extern int32_t tsQueryResultMergeBytes;
+extern int64_t tsQueryGroupCacheSize;
+extern int32_t tsQueryResultCompress;
+extern bool    tsQueryExplainOrdinal;
 extern bool    tsKeepColumnName;
 extern bool    tsEnableQueryHb;
 extern bool    tsEnableFollowerRead;
@@ -432,14 +439,27 @@ extern bool    tsUpdateCacheBatch;
 extern bool    tsDisableStream;
 extern int32_t tsStreamBufferSize;
 extern int32_t tsStreamTriggerMaxPendingParams;
+// Maximum windows carried by one TIME_ALIGN calculation request. The protocol limit remains
+// STREAM_CALC_REQ_MAX_WIN_NUM; TIME_ALIGN uses this smaller bound to keep one request from
+// occupying an SNode result-writer slot for an unbounded number of windows.
+extern int32_t tsStreamTimeAlignCalcMaxWindows;
+// Reuse a bounded scan/alignment segment only when both Trigger and Runner enable it.
+// Enabled by default; set to 0 to disable. Old or ineligible peers retain the legacy per-window path.
+extern bool    tsStreamTimeAlignBatchExec;
+// Emit samples for top-level single-group non-notify-only TIME_ALIGN requests (external windows excluded),
+// plus Trigger admission records.
+extern bool    tsStreamPerfLogEnabled;
 // Per realtime-context high watermark for pending WAL metas; 0 = unlimited. Lowering it bounds
 // the meta object pool capacity (read-ahead backpressure).
 extern int32_t tsStreamTriggerMaxMetas;
 // Idle TTL for an empty trigger meta pool: after this long with no pending metas, the pool is
 // shrunk directly to its minimum capacity. 0 disables the idle shrink.
 extern int32_t tsStreamTriggerMetaPoolIdleTtlMs;
+// Maximum WAL ingestion lookback in seconds when restarting a stream with checkpoint WAL
+// progress. -1 disables fast restart; 0 skips checkpoint history.
+// Unfinished historical backfill keeps the original startVer.
+extern int32_t tsStreamRestartReplaySeconds;
 extern int64_t tsStreamBufferSizeBytes;
-extern bool    tsStreamPerfLogEnabled;
 extern bool    tsFilterScalarMode;
 extern int32_t tsPQSortMemThreshold;
 extern int32_t tsStreamNotifyMessageSize;
@@ -466,18 +486,6 @@ extern int32_t tsSsUploadDelaySec;
 extern int32_t tsSsBlockSize;
 extern int32_t tsSsBlockCacheSize;
 extern int32_t tsSsPageCacheSize;
-
-// last cache rocksdb engine tuning
-// block cache size is derived per-vnode from CACHESIZE (see tsdbOpenRocksCache), not a global dnode config.
-#define TSDB_LAST_CACHE_COMPRESSION_TYPE_LEN 16
-#define TSDB_LAST_CACHE_OPTIONS_OVERRIDE_LEN 1024
-extern int32_t tsLastCacheWriteBufferSize;
-extern int32_t tsLastCacheMaxWriteBufferNumber;
-extern int32_t tsLastCacheBackgroundThreads;
-extern int32_t tsLastCacheBloomFilterBits;
-extern int32_t tsLastCacheMaxOpenFiles;
-extern char    tsLastCacheCompressionType[TSDB_LAST_CACHE_COMPRESSION_TYPE_LEN];
-extern char    tsLastCacheOptionsOverride[TSDB_LAST_CACHE_OPTIONS_OVERRIDE_LEN];
 
 extern int32_t sessionPerUser; 
 extern int32_t sessionConnTime; 

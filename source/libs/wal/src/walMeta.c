@@ -40,7 +40,7 @@ int64_t FORCE_INLINE walGetLastVer(SWal* pWal) { return pWal->vers.lastVer; }
 
 int64_t FORCE_INLINE walGetCommittedVer(SWal* pWal) { return pWal->vers.commitVer; }
 
-int64_t FORCE_INLINE walGetAppliedVer(SWal* pWal) { return pWal->vers.appliedVer; }
+int64_t FORCE_INLINE walGetAppliedVer(SWal* pWal) { return atomic_load_64(&pWal->vers.appliedVer); }
 
 static FORCE_INLINE bool walShouldDeleteCorruption(const SWal* pWal);
 
@@ -492,7 +492,7 @@ static void walAlignVersions(SWal* pWal) {
   }
   // reset commitVer and appliedVer
   pWal->vers.commitVer = pWal->vers.snapshotVer;
-  pWal->vers.appliedVer = pWal->vers.snapshotVer;
+  atomic_store_64(&pWal->vers.appliedVer, pWal->vers.snapshotVer);
   wInfo("vgId:%d, reset commitVer to %" PRId64, pWal->cfg.vgId, pWal->vers.commitVer);
 }
 

@@ -28,6 +28,7 @@ extern "C" {
 #include "plannodes.h"
 #include "query.h"
 #include "storageapi.h"
+#include "subqcache.h"
 #include "tcommon.h"
 #include "tpagedbuf.h"
 #include "tsimplehash.h"
@@ -96,6 +97,10 @@ typedef struct STaskSubJobCtx {
   SArray*            subResNodes;  // Borrowed response-handler nodes; never owned by this context.
   SArray*            subResCache;  // Owned snapshots for an ordinary query or a single-table stream scan.
   uint64_t           streamGen;    // incremented per runner invocation for cache invalidation
+  SSubQResultCache* pSubQCache;  // Borrowed from the dnode.
+  SSubQQueryScope*  pSubQScope;  // Borrowed from the qworker task.
+  SArray*           subCacheEntries;  // One owned reference per occupied slot.
+  SArray*           extraCacheEntries;  // Additional target types for occupied slots.
 } STaskSubJobCtx;
 
 typedef struct SScalarFetchParam {
@@ -128,11 +133,14 @@ typedef struct SScalarFetchParam {
 #define GET_RES_WINDOW_KEY_LEN(_l) ((_l) + sizeof(uint64_t))
 
 struct SGroupResInfo {
-  int32_t index;    // rows consumed in func:doCopyToSDataBlockXX
-  int32_t iter;     // relate to index-1, last consumed data's slot id in hash table
-  void*   dataPos;  // relate to index-1, last consumed data's position, in the nodelist of cur slot
-  int32_t delIndex; // rows consumed in func:doBuildDeleteDataBlock
-  SArray* pRows;    // SArray<SResKeyPos>
+  int32_t index;       // rows consumed in func:doCopyToSDataBlockXX
+  int32_t iter;        // relate to index-1, last consumed data's slot id in hash table
+  void*   dataPos;     // relate to index-1, last consumed data's position, in the nodelist of cur slot
+  int32_t delIndex;    // rows consumed in func:doBuildDeleteDataBlock
+  int32_t pageIndex;   // page-order cursor: current result-buffer page index
+  int32_t pageOffset;  // page-order cursor: next row offset inside pageIndex
+  bool    pageIterUsed;  // page-order iteration was used for the current output pass
+  SArray* pRows;       // SArray<SResKeyPos>
   char*   pBuf;
   bool    freeItem;
 };
@@ -150,6 +158,13 @@ struct SResultRow {
   int32_t                    winIdx;
   struct SResultRowEntryInfo pEntryInfo[];  // For each result column, there is a resultInfo
 };
+
+static inline bool resultRowFitsPage(int32_t offset, uint32_t size,
+                                     int32_t pageSize) {
+  // SResultRow stores its byte offset in a signed 29-bit field.
+  return offset >= (int32_t)sizeof(SFilePage) && offset < (1 << 28) &&
+         offset <= pageSize && size <= (uint32_t)(pageSize - offset);
+}
 
 typedef struct SResultRowPosition {
   int32_t pageId;
@@ -198,9 +213,15 @@ typedef struct STableListInfo {
   int32_t*         groupOffset;       // keep the offset value for each group in the tableList
   SArray*          pTableList;
   SHashObj*        map;           // speedup acquire the tableQueryInfo by table uid
+  bool             sharedMap;     // map is the snapshot's immutable pTableMap; don't destroy it
   SHashObj*        partitionInputs;  // borrowed from the TIME_ALIGN reader during registration
   SHashObj*        pTbnameMap;    // key: uid, value: an owned name resolved from a tbname condition
   SHashObj*        remainGroups;  // remaining group has not yet processed the empty group
+  // Slots follow table order. A NULL slot array with a bitmap means
+  // each table is its own inner group (GROUP BY tbname).
+  uint32_t*        pEmptyGroupSlot;
+  uint8_t*         pEmptyGroupBitmap;
+  uint32_t         numEmptyGroups;
   // Optional reusable scalar group results. pGroupDataSlots is derived from the
   // plan by initGroupDataSlotMap(); pGroupDataRows (table uid -> row) and
   // pGroupData are installed together by getColInfoResultForGroupby() and must
@@ -219,6 +240,58 @@ typedef struct STableListInfo {
   // share a vc_cols cache entry.
   uint64_t         mapFingerprint[2];
 } STableListInfo;
+
+/* Immutable table-list snapshot used by query execution parallelism. The
+ * legacy STableListInfo remains the builder/runtime representation. */
+typedef struct SQueryTableList {
+  int32_t          refCount;
+  uint64_t         version;
+  uint64_t         catalogEpoch;
+  STableListIdInfo idInfo;
+  bool             oneTableForEachGroup;
+  SArray*          pTableList;   // SArray<STableKeyInfo>
+  SHashObj*        pTableMap;    // uid -> table-list slot
+  SHashObj*        pGroupIdMap;  // optional group index map
+  int32_t*         pGroupOffset;
+  int32_t          numOfGroups;
+} SQueryTableList;
+
+typedef struct {
+  SQueryTableList* pList;
+  int32_t          tableBegin;
+  int32_t          tableEnd;   // exclusive
+  int32_t          groupBegin;
+  int32_t          groupEnd;   // exclusive
+} SQueryTableListSlice;
+
+typedef struct {
+  int64_t              scanNodeId;
+  SQueryTableListSlice slice;
+} SScanTableListSlice;
+
+/* Per-executor state for a scan that consumes an immutable para slice.
+ * pLegacy is a compatibility view for scan operators that have not yet
+ * switched their cursor implementation to SQueryTableListSlice directly. */
+typedef struct {
+  SQueryTableListSlice slice;
+  STableListInfo*      pLegacy;
+} SScanTableRuntime;
+
+int32_t qCreateQueryTableListFromLegacy(const STableListInfo* pLegacy, SQueryTableList** ppList);
+int32_t qCreateQueryTableListSlice(const SQueryTableList* pList, int32_t tableBegin, int32_t tableEnd,
+                                   int32_t groupBegin, int32_t groupEnd, SQueryTableListSlice* pSlice);
+int32_t qCreateScanTableListSliceMap(SQueryTableList* pList, int64_t scanNodeId, const SParaRange* pRange,
+                                     SHashObj** ppSlices);
+int32_t qGetQueryTableListSnapshotInfo(const SQueryTableList* pList, uint64_t* pCatalogEpoch,
+                                       uint64_t* pTableListVersion);
+void    qDestroyScanTableListSliceMap(SHashObj* pSlices);
+int32_t qCreateTableListInfoFromQuerySlice(const SQueryTableListSlice* pSlice, STableListInfo** ppTableList);
+int32_t qCreateScanTableRuntime(const SQueryTableListSlice* pSlice, SScanTableRuntime** ppRuntime);
+int32_t qResetScanTableRuntime(SScanTableRuntime* pRuntime);
+void    qDestroyScanTableRuntime(SScanTableRuntime* pRuntime);
+int32_t qValidateParaRange(const SParaRange* pRange, int32_t tableCount, int32_t groupCount);
+void    qAcquireQueryTableList(SQueryTableList* pList);
+void    qReleaseQueryTableList(SQueryTableList* pList);
 typedef struct SDBVgInfoReq {
   tsem_t     ready;
   SUseDbRsp* pRsp;
@@ -246,6 +319,9 @@ int32_t createScanTableListInfo(SScanPhysiNode* pScanNode, SNodeList* pGroupTags
 
 STableListInfo* tableListCreate();
 void            tableListDestroy(STableListInfo* pTableListInfo);
+int32_t getTableList(void* pVnode, SScanPhysiNode* pScanNode, SNode* pTagCond, SNode* pTagIndexCond,
+                     STableListInfo* pListInfo, uint8_t* digest, const char* idstr, SStorageAPI* pStorageAPI,
+                     void* pStreamInfo, int64_t txnId);
 void            tableListClear(STableListInfo* pTableListInfo);
 int32_t         createPreparedScanTableListInfo(SScanPhysiNode* pScanNode, SNodeList* pGroupTags, bool groupSort,
                                                 SReadHandle* pHandle, STableListInfo* pTableListInfo, SNode* pTagCond,
@@ -274,7 +350,8 @@ int32_t buildGroupIdMapForAllTables(STableListInfo* pTableListInfo, SReadHandle*
 int32_t doFilterByTagCond(int64_t suid, SArray* pUidList, int64_t version, SNode* pTagCond, void* pVnode,
                           SIdxFltStatus status, SStorageAPI* pAPI, void* pStreamInfo, int64_t txnId,
                           STableListInfo* pTableListInfo);
-size_t getResultRowSize(struct SqlFunctionCtx* pCtx, int32_t numOfOutput);
+int32_t getResultRowLayout(const struct SqlFunctionCtx* ctx, int32_t count,
+                           int32_t* offsets, int32_t* rowSize);
 void   initResultRowInfo(SResultRowInfo* pResultRowInfo);
 void   closeResultRow(SResultRow* pResultRow);
 void   resetResultRow(SResultRow* pResultRow, size_t entrySize);
@@ -408,6 +485,10 @@ bool    streamCanForwardRunnerContext(const SStreamRuntimeInfo* pRuntime, const 
                                       int32_t msgType, bool reset);
 int32_t buildStreamRunnerFetchRtInfo(const SStreamRuntimeFuncInfo* pSrc, SStreamRuntimeFuncInfo* pDst);
 void    cleanupStreamRunnerFetchRtInfo(SStreamRuntimeFuncInfo* pInfo);
+int32_t qApplyRemoteValueListRspBlock(char* idStr, SRemoteValueListNode* pRemote, SRetrieveTableRsp* pRsp,
+                                      int32_t rspLen, bool* pFetchDone);
+int32_t qApplyRemoteTableRspBlock(char* idStr, SRemoteTableNode* pRemote, SRetrieveTableRsp* pRsp,
+                                  int32_t rspLen, bool* pFetchDone);
 int32_t remoteNodeCopy(SNode* pSrc, SNode* pDst);
 const SNode* qPeekRemoteResult(void* pCtx, int32_t subQIdx);
 int32_t qFetchRemoteNode(void* pCtx, int32_t subQIdx, SNode* pRes);

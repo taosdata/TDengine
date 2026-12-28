@@ -74,10 +74,12 @@ Mixed table-DDL + stream scenarios (one transaction spanning both object kinds):
   m28 non-existent stream / IF EXISTS; others still see pre-txn state and tasks (FS 4.16.3)
 """
 
-from new_test_framework.utils import tdLog, tdSql
+from new_test_framework.utils import sc, tdLog, tdSql
+from new_test_framework.utils.log_reader import LogReader
 import taos
 import time
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from threading import Barrier
 
 
@@ -1838,6 +1840,39 @@ class TestBatchMetaTxnStream:
             assert rows.get("m28_s") in ("Running", "Idle"), f"others must see the pre-txn state, got {rows}"
             assert "m28_s" in task_streams(cursor2), "the lock must not hide the stream's tasks"
             tdSql.execute("ROLLBACK")
+
+            cursor2.execute("BEGIN")
+            try:
+                cursor2.execute("drop stream m28_s")
+                private_names = ("m28_created", "m28_created_dropped")
+                for name in private_names:
+                    cursor2.execute(
+                        f"create stream {name} interval(10s) sliding(10s) from ct1 into {name}_out "
+                        "as select _twstart ts, count(*) cnt from %%trows"
+                    )
+                cursor2.execute("drop stream m28_created_dropped")
+                for name in private_names:
+                    tdSql.error(f"reload stream txn_stm.{name}", expectedErrno=0x03F1)
+                tdSql.error("reload stream txn_stm.m28_s", expectedErrno=0x3317)
+                tdSql.query("select id from information_schema.ins_mnodes")
+                logs = LogReader(str(Path(sc.dnodeLogPath(node)) / "taosdlog.*") for (node,) in tdSql.queryResult)
+                tdSql.execute("reload streams in txn_stm")
+                # Keep the transaction open until the batch reports its only visible stream.
+                deadline = time.monotonic() + 120
+                while time.monotonic() < deadline:
+                    results = [line for line in logs.read().splitlines()
+                               if "reload stream " in line and ", stream:txn_stm." in line and ", step:" in line]
+                    if results:
+                        assert len(results) == 1, results
+                        result = results[0]
+                        assert "reload stream failed," in result and ", stream:txn_stm.m28_s," in result, result
+                        assert ", step:1/1, code:0x80003317(" in result, result
+                        break
+                    time.sleep(0.2)
+                else:
+                    raise AssertionError("Timed out waiting for the batch reload result for txn_stm.m28_s")
+            finally:
+                cursor2.execute("ROLLBACK")
         finally:
             conn2.close()
 

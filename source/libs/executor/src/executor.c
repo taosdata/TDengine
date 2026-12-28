@@ -18,12 +18,14 @@
 #include "executor.h"
 #include "tdTestSeam.h"
 #include <stdint.h>
+#include "blockHandoff.h"
 #include "cmdnodes.h"
 #include "dataSinkInt.h"
 #include "executil.h"
 #include "executorInt.h"
 #include "libs/new-stream/stream.h"
 #include "operator.h"
+#include "osAtomic.h"
 #include "osMemPool.h"
 #include "osMemory.h"
 #include "osFile.h"
@@ -40,6 +42,7 @@
 #include "querytask.h"
 #include "storageapi.h"
 #include "streamexecutorInt.h"
+#include "streamTimeAlignBatch.h"
 #include "taosdef.h"
 #include "tarray.h"
 #include "tcompare.h"
@@ -484,7 +487,7 @@ static int32_t qCreateStreamExecTask(SReadHandle* readHandle, int32_t vgId, uint
     }
   }
 
-  code = createExecTaskInfo(pSubplan, pTask, readHandle, taskId, vgId, sql, model, &subEndPoints, false);
+  code = createExecTaskInfo(pSubplan, pTask, readHandle, taskId, vgId, sql, model, &subEndPoints, false, NULL);
   if (code != TSDB_CODE_SUCCESS || NULL == *pTask) {
     qError("failed to createExecTaskInfo, code:%s", tstrerror(code));
     goto _error;
@@ -674,6 +677,8 @@ int32_t qResetTableScan(qTaskInfo_t pInfo, SReadHandle* handle, EQueryTableScanR
   } else if (QUERY_NODE_PHYSICAL_PLAN_TABLE_MERGE_SCAN == nodeType(pOperator->pPhyNode)) {
     pScanBaseInfo = &((STableMergeScanInfo*)info)->base;
     setReadHandle(handle, pScanBaseInfo);
+  } else if (QUERY_NODE_PHYSICAL_PLAN_SYSTABLE_SCAN == nodeType(pOperator->pPhyNode)) {
+    setSysTableScanStreamUid(pOperator, handle->uid);
   }
 
   qDebug("reset table scan, name:%s, id:%s, time range: [%" PRId64 ", %" PRId64 "]", pOperator->name, GET_TASKID(pTaskInfo), handle->winRange.skey,
@@ -1146,10 +1151,29 @@ void qDestroyOperatorParam(SOperatorParam* pParam) {
   @note  Unlike setOperatorParam, this function will destroy the new param when
          operator type mismatch.
 */
+/*
+ * The pending-parameter slot is the one point where a fetch and an execution meet. Every
+ * transition is an atomic exchange, so a parameter always has exactly one owner: the slot, one
+ * execution's operator chain, or the update that took it out to destroy it. Reading the pointer
+ * and clearing it as two steps leaves a window in which an update destroys a parameter the
+ * execution is about to hand over.
+ */
+static SOperatorParam* qTakePendingOperatorParam(SExecTaskInfo* pTask) {
+  if (NULL == pTask) {
+    return NULL;
+  }
+  return (SOperatorParam*)atomic_exchange_ptr(&pTask->pOpParam, NULL);
+}
+
 void qUpdateOperatorParam(qTaskInfo_t tinfo, void* pParam) {
   TD_SEAM_VOID(qUpdateOperatorParam, void (*)(qTaskInfo_t, void*), (tinfo, pParam));
   SExecTaskInfo* pTask = (SExecTaskInfo*)tinfo;
   SOperatorParam* pNewParam = (SOperatorParam*)pParam;
+  if (NULL == pTask || NULL == pNewParam) {
+    qError("%s invalid task or operator param, task:%p, param:%p", __func__, pTask, pNewParam);
+    qDestroyOperatorParam(pNewParam);
+    return;
+  }
   if (pTask->pRoot && pTask->pRoot->operatorType != pNewParam->opType) {
     qError("%s, %s operator type mismatch, task operator type:%d, "
            "new param operator type:%d", GET_TASKID(pTask), __func__,
@@ -1158,21 +1182,27 @@ void qUpdateOperatorParam(qTaskInfo_t tinfo, void* pParam) {
     qDestroyOperatorParam((SOperatorParam*)pParam);
     return;
   }
-  if (!pTask->paramSet && pTask->pOpParam != pNewParam) {
-    qDestroyOperatorParam(pTask->pOpParam);
-  }
-
-  pTask->pOpParam = pNewParam;
+  /*
+   * Replace the slot in one atomic step. When paramSet is true the previous value was already
+   * dispatched to the operator chain, so the operator owns it and must not be freed here.
+   * Only an undispatched replaced parameter is still owned by the task.
+   */
+  bool dispatched = pTask->paramSet;
+  SOperatorParam* pReplaced = (SOperatorParam*)atomic_exchange_ptr(&pTask->pOpParam, pNewParam);
   pTask->paramSet = false;
+  if (!dispatched && NULL != pReplaced && pReplaced != pNewParam) {
+    qDestroyOperatorParam(pReplaced);
+  }
 }
 
 void qRemoveOperatorParam(qTaskInfo_t tinfo, void* pParam) {
   SExecTaskInfo* pTask = (SExecTaskInfo*)tinfo;
-  // Only remove when the task still holds exactly this param as pending (unconsumed):
-  // a consumed param is owned by the operator chain, and a mismatch in
-  // qUpdateOperatorParam already destroyed the new one -- both must not be touched here.
-  if (NULL != pParam && pTask->pOpParam == pParam && !pTask->paramSet) {
-    pTask->pOpParam = NULL;
+  // Only remove when the task still holds exactly this param as pending (unconsumed): a
+  // consumed param is owned by the operator chain, and a mismatch in qUpdateOperatorParam
+  // already destroyed the new one -- both must not be touched here. The compare-exchange makes
+  // "still holds exactly this one" and "take it out" one step.
+  if (NULL != pParam && NULL != pTask &&
+      (SOperatorParam*)atomic_val_compare_exchange_ptr(&pTask->pOpParam, pParam, NULL) == pParam) {
     qDestroyOperatorParam((SOperatorParam*)pParam);
   }
 }
@@ -1216,10 +1246,598 @@ int32_t qSemWait(qTaskInfo_t task, tsem_t* pSem) {
   return TSDB_CODE_SUCCESS;
 }
 
-int32_t qCreateExecTask(SReadHandle* readHandle, int32_t vgId, uint64_t taskId, SSubplan* pSubplan,
-                        qTaskInfo_t* pTaskInfo, DataSinkHandle* handle, int8_t compressResult, char* sql,
-                        EOPTR_EXEC_MODEL model, SArray** subEndPoints, bool enableExplain) {
+/* Raw sort-key bits of one column value, in the same form SColumnDataAgg stores. */
+static int64_t qwSortKeyRawFromColumn(const SColumnInfoData* pCol, int32_t row) {
+  int64_t raw = 0;
+  if (pCol == NULL || pCol->pData == NULL || row < 0) {
+    return raw;
+  }
+  int32_t bytes = pCol->info.bytes;
+  if (bytes <= 0 || bytes > (int32_t)sizeof(raw)) {
+    return raw;
+  }
+  TAOS_MEMCPY(&raw, pCol->pData + (int64_t)row * bytes, bytes);
+  switch (pCol->info.type) {
+    case TSDB_DATA_TYPE_TINYINT:  raw = (int8_t)raw;  break;
+    case TSDB_DATA_TYPE_SMALLINT: raw = (int16_t)raw; break;
+    case TSDB_DATA_TYPE_INT:      raw = (int32_t)raw; break;
+    default:                      break;
+  }
+  return raw;
+}
+
+/*
+ * Order-preserving int64 encoding of one sort-key value; mirrors the sink's routing encoding in
+ * dataSharder.c so the sampled bounds and the routed rows share one domain.
+ */
+/*
+ * The boundary table holds order-preserving 64-bit keys: integers and timestamps encode as
+ * themselves, floats through the IEEE mapping (flip every bit for negatives, flip the sign bit
+ * otherwise). The mapping is monotonic but not linear, so sampling works in the VALUE domain and
+ * encodes each boundary afterwards -- equal-width keys would put almost every value of a double
+ * column into the top shard.
+ */
+static long double qwSortKeyDecode(int8_t type, int64_t raw) {
+  switch (type) {
+    case TSDB_DATA_TYPE_FLOAT: {
+      uint32_t bits = (uint32_t)(uint64_t)raw;
+      float    f;
+      TAOS_MEMCPY(&f, &bits, sizeof(f));
+      return (long double)f;
+    }
+    case TSDB_DATA_TYPE_DOUBLE: {
+      uint64_t bits = (uint64_t)raw;
+      double   d;
+      TAOS_MEMCPY(&d, &bits, sizeof(d));
+      return (long double)d;
+    }
+    case TSDB_DATA_TYPE_UTINYINT:  return (long double)(uint8_t)raw;
+    case TSDB_DATA_TYPE_USMALLINT: return (long double)(uint16_t)raw;
+    case TSDB_DATA_TYPE_UINT:      return (long double)(uint32_t)raw;
+    case TSDB_DATA_TYPE_UBIGINT:   return (long double)(uint64_t)raw;
+    default:                       return (long double)raw;
+  }
+}
+
+static uint64_t qwSortKeyEncodeValue(int8_t type, long double value) {
+  switch (type) {
+    case TSDB_DATA_TYPE_FLOAT: {
+      float    f = (float)value;
+      uint32_t bits;
+      TAOS_MEMCPY(&bits, &f, sizeof(bits));
+      uint64_t mapped = (bits & 0x80000000U) ? (~(uint64_t)bits & 0xffffffffULL) : ((uint64_t)bits | 0x80000000ULL);
+      return mapped << 32;
+    }
+    case TSDB_DATA_TYPE_DOUBLE: {
+      double   d = (double)value;
+      uint64_t bits;
+      TAOS_MEMCPY(&bits, &d, sizeof(bits));
+      return (bits & 0x8000000000000000ULL) ? ~bits : (bits | 0x8000000000000000ULL);
+    }
+    case TSDB_DATA_TYPE_UTINYINT:
+    case TSDB_DATA_TYPE_USMALLINT:
+    case TSDB_DATA_TYPE_UINT:
+    case TSDB_DATA_TYPE_UBIGINT:
+      return (uint64_t)value;
+    default:
+      return (uint64_t)(int64_t)value;
+  }
+}
+
+/*
+ * Value-range sort: the shard boundaries depend on the data, so sample the SMA of a few blocks of
+ * the sort column before the sharding sink is created. A handful of blocks is enough: the outer
+ * shards stay open ended, so a sample that misses an extreme still lands in the correct edge
+ * shard. Only a producer whose root is the table scan is sampled (the range key slot then indexes
+ * the scan output); every other shape falls back to a degenerate split at the caller.
+ */
+/*
+ * Finds the table scan a producer subplan reads. The partial aggregate is fused with the scan,
+ * so the subplan root may be the aggregate rather than the scan itself.
+ */
+static STableScanPhysiNode* qwFindTableScanInPlan(SPhysiNode* pNode) {
+  if (NULL == pNode) {
+    return NULL;
+  }
+  if (QUERY_NODE_PHYSICAL_PLAN_TABLE_SCAN == nodeType((SNode*)pNode)) {
+    return (STableScanPhysiNode*)pNode;
+  }
+  SNode* pChild = NULL;
+  FOREACH(pChild, pNode->pChildren) {
+    STableScanPhysiNode* pScan = qwFindTableScanInPlan((SPhysiNode*)pChild);
+    if (NULL != pScan) {
+      return pScan;
+    }
+  }
+  return NULL;
+}
+
+/* What one sampling pass over one time window observed. */
+typedef struct SScanColumnSample {
+  long double lo;
+  long double hi;
+  bool        have;
+  int64_t     rows;
+  int32_t     blocks;
+  /* Time range actually observed in the sampled blocks, independent of the key domain. */
+  TSKEY       tsMin;
+  TSKEY       tsMax;
+  bool        haveTs;
+} SScanColumnSample;
+
+static void mergeScanColumnSample(SScanColumnSample* pDst, const SScanColumnSample* pSrc) {
+  if (NULL == pDst || NULL == pSrc) {
+    return;
+  }
+  if (pSrc->have) {
+    if (!pDst->have) {
+      pDst->lo = pSrc->lo;
+      pDst->hi = pSrc->hi;
+      pDst->have = true;
+    } else {
+      if (pSrc->lo < pDst->lo) pDst->lo = pSrc->lo;
+      if (pSrc->hi > pDst->hi) pDst->hi = pSrc->hi;
+    }
+  }
+  if (pSrc->haveTs) {
+    if (!pDst->haveTs) {
+      pDst->tsMin = pSrc->tsMin;
+      pDst->tsMax = pSrc->tsMax;
+      pDst->haveTs = true;
+    } else {
+      if (pSrc->tsMin < pDst->tsMin) pDst->tsMin = pSrc->tsMin;
+      if (pSrc->tsMax > pDst->tsMax) pDst->tsMax = pSrc->tsMax;
+    }
+  }
+}
+
+/*
+ * One sampling pass: read up to maxBlocks blocks of the given tables that fall in pWindow (NULL
+ * keeps the condition's own time range), and fold their observed [min, max] of the column into
+ * pOut. Uses the block SMA when present and the leading rows of a block otherwise.
+ */
+static int32_t qwSampleScanWindow(SStorageAPI* pApi, SReadHandle* readHandle, SExecTaskInfo* pTask,
+                                  const STableScanPhysiNode* pScan, const SQueryTableDataCond* pCond,
+                                  const STimeWindow* pWindow, SArray* pTables, int32_t numTables,
+                                  int16_t slot, int8_t type, int32_t maxBlocks, int64_t maxRows,
+                                  SSHashObj* pDistinct, int32_t maxDistinct, SScanColumnSample* pOut,
+                                  bool* pDistinctFull) {
+  SQueryTableDataCond cond = *pCond;
+  if (pWindow != NULL) {
+    cond.twindows = *pWindow;
+  }
+  SSDataBlock* pResBlock = createDataBlockFromDescNode(pScan->scan.node.pOutputDataBlockDesc);
+  if (pResBlock == NULL) {
+    return terrno;
+  }
+  void* reader = NULL;
+  int32_t code = pApi->tsdReader.tsdReaderOpen(readHandle->vnode, &cond, TARRAY_DATA(pTables), numTables, pResBlock,
+                                               &reader, pTask->id.str, NULL);
+  int32_t sampled = 0;
+  while (code == TSDB_CODE_SUCCESS && reader != NULL && (pDistinctFull == NULL || !*pDistinctFull) &&
+         sampled < maxBlocks && (maxRows <= 0 || pOut->rows < maxRows)) {
+    bool hasNext = false;
+    code = pApi->tsdReader.tsdNextDataBlock(reader, &hasNext);
+    if (code != TSDB_CODE_SUCCESS || !hasNext) {
+      break;
+    }
+    SSDataBlock* pData = NULL;
+    code = pApi->tsdReader.tsdReaderRetrieveDataBlock(reader, &pData);
+    if (code != TSDB_CODE_SUCCESS || pData == NULL) {
+      break;
+    }
+    pOut->rows += pData->info.rows;
+    if (pData->info.rows > 0 && pData->info.window.ekey >= pData->info.window.skey) {
+      if (!pOut->haveTs) {
+        pOut->tsMin = pData->info.window.skey;
+        pOut->tsMax = pData->info.window.ekey;
+        pOut->haveTs = true;
+      } else {
+        if (pData->info.window.skey < pOut->tsMin) pOut->tsMin = pData->info.window.skey;
+        if (pData->info.window.ekey > pOut->tsMax) pOut->tsMax = pData->info.window.ekey;
+      }
+    }
+    if (NULL != pDistinct && slot < (int32_t)taosArrayGetSize(pData->pDataBlock)) {
+      const SColumnInfoData* pDistinctCol = taosArrayGet(pData->pDataBlock, slot);
+      if (pDistinctCol != NULL && pDistinctCol->pData != NULL && !IS_VAR_DATA_TYPE(pDistinctCol->info.type)) {
+        int32_t rows = (int32_t)pData->info.rows;
+        for (int32_t r = 0; r < rows; ++r) {
+          if (colDataIsNull_s(pDistinctCol, (uint32_t)r)) {
+            continue;
+          }
+          uint64_t key = qwSortKeyRawFromColumn(pDistinctCol, r);
+          code = tSimpleHashPut(pDistinct, &key, sizeof(key), NULL, 0);
+          if (code != TSDB_CODE_SUCCESS) {
+            break;
+          }
+        }
+        if (code == TSDB_CODE_SUCCESS && tSimpleHashGetSize(pDistinct) > maxDistinct && pDistinctFull != NULL) {
+          *pDistinctFull = true;
+        }
+      }
+    }
+    if (code != TSDB_CODE_SUCCESS) {
+      break;
+    }
+    bool    allHave = false;
+    bool    hasNull = false;
+    int64_t srcRows = 0;
+    bool    counted = false;
+    code = pApi->tsdReader.tsdReaderRetrieveBlockSMAInfo(reader, pData, &allHave, &hasNull, &srcRows);
+    if (code != TSDB_CODE_SUCCESS) {
+      /* A block without SMA information is not a sampling failure; the rows below cover it. */
+      code = TSDB_CODE_SUCCESS;
+    } else if (pData->pBlockAgg != NULL && slot < (int32_t)taosArrayGetSize(pData->pDataBlock)) {
+      const SColumnDataAgg* pAgg = &pData->pBlockAgg[slot];
+      if (pAgg->numOfNull >= 0 && pAgg->numOfNull < pData->info.rows) {
+        long double vMin = qwSortKeyDecode(type, pAgg->min);
+        long double vMax = qwSortKeyDecode(type, pAgg->max);
+        if (!pOut->have) {
+          pOut->lo = vMin;
+          pOut->hi = vMax;
+          pOut->have = true;
+        } else {
+          if (vMin < pOut->lo) pOut->lo = vMin;
+          if (vMax > pOut->hi) pOut->hi = vMax;
+        }
+        counted = true;
+      }
+    }
+    if (!counted && slot < (int32_t)taosArrayGetSize(pData->pDataBlock)) {
+      /* No SMA for this block: read the column of the first rows instead. A supertable's tables
+       * each carry their own statistics, and without this fallback a task may sample nothing. */
+      const SColumnInfoData* pCol = taosArrayGet(pData->pDataBlock, slot);
+      if (pCol != NULL && pCol->pData != NULL && !IS_VAR_DATA_TYPE(pCol->info.type)) {
+        int32_t rows = TMIN((int32_t)pData->info.rows, 128);
+        for (int32_t r = 0; r < rows; ++r) {
+          if (colDataIsNull_s(pCol, (uint32_t)r)) {
+            continue;
+          }
+          long double v = qwSortKeyDecode(type, qwSortKeyRawFromColumn(pCol, r));
+          if (!pOut->have) {
+            pOut->lo = v;
+            pOut->hi = v;
+            pOut->have = true;
+          } else {
+            if (v < pOut->lo) pOut->lo = v;
+            if (v > pOut->hi) pOut->hi = v;
+          }
+        }
+        counted = pOut->have;
+      }
+    }
+    if (counted) {
+      ++sampled;
+      ++pOut->blocks;
+    }
+    pApi->tsdReader.tsdReaderReleaseDataBlock(reader);
+  }
+  if (reader != NULL) {
+    pApi->tsdReader.tsdReaderClose(reader);
+  }
+  blockDataDestroy(pResBlock);
+  return code;
+}
+
+/*
+ * Samples one fixed-width column of a subplan's table scan: up to 64 tables spread across the
+ * whole table list and up to maxBlocks blocks, using the block SMA when present and the leading
+ * rows of a block otherwise. Returns the observed [min, max] domain through pLo/pHi. Preprocess
+ * uses it to bound a group key's cardinality before deciding how many producer shards to create.
+ * extraWindows > 0 additionally samples that many further windows spread over the scan's time
+ * range (its end and its middle), so a key correlated with time is not bounded by its low end
+ * alone.
+ */
+static int32_t qwSampleScanColumnDomain(SReadHandle* readHandle, SSubplan* pSubplan, SExecTaskInfo* pTask,
+                                        int16_t slot, int8_t type, int32_t maxBlocks, int64_t maxRows,
+                                        SSHashObj* pDistinct, int32_t maxDistinct, int64_t* pSampledRows,
+                                        long double* pLo, long double* pHi, bool* pHave, int32_t extraWindows) {
+  if (readHandle == NULL || readHandle->vnode == NULL || pSubplan == NULL || pTask == NULL || pLo == NULL ||
+      pHi == NULL || pHave == NULL || slot < 0 || IS_VAR_DATA_TYPE(type)) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  SStorageAPI* pApi = &pTask->storageAPI;
+  if (pApi->tsdReader.tsdReaderOpen == NULL || pApi->tsdReader.tsdNextDataBlock == NULL ||
+      pApi->tsdReader.tsdReaderRetrieveDataBlock == NULL || pApi->tsdReader.tsdReaderRetrieveBlockSMAInfo == NULL ||
+      pApi->tsdReader.tsdReaderClose == NULL) {
+    return TSDB_CODE_OPS_NOT_SUPPORT;
+  }
+  STableScanPhysiNode* pScan = qwFindTableScanInPlan((SPhysiNode*)pSubplan->pNode);
+  if (NULL == pScan) {
+    return TSDB_CODE_OPS_NOT_SUPPORT;
+  }
+
+  STableListInfo* pListInfo = tableListCreate();
+  if (pListInfo == NULL) {
+    return terrno;
+  }
+  int32_t code = getTableList(readHandle->vnode, &pScan->scan, pSubplan->pTagCond, pSubplan->pTagIndexCond,
+                              pListInfo, NULL, pTask->id.str, pApi, NULL, 0);
+  SArray* pTables = code == TSDB_CODE_SUCCESS ? pListInfo->pTableList : NULL;
+  if (code != TSDB_CODE_SUCCESS || pTables == NULL || taosArrayGetSize(pTables) == 0) {
+    tableListDestroy(pListInfo);
+    return code == TSDB_CODE_SUCCESS ? TSDB_CODE_NOT_FOUND : code;
+  }
+  int32_t totalTables = (int32_t)taosArrayGetSize(pTables);
+  /*
+   * Sample tables spread across the whole list, not its head: a supertable's tables are spread
+   * over every vnode, and the head of the list may belong entirely to another task's vnode, whose
+   * reader then yields no block at all.
+   */
+  int32_t numTables = TMIN(totalTables, 64);
+  SArray* pSampleTables = pTables;
+  if (totalTables > numTables) {
+    pSampleTables = taosArrayInit((size_t)numTables, sizeof(STableKeyInfo));
+    if (pSampleTables == NULL) {
+      code = terrno;
+    } else {
+      for (int32_t j = 0; j < numTables; ++j) {
+        int64_t idx = (int64_t)j * (int64_t)totalTables / (int64_t)numTables;
+        void*   elem = taosArrayGet(pTables, idx);
+        if (elem == NULL || taosArrayPush(pSampleTables, elem) == NULL) {
+          code = elem == NULL ? TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR : terrno;
+          break;
+        }
+      }
+    }
+    if (code != TSDB_CODE_SUCCESS) {
+      taosArrayDestroy(pSampleTables);
+      tableListDestroy(pListInfo);
+      return code;
+    }
+  }
+
+  SQueryTableDataCond cond = {0};
+  code = initQueryTableDataCond(&cond, pScan, readHandle, true);
+  if (code != TSDB_CODE_SUCCESS) {
+    cleanupQueryTableDataCond(&cond);
+    if (pSampleTables != pTables) {
+      taosArrayDestroy(pSampleTables);
+    }
+    tableListDestroy(pListInfo);
+    return code;
+  }
+
+  SScanColumnSample sample = {0};
+  bool              distinctFull = false;
+  code = qwSampleScanWindow(pApi, readHandle, pTask, pScan, &cond, NULL, pSampleTables, numTables, slot, type,
+                            maxBlocks, maxRows, pDistinct, maxDistinct, &sample, &distinctFull);
+  /*
+   * A head-only sample reads the earliest rows of the table. When the key is correlated with time
+   * (an id, a monotonically growing value), that sample only covers the low end of the domain, and
+   * boundaries derived from it send almost every row to the last shard. Sample one more window near
+   * the end of the scan's time range and one in its middle as well: the union of the three windows
+   * bounds the real domain from both ends, which is all the range router needs. The passes are
+   * cheap -- they stop at their block budget -- and are skipped when the scan has no bounded time
+   * range to subdivide.
+   */
+  if (code == TSDB_CODE_SUCCESS && extraWindows > 0 && !distinctFull) {
+    int32_t perWindow = maxBlocks / (extraWindows + 1);
+    if (perWindow < 16) {
+      perWindow = 16;
+    }
+    int64_t perRows = maxRows > 0 ? maxRows / (extraWindows + 1) : 0;
+    /*
+     * Sample the far end of the scan range in reverse order so the domain sees the latest rows
+     * even when the scan range has an open upper bound or the range upper bound lies past the
+     * data. Its observed time range also pins the real data end for the middle window below.
+     */
+    SScanColumnSample tail = {0};
+    SQueryTableDataCond condTail = cond;
+    condTail.order = (TSDB_ORDER_DESC == cond.order) ? TSDB_ORDER_ASC : TSDB_ORDER_DESC;
+    int32_t tailCode = qwSampleScanWindow(pApi, readHandle, pTask, pScan, &condTail, NULL, pSampleTables, numTables,
+                                          slot, type, perWindow, perRows, NULL, 0, &tail, NULL);
+    if (tailCode == TSDB_CODE_SUCCESS) {
+      mergeScanColumnSample(&sample, &tail);
+    }
+    /*
+     * Clamp the scan range to the data actually observed. An unbounded start/end (INT64_MIN /
+     * INT64_MAX) must not enter the width arithmetic, and a bounded side that lies beyond the
+     * data would place a sample window where the reader yields nothing.
+     */
+    STimeWindow span = cond.twindows;
+    if (sample.haveTs) {
+      if (span.skey < sample.tsMin) span.skey = sample.tsMin;
+      if (span.ekey > sample.tsMax) span.ekey = sample.tsMax;
+    }
+    if (span.ekey > span.skey) {
+      uint64_t uwidth = (uint64_t)span.ekey - (uint64_t)span.skey;
+      if (uwidth > 16 && uwidth <= (uint64_t)INT64_MAX) {
+        int64_t width = (int64_t)uwidth;
+        for (int32_t w = 0; w < extraWindows && code == TSDB_CODE_SUCCESS; ++w) {
+          STimeWindow window = {0};
+          if (w == 0) {
+            window.skey = span.ekey - width / 32;
+            window.ekey = span.ekey;
+          } else {
+            window.skey = span.skey + width / 2 - width / 64;
+            window.ekey = span.skey + width / 2 + width / 64;
+          }
+          SScanColumnSample win = {0};
+          code = qwSampleScanWindow(pApi, readHandle, pTask, pScan, &cond, &window, pSampleTables, numTables, slot,
+                                    type, perWindow, perRows, NULL, 0, &win, NULL);
+          if (code == TSDB_CODE_SUCCESS) {
+            mergeScanColumnSample(&sample, &win);
+          }
+        }
+      }
+    }
+  }
+
+  cleanupQueryTableDataCond(&cond);
+  if (pSampleTables != pTables) {
+    taosArrayDestroy(pSampleTables);
+  }
+  tableListDestroy(pListInfo);
+
+  if (code != TSDB_CODE_SUCCESS) {
+    return code;
+  }
+  if (pSampledRows != NULL) {
+    *pSampledRows = sample.rows;
+  }
+  *pLo = sample.lo;
+  *pHi = sample.hi;
+  *pHave = sample.have;
+  return TSDB_CODE_SUCCESS;
+}
+
+/*
+ * Samples a fixed-width column of the plan's table scan and returns its observed [min, max].
+ * An expression key, a variable-width column, or a scan that yields no sample reports
+ * *pHave = false; callers must treat that as "unknown", never as a small domain.
+ */
+int32_t qSampleScanColumnRange(SReadHandle* pHandle, SSubplan* pSubplan, qTaskInfo_t tinfo, int16_t slot, int8_t type,
+                               double* pMin, double* pMax, bool* pHave) {
+  if (pMin == NULL || pMax == NULL || pHave == NULL) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  *pHave = false;
+  long double lo = 0;
+  long double hi = 0;
+  bool        have = false;
+  int32_t     code =
+      qwSampleScanColumnDomain(pHandle, pSubplan, (SExecTaskInfo*)tinfo, slot, type, 16, 0, NULL, 0, NULL, &lo,
+                               &hi, &have, 0);
+  if (TSDB_CODE_SUCCESS == code && have) {
+    *pMin = (double)lo;
+    *pMax = (double)hi;
+    *pHave = true;
+  }
+  return code;
+}
+
+/*
+ * Counts the distinct values a fixed-width column shows in a bounded sample of the plan's table
+ * scan. The count saturates at maxDistinct (a wide domain is detected without scanning more) and
+ * pRows reports how many rows were read, so the caller can compare the sample's occupancy: many
+ * distinct values per sampled row means a high-cardinality key. An expression or variable-width
+ * key, or a scan that yields no sample, reports *pHave = false.
+ */
+int32_t qSampleScanColumnDistinct(SReadHandle* pHandle, SSubplan* pSubplan, qTaskInfo_t tinfo, int16_t slot,
+                                  int8_t type, int32_t maxBlocks, int64_t maxRows, int32_t* pDistinct,
+                                  int64_t* pRows, bool* pHave) {
+  if (pDistinct == NULL || pRows == NULL || pHave == NULL || maxBlocks <= 0 || maxRows <= 0) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  *pDistinct = 0;
+  *pRows = 0;
+  *pHave = false;
+  SSHashObj* pSet = tSimpleHashInit(4096, taosFastHash);
+  if (NULL == pSet) {
+    return terrno;
+  }
+  long double lo = 0;
+  long double hi = 0;
+  bool        have = false;
+  int64_t     rows = 0;
+  int32_t     code = qwSampleScanColumnDomain(pHandle, pSubplan, (SExecTaskInfo*)tinfo, slot, type, maxBlocks, maxRows,
+                                              pSet, (int32_t)TMAX(maxRows, 1), &rows, &lo, &hi, &have, 0);
+  if (TSDB_CODE_SUCCESS == code) {
+    *pDistinct = (int32_t)tSimpleHashGetSize(pSet);
+    *pRows = rows;
+    *pHave = rows > 0;
+  }
+  tSimpleHashCleanup(pSet);
+  return code;
+}
+
+static int32_t qwSampleSortRangeBounds(SReadHandle* readHandle, SSubplan* pSubplan, SExecTaskInfo* pTask,
+                                       SDataSharderNode* pSharder) {
+  if (readHandle == NULL || readHandle->vnode == NULL || pSubplan == NULL || pTask == NULL || pSharder == NULL) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  if (pSharder->rangeKeySlot < 0) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+
+  long double lo = 0;
+  long double hi = 0;
+  bool        have = false;
+  /*
+   * One block holds at most a few thousand rows, and a key may repeat over a period longer than a
+   * single run of blocks (a cycling id) or grow with time (a monotonically increasing id). Both
+   * are covered by budgeting rows rather than blocks and by widening the sample to windows at the
+   * end and middle of the scan's time range.
+   */
+  int16_t     sampleSlot = pSharder->rangeKeySlot;
+  int8_t      sampleType = pSharder->rangeKeyType;
+  int32_t     code = qwSampleScanColumnDomain(readHandle, pSubplan, pTask, sampleSlot, sampleType, 4096, 2000000, NULL,
+                                              0, NULL, &lo, &hi, &have, 2);
+  if (code != TSDB_CODE_SUCCESS) {
+    return code;
+  }
+  if (!have || pSharder->outputShardCount <= 1) {
+    return TSDB_CODE_NOT_FOUND;
+  }
+
+  int32_t n = pSharder->outputShardCount;
+  int8_t  keyType = pSharder->rangeKeyType;
+  bool    integral = keyType != TSDB_DATA_TYPE_FLOAT && keyType != TSDB_DATA_TYPE_DOUBLE;
+  /*
+   * An integral key can take fewer distinct values than there are shards to fill. Splitting such
+   * a domain evenly and truncating each boundary lands several of them on the same key, and every
+   * row then falls into the last shard -- a single-threaded aggregate behind 44 producers. Bound
+   * the shard count by the observed domain width so every shard owns at least one key value.
+   */
+  if (integral && hi >= lo && hi - lo < (long double)(INT32_MAX)) {
+    long double width = hi - lo + 1;
+    if (width >= 1 && width < (long double)n) {
+      n = (int32_t)width;
+      pSharder->outputShardCount = n;
+      if (n <= 1) {
+        return TSDB_CODE_NOT_FOUND;
+      }
+    }
+  }
+  SArray* pBounds = taosArrayInit(n - 1, sizeof(int64_t));
+  if (pBounds == NULL) {
+    return terrno;
+  }
+  for (int32_t i = 1; i < n; ++i) {
+    long double v;
+    if (integral) {
+      /* A boundary must name a key value of the domain: round instead of truncating, and keep it
+       * strictly inside (lo, hi]. */
+      v = lo + floorl((hi - lo) * (long double)i / (long double)n + 0.5L);
+      if (v <= lo) {
+        v = lo + 1;
+      }
+      if (v > hi) {
+        v = hi;
+      }
+    } else {
+      v = lo + (hi - lo) * (long double)i / (long double)n;
+    }
+    uint64_t key = qwSortKeyEncodeValue(keyType, v);
+    int64_t  bound = (int64_t)key;
+    if (taosArrayPush(pBounds, &bound) == NULL) {
+      taosArrayDestroy(pBounds);
+      return terrno;
+    }
+  }
+  pSharder->pRangeBounds = pBounds;
+  pSharder->rangeBoundsSampled = false;
+  qDebug("range sort bounds sampled, id:%s keySlot:%d keyType:%d shards:%d min:%Lf max:%Lf",
+         pTask->id.str, (int32_t)pSharder->rangeKeySlot, (int32_t)pSharder->rangeKeyType, n, lo, hi);
+  return TSDB_CODE_SUCCESS;
+}
+
+int32_t qCreateExecTaskWithParam(SReadHandle* readHandle, int32_t vgId, uint64_t taskId, SSubplan* pSubplan,
+                                 const SExecTaskPara* pPara, qTaskInfo_t* pTaskInfo, DataSinkHandle* handle,
+                                 int8_t compressResult, char* sql, EOPTR_EXEC_MODEL model, SArray** subEndPoints,
+                                 bool enableExplain) {
   taosRegexSetPoolSize(tsNumOfQueryThreads);
+  if (NULL == readHandle || NULL == pSubplan || NULL == pTaskInfo || NULL == pPara || pPara->paraId < 0 ||
+      0 == pPara->paraGeneration) {
+    qError("%s invalid parameter, readHandle:%p, subplan:%p, taskInfo:%p, para:%p, paraId:%d, generation:%" PRIu64,
+           __func__, readHandle, pSubplan, pTaskInfo, pPara, NULL == pPara ? -1 : pPara->paraId,
+           NULL == pPara ? 0 : pPara->paraGeneration);
+    return TSDB_CODE_INVALID_PARA;
+  }
+  if (handle != NULL) {
+    *handle = NULL;
+  }
   SExecTaskInfo** pTask = (SExecTaskInfo**)pTaskInfo;
   (void)taosThreadOnce(&initPoolOnce, initRefPool);
 
@@ -1227,13 +1845,13 @@ int32_t qCreateExecTask(SReadHandle* readHandle, int32_t vgId, uint64_t taskId, 
     taskId, pSubplan->id.queryId, vgId, (int32_t)taosArrayGetSize(subEndPoints ? *subEndPoints : NULL), enableExplain);
 
   readHandle->uid = 0;
-  int32_t code = createExecTaskInfo(pSubplan, pTask, readHandle, taskId, vgId, sql, model, subEndPoints, enableExplain);
+  int32_t code = createExecTaskInfo(pSubplan, pTask, readHandle, taskId, vgId, sql, model, subEndPoints, enableExplain,
+                                    pPara);
   if (code != TSDB_CODE_SUCCESS || NULL == *pTask) {
     qError("failed to createExecTaskInfo, code:%s", tstrerror(code));
     goto _error;
   }
-    
-  if (handle) {
+  if (handle && pPara->createDataSink) {
     SDataSinkMgtCfg cfg = {.maxDataBlockNum = 500,
                            .maxDataBlockNumPerQuery = 50,
                            .maxDataBlockNumPerLocalBlockQuery = DS_LOCAL_BLOCK_EXCHANGE_MAX_BLOCKS_PER_QUERY,
@@ -1264,8 +1882,48 @@ int32_t qCreateExecTask(SReadHandle* readHandle, int32_t vgId, uint64_t taskId, 
         taosMemoryFree(pSinkManager);
         goto _error;
       }
-    } else if (nodeType(pSubplan->pDataSink) == QUERY_NODE_PHYSICAL_PLAN_DISPATCH) {
-      ((SDataDispatcherNode*)pSubplan->pDataSink)->localBlockExchange = false;
+    } else if (nodeType(pSubplan->pDataSink) == QUERY_NODE_PHYSICAL_PLAN_DISPATCH ||
+               nodeType(pSubplan->pDataSink) == QUERY_NODE_PHYSICAL_PLAN_SHARDER) {
+      // Whether this sink hands blocks over is the plan's decision, carried by the subplan. Being
+      // executed on a vnode rather than in the caller's process says nothing about it: the producer
+      // still owns the pool the consumer returns blocks to. Forcing this off here is what made the
+      // transfer path unreachable -- the executor then demanded a local block sink for a TRANSFER
+      // root and failed the query. Keep the sink's decision, and reject a plan that disagrees.
+      // Both sink types carry the decision in the same node field, so the check is shared.
+      bool sinkLocalBlockExchange = nodeType(pSubplan->pDataSink) == QUERY_NODE_PHYSICAL_PLAN_DISPATCH
+                                        ? ((SDataDispatcherNode*)pSubplan->pDataSink)->localBlockExchange
+                                        : ((SDataSharderNode*)pSubplan->pDataSink)->localBlockExchange;
+      if (sinkLocalBlockExchange != pSubplan->localBlockExchange) {
+        qError("subplan 0x%" PRIx64 " sink is planned for %s but the subplan is planned for %s, %s",
+               pSubplan->id.queryId, sinkLocalBlockExchange ? "transfer" : "copy",
+               pSubplan->localBlockExchange ? "transfer" : "copy", (*pTask)->id.str);
+        taosMemoryFree(pSinkManager);
+        code = TSDB_CODE_QRY_BLOCK_HANDOFF_INVALID_PLAN;
+        goto _error;
+      }
+    }
+
+    /* Value-range sort: fill the sampled boundaries before the routing sink is built. */
+    if (code == TSDB_CODE_SUCCESS && NULL != pSubplan->pDataSink &&
+        QUERY_NODE_PHYSICAL_PLAN_SHARDER == nodeType(pSubplan->pDataSink)) {
+      SDataSharderNode* pSharder = (SDataSharderNode*)pSubplan->pDataSink;
+      if (OUTPUT_SHARD_RANGE == pSharder->outputMode && pSharder->rangeBoundsSampled &&
+          pSharder->outputShardCount > 1 && NULL == pSharder->pRangeBounds) {
+        int32_t sampleCode = qwSampleSortRangeBounds(readHandle, pSubplan, *pTask, pSharder);
+        if (sampleCode != TSDB_CODE_SUCCESS) {
+          qDebug("range sort bounds sampling failed, code:%s, id:%s; a degenerate split is used",
+                tstrerror(sampleCode), (*pTask)->id.str);
+          SArray* pBounds = taosArrayInit(pSharder->outputShardCount - 1, sizeof(int64_t));
+          if (pBounds != NULL) {
+            int64_t zero = 0;
+            for (int32_t i = 1; i < pSharder->outputShardCount; ++i) {
+              if (taosArrayPush(pBounds, &zero) == NULL) break;
+            }
+            pSharder->pRangeBounds = pBounds;
+          }
+          pSharder->rangeBoundsSampled = false;
+        }
+      }
     }
 
     // pSinkParam has been freed during create sinker.
@@ -1284,6 +1942,19 @@ _error:
   return code;
 }
 
+int32_t qCreateExecTask(SReadHandle* readHandle, int32_t vgId, uint64_t taskId, SSubplan* pSubplan,
+                        qTaskInfo_t* pTaskInfo, DataSinkHandle* handle, int8_t compressResult, char* sql,
+                        EOPTR_EXEC_MODEL model, SArray** subEndPoints, bool enableExplain) {
+  SExecTaskPara para = {
+      .paraId = 0,
+      .inputShardId = 0,
+      .paraGeneration = 1,
+      .createDataSink = true,
+  };
+  return qCreateExecTaskWithParam(readHandle, vgId, taskId, pSubplan, &para, pTaskInfo, handle, compressResult, sql,
+                                  model, subEndPoints, enableExplain);
+}
+
 static void freeBlock(void* param) {
   SSDataBlock* pBlock = *(SSDataBlock**)param;
   blockDataDestroy(pBlock);
@@ -1299,6 +1970,8 @@ static void resetOperatorExecDepth(SOperatorInfo* pOperator) {
     resetOperatorExecDepth(pOperator->pDownstream[i]);
   }
 }
+
+static int64_t dbgThreadCpuUs(void) { return optrGetThreadCpuUs(); }
 
 int32_t qExecTaskOpt(qTaskInfo_t tinfo, SArray* pResList, uint64_t* useconds, bool* hasMore, SLocalFetch* pLocal,
                      bool processOneBlock) {
@@ -1360,13 +2033,54 @@ int32_t qExecTaskOpt(qTaskInfo_t tinfo, SArray* pResList, uint64_t* useconds, bo
   SSDataBlock* pRes = NULL;
   int64_t      st = taosGetTimestampUs();
   uint64_t     el = 0;
-  bool         directBlock = pLocal != NULL && pLocal->directBlock;
-  bool         directAlignScan = directBlock && isVirtualAlignSeedScan(pTaskInfo->pRoot);
-  bool         streamLocalBlock = directBlock && pLocal->putBlockFp != NULL;
+  // Whether this task's root operator hands its output blocks to the consumer by ownership
+  // transfer. The plan decides; the executor never infers it. A sink that expects transferred
+  // blocks while the plan says COPY (or the reverse) is a protocol violation, not a reason to
+  // silently copy.
+  bool         transferOut = optrTransfersResult(pTaskInfo->pRoot);
+  // The put callback is offered unconditionally: whether a block is handed over is the plan's
+  // decision, and the callback is only ever called when that decision is TRANSFER. Making the caller
+  // configure it per plan would only duplicate the plan here.
+  bool         havePutFn = pLocal != NULL && pLocal->putBlockFp != NULL;
+  bool         streamLocalBlock = transferOut && havePutFn;
+  // A virtual alignment seed scan publishes one of several internal blocks, and it detaches the
+  // published one itself instead of refilling through the generic scan hook.
+  bool         directAlignScan = transferOut && isVirtualAlignSeedScan(pTaskInfo->pRoot);
+  // Set whenever the loop stops before the operator is actually exhausted. Needed because a
+  // transfer round ends with pRes already refilled away, so pRes alone cannot answer "has more".
+  bool         brokeEarly = false;
+  // Set when the sink takes no more blocks. The remaining work in this iteration (refilling the
+  // operator's output field after the handoff) still has to run, so the loop stops after it.
+  bool         stopAfterHandoff = false;
+  int64_t      dbgWall0 = 0;
+  int64_t      dbgCpu0 = 0;
 
-  if (pTaskInfo->pOpParam && !pTaskInfo->paramSet) {
+  if (transferOut && !havePutFn) {
+    qError("%s root operator %s(%d) transfers its blocks but the caller provided no way to receive them",
+           GET_TASKID(pTaskInfo), pTaskInfo->pRoot->name, pTaskInfo->pRoot->operatorType);
+    pTaskInfo->code = TSDB_CODE_QRY_BLOCK_HANDOFF_PROTOCOL;
+    goto _end;
+  }
+
+  static int8_t taskTimeTrace = -1;
+  if (taskTimeTrace < 0) {
+    taskTimeTrace = getenv("TSDB_TRACE_TASK_TIME") != NULL ? 1 : 0;
+  }
+  bool traceTime = taskTimeTrace != 0;
+  if (traceTime) {
+    dbgWall0 = taosGetTimestampUs();
+    dbgCpu0 = dbgThreadCpuUs();
+  }
+  /*
+   * Claiming the pending parameter is an atomic take: ownership moves to the operator chain with
+   * the call, and a fetch that replaces the slot concurrently either gets the old parameter to
+   * destroy or leaves this claim intact -- never both. The slot is empty afterwards, so a later
+   * update has nothing stale to free.
+   */
+  SOperatorParam* pHandedParam = qTakePendingOperatorParam(pTaskInfo);
+  if (pHandedParam != NULL) {
     pTaskInfo->paramSet = true;
-    code = pTaskInfo->pRoot->fpSet.getNextExtFn(pTaskInfo->pRoot, pTaskInfo->pOpParam, &pRes);
+    code = pTaskInfo->pRoot->fpSet.getNextExtFn(pTaskInfo->pRoot, pHandedParam, &pRes);
   } else {
     code = pTaskInfo->pRoot->fpSet.getNextFn(pTaskInfo->pRoot, &pRes);
   }
@@ -1409,10 +2123,25 @@ int32_t qExecTaskOpt(qTaskInfo_t tinfo, SArray* pResList, uint64_t* useconds, bo
       SSDataBlock* cached = taosArrayGetP(pTaskInfo->pResultBlockList, blockIndex);
       replace = replace || isEog || qIsMultiGroupEogBlock(cached);
     }
-    if (directBlock) {
-      // Local block exchange transfers the operator result block directly to
-      // the sink. A scan operator rotates to a fresh output block before its
-      // next getNext call, so queued blocks are never overwritten.
+    if (transferOut) {
+      // The operator transfers ownership of this block to us. Hand the very same pointer to the
+      // sink -- copying would defeat the purpose -- and immediately have the operator put a fresh
+      // block in its output field, so the next getNext never writes into memory the consumer still
+      // reads.
+#ifdef BUILD_TEST
+      // A copy would have materialized anything the block borrowed. A handoff does not, so the
+      // block has to be readable on its own. Test builds check that here rather than trusting every
+      // producer: a violation is a producer bug, and it is invisible once the block is in flight.
+      {
+        int32_t selfCode = blockDataAssertSelfContained(pRes);
+        if (selfCode != TSDB_CODE_SUCCESS) {
+          qError("%s root operator %s(%d) handed over a block that is not self-contained", GET_TASKID(pTaskInfo),
+                 pTaskInfo->pRoot->name, pTaskInfo->pRoot->operatorType);
+          code = selfCode;
+          QUERY_CHECK_CODE(code, lino, _end);
+        }
+      }
+#endif
       p = pRes;
     } else if (blockIndex >= taosArrayGetSize(pTaskInfo->pResultBlockList)) {
       SSDataBlock* p1 = NULL;
@@ -1454,8 +2183,27 @@ int32_t qExecTaskOpt(qTaskInfo_t tinfo, SArray* pResList, uint64_t* useconds, bo
     blockIndex += 1;
 
     current += p->info.rows;
-    currentBytes += (int64_t)blockDataGetSize(p);
+    size_t blockBytes = blockDataGetSize(p);
+    if (blockBytes == SIZE_MAX) {
+      code = terrno != TSDB_CODE_SUCCESS ? terrno : TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+      lino = __LINE__;
+      goto _end;
+    }
+    if (blockBytes >= (size_t)bytesThreshold) {
+      currentBytes = bytesThreshold;
+    } else {
+      int64_t delta = (int64_t)blockBytes;
+      currentBytes = currentBytes >= bytesThreshold - delta ? bytesThreshold : currentBytes + delta;
+    }
     QUERY_CHECK_CONDITION((p->info.rows > 0 || isEog), code, lino, _end, TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR);
+
+    if (transferOut) {
+      // Capture the capacity before the block can change hands: afterwards the block belongs to
+      // the consumer (or has already come back to the pool) and the refill hook may not read it
+      // to size its replacement.
+      pTaskInfo->pRoot->handoffCapacity = (int32_t)p->info.capacity;
+      pTaskInfo->pRoot->numBlockHandoffs++;
+    }
 
     if (directAlignScan) {
       code = detachVirtualAlignScanBlock(pTaskInfo->pRoot, p);
@@ -1463,13 +2211,23 @@ int32_t qExecTaskOpt(qTaskInfo_t tinfo, SArray* pResList, uint64_t* useconds, bo
     }
 
     if (streamLocalBlock) {
-      bool continueExec = true;
+      bool    continueExec = true;
+      int64_t putWall0 = 0;
+      int64_t putCpu0 = 0;
+      if (traceTime) {
+        putWall0 = taosGetTimestampUs();
+        putCpu0 = dbgThreadCpuUs();
+      }
       code = pLocal->putBlockFp(pLocal->putBlockParam, p, &continueExec);
-      QUERY_CHECK_CODE(code, lino, _end);
+      if (traceTime) {
+        pTaskInfo->dbgPutWallUs += taosGetTimestampUs() - putWall0;
+        pTaskInfo->dbgPutCpuUs += dbgThreadCpuUs() - putCpu0;
+      }
 
-      if (!continueExec) {
+      if (TSDB_CODE_SUCCESS == code && !continueExec) {
         pLocal->continueExec = false;
-        break;
+        brokeEarly = true;
+        stopAfterHandoff = true;
       }
     } else {
       void* tmp = taosArrayPush(pResList, &p);
@@ -1477,10 +2235,56 @@ int32_t qExecTaskOpt(qTaskInfo_t tinfo, SArray* pResList, uint64_t* useconds, bo
       QUERY_CHECK_NULL(tmp, code, lino, _end, terrno);
     }
 
+    // The refill happens here, right after the handoff, and only here: the producer must never
+    // touch the block again, and the next getNext must write into a different object. Doing it
+    // between rounds instead would need a first-round/last-round special case and would be wrong
+    // for both processOneBlock and backpressure breaks (the operator is still holding a pointer to
+    // a block the consumer already owns). A failed put still returns its direct block to the
+    // producer's pool, so the operator reference has to be released/refilled before the error
+    // propagates as well; otherwise teardown destroys a block the pool still owns.
+    if (transferOut) {
+      // The virtual alignment seed scan was already refilled by detachVirtualAlignScanBlock()
+      // above -- that call is its refill, and it has to run before the handoff because it clones
+      // the block it rotates away.
+      int32_t refillCode = TSDB_CODE_SUCCESS;
+      if (!directAlignScan) {
+        int64_t refillWall0 = 0;
+        int64_t refillCpu0 = 0;
+        if (traceTime) {
+          refillWall0 = taosGetTimestampUs();
+          refillCpu0 = dbgThreadCpuUs();
+        }
+        refillCode = pTaskInfo->pRoot->fpSet.refillResultFn(pTaskInfo->pRoot, p);
+        if (traceTime) {
+          pTaskInfo->dbgRefillWallUs += taosGetTimestampUs() - refillWall0;
+          pTaskInfo->dbgRefillCpuUs += dbgThreadCpuUs() - refillCpu0;
+        }
+      }
+      if (refillCode != TSDB_CODE_SUCCESS) {
+        qError("%s root operator %s(%d) failed to refill its result block, code:%x - %s", GET_TASKID(pTaskInfo),
+               pTaskInfo->pRoot->name, pTaskInfo->pRoot->operatorType, refillCode, tstrerror(refillCode));
+        if (TSDB_CODE_SUCCESS == code) {
+          code = refillCode;
+        }
+      }
+      pRes = NULL;
+    }
+
+    QUERY_CHECK_CODE(code, lino, _end);
+
+    // The sink refused more data, but the block it refused was already handed over, so the
+    // break has to wait until after the refill above. Stopping first would leave the operator
+    // pointing at a block the consumer owns, and the next round would overwrite live rows and
+    // hand the same pointer out a second time.
+    if (stopAfterHandoff) {
+      break;
+    }
+
     // Bound control-only responses independently of DATA row thresholds.
     if (processOneBlock ||
         (!streamLocalBlock && (current >= rowsThreshold || currentBytes >= bytesThreshold ||
                                (pTaskInfo->readerGroupOutput && blockIndex >= QUERY_EXEC_FETCH_MAX_EVENTS)))) {
+      brokeEarly = true;
       break;
     }
 
@@ -1494,7 +2298,10 @@ int32_t qExecTaskOpt(qTaskInfo_t tinfo, SArray* pResList, uint64_t* useconds, bo
     pTaskInfo->pSubplan->rowsThreshold -= current;
   }
 
-  *hasMore = (pRes != NULL);
+  // A transfer round ends with pRes already refilled away, so the pointer alone can no longer
+  // answer "does the operator have more?". The loop condition is only false when getNext really
+  // reported exhaustion; a break out of the middle of a round always means more work remains.
+  *hasMore = (pRes != NULL) || brokeEarly;
   el = (taosGetTimestampUs() - st);
 
   pTaskInfo->cost.elapsedTime += el;
@@ -1504,6 +2311,18 @@ int32_t qExecTaskOpt(qTaskInfo_t tinfo, SArray* pResList, uint64_t* useconds, bo
 
 _end:
   (void)cleanUpUdfs();
+
+  if (traceTime && dbgWall0 > 0) {
+    int64_t dbgNow = taosGetTimestampUs();
+    pTaskInfo->dbgRounds++;
+    pTaskInfo->dbgWallUs += dbgNow - dbgWall0;
+    pTaskInfo->dbgCpuUs += dbgThreadCpuUs() - dbgCpu0;
+    if (pTaskInfo->dbgFirstUs == 0) {
+      pTaskInfo->dbgFirstUs = dbgWall0;
+    }
+    pTaskInfo->dbgLastUs = dbgNow;
+    pTaskInfo->dbgBlocks += blockIndex;
+  }
 
   uint64_t total = pTaskInfo->pRoot->resultInfo.totalRows;
   qDebug("%s task suspended, %" PRId64 " rows in %d blocks returned, total:%" PRId64 " rows, in sinkNode:%d, elapsed:%.2f ms",
@@ -1632,9 +2451,11 @@ int32_t qExecTask(qTaskInfo_t tinfo, SSDataBlock** pRes, uint64_t* useconds) {
 
   int64_t st = taosGetTimestampUs();
   int32_t code = TSDB_CODE_SUCCESS;
-  if (pTaskInfo->pOpParam && !pTaskInfo->paramSet) {
+  /* Atomic claim; see qExecTaskOpt. */
+  SOperatorParam* pHandedParam = qTakePendingOperatorParam(pTaskInfo);
+  if (pHandedParam != NULL) {
     pTaskInfo->paramSet = true;
-    code = pTaskInfo->pRoot->fpSet.getNextExtFn(pTaskInfo->pRoot, pTaskInfo->pOpParam, pRes);
+    code = pTaskInfo->pRoot->fpSet.getNextExtFn(pTaskInfo->pRoot, pHandedParam, pRes);
   } else {
     code = pTaskInfo->pRoot->fpSet.getNextFn(pTaskInfo->pRoot, pRes);
   }
@@ -1805,11 +2626,47 @@ bool qTaskIsExecuting(qTaskInfo_t qinfo) {
   return 0 != atomic_load_64(&pTaskInfo->owner);
 }
 
+bool qIsOperatorParamPending(qTaskInfo_t qinfo) {
+  SExecTaskInfo* pTaskInfo = (SExecTaskInfo*)qinfo;
+  if (NULL == pTaskInfo) {
+    return false;
+  }
+
+  /* Pending is exactly "the slot still holds a parameter": the atomic claim empties it as it
+   * hands ownership over, and an update installs the next one. */
+  return 0 != atomic_load_64((int64_t volatile*)&pTaskInfo->pOpParam);
+}
+
+int32_t qWaitTaskIdle(qTaskInfo_t qinfo, int64_t waitDurationMs) {
+  SExecTaskInfo* pTaskInfo = (SExecTaskInfo*)qinfo;
+  if (NULL == pTaskInfo || waitDurationMs < 0) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+
+  int64_t start = taosGetTimestampMs();
+  while (qTaskIsExecuting(pTaskInfo)) {
+    int64_t elapsed = taosGetTimestampMs() - start;
+    if (elapsed >= waitDurationMs) {
+      qWarn("%s executor did not stop within %.2fs", GET_TASKID(pTaskInfo), waitDurationMs / 1000.0);
+      return TSDB_CODE_TIMEOUT_ERROR;
+    }
+    int64_t remaining = waitDurationMs - elapsed;
+    taosMsleep((int32_t)TMIN(remaining, 20));
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
 static void printTaskExecCostInLog(SExecTaskInfo* pTaskInfo) {
   STaskCostInfo* pSummary = &pTaskInfo->cost;
   int64_t        idleTime = pSummary->start - pSummary->created;
 
   SFileBlockLoadRecorder* pRecorder = pSummary->pRecoder;
+  if (pRecorder != NULL && getenv("TSDB_TRACE_TASK_TIME") != NULL) {
+    qDebug("scan-blocks task:0x%" PRIx64 ", total:%" PRId64 ", dataLoad:%" PRId64 ", smaLoad:%" PRId64
+          ", skip:%" PRIu64 ", filterOut:%" PRIu64 ", checkRows:%" PRIu64,
+          pTaskInfo->id.taskId, pRecorder->totalBlocks, pRecorder->fileLoadBlocks, pRecorder->smaLoadBlocks,
+          pRecorder->skipBlocks, pRecorder->filterOutBlocks, pRecorder->checkRows);
+  }
   if (pSummary->pRecoder != NULL) {
     qDebug(
         "%s :cost summary: idle:%.2f ms, elapsed time:%.2f ms, extract tableList:%.2f ms, "
@@ -1825,6 +2682,18 @@ static void printTaskExecCostInLog(SExecTaskInfo* pTaskInfo) {
 }
 
 
+static void qDumpOperatorRows(const SOperatorInfo* pOperator, const char* taskId, int32_t depth) {
+  if (pOperator == NULL || depth > 32) {
+    return;
+  }
+  qDebug("%s operator rows, depth:%d, type:%d, name:%s, rows:%" PRId64, taskId, depth,
+        (int32_t)pOperator->operatorType, pOperator->name == NULL ? "" : pOperator->name,
+        pOperator->resultInfo.totalRows);
+  for (int32_t i = 0; i < pOperator->numOfDownstream; ++i) {
+    qDumpOperatorRows(pOperator->pDownstream[i], taskId, depth + 1);
+  }
+}
+
 void qDestroyTask(qTaskInfo_t qTaskHandle) {
   TD_SEAM_VOID(qDestroyTask, void (*)(qTaskInfo_t), (qTaskHandle));
   SExecTaskInfo* pTaskInfo = (SExecTaskInfo*)qTaskHandle;
@@ -1834,8 +2703,20 @@ void qDestroyTask(qTaskInfo_t qTaskHandle) {
 
   if (pTaskInfo->pRoot != NULL) {
     qDebug("%s execTask completed, numOfRows:%" PRId64, GET_TASKID(pTaskInfo), pTaskInfo->pRoot->resultInfo.totalRows);
+    qDumpOperatorRows(pTaskInfo->pRoot, GET_TASKID(pTaskInfo), 0);
   } else {
     qDebug("%s execTask completed", GET_TASKID(pTaskInfo));
+  }
+
+  if (getenv("TSDB_TRACE_TASK_TIME") != NULL) {
+    qDebug("task-time task:%p root:%d, blocks:%" PRId64 ", rounds:%" PRId64
+          ", wall:%.3fs, cpu:%.3fs, putWall:%.3fs, putCpu:%.3fs, refillWall:%.3fs, refillCpu:%.3fs"
+          ", first:%" PRId64 ", last:%" PRId64,
+          pTaskInfo, pTaskInfo->pRoot == NULL ? -1 : (int)pTaskInfo->pRoot->operatorType,
+          pTaskInfo->dbgBlocks, pTaskInfo->dbgRounds, pTaskInfo->dbgWallUs / 1e6,
+          pTaskInfo->dbgCpuUs / 1e6, pTaskInfo->dbgPutWallUs / 1e6, pTaskInfo->dbgPutCpuUs / 1e6,
+          pTaskInfo->dbgRefillWallUs / 1e6, pTaskInfo->dbgRefillCpuUs / 1e6,
+          pTaskInfo->dbgFirstUs, pTaskInfo->dbgLastUs);
   }
 
   printTaskExecCostInLog(pTaskInfo);  // print the query cost summary
@@ -1913,6 +2794,96 @@ int32_t qGetTaskMemorySize(qTaskInfo_t tinfo, int64_t *pBytes) {
 int32_t qGetExplainExecInfo(qTaskInfo_t tinfo, SArray* pExecInfoList) {
   SExecTaskInfo* pTaskInfo = (SExecTaskInfo*)tinfo;
   return getOperatorExplainExecInfo(pTaskInfo->pRoot, pExecInfoList);
+}
+
+static int32_t qCollectParaExplainOrdinals(SOperatorInfo* pOperator, SArray* pOrdinals) {
+  if (pOperator == NULL || pOrdinals == NULL) return TSDB_CODE_INVALID_PARA;
+  int32_t ordinal = pOperator->pPhyNode != NULL ? ((SPhysiNode*)pOperator->pPhyNode)->paraPlan.operatorIdentity.ordinal : 0;
+  if (taosArrayPush(pOrdinals, &ordinal) == NULL) return terrno;
+  for (int32_t i = 0; i < pOperator->numOfDownstream; ++i) {
+    int32_t code = qCollectParaExplainOrdinals(pOperator->pDownstream[i], pOrdinals);
+    if (code != TSDB_CODE_SUCCESS) return code;
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t qCollectParaExplainOperatorTypes(SOperatorInfo* pOperator, SArray* pTypes) {
+  if (pOperator == NULL || pTypes == NULL) return TSDB_CODE_INVALID_PARA;
+  int32_t operatorType = pOperator->operatorType;
+  if (taosArrayPush(pTypes, &operatorType) == NULL) return terrno;
+  for (int32_t i = 0; i < pOperator->numOfDownstream; ++i) {
+    int32_t code = qCollectParaExplainOperatorTypes(pOperator->pDownstream[i], pTypes);
+    if (code != TSDB_CODE_SUCCESS) return code;
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+static void qFreeExplainExecItem(void* param) {
+  SExplainExecInfo* pInfo = param;
+  taosMemoryFree(pInfo->verboseInfo);
+}
+
+int32_t qGetParaExplainExecInfo(qTaskInfo_t tinfo, SArray* pExecInfoList) {
+  SExecTaskInfo* pTaskInfo = (SExecTaskInfo*)tinfo;
+  if (pTaskInfo == NULL || pTaskInfo->pRoot == NULL || pExecInfoList == NULL) return TSDB_CODE_INVALID_PARA;
+  SArray* exec = taosArrayInit(4, sizeof(SExplainExecInfo));
+  SArray* ordinals = taosArrayInit(4, sizeof(int32_t));
+  SArray* operatorTypes = taosArrayInit(4, sizeof(int32_t));
+  if (exec == NULL || ordinals == NULL || operatorTypes == NULL) {
+    taosArrayDestroyEx(exec, qFreeExplainExecItem);
+    taosArrayDestroy(ordinals);
+    taosArrayDestroy(operatorTypes);
+    return terrno;
+  }
+  int32_t code = getOperatorExplainExecInfo(pTaskInfo->pRoot, exec);
+  if (code == TSDB_CODE_SUCCESS) code = qCollectParaExplainOrdinals(pTaskInfo->pRoot, ordinals);
+  if (code == TSDB_CODE_SUCCESS) code = qCollectParaExplainOperatorTypes(pTaskInfo->pRoot, operatorTypes);
+  if (code == TSDB_CODE_SUCCESS && (taosArrayGetSize(exec) != taosArrayGetSize(ordinals) ||
+                                    taosArrayGetSize(exec) != taosArrayGetSize(operatorTypes))) {
+    qError("%s explain collection size mismatch, exec:%d, ordinals:%d, types:%d", __func__,
+           (int32_t)taosArrayGetSize(exec), (int32_t)taosArrayGetSize(ordinals), (int32_t)taosArrayGetSize(operatorTypes));
+    code = TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+  }
+  for (int32_t i = 0; code == TSDB_CODE_SUCCESS && i < (int32_t)taosArrayGetSize(exec); ++i) {
+    SExplainExecInfo* source = taosArrayGet(exec, i);
+    int32_t* ordinal = taosArrayGet(ordinals, i);
+    int32_t* operatorType = taosArrayGet(operatorTypes, i);
+    const SParaExecDesc* pParaDesc = pTaskInfo->pSubplan == NULL ? NULL : &pTaskInfo->pSubplan->para;
+    SExplainParaExecInfo info = {.taskId = pTaskInfo->id.taskId,
+                                 .paraId = pTaskInfo->paraId,
+                                 .paraGeneration = pTaskInfo->paraGeneration,
+                                 .operatorOrdinal = ordinal == NULL ? 0 : *ordinal,
+                                 .operatorType = operatorType == NULL ? 0 : *operatorType,
+                                 .inputShardId = pTaskInfo->inputShardId,
+                                 .inputRange = pTaskInfo->paraRange,
+                                 .durationDimension = pParaDesc != NULL && pParaDesc->durationDimension,
+                                 .fileSetDimension = pParaDesc != NULL && pParaDesc->fileSetDimension};
+    info.execInfo = *source;
+    info.execInfo.verboseInfo = NULL;
+    if (source->verboseLen > 0) {
+      if (NULL == source->verboseInfo) {
+        code = TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+      } else {
+        info.execInfo.verboseInfo = taosMemoryMalloc(source->verboseLen);
+        if (NULL == info.execInfo.verboseInfo) {
+          code = terrno;
+        } else {
+          TAOS_MEMCPY(info.execInfo.verboseInfo, source->verboseInfo, source->verboseLen);
+        }
+      }
+    }
+    if (TSDB_CODE_SUCCESS == code && NULL == taosArrayPush(pExecInfoList, &info)) {
+      code = terrno;
+    }
+    if (TSDB_CODE_SUCCESS != code) {
+      taosMemoryFree(info.execInfo.verboseInfo);
+      break;
+    }
+  }
+  taosArrayDestroyEx(exec, qFreeExplainExecItem);
+  taosArrayDestroy(ordinals);
+  taosArrayDestroy(operatorTypes);
+  return code;
 }
 
 void qExtractTmqScanner(qTaskInfo_t tinfo, void** scanner) {
@@ -2467,6 +3438,239 @@ _end:
   return pUidList;
 }
 
+static int32_t qFindParaTableScanOperator(SOperatorInfo* pOperator, SOperatorInfo** ppScan, int32_t* pCount) {
+  if (pOperator == NULL || ppScan == NULL || pCount == NULL) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  if (pOperator->operatorType == QUERY_NODE_PHYSICAL_PLAN_TABLE_SCAN ||
+      pOperator->operatorType == QUERY_NODE_PHYSICAL_PLAN_TABLE_MERGE_SCAN ||
+      pOperator->operatorType == QUERY_NODE_PHYSICAL_PLAN_FEDERATED_SCAN) {
+    ++(*pCount);
+    *ppScan = pOperator;
+  }
+  for (int32_t i = 0; i < pOperator->numOfDownstream; ++i) {
+    if (pOperator->pDownstream == NULL || pOperator->pDownstream[i] == NULL) {
+      qError("%s missing downstream operator at index:%d", __func__, i);
+      return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+    }
+    int32_t code = qFindParaTableScanOperator(pOperator->pDownstream[i], ppScan, pCount);
+    if (code != TSDB_CODE_SUCCESS) {
+      return code;
+    }
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+int32_t qCreateParaTableListSnapshot(qTaskInfo_t tinfo, int64_t* pScanNodeId, void** ppList) {
+  if (tinfo == NULL || pScanNodeId == NULL || ppList == NULL) {
+    qError("%s invalid parameter, task:%p, scanNodeId:%p, output:%p", __func__, tinfo, pScanNodeId, ppList);
+    return TSDB_CODE_INVALID_PARA;
+  }
+
+  SExecTaskInfo* pTaskInfo = tinfo;
+  SOperatorInfo* pScanOperator = NULL;
+  int32_t        scanCount = 0;
+  int32_t        code = qFindParaTableScanOperator(pTaskInfo->pRoot, &pScanOperator, &scanCount);
+  if (code != TSDB_CODE_SUCCESS) {
+    return code;
+  }
+  if (scanCount != 1 || pScanOperator == NULL || pScanOperator->pPhyNode == NULL) {
+    /*
+     * A scan that keeps its table list out of the plan (system tables, virtual tables whose
+     * children are resolved per fetch) has nothing to snapshot; that is not an error. Only an
+     * ambiguous task description with several table scans is.
+     */
+    if (scanCount == 0) {
+      qDebug("%s no table scan to snapshot, task:%s", __func__, GET_TASKID(pTaskInfo));
+    } else {
+      qError("%s requires exactly one table scan, task:%s, count:%d", __func__, GET_TASKID(pTaskInfo), scanCount);
+    }
+    return TSDB_CODE_INVALID_PARA;
+  }
+
+  STableListInfo* pTableList = NULL;
+  int64_t         catalogEpoch = 0;
+  if (pScanOperator->operatorType == QUERY_NODE_PHYSICAL_PLAN_TABLE_SCAN) {
+    STableScanInfo* pScanInfo = pScanOperator->info;
+    pTableList = pScanInfo == NULL ? NULL : pScanInfo->base.pTableListInfo;
+    catalogEpoch = pScanInfo == NULL ? 0 : pScanInfo->base.readHandle.version;
+  } else if (pScanOperator->operatorType == QUERY_NODE_PHYSICAL_PLAN_TAG_SCAN) {
+    /* A tag scan iterates a table list too (meta-entry path); its slice enables group-sized
+     * tag shards for the stable join. */
+    STagScanInfo* pScanInfo = pScanOperator->info;
+    pTableList = pScanInfo == NULL ? NULL : pScanInfo->pTableListInfo;
+    catalogEpoch = pScanInfo == NULL ? 0 : pScanInfo->readHandle.version;
+  } else {
+    STableMergeScanInfo* pScanInfo = pScanOperator->info;
+    pTableList = pScanInfo == NULL ? NULL : pScanInfo->base.pTableListInfo;
+    catalogEpoch = pScanInfo == NULL ? 0 : pScanInfo->base.readHandle.version;
+  }
+  const SPhysiNode* pScanNode = pScanOperator->pPhyNode;
+  if (pTableList == NULL || pScanNode->pOutputDataBlockDesc == NULL) {
+    qError("%s cannot snapshot table scan, scan:%p, tableList:%p", __func__, pScanOperator->info, pTableList);
+    return TSDB_CODE_INVALID_PARA;
+  }
+
+  SQueryTableList* pList = NULL;
+  code = qCreateQueryTableListFromLegacy(pTableList, &pList);
+  if (code != TSDB_CODE_SUCCESS) {
+    return code;
+  }
+  /*
+   * The snapshot decides which parallel input ranges are legal: a group-aligned list only
+   * accepts GROUP ranges, a plain list accepts TABLE ranges. Log the group shape with the scan
+   * flags so a rejected range can be traced back to whether the scan was group-ordered.
+   */
+  qDebug("%s scan snapshot, scanType:%d, tables:%d, groups:%d, groupOffsets:%d, groupSort:%d, "
+         "groupOrderScan:%d",
+         __func__, (int)nodeType((SNode*)pScanNode), (int)taosArrayGetSize(pList->pTableList),
+         pList->numOfGroups, NULL == pList->pGroupOffset ? 0 : 1,
+         (QUERY_NODE_PHYSICAL_PLAN_TABLE_SCAN == nodeType((SNode*)pScanNode) ||
+          QUERY_NODE_PHYSICAL_PLAN_TABLE_MERGE_SCAN == nodeType((SNode*)pScanNode))
+             ? (int)((STableScanPhysiNode*)pScanNode)->groupSort
+             : -1,
+         (int)((SScanPhysiNode*)pScanNode)->groupOrderScan);
+  if (catalogEpoch > 0) {
+    pList->catalogEpoch = (uint64_t)catalogEpoch;
+  }
+  *pScanNodeId = pScanNode->pOutputDataBlockDesc->dataBlockId;
+  *ppList = pList;
+  return TSDB_CODE_SUCCESS;
+}
+
+int32_t qCreateParaScanTableListSlice(void* pList, int64_t scanNodeId, const SParaRange* pRange, void** ppSlices) {
+  if (pList == NULL || ppSlices == NULL) {
+    qError("%s invalid parameter, list:%p, output:%p", __func__, pList, ppSlices);
+    return TSDB_CODE_INVALID_PARA;
+  }
+  SHashObj* pSlices = NULL;
+  int32_t code = qCreateScanTableListSliceMap((SQueryTableList*)pList, scanNodeId, pRange, &pSlices);
+  if (code == TSDB_CODE_SUCCESS) {
+    *ppSlices = pSlices;
+  }
+  return code;
+}
+
+int32_t qGetParaTableListTableUid(const void* pList, int32_t index, uint64_t* pUid) {
+  const SQueryTableList* tableList = pList;
+  if (tableList == NULL || tableList->pTableList == NULL || pUid == NULL || index < 0 ||
+      index >= (int32_t)taosArrayGetSize(tableList->pTableList)) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  const STableKeyInfo* pInfo = taosArrayGet(tableList->pTableList, index);
+  if (pInfo == NULL) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  *pUid = pInfo->uid;
+  return TSDB_CODE_SUCCESS;
+}
+
+int32_t qGetParaTableListCount(const void* pList, int32_t* pCount) {
+  const SQueryTableList* tableList = pList;
+  if (tableList == NULL || tableList->pTableList == NULL || pCount == NULL) {
+    qError("%s invalid parameter, list:%p, output:%p", __func__, pList, pCount);
+    return TSDB_CODE_INVALID_PARA;
+  }
+  *pCount = (int32_t)taosArrayGetSize(tableList->pTableList);
+  return TSDB_CODE_SUCCESS;
+}
+
+int32_t qGetParaTableListIsSuper(const void* pList, bool* pIsSuper) {
+  const SQueryTableList* tableList = pList;
+  if (tableList == NULL || pIsSuper == NULL) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  // suid is also carried by child/normal table scans, so only the scan table type tells
+  // whether the scan enumerates a super table's children.
+  *pIsSuper = tableList->idInfo.tableType == TSDB_SUPER_TABLE;
+  return TSDB_CODE_SUCCESS;
+}
+
+int32_t qGetParaTableListGroupCount(const void* pList, int32_t* pCount) {
+  const SQueryTableList* tableList = pList;
+  if (NULL == tableList || NULL == pCount || tableList->numOfGroups < 0) {
+    qError("%s invalid parameter, list:%p, output:%p, groups:%d", __func__, pList, pCount,
+           NULL == tableList ? -1 : tableList->numOfGroups);
+    return TSDB_CODE_INVALID_PARA;
+  }
+  *pCount = tableList->numOfGroups;
+  return TSDB_CODE_SUCCESS;
+}
+
+int32_t qGetParaTableListSnapshotInfo(const void* pList, uint64_t* pCatalogEpoch, uint64_t* pTableListVersion) {
+  return qGetQueryTableListSnapshotInfo((const SQueryTableList*)pList, pCatalogEpoch, pTableListVersion);
+}
+
+int32_t qGetParaTaskTimeRange(qTaskInfo_t tinfo, SParaTimeRange* pRange, bool* pBounded) {
+  if (tinfo == NULL || pRange == NULL || pBounded == NULL) {
+    qError("%s invalid parameter, task:%p, range:%p, bounded:%p", __func__, tinfo, pRange, pBounded);
+    return TSDB_CODE_INVALID_PARA;
+  }
+
+  SExecTaskInfo* pTaskInfo = tinfo;
+  SOperatorInfo* pScanOperator = NULL;
+  int32_t        scanCount = 0;
+  int32_t        code = qFindParaTableScanOperator(pTaskInfo->pRoot, &pScanOperator, &scanCount);
+  if (code != TSDB_CODE_SUCCESS) {
+    return code;
+  }
+  if (scanCount != 1 || pScanOperator == NULL || pScanOperator->info == NULL) {
+    qError("%s requires exactly one table scan, task:%s, count:%d", __func__, GET_TASKID(pTaskInfo), scanCount);
+    return TSDB_CODE_INVALID_PARA;
+  }
+
+  STimeWindow readerRange = {0};
+  if (pScanOperator->operatorType == QUERY_NODE_PHYSICAL_PLAN_TABLE_SCAN) {
+    STableScanInfo* pScanInfo = pScanOperator->info;
+    if (pScanInfo == NULL) return TSDB_CODE_INVALID_PARA;
+    readerRange = pScanInfo->base.cond.twindows;
+    const STableScanPhysiNode* pScanNode = (const STableScanPhysiNode*)pScanOperator->pPhyNode;
+    /*
+     * A time-sliced WINDOW join build scan widens its read window by the window offsets, but the
+     * shard grid must be derived from the unexpanded probe range so both inputs cut identical
+     * boundaries even when the extra boundary row changes the build side's block count.
+     */
+    if (pScanNode != NULL && pScanNode->temporalWinExpand) {
+      readerRange = pScanNode->scanRange;
+    }
+  } else if (pScanOperator->operatorType == QUERY_NODE_PHYSICAL_PLAN_TABLE_MERGE_SCAN) {
+    STableMergeScanInfo* pScanInfo = pScanOperator->info;
+    if (pScanInfo == NULL) return TSDB_CODE_INVALID_PARA;
+    readerRange = pScanInfo->base.cond.twindows;
+  } else if (pScanOperator->operatorType == QUERY_NODE_PHYSICAL_PLAN_FEDERATED_SCAN) {
+    const SFederatedScanPhysiNode* pFed = (const SFederatedScanPhysiNode*)pScanOperator->pPhyNode;
+    if (pFed == NULL) return TSDB_CODE_INVALID_PARA;
+    readerRange = pFed->scanRange;
+  } else {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  if (readerRange.skey > readerRange.ekey) {
+    qError("%s invalid task scan range, task:%s, range:[%" PRId64 ",%" PRId64 "]", __func__,
+           GET_TASKID(pTaskInfo), readerRange.skey, readerRange.ekey);
+    return TSDB_CODE_INVALID_PARA;
+  }
+  pRange->begin = readerRange.skey;
+  pRange->endExclusive = readerRange.ekey == INT64_MAX ? INT64_MAX : readerRange.ekey + 1;
+  *pBounded = (readerRange.ekey != INT64_MAX);
+  return TSDB_CODE_SUCCESS;
+}
+
+int32_t qApplyParaTimeRangeToReadHandle(SReadHandle* pHandle, const SParaTimeRange* pRange) {
+  if (NULL == pHandle || NULL == pRange || pRange->begin >= pRange->endExclusive) {
+    qError("%s invalid parameter, handle:%p range:%p", __func__, pHandle, pRange);
+    return TSDB_CODE_INVALID_PARA;
+  }
+  pHandle->winRange =
+      (STimeWindow){.skey = pRange->begin,
+                    .ekey = pRange->endExclusive == INT64_MAX ? INT64_MAX : pRange->endExclusive - 1};
+  pHandle->winRangeValid = true;
+  return TSDB_CODE_SUCCESS;
+}
+
+void qReleaseParaTableListSnapshot(void* pList) { qReleaseQueryTableList((SQueryTableList*)pList); }
+
+void qDestroyParaScanTableListSlices(void* pSlices) { qDestroyScanTableListSliceMap((SHashObj*)pSlices); }
+
 static int32_t extractTableList(SArray* pList, const SOperatorInfo* pOperator) {
   int32_t        code = TSDB_CODE_SUCCESS;
   int32_t        lino = 0;
@@ -2593,6 +3797,145 @@ int32_t clearStatesForOperator(SOperatorInfo* pOper) {
   return code;
 }
 
+static bool streamTimeAlignOperatorContains(const SOperatorInfo* pOper, const SOperatorInfo* pTarget) {
+  if (pOper == NULL) return false;
+  if (pOper == pTarget) return true;
+  for (int32_t i = 0; i < pOper->numOfDownstream; ++i) {
+    if (streamTimeAlignOperatorContains(pOper->pDownstream[i], pTarget)) return true;
+  }
+  return false;
+}
+
+static int32_t streamResetTimeAlignAboveHost(SOperatorInfo* pOper, const SOperatorInfo* pHost) {
+  if (pOper == NULL || pOper == pHost) return TSDB_CODE_SUCCESS;
+
+  int32_t code = TSDB_CODE_SUCCESS;
+  if (pOper->operatorType != QUERY_NODE_PHYSICAL_PLAN_DYN_QUERY_CTRL) {
+    freeResetOperatorParams(pOper, OP_GET_PARAM, true);
+    freeResetOperatorParams(pOper, OP_NOTIFY_PARAM, true);
+    if (pOper->fpSet.resetStateFn != NULL) code = pOper->fpSet.resetStateFn(pOper);
+    pOper->status = OP_NOT_OPENED;
+    pOper->resultInfo.totalRows = 0;
+  }
+  for (int32_t i = 0; code == TSDB_CODE_SUCCESS && i < pOper->numOfDownstream; ++i) {
+    if (streamTimeAlignOperatorContains(pOper->pDownstream[i], pHost)) {
+      code = streamResetTimeAlignAboveHost(pOper->pDownstream[i], pHost);
+    } else if (pOper->operatorType == QUERY_NODE_PHYSICAL_PLAN_DYN_QUERY_CTRL) {
+      code = clearStatesForOperator(pOper->pDownstream[i]);
+    }
+  }
+  return code;
+}
+
+bool qStreamTimeAlignBatchSupported(qTaskInfo_t tInfo) {
+  SExecTaskInfo* pTaskInfo = tInfo;
+  if (pTaskInfo == NULL) return false;
+  if (!pTaskInfo->timeAlignBatchChecked) {
+    pTaskInfo->timeAlignBatchSafe = streamTimeAlignBatchPlanEligible(pTaskInfo);
+    pTaskInfo->timeAlignBatchChecked = true;
+  }
+  return pTaskInfo->timeAlignBatchSafe && streamTimeAlignBatchRequestEligible(pTaskInfo);
+}
+
+static void streamTimeAlignRequestStatAdd(uint64_t* pValue, uint64_t delta) {
+  *pValue = UINT64_MAX - *pValue < delta ? UINT64_MAX : *pValue + delta;
+}
+
+int32_t qStreamTimeAlignBatchBegin(qTaskInfo_t tInfo, int32_t firstWinIdx, int32_t endWinIdxExclusive) {
+  SExecTaskInfo* pTaskInfo = tInfo;
+  if (pTaskInfo == NULL || pTaskInfo->pRoot == NULL || pTaskInfo->pStreamRuntimeInfo == NULL ||
+      !pTaskInfo->timeAlignBatchSafe || pTaskInfo->timeAlignBatchHost == NULL ||
+      pTaskInfo->timeAlignBatchActive) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+
+  SStreamRuntimeFuncInfo* pRuntime = &pTaskInfo->pStreamRuntimeInfo->funcInfo;
+  if (pRuntime->isMultiGroupCalc || pRuntime->withExternalWindow || pRuntime->pStreamPesudoFuncVals == NULL) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  int32_t nWin = taosArrayGetSize(pRuntime->pStreamPesudoFuncVals);
+  if (firstWinIdx < 0 || endWinIdxExclusive <= firstWinIdx || endWinIdxExclusive > nWin) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+
+  STimeWindow envelope = {0};
+  int64_t     prevStart = 0;
+  for (int32_t i = firstWinIdx; i < endWinIdxExclusive; ++i) {
+    const SSTriggerCalcParam* pParam = taosArrayGet(pRuntime->pStreamPesudoFuncVals, i);
+    if (pParam == NULL || pParam->wstart != pParam->wend ||
+        (i > firstWinIdx && pParam->wstart <= prevStart)) {
+      return TSDB_CODE_INVALID_PARA;
+    }
+    if (i == firstWinIdx) {
+      envelope.skey = pParam->wstart;
+      envelope.ekey = pParam->wend;
+    } else {
+      envelope.ekey = pParam->wend;
+    }
+    prevStart = pParam->wstart;
+  }
+
+  const SSTriggerCalcParam* pFirst = taosArrayGet(pRuntime->pStreamPesudoFuncVals, firstWinIdx);
+  SStreamTimeAlignRequestStats* pStats = &pTaskInfo->pStreamRuntimeInfo->timeAlignStats;
+  streamTimeAlignRequestStatAdd(&pStats->batchSegmentCount, 1);
+  streamTimeAlignRequestStatAdd(&pStats->batchSelectedWindowCount,
+                                (uint64_t)(endWinIdxExclusive - firstWinIdx));
+  pTaskInfo->timeAlignBatchActive = true;
+  pTaskInfo->timeAlignBatchWindow = (STimeWindow){.skey = pFirst->wstart, .ekey = pFirst->wend};
+  pTaskInfo->timeAlignBatchEnvelope = envelope;
+  pRuntime->curIdx = firstWinIdx;
+  pRuntime->curOutIdx = firstWinIdx;
+  return TSDB_CODE_SUCCESS;
+}
+
+int32_t qStreamTimeAlignBatchAdvance(qTaskInfo_t tInfo, int32_t nextWinIdx) {
+  SExecTaskInfo* pTaskInfo = tInfo;
+  if (pTaskInfo == NULL || pTaskInfo->pRoot == NULL || pTaskInfo->pStreamRuntimeInfo == NULL ||
+      !pTaskInfo->timeAlignBatchActive || pTaskInfo->timeAlignBatchHost == NULL) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+
+  SStreamRuntimeFuncInfo* pRuntime = &pTaskInfo->pStreamRuntimeInfo->funcInfo;
+  int32_t nWin = taosArrayGetSize(pRuntime->pStreamPesudoFuncVals);
+  if (nextWinIdx < 0 || nextWinIdx >= nWin) return TSDB_CODE_INVALID_PARA;
+  const SSTriggerCalcParam* pParam = taosArrayGet(pRuntime->pStreamPesudoFuncVals, nextWinIdx);
+  if (pParam == NULL || pParam->wstart != pParam->wend) return TSDB_CODE_INVALID_PARA;
+
+  int64_t self = taosGetSelfPthreadId();
+  taosWLockLatch(&pTaskInfo->lock);
+  int64_t previousOwner = atomic_val_compare_exchange_64(&pTaskInfo->owner, 0, self);
+  taosWUnLockLatch(&pTaskInfo->lock);
+  if (previousOwner != 0) return TSDB_CODE_QRY_IN_EXEC;
+
+  pTaskInfo->timeAlignBatchWindow = (STimeWindow){.skey = pParam->wstart, .ekey = pParam->wend};
+  pRuntime->curIdx = nextWinIdx;
+  pRuntime->curOutIdx = nextWinIdx;
+  pRuntime->statementTimeNs = 0;
+  int32_t code = streamResetTimeAlignAboveHost(pTaskInfo->pRoot, pTaskInfo->timeAlignBatchHost);
+  atomic_store_64(&pTaskInfo->owner, 0);
+  return code;
+}
+
+void qStreamTimeAlignBatchEnd(qTaskInfo_t tInfo) {
+  SExecTaskInfo* pTaskInfo = tInfo;
+  if (pTaskInfo == NULL) return;
+  if (pTaskInfo->timeAlignBatchActive && pTaskInfo->pStreamRuntimeInfo != NULL &&
+      pTaskInfo->timeAlignBatchHost != NULL) {
+    uint64_t peak = virtualScanTimeAlignBatchCarryPeak(pTaskInfo->timeAlignBatchHost);
+    SStreamTimeAlignRequestStats* pStats = &pTaskInfo->pStreamRuntimeInfo->timeAlignStats;
+    pStats->batchCarryPeakBytes = TMAX(pStats->batchCarryPeakBytes, peak);
+  }
+  pTaskInfo->timeAlignBatchActive = false;
+  pTaskInfo->timeAlignBatchWindow = (STimeWindow){0};
+  pTaskInfo->timeAlignBatchEnvelope = (STimeWindow){0};
+}
+
+bool qStreamTimeAlignBatchStopRequested(qTaskInfo_t tInfo) {
+  SExecTaskInfo* pTaskInfo = tInfo;
+  return pTaskInfo != NULL && pTaskInfo->timeAlignBatchActive &&
+         virtualScanTimeAlignBatchStopRequested(pTaskInfo->timeAlignBatchHost);
+}
+
 int32_t streamClearStatesForOperators(qTaskInfo_t tInfo) {
   int32_t        code = 0;
   SExecTaskInfo* pTaskInfo = (SExecTaskInfo*)tInfo;
@@ -2634,6 +3977,7 @@ int32_t streamClearStatesForOperators(qTaskInfo_t tInfo) {
     return TSDB_CODE_QRY_IN_EXEC;
   }
 
+  qStreamTimeAlignBatchEnd(pTaskInfo);
   SOperatorInfo* pOper = pTaskInfo->pRoot;
   if (pTaskInfo->pStreamRuntimeInfo != NULL) {
     pTaskInfo->pStreamRuntimeInfo->funcInfo.statementTimeNs = 0;
@@ -3460,7 +4804,9 @@ static int32_t stateWinSpillOldest(SStateWinPendingRows* pPending) {
   }
   int32_t columns = taosArrayGetSize(pOldest->pBlock->pDataBlock);
   size_t schemaBytes = sizeof(columns) + (size_t)columns * sizeof(SColumnInfo);
-  size_t serialized = schemaBytes + blockDataGetBufSize(pOldest->pBlock);
+  size_t blockBytes = blockDataGetBufSize(pOldest->pBlock);
+  if (blockBytes == SIZE_MAX || schemaBytes > SIZE_MAX - blockBytes) return TSDB_CODE_OUT_OF_RANGE;
+  size_t serialized = schemaBytes + blockBytes;
   if (serialized > INT32_MAX || serialized > INT64_MAX - pPending->spillDataEnd ||
       pPending->spillCount > INT64_MAX / sizeof(SStateWinSpillEntry)) return TSDB_CODE_OUT_OF_RANGE;
   char* pBuffer = taosMemoryMalloc(serialized);

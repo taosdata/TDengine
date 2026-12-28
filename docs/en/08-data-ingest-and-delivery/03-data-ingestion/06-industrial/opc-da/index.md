@@ -19,6 +19,8 @@ Entry point: taosExplorer → Data Ingestion → OPC-DA.
 
 Ask the source administrator for the Server host, ProgID, one readable Point, its type, current value, quality, and timestamp. Confirm that the actual service account has COM/DCOM launch, activation, and access permissions. An interactive logon user being able to browse does not mean the taosX-Agent service account can do so.
 
+If the Windows collection host and the OPC DA server are on different subnets, checking DCOM permissions and RPC ports alone is not enough. Ask the network administrator to verify that firewalls, security gateways, and access control lists (ACLs) along the path allow traffic in both directions: requests from the collection host and responses from the server. If the deployment uses DCOM callbacks, also allow callbacks from the server to the collection host.
+
 Have an authorized TDengine TSDB administrator create a separate target database in the taosExplorer Data Browser or taos CLI, for example `CREATE DATABASE opcda_demo PRECISION 'ms';`. Confirm that the OPC plugin matches. Configure remote DCOM permissions and firewalls according to source policy. Do not troubleshoot by granting access to all users or opening all ports.
 
 ## 2. Minimal configuration {#minimal-configuration}
@@ -102,6 +104,14 @@ Configuring standbys disables lower-level automatic reconnection to the current 
 - Windows taosX or taosX-Agent is still required. This does not provide execution-host redundancy or control the DCS's own primary/standby roles.
 
 :::
+
+### 2.4 Agent hot standby {#agent-hot-standby}
+
+Use **Failover Service Addresses** to switch between OPC DA servers. To continue collecting when a collection host fails, [configure two Agents in hot standby](../../../../12-operations-and-tooling/03-components/07-taosx-agent/03-high-availability.md#opc-ua-agent-hot-standby) for the same point polling task. Both Agents poll the source and buffer data on their own disks. Only the current writer writes to the target database.
+
+1. Register a taosX-Agent on each of two Windows hosts and connect both to the same taosX instance. On each host, verify that the service account can read the same test point from the same OPC DA server over COM/DCOM.
+2. Create an OPC DA task in taosExplorer. Select different Agents for **Primary Agent** and **Standby Agent**. Set **Replay window (seconds)** or leave it blank for the default of 30 seconds. You cannot convert an existing single-Agent task to hot standby in place.
+3. Start the task in a test environment and verify that both Agents are collecting. Identify the current writer in the **Agent** column of the task list. Stop the taosX-Agent service on that host. After the standby takes over, change the test point and check the value, timestamp, and quality in the target table. Restart the former writer's service and verify that it resumes collection as the standby.
 
 ## 3. Verification {#verification}
 

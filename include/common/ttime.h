@@ -71,6 +71,21 @@ extern "C" {
 #define AUTO_DURATION_LITERAL "auto"
 #define AUTO_DURATION_VALUE   -1
 
+typedef enum {
+  TS_PRECISION_NO_LOSS,
+  TS_PRECISION_EXACT,
+} ETsPrecisionPolicy;
+
+static inline bool isTimePrecisionCompatible(int8_t src, int8_t dst,
+                                             ETsPrecisionPolicy policy) {
+  if (src < TSDB_MIN_PRECISION || src > TSDB_MAX_PRECISION ||
+      dst < TSDB_MIN_PRECISION || dst > TSDB_MAX_PRECISION) {
+    return false;
+  }
+  return (policy == TS_PRECISION_NO_LOSS && src <= dst) ||
+         (policy == TS_PRECISION_EXACT && src == dst);
+}
+
 /*
  * @return timestamp decided by global conf variable, tsTimePrecision
  * if precision == TSDB_TIME_PRECISION_MICRO, it returns timestamp in microsecond.
@@ -106,6 +121,20 @@ STimeWindow taosOffsetTimeWindow(STimeWindow window, int64_t startOffset,
                                  int64_t endOffset);
 
 TSKEY   getNextTimeWindowStart(const SInterval* pInterval, TSKEY start, int32_t order);
+// The end must come from this start and interval, without clipping.
+bool taosTimeCanReuseWindowEnd(const SInterval* pInterval, TSKEY start,
+                               TSKEY end, int32_t order);
+
+// Convert an inclusive interval end to the next start if the steps match.
+static FORCE_INLINE TSKEY taosTimeNextFromEnd(const SInterval* pInterval,
+                                              TSKEY start, TSKEY end,
+                                              int32_t order) {
+  if (taosTimeCanReuseWindowEnd(pInterval, start, end, order)) {
+    return end + 1;
+  }
+  return getNextTimeWindowStart(pInterval, start, order);
+}
+
 int64_t taosTimeTruncate(int64_t ts, const SInterval* pInterval);
 int64_t taosTimeGetIntervalEnd(int64_t ts, const SInterval* pInterval);
 int32_t taosTimeCountIntervalForFill(int64_t skey, int64_t ekey, int64_t interval, char unit, int32_t precision, int32_t order, timezone_t tz);

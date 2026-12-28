@@ -17,6 +17,7 @@
 
 #include "tsdbSttFileRW.h"
 #include "meta.h"
+#include "tlrucache.h"
 #include "tsdbDataFileRW.h"
 
 // SSttFReader ============================================================
@@ -34,6 +35,7 @@ struct SSttFileReader {
   TTombBlkArray   tombBlkArray[1];
   SBuffer         local[10];
   SBuffer        *buffers;
+
 };
 
 // SSttFileReader
@@ -266,8 +268,9 @@ int32_t tsdbSttFileReadBlockData(SSttFileReader *reader, const SSttBlk *sttBlk, 
 
 _exit:
   if (code) {
-    tsdbError("vgId:%d %s failed at %s:%d since %s", TD_VID(reader->config->tsdb->pVnode), __func__, __FILE__, lino,
-              tstrerror(code));
+    tsdbError("vgId:%d %s failed at %s:%d since %s, fname:%s, offset:%" PRId64 ", size:%d",
+              TD_VID(reader->config->tsdb->pVnode), __func__, __FILE__, lino, tstrerror(code), reader->fd->path,
+              sttBlk->bInfo.offset, sttBlk->bInfo.szBlock);
   }
   return code;
 }
@@ -389,10 +392,236 @@ int32_t tsdbSttFileReadBlockDataByColumn(SSttFileReader *reader, const SSttBlk *
 
 _exit:
   if (code) {
-    tsdbError("vgId:%d %s failed at %s:%d since %s", TD_VID(reader->config->tsdb->pVnode), __func__, __FILE__, lino,
-              tstrerror(code));
+    tsdbError("vgId:%d %s failed at %s:%d since %s, fname:%s, offset:%" PRId64 ", key size:%d",
+              TD_VID(reader->config->tsdb->pVnode), __func__, __FILE__, lino, tstrerror(code), reader->fd->path,
+              sttBlk->bInfo.offset, sttBlk->bInfo.szKey);
   }
   return code;
+}
+
+enum {
+  SCAN_CACHE_BYTES = 8 * 1024 * 1024,
+  SCAN_PENDING_BYTES = 1024 * 1024,
+  SCAN_MAX_BLOCK_BYTES = 512 * 1024,
+  STT_SCAN_MAX_COLS = 8,
+};
+
+typedef struct {
+  int32_t fileType;
+  int64_t commit;
+  int64_t fileSize;
+  int64_t offset;
+  int64_t suid;
+  int32_t fileId;
+  int32_t level;
+  int32_t diskLevel;
+  int32_t diskId;
+  int32_t migration;
+  int32_t blockBytes;
+  int32_t keyBytes;
+  int32_t schemaVersion;
+  int32_t numCols;
+  struct {
+    int16_t cid;
+    int8_t  type;
+    int8_t  flags;
+  } cols[STT_SCAN_MAX_COLS];
+} SSttScanBlockKey;
+
+typedef struct {
+  SBlockData  data;
+  SBlockData *pUncached;
+} SCachedScanBlock;
+
+SLRUCache *tsdbGetScanBlockCache(STsdb *pTsdb) {
+  if (atomic_load_8(&pTsdb->scanBlockCacheDisabled)) {
+    return NULL;
+  }
+  SLRUCache *pCache = atomic_load_ptr(&pTsdb->scanBlockCache);
+  if (pCache != NULL) {
+    return pCache;
+  }
+  pCache = taosLRUCacheInit(SCAN_CACHE_BYTES - SCAN_PENDING_BYTES, 2, 0.0);
+  if (pCache == NULL) {
+    return NULL;
+  }
+  taosLRUCacheSetStrictCapacity(pCache, true);
+  SLRUCache *pExisting = atomic_val_compare_exchange_ptr(&pTsdb->scanBlockCache, NULL, pCache);
+  if (pExisting != NULL) {
+    taosLRUCacheCleanup(pCache);
+    return pExisting;
+  }
+  if (atomic_load_8(&pTsdb->scanBlockCacheDisabled)) {
+    taosLRUCacheDisable(pCache);
+    return NULL;
+  }
+  tsdbDebug("opened shared scan block cache, vgId:%d, retained:%d, pending:%d",
+            TD_VID(pTsdb->pVnode), SCAN_CACHE_BYTES - SCAN_PENDING_BYTES, SCAN_PENDING_BYTES);
+  return pCache;
+}
+
+bool tsdbReservePendingScanCache(STsdb *pTsdb, int64_t bytes) {
+  int64_t used = atomic_load_64(&pTsdb->pendingScanCacheBytes);
+  while (bytes <= SCAN_PENDING_BYTES - used) {
+    int64_t previous = atomic_val_compare_exchange_64(&pTsdb->pendingScanCacheBytes, used, used + bytes);
+    if (previous == used) return true;
+    used = previous;
+  }
+  return false;
+}
+
+void tsdbReleasePendingScanCache(STsdb *pTsdb, int64_t bytes) {
+  (void)atomic_sub_fetch_64(&pTsdb->pendingScanCacheBytes, bytes);
+}
+
+static bool makeSttScanBlockKey(const SSttFileReader *reader, const SSttBlk *pBlock, const STSchema *pSchema,
+                               const int16_t cids[], int32_t ncid, SSttScanBlockKey *pKey) {
+  if (pSchema == NULL || ncid < 0 || ncid > STT_SCAN_MAX_COLS || pBlock->bInfo.szBlock > SCAN_MAX_BLOCK_BYTES) {
+    return false;
+  }
+
+  const STFile *pFile = reader->config->file;
+  pKey->fileType = TSDB_FTYPE_STT;
+  pKey->commit = pFile->cid;
+  pKey->fileSize = pFile->size;
+  pKey->offset = pBlock->bInfo.offset;
+  pKey->suid = pBlock->suid;
+  pKey->fileId = pFile->fid;
+  pKey->level = pFile->stt->level;
+  pKey->diskLevel = pFile->did.level;
+  pKey->diskId = pFile->did.id;
+  pKey->migration = pFile->mid;
+  pKey->blockBytes = pBlock->bInfo.szBlock;
+  pKey->keyBytes = pBlock->bInfo.szKey;
+  pKey->schemaVersion = pSchema->version;
+  pKey->numCols = ncid;
+  for (int32_t col = 0; col < ncid; ++col) {
+    const STColumn *pCol = tTSchemaSearchColumn(pSchema, cids[col]);
+    if (pCol == NULL) {
+      return false;
+    }
+    pKey->cols[col].cid = cids[col];
+    pKey->cols[col].type = pCol->type;
+    pKey->cols[col].flags = pCol->flags;
+  }
+  return true;
+}
+
+static void freeScanBlock(const void *key, size_t keyLen, void *value, void *ud) {
+  SCachedScanBlock *pCached = value;
+  if (pCached->pUncached != NULL) {
+    *pCached->pUncached = pCached->data;
+  } else {
+    tBlockDataDestroy(&pCached->data);
+  }
+  taosMemoryFree(pCached);
+}
+
+void tsdbScanBlockCacheRelease(STsdb *pTsdb, LRUHandle *pHandle) {
+  TAOS_UNUSED(taosLRUCacheRelease(pTsdb->scanBlockCache, pHandle,
+                                  atomic_load_8(&pTsdb->scanBlockCacheDisabled) != 0));
+}
+
+SBlockData *tsdbScanBlockCacheLookup(STsdb *pTsdb, const void *key, size_t keyLen, LRUHandle **ppHandle) {
+  if (atomic_load_8(&pTsdb->scanBlockCacheDisabled)) {
+    return NULL;
+  }
+  SLRUCache *pCache = tsdbGetScanBlockCache(pTsdb);
+  if (pCache == NULL) {
+    return NULL;
+  }
+  LRUHandle *pHandle = taosLRUCacheLookup(pCache, key, keyLen);
+  if (pHandle == NULL) {
+    return NULL;
+  }
+  if (atomic_load_8(&pTsdb->scanBlockCacheDisabled)) {
+    tsdbScanBlockCacheRelease(pTsdb, pHandle);
+    return NULL;
+  }
+  *ppHandle = pHandle;
+  SCachedScanBlock *pCached = taosLRUCacheValue(pCache, pHandle);
+  return &pCached->data;
+}
+
+SBlockData *tsdbScanBlockCacheStore(STsdb *pTsdb, const void *key, size_t keyLen, SBlockData *pData,
+                                   LRUHandle **ppHandle) {
+  SLRUCache *pCache = atomic_load_ptr(&pTsdb->scanBlockCache);
+  if (pCache == NULL || atomic_load_8(&pTsdb->scanBlockCacheDisabled)) {
+    return NULL;
+  }
+  size_t bytes = sizeof(SCachedScanBlock) + keyLen + 128;
+  bytes += pData->aColData == NULL ? 0 : taosMemorySize(pData->aColData);
+  bytes += tReallocCapacity(pData->aUid) + tReallocCapacity(pData->aVersion) + tReallocCapacity(pData->aTSKEY);
+  for (int32_t col = 0; col < pData->nColData; ++col) {
+    const SColData *pCol = &pData->aColData[col];
+    bytes += tReallocCapacity(pCol->pData) + tReallocCapacity(pCol->aOffset) + tReallocCapacity(pCol->pBitMap);
+  }
+  if (bytes > SCAN_MAX_BLOCK_BYTES) {
+    return NULL;
+  }
+  SCachedScanBlock *pCached = taosMemoryMalloc(sizeof(*pCached));
+  if (pCached == NULL) {
+    return NULL;
+  }
+  *pCached = (SCachedScanBlock){.data = *pData, .pUncached = pData};
+  *pData = (SBlockData){0};
+  LRUStatus status = taosLRUCacheInsert(pCache, key, keyLen, pCached, bytes, freeScanBlock, NULL, ppHandle,
+                                        TAOS_LRU_PRIORITY_LOW, NULL);
+  if (status != TAOS_LRU_STATUS_OK && status != TAOS_LRU_STATUS_OK_OVERWRITTEN) {
+    tsdbTrace("scan block kept in reader, vgId:%d, status:%d", TD_VID(pTsdb->pVnode), status);
+    return NULL;
+  }
+  pCached->pUncached = NULL;
+  return &pCached->data;
+}
+
+void tsdbSttFileReleaseScanBlock(SBlockDataInfo *pSlot) {
+  if (pSlot->pSharedHandle != NULL) {
+    tsdbScanBlockCacheRelease(pSlot->pSharedTsdb, pSlot->pSharedHandle);
+    pSlot->pSharedHandle = NULL;
+    pSlot->pSharedTsdb = NULL;
+    pSlot->pSharedData = NULL;
+  }
+}
+
+void tsdbDisableScanBlockCache(STsdb *pTsdb) {
+  if (atomic_val_compare_exchange_8(&pTsdb->scanBlockCacheDisabled, 0, 1) == 0) {
+    SLRUCache *pCache = atomic_load_ptr(&pTsdb->scanBlockCache);
+    if (pCache != NULL) {
+      taosLRUCacheDisable(pCache);
+    }
+    tsdbDebug("disabled shared scan block cache before secure erase, vgId:%d", TD_VID(pTsdb->pVnode));
+  }
+}
+
+int32_t tsdbSttFileLoadScanBlock(SSttFileReader *reader, const SSttBlk *sttBlk, SBlockDataInfo *pSlot,
+                                STSchema *pSchema, int16_t cids[], int32_t ncid, bool shareData, bool *pCacheHit) {
+  tsdbSttFileReleaseScanBlock(pSlot);
+  STsdb *pTsdb = reader->config->tsdb;
+  SSttScanBlockKey key;
+  memset(&key, 0, sizeof(key));
+  bool cacheable = shareData && makeSttScanBlockKey(reader, sttBlk, pSchema, cids, ncid, &key);
+  LRUHandle *pHandle = NULL;
+  SBlockData *pShared = cacheable ? tsdbScanBlockCacheLookup(pTsdb, &key, sizeof(key), &pHandle) : NULL;
+  *pCacheHit = pShared != NULL;
+  if (*pCacheHit) {
+    tsdbTrace("reused shared stt scan block, fid:%d, commit:%" PRId64 ", offset:%" PRId64,
+              key.fileId, key.commit, key.offset);
+  } else {
+    int32_t code = tsdbSttFileReadBlockDataByColumn(reader, sttBlk, &pSlot->data, pSchema, cids, ncid);
+    if (code != TSDB_CODE_SUCCESS || !cacheable) {
+      return code;
+    }
+    pShared = tsdbScanBlockCacheStore(pTsdb, &key, sizeof(key), &pSlot->data, &pHandle);
+    if (pShared == NULL) {
+      return TSDB_CODE_SUCCESS;
+    }
+  }
+
+  pSlot->pSharedTsdb = pTsdb;
+  pSlot->pSharedHandle = pHandle;
+  pSlot->pSharedData = pShared;
+  return TSDB_CODE_SUCCESS;
 }
 
 int32_t tsdbSttFileReadTombBlock(SSttFileReader *reader, const STombBlk *tombBlk, STombBlock *tombBlock) {
@@ -534,8 +763,8 @@ int32_t tsdbSttFileReadStatisBlock(SSttFileReader *reader, const SStatisBlk *sta
 
 _exit:
   if (code) {
-    tsdbError("vgId:%d %s failed at %s:%d since %s", TD_VID(reader->config->tsdb->pVnode), __func__, __FILE__, lino,
-              tstrerror(code));
+    tsdbError("vgId:%d %s failed at %s:%d since %s, fname:%s", TD_VID(reader->config->tsdb->pVnode), __func__,
+              __FILE__, lino, tstrerror(code), reader->fd->path);
   }
   return code;
 }
@@ -566,6 +795,7 @@ struct SSttFileWriter {
   SBuffer  local[10];
   SBuffer *buffers;
   // SColCompressInfo2 pInfo;
+
 };
 
 static int32_t tsdbFileDoWriteSttBlockData(STsdbFD *fd, SBlockData *blockData, SColCompressInfo *info,
@@ -907,6 +1137,7 @@ static void tsdbSttFWriterDoClose(SSttFileWriter *writer) {
   TARRAY2_DESTROY(writer->tombBlkArray, NULL);
   TARRAY2_DESTROY(writer->statisBlkArray, NULL);
   TARRAY2_DESTROY(writer->sttBlkArray, NULL);
+
 }
 
 static int32_t tsdbSttFileDoUpdateHeader(SSttFileWriter *writer) {
@@ -966,6 +1197,7 @@ int32_t tsdbSttFileWriterOpen(const SSttFileWriterConfig *config, SSttFileWriter
 
   writer[0]->config[0] = config[0];
   writer[0]->ctx->opened = false;
+
   return 0;
 }
 

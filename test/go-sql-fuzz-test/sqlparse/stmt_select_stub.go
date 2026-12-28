@@ -890,6 +890,10 @@ var (
 	OP_TYPE_REM           = Token{Bytes: []byte("rem")}
 	OP_TYPE_BIT_AND       = Token{Bytes: []byte("bit_and")}
 	OP_TYPE_BIT_OR        = Token{Bytes: []byte("bit_or")}
+	OP_TYPE_BIT_XOR       = Token{Bytes: []byte("bit_xor")}
+	OP_TYPE_BIT_NOT       = Token{Bytes: []byte("bit_not")}
+	OP_TYPE_BIT_LSHIFT    = Token{Bytes: []byte("bit_lshift")}
+	OP_TYPE_BIT_RSHIFT    = Token{Bytes: []byte("bit_rshift")}
 	LOGIC_COND_TYPE_NOT   = Token{Bytes: []byte("not")}
 	LOGIC_COND_TYPE_OR    = Token{Bytes: []byte("or")}
 	LOGIC_COND_TYPE_AND   = Token{Bytes: []byte("and")}
@@ -916,6 +920,8 @@ func unaryOpToSQL(op Token) string {
 		return "+"
 	case "minus":
 		return "-"
+	case "bit_not":
+		return "~"
 	case "not":
 		return "not "
 	default:
@@ -939,6 +945,12 @@ func binaryOpToSQL(op Token) string {
 		return "&"
 	case "bit_or":
 		return "|"
+	case "bit_xor":
+		return "^"
+	case "bit_lshift":
+		return "<<"
+	case "bit_rshift":
+		return ">>"
 	case "or":
 		return "or"
 	case "and":

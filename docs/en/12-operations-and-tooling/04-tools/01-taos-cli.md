@@ -79,18 +79,25 @@ You can change the behavior of the TDengine CLI by configuring command line para
 - -q TOKEN: Use token to connect to the server (Enterprise Edition only).
   - If the `-q` parameter is not followed by a token string, the user will be prompted to enter the token, e.g., `taos -u root -q`.
   - If the `-q` parameter is directly followed by a token string, that token will be used for connection, e.g., `taos -u root -q<token_string>`.
-- -r: Convert time columns to unsigned 64-bit integer type output (i.e., uint64_t in C language).
+- -r: Print raw timestamp values as signed 64-bit integers in the units of their result columns.
 - -t: Test the startup status of the server, status same as -k.
 - -w DISPLAYWIDTH: Client column display width.
 - -z TIMEZONE: Specifies the timezone, default is the local timezone.
 - -V: Print the current version number.
 - -Z: The connection method, with 0 indicating the use of native connection method, 1 indicating the use of WebSocket connection method, and default to native connection method.
 
+## Timestamp Output
+
+For queries over native and WebSocket connections, `taos` formats each `TIMESTAMP` result column using its own precision. Millisecond, microsecond, and nanosecond columns in the same row display 3, 6, and 9 fractional digits, for example `00:00:00.123`, `00:00:00.123456`, and `00:00:00.123456001`. This applies to table output, vertical output with `\G`, and CSV exports.
+
+WebSocket queries require a driver and taosAdapter that support per-column precision metadata. When the result API provides no extended column metadata, `taos` uses the result set precision. This applies to WebSocket TMQ subscriptions.
+
 ## Data Export/Import
 
 ### Data Export To a File
 
 - You can use the symbol `>>` to export query results to a file, the syntax is: sql query statement >> 'output file name'; If no path is written for the output file, it will be output to the current directory. For example, `select * from d0 >> '/root/d0.csv';` will output the query results to /root/d0.csv.
+- Because `>>` is also the SQL right shift operator, the export rule changed in `v3.4.5.0`: earlier versions treated any `>>` in the statement as an export (`select 4 >> 2` was truncated to `select 4` and written to a file named `2`), whereas now the shell exports to a file only when the content after `>>` is a single file name at the end of the statement: a quoted path or file name that is not a numeric string (for example `>> '/root/d0.csv'` or `>> 'out'`), a path starting with `/` or `\`, a home path starting with `~/`, a non-numeric relative path starting with `.` (for example `./out` or `../out`), a path with a directory separator whose last component has an extension (for example `>> dir/out.csv`), or a file name whose extension has at least two letters (for example `>> out.csv`). Everything else is sent to the server as a SQL right shift expression, for example `select 4 >> 2`, `select a >> b`, `select a >> b/2`, `select 8 >> '2'` or `select a >> t.n from t`. If a shift operand at the end of the statement itself looks like a file name (for example `order by a >> t.col`), parenthesize it to keep it as SQL, for example `a >> (t.col)`; to export to a file name without an extension, use a quoted name or an explicit path such as `select * from d0 >> ./out;`.
 
 ### Data Import From a File
 

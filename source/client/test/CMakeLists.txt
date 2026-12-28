@@ -35,6 +35,10 @@ add_test(
         COMMAND clientTest --gtest_filter=ResultBlockValidationTest.*:ClientDeleteReplayTest.*
 )
 add_test(NAME clientIpWhitelistTest COMMAND clientTest --gtest_filter=IpWhitelistTest.*)
+add_test(
+        NAME clientSessionMetricTest
+        COMMAND clientTest --gtest_filter=SessionMetricLifecycleTest.*:SessionMetricPreflightTest.*:SessionMetricNullTest.*:SessionMetricReservationTest.*:SessionVnodeModifyTest.*:TmqConnRefTest.*
+)
 ADD_EXECUTABLE(connectOptionsTest connectOptionsTest.cpp)
 DEP_ext_gtest(connectOptionsTest)
 TARGET_LINK_LIBRARIES(
@@ -74,8 +78,12 @@ add_test(
         COMMAND tmqTest --gtest_filter=tmqStartTimestamp.*
 )
 add_test(
+        NAME tmqColumnPrecisionTest
+        COMMAND tmqTest --gtest_filter=tmqColumnPrecision.*
+)
+add_test(
         NAME tmqPollResponseTest
-        COMMAND tmqTest --gtest_filter=testCase.metadata_only_response_updates_begin_offset_Test:testCase.response_union_aliases_do_not_report_data_Test
+        COMMAND tmqTest --gtest_filter=testCase.metadata_only_response_updates_begin_offset_Test:testCase.response_union_aliases_do_not_report_data_Test:testCase.fetch_row_distinguishes_block_failure_from_eof_Test
 )
 
 ADD_EXECUTABLE(smlTest smlTest.cpp)
@@ -555,3 +563,32 @@ add_test(
 )
 set_tests_properties(driverIsolationTest.concurrent PROPERTIES
         ENVIRONMENT "TDENGINE_DRIVER=native")
+
+# The Windows wrapper integration tests need a loadable driver with a sibling
+# dependency. Produce those fixtures during the normal BUILD_TEST build instead
+# of invoking a compiler from pytest. The numeric dependency suffix keeps the
+# fixture distinct from any DLL already installed on the runner.
+if(TD_WINDOWS)
+    set(TD_COLOCATED_FIXTURE_DIR
+        "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/windows-colocated-fixtures")
+    set(TD_COLOCATED_FIXTURE_LIB_DIR
+        "${CMAKE_CURRENT_BINARY_DIR}/windows-colocated-fixtures")
+
+    add_library(tdColocatedDependencyFixture SHARED
+        fixtures/windows_colocated_dependency.c)
+    set_target_properties(tdColocatedDependencyFixture PROPERTIES
+        PREFIX ""
+        OUTPUT_NAME "tdengine_colocated_dependency_6765327128"
+        RUNTIME_OUTPUT_DIRECTORY "${TD_COLOCATED_FIXTURE_DIR}"
+        ARCHIVE_OUTPUT_DIRECTORY "${TD_COLOCATED_FIXTURE_LIB_DIR}")
+
+    add_library(tdColocatedDriverFixture SHARED
+        fixtures/windows_colocated_driver.c)
+    target_link_libraries(tdColocatedDriverFixture
+        PRIVATE tdColocatedDependencyFixture)
+    set_target_properties(tdColocatedDriverFixture PROPERTIES
+        PREFIX ""
+        OUTPUT_NAME "taosnative"
+        RUNTIME_OUTPUT_DIRECTORY "${TD_COLOCATED_FIXTURE_DIR}"
+        ARCHIVE_OUTPUT_DIRECTORY "${TD_COLOCATED_FIXTURE_LIB_DIR}")
+endif()

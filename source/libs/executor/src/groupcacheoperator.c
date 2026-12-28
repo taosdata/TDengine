@@ -94,6 +94,10 @@ static void logGroupCacheExecInfo(SGroupCacheOperatorInfo* pGrpCacheOperator) {
   taosMemoryFree(buf);
 }
 
+static int32_t notifyGroupWaitersLocked(SGroupCacheData* pGroup);
+static int32_t notifyGroupWaiters(SGroupCacheData* pGroup);
+static int32_t notifyDownstreamWaiters(struct SOperatorInfo* pOperator, SGcDownstreamCtx* pCtx);
+
 static void freeSGcSessionCtx(void* p) {
   SGcSessionCtx* pSession = p;
   if (pSession->semInit) {
@@ -495,11 +499,14 @@ static FORCE_INLINE void groupCacheSwitchNewFile(SGcFileCacheCtx* pFileCtx, int3
 
 static int32_t addBlkToBufCache(struct SOperatorInfo* pOperator, SSDataBlock* pBlock, SGcDownstreamCtx* pCtx, SGroupCacheData* pGroup, SGcBlkBufInfo* pBufInfo) {
   SGroupCacheOperatorInfo* pGCache = pOperator->info;
-  int64_t bufSize = blockDataGetSize(pBlock) + sizeof(int32_t) +
-                    taosArrayGetSize(pBlock->pDataBlock) * (sizeof(int32_t) + 2 * sizeof(uint8_t));
-  pBufInfo->pBuf = taosMemoryMalloc(bufSize);
+  size_t bufSize = blockDataGetBufSize(pBlock);
+  if (bufSize == SIZE_MAX || bufSize > (size_t)INT64_MAX) {
+    qError("group cache block is too large, size:%" PRIzu, bufSize);
+    return TSDB_CODE_OUT_OF_RANGE;
+  }
+  pBufInfo->pBuf = taosMemoryMalloc((int64_t)bufSize);
   if (NULL == pBufInfo->pBuf) {
-    qError("group cache add block to cache failed, size:%" PRId64, bufSize);
+    qError("group cache add block to cache failed, size:%" PRIzu, bufSize);
     return terrno;
   }
   QRY_ERR_RET(blockDataToBuf(pBufInfo->pBuf, pBlock));
@@ -509,7 +516,7 @@ static int32_t addBlkToBufCache(struct SOperatorInfo* pOperator, SSDataBlock* pB
   pBufInfo->next = NULL;
   pBufInfo->basic.blkId = atomic_add_fetch_64(&pGCache->currentBlkId, 1);
   pBufInfo->basic.fileId = pGCache->batchFetch ? pFileCtx->fileId : pGroup->fileId;
-  pBufInfo->basic.bufSize = bufSize;
+  pBufInfo->basic.bufSize = (int64_t)bufSize;
   pBufInfo->basic.offset = atomic_fetch_add_64(&pFileCtx->fileSize, bufSize);
   pBufInfo->pCtx = pCtx;
   pBufInfo->groupId = pBlock->info.id.groupId;
@@ -833,10 +840,9 @@ static FORCE_INLINE int32_t handleGroupFetchDone(SGroupCacheData* pGroup) {
   int32_t code = TSDB_CODE_SUCCESS;
   pGroup->pBlock = NULL;
   atomic_store_8((int8_t*)&pGroup->fetchDone, true);
-  
+
   (void)taosThreadMutexLock(&pGroup->mutex);
-  code = notifyWaitingSessions(pGroup->waitQueue);
-  taosArrayClear(pGroup->waitQueue);
+  code = notifyGroupWaitersLocked(pGroup);
   (void)taosThreadMutexUnlock(&pGroup->mutex);
 
   return code;
@@ -1036,7 +1042,7 @@ static int32_t handleGroupCacheRetrievedBlk(struct SOperatorInfo* pOperator, SSD
     pGroup->pBlock = pBlock;
   }
 
-  QRY_ERR_RET(notifyWaitingSessions(pGroup->waitQueue));
+  QRY_ERR_RET(notifyGroupWaiters(pGroup));
   if (pGroup == pSession->pGroupData) {
     if (pGroup->needCache) {
       pSession->lastBlkId = newBlkIdx;
@@ -1120,7 +1126,9 @@ static int32_t getCacheBlkFromDownstreamOperator(struct SOperatorInfo* pOperator
     qError("wrong fetch sessionId: %" PRIu64 " expected: %" PRIu64 , pCtx->fetchSessionId, sessionId);
     return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
   }
-  
+
+  /* The role is free again: wake waiters so one of them can continue the fetch. */
+  QRY_ERR_RET(notifyDownstreamWaiters(pOperator, pCtx));
   return code;
 }
 
@@ -1176,116 +1184,171 @@ static int32_t getBlkFromSessionCacheImpl(struct SOperatorInfo* pOperator, int64
 }
 
 
-static int32_t groupCacheSessionWait(struct SOperatorInfo* pOperator, SGcDownstreamCtx* pCtx, int64_t sessionId, SGcSessionCtx* pSession, SSDataBlock** ppRes) {
-  // FOR NOW, IT'S ERROR TO REACH HERE
-#if 1
-  qError("should not enter session wait");
-  return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
-#else
-  SGroupCacheOperatorInfo* pGCache = pOperator->info;
-  SGroupCacheData* pGroup = pSession->pGroupData;
+/*
+ * Wake every session waiting on a group. Called after a block was appended and when the fetch
+ * role is released, so a waiter re-checks the cache and either reads the new block or becomes the
+ * fetcher itself. The group mutex serialises registration against notification.
+ */
+static int32_t notifyGroupWaitersLocked(SGroupCacheData* pGroup) {
   int32_t code = TSDB_CODE_SUCCESS;
-  bool inLock = true;
-  if (NULL == pGroup->waitQueue) {
-    pGroup->waitQueue = taosArrayInit(1, POINTER_BYTES);
-    if (NULL == pGroup->waitQueue) {
-      QRY_ERR_JRET(terrno);
+  if (NULL == pGroup || NULL == pGroup->waitQueue) {
+    return code;
+  }
+  int32_t n = taosArrayGetSize(pGroup->waitQueue);
+  for (int32_t i = 0; i < n; ++i) {
+    SGcSessionCtx* pSession = taosArrayGetP(pGroup->waitQueue, i);
+    if (NULL == pSession) {
+      continue;
+    }
+    int32_t postCode = tsem_post(&pSession->waitSem);
+    if (TSDB_CODE_SUCCESS != postCode && TSDB_CODE_SUCCESS == code) {
+      code = postCode;
     }
   }
-  
-  if (NULL == taosArrayPush(pGroup->waitQueue, &pSession)) {
-    QRY_ERR_JRET(terrno);
+  taosArrayClear(pGroup->waitQueue);
+  return code;
+}
+
+static int32_t notifyGroupWaiters(SGroupCacheData* pGroup) {
+  if (NULL == pGroup) {
+    return TSDB_CODE_SUCCESS;
+  }
+  (void)taosThreadMutexLock(&pGroup->mutex);
+  int32_t code = notifyGroupWaitersLocked(pGroup);
+  (void)taosThreadMutexUnlock(&pGroup->mutex);
+  return code;
+}
+
+/* Wake the waiters of every group this downstream has cached. */
+static int32_t notifyDownstreamWaiters(struct SOperatorInfo* pOperator, SGcDownstreamCtx* pCtx) {
+  SGroupCacheOperatorInfo* pGCache = pOperator->info;
+  if (NULL == pGCache || NULL == pCtx) {
+    return TSDB_CODE_SUCCESS;
+  }
+  SHashObj* pGrpHash = pGCache->globalGrp ? pGCache->pGrpHash : pCtx->pGrpHash;
+  if (NULL == pGrpHash) {
+    return TSDB_CODE_SUCCESS;
+  }
+  SGroupCacheData* pGroup = NULL;
+  int32_t          iter = 0;
+  int32_t          code = TSDB_CODE_SUCCESS;
+  while (NULL != (pGroup = taosHashIterate(pGrpHash, pGroup))) {
+    int32_t c = notifyGroupWaiters(pGroup);
+    if (TSDB_CODE_SUCCESS != c && TSDB_CODE_SUCCESS == code) {
+      code = c;
+    }
+  }
+  return code;
+}
+
+/* True when the session's next block is already cached (or the whole group is a single block). */
+static bool gcSessionHasNextBlk(SGcSessionCtx* pSession) {
+  if (NULL == pSession || NULL == pSession->pGroupData) {
+    return false;
+  }
+  SGroupCacheData* pGroup = pSession->pGroupData;
+  if (!pGroup->needCache) {
+    return pGroup->pBlock != NULL;
+  }
+  bool has = false;
+  taosRLockLatch(&pGroup->blkList.lock);
+  int64_t blkNum = taosArrayGetSize(pGroup->blkList.pList);
+  has = (pSession->lastBlkId < 0) ? (blkNum > 0) : ((pSession->lastBlkId + 1) < blkNum);
+  taosRUnLockLatch(&pGroup->blkList.lock);
+  return has;
+}
+
+/*
+ * Wait until a block for this session can be read.
+ *
+ * A group's blocks are appended one fetch at a time by whichever session holds the fetch role;
+ * every session reads the same list through its own cursor. A session that runs out of cached
+ * blocks while another session is fetching registers on the group's wait queue and sleeps; the
+ * appender and the role-release path post the queue, after which the caller re-checks the cache
+ * and, if the role is free again, becomes the fetcher. Registration, the re-check and the
+ * notification all sit under the group mutex, so a block that arrives between the first check and
+ * the wait is never missed.
+ */
+static int32_t groupCacheSessionWait(struct SOperatorInfo* pOperator, SGcDownstreamCtx* pCtx, int64_t sessionId, SGcSessionCtx* pSession) {
+  SGroupCacheData* pGroup = pSession->pGroupData;
+  if (NULL == pGroup || !pGroup->needCache) {
+    /* A non-cached group carries a single block that the fetch role hands over directly. */
+    return TSDB_CODE_SUCCESS;
   }
 
+  int32_t code = TSDB_CODE_SUCCESS;
   if (!pSession->semInit) {
-    QRY_ERR_JRET(tsem_init(&pSession->waitSem, 0, 0));
+    code = tsem_init(&pSession->waitSem, 0, 0);
+    if (TSDB_CODE_SUCCESS != code) {
+      return code;
+    }
     pSession->semInit = true;
   }
 
-  (void)taosThreadMutexUnlock(&pSession->pGroupData->mutex);
-  inLock = false;
+  (void)taosThreadMutexLock(&pGroup->mutex);
+  if (NULL == pGroup->waitQueue) {
+    pGroup->waitQueue = taosArrayInit(1, POINTER_BYTES);
+    if (NULL == pGroup->waitQueue) {
+      (void)taosThreadMutexUnlock(&pGroup->mutex);
+      return terrno;
+    }
+  }
+  if (NULL == taosArrayPush(pGroup->waitQueue, &pSession)) {
+    (void)taosThreadMutexUnlock(&pGroup->mutex);
+    return terrno;
+  }
 
-  QRY_ERR_JRET(taosHashPut(pCtx->pWaitSessions, &sessionId, sizeof(sessionId), &pSession, POINTER_BYTES));
+  /* A block may have arrived before this registration; catch it here instead of sleeping. */
+  if (gcSessionHasNextBlk(pSession) || atomic_load_8((int8_t*)&pGroup->fetchDone)) {
+    int32_t queueNum = taosArrayGetSize(pGroup->waitQueue);
+    for (int32_t i = queueNum - 1; i >= 0; --i) {
+      if (taosArrayGetP(pGroup->waitQueue, i) == pSession) {
+        taosArrayRemove(pGroup->waitQueue, i);
+        break;
+      }
+    }
+    (void)taosThreadMutexUnlock(&pGroup->mutex);
+    return TSDB_CODE_SUCCESS;
+  }
+  (void)taosThreadMutexUnlock(&pGroup->mutex);
 
   code = tsem_wait(&pSession->waitSem);
-  if (code) {
-    qError("tsem_wait failed, error:%s", tstrerror(code));
-    QRY_ERR_JRET(code);
+  if (TSDB_CODE_SUCCESS != code) {
+    qError("session %" PRId64 " wait for the next block failed, error:%s", sessionId, tstrerror(code));
   }
-
-  if (pSession->newFetch) {
-    pSession->newFetch = false;
-    return getCacheBlkFromDownstreamOperator(pOperator, pCtx, sessionId, pSession, ppRes);
-  }
-
-  code = taosHashRemove(pCtx->pWaitSessions, &sessionId, sizeof(sessionId));
-  if (code) {
-    qError("taosHashRemove session %" PRId64 " from waitSession failed, error: %s", sessionId, tstrerror(code));
-    QRY_ERR_JRET(code);
-  }
-
-  bool got = false;
-  return getBlkFromSessionCacheImpl(pOperator, sessionId, pSession, ppRes, &got);
-
-_return:
-
-  if (inLock) {
-    (void)taosThreadMutexUnlock(&pSession->pGroupData->mutex);
-  }
-
   return code;
-#endif
 }
-
 
 static int32_t getBlkFromSessionCache(struct SOperatorInfo* pOperator, int64_t sessionId, SGcSessionCtx* pSession, SSDataBlock** ppRes) {
   int32_t code = TSDB_CODE_SUCCESS;
   SGroupCacheOperatorInfo* pGCache = pOperator->info;
-  bool locked = false;
   SGcDownstreamCtx* pCtx = &pGCache->pDownstreams[pSession->downstreamIdx];
-  
+
   while (true) {
     bool got = false;
     code = getBlkFromSessionCacheImpl(pOperator, sessionId, pSession, ppRes, &got);
     if (TSDB_CODE_SUCCESS != code || got) {
       goto _return;
     }
-    
+
     if ((atomic_load_64(&pCtx->fetchSessionId) == sessionId)
       || (-1 == atomic_val_compare_exchange_64(&pCtx->fetchSessionId, -1, sessionId))) {
-      if (locked) {
-        (void)taosThreadMutexUnlock(&pSession->pGroupData->mutex);
-        locked = false;
-      }
-      
       code = getCacheBlkFromDownstreamOperator(pOperator, pCtx, sessionId, pSession, ppRes);
       goto _return;
-    } else {
-      // FOR NOW, SHOULD NOT REACH HERE
-      qError("Invalid fetchSessionId:%" PRId64 ", currentSessionId:%" PRId64, pCtx->fetchSessionId, sessionId);
-      return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
     }
 
-    if (locked) {
-      code = groupCacheSessionWait(pOperator, pCtx, sessionId, pSession, ppRes);
-      locked = false;
-      if (TSDB_CODE_SUCCESS != code) {
-        goto _return;
-      }
-      
-      break;
+    /*
+     * Another session is fetching. Wait for the next append (or the end of the fetch), then
+     * re-check: the block may be readable now, or the role may be free for this session to
+     * continue the fetch itself.
+     */
+    code = groupCacheSessionWait(pOperator, pCtx, sessionId, pSession);
+    if (TSDB_CODE_SUCCESS != code) {
+      goto _return;
     }
-    
-    (void)taosThreadMutexLock(&pSession->pGroupData->mutex);
-    locked = true;
   };
 
-
 _return:
-
-  if (locked) {
-    (void)taosThreadMutexUnlock(&pSession->pGroupData->mutex);
-  }
 
   return code;
 }
@@ -1532,10 +1595,10 @@ static int32_t groupCacheTwoPassGetNext(SOperatorInfo* pOperator, SSDataBlock** 
         }
       }
       // Serialize block for Phase 2 replay.
-      int64_t bufSize = blockDataGetSize(pBlock) + sizeof(int32_t) +
-                        (int64_t)taosArrayGetSize(pBlock->pDataBlock) *
-                            (int64_t)(sizeof(int32_t) + 2 * sizeof(uint8_t));
-      SGcTwoPassBlkBuf entry = {.pBuf = taosMemoryMalloc(bufSize), .bufSize = bufSize};
+      size_t bufSize = blockDataGetBufSize(pBlock);
+      if (bufSize == SIZE_MAX || bufSize > (size_t)INT64_MAX) return TSDB_CODE_OUT_OF_RANGE;
+      SGcTwoPassBlkBuf entry = {
+          .pBuf = taosMemoryMalloc((int64_t)bufSize), .bufSize = (int64_t)bufSize};
       if (NULL == entry.pBuf) return terrno;
       code = blockDataToBuf(entry.pBuf, pBlock);
       if (code) { taosMemoryFree(entry.pBuf); return code; }
@@ -1692,6 +1755,7 @@ int32_t createGroupCacheOperatorInfo(SOperatorInfo** pDownstream, int32_t numOfD
                                      SOperatorInfo** pOptrInfo) {
   QRY_PARAM_CHECK(pOptrInfo);
   int32_t code = TSDB_CODE_SUCCESS;
+  int32_t gcStep = 0;
 
   SGroupCacheOperatorInfo* pInfo = taosMemoryCalloc(1, sizeof(SGroupCacheOperatorInfo));
   SOperatorInfo*           pOperator = taosMemoryCalloc(1, sizeof(SOperatorInfo));
@@ -1706,12 +1770,13 @@ int32_t createGroupCacheOperatorInfo(SOperatorInfo** pDownstream, int32_t numOfD
   
   setOperatorInfo(pOperator, "GroupCacheOperator", QUERY_NODE_PHYSICAL_PLAN_GROUP_CACHE, false, OP_NOT_OPENED, pInfo, pTaskInfo);
 
-  pInfo->maxCacheSize = 0;
+  pInfo->maxCacheSize = tsQueryGroupCacheSize;
   pInfo->grpByUid = pPhyciNode->grpByUid;
   pInfo->globalGrp = pPhyciNode->globalGrp;
   pInfo->batchFetch = pPhyciNode->batchFetch;
   pInfo->twoPassMode = pPhyciNode->twoPassMode;
   
+  gcStep = 1;
   if (!pInfo->grpByUid && !pInfo->twoPassMode) {
     qError("only group cache by uid is supported now");
     code = TSDB_CODE_INVALID_PARA;
@@ -1726,6 +1791,7 @@ int32_t createGroupCacheOperatorInfo(SOperatorInfo** pDownstream, int32_t numOfD
     }
   }
   
+  gcStep = 2;
   if (pPhyciNode->pGroupCols) {
     code = initGroupColsInfo(&pInfo->groupColsInfo, pPhyciNode->grpColsMayBeNull, pPhyciNode->pGroupCols);
     if (code) {
@@ -1733,6 +1799,7 @@ int32_t createGroupCacheOperatorInfo(SOperatorInfo** pDownstream, int32_t numOfD
     }
   }
 
+  gcStep = 3;
   code = initGroupCacheBlockCache(pInfo);
   if (code) {
     goto _error;
@@ -1747,16 +1814,19 @@ int32_t createGroupCacheOperatorInfo(SOperatorInfo** pDownstream, int32_t numOfD
     taosHashSetFreeFp(pInfo->pGrpHash, freeRemoveGroupCacheData);
   }
 
+  gcStep = 4;
   code = appendDownstream(pOperator, pDownstream, numOfDownstream);
   if (TSDB_CODE_SUCCESS != code) {
     goto _error;
   }
 
+  gcStep = 5;
   code = initGroupCacheDownstreamCtx(pOperator);
   if (TSDB_CODE_SUCCESS != code) {
     goto _error;
   }
 
+  gcStep = 6;
   code = initGroupCacheExecInfo(pOperator);
   if (TSDB_CODE_SUCCESS != code) {
     goto _error;
@@ -1775,6 +1845,8 @@ int32_t createGroupCacheOperatorInfo(SOperatorInfo** pDownstream, int32_t numOfD
   return TSDB_CODE_SUCCESS;
 
 _error:
+  qError("group cache create failed, step:%d, code:0x%x, downstream:%d, grpByUid:%d, globalGrp:%d", gcStep, code,
+         numOfDownstream, NULL != pInfo ? pInfo->grpByUid : -1, NULL != pInfo ? pInfo->globalGrp : -1);
   if (pInfo != NULL) {
     destroyGroupCacheOperator(pInfo);
   }

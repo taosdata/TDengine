@@ -118,6 +118,9 @@ typedef struct SSdb    SSdb;
 typedef struct SSdbRaw SSdbRaw;
 typedef struct SSdbRow SSdbRow;
 typedef int32_t (*SdbInsertFp)(SSdb *pSdb, void *pObj);
+// An update callback may return this disposition after merging mutable fields into the new row.
+#define SDB_UPDATE_REPLACE_ROW 0x53524442
+#define SDB_UPDATE_NOOP_ROW    0x53524443
 typedef int32_t (*SdbUpdateFp)(SSdb *pSdb, void *pSrcObj, void *pDstObj);
 // Called after a row is logically dropped from SDB, before its ref-counted storage is freed.
 typedef int32_t (*SdbDropFp)(SSdb *pSdb, void *pObj);
@@ -222,6 +225,7 @@ typedef struct SSdbRow {
   ESdbType   type;
   ESdbStatus status;
   int32_t    refCount;
+  int32_t    alignmentPadding;  // SDB objects contain 64-bit atomics and need an aligned address.
   char       pObj[];
 } SSdbRow;
 

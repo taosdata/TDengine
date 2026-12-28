@@ -150,19 +150,22 @@ endmacro()                         # }
 # eg.: INIT_EXT(ext_zlib)
 # initialization all variables to be used by external project and those relied on
 macro(INIT_EXT name)               # {
-    INIT_DIRS(${name} ${TD_EXTERNALS_BASE_DIR})
     set(${name}_inc_dir  "")
     set(${name}_libs     "")
     set(${name}_have_dev          FALSE)
     set(${name}_build_contrib     FALSE)
 
     set(options)
-    set(oneValueArgs INC_DIR)
+    set(oneValueArgs BASE_DIR INC_DIR)
     set(multiValueArgs LIB CHK_NAME)
     cmake_parse_arguments(arg_INIT_EXT
         "${options}" "${oneValueArgs}" "${multiValueArgs}"
         ${ARGN}
     )
+    if(NOT arg_INIT_EXT_BASE_DIR)
+        set(arg_INIT_EXT_BASE_DIR "${TD_EXTERNALS_BASE_DIR}")
+    endif()
+    INIT_DIRS(${name} "${arg_INIT_EXT_BASE_DIR}")
 
     if(NOT "${HAVE_DEV_${arg_INIT_EXT_CHK_NAME}}")
       set(${name}_have_dev   FALSE)
@@ -964,6 +967,9 @@ if(BUILD_WITH_UV)        # {
 endif()     # }
 
 # tz
+set(_tz_segment
+    "${TD_SUPPORT_DIR}/in/taosTzSegment.c"
+    "${TD_SUPPORT_DIR}/in/taosTzSegment.h")
 if(NOT TD_WINDOWS)       # {
     if(TD_LINUX)
         set(ext_tz_static libtz.a)
@@ -994,7 +1000,18 @@ if(NOT TD_WINDOWS)       # {
     endif()
     separate_arguments(_tz_config_flags_list UNIX_COMMAND "${_tz_config_flags}")
     list(APPEND _c_flags_list ${_tz_config_flags_list})
+    # Linux CI selects a private tree for each tz recipe so older pipelines
+    # can keep using the legacy cache concurrently.
+    set(_tz_base_dir "${TD_EXTERNALS_BASE_DIR}")
+    if(TD_LINUX AND TD_EXT_TZ_CACHE_KEY)
+        string(LENGTH "${TD_EXT_TZ_CACHE_KEY}" _tz_key_length)
+        if(NOT _tz_key_length EQUAL 64 OR NOT TD_EXT_TZ_CACHE_KEY MATCHES "^[0-9a-f]+$")
+            message(FATAL_ERROR "Invalid TD_EXT_TZ_CACHE_KEY")
+        endif()
+        string(APPEND _tz_base_dir "/tz-cache/${TD_EXT_TZ_CACHE_KEY}")
+    endif()
     INIT_EXT(ext_tz
+        BASE_DIR         "${_tz_base_dir}"
         INC_DIR          include
         LIB              usr/lib/${ext_tz_static}
     )
@@ -1011,8 +1028,6 @@ if(NOT TD_WINDOWS)       # {
         BUILD_IN_SOURCE TRUE
         CMAKE_ARGS -DCMAKE_BUILD_TYPE:STRING=${TD_CONFIG_NAME}
         CMAKE_ARGS -DCMAKE_INSTALL_PREFIX:STRING=${_ins}
-        PATCH_COMMAND
-            COMMAND "${CMAKE_COMMAND}" -E copy_if_different ${TD_SUPPORT_DIR}/in/tz.Makefile Makefile
         CONFIGURE_COMMAND ""
         BUILD_COMMAND ""
             # COMMAND make CFLAGS+=-fPIC CFLAGS+=-g TZDIR=${TZ_OUTPUT_PATH} clean libtz.a
@@ -1020,10 +1035,22 @@ if(NOT TD_WINDOWS)       # {
             COMMAND ${_EXT_ENV_PREFIX} make "CFLAGS=${_c_flags}" DESTDIR=${_ins}
         INSTALL_COMMAND
             COMMAND ${_EXT_ENV_PREFIX} make "CFLAGS=${_c_flags}" DESTDIR=${_ins} install
+            COMMAND "${CMAKE_COMMAND}" -E make_directory "${_ins}/include"
+            COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+                "<SOURCE_DIR>/taosTzSegment.h" "${_ins}/include"
         EXCLUDE_FROM_ALL TRUE
         VERBATIM
     )
-    add_dependencies(build_externals ext_tz)     # this is for github workflow in cache-miss step.
+    ExternalProject_Add_Step(ext_tz td_adapter
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+            "${TD_SUPPORT_DIR}/in/tz.Makefile" "<SOURCE_DIR>/Makefile"
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+            ${_tz_segment} "<SOURCE_DIR>"
+        DEPENDS ${_tz_segment} "${TD_SUPPORT_DIR}/in/tz.Makefile"
+        DEPENDEES patch
+        DEPENDERS configure
+    )
+    add_dependencies(build_externals ext_tz)
 else()
     INIT_EXT(ext_tz INC_DIR include LIB lib/tz.lib)
     get_from_local_if_exists(
@@ -1037,9 +1064,6 @@ else()
         SHA256=2fe4b4f27f75beea17970dfdd242ffb7f099fad9447950a39d0fe8eae522d8e2
         PREFIX "${_base}"
         SOURCE_SUBDIR "td-windows"
-        PATCH_COMMAND
-            COMMAND "${CMAKE_COMMAND}" -E copy_directory
-                "${_tz_adapter}" "<SOURCE_DIR>/td-windows"
         CMAKE_ARGS
             -DTZ_SOURCE:PATH=<SOURCE_DIR>
             -DWINGETOPT_ROOT:PATH=${ext_wingetopt_install}
@@ -1053,6 +1077,18 @@ else()
         DEPENDS ext_wingetopt
         EXCLUDE_FROM_ALL TRUE
         VERBATIM
+    )
+    ExternalProject_Add_Step(ext_tz td_adapter
+        COMMAND "${CMAKE_COMMAND}" -E copy_directory
+            "${_tz_adapter}" "<SOURCE_DIR>/td-windows"
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+            ${_tz_segment} "<SOURCE_DIR>/td-windows"
+        DEPENDS ${_tz_segment} "${_tz_adapter}/CMakeLists.txt"
+            "${_tz_adapter}/tzWinCompat.h" "${_tz_adapter}/pthread.h"
+            "${_tz_adapter}/tzWindows.c" "${_tz_adapter}/tzWindows.h"
+            "${_tz_adapter}/embed.cmake"
+        DEPENDEES patch
+        DEPENDERS configure
     )
     add_dependencies(build_externals ext_tz)
 endif()    # }

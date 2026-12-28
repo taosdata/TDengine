@@ -1015,15 +1015,17 @@ def add_common_methods(request):
     request.cls.checkSame = checkSame
 
     # check except
-    def checkExcept(self, command):
+    def checkExcept(self, command, timeout=60):
         try:
-            code = eos.exe(command)
-            if code == 0:
-                tdLog.exit(f"Failed, not report error cmd:{command}")
-            else:
-                tdLog.info(f"Passed, report error code={code} is expect, cmd:{command}")
-        except:
-            tdLog.info(f"Passed, catch expect report error for command {command}")
+            code = eos.exe(command, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            tdLog.exit(f"Failed, command did not exit within {timeout}s, cmd:{command}")
+            return
+
+        if code == 0:
+            tdLog.exit(f"Failed, not report error cmd:{command}")
+        else:
+            tdLog.info(f"Passed, report error code={code} is expect, cmd:{command}")
 
     request.cls.checkExcept = checkExcept
     #
@@ -1541,3 +1543,11 @@ def pytest_runtest_makereport(item, call):
     outcome = yield
     rep = outcome.get_result()
     setattr(item, "rep_" + rep.when, rep)
+
+
+@pytest.hookimpl(trylast=True)
+def pytest_sessionfinish(session, exitstatus):
+    """Record the session result before LeakSanitizer runs at shutdown."""
+    path = os.environ.get("TSDB_PYTEST_STATUS")
+    if path and not hasattr(session.config, "workerinput"):
+        Path(path).write_text(f"{os.getpid()} {int(exitstatus)}\n")

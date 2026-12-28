@@ -94,16 +94,27 @@ class TestJoinConditionRelaxation:
     # --- impl ---
 
     def do_arithmetic_keys(self):
-        # Addition returns DOUBLE even for integer inputs; ABS and the explicit BIGINT casts keep exact keys.
+        # Integer addition yields an exact BIGINT key here, so native arithmetic
+        # keys are hashable; CAST to DOUBLE keeps the floating-key fallback covered.
         cases = [
             (
                 "a.k + 1 = b.k",
                 "(select id, k + 1 as ek from l_expr) a join r_expr b on a.ek = b.k",
-                "Theta(BlockNestedLoop)",
+                "Hash",
             ),
             (
                 "a.x + a.y = b.x",
                 "(select id, x + y as ek from l_expr) a join r_expr b on a.ek = b.x",
+                "Hash",
+            ),
+            (
+                "cast(a.k as double) + 1 = b.k",
+                "(select id, cast(k as double) + 1 as ek from l_expr) a join r_expr b on a.ek = b.k",
+                "Theta(BlockNestedLoop)",
+            ),
+            (
+                "a.x + cast(a.y as double) = b.x",
+                "(select id, x + cast(y as double) as ek from l_expr) a join r_expr b on a.ek = b.x",
                 "Theta(BlockNestedLoop)",
             ),
             (
@@ -340,7 +351,8 @@ class TestJoinConditionRelaxation:
         for hint in ("join_algo(merge)", "merge_join", "join_algo(hash)", "hash_join"):
             for condition, algorithm in (
                 ("lower(a.name) = lower(b.name)", "Hash"),
-                ("a.k + 1 = b.k", "Theta(BlockNestedLoop)"),
+                ("a.k + 1 = b.k", "Hash"),
+                ("cast(a.k as double) + 1 = b.k", "Theta(BlockNestedLoop)"),
                 ("a.x < b.x", "Theta(BlockNestedLoop)"),
             ):
                 sql = f"select /*+ {hint} */ a.id, b.id from l_expr a join r_expr b on {condition}"
@@ -441,19 +453,23 @@ class TestJoinConditionRelaxation:
             "Merge",
             require_sort=True,
         )
-        # At 2^53, adding one rounds back to the same DOUBLE; subtracting the operands first gives zero.
+        # Integer addition is exact at 2^53, so native BIGINT keys match no row.
+        # Cast to DOUBLE to keep covering the rounding hazard where adding one
+        # rounds back to the same DOUBLE; subtracting the operands first gives zero.
         tdSql.execute("create table l_add(ts timestamp, id int, grp int, x bigint)")
         tdSql.execute("create table r_add(ts timestamp, id int, k bigint, x bigint)")
         tdSql.execute("insert into l_add values (1767225600000, 1, 1, 1) (1767225600001, 2, 1, 64)")
         tdSql.execute("insert into r_add values (1767225600000, 1, 9007199254740992, 9007199254740992)")
-        for condition, algorithm in (
-            ("a.x + b.k = b.x", "Theta(BlockNestedLoop)"),
-            ("a.grp = b.id and a.x + b.k = b.x", "Hash"),
+        for condition, algorithm, expected in (
+            ("a.x + b.k = b.x", "Theta(BlockNestedLoop)", []),
+            ("a.grp = b.id and a.x + b.k = b.x", "Hash", []),
+            ("cast(a.x as double) + b.k = b.x", "Theta(BlockNestedLoop)", [(1, 1)]),
+            ("a.grp = b.id and cast(a.x as double) + b.k = b.x", "Hash", [(1, 1)]),
         ):
             sql = f"select a.id, b.id from l_add a join r_add b on {condition}"
             self.check_plan(sql, algorithm)
             tdSql.query(sql)
-            tdSql.checkEqual(tdSql.queryResult, [(1, 1)])
+            tdSql.checkEqual(tdSql.queryResult, expected)
         print("L2 arithmetic equality and timestamp offsets ...... [ passed ]")
 
     def do_l2_join_type_edges(self):
@@ -1082,7 +1098,7 @@ class TestJoinConditionRelaxation:
         2. Cover composite keys, residual ON predicates, NULLs and duplicate keys
         3. Cover inner, outer, semi and anti Hash Join semantics
         4. Cover forced Merge Join with timestamp expressions and inserted Sort nodes
-        5. Cover original integer addition at the DOUBLE rounding boundary and timestamp-offset normalization
+        5. Cover exact BIGINT integer addition, the DOUBLE rounding boundary and timestamp-offset normalization
         6. Cover nested expressions, nested joins, subqueries, clauses and predicate placement
         7. Support statement time constants and TIMEDIFF in Join conditions
         8. Verify exact keys use Hash or Merge and floating arithmetic falls back to Theta
@@ -1097,6 +1113,7 @@ class TestJoinConditionRelaxation:
         Jira: None
 
         History:
+            - 2026-12-08 Aligned arithmetic-key plans with exact BIGINT integer addition
             - 2026-09-10 Added hint fallback, unconditional Join and statement time coverage
             - 2026-08-11 Added L1 Join condition relaxation acceptance coverage
             - 2026-08-11 Added initial L2 signed-integer addition normalization coverage

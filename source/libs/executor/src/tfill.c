@@ -132,12 +132,14 @@ static bool fillCommonColumn(const SFillInfo* pFillInfo,
 
 static void setNullCol(const SSDataBlock* pFillBlock,
                        const SFillInfo* pFillInfo, int64_t rowIdx,
-                       int32_t colIdx, bool outOfBound, bool fillFromHead) {
+                       int32_t colIdx, bool outOfBound, bool fillFromHead,
+                       TSKEY* pWindowEnd) {
   const SFillColInfo* pCol = &pFillInfo->pFillCol[colIdx];
   SColumnInfoData* pDstColInfo = taosArrayGet(pFillBlock->pDataBlock,
                                               GET_DEST_SLOT_ID(pCol));
   if (pCol->notFillCol) {
-    bool filled = fillWindowPseudoColumn(pFillInfo, pFillBlock, rowIdx, colIdx);
+    bool filled = fillWindowPseudoColumn(pFillInfo, pFillBlock, rowIdx, colIdx,
+                                         pWindowEnd);
     if (!filled) {
       TAOS_UNUSED(fillCommonColumn(pFillInfo, pFillBlock, rowIdx, colIdx,
                                    outOfBound, fillFromHead));
@@ -198,7 +200,8 @@ _end:
 
 bool fillWindowPseudoColumn(const SFillInfo* pFillInfo,
                             const SSDataBlock* pFillBlock,
-                            const int64_t rowIndex, const int32_t colIdx) {
+                            const int64_t rowIndex, const int32_t colIdx,
+                            TSKEY* pWindowEnd) {
   SFillColInfo*    pCol = &pFillInfo->pFillCol[colIdx];
   SColumnInfoData* pDstColInfo = taosArrayGet(pFillBlock->pDataBlock,
                                               GET_DEST_SLOT_ID(pCol));
@@ -218,11 +221,13 @@ bool fillWindowPseudoColumn(const SFillInfo* pFillInfo,
     } else if (pCol->pExpr->base.pParam[0].pCol->colType == COLUMN_TYPE_WINDOW_END) {
       const SInterval* pInterval = &pFillInfo->interval;
       int64_t windowEnd =
-        taosTimeAdd(pFillInfo->currentKey, pInterval->interval,
-                    pInterval->intervalUnit, pInterval->precision,
-                    pInterval->timezone);
-      code = colDataSetVal(pDstColInfo, (uint32_t)rowIndex, (const char*)&windowEnd, false);
+          taosTimeGetIntervalEnd(pFillInfo->currentKey, pInterval) + 1;
+      code = colDataSetVal(pDstColInfo, (uint32_t)rowIndex,
+                           (const char*)&windowEnd, false);
       QUERY_CHECK_CODE(code, lino, _end);
+      if (pWindowEnd != NULL) {
+        *pWindowEnd = windowEnd;
+      }
       return true;
     } else if (pCol->pExpr->base.pParam[0].pCol->colType == COLUMN_TYPE_WINDOW_DURATION) {
       code = colDataSetVal(pDstColInfo, (uint32_t)rowIndex, (const char*)&pFillInfo->interval.interval, false);
@@ -783,7 +788,8 @@ static bool tFillTrySaveColProgress(const struct SFillInfo* pFillInfo,
 
 static bool doFillOneCol(SFillInfo* pFillInfo, const SSDataBlock* pFillBlock,
                          TSKEY ts, int32_t colIdx, int64_t rowIdx,
-                         bool outOfBound, bool fillFromHead) {
+                         bool outOfBound, bool fillFromHead,
+                         TSKEY* pWindowEnd) {
   int32_t code = TSDB_CODE_SUCCESS;
   int32_t lino = 0;
   bool    saveProgress = false;
@@ -793,7 +799,8 @@ static bool doFillOneCol(SFillInfo* pFillInfo, const SSDataBlock* pFillBlock,
                                              GET_DEST_SLOT_ID(pCol));
   if (pFillInfo->type == TSDB_FILL_PREV || pFillInfo->type == TSDB_FILL_NEXT ||
       pFillInfo->type == TSDB_FILL_NEAR) {
-    filled = fillWindowPseudoColumn(pFillInfo, pFillBlock, rowIdx, colIdx);
+    filled = fillWindowPseudoColumn(pFillInfo, pFillBlock, rowIdx, colIdx,
+                                    pWindowEnd);
     if (!filled) {
       saveProgress = fillCommonColumn(pFillInfo, pFillBlock, rowIdx, colIdx,
                                       outOfBound, fillFromHead);
@@ -802,10 +809,11 @@ static bool doFillOneCol(SFillInfo* pFillInfo, const SSDataBlock* pFillBlock,
   } else if (pFillInfo->type == TSDB_FILL_LINEAR) {
     if (outOfBound) {
       setNullCol(pFillBlock, pFillInfo, rowIdx, colIdx, outOfBound,
-                 fillFromHead);
+                 fillFromHead, pWindowEnd);
     } else {
       if (pCol->notFillCol) {
-        filled = fillWindowPseudoColumn(pFillInfo, pFillBlock, rowIdx, colIdx);
+        filled = fillWindowPseudoColumn(pFillInfo, pFillBlock, rowIdx, colIdx,
+                                        pWindowEnd);
         if (!filled) {
           TAOS_UNUSED(fillCommonColumn(pFillInfo, pFillBlock, rowIdx, colIdx,
                                        outOfBound, fillFromHead));
@@ -841,10 +849,12 @@ static bool doFillOneCol(SFillInfo* pFillInfo, const SSDataBlock* pFillBlock,
     }
   } else if (pFillInfo->type == TSDB_FILL_NULL ||
              pFillInfo->type == TSDB_FILL_NULL_F) {  // fill with NULL
-    setNullCol(pFillBlock, pFillInfo, rowIdx, colIdx, outOfBound, fillFromHead);
+    setNullCol(pFillBlock, pFillInfo, rowIdx, colIdx, outOfBound, fillFromHead,
+               pWindowEnd);
   } else {  // fill with user specified value for each column
     if (pCol->notFillCol) {
-      filled = fillWindowPseudoColumn(pFillInfo, pFillBlock, rowIdx, colIdx);
+      filled = fillWindowPseudoColumn(pFillInfo, pFillBlock, rowIdx, colIdx,
+                                      pWindowEnd);
       if (!filled) {
         TAOS_UNUSED(fillCommonColumn(pFillInfo, pFillBlock, rowIdx, colIdx,
                                      outOfBound, fillFromHead));
@@ -888,7 +898,7 @@ static int32_t tFillFromHeadForCol(struct SFillInfo* pFillInfo, TSKEY ts,
     for (int64_t rowIdx = pProgress->rowIdx;
          rowIdx < pFillBlock->pBlock->info.rows; ++rowIdx) {
       TAOS_UNUSED(doFillOneCol(pFillInfo, pFillBlock->pBlock, ts, colIdx,
-                               rowIdx, outOfBound, true));
+                               rowIdx, outOfBound, true, NULL));
     }
     SBlockFillProgress* pMyBlockProgress = taosArrayGet(pFillBlock->pFillProgress, colIdx);
     pMyBlockProgress->rowIdx = pFillBlock->pBlock->info.rows;
@@ -921,7 +931,8 @@ static void doFillOneRow(SFillInfo* pFillInfo, SSDataBlock* pFillBlock,
                          int64_t ts, bool outOfBound) {
   int32_t code = TSDB_CODE_SUCCESS;
   int32_t lino = 0;
-  int32_t step = GET_FORWARD_DIRECTION_FACTOR(pFillInfo->order);
+  TSKEY   start = pFillInfo->currentKey;
+  TSKEY   end = TSKEY_MIN;
   int64_t rowIdx = pFillBlock->info.rows;
 
   for (int32_t colIdx = 0; code == TSDB_CODE_SUCCESS &&
@@ -931,7 +942,7 @@ static void doFillOneRow(SFillInfo* pFillInfo, SSDataBlock* pFillBlock,
       QUERY_CHECK_CODE(code, lino, _end);
     }
     bool saveProgress = doFillOneCol(pFillInfo, pFillBlock, ts, colIdx, rowIdx,
-                                     outOfBound, false);
+                                     outOfBound, false, &end);
     if (saveProgress) {
       SListNode* pFillBlockListNode =
         tdListGetTail(pFillInfo->pFillSavedBlockList);
@@ -940,11 +951,15 @@ static void doFillOneRow(SFillInfo* pFillInfo, SSDataBlock* pFillBlock,
     }
   }
   const SInterval* pInterval = &pFillInfo->interval;
-  pFillInfo->currentKey = taosTimeAdd(pFillInfo->currentKey,
-                                      pInterval->sliding * step,
-                                      pInterval->slidingUnit,
-                                      pInterval->precision,
-                                      pInterval->timezone);
+  // The _wend written for this missing row is already exclusive.
+  if (start == pFillInfo->currentKey && end != TSKEY_MIN &&
+      taosTimeCanReuseWindowEnd(pInterval, start, end, pFillInfo->order)) {
+    pFillInfo->currentKey = end;
+  } else {
+    pFillInfo->currentKey =
+        getNextTimeWindowStart(pInterval, pFillInfo->currentKey,
+                               pFillInfo->order);
+  }
   pFillInfo->numOfCurrent++;
   pFillBlock->info.rows += 1;
   /*
@@ -1083,11 +1098,8 @@ int32_t taosFillResultDataBlock(struct SFillInfo* pFillInfo, SSDataBlock* pDstBl
     if (pFillInfo->indefRowsMode && pFillInfo->indefWindowActive) {
       const SInterval* pInterval = &pFillInfo->interval;
       pFillInfo->currentKey =
-        taosTimeAdd(pFillInfo->currentKey,
-                    pInterval->sliding *
-                      GET_FORWARD_DIRECTION_FACTOR(pFillInfo->order),
-                    pInterval->slidingUnit, pInterval->precision,
-                    pInterval->timezone);
+        getNextTimeWindowStart(pInterval, pFillInfo->currentKey,
+                               pFillInfo->order);
       pFillInfo->indefWindowActive = false;
     }
     if (!pFillBlock) {
@@ -1134,11 +1146,8 @@ int32_t taosFillResultDataBlock(struct SFillInfo* pFillInfo, SSDataBlock* pDstBl
       if (pFillInfo->indefRowsMode && pFillInfo->indefWindowActive) {
         const SInterval* pInterval = &pFillInfo->interval;
         pFillInfo->currentKey =
-          taosTimeAdd(pFillInfo->currentKey,
-                      pInterval->sliding *
-                        GET_FORWARD_DIRECTION_FACTOR(pFillInfo->order),
-                      pInterval->slidingUnit, pInterval->precision,
-                      pInterval->timezone);
+          getNextTimeWindowStart(pInterval, pFillInfo->currentKey,
+                                 pFillInfo->order);
         pFillInfo->indefWindowActive = false;
         continue;
       }
@@ -1172,7 +1181,7 @@ int32_t taosFillResultDataBlock(struct SFillInfo* pFillInfo, SSDataBlock* pDstBl
                                                pFillBlockListNode, rowIdx);
           if (!saved) {
             TAOS_UNUSED(doFillOneCol(pFillInfo, pFillBlock->pBlock, blockCurTs,
-                                     colIdx, rowIdx, false, false));
+                                     colIdx, rowIdx, false, false, NULL));
           }
         }
         tryResetColNextPrev(pFillInfo, colIdx);
@@ -1194,21 +1203,15 @@ int32_t taosFillResultDataBlock(struct SFillInfo* pFillInfo, SSDataBlock* pDstBl
         if (lastRowOfWindow && pFillInfo->index < pFillInfo->numOfRows) {
           const SInterval* pInterval = &pFillInfo->interval;
           pFillInfo->currentKey =
-            taosTimeAdd(pFillInfo->currentKey,
-                        pInterval->sliding *
-                          GET_FORWARD_DIRECTION_FACTOR(pFillInfo->order),
-                        pInterval->slidingUnit, pInterval->precision,
-                        pInterval->timezone);
+            getNextTimeWindowStart(pInterval, pFillInfo->currentKey,
+                                   pFillInfo->order);
           pFillInfo->indefWindowActive = false;
         }
       } else {
         const SInterval* pInterval = &pFillInfo->interval;
         pFillInfo->currentKey =
-          taosTimeAdd(pFillInfo->currentKey,
-                      pInterval->sliding *
-                        GET_FORWARD_DIRECTION_FACTOR(pFillInfo->order),
-                      pInterval->slidingUnit, pInterval->precision,
-                      pInterval->timezone);
+          getNextTimeWindowStart(pInterval, pFillInfo->currentKey,
+                                 pFillInfo->order);
       }
     }
     tryExtractReadyBlocks(pFillInfo, pDstBlock, capacity);

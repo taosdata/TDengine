@@ -460,6 +460,21 @@ void mstDestroySStmTaskToDeployExt(void* param) {
     pExt->deploy.msg.reader.ownsExtSpec = false;
     pExt->ownsExtSpec = false;
   }
+  // Published drafts transfer their payload to the live queue. The deployed flag also marks
+  // a live entry for removal, so it cannot represent ownership by itself.
+  if (pExt->payloadDisowned) {
+    return;
+  }
+
+  if (pExt->deploy.pNotifyTarget != NULL) {
+    mstTrace("release queued stream deploy payload, stream:%" PRId64 ", taskType:%d, deployed:%d",
+             pExt->deploy.task.streamId, pExt->deploy.task.type, pExt->deployed);
+    streamNotifyPersistTargetClear(pExt->deploy.pNotifyTarget);
+    taosMemoryFreeClear(pExt->deploy.pNotifyTarget);
+  }
+
+  // A deployed live entry shares the remaining message payload with the encoded response.
+  // Only the notification target is owned exclusively by the queue at this point.
   if (pExt->deployed) {
     return;
   }
@@ -470,8 +485,12 @@ void mstDestroySStmTaskToDeployExt(void* param) {
       pExt->deploy.msg.trigger.readerList = NULL;
       taosArrayDestroy(pExt->deploy.msg.trigger.runnerList);
       pExt->deploy.msg.trigger.runnerList = NULL;
+      taosArrayDestroy(pExt->deploy.msg.trigger.pCalcReadVgIds);
+      pExt->deploy.msg.trigger.pCalcReadVgIds = NULL;
       tDestroyStreamWindowPlan(&pExt->deploy.msg.trigger.pWindowPlan);
       tDestroyStreamTimeAlignSpec(&pExt->deploy.msg.trigger.pTimeAlign);
+      taosArrayDestroy(pExt->deploy.msg.trigger.triggerSourceColIds);
+      pExt->deploy.msg.trigger.triggerSourceColIds = NULL;
       break;
     case STREAM_RUNNER_TASK:
       taosMemoryFreeClear(pExt->deploy.msg.runner.pPlan);
@@ -1646,6 +1665,13 @@ int32_t mstSetStreamAttrResBlockEx(SMnode *pMnode, SStreamObj* pStream, SSDataBl
     } else {
       code = mstGetStreamStatusStrFromSnap(pStream, pShow, status, sizeof(status), msg, sizeof(msg));
       TSDB_CHECK_CODE(code, lino, _end);
+      if (needMessage && ((varDataLen(status) == strlen("Running") && !memcmp(varDataVal(status), "Running", varDataLen(status))) ||
+          (varDataLen(status) == strlen("Stopped") && !memcmp(varDataVal(status), "Stopped", varDataLen(status))) ||
+          (varDataLen(status) == strlen("Idle") && !memcmp(varDataVal(status), "Idle", varDataLen(status))))) {
+        taosRLockLatch(&pStream->lock);
+        if (pStream->reloadMessage[0]) STR_WITH_MAXSIZE_TO_VARSTR(msg, pStream->reloadMessage, sizeof(msg));
+        taosRUnLockLatch(&pStream->lock);
+      }
     }
   }
 
@@ -2244,6 +2270,7 @@ static int32_t mstSetStreamRecalculateResBlock(SStreamObj* pStream, const SStmRe
   char          progress[20 + VARSTR_HEADER_SIZE] = {0};
   const int32_t progressPct = pProgress->status == STREAM_RECALC_STATUS_FINISHED ? 100 : pProgress->progressPct;
   snprintf(&progress[VARSTR_HEADER_SIZE], sizeof(progress) - VARSTR_HEADER_SIZE, "%d%%", progressPct);
+  mstTrace("report recalc progress, recalcId:%" PRIx64 ", progressPct:%d", pProgress->recalcId, progressPct);
   varDataSetLen(progress, strlen(&progress[VARSTR_HEADER_SIZE]));
   pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
   TSDB_CHECK_NULL(pColInfo, code, lino, _end, terrno);
@@ -2291,6 +2318,19 @@ static int32_t mstSetStreamRecalculateResBlock(SStreamObj* pStream, const SStmRe
   TSDB_CHECK_NULL(pColInfo, code, lino, _end, terrno);
   code = colDataSetVal(pColInfo, numOfRows, messageNull ? NULL : message, messageNull);
   TSDB_CHECK_CODE(code, lino, _end);
+
+  pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
+  TSDB_CHECK_NULL(pColInfo, code, lino, _end, terrno);
+  const bool hasFinishTime = pRecord->typedStatusKnown && pProgress->finishTimeMs > 0 &&
+                             (pProgress->status == STREAM_RECALC_STATUS_FINISHED ||
+                              pProgress->status == STREAM_RECALC_STATUS_FAILED);
+  code = colDataSetVal(pColInfo, numOfRows, hasFinishTime ? (const char*)&pProgress->finishTimeMs : NULL,
+                       !hasFinishTime);
+  TSDB_CHECK_CODE(code, lino, _end);
+  if (hasFinishTime) {
+    mstTrace("report recalc finish time, recalcId:%" PRIx64 ", finishTimeMs:%" PRId64,
+             pProgress->recalcId, pProgress->finishTimeMs);
+  }
 
 _end:
   if (code) {

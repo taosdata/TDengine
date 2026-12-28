@@ -66,7 +66,8 @@ class TestStreamFetch:
         ts = 1767196800000 # int(time.time())*1000
         for t in range(0, 4):
             sqls.append(f"create table db.d{t} using db.meters tags({t})")
-            for i in range(0, 12000000, 1000):
+            # Reach the boundary of all 4000 three-second windows in each partition.
+            for i in range(0, 12000000 + 1, 1000):
                 sqls.append(f"insert into db.d{t} values({ts+i},{i})")
 
         tdSql.execute("alter dnode 1 'debugflag 135';")

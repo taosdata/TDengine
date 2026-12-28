@@ -70,6 +70,9 @@ extern "C" {
 #define FUNC_MGT_SQL_WINDOW_AGG_FUNC   FUNC_MGT_FUNC_CLASSIFICATION_MASK(39)
 #define FUNC_MGT_DEGRADED_TIMELINE_ROW_ORDER_FUNC FUNC_MGT_FUNC_CLASSIFICATION_MASK(40)
 
+// Eligible for aggregation after repartitioning in a PARTITION_FIRST plan.
+#define FUNC_MGT_PARTITION_FIRST_AGG FUNC_MGT_FUNC_CLASSIFICATION_MASK(41)
+
 #define FUNC_MGT_TEST_MASK(val, mask) (((val) & (mask)) != 0)
 
 #define FUNC_UDF_ID_START 5000  // reserved boundary; valid UDF IDs are strictly greater

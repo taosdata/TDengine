@@ -29,6 +29,10 @@
 #include "scheduler.h"
 #include "tdatablock.h"
 #include "tdataformat.h"
+
+/* The depth of fetches the client keeps in flight; declared to the server when the job starts so
+ * the result pipeline can be sized to it. */
+static int32_t tscPrefetchWindowSize(void);
 #include "tdef.h"
 #include "tglobal.h"
 #include "tmisce.h"
@@ -538,6 +542,7 @@ int32_t parseSql(SRequestObj* pRequest, bool topicQuery, SQuery** pQuery, SStmtC
       .macMode = pTscObj->pAppInfo->serverCfg.macActive,  // propagates cluster-level MAC state into parser/executor
       .sodInitial = pTscObj->pAppInfo->serverCfg.sodInitial,
       .svrVer = pTscObj->sVer,
+      .streamTriggerSourceCols = pTscObj->streamTriggerSourceCols,
       .nodeOffline = (pTscObj->pAppInfo->onlineDnodes < pTscObj->pAppInfo->totalDnodes),
       .stmtBindVersion = pRequest->stmtBindVersion,
       .setQueryFp = setQueryRequest,
@@ -807,6 +812,16 @@ static bool extOperatorNameToType(const char* pName, EOperatorType* pOpType) {
       {"BIT_AND", OP_TYPE_BIT_AND},
       {"|", OP_TYPE_BIT_OR},
       {"BIT_OR", OP_TYPE_BIT_OR},
+      {"^", OP_TYPE_BIT_XOR},
+      {"BIT_XOR", OP_TYPE_BIT_XOR},
+      {"<<", OP_TYPE_BIT_LSHIFT},
+      {"BIT_LSHIFT", OP_TYPE_BIT_LSHIFT},
+      {"LSHIFT", OP_TYPE_BIT_LSHIFT},
+      {">>", OP_TYPE_BIT_RSHIFT},
+      {"BIT_RSHIFT", OP_TYPE_BIT_RSHIFT},
+      {"RSHIFT", OP_TYPE_BIT_RSHIFT},
+      {"~", OP_TYPE_BIT_NOT},
+      {"BIT_NOT", OP_TYPE_BIT_NOT},
       {">", OP_TYPE_GREATER_THAN},
       {"GT", OP_TYPE_GREATER_THAN},
       {"GREATER_THAN", OP_TYPE_GREATER_THAN},
@@ -1477,6 +1492,58 @@ static int32_t syncQnodeListIfEmpty(SRequestObj* pRequest, SArray** pQnodeList) 
   return TSDB_CODE_SUCCESS;
 }
 
+static int32_t getPlanDaysPerFile(SRequestObj* pRequest) {
+  if (pRequest == NULL) return 0;
+  if (pRequest->parseMeta.pDbCfg != NULL && taosArrayGetSize(pRequest->parseMeta.pDbCfg) > 0) {
+    /* SMetaData arrays hold SMetaRes entries whose pRes points at the payload. */
+    const SMetaRes* pDbRes = taosArrayGet(pRequest->parseMeta.pDbCfg, 0);
+    if (pDbRes != NULL && pDbRes->pRes != NULL) {
+      const SDbCfgInfo* pCfg = pDbRes->pRes;
+      if (pCfg->daysPerFile > 0) return pCfg->daysPerFile;
+    }
+  }
+
+  /*
+   * Ordinary statements do not populate parseMeta. The database duration is a planner input only
+   * for FILE_SET/DURATION parallelism, so look it up from the catalog -- cache-served after the
+   * first query of a database -- only when the statement asks for one of those dimensions or
+   * automatic parallel planning is enabled. daysPerFile is in minutes. The duration hint needs
+   * the value as much as file_set: without it the planner cannot align shards to file windows
+   * and silently falls back to a plain time split.
+   */
+  if (pRequest->sqlstr == NULL ||
+      (taosStrCaseStr(pRequest->sqlstr, "file_set") == NULL &&
+       taosStrCaseStr(pRequest->sqlstr, "duration") == NULL && 0 == tsQueryParaAutoEnable)) {
+    return 0;
+  }
+  if (pRequest->dbList == NULL || taosArrayGetSize(pRequest->dbList) <= 0) {
+    tscDebug("0x%" PRIx64 " file-set plan has no database name, sql:%s", pRequest->requestId,
+             pRequest->sqlstr);
+    return 0;
+  }
+  const char* dbFName = taosArrayGet(pRequest->dbList, 0);
+  if (dbFName == NULL) return 0;
+  SAppInstInfo* pAppInfo = getAppInfo(pRequest);
+  if (pAppInfo == NULL) return 0;
+  SCatalog* pCatalog = NULL;
+  if (TSDB_CODE_SUCCESS != catalogGetHandle(pAppInfo->clusterId, &pCatalog)) return 0;
+
+  SRequestConnInfo conn = {.pTrans = pAppInfo->pTransporter,
+                           .requestId = pRequest->requestId,
+                           .requestObjRefId = pRequest->self,
+                           .mgmtEps = getEpSet_s(&pAppInfo->mgmtEp)};
+  SDbCfgInfo       cfg = {0};
+  int32_t          code = catalogGetDBCfg(pCatalog, &conn, dbFName, &cfg);
+  taosArrayDestroy(cfg.pRetensions);
+  if (code != TSDB_CODE_SUCCESS) {
+    tscDebug("0x%" PRIx64 " failed to read db duration of %s, code:0x%x", pRequest->requestId, dbFName, code);
+    return 0;
+  }
+  tscDebug("0x%" PRIx64 " file-set plan uses db duration of %s: %d minutes", pRequest->requestId, dbFName,
+           cfg.daysPerFile);
+  return cfg.daysPerFile;
+}
+
 // Batch meta txn: encode the super tables the statement's txn has altered or created, from the connection's
 // txn-local meta. param is the request: the statement is judged by its own txn (pRequest->txnId), and the
 // connection's txn-local state is used only while it still belongs to that txn. *ppBuf is NULL outside a txn or
@@ -1524,6 +1591,8 @@ int32_t getPlan(SRequestObj* pRequest, SQuery* pQuery, SQueryPlan** pPlan, SArra
 
   SPlanContext cxt = {.queryId = pRequest->requestId,
                       .acctId = pRequest->pTscObj->acctId,
+                      .daysPerFile = getPlanDaysPerFile(pRequest),
+                      .dataEpoch = 0,
                       .mgmtEpSet = getEpSet_s(&pAppInfo->mgmtEp),
                       .pAstRoot = pQuery->pRoot,
                       .showRewrite = pQuery->showRewrite,
@@ -1594,6 +1663,7 @@ int32_t setResSchemaInfo(SReqResultInfo* pResInfo, const SSchema* pSchema, int32
   pResInfo->fields = pFields;
   pResInfo->userFields = pUserFields;
   pResInfo->numOfCols = numOfCols;
+  pResInfo->hasExtSchema = pExtSchema != NULL;
   return TSDB_CODE_SUCCESS;
 }
 
@@ -1604,6 +1674,14 @@ void setResPrecision(SReqResultInfo* pResInfo, int32_t precision) {
   }
 
   pResInfo->precision = precision;
+  // Zero is a valid column precision when extended schema is present.
+  if (!pResInfo->hasExtSchema) {
+    for (uint32_t i = 0; i < pResInfo->numOfCols; ++i) {
+      if (pResInfo->fields[i].type == TSDB_DATA_TYPE_TIMESTAMP) {
+        pResInfo->fields[i].precision = (uint8_t)precision;
+      }
+    }
+  }
 }
 
 int32_t buildVnodePolicyNodeList(SRequestObj* pRequest, SArray** pNodeList, SArray* pMnodeList, SArray* pDbVgList) {
@@ -2012,6 +2090,7 @@ int32_t scheduleQuery(SRequestObj* pRequest, SQueryPlan* pDag, SArray* pNodeList
          .startTs = pRequest->metric.start,
          .execFp = NULL,
          .cbParam = NULL,
+         .fetchWindow = tscPrefetchWindowSize(),
          .chkKillFp = chkRequestKilled,
          .chkKillParam = (void*)pRequest->self,
          .pExecRes = &res,
@@ -2023,7 +2102,13 @@ int32_t scheduleQuery(SRequestObj* pRequest, SQueryPlan* pDag, SArray* pNodeList
          .correlation = initCorrelationExecution(pRequest, pDag),
   };
 
+  if (getenv("TSDB_FETCH_LAT") != NULL) {
+    fprintf(stderr, "SEXEC0 ts=%lld\n", (long long)taosGetTimestampUs());
+  }
   int32_t code = schedulerExecJob(&req, &pRequest->body.queryJob);
+  if (getenv("TSDB_FETCH_LAT") != NULL) {
+    fprintf(stderr, "SEXEC1 ts=%lld code=%d\n", (long long)taosGetTimestampUs(), code);
+  }
   pRequest->execDispatched |= res.execDispatched;
 
   destroyQueryExecRes(&pRequest->body.resInfo.execRes);
@@ -3562,9 +3647,87 @@ void markPassAlterSelf(SRequestObj* pRequest, SQuery* pQuery) {
   }
 }
 
+int32_t clientVnodeModifyTargetCount(const SNode* pRoot) {
+  if (pRoot == NULL || nodeType((SNode*)pRoot) != QUERY_NODE_VNODE_MODIFY_STMT) {
+    return 0;
+  }
+  const SVnodeModifyOpStmt* pStmt = (const SVnodeModifyOpStmt*)pRoot;
+  if (pStmt->pDataBlocks != NULL) {
+    int32_t count = 0;
+    int32_t num = (int32_t)taosArrayGetSize(pStmt->pDataBlocks);
+    for (int32_t i = 0; i < num; ++i) {
+      const SVgDataBlocks* const* ppVg = taosArrayGet(pStmt->pDataBlocks, i);
+      if (ppVg != NULL && *ppVg != NULL) {
+        ++count;
+      }
+    }
+    return count;
+  }
+  if (pStmt->pVgroupsHashObj != NULL) {
+    return (int32_t)taosHashGetSize(pStmt->pVgroupsHashObj);
+  }
+  return 0;
+}
+
+// Number of vnodes a scheduled statement may touch, used for the
+// SESSION_MAX_CALL_VNODE_NUM check on both the sync and async paths.
+// VNODE_MODIFY counts its actual data-block targets (captured before planning);
+// every other statement counts the scheduled exec node list.
+int32_t clientExecVnodeNum(bool isVnodeModify, int32_t vnodeModifyTargetNum, const SArray* pNodeList) {
+  if (isVnodeModify) {
+    return vnodeModifyTargetNum;
+  }
+  return pNodeList != NULL ? (int32_t)taosArrayGetSize((SArray*)pNodeList) : 0;
+}
+
+// Perform session preflight once per top-level request execution. Sub-requests
+// belong to their user request and never reserve another concurrency slot.
+int32_t clientRequestSessionPreflight(SRequestObj* pRequest) {
+  if (pRequest == NULL) {
+    return TSDB_CODE_SUCCESS;
+  }
+  if (pRequest->isSubReq || pRequest->sessPreflightDone) {
+    return TSDB_CODE_SUCCESS;
+  }
+  if (pRequest->sessConcurrencyCounted) {
+    pRequest->sessPreflightDone = true;
+    return TSDB_CODE_SUCCESS;
+  }
+  if (pRequest->pTscObj == NULL) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+
+  bool    counted = false;
+  int32_t code = tscSessionPreflight(pRequest->pTscObj, &counted);
+  if (code != TSDB_CODE_SUCCESS) {
+    return code;
+  }
+  pRequest->sessPreflightDone = true;
+  if (counted) {
+    pRequest->sessConcurrencyCounted = true;
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+void clientRequestSessionRelease(SRequestObj* pRequest) {
+  if (pRequest == NULL) {
+    return;
+  }
+  if (pRequest->sessConcurrencyCounted) {
+    SSessParam para = {.type = SESSION_MAX_CONCURRENCY, .value = -1, .noCheck = 1};
+    int32_t    code = tscUpdateSessMetric(pRequest->pTscObj, &para);
+    if (code != TSDB_CODE_SUCCESS) {
+      tscError("req:0x%" PRIx64 ", failed to release session concurrency, code:%s", pRequest->self, tstrerror(code));
+    }
+    pRequest->sessConcurrencyCounted = false;
+  }
+  pRequest->sessPreflightDone = false;
+}
+
 void launchQueryImpl(SRequestObj* pRequest, SQuery* pQuery, bool keepQuery, void** res) {
   int32_t code = 0;
   int32_t subplanNum = 0;
+  bool    preflightDoneHere = false;
 
   if (pQuery->pRoot && isSubQueryNode(pQuery->pRoot)) {
     pRequest->stmtType = pQuery->pRoot->type;
@@ -3592,6 +3755,21 @@ void launchQueryImpl(SRequestObj* pRequest, SQuery* pQuery, bool keepQuery, void
     return;
   }
 #endif
+
+  // SML / rawBlock / STMT / STMT2 enter here without the async preflight, so run
+  // the session checks once for this synchronous execution and release the
+  // concurrency slot before returning.
+  if (!pRequest->isSubReq && !pRequest->sessPreflightDone) {
+    code = clientRequestSessionPreflight(pRequest);
+    if (code != TSDB_CODE_SUCCESS) {
+      tscTxnReleaseStmtSlot(pRequest);
+      terrno = code;
+      pRequest->code = code;
+      if (res) *res = pRequest;
+      return;
+    }
+    preflightDoneHere = true;
+  }
 
   if (pQuery->pRoot) {
     pRequest->stmtType = pQuery->pRoot->type;
@@ -3632,6 +3810,11 @@ void launchQueryImpl(SRequestObj* pRequest, SQuery* pQuery, bool keepQuery, void
       break;
     case QUERY_EXEC_MODE_SCHEDULE: {
       const bool trackStmtPhase = pRequest->stmtBindVersion > 0;
+      // Capture the VNODE_MODIFY target vgroup count before planning moves the
+      // data blocks out of the statement node into the logical plan.
+      const bool isVnodeModify =
+          pQuery->pRoot != NULL && QUERY_NODE_VNODE_MODIFY_STMT == nodeType(pQuery->pRoot);
+      int32_t vnodeModifyTargetNum = isVnodeModify ? clientVnodeModifyTargetCount(pQuery->pRoot) : 0;
       code = tscTxnTrackVgIdsFromQuery(pRequest, pQuery);
       if (code != 0) break;
       SArray* pMnodeList = taosArrayInit(4, sizeof(SQueryNodeLoad));
@@ -3646,6 +3829,10 @@ void launchQueryImpl(SRequestObj* pRequest, SQuery* pQuery, bool keepQuery, void
       code = getPlan(pRequest, pQuery, &pDag, pMnodeList);
       if (TSDB_CODE_SUCCESS == code) {
         pRequest->body.subplanNum = pDag->numOfSubplans;
+        // Stash the plan's calibration identity before the scheduler takes the plan: the
+        // EXPLAIN result is only available after execution, when the plan is gone.
+        pRequest->planFingerprint = pDag->planFingerprint;
+        pRequest->planDataEpoch = pDag->dataEpoch;
         if (!pRequest->validateOnly) {
           SArray* pNodeList = NULL;
           if (trackStmtPhase) {
@@ -3654,15 +3841,22 @@ void launchQueryImpl(SRequestObj* pRequest, SQuery* pQuery, bool keepQuery, void
           code = buildSyncExecNodeList(pRequest, &pNodeList, pMnodeList, pDag);
 
           if (TSDB_CODE_SUCCESS == code) {
-            code = sessMetricCheckValue((SSessMetric*)pRequest->pTscObj->pSessMetric, SESSION_MAX_CALL_VNODE_NUM,
-                                        taosArrayGetSize(pNodeList));
+            int32_t execVnodeNum = clientExecVnodeNum(isVnodeModify, vnodeModifyTargetNum, pNodeList);
+            code = sessMetricCheckValue((SSessMetric*)atomic_load_ptr(&pRequest->pTscObj->pSessMetric),
+                                        SESSION_MAX_CALL_VNODE_NUM, execVnodeNum);
           }
 
           if (TSDB_CODE_SUCCESS == code) {
             if (trackStmtPhase) {
               CLIENT_UPDATE_REQUEST_PHASE_IF_CHANGED(pRequest, QUERY_PHASE_EXECUTE);
             }
+            if (getenv("TSDB_FETCH_LAT") != NULL) {
+              fprintf(stderr, "QPLAN ts=%lld\n", (long long)taosGetTimestampUs());
+            }
             code = scheduleQuery(pRequest, pDag, pNodeList);
+            if (getenv("TSDB_FETCH_LAT") != NULL) {
+              fprintf(stderr, "QEXEC ts=%lld code=%d\n", (long long)taosGetTimestampUs(), code);
+            }
           }
           taosArrayDestroy(pNodeList);
         }
@@ -3740,6 +3934,10 @@ void launchQueryImpl(SRequestObj* pRequest, SQuery* pQuery, bool keepQuery, void
 
   // the statement is done with the txn-local state (see tscTxnClaimStmtSlot)
   tscTxnReleaseStmtSlot(pRequest);
+
+  if (preflightDoneHere) {
+    clientRequestSessionRelease(pRequest);
+  }
 }
 
 static int32_t asyncExecSchQuery(SRequestObj* pRequest, SQuery* pQuery, SMetaData* pResultMeta,
@@ -3750,6 +3948,11 @@ static int32_t asyncExecSchQuery(SRequestObj* pRequest, SQuery* pQuery, SMetaDat
   SArray*     pNodeList = NULL;
   SQueryPlan* pDag = NULL;
   int64_t     st = taosGetTimestampUs();
+  const bool  isVnodeModify =
+      pQuery->pRoot != NULL && QUERY_NODE_VNODE_MODIFY_STMT == nodeType(pQuery->pRoot);
+  // Capture the target vgroup count before planning moves pDataBlocks from the
+  // statement node into the logical plan node.
+  int32_t vnodeModifyTargetNum = isVnodeModify ? clientVnodeModifyTargetCount(pQuery->pRoot) : 0;
 
   if (!pRequest->parseOnly) {
     CLIENT_UPDATE_REQUEST_PHASE_IF_CHANGED(pRequest, QUERY_PHASE_PLAN);
@@ -3760,8 +3963,33 @@ static int32_t asyncExecSchQuery(SRequestObj* pRequest, SQuery* pQuery, SMetaDat
     }
     void* charsetCxt =
         taosResolveCharsetCxt(pRequest->pTscObj->optionInfo.charsetCxt);
+    SSampleColumnRange       sampleRange = {0};
+    const SSampleColumnRange* pSampleRange = NULL;
+    if (pWrapper != NULL && pWrapper->pCatalogReq != NULL && pWrapper->pCatalogReq->pTableRanges != NULL &&
+        taosArrayGetSize(pWrapper->pCatalogReq->pTableRanges) > 0) {
+      STableRangeReq* pRangeReq = taosArrayGet(pWrapper->pCatalogReq->pTableRanges, 0);
+      if (pRangeReq != NULL) {
+        sampleRange.requested = true;
+        tstrncpy(sampleRange.colName, pRangeReq->colName, sizeof(sampleRange.colName));
+        SCatalogColumnRange cachedRange = {0};
+        int32_t rangeCode = catalogGetCachedColumnRange(pWrapper->pParseCtx->pCatalog, &pRangeReq->name,
+                                                       pRangeReq->colName, &cachedRange);
+        if (rangeCode == TSDB_CODE_SUCCESS) {
+          sampleRange.valid = cachedRange.have;
+          sampleRange.type = cachedRange.type;
+          sampleRange.lo = cachedRange.lo;
+          sampleRange.hi = cachedRange.hi;
+          sampleRange.rows = cachedRange.rows;
+          sampleRange.distinct = cachedRange.distinct;
+        }
+        pSampleRange = &sampleRange;
+      }
+    }
     SPlanContext cxt = {.queryId = pRequest->requestId,
+                        .pSql = pRequest->sqlstr,
                         .acctId = pRequest->pTscObj->acctId,
+                        .daysPerFile = getPlanDaysPerFile(pRequest),
+                        .dataEpoch = 0,
                         .mgmtEpSet = getEpSet_s(&pRequest->pTscObj->pAppInfo->mgmtEp),
                         .pAstRoot = pQuery->pRoot,
                         .showRewrite = pQuery->showRewrite,
@@ -3774,6 +4002,7 @@ static int32_t asyncExecSchQuery(SRequestObj* pRequest, SQuery* pQuery, SMetaDat
                         .pUser = pRequest->pTscObj->user,
                         .userId = pRequest->pTscObj->userId,
                         .pExtCapability = NULL,
+                        .pSampleRange = pSampleRange,
                         .pExtSessionOverlay = &pRequest->extSessionOverlay,
                         .pExtPushdownAttempt = &pRequest->extPushdownAttemptCount,
                         .sysInfo = pRequest->pTscObj->sysInfo,
@@ -3806,14 +4035,15 @@ static int32_t asyncExecSchQuery(SRequestObj* pRequest, SQuery* pQuery, SMetaDat
   pRequest->metric.planCostUs = pRequest->metric.execStart - st;
 
   if (TSDB_CODE_SUCCESS == code && !pRequest->validateOnly) {
-    if (QUERY_NODE_VNODE_MODIFY_STMT != nodeType(pQuery->pRoot)) {
+    if (!isVnodeModify) {
       CLIENT_UPDATE_REQUEST_PHASE_IF_CHANGED(pRequest, QUERY_PHASE_SCHEDULE);
       code = buildAsyncExecNodeList(pRequest, &pNodeList, pMnodeList, pResultMeta, pDag);
     }
 
     if (code == TSDB_CODE_SUCCESS) {
-      code = sessMetricCheckValue((SSessMetric*)pRequest->pTscObj->pSessMetric, SESSION_MAX_CALL_VNODE_NUM,
-                                  taosArrayGetSize(pNodeList));
+      int32_t execVnodeNum = clientExecVnodeNum(isVnodeModify, vnodeModifyTargetNum, pNodeList);
+      code = sessMetricCheckValue((SSessMetric*)atomic_load_ptr(&pRequest->pTscObj->pSessMetric),
+                                  SESSION_MAX_CALL_VNODE_NUM, execVnodeNum);
     }
 
     if (code == TSDB_CODE_SUCCESS) {
@@ -3834,6 +4064,7 @@ static int32_t asyncExecSchQuery(SRequestObj* pRequest, SQuery* pQuery, SMetaDat
              .startTs = pRequest->metric.start,
              .execFp = schedulerExecCb,
              .cbParam = pWrapper,
+             .fetchWindow = tscPrefetchWindowSize(),
              .chkKillFp = chkRequestKilled,
              .chkKillParam = (void*)pRequest->self,
              .pExecRes = NULL,
@@ -3912,6 +4143,19 @@ void launchAsyncQuery(SRequestObj* pRequest, SQuery* pQuery, SMetaData* pResultM
     }
   }
 #endif
+
+  // STMT2 async enters here directly without the async API preflight. The main
+  // SQL async path already performed it and set sessPreflightDone, so it is a
+  // no-op there. The reserved slot is released on completion or destroy.
+  if (!pRequest->isSubReq && !pRequest->sessPreflightDone) {
+    code = clientRequestSessionPreflight(pRequest);
+    if (code != TSDB_CODE_SUCCESS) {
+      terrno = code;
+      pRequest->code = code;
+      doRequestCallback(pRequest, code);
+      return;
+    }
+  }
 
   pRequest->body.execMode = pQuery->execMode;
   if (QUERY_EXEC_MODE_SCHEDULE != pRequest->body.execMode) {
@@ -4304,12 +4548,43 @@ static int32_t doScramHandshake(STscObj* pObj, const char* user, const char* aut
 }
 #endif  // USE_LIBGSASL
 
+// Tear down a connection that failed while taosConnectImpl() was establishing it.
+// Close first so the base reference is removed while the extra TMQ reference (if
+// held) still keeps the object alive, then drop that extra reference.
+static int32_t taosConnectFail(STscObj** pTscObj, bool tmqConnRefHeld, int32_t code) {
+  STscObj* pObj = *pTscObj;
+  *pTscObj = NULL;
+  if (pObj != NULL) {
+    int64_t id = pObj->id;
+    taos_close_internal(pObj);
+    if (tmqConnRefHeld) {
+      releaseTscObj(id);
+    }
+  }
+  return code;
+}
+
 int32_t taosConnectImpl(const char* user, const char* auth, int32_t totpCode, const char* db, __taos_async_fn_t fp,
                         void* param, SAppInstInfo* pAppInfo, int connType, STscObj** pTscObj) {
   *pTscObj = NULL;
   int32_t code = createTscObj(user, auth, db, connType, pAppInfo, pTscObj);
   if (TSDB_CODE_SUCCESS != code) {
     return code;
+  }
+
+  // A TMQ connection must outlive the CONNECT response processing: processConnectRsp()
+  // registers the connection with the heartbeat thread before taosConnectImpl() returns
+  // to tmq_consumer_new(), and the heartbeat may kill and release the only (base) reference
+  // before TMQ takes ownership. Acquire a second reference here, before the connection is
+  // visible to the heartbeat; on success TMQ owns it (connRefHeld = 1), on failure
+  // taosConnectFail() drops it together with the base reference.
+  bool tmqConnRefHeld = false;
+  if (connType == CONN_TYPE__TMQ) {
+    if (taosAcquireRef(clientConnRefPool, (*pTscObj)->id) != (void*)(*pTscObj)) {
+      int32_t refCode = terrno != 0 ? terrno : TSDB_CODE_TSC_DISCONNECTED;
+      return taosConnectFail(pTscObj, false, refCode);
+    }
+    tmqConnRefHeld = true;
   }
 
   char         saslToken[TSDB_TOKEN_LEN] = {0};
@@ -4338,9 +4613,7 @@ _scram_reconnect:
       // still hold a ref on this TscObj (its response callback runs on a transport worker thread and
       // calls doDestroyRequest, which dereferences pTscObj). Freeing pTscObj directly here races with
       // that release -> heap-use-after-free. taos_close_internal() defers the free until refcount hits 0.
-      taos_close_internal(*pTscObj);
-      *pTscObj = NULL;
-      return code;
+      return taosConnectFail(pTscObj, tmqConnRefHeld, code);
     } else if (code == TSDB_CODE_MSG_NOT_PROCESSED || code == TSDB_CODE_OPS_NOT_SUPPORT ||
                code == TSDB_CODE_MND_SASL_SESSION_EXPIRED) {
       // auto mode: server too old, the user has no SCRAM credentials, or the SASL session kept
@@ -4355,9 +4628,7 @@ _scram_reconnect:
       tscError("SCRAM handshake failed for user:%s, code:%s", user, tstrerror(code));
       // See note above: free through the conn ref pool to avoid racing an in-flight SASL request's
       // response callback (this is the exact path ASAN caught at clientEnv.c:777 / clientImpl.c:3042).
-      taos_close_internal(*pTscObj);
-      *pTscObj = NULL;
-      return code;
+      return taosConnectFail(pTscObj, tmqConnRefHeld, code);
     }
   }
 #else
@@ -4365,9 +4636,7 @@ _scram_reconnect:
     tscError("SCRAM auth required (authMech=1) but libgsasl is not built in");
     // No SASL request was sent on this branch, so no in-flight ref exists; but use the conn ref pool
     // path anyway for consistency with every other error exit (harmless when refcount is already 1).
-    taos_close_internal(*pTscObj);
-    *pTscObj = NULL;
-    return TSDB_CODE_OPS_NOT_SUPPORT;
+    return taosConnectFail(pTscObj, tmqConnRefHeld, TSDB_CODE_OPS_NOT_SUPPORT);
   }
 #endif
 
@@ -4376,9 +4645,7 @@ _scram_reconnect:
   if (TSDB_CODE_SUCCESS != code) {
     // createRequest failed -> no request registered; still free the conn via the ref pool (not
     // destroyTscObj directly) so any prior in-flight SASL request ref is honored.
-    taos_close_internal(*pTscObj);
-    *pTscObj = NULL;
-    return code;
+    return taosConnectFail(pTscObj, tmqConnRefHeld, code);
   }
 
   pRequest->sqlstr = taosStrdup("taos_connect");
@@ -4388,9 +4655,7 @@ _scram_reconnect:
     // Same cleanup discipline as the other error exits: don't leak pRequest/pTscObj on strdup failure.
     code = terrno;
     destroyRequest(pRequest);
-    taos_close_internal(*pTscObj);
-    *pTscObj = NULL;
-    return code;
+    return taosConnectFail(pTscObj, tmqConnRefHeld, code);
   }
 
   SMsgSendInfo* body = NULL;
@@ -4400,9 +4665,7 @@ _scram_reconnect:
     // success-path error handling at the CONNECT-failed branch below). The old code both freed
     // pTscObj directly (use-after-free risk) and leaked pRequest.
     destroyRequest(pRequest);
-    taos_close_internal(*pTscObj);
-    *pTscObj = NULL;
-    return code;
+    return taosConnectFail(pTscObj, tmqConnRefHeld, code);
   }
 
   // int64_t transporterId = 0;
@@ -4411,9 +4674,7 @@ _scram_reconnect:
   if (TSDB_CODE_SUCCESS != code) {
     tscError("failed to send connect msg to server, code:%s", tstrerror(code));
     destroyRequest(pRequest);
-    taos_close_internal(*pTscObj);
-    *pTscObj = NULL;
-    return code;
+    return taosConnectFail(pTscObj, tmqConnRefHeld, code);
   }
   if (TSDB_CODE_SUCCESS != tsem_wait(&pRequest->body.rspSem)) {
     tscError("failed to wait sem, code:%s", terrstr());
@@ -4421,9 +4682,7 @@ _scram_reconnect:
     // response callback -> doDestroyRequest -> deref pTscObj. Freeing pTscObj directly here is the
     // very race ASAN reported. Destroy the request and free the conn through the ref pool instead.
     destroyRequest(pRequest);
-    taos_close_internal(*pTscObj);
-    *pTscObj = NULL;
-    return terrno;
+    return taosConnectFail(pTscObj, tmqConnRefHeld, terrno);
   }
   // The one-time SASL token is leader-local; a leadership change in the gap between the handshake and
   // this CONNECT invalidates it (server returns SASL_SESSION_EXPIRED). Redo the whole handshake+CONNECT
@@ -4439,17 +4698,14 @@ _scram_reconnect:
     tscError("failed to connect to server, reason: %s", errorMsg);
 
     terrno = pRequest->code;
+    int32_t err = terrno;
     destroyRequest(pRequest);
-    taos_close_internal(*pTscObj);
-    *pTscObj = NULL;
-    return terrno;
+    return taosConnectFail(pTscObj, tmqConnRefHeld, err);
   }
   if (connType == CONN_TYPE__AUTH_TEST) {
     terrno = TSDB_CODE_SUCCESS;
     destroyRequest(pRequest);
-    taos_close_internal(*pTscObj);
-    *pTscObj = NULL;
-    return TSDB_CODE_SUCCESS;
+    return taosConnectFail(pTscObj, tmqConnRefHeld, TSDB_CODE_SUCCESS);
   }
 
   tscInfo("conn:0x%" PRIx64 ", connection is opening, connId:%u, dnodeConn:%p, QID:0x%" PRIx64, (*pTscObj)->id,
@@ -4581,6 +4837,11 @@ void updateTargetEpSet(SMsgSendInfo* pSendInfo, STscObj* pTscObj, SRpcMsg* pMsg,
 
 int32_t doProcessMsgFromServerImpl(SRpcMsg* pMsg, SEpSet* pEpSet) {
   SMsgSendInfo* pSendInfo = (SMsgSendInfo*)pMsg->info.ahandle;
+  if (getenv("TSDB_FETCH_LAT") != NULL) {
+    fprintf(stderr, "DPMS ts=%lld tid=%lld type=%d ahandle=%p msgId=%lld\n", (long long)taosGetTimestampUs(),
+            (long long)taosGetSelfPthreadId(), (int32_t)pMsg->msgType, pMsg->info.ahandle,
+            (long long)pMsg->info.traceId.msgId);
+  }
   if (pMsg->info.ahandle == NULL) {
     tscError("doProcessMsgFromServer pMsg->info.ahandle == NULL");
     rpcFreeCont(pMsg->pCont);
@@ -4623,14 +4884,27 @@ int32_t doProcessMsgFromServerImpl(SRpcMsg* pMsg, SEpSet* pEpSet) {
                   .pData = NULL,
                   .handle = pMsg->info.handle,
                   .handleRefId = pMsg->info.refId,
-                  .pEpSet = pEpSet};
+                  .pEpSet = pEpSet,
+                  .reqId = pMsg->info.traceId.msgId,
+                  .rpcOwned = 0};
 
   if (pMsg->contLen > 0) {
-    buf.pData = taosMemoryCalloc(1, pMsg->contLen);
-    if (buf.pData == NULL) {
-      pMsg->code = terrno;
+    /* A result block is handed on as it is: the receive buffer already holds exactly the bytes
+     * the consumer needs, and copying it would double the memory traffic of every fetch. The
+     * consumer releases it with rpcFreeCont. Other messages keep the copy; their handlers free
+     * with taosMemoryFree. */
+    bool transfer = (pMsg->msgType == TDMT_SCH_FETCH_RSP || pMsg->msgType == TDMT_SCH_MERGE_FETCH_RSP);
+    if (transfer) {
+      buf.pData = pMsg->pCont;
+      buf.rpcOwned = 1;
+      pMsg->pCont = NULL;
     } else {
-      (void)memcpy(buf.pData, pMsg->pCont, pMsg->contLen);
+      buf.pData = taosMemoryCalloc(1, pMsg->contLen);
+      if (buf.pData == NULL) {
+        pMsg->code = terrno;
+      } else {
+        (void)memcpy(buf.pData, pMsg->pCont, pMsg->contLen);
+      }
     }
   }
 
@@ -4698,7 +4972,14 @@ void processMsgFromServer(void* parent, SRpcMsg* pMsg, SEpSet* pEpSet) {
   arg->msg = *pMsg;
   arg->pEpset = tEpSet;
 
-  if ((code = taosAsyncExec(doProcessMsgFromServer, arg, NULL)) != 0) {
+  /*
+   * Every response goes through the worker pool, so the copies and decodes of several FETCH
+   * results run in parallel. Their stream order no longer depends on the order they are handled
+   * here: the scheduler pairs each response with the fetch that asked for it (the request id is
+   * echoed in the trace header) and hands blocks to the client strictly in request order.
+   */
+  code = taosAsyncExec(doProcessMsgFromServer, arg, NULL);
+  if (code != 0) {
     pMsg->code = code;
     taosMemoryFree(arg);
     goto _exit;
@@ -4907,6 +5188,11 @@ void doSetOneRowPtr(SReqResultInfo* pResultInfo) {
   }
 }
 
+static bool tscPrefetchUsable(SRequestObj* pRequest);
+static void tscPrefetchIssue(SRequestObj* pRequest);
+static bool tscPrefetchBlockingTake(SRequestObj* pRequest, void** ppRsp, int32_t* pCode, int8_t* pOwned);
+static void tscFreeRspBuf(void* p, int8_t rpcOwned);
+
 void* doFetchRows(SRequestObj* pRequest, bool setupOneRowPtr, bool convertUcs4) {
   if (pRequest == NULL) {
     return NULL;
@@ -4978,20 +5264,45 @@ void* doAsyncFetchRows(SRequestObj* pRequest, bool setupOneRowPtr, bool convertU
       return NULL;
     }
 
-    // convert ucs4 to native multi-bytes string
     pResultInfo->convertUcs4 = convertUcs4;
-    tsem_t sem;
-    if (TSDB_CODE_SUCCESS != tsem_init(&sem, 0, 0)) {
-      tscError("failed to init sem, code:%s", terrstr());
+    if (tscPrefetchUsable(pRequest)) {
+      void*   rsp = NULL;
+      int32_t fetchCode = TSDB_CODE_SUCCESS;
+      int8_t  rspOwned = 0;
+      if (!tscPrefetchBlockingTake(pRequest, &rsp, &fetchCode, &rspOwned)) {
+        pResultInfo->numOfRows = 0;
+        return NULL;
+      }
+      if (fetchCode != TSDB_CODE_SUCCESS || rsp == NULL) {
+        tscFreeRspBuf(rsp, rspOwned);
+        pRequest->code = fetchCode != TSDB_CODE_SUCCESS ? fetchCode : TSDB_CODE_APP_ERROR;
+        pResultInfo->numOfRows = 0;
+        return NULL;
+      }
+      pRequest->code = setQueryResultFromRspOwned(pResultInfo, (const SRetrieveTableRsp*)rsp, convertUcs4,
+                                                  pRequest->stmtBindVersion > 0, rspOwned);
+      if (pRequest->code != TSDB_CODE_SUCCESS) {
+        pResultInfo->numOfRows = 0;
+        return NULL;
+      }
+      STscObj* pTscObj = pRequest->pTscObj;
+      SAppClusterSummary* pActivity = &pTscObj->pAppInfo->summary;
+      (void)atomic_add_fetch_64((int64_t*)&pActivity->fetchBytes, pRequest->body.resInfo.payloadLen);
+      if (!pResultInfo->completed) tscPrefetchIssue(pRequest);
+    } else {
+      tsem_t sem;
+      if (TSDB_CODE_SUCCESS != tsem_init(&sem, 0, 0)) {
+        tscError("failed to init sem, code:%s", terrstr());
+      }
+      taos_fetch_rows_a(pRequest, syncFetchFn, &sem);
+      if (TSDB_CODE_SUCCESS != tsem_wait(&sem)) {
+        tscError("failed to wait sem, code:%s", terrstr());
+      }
+      if (TSDB_CODE_SUCCESS != tsem_destroy(&sem)) {
+        tscError("failed to destroy sem, code:%s", terrstr());
+      }
+      pRequest->inCallback = false;
     }
-    taos_fetch_rows_a(pRequest, syncFetchFn, &sem);
-    if (TSDB_CODE_SUCCESS != tsem_wait(&sem)) {
-      tscError("failed to wait sem, code:%s", terrstr());
-    }
-    if (TSDB_CODE_SUCCESS != tsem_destroy(&sem)) {
-      tscError("failed to destroy sem, code:%s", terrstr());
-    }
-    pRequest->inCallback = false;
   }
 
   if (pResultInfo->numOfRows == 0 || pRequest->code != TSDB_CODE_SUCCESS) {
@@ -5700,15 +6011,28 @@ void resetConnectDB(STscObj* pTscObj) {
   (void)taosThreadMutexUnlock(&pTscObj->mutex);
 }
 
-int32_t setQueryResultFromRsp(SReqResultInfo* pResultInfo, const SRetrieveTableRsp* pRsp, bool convertUcs4,
-                              bool isStmt) {
+/* Release a fetch result by the allocator that produced it. */
+static void tscFreeRspBuf(void* p, int8_t rpcOwned) {
+  if (p == NULL) {
+    return;
+  }
+  if (rpcOwned) {
+    rpcFreeCont(p);
+  } else {
+    taosMemoryFree(p);
+  }
+}
+
+int32_t setQueryResultFromRspOwned(SReqResultInfo* pResultInfo, const SRetrieveTableRsp* pRsp, bool convertUcs4,
+                                   bool isStmt, int8_t rpcOwned) {
   if (pResultInfo == NULL || pRsp == NULL) {
     tscError("setQueryResultFromRsp paras is null");
     return TSDB_CODE_TSC_INTERNAL_ERROR;
   }
 
-  taosMemoryFreeClear(pResultInfo->pRspMsg);
+  tscFreeRspBuf((void*)pResultInfo->pRspMsg, pResultInfo->pRspRpcOwned);
   pResultInfo->pRspMsg = (const char*)pRsp;
+  pResultInfo->pRspRpcOwned = rpcOwned;
   pResultInfo->numOfRows = htobe64(pRsp->numOfRows);
   pResultInfo->current = 0;
   pResultInfo->completed = (pRsp->completed == 1);
@@ -5798,6 +6122,11 @@ int32_t setQueryResultFromRsp(SReqResultInfo* pResultInfo, const SRetrieveTableR
 
   int32_t code = setResultDataPtr(pResultInfo, convertUcs4, isStmt);
   return code;
+}
+
+int32_t setQueryResultFromRsp(SReqResultInfo* pResultInfo, const SRetrieveTableRsp* pRsp, bool convertUcs4,
+                              bool isStmt) {
+  return setQueryResultFromRspOwned(pResultInfo, pRsp, convertUcs4, isStmt, 0);
 }
 
 TSDB_SERVER_STATUS taos_check_server_status(const char* fqdn, int port, char* details, int maxlen) {
@@ -6159,13 +6488,22 @@ void taosAsyncQueryImpl(uint64_t connId, const char* sql, __taos_async_fn_t fp, 
     return;
   }
 
-  code = connCheckAndUpateMetric(connId);
+  bool metricIncremented = false;
+  code = connCheckAndUpateMetric(connId, &metricIncremented);
   if (code != TSDB_CODE_SUCCESS) {
-    terrno = code;
+    int32_t err = code;
+    // The request was registered by buildRequest(); tear it down so its request
+    // reference, connection reference and counters are returned. The concurrency
+    // metric was not incremented on this path, and sessConcurrencyCounted is
+    // still false, so doDestroyRequest() will not decrement it.
+    destroyRequest(pRequest);
+    terrno = err;
     uint64_t parentCallId = wlrCompletePendingAsyncFailure(terrno, fromAsyncWrapper);
     wlrInvokeAsyncFailureCallback(fp, param, terrno, parentCallId);
     return;
   }
+  pRequest->sessConcurrencyCounted = metricIncremented;
+  pRequest->sessPreflightDone = true;
 
   pRequest->source = source;
   pRequest->body.queryFp = fp;
@@ -6214,14 +6552,21 @@ void taosAsyncQueryImplWithReqid(TAOS_STMT2 *stmt, uint64_t connId, const char* 
 
   pRequest->literal_by_stmt2 = stmt;
 
-  code = connCheckAndUpateMetric(connId);
+  bool metricIncremented = false;
+  code = connCheckAndUpateMetric(connId, &metricIncremented);
 
   if (code != TSDB_CODE_SUCCESS) {
-    terrno = code;
+    int32_t err = code;
+    // Same cleanup as the non-reqid path: release the registered request
+    // without decrementing concurrency that was never incremented.
+    destroyRequest(pRequest);
+    terrno = err;
     uint64_t parentCallId = wlrCompletePendingAsyncFailure(terrno, fromAsyncWrapper);
     wlrInvokeAsyncFailureCallback(fp, param, terrno, parentCallId);
     return;
   }
+  pRequest->sessConcurrencyCounted = metricIncremented;
+  pRequest->sessPreflightDone = true;
 
   pRequest->body.queryFp = fp;
 
@@ -6237,6 +6582,9 @@ void taosAsyncQueryImplWithReqid(TAOS_STMT2 *stmt, uint64_t connId, const char* 
 }
 
 TAOS_RES* taosQueryImpl(TAOS* taos, const char* sql, bool validateOnly, int8_t source) {
+  if (getenv("TSDB_FETCH_LAT") != NULL) {
+    fprintf(stderr, "QENTRY ts=%lld\n", (long long)taosGetTimestampUs());
+  }
   if (NULL == taos) {
     terrno = TSDB_CODE_TSC_DISCONNECTED;
     return NULL;
@@ -6313,32 +6661,662 @@ TAOS_RES* taosQueryImplWithReqid(TAOS* taos, const char* sql, bool validateOnly,
   return pRequest;
 }
 
-static void fetchCallback(void* pResult, void* param, int32_t code) {
-  SRequestObj* pRequest = (SRequestObj*)param;
+/*
+ * The fetch-ahead window: several FETCH requests in flight, responses parked raw in arrival
+ * order. Delivery follows the two public interfaces: the synchronous API takes one block per
+ * call, the asynchronous API registers its own callback which is invoked for the head block and
+ * again after it returns when another block is already parked. Consumer callbacks live in
+ * dedicated slots (never the shared body.fetchFp/userParam).
+ */
+#define TSC_FETCH_WINDOW 4
+static void tscPrefetchCb(void* pResult, void* param, int32_t code, int8_t rpcOwned);
+static void tscPrefetchPump(SRequestObj* pRequest);
 
+static bool tscPrefetchUsable(SRequestObj* pRequest) {
+  /* Pipelined fetching belongs to parallel execution. A serial plan keeps the original
+   * one-fetch-at-a-time path (taosAsyncFetchImpl's non-prefetch branch), including the block
+   * order guarantee that path provides. */
+  return pRequest->body.execMode == QUERY_EXEC_MODE_SCHEDULE && pRequest->body.queryJob != 0 &&
+         pRequest->body.resInfo.execRes.paraExecution;
+}
+
+/* Several end markers can be in the queue at once: the server hands the completed flag to
+ * whichever request it serves last, and every request issued before the end was seen also gets
+ * one. The marker that carries data is the real end of the stream (the last block rides on it);
+ * the rest are empty end signals. Keep the one with the most rows, not simply the first:
+ * responses arrive on several connections, so the empty marker can be queued ahead of the real
+ * one. Caller holds prefetchLock. */
+static void tscPrefetchHoldEnd(SRequestObj* pRequest, void* rsp, int32_t code, int8_t owned) {
+  int64_t newRows = (rsp != NULL && code == TSDB_CODE_SUCCESS)
+                        ? (int64_t)be64toh(((SRetrieveTableRsp*)rsp)->numOfRows)
+                        : (int64_t)-1;
+  if (pRequest->prefetchEndRsp == NULL) {
+    pRequest->prefetchEndRsp = rsp;
+    pRequest->prefetchEndCode = code;
+    pRequest->prefetchEndOwned = owned;
+    return;
+  }
+  int64_t oldRows = (pRequest->prefetchEndCode == TSDB_CODE_SUCCESS)
+                        ? (int64_t)be64toh(((SRetrieveTableRsp*)pRequest->prefetchEndRsp)->numOfRows)
+                        : (int64_t)-1;
+  if (getenv("TSDB_FETCH_LAT") != NULL) {
+    fprintf(stderr, "PHOLD ts=%lld tid=%lld newRows=%lld oldRows=%lld keep=%s\n", (long long)taosGetTimestampUs(),
+            (long long)taosGetSelfPthreadId(), (long long)newRows, (long long)oldRows,
+            newRows > oldRows ? "new" : "old");
+  }
+  if (newRows > oldRows) {
+    tscFreeRspBuf(pRequest->prefetchEndRsp, pRequest->prefetchEndOwned);
+    pRequest->prefetchEndRsp = rsp;
+    pRequest->prefetchEndCode = code;
+    pRequest->prefetchEndOwned = owned;
+  } else {
+    tscFreeRspBuf(rsp, owned);
+  }
+}
+
+static bool tscPrefetchTake(SRequestObj* pRequest, void** ppRsp, int32_t* pCode, int8_t* pOwned) {
+  bool taken = false;
+  (void)taosThreadMutexLock(&pRequest->prefetchLock);
+  for (;;) {
+    if (pRequest->prefetchEndRsp != NULL && pRequest->prefetchCount == 0 && pRequest->prefetchInFlight == 0) {
+      *ppRsp = pRequest->prefetchEndRsp;
+      *pCode = pRequest->prefetchEndCode;
+      *pOwned = pRequest->prefetchEndOwned;
+      pRequest->prefetchEndRsp = NULL;
+      pRequest->prefetchEndCode = 0;
+      pRequest->prefetchEndOwned = 0;
+      taken = true;
+      break;
+    }
+    if (pRequest->prefetchCount <= 0) {
+      break;
+    }
+    *ppRsp = pRequest->prefetchRsp[0];
+    *pCode = pRequest->prefetchCode[0];
+    *pOwned = pRequest->prefetchOwned[0];
+    for (int32_t i = 1; i < pRequest->prefetchCount; ++i) {
+      pRequest->prefetchRsp[i - 1] = pRequest->prefetchRsp[i];
+      pRequest->prefetchCode[i - 1] = pRequest->prefetchCode[i];
+      pRequest->prefetchOwned[i - 1] = pRequest->prefetchOwned[i];
+    }
+    pRequest->prefetchCount--;
+    pRequest->prefetchRsp[pRequest->prefetchCount] = NULL;
+    pRequest->prefetchCode[pRequest->prefetchCount] = 0;
+    pRequest->prefetchOwned[pRequest->prefetchCount] = 0;
+    if (*ppRsp != NULL && *pCode == TSDB_CODE_SUCCESS) {
+      SRetrieveTableRsp* pHead = (SRetrieveTableRsp*)*ppRsp;
+      if (be64toh(pHead->numOfRows) == 0) {
+        /* Empty answers carry no data. An unfinished one is a wakeup, not a result: the public
+         * fetch API reports "no more rows" for an empty block, so handing it out would end the
+         * application's loop while data responses are still on their way. A completed one is an
+         * end marker; hold it for the true end of the stream instead of handing it out early. */
+        if (pHead->completed == 1) {
+          tscPrefetchHoldEnd(pRequest, *ppRsp, *pCode, *pOwned);
+        } else {
+          tscFreeRspBuf(*ppRsp, *pOwned);
+        }
+        *ppRsp = NULL;
+        *pCode = 0;
+        *pOwned = 0;
+        continue;
+      }
+      if (pHead->completed == 1 && (pRequest->prefetchCount > 0 || pRequest->prefetchInFlight > 0)) {
+        /* A completed answer that still has responses outstanding is not necessarily the end of
+         * the stream: the server marks completion on more than one in-flight answer, and several
+         * of them can carry data (the merged tail blocks). Deliver this block's rows now and defer
+         * only the end-of-stream flag; the stream ends when the queue and the wire have drained.
+         * Holding the completed answers instead and keeping just the largest one drops whole
+         * blocks, because two completed answers can each carry different rows. */
+        pHead->completed = 0;
+      }
+    }
+    taken = true;
+    break;
+  }
+  if (taken && getenv("TSDB_FETCH_LAT") != NULL && *ppRsp != NULL) {
+    fprintf(stderr, "PTA ts=%lld tid=%lld rows=%lld completed=%d\n", (long long)taosGetTimestampUs(),
+            (long long)taosGetSelfPthreadId(),
+            (long long)be64toh(((SRetrieveTableRsp*)*ppRsp)->numOfRows), (int32_t)((SRetrieveTableRsp*)*ppRsp)->completed);
+  }
+  (void)taosThreadMutexUnlock(&pRequest->prefetchLock);
+  return taken;
+}
+
+static int32_t tscPrefetchWindowSize(void) {
+  static int32_t win = -1;
+  if (win < 0) {
+    const char* env = getenv("TSDB_FETCH_WINDOW");
+    int32_t v = (env != NULL) ? atoi(env) : TSC_FETCH_WINDOW;
+    if (v < 1) v = 1;
+    if (v > TSDB_FETCH_WINDOW_MAX) v = TSDB_FETCH_WINDOW_MAX;
+    win = v;
+  }
+  return win;
+}
+
+/* Set on the thread that is currently issuing a prefetch for this request. A local
+ * fetch completes synchronously and may deliver a block and call back into
+ * tscPrefetchIssue before schedulerFetchRows returns; re-entering schedulerFetchRows
+ * on the same thread would deadlock on the fetch begin latch. Skip the nested call:
+ * the outer issue loop refills the window as soon as schedulerFetchRows returns. */
+static threadlocal SRequestObj* tscPrefetchIssuingReq = NULL;
+
+static void tscPrefetchMaybeRelease(SRequestObj* pRequest) {
+  bool release = false;
+  (void)taosThreadMutexLock(&pRequest->prefetchLock);
+  if (pRequest->prefetchRefHeld && pRequest->prefetchInFlight == 0 &&
+      pRequest->prefetchActiveCallbacks == 0 && pRequest->prefetchCount == 0 &&
+      pRequest->prefetchEndRsp == NULL && !pRequest->prefetchDelivering) {
+    pRequest->prefetchRefHeld = false;
+    release = true;
+  }
+  (void)taosThreadMutexUnlock(&pRequest->prefetchLock);
+  if (release) {
+    releaseRequest(pRequest->self);
+  }
+}
+
+static void tscPrefetchIssue(SRequestObj* pRequest) {
+  if (!tscPrefetchUsable(pRequest)) return;
+  if (tscPrefetchIssuingReq == pRequest) return;
+  for (;;) {
+    (void)taosThreadMutexLock(&pRequest->prefetchLock);
+    if (pRequest->prefetchStopped) {
+      (void)taosThreadMutexUnlock(&pRequest->prefetchLock);
+      return;
+    }
+    if (!pRequest->prefetchRefHeld) {
+      if (acquireRequest(pRequest->self) == NULL) {
+        (void)taosThreadMutexUnlock(&pRequest->prefetchLock);
+        return;
+      }
+      pRequest->prefetchRefHeld = true;
+    }
+    int32_t limit = pRequest->prefetchStarted ? tscPrefetchWindowSize() : 1;
+    if (pRequest->prefetchEndSeen ||
+        pRequest->prefetchInFlight + pRequest->prefetchCount >= limit) {
+      (void)taosThreadMutexUnlock(&pRequest->prefetchLock);
+      return;
+    }
+    pRequest->prefetchInFlight++;
+    (void)taosThreadMutexUnlock(&pRequest->prefetchLock);
+    SSchedulerReq req = {.syncReq = false, .fetchFp = tscPrefetchCb, .cbParam = pRequest,
+                         .fetchWindow = tscPrefetchWindowSize()};
+    SRequestObj* prevIssuing = tscPrefetchIssuingReq;
+    tscPrefetchIssuingReq = pRequest;
+    int32_t schedCode = schedulerFetchRows(pRequest->body.queryJob, &req);
+    tscPrefetchIssuingReq = prevIssuing;
+    if (getenv("TSDB_FETCH_LAT") != NULL) {
+      fprintf(stderr, "FISS ts=%lld tid=%lld inflight=%d count=%d code=%d\n", (long long)taosGetTimestampUs(),
+              (long long)taosGetSelfPthreadId(), pRequest->prefetchInFlight, pRequest->prefetchCount, schedCode);
+    }
+    if (schedCode != TSDB_CODE_SUCCESS) {
+      /* The scheduler answers a failed asynchronous begin through the callback it was given. If
+       * it returned without doing so, close this slot here so a consumer does not wait forever. */
+      (void)taosThreadMutexLock(&pRequest->prefetchLock);
+      bool stillOpen = pRequest->prefetchInFlight > 0 && !pRequest->prefetchStopped;
+      if (stillOpen) {
+        pRequest->prefetchInFlight--;
+        if (pRequest->prefetchCount < TSDB_FETCH_WINDOW_MAX) {
+          pRequest->prefetchRsp[pRequest->prefetchCount] = NULL;
+          pRequest->prefetchCode[pRequest->prefetchCount] = TSDB_CODE_APP_ERROR;
+          pRequest->prefetchCount++;
+        }
+      }
+      (void)taosThreadMutexUnlock(&pRequest->prefetchLock);
+      if (stillOpen) {
+        tscPrefetchPump(pRequest);
+        tsem_post(&pRequest->prefetchSem);
+      }
+      return;
+    }
+  }
+}
+
+static void tscPrefetchDeliverTo(SRequestObj* pRequest, void* pRsp, int32_t code,
+                                 __taos_async_fn_t fp, void* param, int8_t rpcOwned) {
   SReqResultInfo* pResultInfo = &pRequest->body.resInfo;
+  if (code != TSDB_CODE_SUCCESS || pRsp == NULL) {
+    tscFreeRspBuf(pRsp, rpcOwned);
+    pRequest->code = code != TSDB_CODE_SUCCESS ? code : TSDB_CODE_APP_ERROR;
+    pResultInfo->numOfRows = 0;
+  } else {
+    pRequest->code = setQueryResultFromRspOwned(pResultInfo, (const SRetrieveTableRsp*)pRsp, pResultInfo->convertUcs4,
+                                                pRequest->stmtBindVersion > 0, rpcOwned);
+    if (pRequest->code == TSDB_CODE_SUCCESS) {
+      STscObj* pTscObj = pRequest->pTscObj;
+      SAppClusterSummary* pActivity = &pTscObj->pAppInfo->summary;
+      (void)atomic_add_fetch_64((int64_t*)&pActivity->fetchBytes, pRequest->body.resInfo.payloadLen);
+    } else {
+      pResultInfo->numOfRows = 0;
+    }
+  }
+  if (pRequest->code == TSDB_CODE_SUCCESS && !pResultInfo->completed) {
+    (void)taosThreadMutexLock(&pRequest->prefetchLock);
+    pRequest->prefetchStarted = true;
+    (void)taosThreadMutexUnlock(&pRequest->prefetchLock);
+    tscPrefetchIssue(pRequest);
+  }
+  fp(param, pRequest, pRequest->code == TSDB_CODE_SUCCESS ? pResultInfo->numOfRows : pRequest->code);
+}
+
+/* Keep the request object alive across a callback/pump pass: the callback may call
+ * taos_free_result on it before the pass has finished touching its prefetch fields. */
+static bool tscPrefetchHoldRequest(SRequestObj* pRequest) {
+  if (pRequest == NULL || pRequest->self <= 0) {
+    return false;
+  }
+  int64_t      refId = pRequest->self;
+  SRequestObj* pHeld = acquireRequest(refId);
+  if (pHeld == pRequest) {
+    return true;
+  }
+  if (pHeld != NULL) {
+    (void)releaseRequest(refId);
+  }
+  return false;
+}
+
+static void tscPrefetchReleaseRequest(SRequestObj* pRequest, bool held) {
+  if (held && pRequest != NULL) {
+    (void)releaseRequest(pRequest->self);
+  }
+}
+
+static void tscPrefetchPump(SRequestObj* pRequest) {
+  bool reqHeld = tscPrefetchHoldRequest(pRequest);
+  for (;;) {
+    (void)taosThreadMutexLock(&pRequest->prefetchLock);
+    if (pRequest->prefetchStopped || pRequest->prefetchDelivering) {
+      (void)taosThreadMutexUnlock(&pRequest->prefetchLock);
+      tscPrefetchReleaseRequest(pRequest, reqHeld);
+      return;
+    }
+    pRequest->prefetchDelivering = true;
+    (void)taosThreadMutexUnlock(&pRequest->prefetchLock);
+    for (;;) {
+      __taos_async_fn_t fp = NULL;
+      void*             param = NULL;
+      void*             rsp = NULL;
+      int32_t           code = TSDB_CODE_SUCCESS;
+      int8_t            rpcOwned = 0;
+      bool              have = false;
+      (void)taosThreadMutexLock(&pRequest->prefetchLock);
+      fp = pRequest->prefetchUserFp;
+      param = pRequest->prefetchUserParam;
+      if (fp != NULL && pRequest->prefetchEndRsp != NULL && pRequest->prefetchCount == 0 &&
+          pRequest->prefetchInFlight == 0) {
+        rsp = pRequest->prefetchEndRsp;
+        code = pRequest->prefetchEndCode;
+        rpcOwned = pRequest->prefetchEndOwned;
+        pRequest->prefetchEndRsp = NULL;
+        pRequest->prefetchEndCode = 0;
+        pRequest->prefetchEndOwned = 0;
+        pRequest->prefetchUserFp = NULL;
+        pRequest->prefetchUserParam = NULL;
+        have = true;
+      } else if (fp != NULL && pRequest->prefetchCount > 0) {
+        SRetrieveTableRsp* head = (SRetrieveTableRsp*)pRequest->prefetchRsp[0];
+        int32_t            headCode = pRequest->prefetchCode[0];
+        int8_t             headOwned = pRequest->prefetchOwned[0];
+        for (int32_t i = 1; i < pRequest->prefetchCount; ++i) {
+          pRequest->prefetchRsp[i - 1] = pRequest->prefetchRsp[i];
+          pRequest->prefetchCode[i - 1] = pRequest->prefetchCode[i];
+          pRequest->prefetchOwned[i - 1] = pRequest->prefetchOwned[i];
+        }
+        pRequest->prefetchCount--;
+        pRequest->prefetchRsp[pRequest->prefetchCount] = NULL;
+        pRequest->prefetchCode[pRequest->prefetchCount] = 0;
+        pRequest->prefetchOwned[pRequest->prefetchCount] = 0;
+        if (head != NULL && headCode == TSDB_CODE_SUCCESS) {
+          if (be64toh(head->numOfRows) == 0) {
+            /* Same rule as the synchronous path: an unfinished empty answer is a wakeup and a
+             * completed empty answer is an end marker to hold for the true end of the stream. */
+            if (head->completed == 1) {
+              tscPrefetchHoldEnd(pRequest, head, headCode, headOwned);
+            } else {
+              /* A wakeup, not the end of the stream: drop it and keep fetching. The synchronous
+               * path re-issues from its take loop; the asynchronous one has no such loop, so the
+               * fetch has to be re-armed here or the callback would never fire again. */
+              tscFreeRspBuf(head, headOwned);
+              (void)taosThreadMutexUnlock(&pRequest->prefetchLock);
+              tscPrefetchIssue(pRequest);
+              continue;
+            }
+            (void)taosThreadMutexUnlock(&pRequest->prefetchLock);
+            continue;
+          }
+          if (head->completed == 1 && (pRequest->prefetchCount > 0 || pRequest->prefetchInFlight > 0)) {
+            /* Deliver every block even when its answer carries the completed flag: the server
+             * flags more than one in-flight answer, and the tail blocks arrive on several of
+             * them. Only the end-of-stream flag is deferred until the queue and the wire drain. */
+            head->completed = 0;
+          }
+        }
+        rsp = head;
+        code = headCode;
+        rpcOwned = headOwned;
+        pRequest->prefetchUserFp = NULL;
+        pRequest->prefetchUserParam = NULL;
+        have = true;
+      }
+      (void)taosThreadMutexUnlock(&pRequest->prefetchLock);
+      if (!have) break;
+      tscPrefetchDeliverTo(pRequest, rsp, code, fp, param, rpcOwned);
+    }
+    (void)taosThreadMutexLock(&pRequest->prefetchLock);
+    pRequest->prefetchDelivering = false;
+    bool redo = !pRequest->prefetchStopped && pRequest->prefetchUserFp != NULL && pRequest->prefetchCount > 0;
+    (void)taosThreadMutexUnlock(&pRequest->prefetchLock);
+    if (!redo) {
+      tscPrefetchMaybeRelease(pRequest);
+      tscPrefetchReleaseRequest(pRequest, reqHeld);
+      return;
+    }
+  }
+}
+
+/*
+ * A batched answer carries several [len][rawLen][block] frames in one payload (an ordered
+ * result stream batches its contiguous blocks). Everything downstream -- including the
+ * application callback -- expects exactly one block per answer, so split the batch here into
+ * single-block answers. The payload is copied per additional frame; the first frame reuses the
+ * original buffer in place.
+ */
+
+typedef struct {
+  void*  rsp;
+  int8_t owned;
+} TscRspChunk;
+
+static int32_t tscSplitBatchRsp(void* pResult, int8_t rpcOwned, TscRspChunk* chunks, int32_t maxChunks,
+                               int32_t* pNumChunks) {
+  if (pNumChunks != NULL) {
+    *pNumChunks = 0;
+  }
+  SRetrieveTableRsp* pRsp = (SRetrieveTableRsp*)pResult;
+  if (pRsp == NULL || pRsp->compressed != 0 || chunks == NULL || pNumChunks == NULL) {
+    return TSDB_CODE_SUCCESS;
+  }
+  int32_t blocks = (int32_t)ntohl((uint32_t)pRsp->numOfBlocks);
+  if (blocks <= 1) {
+    return TSDB_CODE_SUCCESS;
+  }
+  int32_t totalRaw = (int32_t)ntohl((uint32_t)pRsp->payloadLen);
+  int32_t totalWire = (int32_t)ntohl((uint32_t)pRsp->compLen);
+  if (totalRaw <= PAYLOAD_PREFIX_LEN || totalRaw != totalWire) {
+    return TSDB_CODE_SUCCESS;
+  }
+
+  const char* p = pRsp->data;
+  const char* end = pRsp->data + totalWire;
+  int32_t     numChunks = 0;
+  while (p + PAYLOAD_PREFIX_LEN <= end) {
+    if (numChunks >= maxChunks) {
+      return TSDB_CODE_SUCCESS;
+    }
+    int32_t len = *(const int32_t*)p;
+    int32_t rawLen = *(const int32_t*)(p + sizeof(int32_t));
+    if (len < (int32_t)(4 * sizeof(int32_t)) || rawLen != len || p + PAYLOAD_PREFIX_LEN + len > end) {
+      return TSDB_CODE_SUCCESS;
+    }
+    const char* blk = p + PAYLOAD_PREFIX_LEN;
+    int32_t     version = *(const int32_t*)blk;
+    int32_t     encLen = *(const int32_t*)(blk + sizeof(int32_t));
+    if (version != 1 || encLen != len) {
+      return TSDB_CODE_SUCCESS;
+    }
+    ++numChunks;
+    p += PAYLOAD_PREFIX_LEN + len;
+  }
+  if (p != end || numChunks <= 1) {
+    return TSDB_CODE_SUCCESS;
+  }
+
+  /*
+   * Allocate every extra chunk before modifying the original response. On allocation failure the
+   * caller still owns pResult unchanged, and no chunk array entry escapes.
+   */
+  SRetrieveTableRsp header = *pRsp;
+  p = pRsp->data;
+  for (int32_t i = 0; i < numChunks; ++i) {
+    int32_t     len = *(const int32_t*)p;
+    const char* blk = p + PAYLOAD_PREFIX_LEN;
+    int32_t     rows = *(const int32_t*)(blk + 2 * sizeof(int32_t));
+    int8_t      completed = (i == numChunks - 1) ? header.completed : 0;
+    if (i > 0) {
+      int32_t            size = (int32_t)sizeof(SRetrieveTableRsp) + PAYLOAD_PREFIX_LEN + len;
+      SRetrieveTableRsp* c = taosMemoryMalloc(size);
+      if (c == NULL) {
+        for (int32_t j = 1; j < i; ++j) {
+          tscFreeRspBuf(chunks[j].rsp, chunks[j].owned);
+          chunks[j].rsp = NULL;
+        }
+        return terrno != 0 ? terrno : TSDB_CODE_OUT_OF_MEMORY;
+      }
+      TAOS_MEMCPY(c, &header, sizeof(SRetrieveTableRsp));
+      c->numOfBlocks = htonl(1);
+      c->numOfRows = htobe64(rows);
+      c->payloadLen = htonl(len + PAYLOAD_PREFIX_LEN);
+      c->compLen = htonl(len + PAYLOAD_PREFIX_LEN);
+      c->completed = completed;
+      TAOS_MEMCPY(c->data, p, PAYLOAD_PREFIX_LEN + len);
+      chunks[i].rsp = c;
+      chunks[i].owned = 0;
+    }
+    p += PAYLOAD_PREFIX_LEN + len;
+  }
+
+  int32_t     firstLen = *(const int32_t*)pRsp->data;
+  const char* firstBlk = pRsp->data + PAYLOAD_PREFIX_LEN;
+  int32_t     firstRows = *(const int32_t*)(firstBlk + 2 * sizeof(int32_t));
+  pRsp->numOfBlocks = htonl(1);
+  pRsp->numOfRows = htobe64(firstRows);
+  pRsp->payloadLen = htonl(firstLen + PAYLOAD_PREFIX_LEN);
+  pRsp->compLen = htonl(firstLen + PAYLOAD_PREFIX_LEN);
+  pRsp->completed = 0;
+  chunks[0].rsp = pRsp;
+  chunks[0].owned = rpcOwned;
+  *pNumChunks = numChunks;
+  return TSDB_CODE_SUCCESS;
+}
+
+static void tscPrefetchCbDone(SRequestObj* pRequest) {
+  (void)taosThreadMutexLock(&pRequest->prefetchLock);
+  if (pRequest->prefetchActiveCallbacks > 0) pRequest->prefetchActiveCallbacks--;
+  (void)taosThreadMutexUnlock(&pRequest->prefetchLock);
+  tscPrefetchMaybeRelease(pRequest);
+}
+
+static void tscPrefetchCb(void* pResult, void* param, int32_t code, int8_t rpcOwned) {
+  SRequestObj* pRequest = (SRequestObj*)param;
+  bool         hasConsumer = false;
+  bool         isEnd =
+      (pResult != NULL && code == TSDB_CODE_SUCCESS && ((SRetrieveTableRsp*)pResult)->completed == 1 &&
+       be64toh(((SRetrieveTableRsp*)pResult)->numOfRows) == 0);
+  if (getenv("TSDB_FETCH_LAT") != NULL) {
+    fprintf(stderr, "PCB ts=%lld tid=%lld rows=%lld end=%d inflight=%d count=%d\n", (long long)taosGetTimestampUs(),
+            (long long)taosGetSelfPthreadId(),
+            pResult != NULL ? (long long)be64toh(((SRetrieveTableRsp*)pResult)->numOfRows) : (long long)-1,
+            (int32_t)isEnd, (int32_t)pRequest->prefetchInFlight, (int32_t)pRequest->prefetchCount);
+  }
+  TscRspChunk chunks[TSC_FETCH_CHUNK_MAX];
+  int32_t     numChunks = 0;
+  if (code == TSDB_CODE_SUCCESS && pResult != NULL) {
+    int32_t splitCode = tscSplitBatchRsp(pResult, rpcOwned, chunks, TSC_FETCH_CHUNK_MAX, &numChunks);
+    if (splitCode != TSDB_CODE_SUCCESS) {
+      tscError("batched result answer could not be split into blocks, code:%s", tstrerror(splitCode));
+      tscFreeRspBuf(pResult, rpcOwned);
+      pResult = NULL;
+      numChunks = 0;
+      code = splitCode;
+    } else if (numChunks == 0 && ntohl((uint32_t)((SRetrieveTableRsp*)pResult)->numOfBlocks) > 1) {
+      /* A multi-block answer that cannot be split would be read as one block and silently
+       * truncate the stream; fail the fetch instead of dropping rows. */
+      tscError("batched result answer could not be split into blocks");
+      tscFreeRspBuf(pResult, rpcOwned);
+      pResult = NULL;
+      code = TSDB_CODE_TSC_INTERNAL_ERROR;
+    }
+  }
+  int32_t entries = numChunks > 1 ? numChunks : 1;
+  (void)taosThreadMutexLock(&pRequest->prefetchLock);
+  if (pRequest->prefetchInFlight > 0) pRequest->prefetchInFlight--;
+  pRequest->prefetchActiveCallbacks++;
+  if (isEnd) {
+    pRequest->prefetchEndSeen = true;
+  }
+  bool overflow = pRequest->prefetchCount + entries > TSDB_FETCH_QUEUE_MAX;
+  if (pRequest->prefetchStopped || overflow) {
+    if (getenv("TSDB_FETCH_LAT") != NULL) {
+      fprintf(stderr, "PFDROP ts=%lld tid=%lld rows=%lld stopped=%d count=%d\n", (long long)taosGetTimestampUs(),
+              (long long)taosGetSelfPthreadId(),
+              pResult != NULL ? (long long)be64toh(((SRetrieveTableRsp*)pResult)->numOfRows) : (long long)-1,
+              (int32_t)pRequest->prefetchStopped, (int32_t)pRequest->prefetchCount);
+    }
+    (void)taosThreadMutexUnlock(&pRequest->prefetchLock);
+    if (numChunks > 1) {
+      for (int32_t i = 0; i < numChunks; ++i) {
+        tscFreeRspBuf(chunks[i].rsp, chunks[i].owned);
+      }
+    } else {
+      tscFreeRspBuf(pResult, rpcOwned);
+    }
+    if (overflow) {
+      /* A data answer must never vanish silently. Surface the loss as a fetch error and wake the
+       * consumer, or it would wait for rows that no longer exist. */
+      tscError("fetch prefetch queue overflow, queued:%d, entries:%d", (int32_t)pRequest->prefetchCount, entries);
+      (void)taosThreadMutexLock(&pRequest->prefetchLock);
+      pRequest->prefetchRsp[pRequest->prefetchCount] = NULL;
+      pRequest->prefetchCode[pRequest->prefetchCount] = TSDB_CODE_TSC_INTERNAL_ERROR;
+      pRequest->prefetchOwned[pRequest->prefetchCount] = 0;
+      pRequest->prefetchCount++;
+      bool hasConsumer2 = (pRequest->prefetchUserFp != NULL);
+      (void)taosThreadMutexUnlock(&pRequest->prefetchLock);
+      if (hasConsumer2) {
+        tscPrefetchPump(pRequest);
+      } else {
+        tsem_post(&pRequest->prefetchSem);
+      }
+    }
+    tscPrefetchCbDone(pRequest);
+    return;
+  }
+  if (numChunks > 1) {
+    for (int32_t i = 0; i < numChunks; ++i) {
+      pRequest->prefetchRsp[pRequest->prefetchCount] = chunks[i].rsp;
+      pRequest->prefetchCode[pRequest->prefetchCount] = code;
+      pRequest->prefetchOwned[pRequest->prefetchCount] = chunks[i].owned;
+      pRequest->prefetchCount++;
+    }
+  } else {
+    pRequest->prefetchRsp[pRequest->prefetchCount] = pResult;
+    pRequest->prefetchCode[pRequest->prefetchCount] = code;
+    pRequest->prefetchOwned[pRequest->prefetchCount] = rpcOwned;
+    pRequest->prefetchCount++;
+  }
+  hasConsumer = (pRequest->prefetchUserFp != NULL);
+  (void)taosThreadMutexUnlock(&pRequest->prefetchLock);
+  if (hasConsumer) tscPrefetchPump(pRequest); else tsem_post(&pRequest->prefetchSem);
+  tscPrefetchCbDone(pRequest);
+}
+
+static bool tscPrefetchBlockingTake(SRequestObj* pRequest, void** ppRsp, int32_t* pCode, int8_t* pOwned) {
+  for (;;) {
+    if (tscPrefetchTake(pRequest, ppRsp, pCode, pOwned)) {
+      /* A block is in hand, so the stream is known to produce data: let the issues below keep the
+       * window full. Only the delivery callback used to set this, which left the synchronous API
+       * with a single fetch in flight for the whole query and serialized the server's delivery on
+       * that fetch. */
+      (void)taosThreadMutexLock(&pRequest->prefetchLock);
+      pRequest->prefetchStarted = true;
+      (void)taosThreadMutexUnlock(&pRequest->prefetchLock);
+      tscPrefetchIssue(pRequest);
+      return true;
+    }
+    (void)taosThreadMutexLock(&pRequest->prefetchLock);
+    bool stopped = pRequest->prefetchStopped;
+    (void)taosThreadMutexUnlock(&pRequest->prefetchLock);
+    if (stopped) return false;
+    tscPrefetchIssue(pRequest);
+    (void)taosThreadMutexLock(&pRequest->prefetchLock);
+    int32_t pending = pRequest->prefetchInFlight + pRequest->prefetchCount;
+    (void)taosThreadMutexUnlock(&pRequest->prefetchLock);
+    if (pending == 0) return false;
+    if (tsem_wait(&pRequest->prefetchSem) != TSDB_CODE_SUCCESS) return false;
+  }
+}
+
+void tscPrefetchStop(SRequestObj* pRequest) {
+  if (pRequest == NULL) return;
+  (void)taosThreadMutexLock(&pRequest->prefetchLock);
+  pRequest->prefetchStopped = true;
+  pRequest->prefetchUserFp = NULL;
+  pRequest->prefetchUserParam = NULL;
+  if (getenv("TSDB_FETCH_LAT") != NULL && pRequest->prefetchCount > 0) {
+    long long qrows = 0;
+    int32_t   qends = 0;
+    for (int32_t i = 0; i < pRequest->prefetchCount; ++i) {
+      if (pRequest->prefetchRsp[i] != NULL && pRequest->prefetchCode[i] == TSDB_CODE_SUCCESS) {
+        qrows += (long long)be64toh(((SRetrieveTableRsp*)pRequest->prefetchRsp[i])->numOfRows);
+        qends += ((SRetrieveTableRsp*)pRequest->prefetchRsp[i])->completed == 1;
+      }
+    }
+    fprintf(stderr, "PSTOPQ ts=%lld tid=%lld n=%d rows=%lld ends=%d heldRows=%lld inflight=%d\n",
+            (long long)taosGetTimestampUs(), (long long)taosGetSelfPthreadId(), pRequest->prefetchCount,
+            qrows, qends,
+            pRequest->prefetchEndRsp != NULL ? (long long)be64toh(((SRetrieveTableRsp*)pRequest->prefetchEndRsp)->numOfRows) : (long long)-1,
+            pRequest->prefetchInFlight);
+  }
+  for (int32_t i = 0; i < pRequest->prefetchCount; ++i) {
+    tscFreeRspBuf(pRequest->prefetchRsp[i], pRequest->prefetchOwned[i]);
+    pRequest->prefetchRsp[i] = NULL;
+    pRequest->prefetchCode[i] = 0;
+    pRequest->prefetchOwned[i] = 0;
+  }
+  pRequest->prefetchCount = 0;
+  if (pRequest->prefetchEndRsp != NULL) {
+    tscFreeRspBuf(pRequest->prefetchEndRsp, pRequest->prefetchEndOwned);
+    pRequest->prefetchEndRsp = NULL;
+    pRequest->prefetchEndCode = 0;
+    pRequest->prefetchEndOwned = 0;
+  }
+  (void)taosThreadMutexUnlock(&pRequest->prefetchLock);
+  tsem_post(&pRequest->prefetchSem);
+  tscPrefetchMaybeRelease(pRequest);
+}
+
+/*
+ * One fetch answer of the serial path. This is the original (pre-parallel) implementation: the
+ * scheduler hands over a single SRetrieveTableRsp, the result is parsed in place and the user's
+ * completion callback is invoked. Kept for serial plans, where block order is the request order.
+ */
+static void fetchCallback(void* pResult, void* param, int32_t code, int8_t rpcOwned) {
+  SRequestObj*    pRequest = (SRequestObj*)param;
+  SReqResultInfo* pResultInfo = &pRequest->body.resInfo;
+  void*           userParam = ((SSyncQueryParam*)pRequest->body.interParam)->userParam;
 
   tscDebug("req:0x%" PRIx64 ", enter scheduler fetch cb, code:%d - %s, QID:0x%" PRIx64, pRequest->self, code,
            tstrerror(code), pRequest->requestId);
 
-  pResultInfo->pData = pResult;
   pResultInfo->numOfRows = 0;
 
-  if (code != TSDB_CODE_SUCCESS) {
-    pRequest->code = code;
-    taosMemoryFreeClear(pResultInfo->pData);
-    pRequest->body.fetchFp(((SSyncQueryParam*)pRequest->body.interParam)->userParam, pRequest, code);
+  if (code != TSDB_CODE_SUCCESS || pResult == NULL) {
+    tscFreeRspBuf(pResult, rpcOwned);
+    pRequest->code = code != TSDB_CODE_SUCCESS ? code : TSDB_CODE_TSC_INTERNAL_ERROR;
+    pResultInfo->numOfRows = 0;
+    pRequest->body.fetchFp(userParam, pRequest, pRequest->code);
     return;
   }
 
   if (pRequest->code != TSDB_CODE_SUCCESS) {
-    taosMemoryFreeClear(pResultInfo->pData);
-    pRequest->body.fetchFp(((SSyncQueryParam*)pRequest->body.interParam)->userParam, pRequest, pRequest->code);
+    tscFreeRspBuf(pResult, rpcOwned);
+    pRequest->body.fetchFp(userParam, pRequest, pRequest->code);
     return;
   }
 
-  pRequest->code = setQueryResultFromRsp(pResultInfo, (const SRetrieveTableRsp*)pResultInfo->pData,
-                                         pResultInfo->convertUcs4, pRequest->stmtBindVersion > 0);
+  pRequest->code = setQueryResultFromRspOwned(pResultInfo, (const SRetrieveTableRsp*)pResult,
+                                              pResultInfo->convertUcs4, pRequest->stmtBindVersion > 0, rpcOwned);
   if (pRequest->code != TSDB_CODE_SUCCESS) {
     pResultInfo->numOfRows = 0;
     tscError("req:0x%" PRIx64 ", fetch results failed, code:%s, QID:0x%" PRIx64, pRequest->self,
@@ -6353,25 +7331,25 @@ static void fetchCallback(void* pResult, void* param, int32_t code) {
     (void)atomic_add_fetch_64((int64_t*)&pActivity->fetchBytes, pRequest->body.resInfo.payloadLen);
   }
 
-  pRequest->body.fetchFp(((SSyncQueryParam*)pRequest->body.interParam)->userParam, pRequest, pResultInfo->numOfRows);
+  pRequest->body.fetchFp(userParam, pRequest,
+                         pRequest->code == TSDB_CODE_SUCCESS ? pResultInfo->numOfRows : pRequest->code);
 }
 
 int32_t taosAsyncFetchImpl(SRequestObj* pRequest, __taos_async_fn_t fp, void* param) {
+  bool reqHeld = tscPrefetchHoldRequest(pRequest);
   pRequest->body.fetchFp = fp;
   ((SSyncQueryParam*)pRequest->body.interParam)->userParam = param;
 
   SReqResultInfo* pResultInfo = &pRequest->body.resInfo;
 
-  // this query has no results or error exists, return directly
   if (taos_num_fields(pRequest) == 0 || pRequest->code != TSDB_CODE_SUCCESS) {
     pResultInfo->numOfRows = 0;
     CLIENT_CLOSE_REQUEST_FETCH_IF_ENTERED(pRequest);
     pRequest->body.fetchFp(param, pRequest, pResultInfo->numOfRows);
-
+    tscPrefetchReleaseRequest(pRequest, reqHeld);
     return TSDB_CODE_SUCCESS;
   }
 
-  // all data has returned to App already, no need to try again
   if (pResultInfo->completed) {
     CLIENT_CLOSE_REQUEST_FETCH_IF_ENTERED(pRequest);
     // it is a local executed query, no need to do async fetch
@@ -6385,23 +7363,70 @@ int32_t taosAsyncFetchImpl(SRequestObj* pRequest, __taos_async_fn_t fp, void* pa
     } else {
       pResultInfo->numOfRows = 0;
     }
-
     pRequest->body.fetchFp(param, pRequest, pResultInfo->numOfRows);
+    tscPrefetchReleaseRequest(pRequest, reqHeld);
     return TSDB_CODE_SUCCESS;
   }
 
-  SSchedulerReq req = {
-      .syncReq = false,
-      .fetchFp = fetchCallback,
-      .cbParam = pRequest,
-  };
+  if (!tscPrefetchUsable(pRequest)) {
+    /* Serial plan: issue exactly one fetch and let the scheduler answer it through
+     * fetchCallback. This is the original fetch implementation, including the property that
+     * the application sees blocks in the order the stream produced them. */
+    SSchedulerReq req = {
+        .syncReq = false,
+        .fetchFp = fetchCallback,
+        .cbParam = pRequest,
+    };
 
-  int32_t code = schedulerFetchRows(pRequest->body.queryJob, &req);
-  if (TSDB_CODE_SUCCESS != code) {
-    tscError("0x%" PRIx64 " failed to schedule fetch rows", pRequest->requestId);
-    // pRequest->body.fetchFp(param, pRequest, code);
+    int32_t code = schedulerFetchRows(pRequest->body.queryJob, &req);
+    if (TSDB_CODE_SUCCESS != code) {
+      tscError("0x%" PRIx64 " failed to schedule fetch rows, code:%s", pRequest->requestId, tstrerror(code));
+    }
+    tscPrefetchReleaseRequest(pRequest, reqHeld);
+    return code;
   }
-  return code;
+
+  (void)taosThreadMutexLock(&pRequest->prefetchLock);
+  pRequest->prefetchUserFp = fp;
+  pRequest->prefetchUserParam = param;
+  (void)taosThreadMutexUnlock(&pRequest->prefetchLock);
+
+  tscPrefetchIssue(pRequest);
+  tscPrefetchPump(pRequest);
+
+  (void)taosThreadMutexLock(&pRequest->prefetchLock);
+  bool waiting = (pRequest->prefetchUserFp != NULL);
+  bool pending = pRequest->prefetchCount > 0 || pRequest->prefetchInFlight > 0;
+  if (waiting && !pending) {
+    pRequest->prefetchUserFp = NULL;
+    pRequest->prefetchUserParam = NULL;
+  }
+  (void)taosThreadMutexUnlock(&pRequest->prefetchLock);
+
+  if (waiting && !pending) {
+    pResultInfo->numOfRows = 0;
+    if (pRequest->code == TSDB_CODE_SUCCESS) {
+      /* Every response issued so far has been accounted for. When the stream's completion was
+       * seen, this is its ordinary zero-row end: the last block may have ridden on an answer
+       * whose completed flag was deferred, so no response is left to hand out. Only a drain with
+       * no completion seen at all is a failure. */
+      if (pRequest->prefetchEndSeen) {
+        pResultInfo->completed = true;
+      } else {
+        pRequest->code = TSDB_CODE_APP_ERROR;
+      }
+    }
+    pRequest->body.fetchFp(param, pRequest,
+                           pRequest->code == TSDB_CODE_SUCCESS ? pResultInfo->numOfRows : pRequest->code);
+  }
+  tscPrefetchReleaseRequest(pRequest, reqHeld);
+  return TSDB_CODE_SUCCESS;
+}
+
+static threadlocal const SRequestObj* tscRequestCallbackRequest = NULL;
+
+bool tscIsInRequestCallback(const SRequestObj* pRequest) {
+  return pRequest != NULL && tscRequestCallbackRequest == pRequest;
 }
 
 void doRequestCallback(SRequestObj* pRequest, int32_t code) {
@@ -6507,7 +7532,10 @@ void doRequestCallback(SRequestObj* pRequest, int32_t code) {
      * across such a non-local exit. Save/restore handles supported nested callbacks. */
     SWlrCallbackScope wlrScope;
     wlrCallbackScopeBegin(pRequest->wlrAsyncCallId, &wlrScope);
+    const SRequestObj* prevCallbackRequest = tscRequestCallbackRequest;
+    tscRequestCallbackRequest = pRequest;
     pRequest->body.queryFp(((SSyncQueryParam*)pRequest->body.interParam)->userParam, pRequest, code);
+    tscRequestCallbackRequest = prevCallbackRequest;
     wlrCallbackScopeEnd(&wlrScope);
   }
 
@@ -6526,13 +7554,29 @@ int32_t clientParseSql(void* param, const char* dbName, const char* sql, bool pa
 #endif
 }
 
+// Record a connection access timestamp. lastAccessTime must never move backwards:
+// concurrent threads may deliver an older timestamp after a newer one, and a stale
+// value would make the next idle-time check fail spuriously.
+void updateConnAccessTime(SConnAccessInfo* pInfo, int64_t ts) {
+  if (pInfo == NULL) {
+    return;
+  }
+  int64_t oldVal = atomic_load_64(&pInfo->lastAccessTime);
+  while (oldVal < ts) {
+    if (atomic_val_compare_exchange_64(&pInfo->lastAccessTime, oldVal, ts) == oldVal) {
+      break;
+    }
+    oldVal = atomic_load_64(&pInfo->lastAccessTime);
+  }
+}
+
 void updateConnAccessInfo(SConnAccessInfo* pInfo) {
   if (pInfo == NULL) {
     return;
   }
   int64_t ts = taosGetTimestampMs();
-  if (pInfo->startTime == 0) {
-    pInfo->startTime = ts;
+  if (atomic_load_64(&pInfo->startTime) == 0) {
+    (void)atomic_val_compare_exchange_64(&pInfo->startTime, 0, ts);
   }
-  pInfo->lastAccessTime = ts;
+  updateConnAccessTime(pInfo, ts);
 }

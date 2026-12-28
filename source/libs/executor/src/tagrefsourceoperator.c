@@ -718,6 +718,8 @@ int32_t createTagRefSourceOperatorInfo(STagRefSourcePhysiNode* pTagRefSourceNode
   // Set function pointers
   pOperator->fpSet = createOperatorFpSet(tagRefSourceOpen, tagRefSourceGetNext, NULL, destroyTagRefSourceOperatorInfo,
                                          optrDefaultBufFn, NULL, optrDefaultGetNextExtFn, NULL);
+  // pRes is refilled in place for every output row, so a handed-off block needs a replacement.
+  optrRegisterResField(pOperator, &pInfo->pRes);
 
   qDebug("%s: TagRefSource operator created, sourceSuid:%" PRIu64 ", refCols:%d, scanCols:%d", __func__,
          pInfo->sourceSuid, pInfo->pRefCols ? LIST_LENGTH(pInfo->pRefCols) : 0,

@@ -123,11 +123,6 @@ typedef SRpcCtxVal     STransCtxVal;
 typedef SRpcInfo       STrans;
 typedef SRpcConnInfo   STransHandleInfo;
 
-typedef struct {
-  tsem_t*   sem;
-  STransMsg pMsg;
-} STransReqWithSem;
-
 // ref mgt handle
 typedef struct SExHandle {
   void*    handle;
@@ -146,6 +141,11 @@ typedef struct {
   tsem2_t*   pSem;
   int8_t     inited;
   SRWLatch   latch;
+#ifdef TD_ASTRA_RPC
+  int64_t    seq;
+  tmsg_t     requestType;
+  int8_t     completed;
+#endif
 } STransSyncMsg;
 
 /*convet from fqdn to ip */
@@ -251,6 +251,11 @@ typedef enum { ConnNormal, ConnAcquire, ConnRelease, ConnBroken, ConnInPool } Co
 #define transContLenFromMsg(msgLen)  (msgLen - sizeof(STransMsgHead));
 #define transIsReq(type)             (type & 1U)
 
+static inline bool transFrameLenValid(int32_t msgLen) {
+  return msgLen >= (int32_t)sizeof(STransMsgHead) &&
+         msgLen < (int32_t)TRANS_MSG_LIMIT;
+}
+
 #define transLabel(trans) ((STrans*)trans)->label
 #ifdef TD_ASTRA_RPC
 typedef struct SConnBuffer {
@@ -294,6 +299,7 @@ typedef struct {
   int         index;
   int         nAsync;
   uv_async_t* asyncs;
+  uv_loop_t*  loop;
   int8_t      stop;
 } SAsyncPool;
 
@@ -302,13 +308,32 @@ void    transAsyncPoolDestroy(SAsyncPool* pool);
 int     transAsyncSend(SAsyncPool* pool, queue* mq);
 int     transAsyncSendWithIdx(SAsyncPool* pool, queue* mq, int32_t* pIdx);
 int     transAsyncSendToIdx(SAsyncPool* pool, int32_t idx, queue* mq);
+/* Dispatch into a slot chosen by key instead of round-robin: everything that must reach the
+ * wire in order (all responses of one connection) has to share one FIFO. The chosen slot is
+ * reported through pIdx so callers can keep related messages (e.g. the task release that
+ * follows a response) in the same slot. */
+int     transAsyncSendByKey(SAsyncPool* pool, queue* mq, uint64_t key, int32_t* pIdx);
 bool    transAsyncPoolIsEmpty(SAsyncPool* pool);
+
+#ifdef BUILD_TEST_SEAM
+typedef enum {
+  TRANS_ASYNC_POOL_FAULT_NONE = 0,
+  TRANS_ASYNC_POOL_FAULT_ITEM_ALLOC = 1,
+  TRANS_ASYNC_POOL_FAULT_MUTEX_INIT = 2,
+  TRANS_ASYNC_POOL_FAULT_UV_ASYNC_INIT = 3,
+} ETransAsyncPoolFault;
+
+// One-shot fault injection for transAsyncPoolCreate: fail once on failSlot with failKind.
+// failSlot < 0 (or TRANS_ASYNC_POOL_FAULT_NONE) disables it.
+void transAsyncPoolSetFaultForTest(int32_t failSlot, ETransAsyncPoolFault fault);
+#endif
 
 #define TRANS_DESTROY_ASYNC_POOL_MSG(pool, msgType, freeFunc, param) \
   do {                                                               \
     for (int i = 0; i < pool->nAsync; i++) {                         \
       uv_async_t* async = &(pool->asyncs[i]);                        \
       SAsyncItem* item = async->data;                                \
+      if (item == NULL) continue;                                    \
       while (!QUEUE_IS_EMPTY(&item->qmsg)) {                         \
         tTrace("destroy msg in async pool ");                        \
         queue* h = QUEUE_HEAD(&item->qmsg);                          \
@@ -361,14 +386,20 @@ bool    transReadComplete(SConnBuffer* connBuf);
 int32_t transResetBuffer(SConnBuffer* connBuf, int8_t resetBuf);
 int32_t transConnBufferAppend(SConnBuffer* connBuf, char* buf, int32_t len);
 int32_t transDumpFromBuffer(SConnBuffer* connBuf, char** buf, int8_t resetBuf, int32_t* len);
+/* Same as above, but when deferCrc is not NULL and CRC is enabled the message is returned WITHOUT
+ * verifying its checksum and *deferCrc is set: the caller verifies it off the connection thread so
+ * that reading never stops for a checksum. */
+int32_t transDumpFromBufferEx(SConnBuffer* connBuf, char** buf, int8_t resetBuf, int32_t* len, bool* deferCrc);
 
 int32_t transSetConnOption(uv_tcp_t* stream, int keepalive);
 
 int32_t transDoCrc(char* buf, int32_t len);
+bool    transCrcDisabledByEnv(void);
 int32_t transDoCrcCheck(char* buf, int32_t len);
 #endif
 
 #ifdef TD_ASTRA_RPC
+void    transAstraReleaseTaskContext(STrans* inst, int64_t qid);
 int32_t transSendRequest(void* pInit, const SEpSet* pEpSet, STransMsg* pReq, STransCtx* pCtx);
 int32_t transSendRecv(void* pInit, const SEpSet* pEpSet, STransMsg* pReq, STransMsg* pRsp);
 int32_t transSendRecvWithTimeout(void* pInit, SEpSet* pEpSet, STransMsg* pReq, STransMsg* pRsp, int8_t* epUpdated,
@@ -600,6 +631,9 @@ void    transCleanup();
 void    transPrintEpSet(SEpSet* pEpSet);
 
 void    transFreeMsg(void* msg);
+/* Release a message head returned by transDumpFromBuffer[Ex]; the receive fast path may hand over
+ * the connection read buffer, so pool-owned blocks must return to the pool instead of libc. */
+void    transFreeMsgHead(void* pHead);
 int32_t transCompressMsg(char* msg, int32_t len);
 /* `len` must be the exact length of one framed packet, including the head; the
  * header's declared msgLen has to match it (TD-SEC-2026-045). Uncompressed

@@ -151,12 +151,18 @@ static void tsdbSecureEraseColDataRows(SColData *pColData, const int64_t *aTSKEY
 
     if (inRange && uidMatch) {
       if (!isVar) {
-        memset(pColData->pData + (int64_t)valueIdx * typeBytes, 0, typeBytes);
+        // Guard against a corrupt column whose payload is shorter than
+        // numOfValue * typeBytes (e.g. a damaged szOrigin): the memset must not
+        // run past pData.
+        if ((int64_t)(valueIdx + 1) * typeBytes <= pColData->nData) {
+          memset(pColData->pData + (int64_t)valueIdx * typeBytes, 0, typeBytes);
+        }
       } else {
         int32_t start = pColData->aOffset[valueIdx];
         int32_t end =
             (valueIdx + 1 < pColData->numOfValue) ? pColData->aOffset[valueIdx + 1] : pColData->nData;
-        if (end > start) {
+        // Guard against corrupt offsets: the span must lie within pData.
+        if (start >= 0 && end >= start && end <= pColData->nData) {
           memset(pColData->pData + start, 0, end - start);
         }
       }
@@ -184,6 +190,7 @@ static int32_t tsdbSecureEraseBlockSurgical(STsdb *pTsdb, STsdbFD *pFD,
   SBuffer   buffer = {0}, assist = {0};
   SBlockData bData  = {0};
   SBuffer   buffers[8] = {0};
+  SColCompressInfo cmprInfo = {0};
 
   SEncryptData *pEncryptData = &pTsdb->pVnode->config.tsdbCfg.encryptData;
 
@@ -202,7 +209,7 @@ static int32_t tsdbSecureEraseBlockSurgical(STsdb *pTsdb, STsdbFD *pFD,
   }
 
   /* 4. Recompress - use column compression settings from meta if available */
-  SColCompressInfo cmprInfo = {.defaultCmprAlg = pTsdb->pVnode->config.tsdbCfg.compression};
+  cmprInfo.defaultCmprAlg = pTsdb->pVnode->config.tsdbCfg.compression;
   (void)metaGetColCmpr(pTsdb->pVnode->pMeta, bData.suid != 0 ? bData.suid : bData.uid,
                        &cmprInfo.pColCmpr);
 
@@ -452,6 +459,8 @@ _closeReader:
 int32_t tsdbSecureEraseFileRange(STsdb *pTsdb, tb_uid_t suid, tb_uid_t uid,
                                   TSKEY sKey, TSKEY eKey) {
   if (!pTsdb || !pTsdb->pFS) return 0;  /* old format: not supported yet */
+
+  tsdbDisableScanBlockCache(pTsdb);
 
   int32_t        code    = 0, lino = 0;
   int32_t        vid     = TD_VID(pTsdb->pVnode);

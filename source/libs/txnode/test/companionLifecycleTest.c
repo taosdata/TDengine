@@ -54,6 +54,7 @@ static bool       testSignalSpawnAttempts;
 static bool       testSignalSpawnPid;
 static bool       testPublishedPidValid;
 static int32_t    testPublishedPid;
+static char       testLaunchId[33];
 
 static int32_t startCompanion(bool xnode);
 
@@ -176,8 +177,31 @@ static int32_t testLocateCompanionExec(const char *name, char *path, size_t size
   return 0;
 }
 
+static void checkControlSession(char *const *environment) {
+  const char  key[] = "XNODED_CONTROL_SESSION=";
+  const char *session = NULL;
+  for (int32_t index = 0; environment[index] != NULL; ++index) {
+    if (strncmp(environment[index], key, sizeof(key) - 1) == 0) {
+      REQUIRE(session == NULL);
+      session = environment[index] + sizeof(key) - 1;
+    }
+  }
+  REQUIRE(session != NULL);
+  REQUIRE(strncmp(session, "7:", 2) == 0);
+  REQUIRE(strlen(session + 2) == 32);
+  REQUIRE(strspn(session + 2, "0123456789abcdef") == 32);
+  REQUIRE(strcmp(session + 2, testLaunchId) != 0);
+  REQUIRE(!xnodeMgmtMatchesSession(1, 7, testLaunchId));
+  memcpy(testLaunchId, session + 2, sizeof(testLaunchId));
+  REQUIRE(!xnodeMgmtMatchesSession(1, 7, testLaunchId));
+}
+
 static int testUvSpawn(uv_loop_t *loop, uv_process_t *process, const uv_process_options_t *options) {
   ++testSpawnCalls;
+  if (testIsXnode) {
+    REQUIRE(options->args[1] != NULL && strcmp(options->args[1], "--xnode-control-v2") == 0);
+    checkControlSession(options->env);
+  }
   uv_process_options_t observed = *options;
   if (strncmp(testFault, "handoff-", 8) == 0) {
     testOriginalExit = observed.exit_cb;
@@ -321,6 +345,7 @@ static int32_t startCompanion(bool xnode) {
   SXnode node = {0};
   node.dnodeId = 1;
   node.clusterId = 1;
+  node.leaderTerm = 7;
   return xnodeMgmtStartXnoded(&node);
 }
 
@@ -364,12 +389,36 @@ static void checkFailedStart(bool xnode, const char *fault) {
 static void checkSuccessfulStart(bool xnode) {
   resetObservations("none");
   REQUIRE(startCompanion(xnode) == 0);
+  if (xnode) {
+    REQUIRE(xnodeMgmtMatchesSession(1, 7, testLaunchId));
+    char captured[XNODED_LAUNCH_ID_LEN + 1] = {0};
+    REQUIRE(xnodeMgmtCaptureSession(1, 7, captured));
+    REQUIRE(strcmp(captured, testLaunchId) == 0);
+    REQUIRE(!xnodeMgmtCaptureSession(1, 8, captured));
+    REQUIRE(captured[0] == '\0');
+    REQUIRE(!xnodeMgmtMatchesSession(2, 7, testLaunchId));
+    REQUIRE(!xnodeMgmtMatchesSession(1, 8, testLaunchId));
+    REQUIRE(!xnodeMgmtMatchesSession(1, 7, ""));
+    REQUIRE(!xnodeMgmtMatchesSession(1, 7, NULL));
+    REQUIRE(!xnodeMgmtConfirmationFresh(1, 7, 1000));
+    xnodeMgmtRecordConfirmation(1, 7, testLaunchId, 1000);
+    xnodeMgmtRecordConfirmation(1, 7, testLaunchId, 500);
+    REQUIRE(xnodeMgmtConfirmationFresh(1, 7, 15999));
+    REQUIRE(!xnodeMgmtConfirmationFresh(1, 7, 16000));
+    REQUIRE(!xnodeMgmtConfirmationFresh(1, 7, 999));
+    REQUIRE(!xnodeMgmtConfirmationFresh(2, 7, 1001));
+    REQUIRE(!xnodeMgmtConfirmationFresh(1, 8, 1001));
+  }
   REQUIRE(xnode ? xnodedGlobal.isStarted : mqttdGlobal.startCalled);
   REQUIRE(xnode ? xnodedGlobal.needCleanUp : mqttdGlobal.needCleanUp);
   REQUIRE(startCompanion(xnode) == 0);
   REQUIRE(testThreadCreateCalls == 1);
   REQUIRE(testStartDuringCreateResult == 0);
   stopCompanion(xnode);
+  if (xnode) {
+    REQUIRE(!xnodeMgmtMatchesSession(1, 7, testLaunchId));
+    REQUIRE(!xnodeMgmtConfirmationFresh(1, 7, 1001));
+  }
   checkStopped(xnode);
   REQUIRE(testThreadJoinCalls == 1);
   REQUIRE(testBarrierDestroyCalls == 1);
@@ -478,16 +527,25 @@ static void checkXnodedStopDuringBackoff(void) {
 static void checkXnodedRepeatedRestartStop(void) {
   resetObservations("none");
   REQUIRE(startCompanion(true) == 0);
+  char firstLaunch[sizeof(testLaunchId)] = {0};
+  memcpy(firstLaunch, testLaunchId, sizeof(firstLaunch));
+  REQUIRE(xnodeMgmtMatchesSession(1, 7, firstLaunch));
+  xnodeMgmtRecordConfirmation(1, 7, firstLaunch, 1000);
+  REQUIRE(xnodeMgmtConfirmationFresh(1, 7, 1001));
 
   armXnodedSpawnPid();
   killXnodedChildForRestart();
   waitXnodedSpawnPid();
+  REQUIRE(!xnodeMgmtMatchesSession(1, 7, firstLaunch));
+  xnodeMgmtRecordConfirmation(1, 7, firstLaunch, 1002);
+  REQUIRE(!xnodeMgmtConfirmationFresh(1, 7, 1003));
 
   armXnodedSpawnPid();
   killXnodedChildForRestart();
   waitXnodedSpawnPid();
 
   stopCompanion(true);
+  REQUIRE(!xnodeMgmtMatchesSession(1, 7, testLaunchId));
   checkStopped(true);
 }
 
@@ -507,6 +565,7 @@ int main(int argc, char **argv) {
   REQUIRE(argc == 4);
   bool xnode = strcmp(argv[1], "xnode") == 0;
   testIsXnode = xnode;
+  if (xnode) REQUIRE(uv_os_setenv("XNODED_CONTROL_SESSION", "stale") == 0);
   checkErrorMapping();
   testChildPath = argv[3];
   testStarter = uv_thread_self();

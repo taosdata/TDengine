@@ -25,6 +25,7 @@
 extern "C" {
 #endif
 
+typedef struct SSubQResultCache SSubQResultCache;
 typedef struct SRpcMsg        SRpcMsg;
 typedef struct SMgmtWrapper   SMgmtWrapper;
 typedef struct SRpcHandleInfo SRpcHandleInfo;
@@ -74,6 +75,7 @@ typedef struct {
   // Borrowed from SDnode. Both fields are NULL or valid together; SMsgCb never releases them.
   SCorrelationRuntime*          pCorrelationRuntime;
   const SCorrelationRuntimeOps* pCorrelationOps;
+  SSubQResultCache*       pSubQCache;  // Borrowed from SDnode.
   PutToQueueFp            putToQueueFp;
   GetQueueSizeFp          qsizeFp;
   SendReqFp               sendReqFp;

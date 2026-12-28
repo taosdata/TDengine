@@ -181,12 +181,17 @@ typedef enum EOperatorType {
   OP_TYPE_MULTI,
   OP_TYPE_DIV,
   OP_TYPE_REM,
+  OP_TYPE_INT_DIV,
   // unary arithmetic operator
   OP_TYPE_MINUS = 20,
 
   // bitwise operator
   OP_TYPE_BIT_AND = 30,
   OP_TYPE_BIT_OR,
+  OP_TYPE_BIT_XOR,
+  OP_TYPE_BIT_LSHIFT,
+  OP_TYPE_BIT_RSHIFT,
+  OP_TYPE_BIT_NOT,
 
   // binary comparison operator
   OP_TYPE_GREATER_THAN = 40,  // MUST KEEP IT FIRST AT COMPARE SECTION
@@ -224,11 +229,11 @@ typedef enum EOperatorType {
 } EOperatorType;
 
 static const EOperatorType OPERATOR_ARRAY[] = {
-    OP_TYPE_ADD, OP_TYPE_SUB, OP_TYPE_MULTI, OP_TYPE_DIV, OP_TYPE_REM,
+    OP_TYPE_ADD, OP_TYPE_SUB, OP_TYPE_MULTI, OP_TYPE_DIV, OP_TYPE_REM, OP_TYPE_INT_DIV,
 
     OP_TYPE_MINUS,
 
-    OP_TYPE_BIT_AND, OP_TYPE_BIT_OR,
+    OP_TYPE_BIT_AND, OP_TYPE_BIT_OR, OP_TYPE_BIT_XOR, OP_TYPE_BIT_LSHIFT, OP_TYPE_BIT_RSHIFT, OP_TYPE_BIT_NOT,
 
     OP_TYPE_GREATER_THAN, OP_TYPE_GREATER_EQUAL, OP_TYPE_LOWER_THAN, OP_TYPE_LOWER_EQUAL, OP_TYPE_EQUAL,
     OP_TYPE_NOT_EQUAL, OP_TYPE_IN, OP_TYPE_NOT_IN, OP_TYPE_LIKE, OP_TYPE_NOT_LIKE, OP_TYPE_MATCH, OP_TYPE_NMATCH,
@@ -241,7 +246,7 @@ static const EOperatorType OPERATOR_ARRAY[] = {
 
     OP_TYPE_ASSIGN};
 
-#define OP_TYPE_CALC_MAX OP_TYPE_BIT_OR
+#define OP_TYPE_CALC_MAX OP_TYPE_BIT_NOT
 
 typedef enum ELogicConditionType {
   LOGIC_COND_TYPE_AND = 1,
@@ -507,6 +512,8 @@ typedef enum {
 #define TSDB_XNODE_TASK_SOURCE_LEN      4096
 #define TSDB_XNODE_TASK_SINK_LEN        2048
 #define TSDB_XNODE_TASK_REASON_LEN      1024
+#define TSDB_XNODE_INSTANCE_BYTES       16
+#define TSDB_XNODE_INSTANCE_TEXT_LEN    36
 #define TSDB_XNODE_TASK_OPTIONS_MAX_NUM 64
 #define TSDB_XNODE_TASK_JOB_CONFIG_MAX_LEN      (1024 * 1024)
 #define TSDB_XNODE_TASK_JOB_CONFIG_SHOW_MAX_LEN (2 * 1024 * 1024)
@@ -802,6 +809,24 @@ static inline bool tsdbReplicaCfgInRange(int32_t count, int32_t selfIndex, int32
 #define TSDB_SHOW_VALIDATE_VIRTUAL_TABLE_ERROR 512
 
 #define PRIMARYKEY_TIMESTAMP_COL_ID    1
+// Reserved column id of the hidden receive-time column (RECORD_RECV_TIME). User column ids are always smaller,
+// and the column stays last in a schema ordered by column id. It is INT16_MAX - 1 rather than INT16_MAX because
+// tsdbDataFileRW.c / tsdbSttFileRW.c use cid == INT16_MAX as the end-of-block-columns sentinel.
+#define TSDB_RECV_TIME_COL_ID          (INT16_MAX - 1)
+#define IS_RECV_TIME_COL_ID(colId)     ((colId) == TSDB_RECV_TIME_COL_ID)
+// True if the column array pCols[0..nCols) ends with the hidden receive-time column. Works on any array of structs
+// that have a colId member (SSchema, SFieldWithOptions, ...). It only asks whether the last column is the hidden
+// one, so it makes no assumption about the first column. pCols and nCols may be evaluated twice.
+#define HAS_RECV_TIME_COL(pCols, nCols) ((nCols) > 0 && IS_RECV_TIME_COL_ID((pCols)[(nCols) - 1].colId))
+// Internal name of the hidden receive-time column. It is only used inside the server and is never shown to
+// clients. Name based lookups (add / drop / rename / modify column, duplicate check) skip the hidden column and
+// identify it by TSDB_RECV_TIME_COL_ID, so a user column with the same name does not conflict with it.
+#define TSDB_RECV_TIME_COL_NAME        "__taos_recv_time_col"
+// Row length taken by the hidden column; it counts against the row length limit of a table that has it.
+#define TSDB_RECV_TIME_COL_BYTES       8
+// RECORD_RECV_TIME option values (table level only).
+#define RECV_TIME_OFF       0
+#define RECV_TIME_ON        1
 #define ROWSET_COL_ID_START            (PRIMARYKEY_TIMESTAMP_COL_ID + 1)
 #define COL_REACH_END(colId, maxColId) ((colId) > (maxColId))
 

@@ -744,6 +744,21 @@ TEST_F(Influx18PushdownTest, OrRejectsTimeAndMixedColumnRoles) {
                                    operation(OP_TYPE_LOWER_THAN, column("time", TSDB_DATA_TYPE_TIMESTAMP), integer(10)))));
 }
 
+TEST_F(Influx18PushdownTest, BinaryLiteralAndFoldedResultStayLocal) {
+  for (int32_t flag : {VALUE_FLAG_BINARY_LITERAL, VALUE_FLAG_BINARY_LITERAL_RESULT}) {
+    SNode* value = integer(7);
+    ASSERT_NE(nullptr, value);
+    ((SValueNode*)value)->flag |= flag;
+    EXPECT_FALSE(pushable(operation(OP_TYPE_EQUAL, column("i"), value)));
+
+    value = integer(7);
+    ASSERT_NE(nullptr, value);
+    ((SValueNode*)value)->flag |= flag;
+    EXPECT_FALSE(pushable(disjunction(operation(OP_TYPE_EQUAL, column("i"), integer(1)),
+                                     operation(OP_TYPE_EQUAL, column("i"), value))));
+  }
+}
+
 TEST_F(Influx18PushdownTest, ArithmeticRequiresFloatingOperandsAndNonzeroLiteralDivisor) {
   EXPECT_FALSE(pushable(operation(OP_TYPE_GREATER_THAN,
       operation(OP_TYPE_ADD, column("i"), integer(1)), integer(3))));
@@ -786,6 +801,133 @@ TEST_F(Influx18PushdownTest, AggregateAllowlistChecksFieldTypesAndDistinct) {
   EXPECT_TRUE(pushable(aggregate("spread", column("f", TSDB_DATA_TYPE_DOUBLE))));
   for (const char* name : {"stddev", "stddev_pop", "variance", "var_pop", "var_samp", "abs"}) {
     EXPECT_FALSE(pushable(aggregate(name, column("f", TSDB_DATA_TYPE_DOUBLE)))) << name;
+  }
+}
+
+}  // namespace
+
+namespace {
+
+class FqSubstrPushdownTest : public ::testing::Test {
+ protected:
+  void SetUp() override { ASSERT_EQ(TSDB_CODE_SUCCESS, fmFuncMgtInit()); }
+
+  SNode* arg(int8_t type, bool asColumn) {
+    if (asColumn) {
+      SColumnNode* pCol = (SColumnNode*)makeTestColumn("label");
+      if (pCol != nullptr) {
+        pCol->node.resType.type = type;
+        pCol->node.resType.bytes = tDataTypes[type].bytes;
+      }
+      return (SNode*)pCol;
+    }
+    SNode* pVal = nullptr;
+    EXPECT_EQ(TSDB_CODE_SUCCESS, nodesMakeValueNodeFromInt64(1, &pVal));
+    if (pVal != nullptr) {
+      ((SExprNode*)pVal)->resType.type = type;
+      ((SExprNode*)pVal)->resType.bytes = tDataTypes[type].bytes;
+      if (IS_VAR_DATA_TYPE(type) || type == TSDB_DATA_TYPE_DECIMAL) {
+        // The node was created as BIGINT; its union currently holds the integer 1,
+        // which the VALUE-node destructor would interpret as an allocated pointer.
+        ((SValueNode*)pVal)->datum.p = nullptr;
+      }
+    }
+    return pVal;
+  }
+
+  SNode* substring(int8_t posType, int8_t lenType) {
+    SFunctionNode* pFunc = nullptr;
+    EXPECT_EQ(TSDB_CODE_SUCCESS, nodesMakeNode(QUERY_NODE_FUNCTION, (SNode**)&pFunc));
+    if (pFunc == nullptr) return nullptr;
+    tstrncpy(pFunc->functionName, "substring", sizeof(pFunc->functionName));
+    pFunc->funcId = fmGetFuncId("substring");
+    pFunc->funcType = FUNCTION_TYPE_SUBSTR;
+    pFunc->node.resType.type = TSDB_DATA_TYPE_VARCHAR;
+    pFunc->node.resType.bytes = tDataTypes[TSDB_DATA_TYPE_VARCHAR].bytes;
+    SNode* pArgs[3] = {arg(TSDB_DATA_TYPE_VARCHAR, true), arg(posType, false), arg(lenType, false)};
+    for (SNode* pArg : pArgs) {
+      if (pArg == nullptr || TSDB_CODE_SUCCESS != nodesListMakeStrictAppend(&pFunc->pParameterList, pArg)) {
+        nodesDestroyNode((SNode*)pFunc);
+        return nullptr;
+      }
+    }
+    return (SNode*)pFunc;
+  }
+
+  bool pushable(EExtSQLDialect dialect, SNode* pNode) {
+    EXPECT_NE(nullptr, pNode);
+    capability_.dialect = dialect;
+    bool result = planFqExprIsPushable(pNode, &scan_, &capability_, nullptr, nullptr);
+    nodesDestroyNode(pNode);
+    return result;
+  }
+
+  SNode* aggregateCount(SNode* pArg) {
+    SFunctionNode* pFunc = nullptr;
+    EXPECT_EQ(TSDB_CODE_SUCCESS, nodesMakeNode(QUERY_NODE_FUNCTION, (SNode**)&pFunc));
+    if (pFunc == nullptr) {
+      nodesDestroyNode(pArg);
+      return nullptr;
+    }
+    tstrncpy(pFunc->functionName, "count", sizeof(pFunc->functionName));
+    pFunc->funcId = fmGetFuncId("count");
+    pFunc->funcType = FUNCTION_TYPE_COUNT;
+    pFunc->node.resType.type = TSDB_DATA_TYPE_BIGINT;
+    pFunc->node.resType.bytes = tDataTypes[TSDB_DATA_TYPE_BIGINT].bytes;
+    if (pArg == nullptr || TSDB_CODE_SUCCESS != nodesListMakeStrictAppend(&pFunc->pParameterList, pArg)) {
+      nodesDestroyNode((SNode*)pFunc);
+      return nullptr;
+    }
+    return (SNode*)pFunc;
+  }
+
+  bool windowIntervalPushable(EExtSQLDialect dialect, SNode* pAggFunc) {
+    EXPECT_NE(nullptr, pAggFunc);
+    SWindowLogicNode win = {};
+    win.winType = WINDOW_TYPE_INTERVAL;
+    win.interval = 1000;
+    if (TSDB_CODE_SUCCESS != nodesListMakeStrictAppend(&win.pFuncs, pAggFunc)) {
+      nodesDestroyNode(pAggFunc);
+      return false;
+    }
+    SExtTableMeta meta = {};
+    SExtTableNode table = {};
+    meta.numOfCols = 1;
+    table.pExtMeta = &meta;
+    table.tsPrimaryColIdx = 0;
+    scan_.pExtTableNode = (SNode*)&table;
+    capability_.dialect = dialect;
+    bool result = planFqWindowIntervalIsPushable(&win, &scan_, &capability_, nullptr, nullptr);
+    scan_.pExtTableNode = nullptr;
+    nodesDestroyList(win.pFuncs);
+    return result;
+  }
+
+  SExtSourceCapability capability_ = {};
+  SScanLogicNode        scan_ = {};
+};
+
+TEST_F(FqSubstrPushdownTest, NonIntegerPositionAndLengthStayLocal) {
+  for (EExtSQLDialect dialect : {EXT_SQL_DIALECT_MYSQL, EXT_SQL_DIALECT_POSTGRES}) {
+    EXPECT_TRUE(pushable(dialect, substring(TSDB_DATA_TYPE_INT, TSDB_DATA_TYPE_INT)));
+    EXPECT_TRUE(pushable(dialect, substring(TSDB_DATA_TYPE_BIGINT, TSDB_DATA_TYPE_SMALLINT)));
+    EXPECT_FALSE(pushable(dialect, substring(TSDB_DATA_TYPE_DOUBLE, TSDB_DATA_TYPE_INT)));
+    EXPECT_FALSE(pushable(dialect, substring(TSDB_DATA_TYPE_INT, TSDB_DATA_TYPE_DOUBLE)));
+    EXPECT_FALSE(pushable(dialect, substring(TSDB_DATA_TYPE_FLOAT, TSDB_DATA_TYPE_INT)));
+    EXPECT_FALSE(pushable(dialect, substring(TSDB_DATA_TYPE_INT, TSDB_DATA_TYPE_FLOAT)));
+    EXPECT_FALSE(pushable(dialect, substring(TSDB_DATA_TYPE_DECIMAL, TSDB_DATA_TYPE_INT)));
+    EXPECT_FALSE(pushable(dialect, substring(TSDB_DATA_TYPE_INT, TSDB_DATA_TYPE_DECIMAL64)));
+  }
+}
+
+TEST_F(FqSubstrPushdownTest, WindowIntervalChecksAggregateArguments) {
+  for (EExtSQLDialect dialect : {EXT_SQL_DIALECT_MYSQL, EXT_SQL_DIALECT_POSTGRES}) {
+    EXPECT_TRUE(windowIntervalPushable(
+        dialect, aggregateCount(substring(TSDB_DATA_TYPE_INT, TSDB_DATA_TYPE_INT))));
+    EXPECT_FALSE(windowIntervalPushable(
+        dialect, aggregateCount(substring(TSDB_DATA_TYPE_INT, TSDB_DATA_TYPE_DOUBLE))));
+    EXPECT_FALSE(windowIntervalPushable(
+        dialect, aggregateCount(substring(TSDB_DATA_TYPE_DOUBLE, TSDB_DATA_TYPE_INT))));
   }
 }
 

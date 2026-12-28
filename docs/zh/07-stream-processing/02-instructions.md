@@ -72,8 +72,11 @@ TDengine 的窗口类型大多与主键列相关联，比如事件窗口要根�
 手动重算需要用户手动发起，在需要时可以通过 SQL 启动。
 
 ``` SQL
-RECALCULATE STREAM [db_name.]stream_name FROM start_time [TO end_time];
+RECALCULATE STREAM [db_name.]stream_name FROM start_time [TO end_time]
+  [NOTIFY_OPTIONS(NOTIFY_HISTORY)];
 ```
+
+可在重算命令末尾指定 `NOTIFY_OPTIONS(NOTIFY_HISTORY)`，为本次重算开启历史通知。重算沿用流已有的 WebSocket 地址、事件类型和过滤条件。显式指定时，流必须已经配置通知地址。省略时继承流的 `NOTIFY_HISTORY` 设置。
 
 说明：
 
@@ -95,6 +98,12 @@ RECALCULATE STREAM [db_name.]stream_name FROM start_time [TO end_time];
 | 定时触发<br/>滑动触发<br/>计数窗口触发（滑动步长不为 1） | 忽略，不处理 |
 | 计数窗口触发（滑动步长为 1，例如 `COUNT_WINDOW(1)` 或 `COUNT_WINDOW(n, 1)`） | 默认处理：通过重算进行处理 <br/> 可选处理：通过 `STREAM_OPTIONS(IGNORE_DISORDER)` 忽略，不处理 |
 | 其他窗口触发                         | 默认处理：通过重算进行处理 <br/> 可选处理：忽略，不处理 |
+
+### 归档写入 {#归档写入}
+
+向单个已经存在的子表执行 `INSERT ... ARCHIVE SELECT` 时，流计算的实时增量忽略这次写入，不把它当作实时数据触发计算，也不把它当作乱序数据触发重算。同一子表上后续不带 `ARCHIVE` 的实时写入仍会触发流计算。语法和限制见 [归档查询写入](../05-tdengine-sql/03-data-write/01-insert.md#归档查询写入)。
+
+归档写入成功后，数据已经落库，普通查询立刻可以读到。订阅默认仍能收到这些数据。如果流开启了 `FILL_HISTORY` 或 `FILL_HISTORY_FIRST`，或者发生恢复、手动重算，计算仍可能读到已经落库的归档数据。归档写入不会撤回此前已经触发的实时计算结果。
 
 ### 数据更新
 
@@ -200,6 +209,17 @@ RECALCULATE STREAM [db_name.]stream_name FROM start_time [TO end_time];
 - 暂不支持按普通数据列分组的场景。
 - 暂不支持 `Geometry` 数据类型。
 - 暂不支持在 `NOTIFY_OPTIONS` 中使用 `ON_FAILURE_PAUSE` 选项。
+
+### 通知持久化
+
+`NOTIFY_PERSIST` 将事件通知持久化到通知库，使用上的规则和限制如下：
+
+- 目标库必须已存在，通知表的时间戳按该库的 `ms`、`us` 或 `ns` 精度写入。建流时按需创建共享超级表 `stream_notifications` 和该流的通知子表。
+- 启用通知持久化前，请先将集群中的所有节点升级到支持该功能的版本。
+- 对象归属：通知子表按流 ID 归属，删除时采用 UID 条件校验，不复用身份未知或同名替换的对象。通知库、超级表 `stream_notifications` 与各流子表在运行期都不会自动创建或重建；人工删除或替换后，旧流持续报告目标失效，不会写同名新对象，需人工重建受影响的流。
+- `DROP STREAM` 保留通知子表及历史。删除流所属库时，该库内的通知表随库删除，其他库中的通知历史仍可查询。重建同名流会创建新的通知子表。
+- 嵌套窗口触发器暂存通知时，每批落库副本的暂存上限为 1 MiB。若追加某个事件会超过上限，该事件的落库副本会被丢弃，无法从通知表补读。配置了推送地址时，该事件仍可推送。
+- 故障边界：落库失败不暂停流，也不以落库错误替换既有推送返回值；通知提交与结果表、源数据写入之间没有跨表原子性，崩溃、存储故障、保留清理及删除通知表都可能使通知不可补读。日志仅辅助诊断，不提供通知丢失计数或可靠审计账本。
 
 ## 兼容性说明
 

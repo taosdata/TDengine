@@ -737,7 +737,7 @@ mnode 的元数据（SDB，包括 dnode、vgroup、数据库、用户、全局�
 
 #### countAlwaysReturnValue
 
-- 说明：count/hyperloglog 函数在输入数据为空或者 NULL 的情况下是否返回值
+- 说明：count、hyperloglog、bit_and、bit_or、bit_xor 函数在输入数据为空或者 NULL 的情况下是否返回值
 - 类型：整数；0：返回空行，1：如果查询中含有 INTERVAL 子句或者该查询使用了 TSMA，且相应的组或窗口内数据为空或者 NULL，对应的组或窗口将不返回查询结果。
 - 默认值：1
 - 最小值：0
@@ -1176,7 +1176,7 @@ mnode 的元数据（SDB，包括 dnode、vgroup、数据库、用户、全局�
 - 取值范围：-2147483648～1024，整数。设为 0 或负数时，驻留的字符集转换池数量无上限。
 - 参数类型：全局配置参数
 - 动态修改：支持，例如 `ALTER ALL DNODES 'charsetCacheSize' '64'`。
-- 支持版本：`v3.5.0.0` 引入
+- 支持版本：`v3.4.5.0` 引入
 
 taosd 服务进程可以使用超过 10 种字符集，支持哪些字符集取决于系统。即使将 `charsetCacheSize` 设为 1，也可以交替使用 UTF-8 和 GBK，无需重启进程。
 
@@ -1186,7 +1186,7 @@ taosd 服务进程可以使用超过 10 种字符集，支持哪些字符集取�
 
 1. 为应对多时区的数据写入和查询问题，TDengine 采用 Unix 时间戳 (Unix Timestamp) 来记录和存储时间戳。Unix 时间戳的特点决定了任一时刻不论在任何时区，产生的时间戳均一致。需要注意的是，Unix 时间戳是在客户端完成转换和记录。为了确保客户端其他形式的时间转换为正确的 Unix 时间戳，需要设置正确的时区。
 
-客户端未配置时区时会在初始化时读取系统时区，新连接保存客户端默认时区。Windows 自 `v3.5.0` 起支持 IANA 名称和历史 / DST 规则。也可在配置文件中显式设置，例如：
+客户端未配置时区时会在初始化时读取系统时区，新连接保存客户端默认时区。Windows 自 `v3.4.5` 起支持 IANA 名称和历史 / DST 规则。也可在配置文件中显式设置，例如：
 
 ```bash
 timezone UTC-8
@@ -1386,81 +1386,58 @@ charset 的有效值是 UTF-8。
 
 ### 缓存相关
 
-当 `CACHEMODEL` 不为 `none` 时，除内存中的 LRU 缓存外，每个 `vnode` 还会打开一个独立的 RocksDB 实例作为持久化 last cache 引擎，用于在内存缓存未命中或重启后继续服务 `last`/`last_row` 查询。以下参数用于调优该引擎的行为，均为 dnode 级参数。除 `CACHESIZE`（详见 [CACHESIZE](../../05-tdengine-sql/02-ddl/01-database.md#cachesize)，用于设置该引擎的 block cache 容量，支持立即生效）外，以下参数在打开 `vnode` 时一次性绑定到 RocksDB 的 `Options`，修改后需重启 `dnode`（或重新打开受影响的 `vnode`）才能生效。可以通过 [`INS_LAST_CACHE_STATS`](../../05-tdengine-sql/09-system-info/01-meta.md#ins_last_cache_stats) 系统表查看该引擎按 `vgroup` 的运行状态。
+从 `v3.4.5` 开始，last/last_row 读缓存会持久化保存，不再使用内存 LRU 或旧的 last cache 引擎。以下 `sLastCache*` 参数仅为兼容旧配置文件保留，配置后不生效，也无需重启。新部署不应再使用这些参数。
+
+数据库参数 `CACHEMODEL` 仍用于控制 `LAST` / `LAST_ROW` 是否走读缓存；`CACHESIZE`、`CACHESHARDBITS` 仅保留兼容性，不再分配缓存内存，详见 [CACHEMODEL](../../05-tdengine-sql/02-ddl/01-database.md#cachemodel)。[`INS_LAST_CACHE_STATS`](../../05-tdengine-sql/09-system-info/01-meta.md#ins_last_cache_stats) 系统表仍可查询，但旧统计字段固定为 0。
 
 #### sLastCacheWriteBufferSize
 
-- 说明：last cache 引擎（基于 RocksDB）单个 memtable 的写缓冲区大小
-- 类型：整数
-- 单位：MB
-- 默认值：8
-- 最小值：1
-- 最大值：1048576
+- 说明：已废弃。仅为兼容旧配置文件保留，配置后不生效。
 - 参数类型：全局配置参数
-- 动态修改：支持通过 SQL 修改，重启生效。
-- 支持版本：从 `v3.4.2.11` 版本开始引入
+- 动态修改：无需修改，修改后也不会生效。
+- 支持版本：从 `v3.4.2.11` 版本开始引入，从 `v3.4.5` 起废弃。
 
 #### sLastCacheMaxWriteBufferNumber
 
-- 说明：last cache 引擎（基于 RocksDB）允许同时存在的最大 memtable 个数
-- 类型：整数
-- 默认值：2
-- 最小值：1
-- 最大值：64
+- 说明：已废弃。仅为兼容旧配置文件保留，配置后不生效。
 - 参数类型：全局配置参数
-- 动态修改：支持通过 SQL 修改，重启生效。
-- 支持版本：从 `v3.4.2.11` 版本开始引入
+- 动态修改：无需修改，修改后也不会生效。
+- 支持版本：从 `v3.4.2.11` 版本开始引入，从 `v3.4.5` 起废弃。
 
 #### sLastCacheBackgroundThreads
 
-- 说明：last cache 引擎（基于 RocksDB）用于 flush/compaction 的后台线程数，每个 `vnode` 拥有独立的该规格线程池
-- 类型：整数
-- 默认值：2
-- 最小值：1
-- 最大值：256
+- 说明：已废弃。仅为兼容旧配置文件保留，配置后不生效。
 - 参数类型：全局配置参数
-- 动态修改：支持通过 SQL 修改，重启生效。
-- 支持版本：从 `v3.4.2.11` 版本开始引入
+- 动态修改：无需修改，修改后也不会生效。
+- 支持版本：从 `v3.4.2.11` 版本开始引入，从 `v3.4.5` 起废弃。
 
 #### sLastCacheBloomFilterBits
 
-- 说明：last cache 引擎（基于 RocksDB）每个 key 使用的布隆过滤器位数，用于减少点查时不必要的 SST 文件读取；为 `0` 时表示关闭布隆过滤器
-- 类型：整数
-- 默认值：10
-- 最小值：0
-- 最大值：32
+- 说明：已废弃。仅为兼容旧配置文件保留，配置后不生效。
 - 参数类型：全局配置参数
-- 动态修改：支持通过 SQL 修改，重启生效。
-- 支持版本：从 `v3.4.2.11` 版本开始引入
+- 动态修改：无需修改，修改后也不会生效。
+- 支持版本：从 `v3.4.2.11` 版本开始引入，从 `v3.4.5` 起废弃。
 
 #### sLastCacheMaxOpenFiles
 
-- 说明：last cache 引擎（基于 RocksDB）允许打开的最大文件描述符数量，`-1` 表示不限制
-- 类型：整数
-- 默认值：-1
-- 最小值：-1
-- 最大值：1048576
+- 说明：已废弃。仅为兼容旧配置文件保留，配置后不生效。
 - 参数类型：全局配置参数
-- 动态修改：支持通过 SQL 修改，重启生效。
-- 支持版本：从 `v3.4.2.11` 版本开始引入
+- 动态修改：无需修改，修改后也不会生效。
+- 支持版本：从 `v3.4.2.11` 版本开始引入，从 `v3.4.5` 起废弃。
 
 #### sLastCacheCompressionType
 
-- 说明：last cache 引擎（基于 RocksDB）使用的压缩算法，可选值取决于编译时链接的压缩库
-- 类型：字符串
-- 默认值：none
+- 说明：已废弃。仅为兼容旧配置文件保留，配置后不生效。
 - 参数类型：全局配置参数
-- 动态修改：支持通过 SQL 修改，重启生效。
-- 支持版本：从 `v3.4.2.11` 版本开始引入
+- 动态修改：无需修改，修改后也不会生效。
+- 支持版本：从 `v3.4.2.11` 版本开始引入，从 `v3.4.5` 起废弃。
 
 #### sLastCacheOptionsOverride
 
-- 说明：以原始 RocksDB `Options` 字符串形式（形如 `key1=value1;key2=value2;...`，通过 RocksDB `GetOptionsFromString` 解析）覆盖以上参数，优先级最低，供高级场景使用；其中与某个显式 `sLastCacheXxx` 参数重叠的选项（如 `write_buffer_size`、`max_write_buffer_number`、`max_background_jobs`、`filter_policy`、`max_open_files`、`compression`、`block_cache` 等）会被该显式参数的取值覆盖而不生效，须改用对应的 `sLastCacheXxx` 参数设置。例如，若要调整这些显式参数未覆盖到的 L0 文件数写停滞阈值，可设置为 `level0_slowdown_writes_trigger=32;level0_stop_writes_trigger=48`
-- 类型：字符串
-- 默认值：（空）
+- 说明：已废弃。仅为兼容旧配置文件保留，配置后不生效。
 - 参数类型：全局配置参数
-- 动态修改：支持通过 SQL 修改，重启生效。
-- 支持版本：从 `v3.4.2.11` 版本开始引入
+- 动态修改：无需修改，修改后也不会生效。
+- 支持版本：从 `v3.4.2.11` 版本开始引入，从 `v3.4.5` 起废弃。
 
 ### 集群相关
 
@@ -1812,7 +1789,7 @@ charset 的有效值是 UTF-8。
 - 最大值：100
 - 参数类型：本地配置参数
 - 动态修改：不支持
-- 支持版本：`v3.5.0.0` 引入
+- 支持版本：`v3.4.5.0` 引入
 
 #### keySyncStartupTimeout
 
@@ -1823,7 +1800,7 @@ charset 的有效值是 UTF-8。
 - 最大值：3600
 - 参数类型：本地配置参数
 - 动态修改：不支持
-- 支持版本：`v3.5.0.0` 引入
+- 支持版本：`v3.4.5.0` 引入
 
 #### enableWhiteList
 
@@ -2612,7 +2589,7 @@ ALTER ALL DNODES 'snapshotMediumOnIncomplete' '1';
 
 #### streamTriggerMaxPendingParams
 
-- 说明：流式计算触发时允许积攒的待计算参数个数上限（按个数，不按字节），达到上限后暂停积攒新的计算参数，避免实时/历史计算请求积压占用过多内存
+- 说明：流式计算触发时允许积攒的待计算参数个数软上限（按个数，不按字节），达到上限后通常暂停积攒新的计算参数，避免实时/历史计算请求积压占用过多内存。`TIME_ALIGN` 的 `MAX_DELAY` 到期轮次采用原子接纳：为保证本轮已到期窗口在后续 WAL 输入前完整保留，允许本轮参数全部入队并暂时超过该上限，已接纳参数派发后恢复水位约束
 - 类型：整数
 - 默认值：1048576
 - 最小值：1
@@ -2620,6 +2597,47 @@ ALTER ALL DNODES 'snapshotMediumOnIncomplete' '1';
 - 参数类型：局部配置参数
 - 动态修改：支持
 - 支持版本：从 `v3.4.3.0` 版本开始引入
+
+#### streamTimeAlignCalcMaxWindows
+
+- 说明：适用于触发计划使用 `TIME_ALIGN` 的非 `PERIOD` 计算请求（包括嵌套窗口触发计划），单个请求最多携带的窗口数，用于限制请求占用 SNode 结果写入准入名额的时长。实际值不超过协议上限 40960
+- 类型：整数
+- 默认值：512
+- 最小值：1
+- 最大值：INT32_MAX（实际按 40960 截断）
+- 参数类型：局部配置参数
+- 动态修改：支持
+- 支持版本：从 `v3.4.4.8` 版本开始引入
+
+#### streamTimeAlignBatchExec
+
+- 说明：是否在同一 Runner 请求内复用合格连续窗口的来源扫描、对齐游标和 PREV 状态；每个窗口仍独立计算、输出和通知，不合格计划自动使用原逐窗口路径；设为 0 可关闭复用
+- 类型：布尔值
+- 默认值：1
+- 参数类型：局部配置参数
+- 动态修改：支持；仅影响新建立的共享窗口段
+- 支持版本：从 `v3.4.5.0` 版本开始引入
+
+#### streamRestartReplaySeconds
+
+- 说明：支持通过 SQL 动态修改并持久化到 `local.json`。每个流任务在启动时读取并固定一个配置快照；正在运行的任务继续使用本次启动快照，`STOP STREAM` 后 `START STREAM`、重新部署或重启 `taosd` 后的下一次启动使用最新值，同一次启动不会混用新旧值。流任务重启恢复时，按 WAL 记录头中的写入时间向前回看的秒数。仅适用于存在 WAL checkpoint 且无需历史回填或历史回填已完成的流；未完成 `FILL_HISTORY` 或 `FILL_HISTORY_FIRST` 的流即使配置为 `0` 仍从原 `startVer` 恢复。配置为 `-1` 时关闭时间查找并保持原有恢复行为；配置为 `0` 时以 `savedVer` 作为候选恢复起点；配置为正数时，各 Reader 在 checkpoint 的 `[startVer, savedVer)` 内查找首个 WAL 写入时间不早于“本次流任务恢复启动时刻减配置秒数”的版本作为候选恢复起点，未找到时使用 `savedVer`，且不跳过 `savedVer` 之后尚未处理的 WAL。只有任一 Reader 最终得到的 `replayStartVer` 大于 `startVer`、确实跳过 WAL 前缀时，才启用快速历史恢复并跳过旧状态校验和修复；若最终等于 `startVer`，恢复结果、状态校验和修复行为与配置为 `-1` 一致。`STOP STREAM` 后 `START STREAM` 与 `taosd` 重启复用同一恢复逻辑。该口径使用 WAL 写入事件时间，不使用源数据业务时间；实际跳过后不保证重启前后的窗口结果或组级状态完全一致。混合版本滚动升级时，新 Trigger 会发送旧 VNode 无法识别的扩展字段，应先在新 Trigger 节点保持 `-1`，确认所有参与恢复的 VNode 均已升级后再改为非负值并重启
+- 类型：整数
+- 单位：秒
+- 默认值：86400（1 天）
+- 最小值：-1
+- 最大值：INT32_MAX
+- 参数类型：局部配置参数
+- 动态修改：支持通过 SQL 修改，流任务下次启动时使用新值
+- 支持版本：从 `v3.4.5.0` 版本开始引入
+
+#### streamPerfLogEnabled
+
+- 说明：是否记录 `TIME_ALIGN` 结构化性能样本。顶层、单组、非仅通知且不使用外部窗口的 Runner 请求完成时记录 `time_align_request`，用于分析来源读取、计算和重置开销；Trigger 在计算准入或重试结束时按轮次记录 `time_align_admission`。仅在计算查询中使用 `TIME_ALIGN`，但不满足上述 Runner 条件时，不保证产生请求样本
+- 类型：布尔值
+- 默认值：0
+- 参数类型：局部配置参数
+- 动态修改：支持
+- 支持版本：从 `v3.4.5.0` 版本开始引入
 
 ### 日志相关
 
@@ -3540,7 +3558,7 @@ taosd 会将监控指标上报给 taosKeeper，这些监控指标会被 taosKeep
 | code           | INT32_T   |         | sql 执行返回码，0 表示成功                               |
 | error\_info    | VARCHAR   |         | sql 执行失败时，记录的错误信息                           |
 | type           | INT8_T    |         | sql 语句的类型（1：查询，2：写入，4：其他）                  |
-| rows\_num      | INT64_T   |         | sql 执行结果的记录数目                                   |
+| rows\_num      | INT64_T   |         | 查询为客户端已拉取的行数；写入/删除为受影响行数                 |
 | sql            | VARCHAR   |         | sql 语句的字符串                                       |
 | process\_name  | VARCHAR   |         | 进程名称                                              |
 | process\_id    | VARCHAR   |         | 进程 id                                              |
@@ -3548,3 +3566,15 @@ taosd 会将监控指标上报给 taosKeeper，这些监控指标会被 taosKeep
 | user           | VARCHAR   | TAG     | 执行 sql 语句的用户                                    |
 | ip             | VARCHAR   | TAG     | 记录执行 sql 语句的 client 的 ip 地址                   |
 | cluster\_id    | VARCHAR   | TAG     | cluster id                                           |
+
+:::note
+
+`rows_num` 按语句类型区分：
+
+- 查询语句为历次拉取批次返回行数的累加值，不等于查询结果的总行数，仅统计请求结束前客户端已拉取的部分；
+- 写入/删除语句为服务端返回的受影响行数；
+- DDL 等不产生行数的语句为 0。
+
+由于慢查询在请求结束时上报，若查询中途结束或应用未拉取结果，查询语句的该值可能为 0 或偏小。
+
+:::

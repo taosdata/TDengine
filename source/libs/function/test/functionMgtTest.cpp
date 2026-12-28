@@ -18,6 +18,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <cstdint>
 #include <cstring>
 #include <memory>
 #include <string>
@@ -33,6 +34,7 @@
 #include "osEnv.h"
 #include "osTimezone.h"
 #include "tdatablock.h"
+#include "thash.h"
 #include "tpagedbuf.h"
 #include "tudf.h"
 #include "tudfInt.h"
@@ -45,6 +47,20 @@ extern "C" int32_t funcInputGetNextRowDescPk(SFuncInputRowIter* pIter,
                                                SFuncInputRow* pRow, bool* res);
 
 namespace {
+
+#ifndef _WIN32
+TEST(FunctionManagementTest, RetriesIncompleteBuiltinTableInitialization) {
+  fmFuncMgtDestroy();
+  Stub stub;
+  stub.set(taosHashPut, +[](SHashObj*, const void*, size_t, const void*, size_t) -> int32_t {
+    return TSDB_CODE_OUT_OF_MEMORY;
+  });
+  EXPECT_EQ(TSDB_CODE_OUT_OF_MEMORY, fmFuncMgtInit());
+  stub.reset(taosHashPut);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, fmFuncMgtInit());
+  EXPECT_TRUE(fmIsBuiltinFunc("sum"));
+}
+#endif
 
 using ScopedDataBlock =
     std::unique_ptr<SSDataBlock, decltype(&blockDataDestroy)>;
@@ -1203,6 +1219,22 @@ TEST(FunctionMgtTest, identifiesCumulativeSqlWindowFunctions) {
   EXPECT_FALSE(fmIsCumulativeSqlWindowFunc(fmGetFuncId("mavg")));
 }
 
+TEST(FunctionMgtTest, ceilingSharesCeilFunctionType) {
+  ASSERT_EQ(TSDB_CODE_SUCCESS, fmFuncMgtInit());
+
+  // CEILING is a synonym of CEIL: both names must resolve to the same function type.
+  const int32_t ceilId = fmGetFuncId("ceil");
+  const int32_t ceilingId = fmGetFuncId("ceiling");
+
+  ASSERT_GT(ceilId, -1) << "ceil must be registered";
+  ASSERT_GT(ceilingId, -1) << "ceiling must be registered";
+  EXPECT_EQ(fmGetFuncTypeFromId(ceilId), FUNCTION_TYPE_CEIL);
+  EXPECT_EQ(fmGetFuncTypeFromId(ceilingId), FUNCTION_TYPE_CEIL);
+  EXPECT_EQ(fmGetFuncTypeFromId(ceilingId), fmGetFuncTypeFromId(ceilId));
+  EXPECT_STREQ("ceil", fmGetFuncName(ceilId));
+  EXPECT_STREQ("ceiling", fmGetFuncName(ceilingId));
+}
+
 TEST(FunctionMgtTest, identifiesBitDurationFunctions) {
   ASSERT_EQ(TSDB_CODE_SUCCESS, fmFuncMgtInit());
 
@@ -1305,6 +1337,22 @@ TEST(FunctionMgtTest, rejectsUnexpectedArgumentsForZeroArgSqlWindowFunctions) {
   EXPECT_EQ(TSDB_CODE_FUNC_FUNTION_PARA_NUM, fmGetFuncInfo(pFunc, msg, sizeof(msg)));
 
   nodesDestroyNode((SNode*)pFunc);
+}
+
+TEST(FunctionMgtTest, rejectsTimestampScaleWithMissingParameters) {
+  ASSERT_EQ(TSDB_CODE_SUCCESS, fmFuncMgtInit());
+
+  const int8_t parameterTypes[] = {TSDB_DATA_TYPE_TIMESTAMP};
+  for (int32_t parameterCount = 0; parameterCount < 2; ++parameterCount) {
+    SFunctionNode* pFunc =
+        createFunctionNode("__timestamp_scale", parameterTypes, parameterCount);
+    ASSERT_NE(nullptr, pFunc);
+
+    char message[128] = {0};
+    EXPECT_EQ(TSDB_CODE_FUNC_FUNTION_PARA_NUM,
+              fmGetFuncInfo(pFunc, message, sizeof(message)));
+    nodesDestroyNode((SNode*)pFunc);
+  }
 }
 
 TEST(FunctionMgtTest, defersNonAsciiVarcharRegexpValidation) {
@@ -1806,6 +1854,97 @@ TEST(FunctionMgtTest, preservesPreMySqlBitDurationPlanId) {
   }
 }
 
+TEST(FunctionMgtTest, preservesBuiltinFunctionIdsAfterLog2) {
+  ASSERT_EQ(TSDB_CODE_SUCCESS, fmFuncMgtInit());
+  // fmGetFuncId() returns the index in funcMgtBuiltins[]. New entries must be
+  // appended: inserting log2 between log and pow renumbered every following
+  // function and broke serialized stream plans in parserTest.
+  EXPECT_EQ(fmGetFuncId("log") + 1, fmGetFuncId("pow"));
+  // log2 was added after bit_count, which used to be the last builtin entry.
+  EXPECT_GT(fmGetFuncId("log2"), fmGetFuncId("bit_count"));
+  EXPECT_EQ(FUNCTION_TYPE_LOG2, fmGetFuncTypeFromId(fmGetFuncId("log2")));
+}
+
+TEST(FunctionMgtTest, appendsMySqlStringFunctionsAtTail) {
+  ASSERT_EQ(TSDB_CODE_SUCCESS, fmFuncMgtInit());
+  // funcId is the index in funcMgtBuiltins[]. These MySQL-compatible string
+  // functions were once inserted in the middle of the table, which renumbered
+  // every later builtin and broke persisted plans. They must stay appended.
+  const char *tailFuncs[] = {"space",  "reverse", "quote",  "mid",    "rpad",
+                             "lpad",   "locate",  "right",  "left",   "ucase",
+                             "lcase",  "instr",   "insert", "field",  "elt"};
+  int32_t     prev = fmGetFuncId("__timestamp_join_key");
+  ASSERT_GE(prev, 0);
+  for (const char *name : tailFuncs) {
+    int32_t id = fmGetFuncId(name);
+    EXPECT_GT(id, prev) << name;
+    prev = id;
+  }
+}
+
+TEST(FunctionMgtTest, appendsTimeToSecAtTailWithValidOpOffset) {
+  ASSERT_EQ(TSDB_CODE_SUCCESS, fmFuncMgtInit());
+  // funcId is the registry index: TIME_TO_SEC must stay after the previously
+  // last builtin, otherwise persisted plans would resolve to a different function.
+  EXPECT_GT(fmGetFuncId("time_to_sec"), fmGetFuncId("atan2"));
+  EXPECT_EQ(FUNCTION_TYPE_MYSQL_TIME_TO_SEC, fmGetFuncTypeFromId(fmGetFuncId("time_to_sec")));
+  // translateMySqlTime encodes op as funcType minus CURDATE into a uint8 hidden
+  // parameter; the value must be representable and round-trip in scalar evaluation.
+  int32_t op = FUNCTION_TYPE_MYSQL_TIME_TO_SEC - FUNCTION_TYPE_MYSQL_CURDATE;
+  EXPECT_GE(op, 0);
+  EXPECT_LE(op, UINT8_MAX);
+}
+
+// INSERT(str, pos, len, newstr): the result holds at most the characters of str plus those of newstr, with a
+// single length header.  A VARCHAR parameter is widened to four bytes per character only when the result is NCHAR.
+TEST(FunctionMgtTest, insertResultWidthFollowsParameterTypes) {
+  ASSERT_EQ(TSDB_CODE_SUCCESS, fmFuncMgtInit());
+
+  struct InsertCase {
+    const char *name;
+    int8_t      strType;
+    int32_t     strBytes;
+    int8_t      newType;
+    int32_t     newBytes;
+    int8_t      expectType;
+    int32_t     expectBytes;
+  };
+  const InsertCase cases[] = {
+      // VARCHAR(10) + VARCHAR(20): 10 + 20 payload bytes, one header.
+      {"varchar+varchar", TSDB_DATA_TYPE_VARCHAR, 10 + VARSTR_HEADER_SIZE, TSDB_DATA_TYPE_VARCHAR,
+       20 + VARSTR_HEADER_SIZE, TSDB_DATA_TYPE_VARCHAR, 30 + VARSTR_HEADER_SIZE},
+      // NCHAR(5) is declared at 20 payload bytes; VARCHAR(10) is widened to 40.
+      {"nchar+varchar", TSDB_DATA_TYPE_NCHAR, 5 * TSDB_NCHAR_SIZE + VARSTR_HEADER_SIZE, TSDB_DATA_TYPE_VARCHAR,
+       10 + VARSTR_HEADER_SIZE, TSDB_DATA_TYPE_NCHAR, 60 + VARSTR_HEADER_SIZE},
+      {"varchar+nchar", TSDB_DATA_TYPE_VARCHAR, 10 + VARSTR_HEADER_SIZE, TSDB_DATA_TYPE_NCHAR,
+       5 * TSDB_NCHAR_SIZE + VARSTR_HEADER_SIZE, TSDB_DATA_TYPE_NCHAR, 60 + VARSTR_HEADER_SIZE},
+      // The sum is capped at the maximum field length.
+      // Two parameters of 40000 bytes sum to 79998, above TSDB_MAX_FIELD_LEN (65519).
+      {"capped", TSDB_DATA_TYPE_VARCHAR, 40000, TSDB_DATA_TYPE_VARCHAR, 40000, TSDB_DATA_TYPE_VARCHAR,
+       TSDB_MAX_FIELD_LEN},
+      // A NULL parameter leaves only the header.
+      {"null newstr", TSDB_DATA_TYPE_VARCHAR, 10 + VARSTR_HEADER_SIZE, TSDB_DATA_TYPE_NULL, 1,
+       TSDB_DATA_TYPE_VARCHAR, VARSTR_HEADER_SIZE},
+  };
+
+  for (const auto &tc : cases) {
+    SCOPED_TRACE(tc.name);
+    const int8_t types[] = {tc.strType, TSDB_DATA_TYPE_BIGINT, TSDB_DATA_TYPE_BIGINT, tc.newType};
+    SFunctionNode *pFunc = createFunctionNode("insert", types, 4);
+    ASSERT_NE(nullptr, pFunc);
+    const int32_t bytes[] = {tc.strBytes, (int32_t)sizeof(int64_t), (int32_t)sizeof(int64_t), tc.newBytes};
+    for (int32_t i = 0; i < 4; ++i) {
+      ((SExprNode *)nodesListGetNode(pFunc->pParameterList, i))->resType.bytes = bytes[i];
+    }
+
+    char message[128] = {0};
+    ASSERT_EQ(TSDB_CODE_SUCCESS, fmGetFuncInfo(pFunc, message, sizeof(message))) << message;
+    EXPECT_EQ(tc.expectType, pFunc->node.resType.type);
+    EXPECT_EQ(tc.expectBytes, pFunc->node.resType.bytes);
+    nodesDestroyNode((SNode *)pFunc);
+  }
+}
+
 TEST(FunctionMgtTest, preservesMySqlDecimalConstantProjection) {
   const int64_t micros = 1709210096123456LL;
   Decimal128 decimal = DEFINE_DECIMAL128(micros, 0);
@@ -2244,6 +2383,134 @@ TEST_F(MySqlTimeScalarTest, UnixTimestampMapsSpringGapsToFirstValidInstant) {
   }
 }
 
+TEST_F(MySqlTimeScalarTest, SecToTimeConvertsRoundsAndClips) {
+  auto expectText = [](const SScalarParam& param, int32_t row, const char* expected) {
+    SCOPED_TRACE(expected);
+    EXPECT_FALSE(colDataIsNull_s(param.columnData, row));
+    const char* data = colDataGetData(param.columnData, row);
+    EXPECT_EQ(expected, std::string(varDataVal(data), varDataLen(data)));
+  };
+
+  // Numeric integers: zero, positive, negative, beyond 24 hours, TIME boundaries, clipping and NULL.
+  // An explicit isNull flag keeps the NULL row independent of its position in the table.
+  struct IntCase {
+    int64_t     value;
+    const char* expected;
+    bool        isNull;
+  };
+  const IntCase intCases[] = {
+      {0, "00:00:00", false},
+      {2378, "00:39:38", false},
+      {-2378, "-00:39:38", false},
+      {86400, "24:00:00", false},
+      {90061, "25:01:01", false},
+      {3020399, "838:59:59", false},
+      {-3020399, "-838:59:59", false},
+      {3020400, "838:59:59", false},
+      {-3020400, "-838:59:59", false},
+      {9999999999LL, "838:59:59", false},
+      {0, nullptr, true},
+  };
+  const int32_t intRows = static_cast<int32_t>(sizeof(intCases) / sizeof(intCases[0]));
+  ASSERT_NO_FATAL_FAILURE(initialize("sec_to_time", {TSDB_DATA_TYPE_BIGINT}, TSDB_DATA_TYPE_VARCHAR, intRows));
+  for (int32_t row = 0; row < intRows; ++row) {
+    if (intCases[row].isNull) {
+      colDataSetNULL(input_[0].columnData, row);
+    } else {
+      ASSERT_EQ(TSDB_CODE_SUCCESS,
+                colDataSetVal(input_[0].columnData, row, reinterpret_cast<const char*>(&intCases[row].value), false));
+    }
+  }
+  ASSERT_EQ(TSDB_CODE_SUCCESS, execute());
+  for (int32_t row = 0; row < intRows; ++row) {
+    if (intCases[row].isNull) {
+      EXPECT_TRUE(colDataIsNull_s(output_.columnData, row));
+    } else {
+      expectText(output_, row, intCases[row].expected);
+    }
+  }
+
+  // DOUBLE fractional seconds: half-away-from-zero rounding, carry into seconds/minutes and post-rounding clipping.
+  struct DoubleCase {
+    double      value;
+    const char* expected;
+  };
+  const DoubleCase doubleCases[] = {
+      {2378.5, "00:39:38.500000"},
+      {59.9999995, "00:01:00"},
+      {-0.0000001, "00:00:00"},
+      {3020399.9999995, "838:59:59"},
+  };
+  const int32_t doubleRows = static_cast<int32_t>(sizeof(doubleCases) / sizeof(doubleCases[0]));
+  ASSERT_NO_FATAL_FAILURE(initialize("sec_to_time", {TSDB_DATA_TYPE_DOUBLE}, TSDB_DATA_TYPE_VARCHAR, doubleRows));
+  for (int32_t row = 0; row < doubleRows; ++row) {
+    ASSERT_EQ(TSDB_CODE_SUCCESS,
+              colDataSetVal(input_[0].columnData, row, reinterpret_cast<const char*>(&doubleCases[row].value), false));
+  }
+  ASSERT_EQ(TSDB_CODE_SUCCESS, execute());
+  for (int32_t row = 0; row < doubleRows; ++row) expectText(output_, row, doubleCases[row].expected);
+
+  // VARCHAR seconds: MySQL numeric-prefix parsing, rounding, clipping and invalid text -> NULL.
+  struct TextCase {
+    const char* input;
+    const char* expected;
+    bool        isNull;
+  };
+  const TextCase textCases[] = {
+      {" 2378abc", "00:39:38", false},
+      {"-2378.5", "-00:39:38.500000", false},
+      {"3020399.9999995", "838:59:59", false},
+      {"3020400", "838:59:59", false},
+      {"-99999999999999999999999999999999", "-838:59:59", false},
+      {"59.9999995", "00:01:00", false},
+      {"abc", nullptr, false},
+      {"", nullptr, false},
+      {"-", nullptr, false},
+      {nullptr, nullptr, true},
+  };
+  const int32_t textRows = static_cast<int32_t>(sizeof(textCases) / sizeof(textCases[0]));
+  ASSERT_NO_FATAL_FAILURE(initialize("sec_to_time", {TSDB_DATA_TYPE_VARCHAR}, TSDB_DATA_TYPE_VARCHAR, textRows));
+  for (int32_t row = 0; row < textRows; ++row) {
+    if (textCases[row].isNull) {
+      colDataSetNULL(input_[0].columnData, row);
+    } else {
+      ASSERT_EQ(TSDB_CODE_SUCCESS, setText(0, row, textCases[row].input));
+    }
+  }
+  ASSERT_EQ(TSDB_CODE_SUCCESS, execute());
+  for (int32_t row = 0; row < textRows; ++row) {
+    if (textCases[row].expected == nullptr) {
+      EXPECT_TRUE(colDataIsNull_s(output_.columnData, row))
+          << (textCases[row].isNull ? "<NULL>" : textCases[row].input);
+    } else {
+      expectText(output_, row, textCases[row].expected);
+    }
+  }
+
+  // NCHAR seconds: exercises the ucs4 -> UTF-8 conversion in mysqlInputText.
+  ASSERT_NO_FATAL_FAILURE(initialize("sec_to_time", {TSDB_DATA_TYPE_NCHAR}, TSDB_DATA_TYPE_VARCHAR, 3));
+  auto setNchar = [&](int32_t row, const std::string& text) {
+    size_t            bytes = text.size() * sizeof(TdUcs4);
+    std::vector<char> buffer(VARSTR_HEADER_SIZE + bytes);
+    varDataSetLen(buffer.data(), bytes);
+    for (size_t i = 0; i < text.size(); ++i) {
+      TdUcs4 character = static_cast<unsigned char>(text[i]);
+      memcpy(varDataVal(buffer.data()) + i * sizeof(character), &character, sizeof(character));
+    }
+    if (static_cast<size_t>(input_[0].columnData->info.bytes) < buffer.size()) {
+      input_[0].columnData->info.bytes = static_cast<int32_t>(buffer.size());
+    }
+    return colDataSetVal(input_[0].columnData, row, buffer.data(), false);
+  };
+  ASSERT_EQ(TSDB_CODE_SUCCESS, setNchar(0, "2378.5"));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, setNchar(1, "abc"));
+  colDataSetNULL(input_[0].columnData, 2);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, execute());
+  expectText(output_, 0, "00:39:38.500000");
+  EXPECT_TRUE(colDataIsNull_s(output_.columnData, 1));
+  EXPECT_TRUE(colDataIsNull_s(output_.columnData, 2));
+}
+
 TEST(FunctionMgtTest, validatesMySqlDateTimeRuntimeParameters) {
   ASSERT_EQ(TSDB_CODE_SUCCESS, fmFuncMgtInit());
   const int32_t curdateId = fmGetFuncId("curdate");
@@ -2282,6 +2549,8 @@ TEST(FunctionMgtTest, validatesAllMySqlDateTimeUserInputTypes) {
     int32_t minArgs;
     std::vector<std::vector<int8_t>> types;
   };
+  std::vector<int8_t> intervalExprs = numbers;
+  intervalExprs.insert(intervalExprs.end(), strings.begin(), strings.end());
   const Signature signatures[] = {
       {"curdate", 0, {}}, {"current_date", 0, {}},
       {"curtime", 0, {integers}}, {"current_time", 0, {integers}},
@@ -2295,6 +2564,13 @@ TEST(FunctionMgtTest, validatesAllMySqlDateTimeUserInputTypes) {
       {"str_to_date", 2, {strings, strings}}, {"to_days", 1, {dates}},
       {"to_seconds", 1, {dates}}, {"unix_timestamp", 0, {dates}},
       {"year", 1, {dates}}, {"yearweek", 1, {dates, modes}},
+      {"time_format", 2, {dates, strings}}, {"get_format", 2, {strings, strings}},
+      {"makedate", 2, {numbers, numbers}}, {"maketime", 3, {numbers, numbers, numbers}},
+      {"date_add", 3, {dates, intervalExprs, strings}},
+      {"date_sub", 3, {dates, intervalExprs, strings}},
+      {"subdate", 2, {dates, intervalExprs, strings}},
+      // intervalExprs covers numeric + VARCHAR/NCHAR + NULL, matching MYSQL_TIME_INTERVAL_EXPR_TYPES.
+      {"sec_to_time", 1, {intervalExprs}},
   };
   for (const auto& signature : signatures) {
     SCOPED_TRACE(signature.name);
@@ -2319,6 +2595,17 @@ TEST(FunctionMgtTest, validatesAllMySqlDateTimeUserInputTypes) {
       if (std::strcmp(signature.name, "extract") == 0) {
         auto* unit = reinterpret_cast<SValueNode*>(nodesListGetNode(function->pParameterList, 0));
         unit->literal = taosStrdup("YEAR");
+        ASSERT_NE(nullptr, unit->literal);
+      } else if (std::strcmp(signature.name, "get_format") == 0) {
+        auto* type = reinterpret_cast<SValueNode*>(nodesListGetNode(function->pParameterList, 0));
+        type->literal = taosStrdup("DATE");
+        ASSERT_NE(nullptr, type->literal);
+        type->notReserved = true;
+      } else if ((std::strcmp(signature.name, "date_add") == 0 ||
+                  std::strcmp(signature.name, "date_sub") == 0 ||
+                  std::strcmp(signature.name, "subdate") == 0) && count == 3) {
+        auto* unit = reinterpret_cast<SValueNode*>(nodesListGetNode(function->pParameterList, 2));
+        unit->literal = taosStrdup("DAY");
         ASSERT_NE(nullptr, unit->literal);
       }
       char message[256] = {};
@@ -2381,6 +2668,172 @@ TEST(FunctionMgtTest, rejectsInvalidMySqlDateTimeRuntimeContext) {
     value->node.type = QUERY_NODE_VALUE;
   }
   EXPECT_EQ(TSDB_CODE_SUCCESS, fmValidateFuncNode(function, error, sizeof(error)));
+}
+
+TEST(FunctionMgtTest, registersMySqlTimestampDiffFamily) {
+  ASSERT_EQ(TSDB_CODE_SUCCESS, fmFuncMgtInit());
+  // Serialized plans store funcType, so new members must follow the existing ones without shifting them.
+  static_assert(FUNCTION_TYPE_MYSQL_FORMAT == FUNCTION_TYPE_SYSDATE + 1, "existing enum values must not move");
+  static_assert(FUNCTION_TYPE_MYSQL_TIMESTAMPDIFF == FUNCTION_TYPE_MYSQL_FORMAT + 1, "append after FORMAT");
+  // SEC_TO_TIME was appended after SUBDATE on dev; keep the REGEXP group after that last MySQL date/time entry.
+  static_assert(FUNCTION_TYPE_REGEXP_LIKE == FUNCTION_TYPE_MYSQL_SEC_TO_TIME + 1,
+                "REGEXP group follows MySQL date/time block");
+  static_assert(FUNCTION_TYPE_REGEXP_REPLACE == FUNCTION_TYPE_REGEXP_LIKE + 3, "REGEXP group is contiguous");
+  // The date-time group (TIMESTAMPDIFF..SUBTIME) must be contiguous and must end at SUBTIME: fmIsMySqlTimeFunc and the
+  // operation code below rely on that upper bound, so a member added inside the group fails to build here.
+  static_assert(FUNCTION_TYPE_MYSQL_TIMESTAMPDIFF + 3 == FUNCTION_TYPE_MYSQL_SUBTIME, "date-time group is contiguous");
+  // The operation code (funcType - FUNCTION_TYPE_MYSQL_CURDATE) is stored as a raw TINYINT and must fit.
+  static_assert(FUNCTION_TYPE_MYSQL_SUBTIME - FUNCTION_TYPE_MYSQL_CURDATE <= INT8_MAX, "operation code must fit");
+  static_assert(FUNCTION_TYPE_MYSQL_PERIOD_DIFF == FUNCTION_TYPE_MYSQL_SUBTIME + 2, "period group follows");
+  static_assert(FUNCTION_TYPE_MYSQL_SEC_TO_TIME == FUNCTION_TYPE_MYSQL_SUBDATE + 1, "append after SUBDATE");
+  static_assert(FUNCTION_TYPE_MYSQL_SEC_TO_TIME - FUNCTION_TYPE_MYSQL_CURDATE <= INT8_MAX,
+                "SEC_TO_TIME operation code must fit");
+
+  const struct {
+    const char*   name;
+    EFunctionType type;
+    bool          hiddenContext;
+  } functions[] = {
+      {"timestampdiff", FUNCTION_TYPE_MYSQL_TIMESTAMPDIFF, true},
+      {"timestampadd", FUNCTION_TYPE_MYSQL_TIMESTAMPADD, true},
+      {"addtime", FUNCTION_TYPE_MYSQL_ADDTIME, true},
+      {"subtime", FUNCTION_TYPE_MYSQL_SUBTIME, true},
+      {"period_add", FUNCTION_TYPE_MYSQL_PERIOD_ADD, false},
+      {"period_diff", FUNCTION_TYPE_MYSQL_PERIOD_DIFF, false},
+      {"sec_to_time", FUNCTION_TYPE_MYSQL_SEC_TO_TIME, true},
+  };
+  for (const auto& function : functions) {
+    SCOPED_TRACE(function.name);
+    const int32_t id = fmGetFuncId(function.name);
+    ASSERT_GE(id, 0);
+    EXPECT_EQ(function.type, fmGetFuncType(function.name));
+    EXPECT_EQ(function.hiddenContext, fmIsMySqlTimeFunc(function.type));
+    SScalarFuncExecFuncs execFuncs = {};
+    EXPECT_EQ(TSDB_CODE_SUCCESS, fmGetScalarFuncExecFuncs(id, &execFuncs));
+    EXPECT_NE(nullptr, execFuncs.process);
+    if (function.hiddenContext) {
+      // The date-time group shares one scalar callback; correctness relies on the hidden context being validated by the
+      // two context tests below, not on the callback differing per member.
+      SScalarFuncExecFuncs timestampdiffFuncs = {};
+      EXPECT_EQ(TSDB_CODE_SUCCESS, fmGetScalarFuncExecFuncs(fmGetFuncId("timestampdiff"), &timestampdiffFuncs));
+      EXPECT_EQ(timestampdiffFuncs.process, execFuncs.process);
+    }
+  }
+  EXPECT_FALSE(fmIsMySqlTimeFunc(FUNCTION_TYPE_SYSDATE));
+  EXPECT_FALSE(fmIsMySqlTimeFunc(FUNCTION_TYPE_MYSQL_FORMAT));
+  EXPECT_FALSE(fmIsMySqlTimeFunc(FUNCTION_TYPE_REGEXP_LIKE));
+  EXPECT_FALSE(fmIsMySqlTimeFunc(FUNCTION_TYPE_REGEXP_REPLACE));
+  EXPECT_TRUE(fmIsMySqlTimeFunc(FUNCTION_TYPE_MYSQL_CURDATE));
+  EXPECT_TRUE(fmIsMySqlTimeFunc(FUNCTION_TYPE_MYSQL_YEARWEEK));
+  EXPECT_TRUE(fmIsMySqlTimeFunc(FUNCTION_TYPE_MYSQL_SEC_TO_TIME));
+}
+
+TEST(FunctionMgtTest, validatesMySqlTimestampAddRuntimeContext) {
+  ASSERT_EQ(TSDB_CODE_SUCCESS, fmFuncMgtInit());
+  // unit, interval, expr, then the hidden (precision, operation, statement clock).
+  const int8_t types[] = {TSDB_DATA_TYPE_VARCHAR, TSDB_DATA_TYPE_BIGINT, TSDB_DATA_TYPE_VARCHAR,
+                          TSDB_DATA_TYPE_TINYINT, TSDB_DATA_TYPE_TINYINT, TSDB_DATA_TYPE_BIGINT};
+  std::unique_ptr<SNode, decltype(&nodesDestroyNode)> node(
+      reinterpret_cast<SNode*>(createFunctionNode("timestampadd", types, 6)), nodesDestroyNode);
+  ASSERT_NE(nullptr, node.get());
+  SFunctionNode* function = reinterpret_cast<SFunctionNode*>(node.get());
+  function->funcId = fmGetFuncId("timestampadd");
+  ASSERT_GE(function->funcId, 0);
+  auto* operation = reinterpret_cast<SValueNode*>(nodesListGetNode(function->pParameterList, 4));
+  char error[256] = {};
+  operation->datum.i = FUNCTION_TYPE_MYSQL_TIMESTAMPADD - FUNCTION_TYPE_MYSQL_CURDATE;
+  EXPECT_EQ(TSDB_CODE_SUCCESS, fmValidateFuncNode(function, error, sizeof(error)));
+  operation->datum.i = FUNCTION_TYPE_MYSQL_TIMESTAMPDIFF - FUNCTION_TYPE_MYSQL_CURDATE;
+  EXPECT_EQ(TSDB_CODE_FUNC_FUNTION_PARA_VALUE, fmValidateFuncNode(function, error, sizeof(error)));
+}
+
+// TIMESTAMPDIFF / ADDTIME / SUBTIME share the timestampadd runtime contract: the hidden operation code must
+// carry exactly the value the shared scalar callback dispatches on. A mismatched code (here: another member of
+// the same date-time group) must fail validation instead of silently executing the wrong operation.
+TEST(FunctionMgtTest, validatesMySqlDateTimeOperationCodes) {
+  ASSERT_EQ(TSDB_CODE_SUCCESS, fmFuncMgtInit());
+  static const int8_t diffTypes[] = {TSDB_DATA_TYPE_VARCHAR, TSDB_DATA_TYPE_VARCHAR, TSDB_DATA_TYPE_VARCHAR,
+                                     TSDB_DATA_TYPE_TINYINT, TSDB_DATA_TYPE_TINYINT, TSDB_DATA_TYPE_BIGINT};
+  static const int8_t timeTypes[] = {TSDB_DATA_TYPE_VARCHAR, TSDB_DATA_TYPE_VARCHAR, TSDB_DATA_TYPE_TINYINT,
+                                     TSDB_DATA_TYPE_TINYINT, TSDB_DATA_TYPE_BIGINT};
+  const struct {
+    const char* name;
+    EFunctionType type;
+    const int8_t* types;
+    int32_t numOfTypes;
+    int32_t operationIndex;
+  } functions[] = {
+      {"timestampdiff", FUNCTION_TYPE_MYSQL_TIMESTAMPDIFF, diffTypes, 6, 4},
+      {"addtime", FUNCTION_TYPE_MYSQL_ADDTIME, timeTypes, 5, 3},
+      {"subtime", FUNCTION_TYPE_MYSQL_SUBTIME, timeTypes, 5, 3},
+  };
+  for (const auto& function : functions) {
+    SCOPED_TRACE(function.name);
+    std::unique_ptr<SNode, decltype(&nodesDestroyNode)> node(
+        reinterpret_cast<SNode*>(createFunctionNode(function.name, function.types, function.numOfTypes)),
+        nodesDestroyNode);
+    ASSERT_NE(nullptr, node.get());
+    SFunctionNode* func = reinterpret_cast<SFunctionNode*>(node.get());
+    func->funcId = fmGetFuncId(function.name);
+    ASSERT_GE(func->funcId, 0);
+    auto* operation = reinterpret_cast<SValueNode*>(nodesListGetNode(func->pParameterList, function.operationIndex));
+    char error[256] = {};
+    operation->datum.i = function.type - FUNCTION_TYPE_MYSQL_CURDATE;
+    EXPECT_EQ(TSDB_CODE_SUCCESS, fmValidateFuncNode(func, error, sizeof(error)));
+    operation->datum.i = FUNCTION_TYPE_MYSQL_TIMESTAMPADD - FUNCTION_TYPE_MYSQL_CURDATE;
+    EXPECT_EQ(TSDB_CODE_FUNC_FUNTION_PARA_VALUE, fmValidateFuncNode(func, error, sizeof(error)));
+    // A second wrong code from the same group; it must differ from the function's own code.
+    EFunctionType otherType = function.type == FUNCTION_TYPE_MYSQL_SUBTIME ? FUNCTION_TYPE_MYSQL_ADDTIME
+                                                                           : FUNCTION_TYPE_MYSQL_SUBTIME;
+    operation->datum.i = otherType - FUNCTION_TYPE_MYSQL_CURDATE;
+    EXPECT_EQ(TSDB_CODE_FUNC_FUNTION_PARA_VALUE, fmValidateFuncNode(func, error, sizeof(error)));
+  }
+}
+
+// PERIOD_ADD / PERIOD_DIFF take exactly two numeric operands and carry none of the hidden time-context
+// parameters: arity above or below two fails, a non-numeric operand fails, and translation keeps the list
+// at two entries returning BIGINT.
+TEST(FunctionMgtTest, validatesMySqlPeriodTwoArgumentContract) {
+  ASSERT_EQ(TSDB_CODE_SUCCESS, fmFuncMgtInit());
+  const struct {
+    const char* name;
+    EFunctionType type;
+  } functions[] = {
+      {"period_add", FUNCTION_TYPE_MYSQL_PERIOD_ADD},
+      {"period_diff", FUNCTION_TYPE_MYSQL_PERIOD_DIFF},
+  };
+  const int8_t integers[] = {TSDB_DATA_TYPE_BIGINT, TSDB_DATA_TYPE_BIGINT};
+  const int8_t decimals[] = {TSDB_DATA_TYPE_DECIMAL, TSDB_DATA_TYPE_SMALLINT};
+  const int8_t strings[] = {TSDB_DATA_TYPE_VARCHAR, TSDB_DATA_TYPE_BIGINT};
+  const int8_t one[] = {TSDB_DATA_TYPE_BIGINT};
+  const int8_t three[] = {TSDB_DATA_TYPE_BIGINT, TSDB_DATA_TYPE_BIGINT, TSDB_DATA_TYPE_BIGINT};
+  for (const auto& function : functions) {
+    SCOPED_TRACE(function.name);
+    const int32_t id = fmGetFuncId(function.name);
+    ASSERT_GE(id, 0);
+    EXPECT_EQ(function.type, fmGetFuncType(function.name));
+    EXPECT_FALSE(fmIsMySqlTimeFunc(function.type));
+    // A hidden-context function reports PARA_NUM below three trailing runtime types; period functions keep the
+    // declared two-operand contract, so 0 and 1 arguments are rejected as an arity error.
+    EXPECT_EQ(TSDB_CODE_FUNC_FUNTION_PARA_NUM, fmValidateFuncInputTypes(id, integers, 0));
+    EXPECT_EQ(TSDB_CODE_FUNC_FUNTION_PARA_NUM, fmValidateFuncInputTypes(id, one, 1));
+    EXPECT_EQ(TSDB_CODE_SUCCESS, fmValidateFuncInputTypes(id, integers, 2));
+    EXPECT_EQ(TSDB_CODE_SUCCESS, fmValidateFuncInputTypes(id, decimals, 2));
+    EXPECT_EQ(TSDB_CODE_FUNC_FUNTION_PARA_TYPE, fmValidateFuncInputTypes(id, strings, 2));
+    EXPECT_EQ(TSDB_CODE_FUNC_FUNTION_PARA_NUM, fmValidateFuncInputTypes(id, three, 3));
+    std::unique_ptr<SNode, decltype(&nodesDestroyNode)> node(
+        reinterpret_cast<SNode*>(createFunctionNode(function.name, integers, 2)), nodesDestroyNode);
+    ASSERT_NE(nullptr, node.get());
+    SFunctionNode* func = reinterpret_cast<SFunctionNode*>(node.get());
+    func->funcId = id;
+    char error[256] = {};
+    // Period functions have no hidden time-context parameters; fmValidateFuncNode succeeds without them.
+    EXPECT_EQ(TSDB_CODE_SUCCESS, fmValidateFuncNode(func, error, sizeof(error)));
+    // Translation produces BIGINT and does not append hidden precision/operation parameters.
+    ASSERT_EQ(TSDB_CODE_SUCCESS, fmGetFuncInfo(func, error, sizeof(error)));
+    EXPECT_EQ(TSDB_DATA_TYPE_BIGINT, func->node.resType.type);
+    EXPECT_EQ(2, LIST_LENGTH(func->pParameterList));
+  }
 }
 
 TEST(FunctionMgtTest, ValidatesFunctionNodeIdentityAndUdfIds) {
@@ -3332,6 +3785,284 @@ TEST(FunctionMgtTest, absentFunctionNodeKeepsResultWidthFallback) {
   test.resultBytes = 8;
   test.functionNodePresent = false;
   EXPECT_EQ(runAggregateWidthCase(test), TSDB_CODE_QRY_NOT_ENOUGH_BUFFER);
+}
+
+TEST(FunctionMgtTest, toUnixtimestampPreservesTimestampPrecision) {
+  const uint8_t precisions[] = {
+      TSDB_TIME_PRECISION_MILLI,
+      TSDB_TIME_PRECISION_MICRO,
+      TSDB_TIME_PRECISION_NANO,
+  };
+  char message[128] = {0};
+
+  // String input with flag == 1 uses the surrounding database precision.
+  for (size_t i = 0; i < sizeof(precisions) / sizeof(precisions[0]); ++i) {
+    const int8_t paramTypes[] = {TSDB_DATA_TYPE_VARCHAR, TSDB_DATA_TYPE_BIGINT};
+    SFunctionNode* pFunc = createFunctionNode("to_unixtimestamp", paramTypes, 2);
+    ASSERT_NE(pFunc, nullptr);
+    pFunc->node.resType.precision = precisions[i];
+    SValueNode* pFlag = (SValueNode*)nodesListGetNode(pFunc->pParameterList, 1);
+    pFlag->datum.i = 1;
+
+    ASSERT_EQ(TSDB_CODE_SUCCESS, fmGetFuncInfo(pFunc, message, sizeof(message)));
+    EXPECT_EQ(pFunc->node.resType.type, TSDB_DATA_TYPE_TIMESTAMP);
+    EXPECT_EQ(pFunc->node.resType.precision, precisions[i]);
+    nodesDestroyNode((SNode*)pFunc);
+  }
+
+  // TIMESTAMP input with flag == 1 preserves the input column precision even
+  // when the query database precision differs.
+  for (size_t i = 0; i < sizeof(precisions) / sizeof(precisions[0]); ++i) {
+    const int8_t paramTypes[] = {TSDB_DATA_TYPE_TIMESTAMP, TSDB_DATA_TYPE_BIGINT};
+    SFunctionNode* pFunc = createFunctionNode("to_unixtimestamp", paramTypes, 2);
+    ASSERT_NE(pFunc, nullptr);
+    pFunc->node.resType.precision = TSDB_TIME_PRECISION_MILLI;
+    SValueNode* pTsArg = (SValueNode*)nodesListGetNode(pFunc->pParameterList, 0);
+    pTsArg->node.resType.precision = precisions[i];
+    SValueNode* pFlag = (SValueNode*)nodesListGetNode(pFunc->pParameterList, 1);
+    pFlag->datum.i = 1;
+
+    ASSERT_EQ(TSDB_CODE_SUCCESS, fmGetFuncInfo(pFunc, message, sizeof(message)));
+    EXPECT_EQ(pFunc->node.resType.type, TSDB_DATA_TYPE_TIMESTAMP);
+    EXPECT_EQ(pFunc->node.resType.precision, precisions[i]);
+    nodesDestroyNode((SNode*)pFunc);
+  }
+
+  // Flag == 0 and 1-argument forms return BIGINT with precision 0.
+  {
+    const int8_t paramTypes[] = {TSDB_DATA_TYPE_TIMESTAMP, TSDB_DATA_TYPE_BIGINT};
+    SFunctionNode* pFunc = createFunctionNode("to_unixtimestamp", paramTypes, 2);
+    ASSERT_NE(pFunc, nullptr);
+    pFunc->node.resType.precision = TSDB_TIME_PRECISION_MICRO;
+    SValueNode* pTsArg = (SValueNode*)nodesListGetNode(pFunc->pParameterList, 0);
+    pTsArg->node.resType.precision = TSDB_TIME_PRECISION_NANO;
+    SValueNode* pFlag = (SValueNode*)nodesListGetNode(pFunc->pParameterList, 1);
+    pFlag->datum.i = 0;
+
+    ASSERT_EQ(TSDB_CODE_SUCCESS, fmGetFuncInfo(pFunc, message, sizeof(message)));
+    EXPECT_EQ(pFunc->node.resType.type, TSDB_DATA_TYPE_BIGINT);
+    EXPECT_EQ(pFunc->node.resType.precision, 0);
+    nodesDestroyNode((SNode*)pFunc);
+  }
+}
+
+TEST(FunctionMgtTest, selectedSampleUsesPlannedExtraMetricWidth) {
+  SColumnNode primary = {};
+  primary.node.type = QUERY_NODE_COLUMN;
+  primary.node.resType.type = TSDB_DATA_TYPE_INT;
+  primary.node.resType.bytes = sizeof(int32_t);
+  primary.tableType = TSDB_NORMAL_TABLE;
+  primary.colType = COLUMN_TYPE_COLUMN;
+  SColumnNode extra = primary;
+  extra.node.resType.type = TSDB_DATA_TYPE_VARCHAR;
+  extra.node.resType.bytes = 8;
+  extra.colId = 3;
+  SColumnNode ts = primary;
+  ts.node.resType.type = TSDB_DATA_TYPE_TIMESTAMP;
+  ts.node.resType.bytes = sizeof(TSKEY);
+  SValueNode pred = {};
+  pred.node.type = QUERY_NODE_VALUE;
+  pred.node.resType.type = TSDB_DATA_TYPE_BOOL;
+  pred.isNull = true;
+  std::unique_ptr<SNode, decltype(&nodesDestroyNode)> selector(
+      makeVarcharValue("min", 3), nodesDestroyNode);
+  ASSERT_NE(selector.get(), nullptr);
+  SNode* args[] = {(SNode*)&primary, selector.get(), (SNode*)&pred,
+                   (SNode*)&extra, selector.get(), (SNode*)&pred, (SNode*)&ts};
+  SFunctionNode function = {};
+  function.funcType = FUNCTION_TYPE_SAMPLE_M4;
+  ASSERT_EQ(0, nodesMakeList(&function.pParameterList));
+  std::unique_ptr<SNodeList, decltype(&nodesClearList)> listGuard(
+      function.pParameterList, nodesClearList);
+  for (auto* arg : args) ASSERT_EQ(0, nodesListAppend(listGuard.get(), arg));
+  SFuncExecEnv env = {};
+  ASSERT_TRUE(getSampleM4FuncEnv(&function, &env));
+  SFunctParam params[7] = {};
+  params[1].type = FUNC_PARAM_TYPE_VALUE;
+  params[1].param.nType = TSDB_DATA_TYPE_VARCHAR;
+  params[1].param.pz = ((SValueNode*)selector.get())->datum.p;
+  params[4] = params[1];
+  tExprNode expr = {};
+  expr.nodeType = QUERY_NODE_FUNCTION;
+  expr._function.pFunctNode = &function;
+  SExprInfo expression = {};
+  expression.pExpr = &expr;
+  int32_t value = 1;
+  TSKEY timestamp = 1;
+  char text[12] = {};
+  varDataSetLen(text, sizeof(text) - VARSTR_HEADER_SIZE);
+  int32_t offset = 0;
+  auto first = createColumnInfoData(TSDB_DATA_TYPE_INT, sizeof(value), 2);
+  auto second = createColumnInfoData(extra.node.resType.type, sizeof(text), 3);
+  auto time = createColumnInfoData(ts.node.resType.type, sizeof(timestamp), 1);
+  first.pData = (char*)&value;
+  second.pData = text;
+  second.varmeta.offset = &offset;
+  time.pData = (char*)&timestamp;
+  SColumnInfoData* inputs[] = {&first, nullptr, nullptr,
+                               &second, nullptr, nullptr, &time};
+  for (bool virtualSource : {false, true}) {
+    extra.isVirtualTable = virtualSource;
+    SqlFunctionCtx ctx = {};
+    ctx.definesResultRowCount = true;
+    ctx.param = params;
+    ctx.numOfParams = 7;
+    ctx.resDataInfo.type = primary.node.resType.type;
+    ctx.resDataInfo.bytes = primary.node.resType.bytes;
+    ctx.resDataInfo.interBufSize = env.calcMemSize;
+    ctx.input.pData = inputs;
+    ctx.input.numOfInputCols = 7;
+    ctx.input.numOfRows = 1;
+    ctx.input.totalRows = 1;
+    size_t bytes = sizeof(SResultRowEntryInfo) + env.calcMemSize;
+    std::vector<uint64_t> state((bytes + 7) / 8);
+    ctx.resultInfo = (SResultRowEntryInfo*)state.data();
+    EXPECT_EQ(sampleM4FunctionSetup(&ctx, ctx.resultInfo),
+              TSDB_CODE_FUNC_FUNTION_PARA_VALUE);
+    EXPECT_FALSE(ctx.resultInfo->initialized);
+    ctx.pExpr = &expression;
+    ASSERT_EQ(sampleM4FunctionSetup(&ctx, ctx.resultInfo), TSDB_CODE_SUCCESS);
+    inputs[3] = nullptr;
+    EXPECT_EQ(sampleM4Function(&ctx), TSDB_CODE_QRY_INVALID_INPUT);
+    inputs[3] = &second;
+    EXPECT_EQ(sampleM4Function(&ctx), virtualSource
+                  ? TSDB_CODE_QRY_NOT_ENOUGH_BUFFER
+                  : TSDB_CODE_TDB_INVALID_TABLE_SCHEMA_VER);
+    taosMemoryFree(ctx.sampleRuntime);
+  }
+}
+
+TEST(FunctionMgtTest, selectedSampleReusesBlockWinnerTupleAcrossWindows) {
+  SFunctionNode* func = createFunctionNode("sample_m4", nullptr, 0);
+  ASSERT_NE(nullptr, func);
+  std::unique_ptr<SNode, decltype(&nodesDestroyNode)> plan((SNode*)func,
+                                                          nodesDestroyNode);
+  func->funcType = FUNCTION_TYPE_SAMPLE_M4;
+  auto** args = &func->pParameterList;
+  ASSERT_EQ(0, nodesListMakeAppend(args, (SNode*)makeColumnNode(
+                                             TSDB_DATA_TYPE_INT, 4)));
+  SNode* selector = makeVarcharValue("last", 4);
+  ASSERT_NE(nullptr, selector);
+  ASSERT_EQ(0, nodesListMakeAppend(args, selector));
+  auto* pred = makeColumnNode(TSDB_DATA_TYPE_BOOL, 1);
+  ASSERT_EQ(0, nodesListMakeAppend(args, (SNode*)pred));
+  ASSERT_EQ(0, nodesListMakeAppend(args, (SNode*)makeColumnNode(
+                                             TSDB_DATA_TYPE_TIMESTAMP, 8)));
+  SFuncExecEnv env = {};
+  ASSERT_TRUE(getSampleM4FuncEnv(func, &env));
+
+  SFunctParam params[4] = {};
+  params[1].type = FUNC_PARAM_TYPE_VALUE;
+  params[1].param.nType = TSDB_DATA_TYPE_VARCHAR;
+  params[1].param.pz = ((SValueNode*)selector)->datum.p;
+  tExprNode expr = {};
+  expr.nodeType = QUERY_NODE_FUNCTION;
+  expr._function.pFunctNode = func;
+  SExprInfo expression = {};
+  expression.pExpr = &expr;
+
+  SColumn projected = {};
+  SFunctParam param = {};
+  param.pCol = &projected;
+  SExprInfo projection = {};
+  projection.base.pParam = &param;
+  projection.base.resSchema.bytes = sizeof(int32_t);
+  projection.base.resSchema.slotId = 1;
+  SqlFunctionCtx subsidiary = {};
+  subsidiary.pExpr = &projection;
+  subsidiary.functionId = fmGetFuncId("_select_value");
+  ASSERT_GE(subsidiary.functionId, 0);
+  SqlFunctionCtx* subsidiaries[] = {&subsidiary};
+
+  SqlFunctionCtx ctx = {};
+  ctx.definesResultRowCount = true;
+  ctx.param = params;
+  ctx.numOfParams = LIST_LENGTH(*args);
+  ctx.pExpr = &expression;
+  ctx.resDataInfo.type = TSDB_DATA_TYPE_INT;
+  ctx.resDataInfo.bytes = sizeof(int32_t);
+  ctx.resDataInfo.interBufSize = env.calcMemSize;
+  std::vector<uint64_t> state((sizeof(SResultRowEntryInfo) +
+                               env.calcMemSize + 7) / 8);
+  ctx.resultInfo = (SResultRowEntryInfo*)state.data();
+  ctx.subsidiaries.num = 1;
+  ctx.subsidiaries.pCtx = subsidiaries;
+  char tuple[sizeof(bool) + sizeof(int32_t)] = {};
+  ctx.subsidiaries.buf = tuple;
+  ctx.subsidiaries.rowLen = sizeof(tuple);
+  ASSERT_EQ(0, createDiskbasedBuf(&ctx.saveHandle.pBuf, 4096, 8192,
+                                  "sample-windows", tsTempDir));
+  std::unique_ptr<SDiskbasedBuf, decltype(&destroyDiskbasedBuf)> buf(
+      ctx.saveHandle.pBuf, destroyDiskbasedBuf);
+  ctx.saveHandle.currentPage = -1;
+  ASSERT_EQ(0, sampleM4FunctionSetup(&ctx, ctx.resultInfo));
+  auto freeRuntime = [](void* ptr) { taosMemoryFree(ptr); };
+  std::unique_ptr<void, decltype(freeRuntime)> runtime(ctx.sampleRuntime,
+                                                       freeRuntime);
+
+  SSDataBlock* raw = nullptr;
+  ASSERT_EQ(0, createDataBlock(&raw));
+  ScopedDataBlock source(raw, blockDataDestroy);
+  ASSERT_EQ(0, createDataBlock(&raw));
+  ScopedDataBlock output(raw, blockDataDestroy);
+  auto integer = createColumnInfoData(TSDB_DATA_TYPE_INT, sizeof(int32_t), 1);
+  ASSERT_EQ(0, blockDataAppendColInfo(source.get(), &integer));
+  ASSERT_EQ(0, blockDataAppendColInfo(output.get(), &integer));
+  ASSERT_EQ(0, blockDataAppendColInfo(output.get(), &integer));
+  ASSERT_EQ(0, blockDataEnsureCapacity(source.get(), 3));
+  ASSERT_EQ(0, blockDataEnsureCapacity(output.get(), 1));
+  auto* tags = (SColumnInfoData*)taosArrayGet(source->pDataBlock, 0);
+  auto* result = (SColumnInfoData*)taosArrayGet(output->pDataBlock, 0);
+  auto* tag = (SColumnInfoData*)taosArrayGet(output->pDataBlock, 1);
+  int32_t values[] = {3, 4, 5};
+  TSKEY times[] = {10, 11, 12};
+  auto timestamps = createColumnInfoData(TSDB_DATA_TYPE_TIMESTAMP, 8, 2);
+  integer.pData = (char*)values;
+  timestamps.pData = (char*)times;
+  bool flags[3] = {};
+  auto predicate = createColumnInfoData(TSDB_DATA_TYPE_BOOL, 1, 3);
+  predicate.pData = (char*)flags;
+  SColumnInfoData* inputs[] = {&integer, nullptr, &predicate, &timestamps};
+  ctx.input.pData = inputs;
+  ctx.input.numOfInputCols = ctx.numOfParams;
+  ctx.input.numOfRows = 3;
+  ctx.input.totalRows = 3;
+  ctx.pSrcBlock = source.get();
+  source->info.rows = 3;
+
+  int32_t otherLabel = 99;
+  STuplePos other = {};
+  ASSERT_EQ(0, colDataSetVal(tags, 0, (char*)&otherLabel, false));
+  ASSERT_EQ(0, saveTupleData(&ctx, 0, source.get(), &other));
+
+  for (int32_t window = 0; window < 2; ++window) {
+    if (window) {
+      sampleReuseWindowTuples(ctx.resultInfo);
+      ctx.resultInfo->initialized = false;
+      ASSERT_EQ(0, sampleM4FunctionSetup(&ctx, ctx.resultInfo));
+    }
+    for (int32_t i = 0; i < 3; ++i) {
+      times[i] -= window * 5;
+      values[i] += window * 4;
+      int32_t label = values[i] * 10;
+      ASSERT_EQ(0, colDataSetVal(tags, i, (char*)&label, false));
+    }
+    auto reads = getDBufStatis(buf.get()).getPages;
+    ASSERT_EQ(0, sampleM4Function(&ctx));
+    EXPECT_EQ(reads + 1, getDBufStatis(buf.get()).getPages);
+    auto* page = (SFilePage*)getBufPage(buf.get(), ctx.saveHandle.currentPage);
+    ASSERT_NE(nullptr, page);
+    EXPECT_EQ(sizeof(SFilePage) + 2 * sizeof(tuple), (size_t)page->num);
+    releaseBufPage(buf.get(), page);
+    char* saved = nullptr;
+    ASSERT_EQ(0, loadTupleData(&ctx, &other, &saved));
+    ASSERT_NE(nullptr, saved);
+    EXPECT_EQ(0, memcmp(saved + sizeof(bool), &otherLabel, sizeof(otherLabel)));
+    ASSERT_EQ(1u, ctx.resultInfo->numOfRes);
+    ASSERT_EQ(0, sampleM4Finalize(&ctx, output.get()));
+    EXPECT_EQ(values[2], *(int32_t*)colDataGetData(result, 0));
+    EXPECT_EQ(values[2] * 10, *(int32_t*)colDataGetData(tag, 0));
+  }
 }
 
 TEST(FunctionMgtTest, partialFinalizeEmitsNullBeforeWideStateValidation) {

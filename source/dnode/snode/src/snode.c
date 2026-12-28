@@ -99,6 +99,12 @@ void sndClose(SSnode* node) {
 static int32_t finishTriggerCalc(SSTriggerCalcRequest* req, void* taskAddr, const SRpcHandleInfo* info, int32_t code) {
   void*   pCont = NULL;
   int32_t contLen = 0;
+  // A new Runner has already decoded and may have executed a request carrying
+  // the optional definition. Do not let the Trigger mistake an execution-time
+  // INVALID_MSG for an old peer's pre-task unknown-frame rejection.
+  if (req != NULL && req->countWindowSize > 0 && code == TSDB_CODE_INVALID_MSG) {
+    code = TSDB_CODE_INTERNAL_ERROR;
+  }
   if (req != NULL) {
     if (code == TSDB_CODE_STREAM_VTABLE_NEED_REDEPLOY && req->pVtableRetryRsp != NULL &&
         req->vtableRetryRspLen > 0) {
@@ -215,8 +221,10 @@ static int32_t handleTriggerCalcReq(SSnode* node, void* worker, SRpcMsg* msg) {
       calc = taosMemoryCalloc(1, sizeof(*calc));
       if (!calc)
         code = terrno;
-      else
+      else {
         ++node->activeResultWriters;
+        req.timeAlignStartMonoUs = streamTaskGetMonotonicUs();
+      }
     }
     (void)taosThreadMutexUnlock(&node->resultLock);
     TAOS_CHECK_EXIT(code);
@@ -247,6 +255,76 @@ static int32_t handleSyncDeleteCheckPointReq(SSnode* pSnode, SRpcMsg* pRpcMsg) {
   return 0;
 }
 
+static int32_t sndProbeReload(SRpcMsg* msg) {
+  SStreamReloadProbe probe = {0};
+  SRpcMsg rsp = {.msgType = TDMT_STREAM_RELOAD_PROBE_RSP, .info = msg->info};
+  if (!msg->pCont || msg->contLen <= (int32_t)sizeof(SMsgHead)) {
+    rsp.code = TSDB_CODE_INVALID_MSG;
+  } else {
+    rsp.code = tDeserializeStreamReloadProbe((const SMsgHead*)msg->pCont + 1, msg->contLen - sizeof(SMsgHead), &probe);
+  }
+  int32_t version = 0;
+  int32_t wait = STREAM_RELOAD_WAIT_UNKNOWN;
+  int32_t taskError = 0;
+  if (!rsp.code) {
+    const char *body = (const char *)msg->pCont + sizeof(SMsgHead);
+    int32_t length = msg->contLen - sizeof(SMsgHead);
+    int32_t offset = tSerializeStreamReloadProbe(NULL, 0, &probe);
+    if (offset <= 0 || offset > length) {
+      rsp.code = TSDB_CODE_INVALID_MSG;
+    } else if (probe.mode == STREAM_RELOAD_PREPARE_TRIGGER || probe.mode == STREAM_RELOAD_VALIDATE_CHECKPOINT) {
+      SDecoder decoder = {0};
+      SStmTaskDeploy deployment = {0};
+      tDecoderInit(&decoder, (void *)(body + offset), length - offset);
+      rsp.code = tDecodeSStmTaskDeploy(&decoder, &deployment);
+      if (!rsp.code && (!tDecodeIsEnd(&decoder) || deployment.task.type != STREAM_TRIGGER_TASK ||
+                        deployment.task.streamId != probe.streamId || deployment.task.taskId != probe.taskId ||
+                        deployment.task.seriousId != probe.seriousId))
+        rsp.code = TSDB_CODE_INVALID_MSG;
+      if (!rsp.code && probe.mode == STREAM_RELOAD_VALIDATE_CHECKPOINT && probe.version <= 0)
+        rsp.code = TSDB_CODE_INVALID_MSG;
+      if (!rsp.code) {
+        version = probe.mode == STREAM_RELOAD_VALIDATE_CHECKPOINT ? probe.version : 0;
+        rsp.code = streamPrepareReloadTrigger(&deployment, &probe);
+      }
+      tFreeSStmTaskDeploy(&deployment);
+      tDecoderClear(&decoder);
+    } else if (offset != length) {
+      rsp.code = TSDB_CODE_INVALID_MSG;
+    } else {
+      rsp.code = streamProbeReloadTriggerWithStatus(&probe, &version, &wait, &taskError);
+    }
+  }
+  if (rsp.code && wait != STREAM_RELOAD_WAIT_UNKNOWN) {
+    int32_t detail[] = {htonl(wait), htonl(version), htonl(taskError)};
+    int32_t len = taskError ? sizeof(detail) : 2 * sizeof(int32_t);
+    rsp.pCont = rpcMallocCont(len);
+    if (rsp.pCont) {
+      memcpy(rsp.pCont, detail, len);
+      rsp.contLen = len;
+    }
+  } else if (!rsp.code) {
+    rsp.pCont = rpcMallocCont(sizeof(version));
+    if (!rsp.pCont) {
+      rsp.code = terrno;
+    } else {
+      rsp.contLen = sizeof(version);
+      *(int32_t*)rsp.pCont = htonl(version);
+    }
+  }
+  return rpcSendResponse(&rsp);
+}
+
+static int32_t sndReloadCheckpoint(SRpcMsg* msg) {
+  SRpcMsg rsp = {.msgType = TDMT_STREAM_RELOAD_CHECKPOINT_RSP, .info = msg->info};
+  if (!msg->pCont || msg->contLen <= (int32_t)sizeof(SMsgHead)) {
+    rsp.code = TSDB_CODE_INVALID_MSG;
+  } else {
+    rsp.code = streamProcessReloadCheckpoint((const SMsgHead*)msg->pCont + 1, msg->contLen - sizeof(SMsgHead));
+  }
+  return rpcSendResponse(&rsp);
+}
+
 static int32_t handleSyncWriteCheckPointReq(SSnode* pSnode, SRpcMsg* pRpcMsg) {
   int32_t ver = 0;
   int64_t streamId = 0;
@@ -265,21 +343,17 @@ static int32_t handleSyncWriteCheckPointReq(SSnode* pSnode, SRpcMsg* pRpcMsg) {
   validRequest = true;
 
   stDebug("[checkpoint] handleSyncWriteCheckPointReq streamId:%" PRIx64 ",ver:%d", streamId, ver);
-  code = streamReadCheckPoint(streamId, &data, &dataLen);
-  if (code != 0 || (errorIsFileNotExist(terrno) && ver == -1)) {
-    goto end;
+  void* body = POINTER_SHIFT(pRpcMsg->pCont, sizeof(SMsgHead));
+  int32_t size = pRpcMsg->contLen - sizeof(SMsgHead);
+  if (ver == -1) {
+    code = streamReadCheckPoint(streamId, &data, &dataLen);
+    if (!code && data && *(int32_t*)POINTER_SHIFT(data, INT_BYTES) < 0) code = TSDB_CODE_FILE_CORRUPTED;
+  } else if (ver < 0) {
+    code = TSDB_CODE_INVALID_MSG;
+  } else {
+    code = streamMergePeerCheckpoint(streamId, body, size, &data, &dataLen);
   }
-  if (errorIsFileNotExist(terrno) || ver > *(int32_t*)POINTER_SHIFT(data, INT_BYTES)) {
-    code = streamWriteCheckPoint(streamId, POINTER_SHIFT(pRpcMsg->pCont, sizeof(SMsgHead)), pRpcMsg->contLen - sizeof(SMsgHead));
-    if (code != 0) goto end;
-    stDebug("[checkpoint] streamId:%" PRIx64 ", checkpoint local updated, ver:%d, dataLen:%" PRId64, streamId, ver, dataLen);
-  }
-  if (errorIsFileNotExist(terrno) || ver >= *(int32_t*)POINTER_SHIFT(data, INT_BYTES)) {
-    stDebug("[checkpoint] streamId:%" PRIx64 ", checkpoint no need send back, ver:%d, dataLen:%" PRId64, streamId, ver, dataLen);
-    dataLen = 0;
-    taosMemoryFreeClear(data);
-  }
-  
+
 end:
   rsp.code = code;
   if (code != 0) {
@@ -316,32 +390,35 @@ end:
 }
 
 static int32_t handleSyncWriteCheckPointRsp(SSnode* pSnode, SRpcMsg* pRpcMsg) {
+  int64_t streamId = TRACE_GET_ROOTID(&pRpcMsg->info.traceId);
+  int64_t requestId = streamId != 0 ? TRACE_GET_MSGID(&pRpcMsg->info.traceId) : 0;
+  if (streamId != 0 && requestId == 0) return TSDB_CODE_INVALID_MSG;
   if (pRpcMsg->code != 0) {
     stError("[checkpoint] handleSyncWriteCheckPointRsp, code:%d, msgType:%d", pRpcMsg->code, pRpcMsg->msgType);
+    if (requestId != 0) return streamApplyCheckpointSyncResponse(streamId, requestId, pRpcMsg->code, NULL, 0);
     // Only the complete sentinel identifies a peer error's stream; generic RPC errors may have no body.
     if (pRpcMsg->pCont != NULL && pRpcMsg->contLen == 2 * INT_BYTES + LONG_BYTES &&
         *(int32_t*)pRpcMsg->pCont == 0 && *(int32_t*)POINTER_SHIFT(pRpcMsg->pCont, INT_BYTES) == -1) {
-      int64_t streamId = *(int64_t*)POINTER_SHIFT(pRpcMsg->pCont, 2 * INT_BYTES);
-      return streamCheckpointSyncComplete(streamId, pRpcMsg->code);
+      streamId = *(int64_t*)POINTER_SHIFT(pRpcMsg->pCont, 2 * INT_BYTES);
+      return streamApplyCheckpointSyncResponse(streamId, 0, pRpcMsg->code, NULL, 0);
     }
     return pRpcMsg->code;
   } 
   if (pRpcMsg->pCont == NULL || pRpcMsg->contLen < 2 * INT_BYTES + LONG_BYTES) {
+    if (requestId != 0) return streamApplyCheckpointSyncResponse(streamId, requestId, TSDB_CODE_FILE_CORRUPTED, NULL, 0);
     return TSDB_CODE_INVALID_MSG;
   }
   void* data = pRpcMsg->pCont;
   int32_t dataLen = pRpcMsg->contLen;
   
   int32_t ver = *(int32_t*)(POINTER_SHIFT(data, INT_BYTES));
-  int64_t streamId = *(int64_t*)(POINTER_SHIFT(data, 2 * INT_BYTES));
-  stDebug("[checkpoint] handleSyncWriteCheckPointRsp, ver:%d, streamId:%"PRIx64",dataLen:%d", 
-    ver, streamId, dataLen);
-
-  int32_t code = TSDB_CODE_SUCCESS;
-  if (ver != -1){
-    code = streamWriteCheckPoint(streamId, data, dataLen);
+  int64_t bodyStreamId = *(int64_t*)(POINTER_SHIFT(data, 2 * INT_BYTES));
+  if (requestId != 0 && bodyStreamId != streamId) {
+    return streamApplyCheckpointSyncResponse(streamId, requestId, TSDB_CODE_FILE_CORRUPTED, NULL, 0);
   }
-  return streamCheckpointSyncComplete(streamId, code);
+  stDebug("[checkpoint] handleSyncWriteCheckPointRsp, ver:%d, streamId:%" PRIx64 ",dataLen:%d",
+          ver, bodyStreamId, dataLen);
+  return streamApplyCheckpointSyncResponse(bodyStreamId, requestId, TSDB_CODE_SUCCESS, ver == -1 ? NULL : data, dataLen);
 }
 
 static int32_t handleBackupSnodeReq(SSnode *pSnode, SRpcMsg *pRpcMsg) {
@@ -1102,6 +1179,12 @@ int32_t sndProcessStreamMsg(SSnode *pSnode, void *pWorkerCb, SRpcMsg *pMsg) {
       break;
     case TDMT_STREAM_DELETE_CHECKPOINT:
       TAOS_CHECK_EXIT(handleSyncDeleteCheckPointReq(pSnode, pMsg));
+      break;
+    case TDMT_STREAM_RELOAD_CHECKPOINT:
+      TAOS_CHECK_EXIT(sndReloadCheckpoint(pMsg));
+      break;
+    case TDMT_STREAM_RELOAD_PROBE:
+      TAOS_CHECK_EXIT(sndProbeReload(pMsg));
       break;
     case TDMT_STREAM_SYNC_CHECKPOINT:
       TAOS_CHECK_EXIT(handleSyncWriteCheckPointReq(pSnode, pMsg));

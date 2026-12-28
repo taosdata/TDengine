@@ -20,12 +20,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"reflect"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -33,6 +37,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"github.com/taosdata/taoskeeper/db"
 	"github.com/taosdata/taoskeeper/infrastructure/config"
 	"github.com/taosdata/taoskeeper/testutil"
@@ -48,11 +53,7 @@ func TestAudit(t *testing.T) {
 		Enable: true,
 	}
 
-	dbname := config.Conf.Audit.Database.Name
-	defer func() {
-		config.Conf.Audit.Database.Name = dbname
-	}()
-	config.Conf.Audit.Database.Name = "keeper_test_audit"
+	cfg.Audit.Database.Name = "keeper_test_audit"
 
 	audit := NewAudit(cfg)
 	audit.Init(router)
@@ -214,7 +215,7 @@ func TestNewAudit(t *testing.T) {
 	}
 
 	audit := NewAudit(&cfg)
-	assert.Equal(t, "audit", audit.db)
+	assert.Equal(t, "audit", audit.defaultDB)
 }
 
 func Test_handleDetails(t *testing.T) {
@@ -353,11 +354,11 @@ func TestAudit_handleBatchFunc_NoConnection_Returns500(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	r := gin.New()
 
-	a := &Audit{conn: nil}
+	a := &Audit{}
 	r.POST("/audit-batch", a.handleBatchFunc())
 
-	patch := gomonkey.ApplyPrivateMethod(reflect.TypeOf(a), "prepareConnectionAndTable", func(_ *Audit, c *gin.Context) bool {
-		return true
+	patch := gomonkey.ApplyPrivateMethod(reflect.TypeOf(a), "prepareConnectionAndTable", func(_ *Audit, c *gin.Context) (*db.Connector, bool) {
+		return nil, true
 	})
 	defer patch.Reset()
 
@@ -380,11 +381,11 @@ func TestAudit_handleBatchFunc_GetRawDataError_Returns400(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	r := gin.New()
 
-	a := &Audit{conn: &db.Connector{}}
+	a := &Audit{}
 	r.POST("/audit-batch", a.handleBatchFunc())
 
-	patch := gomonkey.ApplyPrivateMethod(reflect.TypeOf(a), "prepareConnectionAndTable", func(_ *Audit, c *gin.Context) bool {
-		return true
+	patch := gomonkey.ApplyPrivateMethod(reflect.TypeOf(a), "prepareConnectionAndTable", func(_ *Audit, c *gin.Context) (*db.Connector, bool) {
+		return &db.Connector{}, true
 	})
 	defer patch.Reset()
 
@@ -417,11 +418,11 @@ func TestAudit_handleBatchFunc_TraceLogsWhenEnabled(t *testing.T) {
 	logger.Logger.SetLevel(logrus.TraceLevel)
 	defer logger.Logger.SetLevel(old)
 
-	a := &Audit{conn: &db.Connector{}}
+	a := &Audit{}
 	r.POST("/audit-batch", a.handleBatchFunc())
 
-	patch := gomonkey.ApplyPrivateMethod(reflect.TypeOf(a), "prepareConnectionAndTable", func(_ *Audit, c *gin.Context) bool {
-		return true
+	patch := gomonkey.ApplyPrivateMethod(reflect.TypeOf(a), "prepareConnectionAndTable", func(_ *Audit, c *gin.Context) (*db.Connector, bool) {
+		return &db.Connector{}, true
 	})
 	defer patch.Reset()
 
@@ -441,11 +442,11 @@ func TestAudit_handleBatchFunc_ParseError_Returns400(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	r := gin.New()
 
-	a := &Audit{conn: &db.Connector{}}
+	a := &Audit{}
 	r.POST("/audit-batch", a.handleBatchFunc())
 
-	patch := gomonkey.ApplyPrivateMethod(reflect.TypeOf(a), "prepareConnectionAndTable", func(_ *Audit, c *gin.Context) bool {
-		return true
+	patch := gomonkey.ApplyPrivateMethod(reflect.TypeOf(a), "prepareConnectionAndTable", func(_ *Audit, c *gin.Context) (*db.Connector, bool) {
+		return &db.Connector{}, true
 	})
 	defer patch.Reset()
 
@@ -475,11 +476,11 @@ func TestAudit_handleBatchFunc_TraceNoRecords_LogsAndReturnsOK(t *testing.T) {
 	logger.Logger.SetLevel(logrus.TraceLevel)
 	defer logger.Logger.SetLevel(old)
 
-	a := &Audit{conn: &db.Connector{}}
+	a := &Audit{}
 	r.POST("/audit-batch", a.handleBatchFunc())
 
-	patch := gomonkey.ApplyPrivateMethod(reflect.TypeOf(a), "prepareConnectionAndTable", func(_ *Audit, c *gin.Context) bool {
-		return true
+	patch := gomonkey.ApplyPrivateMethod(reflect.TypeOf(a), "prepareConnectionAndTable", func(_ *Audit, c *gin.Context) (*db.Connector, bool) {
+		return &db.Connector{}, true
 	})
 	defer patch.Reset()
 
@@ -499,11 +500,11 @@ func TestAudit_handleFunc_NoConnection_Returns500(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	r := gin.New()
 
-	a := &Audit{conn: nil}
+	a := &Audit{}
 	r.POST("/audit", a.handleFunc())
 
-	patch := gomonkey.ApplyPrivateMethod(reflect.TypeOf(a), "prepareConnectionAndTable", func(_ *Audit, c *gin.Context) bool {
-		return true
+	patch := gomonkey.ApplyPrivateMethod(reflect.TypeOf(a), "prepareConnectionAndTable", func(_ *Audit, c *gin.Context) (*db.Connector, bool) {
+		return nil, true
 	})
 	defer patch.Reset()
 
@@ -530,11 +531,11 @@ func TestAudit_handleFunc_GetRawDataError_Returns400(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	r := gin.New()
 
-	a := &Audit{conn: &db.Connector{}}
+	a := &Audit{}
 	r.POST("/audit", a.handleFunc())
 
-	patch := gomonkey.ApplyPrivateMethod(reflect.TypeOf(a), "prepareConnectionAndTable", func(_ *Audit, c *gin.Context) bool {
-		return true
+	patch := gomonkey.ApplyPrivateMethod(reflect.TypeOf(a), "prepareConnectionAndTable", func(_ *Audit, c *gin.Context) (*db.Connector, bool) {
+		return &db.Connector{}, true
 	})
 	defer patch.Reset()
 
@@ -566,11 +567,11 @@ func TestAudit_handleFunc_TraceLogsWhenEnabled(t *testing.T) {
 	logger.Logger.SetLevel(logrus.TraceLevel)
 	defer logger.Logger.SetLevel(old)
 
-	a := &Audit{conn: &db.Connector{}}
+	a := &Audit{}
 	r.POST("/audit", a.handleFunc())
 
-	patch := gomonkey.ApplyPrivateMethod(reflect.TypeOf(a), "prepareConnectionAndTable", func(_ *Audit, c *gin.Context) bool {
-		return true
+	patch := gomonkey.ApplyPrivateMethod(reflect.TypeOf(a), "prepareConnectionAndTable", func(_ *Audit, c *gin.Context) (*db.Connector, bool) {
+		return &db.Connector{}, true
 	})
 	defer patch.Reset()
 
@@ -590,11 +591,11 @@ func TestAudit_handleFunc_ParseOldAuditError_ReturnsBadRequest(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	r := gin.New()
 
-	a := &Audit{conn: &db.Connector{}}
+	a := &Audit{}
 	r.POST("/audit", a.handleFunc())
 
-	patch := gomonkey.ApplyPrivateMethod(reflect.TypeOf(a), "prepareConnectionAndTable", func(_ *Audit, c *gin.Context) bool {
-		return true
+	patch := gomonkey.ApplyPrivateMethod(reflect.TypeOf(a), "prepareConnectionAndTable", func(_ *Audit, c *gin.Context) (*db.Connector, bool) {
+		return &db.Connector{}, true
 	})
 	defer patch.Reset()
 
@@ -631,11 +632,11 @@ func TestAudit_handleFunc_ParseStringTimestamp_Error_ReturnsBadRequest(t *testin
 	gin.SetMode(gin.TestMode)
 	r := gin.New()
 
-	a := &Audit{conn: &db.Connector{}}
+	a := &Audit{}
 	r.POST("/audit", a.handleFunc())
 
-	patch := gomonkey.ApplyPrivateMethod(reflect.TypeOf(a), "prepareConnectionAndTable", func(_ *Audit, c *gin.Context) bool {
-		return true
+	patch := gomonkey.ApplyPrivateMethod(reflect.TypeOf(a), "prepareConnectionAndTable", func(_ *Audit, c *gin.Context) (*db.Connector, bool) {
+		return &db.Connector{}, true
 	})
 	defer patch.Reset()
 
@@ -685,11 +686,9 @@ func TestAudit_createSTables(t *testing.T) {
 	assert.NoError(t, err)
 	defer conn2.Close()
 
-	audit := &Audit{
-		conn: conn2,
-	}
+	audit := &Audit{}
 
-	err = audit.createSTable()
+	err = audit.createSTable(context.Background(), conn2)
 	assert.NoError(t, err)
 
 	_, err = conn2.Query(context.Background(), "drop table operations", util.GetQidOwn(cfg.InstanceID))
@@ -709,7 +708,7 @@ func TestAudit_createSTables(t *testing.T) {
 	_, err = conn2.Query(context.Background(), sql, util.GetQidOwn(cfg.InstanceID))
 	assert.NoError(t, err)
 
-	err = audit.createSTable()
+	err = audit.createSTable(context.Background(), conn2)
 	assert.NoError(t, err)
 
 	_, err = conn2.Query(context.Background(), "drop database if exists test_1766474758", util.GetQidOwn(cfg.InstanceID))
@@ -801,11 +800,7 @@ func TestAuditInfo_AffectedRowsAndDurationVariants(t *testing.T) {
 		},
 	}
 
-	dbname := config.Conf.Audit.Database.Name
-	defer func() {
-		config.Conf.Audit.Database.Name = dbname
-	}()
-	config.Conf.Audit.Database.Name = "test_1766482953"
+	cfg.Audit.Database.Name = "test_1766482953"
 
 	gin.SetMode(gin.TestMode)
 	router := gin.New()
@@ -906,11 +901,7 @@ func TestAuditV2DefaultDB(t *testing.T) {
 		},
 	}
 
-	dbname := config.Conf.Audit.Database.Name
-	defer func() {
-		config.Conf.Audit.Database.Name = dbname
-	}()
-	config.Conf.Audit.Database.Name = "test_1766564902"
+	cfg.Audit.Database.Name = "test_1766564902"
 
 	gin.SetMode(gin.TestMode)
 	router := gin.New()
@@ -952,11 +943,7 @@ func TestAuditDefaultDB(t *testing.T) {
 		},
 	}
 
-	dbname := config.Conf.Audit.Database.Name
-	defer func() {
-		config.Conf.Audit.Database.Name = dbname
-	}()
-	config.Conf.Audit.Database.Name = "test_1766566175"
+	cfg.Audit.Database.Name = "test_1766566175"
 
 	gin.SetMode(gin.TestMode)
 	router := gin.New()
@@ -998,11 +985,7 @@ func TestAuditBatchDefaultDB(t *testing.T) {
 		},
 	}
 
-	dbname := config.Conf.Audit.Database.Name
-	defer func() {
-		config.Conf.Audit.Database.Name = dbname
-	}()
-	config.Conf.Audit.Database.Name = "test_1766566446"
+	cfg.Audit.Database.Name = "test_1766566446"
 
 	gin.SetMode(gin.TestMode)
 	router := gin.New()
@@ -1267,7 +1250,7 @@ func TestAudit_createDBSql(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			audit := &Audit{
-				db:        tt.db,
+				defaultDB: tt.db,
 				dbOptions: tt.dbOptions,
 			}
 			sql := audit.createDBSql()
@@ -1581,11 +1564,7 @@ func TestAuditV2SwitchDBAndToken(t *testing.T) {
 	cfg := config.GetCfg()
 	cfg.Audit.Database.Name = "test_1767001978"
 
-	dbname := config.Conf.Audit.Database.Name
-	defer func() {
-		config.Conf.Audit.Database.Name = dbname
-	}()
-	config.Conf.Audit.Database.Name = "test_1767001978"
+	cfg.Audit.Database.Name = "test_1767001978"
 
 	audit := NewAudit(cfg)
 	audit.Init(router)
@@ -1778,33 +1757,247 @@ func TestValidAuditDBName(t *testing.T) {
 // running TDengine.
 func TestPrepareConnectionAndTable_FailedSwitchDoesNotReuseOldConnection(t *testing.T) {
 	audit := &Audit{username: "root", password: "taosdata", host: "127.0.0.1", port: 6041}
-
-	// stand in for a connection an earlier request had established
 	seed, err := db.NewConnector("root", "taosdata", "127.0.0.1", 6041, false)
-	assert.NoError(t, err)
-	audit.conn = seed
-	audit.db = "audit"
-	audit.inited = true
+	if !assert.NoError(t, err) {
+		return
+	}
+	defer seed.Close()
+	audit.conn, audit.connDB = seed, "audit"
 
-	// the query has to be encoded: a raw '&' would split into two parameters
-	// before the handler ever sees it, so a token carrying one arrives as %26 —
-	// which is exactly how a peer delivers it.
-	call := func(dbParam, token string) bool {
+	for range 2 {
 		w := httptest.NewRecorder()
 		c, _ := gin.CreateTestContext(w)
 		c.Request = httptest.NewRequest(http.MethodPost, "/audit", nil)
-		c.Request.URL.RawQuery = url.Values{"db": {dbParam}, "token": {token}}.Encode()
-		return audit.prepareConnectionAndTable(c, logrus.NewEntry(logrus.New()))
+		c.Request.URL.RawQuery = url.Values{"db": {"audit2"}, "token": {"bad&token"}}.Encode()
+		conn, ok := audit.prepareConnectionAndTable(c, logrus.NewEntry(logrus.New()))
+		assert.False(t, ok)
+		assert.Nil(t, conn)
+		assert.NotContains(t, w.Body.String(), "bad&token")
+	}
+	assert.Same(t, seed, audit.conn)
+}
+
+func TestAuditBearerCredentialSelectionAndSwitch(t *testing.T) {
+	type request struct{ path, auth, sql string }
+	requests := make(chan request, 32)
+	adapter := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		auth := r.Header.Get("Authorization")
+		requests <- request{r.URL.Path, auth, string(body)}
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case auth == "Bearer expired-test-token":
+			fmt.Fprint(w, `{"code":845,"desc":"expired-test-token rejected"}`)
+		case string(body) == "desc operations":
+			fmt.Fprint(w, `{"code":0,"column_meta":[["Field","VARCHAR",64]],"data":[["affected_rows"],["duration"]],"rows":2}`)
+		default:
+			fmt.Fprint(w, `{"code":0,"column_meta":[["affected_rows","INT",4]],"data":[[1]],"rows":1}`)
+		}
+	}))
+	defer adapter.Close()
+
+	host, port, err := net.SplitHostPort(adapter.Listener.Addr().String())
+	require.NoError(t, err)
+	portNum, err := strconv.Atoi(port)
+	require.NoError(t, err)
+	cfg := config.GetCfg()
+	cfg.TDengine.Host, cfg.TDengine.Port = host, portNum
+	cfg.TDengine.Token = "global-test-token"
+	audit := NewAudit(cfg)
+	logger := logrus.NewEntry(logrus.New())
+	prepare := func(dbName, token string) (*db.Connector, *httptest.ResponseRecorder, bool) {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		query := url.Values{"db": {dbName}, "token": {token}}
+		c.Request = httptest.NewRequest(http.MethodPost, "/audit?"+query.Encode(), nil)
+		conn, ok := audit.prepareConnectionAndTable(c, logger)
+		return conn, w, ok
 	}
 
-	assert.False(t, call("audit2", "bad&token"), "a token that cannot build a DSN must fail")
-	assert.False(t, call("audit2", "bad&token"), "the retry must fail too, not be served by the old connection")
-	assert.False(t, audit.inited, "the cache must not claim to be initialised")
-	assert.Equal(t, "audit2", audit.db, "the cache must record the key it failed to build for")
+	first, _, ok := prepare("", "request-test-token")
+	require.True(t, ok)
+	defer first.Close()
+	ddl := <-requests
+	require.Contains(t, ddl.sql, "create database if not exists "+audit.defaultDB)
+	require.Equal(t, "Bearer global-test-token", ddl.auth)
+	for range 2 {
+		call := <-requests
+		require.Equal(t, "/rest/sql/"+audit.defaultDB, call.path)
+		require.Equal(t, "Bearer request-test-token", call.auth)
+	}
 
-	// The previous connector is deliberately left open rather than closed or
-	// nil'd: a concurrent request may already have read it into a local, and
-	// the handlers do not hold a.mu while they write. inited==false is what
-	// stops it being handed out — every request rebuilds for its own key.
-	assert.NotNil(t, audit.conn)
+	second, _, ok := prepare("other_audit_db", "")
+	require.True(t, ok)
+	defer second.Close()
+	for range 2 {
+		call := <-requests
+		require.Equal(t, "/rest/sql/other_audit_db", call.path)
+		require.Equal(t, "Bearer global-test-token", call.auth)
+	}
+
+	_, err = first.Exec(context.Background(), "insert first", 1)
+	require.NoError(t, err)
+	require.Equal(t, request{"/rest/sql/" + audit.defaultDB, "Bearer request-test-token", "insert first"}, <-requests)
+
+	for range 2 {
+		conn, response, ok := prepare("other_audit_db", "expired-test-token")
+		require.False(t, ok)
+		require.Nil(t, conn)
+		require.Equal(t, http.StatusInternalServerError, response.Code)
+		require.NotContains(t, response.Body.String(), "expired-test-token")
+		require.Equal(t, "Bearer expired-test-token", (<-requests).auth)
+	}
+	conn, _, ok := prepare("other_audit_db", "global-test-token")
+	require.True(t, ok)
+	require.Same(t, second, conn)
+	require.Empty(t, requests)
+}
+
+func TestAuditReturnsWhileAnotherConnectionInitializes(t *testing.T) {
+	insertStarted := make(chan struct{})
+	finishInsert := make(chan struct{})
+	initStarted := make(chan struct{})
+	finishInit := make(chan struct{})
+	var firstInsert sync.Once
+	adapter := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		sql := string(body)
+		if r.Header.Get("Authorization") == "Bearer second-token" && strings.HasPrefix(sql, "create stable") {
+			close(initStarted)
+			<-finishInit
+		}
+		if strings.HasPrefix(sql, "insert into") {
+			assert.Equal(t, "Bearer first-token", r.Header.Get("Authorization"))
+			firstInsert.Do(func() { close(insertStarted) })
+			<-finishInsert
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if sql == "desc operations" {
+			fmt.Fprint(w, `{"code":0,"column_meta":[["Field","VARCHAR",64]],"data":[["affected_rows"],["duration"]],"rows":2}`)
+			return
+		}
+		fmt.Fprint(w, `{"code":0,"column_meta":[["affected_rows","INT",4]],"data":[[1]],"rows":1}`)
+	}))
+	defer adapter.Close()
+
+	host, port, err := net.SplitHostPort(adapter.Listener.Addr().String())
+	require.NoError(t, err)
+	portNumber, err := strconv.Atoi(port)
+	require.NoError(t, err)
+	cfg := config.GetCfg()
+	cfg.TDengine.Host, cfg.TDengine.Port = host, portNumber
+	router := gin.New()
+	NewAudit(cfg).Init(router)
+	wait := func(ch <-chan struct{}, event string) {
+		t.Helper()
+		select {
+		case <-ch:
+		case <-time.After(3 * time.Second):
+			t.Fatalf("timed out waiting for %s", event)
+		}
+	}
+	firstDone := make(chan struct{})
+	firstResponse := httptest.NewRecorder()
+	go func() {
+		defer close(firstDone)
+		router.ServeHTTP(firstResponse, httptest.NewRequest(http.MethodPost, "/audit_v2?db=audit&token=first-token",
+			strings.NewReader(`{"timestamp":"1699839716442000000","cluster_id":"first"}`)))
+	}()
+	defer func() { <-firstDone }()
+	allowInsert := sync.OnceFunc(func() { close(finishInsert) })
+	defer allowInsert()
+	wait(insertStarted, "first request to start INSERT")
+
+	secondDone := make(chan struct{})
+	secondResponse := httptest.NewRecorder()
+	go func() {
+		defer close(secondDone)
+		router.ServeHTTP(secondResponse, httptest.NewRequest(http.MethodPost, "/audit-batch?db=audit&token=second-token",
+			strings.NewReader(`{"records":[]}`)))
+	}()
+	defer func() {
+		close(finishInit)
+		allowInsert()
+		<-secondDone
+		assert.Equal(t, http.StatusOK, secondResponse.Code)
+	}()
+	wait(initStarted, "second request to start initialization")
+	allowInsert()
+	wait(firstDone, "first request to return with initialization paused")
+	require.Equal(t, http.StatusOK, firstResponse.Code)
+
+	cachedDone := make(chan struct{})
+	cachedResponse := httptest.NewRecorder()
+	// The body has already arrived. Cancel the request before the handler
+	// reaches its INSERT to verify that audit persistence is independent.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	go func() {
+		defer close(cachedDone)
+		req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/audit_v2?db=audit&token=first-token",
+			strings.NewReader(`{"timestamp":"1699839716442000001","cluster_id":"second"}`))
+		router.ServeHTTP(cachedResponse, req)
+	}()
+	t.Cleanup(func() { <-cachedDone })
+	wait(cachedDone, "cached request to write with initialization paused and its context canceled")
+	require.Equal(t, http.StatusOK, cachedResponse.Code)
+}
+
+func TestAuditRetriesSchemaCheckAfterAmbiguousAlter(t *testing.T) {
+	var alterCalls, descCalls int
+	var mu sync.Mutex
+	adapter := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if !assert.NoError(t, err) {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		switch {
+		case string(body) == "desc operations":
+			descCalls++
+			if alterCalls == 0 {
+				fmt.Fprint(w, `{"code":0,"column_meta":[["Field","VARCHAR",64]],"data":[["duration"]],"rows":1}`)
+			} else {
+				fmt.Fprint(w, `{"code":0,"column_meta":[["Field","VARCHAR",64]],"data":[["affected_rows"],["duration"]],"rows":2}`)
+			}
+		case strings.HasPrefix(string(body), "alter stable"):
+			alterCalls++
+			// The ALTER took effect, but Keeper did not get a successful response.
+			http.Error(w, "temporary response failure", http.StatusBadGateway)
+		default:
+			fmt.Fprint(w, `{"code":0,"column_meta":[["affected_rows","INT",4]],"data":[[1]],"rows":1}`)
+		}
+	}))
+	defer adapter.Close()
+
+	host, port, err := net.SplitHostPort(adapter.Listener.Addr().String())
+	require.NoError(t, err)
+	portNumber, err := strconv.Atoi(port)
+	require.NoError(t, err)
+	cfg := config.GetCfg()
+	cfg.TDengine.Host, cfg.TDengine.Port = host, portNumber
+	router := gin.New()
+	NewAudit(cfg).Init(router)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
+	response := httptest.NewRecorder()
+	req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/audit-batch?db=audit&token=request-token",
+		strings.NewReader(`{"records":[]}`))
+	router.ServeHTTP(response, req)
+	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+	mu.Lock()
+	defer mu.Unlock()
+	require.Equal(t, 2, descCalls)
+	require.Equal(t, 1, alterCalls)
 }

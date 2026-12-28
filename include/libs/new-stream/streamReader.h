@@ -330,6 +330,12 @@ typedef struct SStreamTriggerReaderInfo {
   SArray*      timeAlignWidthTxns;  // local WAL transactions observed continuously since BEGIN
   int64_t      timeAlignWidthNextVer;
   SHashObj*    groupIdMap;
+  struct {
+    int64_t uid;
+    int64_t metaGeneration;
+    int64_t checkedWalVersion;
+  } excludedNotifyTables[32];
+  uint32_t     nextExcludedNotifyTable;
   SArray*      pendingGroupColRefresh;  // lazily allocated int64_t gids whose tag values changed (SET TAG)
   SMCtbCursor* groupColRefreshCursor;   // paused cursor for a chunked bulk SET TAG refresh
   int64_t      groupColRefreshVer;
@@ -482,6 +488,7 @@ typedef struct SStreamTriggerReaderCalcInfo {
   bool                   readerParamsReleased;
   bool                   readerHasPendingOutput;
   int8_t                 fetchInProgress;
+  SArray*                fetchResults;
   qTaskInfo_t pTaskInfo;
   SStreamRuntimeInfo rtInfo;
   SStreamRuntimeFuncInfo tmpRtFuncInfo;
@@ -541,6 +548,7 @@ typedef struct {
   STableKeyInfo*                       pMetaTables;
   int32_t                              numMetaTables;
   int32_t                              nextMetaTable;
+  int64_t                              nextMetaRow;
   char*                                idStr;
   SQueryTableDataCond                  cond;
   SArray*                              rawColumnAliases;

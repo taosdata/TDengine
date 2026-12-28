@@ -28,7 +28,7 @@ from pathlib import Path
 
 from windows_case_utils import (
     is_excluded_command, parse_case_line, pytest_command_args, pytest_log_name,
-    is_pytest_only_skip,
+    pytest_case_environment, is_pytest_only_skip, xnode_mock_mode,
 )
 
 logging.basicConfig(
@@ -40,20 +40,6 @@ logger = logging.getLogger(__name__)
 failed_cases = 0  # 全局变量，记录失败用例数量
 exit_flag = False  # 全局退出标志
 current_process = None  # 当前运行的子进程
-
-
-def pytest_case_environment(command):
-    """Retain task-local env assignments stripped with the POSIX wrapper."""
-    environment = {}
-    for argument in shlex.split(command):
-        if argument in ('pytest', './ci/pytest.sh', 'ci/pytest.sh'):
-            break
-        if argument == 'env':
-            continue
-        name, separator, value = argument.partition('=')
-        if separator and name.isidentifier():
-            environment[name] = value
-    return environment
 
 
 def signal_handler(signum, frame):
@@ -101,6 +87,32 @@ def load_exclusion_list(exclusion_file):
     return exclusion_list
 
 
+def _remove_xnode_mock_binary(target, source):
+    """Remove a copied Xnode mock without touching a real product binary."""
+    if target is None or source is None or not target.exists():
+        return
+    try:
+        if target.read_bytes() == source.read_bytes():
+            target.unlink()
+    except OSError as error:
+        logger.warning("Unable to remove staged Xnode mock %s: %s", target, error)
+
+
+def _stage_xnode_mock_binary(target, source):
+    """Install the test stand-in without replacing an existing product binary."""
+    if target is None or source is None or not source.is_file():
+        raise RuntimeError("Xnode mock xnoded.exe is required but was not staged")
+    try:
+        if target.exists() and target.read_bytes() != source.read_bytes():
+            raise RuntimeError(
+                f"Refusing to replace existing xnoded executable {target} with the test mock"
+            )
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source, target)
+    except OSError as error:
+        raise RuntimeError(f"Unable to stage Xnode mock {target}: {error}") from error
+
+
 def get_work_dir():
     if os.environ.get("WORK_DIR"):
         return os.path.abspath(os.environ["WORK_DIR"])
@@ -129,6 +141,7 @@ def clean_taos_process(keywords=None):
         keywords = [
             "taos",
             "taosd",
+            "xnoded",
             "taosadapter",
             "taoskeeper",
             "taos-explorer",
@@ -406,6 +419,11 @@ def process_pytest_file(
     # 创建日志目录
     log_dir = log_path / log_prefix
     log_dir.mkdir()
+    test_root = Path(__file__).resolve().parents[1]
+    mock_source_text = os.environ.get("WIN_XNODED_MOCK_BINARY", "").strip()
+    mock_source = Path(mock_source_text) if mock_source_text else None
+    debug_bin_text = os.environ.get("WIN_DEBUG_BIN_DIR", "").strip()
+    mock_target = Path(debug_bin_text) / "xnoded.exe" if debug_bin_text else None
 
     # 定义清理函数（失败时抛出异常，终止测试）
     def cleanup_environment(phase="", evidence_dir=None):
@@ -507,7 +525,12 @@ def process_pytest_file(
                     rf.write(result_str)
                 break  # 清理失败，终止整个测试
 
+            if mock_target is not None and mock_source is not None:
+                _remove_xnode_mock_binary(mock_target, mock_source)
+
             # ========== 执行用例 ==========
+            mock_mode = xnode_mock_mode(pytest_cmd, test_root)
+            mock_delay_file = None
             try:
                 if exit_flag:
                     logger.info("检测到退出标志，终止测试")
@@ -520,6 +543,20 @@ def process_pytest_file(
                     case_environment = os.environ.copy()
                     case_environment["PYTHONIOENCODING"] = "utf-8"
                     case_environment.update(case_variables)
+                    if mock_mode:
+                        _stage_xnode_mock_binary(mock_target, mock_source)
+                        mock_delay_file = os.path.join(
+                            log_dir,
+                            f"{os.path.splitext(os.path.basename(log_file))[0]}.listen-delay",
+                        )
+                        try:
+                            os.remove(mock_delay_file)
+                        except FileNotFoundError:
+                            pass
+                        case_environment["XNODED_TEST_MOCK_MODE"] = mock_mode
+                        case_environment["XNODED_TEST_MOCK_DELAY_FILE"] = (
+                            mock_delay_file
+                        )
                     backup_evidence = None
                     if "/06-TaosBackup/" in pytest_cmd:
                         backup_evidence = os.path.abspath(os.path.join(log_dir, f"{os.path.splitext(os.path.basename(log_file))[0]}-evidence"))
@@ -595,6 +632,17 @@ def process_pytest_file(
                     evidence_dir = os.path.join(
                         log_dir, os.path.splitext(os.path.basename(log_file))[0] + "-evidence", "sim")
                 cleanup_environment("post-case", evidence_dir)
+                if mock_target is not None and mock_source is not None:
+                    _remove_xnode_mock_binary(mock_target, mock_source)
+                if mock_delay_file and os.path.exists(mock_delay_file):
+                    try:
+                        os.remove(mock_delay_file)
+                    except OSError as error:
+                        logger.warning(
+                            "Unable to remove Xnode mock delay file %s: %s",
+                            mock_delay_file,
+                            error,
+                        )
             except RuntimeError as e:
                 logger.error(f"Post-case cleanup failed, stopping test suite: {e}")
                 failed_cases += 1

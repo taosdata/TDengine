@@ -260,22 +260,7 @@ class TestNestedWindowBoundaries:
             tdStream.dropAllStreamsAndDbs()
 
     def _wait_exact_rows(self, sql, expected):
-        tdSql.checkResultsByFunc(
-            sql=sql,
-            func=lambda: self._rows_equal(expected),
-            retry=self.RETRY,
-        )
-
-    @staticmethod
-    def _rows_equal(expected):
-        rows = [
-            tuple(tdSql.getData(row, col) for col in range(tdSql.getCols()))
-            for row in range(tdSql.getRows())
-        ]
-        try:
-            return tdSql.checkEqual(rows, expected)
-        except Exception:
-            return False
+        tdSql.checkResultsByArray(sql=sql, exp_result=expected, retry=self.RETRY)
 
     @staticmethod
     def _log_public_evidence(stream_name, result_sql):

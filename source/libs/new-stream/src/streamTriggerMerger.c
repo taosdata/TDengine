@@ -70,6 +70,7 @@ typedef struct SSTriggerMetaDataList {
   int64_t      nextTs;
   SSTriggerMetaData *batchSource;
   SSTriggerMetaData  batchMeta;
+  SSTriggerMetaData  remaining;
   bool               batchHasMore;
 } SSTriggerMetaDataList;
 
@@ -161,6 +162,7 @@ void stTimestampSorterReset(SSTriggerTimestampSorter *pSorter) {
   }
 
   pSorter->flags = 0;
+  pSorter->windowPresenceOnly = false;
   pSorter->readRange = (STimeWindow){.skey = INT64_MAX, .ekey = INT64_MIN};
 
   if (pSorter->pMetaNodeBuf != NULL) {
@@ -264,12 +266,13 @@ _end:
 static FORCE_INLINE void stTimestampSorterMetaListMoveForward(SSTriggerMetaDataList *pList) {
   SSTriggerMetaDataNode *pHead = TD_DLIST_HEAD(pList);
   bool                   more = pList->batchHasMore;
+  bool                   resume = pList->batchSource == &pList->remaining;
   if (pList->batchSource) {
     pHead->pMeta = pList->batchSource;
     pList->batchSource = NULL;
     pList->batchHasMore = false;
   }
-  if (pHead != NULL && !more) {
+  if (pHead != NULL && !more && !resume) {
     TD_DLIST_POP(pList, pHead);
   }
   if (pList->pDataBlock != NULL) {
@@ -293,6 +296,9 @@ static int32_t stTimestampLowerBound(const int64_t *times, int32_t start, int32_
   return (int32_t)(before - times) + 1;
 }
 
+static int32_t stTimestampSorterLoadWindowPresence(SSTriggerTimestampSorter *pSorter,
+                                                  SSTriggerMetaDataList *pList);
+
 static int32_t stTimestampSorterMetaListSkip2Ts(SSTriggerTimestampSorter *pSorter, SSTriggerMetaDataList *pList,
                                                 int64_t ts) {
   int32_t             code = TSDB_CODE_SUCCESS;
@@ -310,6 +316,8 @@ static int32_t stTimestampSorterMetaListSkip2Ts(SSTriggerTimestampSorter *pSorte
     goto _end;
   }
 
+  code = stTimestampSorterLoadWindowPresence(pSorter, pList);
+  QUERY_CHECK_CODE(code, lino, _end);
   if (pList->pDataBlock == NULL) {
     pList->nextTs = ts;
   } else {
@@ -408,6 +416,44 @@ _end:
   return code;
 }
 
+static int32_t stTimestampSorterLoadWindowPresence(SSTriggerTimestampSorter *pSorter,
+                                                  SSTriggerMetaDataList *pList) {
+  if (!pSorter->windowPresenceOnly || pList->pDataBlock != NULL) return TSDB_CODE_SUCCESS;
+  const SSTriggerMetaDataNode *pHead = TD_DLIST_HEAD(pList);
+  if (pHead == NULL) return TSDB_CODE_SUCCESS;
+  const SSTriggerMetaData *pMeta = pHead->pMeta;
+  if (pMeta->presenceCount == 0 && pMeta->pPresenceTimes == NULL &&
+      (pMeta->nrows <= 0 || (pMeta->nrows > 2 && pMeta->skey != pMeta->ekey))) {
+    return TSDB_CODE_SUCCESS;
+  }
+  SStreamTriggerTask *pTask = pSorter->pTask;
+  SSDataBlock *pBlock = NULL;
+  int32_t code = createDataBlock(&pBlock);
+  if (code != TSDB_CODE_SUCCESS) return code;
+  SColumnInfoData ts = createColumnInfoData(TSDB_DATA_TYPE_TIMESTAMP, sizeof(TSKEY), PRIMARYKEY_TIMESTAMP_COL_ID);
+  int32_t rows = pMeta->pPresenceTimes != NULL ? pMeta->presenceCount : (pMeta->skey == pMeta->ekey ? 1 : 2);
+  code = blockDataAppendColInfo(pBlock, &ts);
+  if (code == TSDB_CODE_SUCCESS) code = blockDataEnsureCapacity(pBlock, rows);
+  if (code != TSDB_CODE_SUCCESS) {
+    blockDataDestroy(pBlock);
+    return code;
+  }
+  SColumnInfoData *pTs = TARRAY_GET_ELEM(pBlock->pDataBlock, 0);
+  if (pMeta->pPresenceTimes != NULL) {
+    memcpy(pTs->pData, pMeta->pPresenceTimes, rows * sizeof(TSKEY));
+  } else {
+    TSKEY *pTimes = (TSKEY *)pTs->pData;
+    pTimes[0] = pMeta->skey;
+    pTimes[rows - 1] = pMeta->ekey;
+  }
+  pBlock->info.rows = rows;
+  pList->pDataBlock = pBlock;
+  stTrace("stream history uses metadata for window presence, stream:0x%" PRIx64 ", uid:%" PRId64
+          ", range:[%" PRId64 ",%" PRId64 "], rows:%" PRId64,
+          pTask->task.streamId, pSorter->tbUid, pMeta->skey, pMeta->ekey, pMeta->nrows);
+  return TSDB_CODE_SUCCESS;
+}
+
 int32_t stTimestampSorterNextDataBlock(SSTriggerTimestampSorter *pSorter, SSDataBlock **ppDataBlock, int32_t *pStartIdx,
                                        int32_t *pEndIdx) {
   int32_t                code = TSDB_CODE_SUCCESS;
@@ -478,6 +524,9 @@ int32_t stTimestampSorterNextDataBlock(SSTriggerTimestampSorter *pSorter, SSData
       }
     }
     QUERY_CHECK_CONDITION(endTime >= pSorter->readRange.skey, code, lino, _end, TSDB_CODE_INTERNAL_ERROR);
+
+    code = stTimestampSorterLoadWindowPresence(pSorter, pList);
+    QUERY_CHECK_CODE(code, lino, _end);
 
     if (pList->pDataBlock != NULL) {
       int32_t          nrows = blockDataGetNumOfRows(pList->pDataBlock);
@@ -804,6 +853,17 @@ static int32_t stTimestampSorterBindBatch(SSTriggerTimestampSorter *pSorter, SSD
     int64_t skey = pTsData[0];
     int64_t ekey = pTsData[nrows - 1];
     QUERY_CHECK_CONDITION(skey >= pMeta->skey && ekey <= pMeta->ekey, code, lino, _end, TSDB_CODE_INTERNAL_ERROR);
+    if (!bounded && pTask->useVirtualTime && nrows >= STREAM_RETURN_ROWS_NUM &&
+        ekey < pMeta->ekey) {
+      // Ordinary virtual pages finish on a complete tick. Reopen the
+      // remaining range without changing metadata shared by other readers.
+      pList->remaining = *pMeta;
+      pList->remaining.skey = ekey + 1;
+      SET_TRIGGER_META_SKEY_INACCURATE(&pList->remaining);
+      pList->batchSource = &pList->remaining;
+      pList->batchMeta = *pMeta;
+      pMeta = TD_DLIST_HEAD(pList)->pMeta = &pList->batchMeta;
+    }
     pMeta->skey = skey;
     pMeta->ekey = ekey;
     pMeta->nrows = nrows;
@@ -947,6 +1007,7 @@ void stVtableMergerReset(SSTriggerVtableMerger *pMerger) {
   }
 
   pMerger->flags = 0;
+  pMerger->windowPresenceOnly = false;
   pMerger->readRange = (STimeWindow){.skey = INT64_MAX, .ekey = INT64_MIN};
   taosArrayDestroyEx(pMerger->alignBuffers.sourceTimes, (FDelete)colDataDestroy);
   pMerger->alignBuffers.sourceTimes = NULL;
@@ -1011,6 +1072,7 @@ int32_t stVtableMergerSetMergeInfo(SSTriggerVtableMerger *pMerger, STimeWindow *
     }
     code = stTimestampSorterSetSortInfo(pReader, pRange, pReaderInfo->pColRef->otbUid, 0, -1);
     QUERY_CHECK_CODE(code, lino, _end);
+    pReader->windowPresenceOnly = pMerger->windowPresenceOnly;
   }
 
   if (pMerger->pDataMerger && pMerger->pDataMerger->numOfSources < nTables) {
@@ -1187,7 +1249,7 @@ static int32_t stVtableMergerCopyDataBlock(SSTriggerVtableMerger *pMerger, SVtab
   int32_t nRowsToCopy = TMIN(pVirDataBlock->info.capacity - virStartIdx, origEndIdx - pReaderInfo->startIdx);
   code = colDataAssignNRows(pVirTsCol, virStartIdx, pOrigTsCol, pReaderInfo->startIdx, nRowsToCopy);
   QUERY_CHECK_CODE(code, lino, _end);
-  int32_t nCols = taosArrayGetSize(pReaderInfo->pColRef->pColMatches);
+  int32_t nCols = pMerger->windowPresenceOnly ? 0 : taosArrayGetSize(pReaderInfo->pColRef->pColMatches);
   const SColumnInfoData *sourceTimes = taosArrayGetLast(pOrigDataBlock->pDataBlock);
   if (!sourceTimes || sourceTimes->info.colId != STREAM_WAL_PHYSICAL_TS_COL_ID) sourceTimes = NULL;
   for (int32_t i = 0; i < nCols; i++) {
@@ -1272,7 +1334,7 @@ _retrieve:
       continue;
     }
 
-    if (pMerger->nVirDataCols < nCols && pMerger->pPseudoCols == NULL) {
+    if (!pMerger->windowPresenceOnly && pMerger->nVirDataCols < nCols && pMerger->pPseudoCols == NULL) {
       // need to fetch pseudo columns
       needFetchDataBlock = true;
       break;
@@ -1347,7 +1409,7 @@ _retrieve:
 
   int32_t nrows = blockDataGetNumOfRows(pDataBlock);
   if (!needFetchDataBlock && nrows > 0) {
-    if (pMerger->nVirDataCols < nCols) {
+    if (!pMerger->windowPresenceOnly && pMerger->nVirDataCols < nCols) {
       QUERY_CHECK_NULL(pMerger->pPseudoCols, code, lino, _end, TSDB_CODE_INTERNAL_ERROR);
       int32_t nPseudoCols = blockDataGetNumOfCols(pMerger->pPseudoCols);
       QUERY_CHECK_CONDITION(pMerger->nVirDataCols + nPseudoCols == nCols, code, lino, _end, TSDB_CODE_INTERNAL_ERROR);
@@ -2103,6 +2165,10 @@ int32_t stNewTimestampSorterSetData(SSTriggerNewTimestampSorter *pSorter,
   QUERY_CHECK_CONDITION(!pSorter->inUse, code, lino, _end, TSDB_CODE_INVALID_PARA);
   QUERY_CHECK_NULL(pReaderKey, code, lino, _end, TSDB_CODE_INVALID_PARA);
 
+  QUERY_CHECK_CONDITION(pSlice->pSnapshotCache != NULL ||
+                            (pDataBlock != NULL && pSlice->startIdx >= 0 &&
+                             pSlice->endIdx >= pSlice->startIdx && pSlice->endIdx <= pDataBlock->info.rows),
+                        code, lino, _end, TSDB_CODE_INVALID_PARA);
   pSorter->inUse = true;
   pSorter->pDataBlock = pDataBlock;
   pSorter->tsSlotId = tsSlotId;

@@ -46,7 +46,7 @@ This document compares the configuration parameters of taosd (server-side) and t
 | metricsInterval | taosd | Interval for write diagnostic tools to upload write metrics |
 | metricsLevel | taosd | Level of write metrics uploaded by write diagnostic tools |
 | **Query Related** | | |
-| countAlwaysReturnValue | both | Whether count/hyperloglog functions return a value when input data is empty or NULL |
+| countAlwaysReturnValue | both | Whether count/hyperloglog/bit_and/bit_or/bit_xor functions return a value when input data is empty or NULL |
 | tagFilterCache | taosd | Whether to cache tag filter results |
 | stableTagFilterCache | taosd | Whether to cache tag equal condition filter results.  It will not become invalid due to adding or deleting child tables or updating the tag values or modifying super table tags. |
 | streamVcColsCache | taosd | Whether to cache the column-reference scan result used by virtual super table stream calculations |
@@ -80,6 +80,8 @@ This document compares the configuration parameters of taosd (server-side) and t
 | compareAsStrInGreatest | taosc | Comparison type conversion rules for greatest and least functions |
 | ignoreNullInGreatest | taosc | Whether greatest and least functions skip NULL arguments |
 | showFullCreateTableColumn | taosc | Whether show create table returns column compression information |
+| queryParaMaxTaskCount | taosc | Maximum number of parallel requests for a single query |
+| queryParaAutoEnable | taosc | Whether to enable automatic parallel query execution |
 | rpcRecvLogThreshold| taosd| The threshold for warning logs in the RPC module |
 | **Region Related** | | |
 | timezone | both | Time zone |
@@ -99,13 +101,13 @@ This document compares the configuration parameters of taosd (server-side) and t
 | ssPageCacheSize | taosd | Number of shared storage page cache pages |
 | ssUploadDelaySec | taosd | How long a data file remains unchanged before being uploaded to shared storage |
 | **Cache Related** | | |
-| sLastCacheWriteBufferSize | taosd | Write-buffer (memtable) size per memtable for the RocksDB engine backing the last cache, in MB |
-| sLastCacheMaxWriteBufferNumber | taosd | Maximum number of memtables (write buffers) that can coexist in the RocksDB engine backing the last cache |
-| sLastCacheBackgroundThreads | taosd | Number of background threads used for flush and compaction by the RocksDB engine backing the last cache; each vnode owns its own thread pool of this size |
-| sLastCacheBloomFilterBits | taosd | Number of bloom-filter bits per key in the RocksDB engine backing the last cache, used to reduce unnecessary SST file reads on `last`/`last_row` point lookups; 0 disables it |
-| sLastCacheMaxOpenFiles | taosd | Maximum number of open file descriptors allowed by the RocksDB engine backing the last cache; -1 means unlimited |
-| sLastCacheCompressionType | taosd | Compression algorithm used by the RocksDB engine backing the last cache |
-| sLastCacheOptionsOverride | taosd | Overrides last-cache engine parameters using a raw RocksDB options string; lower priority than the dedicated parameters above, intended for advanced use |
+| sLastCacheWriteBufferSize | taosd | Deprecated; retained only for compatibility and has no effect |
+| sLastCacheMaxWriteBufferNumber | taosd | Deprecated; retained only for compatibility and has no effect |
+| sLastCacheBackgroundThreads | taosd | Deprecated; retained only for compatibility and has no effect |
+| sLastCacheBloomFilterBits | taosd | Deprecated; retained only for compatibility and has no effect |
+| sLastCacheMaxOpenFiles | taosd | Deprecated; retained only for compatibility and has no effect |
+| sLastCacheCompressionType | taosd | Deprecated; retained only for compatibility and has no effect |
+| sLastCacheOptionsOverride | taosd | Deprecated; retained only for compatibility and has no effect |
 | **Cluster Related** | | |
 | supportVnodes | taosd | Maximum number of vnodes supported by a dnode |
 | numOfCommitThreads | taosd | Maximum number of commit threads |
@@ -175,7 +177,10 @@ This document compares the configuration parameters of taosd (server-side) and t
 | streamNotifyWorkerNum | taosd | Number of async event notification worker threads per snode |
 | streamNotifyBatchIntervalMs | taosd | Maximum wait time before flushing an async notification batch |
 | streamNotifyParamPoolSize | taosd | Total capacity of the async notification pending-item object pool shared by all streams |
-| streamTriggerMaxPendingParams | taosd | Upper bound (count) of pending calculation parameters a stream trigger can accumulate |
+| streamTriggerMaxPendingParams | taosd | Soft upper bound (count) of pending calculation parameters; atomic admission of a `TIME_ALIGN` `MAX_DELAY` due round may temporarily exceed it |
+| `streamTimeAlignCalcMaxWindows` | taosd | For non-`PERIOD` calculation requests whose trigger plan uses `TIME_ALIGN`, including nested-window trigger plans, maximum windows in one request; the effective value is capped by the protocol limit 40960, default 512 |
+| `streamTimeAlignBatchExec` | taosd | Controls request-local reuse of scans and PREV state for eligible consecutive windows when both Trigger and target Runner enable it; default 1, set to 0 to disable; applies only when a new reuse segment is selected |
+| `streamPerfLogEnabled` | taosd | Controls TIME_ALIGN samples: `time_align_request` for completed top-level, single-group, non-notify-only, non-external-window Runner requests and `time_align_admission` for Trigger admission or retry completion by round; calculation-only TIME_ALIGN use does not guarantee a request sample when these conditions are not met; default 0 |
 | **Log Related** | | |
 | logDir | both | Log file directory, operational logs will be written to this directory |
 | minimalLogDirGB | both | Stops writing logs when the available space on the disk where the log folder is located is less than this value |

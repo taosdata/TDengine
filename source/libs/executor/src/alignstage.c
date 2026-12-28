@@ -30,10 +30,6 @@
 #include "tcommon.h"
 #include "tdatablock.h"
 
-// Upper bound on rows held while a NEXT successor is unknown.  A series with a
-// longer all-NULL tail fails the query instead of growing without bound.
-#define ALIGN_STAGE_DEFAULT_MAX_HELD_ROWS (1000 * 1000LL)
-
 typedef struct SAlignSeriesState {
   uint64_t uid;
   int8_t   phase;
@@ -62,8 +58,6 @@ struct SAlignStage {
   SHashObj*  pSeries;       // key: uid -> SAlignSeriesState*
   SAlignSeriesState* pSeriesHead;
   SAlignSeriesState* pFlushCursor;
-  int64_t    heldRows;
-  int64_t    maxHeldRows;
 };
 
 static SNode* makeAlignStageTinyIntValue(int8_t value) {
@@ -83,9 +77,12 @@ static SNode* makeAlignStageTinyIntValue(int8_t value) {
 }
 
 // Append fill function args 2..6 for the optional time-range parameter:
-// ts column, spanValue, spanUnit, timezone name and monotonic flag.
+// ts column, spanValue, spanUnit, timezone name and monotonic flag.  LINEAR
+// always receives these arguments (unit 0 means no duration limit) because it
+// needs the timestamp column as its interpolation axis.
 static int32_t appendTimeAlignSpanParams(SAlignStage* pStage, SFunctionNode* pFunc, const SAlignStageCol* pCol) {
-  if (!pCol->hasSpan) return TSDB_CODE_SUCCESS;
+  bool linear = pCol->method == ALIGN_METHOD_LINEAR;
+  if (!pCol->hasSpan && !linear) return TSDB_CODE_SUCCESS;
   if (pStage->spanTsSlotId < 0) {
     qError("TIME_ALIGN: no timestamp slot for the time range of column '%s'", pCol->name);
     return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
@@ -105,14 +102,14 @@ static int32_t appendTimeAlignSpanParams(SAlignStage* pStage, SFunctionNode* pFu
   }
 
   SNode* pNode = NULL;
-  code = nodesMakeValueNodeFromInt64(pCol->spanValue, &pNode);
+  code = nodesMakeValueNodeFromInt64(pCol->hasSpan ? pCol->spanValue : 0, &pNode);
   if (TSDB_CODE_SUCCESS != code) return code;
   code = nodesListMakeStrictAppend(&pFunc->pParameterList, pNode);
   if (TSDB_CODE_SUCCESS != code) {
     return code;
   }
 
-  pNode = makeAlignStageTinyIntValue(pCol->spanUnit);
+  pNode = makeAlignStageTinyIntValue(pCol->hasSpan ? pCol->spanUnit : 0);
   if (pNode == NULL) return terrno;
   code = nodesListMakeStrictAppend(&pFunc->pParameterList, pNode);
   if (TSDB_CODE_SUCCESS != code) {
@@ -162,13 +159,19 @@ static int32_t buildTimeAlignExprInfo(SAlignStage* pStage) {
     }
     // A descending stream delivers later timestamps first, so the value a row
     // must take comes from the other side of the stream: PREV is resolved with
-    // the pending-row filler and NEXT with the running-state filler.
-    int8_t method = pCol->method;
-    if (pStage->desc) {
-      method = (method == ALIGN_METHOD_NEXT) ? ALIGN_METHOD_PREV : ALIGN_METHOD_NEXT;
+    // the pending-row filler and NEXT with the running-state filler.  LINEAR
+    // is direction-symmetric and always uses fill_linear.
+    int8_t      method = pCol->method;
+    const char* pFuncName = "fill_forward";
+    if (method == ALIGN_METHOD_LINEAR) {
+      pFuncName = "fill_linear";
+    } else {
+      if (pStage->desc) {
+        method = (method == ALIGN_METHOD_NEXT) ? ALIGN_METHOD_PREV : ALIGN_METHOD_NEXT;
+      }
+      pFuncName = (method == ALIGN_METHOD_NEXT) ? "fill_next" : "fill_forward";
     }
-    tstrncpy(pFunc->functionName, (method == ALIGN_METHOD_NEXT) ? "fill_next" : "fill_forward",
-             TSDB_FUNC_NAME_LEN);
+    tstrncpy(pFunc->functionName, pFuncName, TSDB_FUNC_NAME_LEN);
     code = nodesListMakeStrictAppend(&pFunc->pParameterList, (SNode*)pParam);
     if (TSDB_CODE_SUCCESS != code) {
       nodesDestroyNode((SNode*)pFunc);
@@ -245,7 +248,6 @@ int32_t alignStageCreate(SAlignStage** ppStage, const SAlignStageCol* pCols, int
     tstrncpy(pStage->tzName, tzName, sizeof(pStage->tzName));
   }
   pStage->pTaskInfo = pTaskInfo;
-  pStage->maxHeldRows = ALIGN_STAGE_DEFAULT_MAX_HELD_ROWS;
   pStage->pCols = taosMemoryMalloc(sizeof(SAlignStageCol) * numOfCols);
   if (pStage->pCols == NULL) {
     taosMemoryFree(pStage);
@@ -254,13 +256,18 @@ int32_t alignStageCreate(SAlignStage** ppStage, const SAlignStageCol* pCols, int
   for (int32_t i = 0; i < numOfCols; ++i) {
     pStage->pCols[i] = pCols[i];
     // The pending-row host path is needed by whichever method maps to
-    // fill_next after the stream direction is applied.
+    // fill_next after the stream direction is applied, and by LINEAR, which
+    // defers rows until the next non-NULL endpoint is known.
     int8_t method = pCols[i].method;
-    if (pStage->desc) {
-      method = (method == ALIGN_METHOD_NEXT) ? ALIGN_METHOD_PREV : ALIGN_METHOD_NEXT;
-    }
-    if (method == ALIGN_METHOD_NEXT) {
+    if (method == ALIGN_METHOD_LINEAR) {
       pStage->hasNext = true;
+    } else {
+      if (pStage->desc) {
+        method = (method == ALIGN_METHOD_NEXT) ? ALIGN_METHOD_PREV : ALIGN_METHOD_NEXT;
+      }
+      if (method == ALIGN_METHOD_NEXT) {
+        pStage->hasNext = true;
+      }
     }
   }
 
@@ -280,12 +287,6 @@ int32_t alignStageCreate(SAlignStage** ppStage, const SAlignStageCol* pCols, int
 
   *ppStage = pStage;
   return TSDB_CODE_SUCCESS;
-}
-
-void alignStageSetMaxHeldRows(SAlignStage* pStage, int64_t maxHeldRows) {
-  if (pStage != NULL && maxHeldRows > 0) {
-    pStage->maxHeldRows = maxHeldRows;
-  }
 }
 
 bool alignStageHasNext(const SAlignStage* pStage) { return pStage != NULL && pStage->hasNext; }
@@ -399,8 +400,11 @@ static int32_t applyBoundaryValues(SAlignStage* stage, SAlignSeriesState* state,
   if (!time) return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
   for (int32_t i = 0; i < stage->numOfCols; ++i) {
     SAlignStageCol* col = &stage->pCols[i];
-    bool forward = (col->method == ALIGN_METHOD_PREV) != stage->desc;
-    if (before != forward) continue;
+    bool linear = col->method == ALIGN_METHOD_LINEAR;
+    if (!linear) {
+      bool forward = (col->method == ALIGN_METHOD_PREV) != stage->desc;
+      if (before != forward) continue;
+    }
     SqlFunctionCtx* ctx = &state->sup.pCtx[i];
     if (!before && !ctx->fpSet.hasPending(ctx)) continue;
     SColumnInfoData* src = taosArrayGet(block->pDataBlock, col->srcSlotId);
@@ -413,10 +417,18 @@ static int32_t applyBoundaryValues(SAlignStage* stage, SAlignSeriesState* state,
       int64_t ts = ((int64_t*)time->pData)[row];
       char* data = colDataGetData(src, row);
       if (before) {
-        TAOS_CHECK_RETURN(fillForwardSeed(ctx, &col->type, data, ts));
+        if (linear) {
+          TAOS_CHECK_RETURN(fillLinearSeed(ctx, &col->type, data, ts));
+        } else {
+          TAOS_CHECK_RETURN(fillForwardSeed(ctx, &col->type, data, ts));
+        }
       } else {
         SColumnInfoData* out = taosArrayGet(state->pHold->pDataBlock, col->outSlotId);
-        TAOS_CHECK_RETURN(fillNextResolveSeed(ctx, out, data, ts));
+        if (linear) {
+          TAOS_CHECK_RETURN(fillLinearResolveSeed(ctx, out, data, ts));
+        } else {
+          TAOS_CHECK_RETURN(fillNextResolveSeed(ctx, out, data, ts));
+        }
       }
       break;
     }
@@ -446,12 +458,6 @@ static int32_t appendBlockToHold(SAlignStage* pStage, SAlignSeriesState* pState,
     pState->holdPublished = false;
   }
 
-  if (pStage->heldRows + pIn->info.rows > pStage->maxHeldRows) {
-    qError("TIME_ALIGN: held rows exceed the limit (%" PRId64 "), series:%" PRIu64,
-           pStage->maxHeldRows, pState->uid);
-    return TSDB_CODE_OUT_OF_MEMORY;
-  }
-
   int32_t rowsBefore = pState->pHold->info.rows;
   code = blockDataEnsureCapacity(pState->pHold, rowsBefore + pIn->info.rows);
   if (TSDB_CODE_SUCCESS != code) return code;
@@ -477,7 +483,6 @@ static int32_t appendBlockToHold(SAlignStage* pStage, SAlignSeriesState* pState,
     if (TSDB_CODE_SUCCESS != code) return code;
   }
   pState->holdUnpublished = true;
-  pStage->heldRows += pIn->info.rows;
   return TSDB_CODE_SUCCESS;
 }
 
@@ -523,7 +528,6 @@ int32_t alignStageFeed(SAlignStage* pStage, uint64_t uid, int8_t phase, SSDataBl
 
   pState->holdPublished = true;
   pState->holdUnpublished = false;
-  pStage->heldRows -= pState->pHold->info.rows;
   *ppReady = pState->pHold;
   return TSDB_CODE_SUCCESS;
 }
@@ -540,7 +544,6 @@ int32_t alignStageFlushSeries(SAlignStage* pStage, uint64_t uid, SSDataBlock** p
 
   pState->holdPublished = true;
   pState->holdUnpublished = false;
-  pStage->heldRows -= pState->pHold->info.rows;
   *ppBlock = pState->pHold;
   return TSDB_CODE_SUCCESS;
 }
@@ -560,7 +563,6 @@ int32_t alignStageFlushNext(SAlignStage* pStage, SSDataBlock** ppBlock) {
     }
     pState->holdPublished = true;
     pState->holdUnpublished = false;
-    pStage->heldRows -= pState->pHold->info.rows;
     *ppBlock = pState->pHold;
     return TSDB_CODE_SUCCESS;
   }
@@ -577,7 +579,6 @@ int32_t alignStageReset(SAlignStage* pStage) {
   }
   pStage->pSeriesHead = NULL;
   pStage->pFlushCursor = NULL;
-  pStage->heldRows = 0;
   if (pStage->pSeries != NULL) {
     taosHashClear(pStage->pSeries);
   }

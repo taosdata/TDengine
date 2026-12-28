@@ -25,16 +25,14 @@
 #include "taos.h"
 #include "taoserror.h"
 #include "thash.h"
+#include "tlockfree.h"
 #include "tmsg.h"
 #include "tudf.h"
 
-typedef struct SFuncMgtService {
-  SHashObj* pFuncNameHashTable;
-} SFuncMgtService;
+static SHashObj* functionNameHash;
+static SRWLatch  functionInitLock;
 
-static SFuncMgtService gFunMgtService;
-static TdThreadOnce    functionHashTableInit = PTHREAD_ONCE_INIT;
-static int32_t         initFunctionCode = 0;
+static SHashObj* getFunctionNameHash(void) { return atomic_load_ptr((void**)&functionNameHash); }
 
 static void InitSpecialFuncId() {
   // just to make sure the funcId of these functions are initialized before used.
@@ -44,22 +42,21 @@ static void InitSpecialFuncId() {
   (void)fmGetExternalWindowColumnFuncId();
 }
 
-static void doInitFunctionTable() {
-  gFunMgtService.pFuncNameHashTable =
+static int32_t initFunctionTable(void) {
+  SHashObj* table =
       taosHashInit(funcMgtBuiltinsNum, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BINARY), true, HASH_NO_LOCK);
-  if (NULL == gFunMgtService.pFuncNameHashTable) {
-    initFunctionCode = terrno;
-    return;
-  }
+  if (!table) return terrno;
 
   for (int32_t i = 0; i < funcMgtBuiltinsNum; ++i) {
-    if (TSDB_CODE_SUCCESS != taosHashPut(gFunMgtService.pFuncNameHashTable, funcMgtBuiltins[i].name,
-                                         strlen(funcMgtBuiltins[i].name), &i, sizeof(int32_t))) {
-      initFunctionCode = terrno;
-      return;
+    int32_t code = taosHashPut(table, funcMgtBuiltins[i].name, strlen(funcMgtBuiltins[i].name), &i, sizeof(i));
+    if (code) {
+      taosHashCleanup(table);
+      return code;
     }
   }
+  atomic_store_ptr((void**)&functionNameHash, table);
   InitSpecialFuncId();
+  return TSDB_CODE_SUCCESS;
 }
 
 static bool isSpecificClassifyFunc(int32_t funcId, uint64_t classification) {
@@ -75,13 +72,16 @@ static bool isSpecificClassifyFunc(int32_t funcId, uint64_t classification) {
 }
 
 int32_t fmFuncMgtInit() {
-  (void)taosThreadOnce(&functionHashTableInit, doInitFunctionTable);
-  return initFunctionCode;
+  taosWLockLatch(&functionInitLock);
+  int32_t code = getFunctionNameHash() ? TSDB_CODE_SUCCESS : initFunctionTable();
+  taosWUnLockLatch(&functionInitLock);
+  return code;
 }
 
 int32_t fmGetFuncInfo(SFunctionNode* pFunc, char* pMsg, int32_t msgLen) {
-  if (NULL != gFunMgtService.pFuncNameHashTable) {
-    void* pVal = taosHashGet(gFunMgtService.pFuncNameHashTable, pFunc->functionName, strlen(pFunc->functionName));
+  SHashObj* table = getFunctionNameHash();
+  if (table) {
+    void* pVal = taosHashGet(table, pFunc->functionName, strlen(pFunc->functionName));
     if (NULL != pVal) {
       pFunc->funcId = *(int32_t*)pVal;
       pFunc->funcType = funcMgtBuiltins[pFunc->funcId].type;
@@ -129,11 +129,11 @@ bool canCoexistIndefiniteRowsFunc(int32_t funcId1, int32_t funcId2) {
   // MAVG outputs N-K+1 rows and is handled by the translator's MAVG-specific K check,
   // so it must not be added to this N-row coexistence whitelist.
   bool isNRow1 = (type1 == FUNCTION_TYPE_CSUM || type1 == FUNCTION_TYPE_FILL_FORWARD ||
-                  type1 == FUNCTION_TYPE_FILL_NEXT ||
+                  type1 == FUNCTION_TYPE_FILL_NEXT || type1 == FUNCTION_TYPE_FILL_LINEAR ||
                   type1 == FUNCTION_TYPE_STATE_COUNT || type1 == FUNCTION_TYPE_STATE_DURATION ||
                   type1 == FUNCTION_TYPE_LAG || type1 == FUNCTION_TYPE_LEAD);
   bool isNRow2 = (type2 == FUNCTION_TYPE_CSUM || type2 == FUNCTION_TYPE_FILL_FORWARD ||
-                  type2 == FUNCTION_TYPE_FILL_NEXT ||
+                  type2 == FUNCTION_TYPE_FILL_NEXT || type2 == FUNCTION_TYPE_FILL_LINEAR ||
                   type2 == FUNCTION_TYPE_STATE_COUNT || type2 == FUNCTION_TYPE_STATE_DURATION ||
                   type2 == FUNCTION_TYPE_LAG || type2 == FUNCTION_TYPE_LEAD);
   if (isNRow1 && isNRow2) {
@@ -144,11 +144,11 @@ bool canCoexistIndefiniteRowsFunc(int32_t funcId1, int32_t funcId2) {
 }
 
 bool fmIsBuiltinFunc(const char* pFunc) {
-  return NULL != taosHashGet(gFunMgtService.pFuncNameHashTable, pFunc, strlen(pFunc));
+  return NULL != taosHashGet(getFunctionNameHash(), pFunc, strlen(pFunc));
 }
 
 EFunctionType fmGetFuncType(const char* pFunc) {
-  void* pVal = taosHashGet(gFunMgtService.pFuncNameHashTable, pFunc, strlen(pFunc));
+  void* pVal = taosHashGet(getFunctionNameHash(), pFunc, strlen(pFunc));
   if (NULL != pVal) {
     return funcMgtBuiltins[*(int32_t*)pVal].type;
   }
@@ -320,6 +320,20 @@ int32_t fmValidateFuncInputTypes(int32_t funcId, const int8_t* pTypes, int32_t n
   }
 
   switch (funcType) {
+    case FUNCTION_TYPE_SAMPLE_M4:
+      // The planner packs one triple per metric before the timestamp.
+      if (numOfParams <= 3) {
+        return validateBuiltinFuncInputTypes(funcId, pTypes, numOfParams);
+      }
+      if ((numOfParams - 1) % 3) return TSDB_CODE_FUNC_FUNTION_PARA_NUM;
+      if (pTypes[numOfParams - 1] != TSDB_DATA_TYPE_TIMESTAMP) {
+        return TSDB_CODE_FUNC_FUNTION_PARA_TYPE;
+      }
+      for (int32_t i = 0; i < numOfParams - 1; i += 3) {
+        int32_t code = validateBuiltinFuncInputTypes(funcId, pTypes + i, 3);
+        if (code) return code;
+      }
+      return TSDB_CODE_SUCCESS;
     case FUNCTION_TYPE_CAST:
     case FUNCTION_TYPE_IRATE:
     case FUNCTION_TYPE_IRATE_MERGE:
@@ -333,6 +347,7 @@ int32_t fmValidateFuncInputTypes(int32_t funcId, const int8_t* pTypes, int32_t n
     case FUNCTION_TYPE_WEEKOFYEAR:
     case FUNCTION_TYPE_DAYOFWEEK:
     case FUNCTION_TYPE_DATE:
+    case FUNCTION_TYPE_TIME:
     case FUNCTION_TYPE_GREATEST:
     case FUNCTION_TYPE_LEAST:
     case FUNCTION_TYPE_TWSUM_LINEAR:
@@ -401,9 +416,14 @@ bool fmSupportsNoTimelineRowOrder(int32_t funcId) {
 
 bool fmIsDateTimeFunc(int32_t funcId) { return isSpecificClassifyFunc(funcId, FUNC_MGT_DATETIME_FUNC); }
 
-// Single predicate for the MySQL time function block; SYSDATE is intentionally outside it.
+// Predicate for the MySQL time function blocks; SYSDATE and MYSQL_FORMAT are intentionally outside them.
 bool fmIsMySqlTimeFunc(int32_t funcType) {
-  return funcType >= FUNCTION_TYPE_MYSQL_CURDATE && funcType <= FUNCTION_TYPE_MYSQL_YEARWEEK;
+  // Keep all contiguous ranges and match appended functions explicitly.
+  // All branches must stay in sync with EFunctionType in functionMgt.h.
+  return (funcType >= FUNCTION_TYPE_MYSQL_CURDATE && funcType <= FUNCTION_TYPE_MYSQL_YEARWEEK) ||
+         (funcType >= FUNCTION_TYPE_MYSQL_TIMESTAMPDIFF && funcType <= FUNCTION_TYPE_MYSQL_SUBTIME) ||
+         (funcType >= FUNCTION_TYPE_MYSQL_GET_FORMAT && funcType <= FUNCTION_TYPE_MYSQL_SEC_TO_TIME) ||
+         funcType == FUNCTION_TYPE_MYSQL_TIME_TO_SEC;
 }
 
 bool fmIsPseudoColumnFunc(int32_t funcId) { return isSpecificClassifyFunc(funcId, FUNC_MGT_PSEUDO_COLUMN_FUNC); }
@@ -449,6 +469,49 @@ bool fmIsClientPseudoColumnFunc(int32_t funcId) { return isSpecificClassifyFunc(
 bool fmIsMultiRowsFunc(int32_t funcId) { return isSpecificClassifyFunc(funcId, FUNC_MGT_MULTI_ROWS_FUNC); }
 
 static bool fmIsKeepOrderFuncId(int32_t funcId) { return isSpecificClassifyFunc(funcId, FUNC_MGT_KEEP_ORDER_FUNC); }
+
+int32_t fmSampleSelectors(const char* value) {
+  static const struct {
+    const char* name;
+    int32_t flag;
+  } selectors[] = {
+    {"first", SAMPLE_SELECT_FIRST}, {"last", SAMPLE_SELECT_LAST},
+    {"min", SAMPLE_SELECT_MIN}, {"max", SAMPLE_SELECT_MAX},
+    {"m4", SAMPLE_SELECT_M4}
+  };
+  if (!value) return SAMPLE_SELECT_INVALID;
+  const char* start = varDataVal(value);
+  const char* end = start + varDataLen(value);
+  int32_t mask = 0;
+  bool m4 = false;
+  while (true) {
+    const char* comma = memchr(start, ',', end - start);
+    const char* stop = comma ? comma : end;
+    while (start < stop && *start == ' ') ++start;
+    while (stop > start && stop[-1] == ' ') --stop;
+    size_t len = (size_t)(stop - start);
+    int32_t flag = SAMPLE_SELECT_INVALID;
+    for (size_t i = 0; i < tListLen(selectors); ++i) {
+      if (len == strlen(selectors[i].name) &&
+          strncasecmp(start, selectors[i].name, len) == 0) {
+        flag = selectors[i].flag;
+        break;
+      }
+    }
+    if (flag == SAMPLE_SELECT_INVALID) return flag;
+    if (mask && m4 != (flag == SAMPLE_SELECT_M4)) {
+      return SAMPLE_SELECT_INVALID;
+    }
+    m4 = flag == SAMPLE_SELECT_M4;
+    mask |= flag;
+    if (!comma) return mask;
+    start = comma + 1;
+  }
+}
+
+bool fmIsSampleM4(const SFunctionNode* pFunc) {
+  return pFunc->funcType == FUNCTION_TYPE_SAMPLE_M4;
+}
 
 bool fmIsKeepOrderFunc(SFunctionNode* pFunc) {
   if (pFunc->funcType == FUNCTION_TYPE_TOP || pFunc->funcType == FUNCTION_TYPE_BOTTOM ||
@@ -642,10 +705,11 @@ bool fmCanUseAsSqlWindowAgg(const char* pFuncName) {
 }
 
 void fmFuncMgtDestroy() {
-  void* m = gFunMgtService.pFuncNameHashTable;
-  if (m != NULL && atomic_val_compare_exchange_ptr((void**)&gFunMgtService.pFuncNameHashTable, m, 0) == m) {
-    taosHashCleanup(m);
-  }
+  taosWLockLatch(&functionInitLock);
+  SHashObj* table = getFunctionNameHash();
+  atomic_store_ptr((void**)&functionNameHash, NULL);
+  taosHashCleanup(table);
+  taosWUnLockLatch(&functionInitLock);
 }
 
 #ifdef BUILD_NO_CALL
@@ -669,6 +733,7 @@ bool fmIsSameInOutType(int32_t funcId) {
     case FUNCTION_TYPE_FIRST:
     case FUNCTION_TYPE_LAST:
     case FUNCTION_TYPE_SAMPLE:
+    case FUNCTION_TYPE_SAMPLE_M4:
     case FUNCTION_TYPE_TAIL:
     case FUNCTION_TYPE_UNIQUE:
       res = true;
@@ -748,6 +813,9 @@ int32_t createFunctionWithSrcFunc(const char* pName, const SFunctionNode* pSrcFu
   (*ppFunc)->ignoreResultRowCount = pSrcFunc->ignoreResultRowCount;
   (*ppFunc)->pkBytes = pSrcFunc->pkBytes;
   (*ppFunc)->pSrcFuncRef = pSrcFunc;
+  // Preserve the time precision the source function was translated for so a derived
+  // partial/merge function appends the same precision parameter.
+  (*ppFunc)->node.resType.precision = pSrcFunc->node.resType.precision;
 
   (void)snprintf((*ppFunc)->functionName, sizeof((*ppFunc)->functionName), "%s", pName);
   (*ppFunc)->pParameterList = pParameterList;
@@ -772,6 +840,11 @@ static int32_t createColumnByFunc(const SFunctionNode* pFunc, SColumnNode** ppCo
   tstrncpy((*ppCol)->colName, pFunc->node.aliasName, TSDB_COL_NAME_LEN);
   (*ppCol)->node.resType = pFunc->node.resType;
   return TSDB_CODE_SUCCESS;
+}
+
+bool fmSupportsPartitionFirstAgg(int32_t funcId) {
+  return isSpecificClassifyFunc(funcId, FUNC_MGT_PARTITION_FIRST_AGG) &&
+         fmIsDistExecFunc(funcId);
 }
 
 bool fmIsDistExecFunc(int32_t funcId) {
@@ -994,8 +1067,9 @@ int32_t fmCreateStateMergeFuncs(SNodeList* pFuncs) {
 }
 
 int32_t fmGetFuncId(const char* name) {
-  if (NULL != gFunMgtService.pFuncNameHashTable) {
-    void* pVal = taosHashGet(gFunMgtService.pFuncNameHashTable, name, strlen(name));
+  SHashObj* table = getFunctionNameHash();
+  if (table) {
+    void* pVal = taosHashGet(table, name, strlen(name));
     if (NULL != pVal) {
       return *(int32_t*)pVal;
     }

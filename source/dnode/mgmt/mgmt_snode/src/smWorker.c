@@ -48,11 +48,11 @@ void smFreeRpcQitem(void *pItem) {
   pMsg->pCont = NULL;
 }
 
-static void smProcessRunnerQueue(SQueueInfo *pInfo, SRpcMsg *pMsg) {
+static void smProcessSnodeQueue(SQueueInfo *pInfo, SRpcMsg *pMsg) {
   SSnodeMgmt     *pMgmt = pInfo->ahandle;
   const STraceId *trace = &pMsg->info.traceId;
 
-  dDebug("msg:%p %d, get from snode-stream-runner queue", pMsg, pMsg->msgType);
+  dDebug("msg:%p %d, get from snode worker queue", pMsg, pMsg->msgType);
   
   int32_t code = sndProcessStreamMsg(pMgmt->pSnode, pInfo->workerCb, pMsg);
   if (code < 0) {
@@ -327,6 +327,10 @@ static int32_t smDispatchStreamTriggerRsp(struct SDispatchWorkerPool *pPool, voi
     sessionId = pAhandle->sessionId;
   }
 
+  if (sessionId >= STREAM_TRIGGER_FIRST_RECALC_SESSIONID &&
+      sessionId < STREAM_TRIGGER_FIRST_RECALC_SESSIONID + STREAM_TRIGGER_RECALC_SESSIONS) {
+    sessionId = STREAM_TRIGGER_HISTORY_SESSIONID;
+  }
   int64_t  buf[] = {streamId, taskId, sessionId};
   uint32_t hashVal = MurmurHash3_32((const char *)buf, sizeof(buf));
   *pWorkerIdx = hashVal % tsNumOfStreamTriggerThreads;
@@ -355,7 +359,7 @@ int32_t smStartWorker(SSnodeMgmt *pMgmt) {
       .min = tsNumOfStreamRunnerThreads,
       .max = tsNumOfStreamRunnerThreads,
       .name = "snode-stream-runner",
-      .fp = (FItem)smProcessRunnerQueue,
+      .fp = (FItem)smProcessSnodeQueue,
       .param = pMgmt,
       .poolType = QUERY_AUTO_QWORKER_POOL,
       .stopNoWaitQueue = true,
@@ -366,6 +370,29 @@ int32_t smStartWorker(SSnodeMgmt *pMgmt) {
     return code;
   }
   taosQueueSetFreeFp(pMgmt->runnerWorker.queue, smFreeRpcQitem);
+  for (int32_t index = 0; index < SNODE_HISTORY_RUNNER_QUEUES; ++index) {
+    STaosQueue *queue = tQueryAutoQWorkerAllocQueue(pMgmt->runnerWorker.pool, pMgmt, (FItem)smProcessSnodeQueue);
+    if (queue == NULL) {
+      dError("failed to allocate snode history runner queue:%d since %s", index, tstrerror(terrno));
+      return terrno;
+    }
+    taosQueueSetFreeFp(queue, smFreeRpcQitem);
+    pMgmt->historyRunnerQueues[index] = queue;
+  }
+
+  // A reload probe can synchronously validate or replicate a checkpoint through mnode.
+  // The receiving peer must be able to serve that I/O while a probe is in flight.
+  cfg.min = 1;
+  cfg.max = 1;
+  cfg.name = "snode-stream-checkpoint";
+  TAOS_CHECK_RETURN(tSingleWorkerInit(&pMgmt->checkpointWorker, &cfg));
+  taosQueueSetFreeFp(pMgmt->checkpointWorker.queue, smFreeRpcQitem);
+  cfg.name = "snode-stream-reload";
+  TAOS_CHECK_RETURN(tSingleWorkerInit(&pMgmt->reloadWorker, &cfg));
+  taosQueueSetFreeFp(pMgmt->reloadWorker.queue, smFreeRpcQitem);
+  cfg.name = "snode-stream-reload-status";
+  TAOS_CHECK_RETURN(tSingleWorkerInit(&pMgmt->reloadStatusWorker, &cfg));
+  taosQueueSetFreeFp(pMgmt->reloadStatusWorker.queue, smFreeRpcQitem);
 
   SDispatchWorkerPool* pTriggerPool = &pMgmt->triggerWorkerPool;
   pTriggerPool->max = tsNumOfStreamTriggerThreads;
@@ -389,7 +416,14 @@ int32_t smStartWorker(SSnodeMgmt *pMgmt) {
 }
 
 void smStopWorker(SSnodeMgmt *pMgmt) {
+  tSingleWorkerCleanup(&pMgmt->reloadStatusWorker);
+  tSingleWorkerCleanup(&pMgmt->reloadWorker);
+  tSingleWorkerCleanup(&pMgmt->checkpointWorker);
   tSingleWorkerCleanup(&pMgmt->runnerWorker);
+  for (int32_t index = 0; index < SNODE_HISTORY_RUNNER_QUEUES; ++index) {
+    taosCloseQueue(pMgmt->historyRunnerQueues[index]);
+    pMgmt->historyRunnerQueues[index] = NULL;
+  }
   tDispatchWorkerCleanup(&pMgmt->triggerWorkerPool);
   dDebug("snode workers are closed");
 }
@@ -441,9 +475,44 @@ int32_t smPutMsgToQueue(SSnodeMgmt *pMgmt, EQueueType qtype, SRpcMsg *pRpc) {
 
 int32_t smPutMsgToRunnerQueue(SSnodeMgmt *pMgmt, SRpcMsg *pMsg) {
   SSingleWorker *pWorker = &pMgmt->runnerWorker;
+  if (pMsg->msgType == TDMT_STREAM_TRIGGER_CALC && pMsg->pCont != NULL &&
+      pMsg->contLen >= (int32_t)(sizeof(SMsgHead) + sizeof(int32_t) + 3 * sizeof(int64_t))) {
+    const char *body = (const char *)pMsg->pCont + sizeof(SMsgHead);
+    int32_t frameLength = 0;
+    memcpy(&frameLength, body, sizeof(frameLength));
+    if (frameLength >= (int32_t)(3 * sizeof(int64_t)) &&
+        frameLength <= pMsg->contLen - (int32_t)(sizeof(SMsgHead) + sizeof(frameLength))) {
+      int64_t streamId = 0;
+      int64_t sessionId = 0;
+      const char *identity = body + sizeof(frameLength);
+      memcpy(&streamId, identity, sizeof(streamId));
+      memcpy(&sessionId, identity + 2 * sizeof(int64_t), sizeof(sessionId));
+      if (sessionId == STREAM_TRIGGER_HISTORY_SESSIONID ||
+          (sessionId >= STREAM_TRIGGER_FIRST_RECALC_SESSIONID &&
+           sessionId < STREAM_TRIGGER_FIRST_RECALC_SESSIONID + STREAM_TRIGGER_RECALC_SESSIONS)) {
+        uint32_t index = MurmurHash3_32((const char *)&streamId, sizeof(streamId)) % SNODE_HISTORY_RUNNER_QUEUES;
+        dTrace("msg:%p, stream:0x%" PRIx64 ", history runner queue:%u", pMsg, streamId, index);
+        return taosWriteQitem(pMgmt->historyRunnerQueues[index], pMsg);
+      }
+    }
+  }
 
   dTrace("msg:%p, put into worker %s", pMsg, pWorker->name);
   return taosWriteQitem(pWorker->queue, pMsg);
+}
+
+int32_t smPutMsgToReloadQueue(SSnodeMgmt *pMgmt, SRpcMsg *pMsg) {
+  // CLOSED and THAW must stay ordered with ARM. Only read-only, nonblocking checks bypass it.
+  SStreamReloadProbe probe = {0};
+  if (pMsg->pCont && pMsg->contLen > (int32_t)sizeof(SMsgHead) &&
+      !tDeserializeStreamReloadProbe((const SMsgHead *)pMsg->pCont + 1, pMsg->contLen - sizeof(SMsgHead), &probe) &&
+      (probe.mode == STREAM_RELOAD_RESTORED || probe.mode == STREAM_RELOAD_VERIFY_STOP))
+    return taosWriteQitem(pMgmt->reloadStatusWorker.queue, pMsg);
+  return taosWriteQitem(pMgmt->reloadWorker.queue, pMsg);
+}
+
+int32_t smPutMsgToCheckpointQueue(SSnodeMgmt *pMgmt, SRpcMsg *pMsg) {
+  return taosWriteQitem(pMgmt->checkpointWorker.queue, pMsg);
 }
 
 int32_t smPutMsgToTriggerQueue(SSnodeMgmt *pMgmt, SRpcMsg *pMsg) {

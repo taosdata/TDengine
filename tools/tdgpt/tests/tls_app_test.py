@@ -8,7 +8,6 @@ import ssl
 import sys
 
 import pytest
-from flask_testing import TestCase
 
 # Add parent directory to path for imports
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
@@ -29,34 +28,37 @@ def isolated_configure():
         Configure._instance = previous
 
 
-class TestTLSAppWithoutTLS(TestCase):
+@pytest.fixture
+def flask_client():
+    app.testing = True
+    AppLogger.set_handler(os.devnull)
+    with app.test_client() as client:
+        yield client
+
+
+class TestTLSAppWithoutTLS:
     """Test Flask app routes work without TLS enabled"""
 
-    def create_app(self):
-        app.testing = True
-        AppLogger.set_handler(os.devnull)
-        return app
-
-    def test_index_without_tls(self):
+    def test_index_without_tls(self, flask_client):
         """Test index endpoint works without TLS"""
-        response = self.client.get('/')
+        response = flask_client.get('/')
         assert response.status_code == 200
 
-    def test_status_without_tls(self):
+    def test_status_without_tls(self, flask_client):
         """Test status endpoint works without TLS"""
-        response = self.client.get('/status')
+        response = flask_client.get('/status')
         assert response.status_code == 200
         data = response.get_json()
         assert data['status'] == 'ready'
 
-    def test_list_services_without_tls(self):
+    def test_list_services_without_tls(self, flask_client):
         """Test list services endpoint works without TLS"""
-        response = self.client.get('/list')
+        response = flask_client.get('/list')
         assert response.status_code == 200
 
-    def test_list_models_without_tls(self):
+    def test_list_models_without_tls(self, flask_client):
         """Test list models endpoint works without TLS"""
-        response = self.client.get('/models')
+        response = flask_client.get('/models')
         assert response.status_code == 200
 
 

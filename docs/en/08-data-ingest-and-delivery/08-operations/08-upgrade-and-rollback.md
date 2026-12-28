@@ -74,7 +74,13 @@ For configurations the script cannot handle, record progress and stop old tasks 
 
 First check target version combinations against the [Compatibility matrix](../09-reference/07-compatibility.md). taosX and every connected agent must use the same version. With Xnode DSN protection enabled, coordinate related management, Explorer, and execution components according to [TLS, DSNs, and sensitive files](../07-deployment-and-security/06-tls-and-secrets.md). Do not replace only one executable.
 
-Plan task interruptions for single-node deployments and confirm that source rereads or agent caches cover maintenance. Even with multiple nodes, confirm other nodes' capacity, networks, plugins, and required files before considering draining.
+**Stop all managed tasks before the first upgrade to the new Xnode task control protocol.** This applies even when you upgrade mnodes one at a time. `DRAIN XNODE` does not replace stopping the tasks.
+
+1. Record which tasks to resume and suspend new starts and migrations. Run `STOP XNODE TASK` on the old version. Check `SHOW XNODE TASKS`, `SHOW XNODE JOBS`, and the execution logs to confirm that each task, job, and associated taosX-Agent collector has stopped and that related transactions have finished. Do not proceed without confirmation.
+2. While versions coexist, keep tasks stopped. Do not start or migrate tasks or change cluster membership, even after a leader change or reconnection.
+3. Verify the versions of all mnodes (including learners), `xnoded`, managed taosX instances, participating taosX-Agent instances, and query clients. Explicitly run `START XNODE TASK` for each original task you want to resume. Do not start old jobs directly. Verify placement and data continuity.
+
+For routine maintenance, plan task interruptions for single-node deployments and confirm that source rereads or agent caches cover maintenance. Even with multiple nodes, confirm other nodes' capacity, networks, plugins, and required files before considering draining.
 
 `DRAIN XNODE` reassigns existing tasks to other nodes. It does not automatically copy source files, certificates, or caches from the original execution node. See [Xnode management](../../05-tdengine-sql/08-cluster-management/02-xnode.md) for commands and permissions. Verify data from takeover tasks after draining.
 
@@ -105,6 +111,8 @@ An accessible interface or started service is only part of the checks. End the m
 If verification finds an issue, record the step, task, record, and difference, then decide whether to roll back using preapproved conditions. Do not end maintenance merely because the upgrade command exited successfully.
 
 ## 5. Rollback conditions and steps {#rollback-conditions-and-steps}
+
+When upgrading the Xnode task control protocol, a direct downgrade or rejoining an old replica is unsupported once a transaction containing a new-format record enters the replication log. A command timeout does not rule out such a write. If recovery is necessary, use the backup and restore procedure verified before the upgrade.
 
 Before rollback, confirm that the old version can read the metadata, configuration, and execution-host recovery state to restore, that old plugins and sources/targets remain compatible, and that a usable database recovery plan exists. In particular, metadata changes across v3.4 cannot be handled by merely replacing old binaries.
 

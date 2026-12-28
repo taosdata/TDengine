@@ -311,13 +311,15 @@ int32_t shellSubscribe(char *command) {
 
       int32_t     numFields = taos_field_count(pRes);
       TAOS_FIELD *fields = taos_fetch_fields(pRes);
-      int32_t     precision = taos_result_precision(pRes);
+      TAOS_FIELD_E *ext = taos_fetch_fields_e(pRes);
+      int32_t fallback = ext ? 0 : taos_result_precision(pRes);
       timezone_t  tz = (timezone_t)taos_get_result_tz(pRes);
       int32_t    *length = taos_fetch_lengths(pRes);
 
       if (!headerPrinted && fields != NULL && numFields > 0) {
         for (int32_t i = 0; i < numFields; i++) {
-          width[i] = shellCalcColWidth(fields + i, precision);
+          width[i] = shellCalcColWidth(fields + i,
+                                       ext ? ext[i].precision : fallback);
         }
         shellPrintHeader(fields, width, numFields);
         headerPrinted = true;
@@ -327,7 +329,8 @@ int32_t shellSubscribe(char *command) {
         for (int32_t i = 0; i < numFields; i++) {
           putchar(' ');
           shellPrintField((const char *)row[i], fields + i, width[i],
-                          length ? length[i] : 0, precision, tz);
+                          length ? length[i] : 0,
+                          ext ? ext[i].precision : fallback, tz);
           putchar(' ');
           putchar('|');
         }

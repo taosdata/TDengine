@@ -19,6 +19,8 @@ OPC DA 接入在能访问 OPC DA Server 的 Windows 主机上采集当前点值�
 
 请源端管理员提供 Server 主机、ProgID、一个可读点位、类型、当前值、质量和时间戳。确认实际服务账号有 COM/DCOM 的启动、激活和访问权限。交互登录用户能浏览，不代表 Agent 服务账号可用。
 
+跨网段部署时，仅检查 DCOM 权限和 RPC 端口还不够。请网络管理员核对沿途的防火墙、网闸和访问控制列表（ACL），确认已双向放通所需流量：Windows 采集主机能向 OPC DA 服务器发送请求，也能收到服务器的响应。如果使用 DCOM 回调，还要允许服务器向采集主机发起回调。
+
 由有权限的 TDengine TSDB 管理员在 taosExplorer 的“数据浏览器”或 taos CLI 中创建独立目标库，例如 `CREATE DATABASE opcda_demo PRECISION 'ms';`。确认 OPC 插件匹配；远端 DCOM 权限和防火墙按源端策略配置，不要用放开所有用户或全部端口的方式排障。
 
 ## 2. 最小配置 {#最小配置}
@@ -102,6 +104,14 @@ taosX 先连接主地址，仅在连接失败、服务器通信故障或操作�
 - 仍需 Windows taosX 或 taosX-Agent，不提供执行主机冗余，也不控制 DCS 自身的主备角色。
 
 :::
+
+### 2.4 双 Agent 热备 {#双-agent-热备}
+
+**故障切换服务地址**用于切换 OPC DA 服务器。要在采集主机故障时继续采集，请为同一个点位轮询任务配置 [双 Agent 热备](../../../../12-operations-and-tooling/03-components/07-taosx-agent/03-high-availability.md#opc-ua-agent-hot-standby)。两台 taosX-Agent 同时轮询并在各自的磁盘上缓存数据，只有当前写主向目标库写入。
+
+1. 在两台 Windows 主机上分别注册 taosX-Agent，并连接到同一个 taosX 实例。分别用两端的服务账号确认能通过 COM/DCOM 读取同一 OPC DA 服务器上的测试点。
+2. 在 taosExplorer 新建 OPC DA 任务，选择不同的 **首选 Agent** 和 **备用 Agent**，设置 **回看窗口（秒）**。留空时默认为 30 秒。已有单 Agent 任务不能直接改成热备任务。
+3. 在测试环境启动任务，确认两端都在采集。在任务列表的 **代理** 列查看当前写主。停止写主上的 taosX-Agent 服务，待备用端接管后，改变测试点的值，核对目标表中的值、时间戳和质量。恢复原写主的服务，确认它作为备用端继续采集。
 
 ## 3. 验收 {#验收}
 

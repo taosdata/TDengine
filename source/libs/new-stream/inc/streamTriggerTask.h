@@ -27,6 +27,7 @@
 #include "tcompare.h"
 #include "theap.h"
 #include "tobjpool.h"
+#include "trbtree.h"
 #include "tringbuf.h"
 #include "tsimplehash.h"
 #include "ttrace.h"
@@ -85,11 +86,13 @@ typedef struct {
 typedef struct {
   SStreamTaskAddr         addr;
   int64_t                 startVer;
+  int64_t                 replayStartVer;
   int64_t                 savedVer;
   int64_t                 cursor;
   uint32_t                nextPageSeq;
   uint64_t                activeAttemptSerial;
   bool                    completed;
+  bool                    restartReplayLookupPending;
   bool                    expectedValid;
   bool                    roundParticipant;
   bool                    roundResponded;
@@ -142,7 +145,6 @@ typedef struct {
   bool                              handled;
 } SSTriggerNestedPseudoAttempt;
 
-#define STREAM_MANUAL_RECALC_RETRY_BACKOFF_MS 100
 
 // #define SKIP_SEND_CALC_REQUEST
 
@@ -154,6 +156,7 @@ typedef struct SSTriggerVirtTableInfo {
   SArray *pTrigColRefs;  // SArray<SSTriggerTableColRef>
   SArray *pCalcColRefs;  // SArray<SSTriggerTableColRef>
   SArray *tbGids;        // SArray<int64_t>
+  SArray *pSourceUids;   // SArray<int64_t>, resolved from selected virtual columns
   // True after trigger and calculation column references are built for this table.
   // Reset whenever either reference array is discarded and rebuilt.
   bool    colRefsInitialized;
@@ -176,6 +179,7 @@ typedef struct SSTriggerOrigTableInfo {
   SSHashObj *physicalSlots[2];      // physical colId -> STPhysicalWalSlot
   SSHashObj *walLogicalColumns[2];  // logical slot -> dense array of STPhysicalWalSlot pointers
   SArray    *pVtbUids;     // SArray<int64_t>
+  SArray    *pCalcVtbUids; // SArray<int64_t>
 } SSTriggerOrigTableInfo;
 
 typedef struct SSTriggerWindow {
@@ -186,6 +190,10 @@ typedef struct SSTriggerWindow {
   uint64_t    stateWindowId;  // one-based original row position for STATE S/E
   bool        stateZeroPending;
 } SSTriggerWindow;
+
+typedef struct SSTriggerRepairDueWindow {
+  SSTriggerWindow window;
+} SSTriggerRepairDueWindow;
 
 typedef struct SSTriggerPrevWindowSnapshot {
   STimeWindow range;
@@ -200,6 +208,7 @@ typedef struct SSTriggerNotifyWindow {
   int64_t     countWindowIndex;
   bool        forceWinOpen;
   bool        winOpenEmitted;
+  bool        historyOpenConfirmedAtProgress;
   bool        stateZeroPending;
   bool        stateWindowOpen;
   bool        collapsedParent;
@@ -363,6 +372,7 @@ typedef struct SSTriggerRealtimeGroup {
   TD_DLIST_NODE(SSTriggerRealtimeGroup);
 
   SSHashObj *pWalMetas;  // Virtual: reader key; non-virtual: vgId
+  SSHashObj *pCalcWalMetas;  // Virtual reader key, for source-selected streams using trigger rows
   // Virtual EXT trigger readers only: consumed ekey per reader key. INT64_MIN
   // marks a reader that has been seen but has nothing consumed yet. Lets a
   // reader that has not yet delivered rows past the group threshold accept its
@@ -397,6 +407,10 @@ typedef struct SSTriggerRealtimeGroup {
   };
   STimeWindow prevWindow;                // last closed window or initial interval cursor
   bool        hasClosedWindow;           // the initial interval cursor is not a closed window
+  bool        hasStartupOverlap;         // Only the initial time windows can span the history cutoff.
+  TSKEY       startupLastTs;
+  bool        startupPending;
+  SArray     *pStartupLimits;            // SStartupReadLimit, only while an overlapping backfill window is open
   TSKEY       prevWindowRepairThrough;   // latest applied automatic COUNT replay frontier
   STimeWindow prevParentWindow;          // last closed parent event window
   bool        hasClosedParentWindow;
@@ -417,11 +431,37 @@ typedef struct SSTriggerRealtimeGroup {
   SArray *pStateReplayClocks;
   bool stateReplayValidated;
 
+  // Fixed MAX_DELAY cutoff while a TIME_ALIGN round is drained across capped requests.
+  // Store a stable object-pool node index instead of a window pointer so growing the shared
+  // window pool cannot invalidate the cursor. Live-window mutations advance the generation
+  // and restart the cursor once without requiring every batch to rescan processed windows.
+  int64_t  maxDelayRoundCutoff;
+  int64_t  maxDelayRoundDelayNs;
+  int64_t  maxDelayRoundNextIdx;
+  uint64_t windowsGeneration;
+  uint64_t maxDelayRoundWindowsGeneration;
+  bool     hasMaxDelayRound;
+  // Cache the earliest delay deadline from a complete scan, invalidated by window generation or delay changes.
+  int64_t  maxDelayScanEarliest;
+  int64_t  maxDelayScanDelayNs;
+  uint64_t maxDelayScanWindowsGeneration;
+  bool     maxDelayScanValid;
+  // A due window remains owed while its predecessor repair is pending.
+  bool     maxDelayRepairDue;
+  SArray  *pMaxDelayRepairWindows;
+  bool     maxDelayRepairPrefixPending;
+  // Admit at most one MAX_DELAY round between input polls.
+  bool     maxDelayAwaitingInput;
+  int64_t  maxDelayInputBarrierDeadline;
+  bool     nestedCollectedInRound;
   int64_t  nextExecTime;  // used for max delay and batch window mode
   HeapNode heapNode;      // used for max delay and batch window mode
+  bool     inMaxDelayHeap;
   int64_t  nestedCalcDeadline;
   int64_t  nestedPendingParamCount;
   bool     nestedCalcIndexed;
+  int64_t  nestedLeafDeadline;
+  bool     nestedLeafDeadlineValid;
   HeapNode nestedCalcHeapNode;
 
   // Idle trigger fields
@@ -440,6 +480,9 @@ typedef struct SSTriggerHistoryGroup {
   int64_t                         gid;
   TD_DLIST_NODE(SSTriggerHistoryGroup);
 
+  STimeWindow recalcDataBounds;
+  TSKEY       recalcLastScanTs;
+  TSKEY       recalcScanEnd;
   SArray    *pVirtTableInfos;  // SArray<SSTriggerVirtTableInfo *>
   SSHashObj *pTableMetas;      // SSHashObj<tbUid, SSTriggerTableMeta>
 
@@ -469,6 +512,7 @@ typedef struct SSTriggerHistoryGroup {
     };
   };
 
+  TSKEY                     lastTriggerTs;             // latest qualifying row in a time window
   STimeWindow        prevWindow;                // the last closed window
   TSKEY              countWindowStart;
   int64_t            countWindowIndex;
@@ -486,6 +530,10 @@ typedef struct SSTriggerHistoryGroup {
   int64_t            prevParentWinStart;        // for event window trigger with parent windows
   bool               pendingWinOpen;            // for event window trigger and state window trigger
   SSTriggerCalcParam pendingWinParam;           // for event window trigger and state window trigger
+  bool               calcChecked;                // current history step already checked for this group
+  bool               inputPastNotifyProgress;
+  bool               pendingOpenConfirmedAtProgress;
+  bool               suppressNextOpenWindow;
   HeapNode           heapNode;
   bool               inMaxDelayHeap;
 
@@ -559,11 +607,20 @@ typedef struct SSTriggerWalProgress {
   int32_t                   timeAlignBoundLen;
   uint64_t                  timeAlignValidationAck;
   int64_t                   startVer;     // version to start realtime check
+  int64_t                   replayStartVer;  // runtime-only restart WAL cursor; not checkpointed
+  bool                      restartReplayLookupPending;  // replayStartVer awaits WAL ingest-time lookup
+  void                     *restartReplayRsp;            // bounded first-page copy while lookup decides
+  int32_t                   restartReplayRspLen;
+  int32_t                   restartReplayRspCode;
+  uint64_t                  restartReplayRspSeq;
+  bool                      restartReplayResponseExpected;
+  bool                      restartReplayRspStaged;
   int64_t                   stateHistoryStartVer;
   int64_t                   savedVer;     // version saved in checkpoint
   int64_t                   doneVer;      // version already processed
   int64_t                   lastScanVer;  // version of the last committed record in previous scan
   int64_t                   verTime;      // commit time of the last commit record in previous scan
+  SStreamWalArchivePages    archivePages;  // current cursor and verified archive-only successors
   // Highest WAL version of a table-block row (virtual table add/retire) already applied by this
   // reader. The table block carries the WAL version of the record that produced the change, so it
   // shares the WAL timeline with savedVer, but it needs its own watermark: the WAL window ends at
@@ -778,7 +835,7 @@ typedef struct SSTriggerExtProgress {
                                          // freed in stExtProgressDestroy and on next trigger
                                          // data response.
   SSDataBlock     *pCalcDataBlock;       // owned data block returned by CALC_DATA_EXT;
-                                         // borrowed by pSlices during %%trows calc;
+                                         // borrowed by pCalcSlices during %%trows calc;
                                          // freed in stExtProgressDestroy and on next CALC_DATA_EXT.
   int64_t          lastTsNs;             // driver-internal heuristic only;
                                          // NOT persisted, NOT in heartbeat,
@@ -976,8 +1033,13 @@ struct SSTriggerRealtimeContext {
   // every registry per group; invalidated when the task's refs array is replaced (registry patch).
   SSHashObj                   *pGidToExtRefs;
   int32_t                     curReaderIdx;
+  int32_t                     metaPullReaderIdx;
+  int32_t                     metaPullRoundRemaining;
+  bool                        metaPullRoundHasMore;
   bool                        catchUp;  // whether all readers have caught up the latest wal data
   bool                        continueToFetch;
+  bool                        walScanIncomplete;  // archive skip budget exhausted on the current WAL page
+  int64_t                     archiveRepollDeadlineNs;  // monotonic, shared by the current reader batch
   SSTriggerVTablePatchContext patchContext;
   // Set when readers are added at runtime (e.g. calc readers deployed after the initial
   // binding publish). Their vnode-side task starts unbound and must receive SET_TABLE
@@ -993,7 +1055,8 @@ struct SSTriggerRealtimeContext {
   SSDataBlock *pDeleteBlock;
   SSDataBlock *pTableBlock;
   SArray      *pTempSlices;  // SSArray<{gid, uid, startIdx, endIdx}>
-  SArray      *pStaleExtDataBlocks;  // SArray<SSDataBlock*>; owns EXT blocks still borrowed by pSlices after rebind
+  // Owns EXT blocks still borrowed by pSlices or pCalcSlices after a rebind.
+  SArray      *pStaleExtDataBlocks;
   SSHashObj   *pRanges;      // SSHashObj<gid, STimeWindow>
 
   SSHashObj *pGroups;  // SSHashObj<gid, SSTriggerRealtimeGroup*>
@@ -1006,6 +1069,8 @@ struct SSTriggerRealtimeContext {
   Heap                   *pMaxDelayHeap;
   Heap                   *pNestedCalcHeap;
   int64_t                 nestedPendingParamCount;
+  int32_t                 maxDelayAwaitingInputCount;
+  bool                    nestedDueCollectionPending;
   SSTriggerRealtimeGroup *pMinGroup;
   SArray                 *groupsToDelete;
   SSHashObj              *pGroupColVals;  // SSHashObj<gid, SArray<SStreamGroupValue>*>
@@ -1014,7 +1079,8 @@ struct SSTriggerRealtimeContext {
 
   // these fields need to be cleared each round
   bool       needCheckAgain;
-  SSHashObj *pSlices;  // SSHashObj<uid, SSTriggerDataSlice>
+  SSHashObj *pSlices;  // Trigger slices retained until every group on the page is checked.
+  SSHashObj *pCalcSlices;  // Calc responses must not replace unchecked trigger input.
   SObjList   dumpTableUids;  // SObjList<{uid, vgId}>, backup ids for repeated check in one round
   // these fields are shared by all groups and need to reset for each group
   bool                         needPseudoCols;
@@ -1070,7 +1136,12 @@ struct SSTriggerRealtimeContext {
   SSTriggerTimeAlignValidation timeAlignValidation;
   struct STriggerResultChecks *resultChecks;  // pending destination checks owned by this session
   bool                         timeAlignRestart;
-  bool    boundDetermined;
+  // Restart lookups are task-wide. Hold every Reader's first WAL page until
+  // all ingests resolve so no group or recalc consumes a provisional range.
+  bool     restartReplayDecisionPending;
+  bool     restartReplayDeferredForStateHistory;
+  uint64_t nextRestartReplayRspSeq;
+  bool     boundDetermined;
   bool    recovering;
   bool    extCheckpointRecovered;
   bool    needAlignWalForExtTrigger;  // Mixed WAL/EXT trigger data must pull WAL rows before checking groups.
@@ -1100,7 +1171,11 @@ typedef struct SSTriggerTsdbProgress {
   SSTriggerPullRequestUnion pullReq;
   SArray                   *reqCids;     // SArray<col_id_t>
   SArray                   *metaUids;
+  SSHashObj                *pSourceGroups;
   SArray                   *pMetadatas;  // SArray<SSDataBlock*>
+  bool                      metaHasMore;
+  bool                      metaScanRestarted;
+  bool                      triggerDataHasMore;
   int64_t                   version;
   bool                      timeAlignBound;
   int64_t                   timeAlignStagedVersion;
@@ -1119,6 +1194,7 @@ typedef struct {
 } STimeAlignPrefixProbe;
 
 typedef struct SSTriggerHistoryContext {
+  bool                         forceNotifyHistory;
   struct SAlignedFutureRepair *alignedFuture;
   uint64_t                     alignedRepairId;
   TSKEY                        alignedInputFloor;
@@ -1153,6 +1229,12 @@ typedef struct SSTriggerHistoryContext {
   STimeWindow          stepRange;
   STimeWindow          openRepairPrevWindow;  // captured OPEN predecessor, possibly NULL
   bool                 isHistory;
+  bool                           startupCloses;  // calcRange holds the first and last inclusive close timestamps
+  int32_t                        startupVgId;  // captured by the realtime worker
+  STimeWindow                    startupStarts;
+  STimeWindow                    startupPrev;
+  SArray                        *pStartupLimits;
+  TSKEY                          startupCalcStart;
   bool                 openWindowRepair;
   bool                 stateWindowPreview;
   int32_t              statePreviewVgId;
@@ -1167,6 +1249,10 @@ typedef struct SSTriggerHistoryContext {
   bool                 pendingToFinish;
   SArray              *pContributors;  // SArray<SStreamRecalcContributor>
   struct SSTriggerRecalcRequest *pManualRecalcRequest;
+  SSHashObj                     *pManualRecalcGroups;
+  int32_t                        manualBatchReaderCount;
+  int32_t                        manualBatchError;
+  bool                           manualBatchRunnerFailurePending;
   int64_t              derivativeLogEpoch;
   uint64_t             progressStepId;
   uint64_t             nextProgressRequestToken;
@@ -1180,6 +1266,8 @@ typedef struct SSTriggerHistoryContext {
   bool                         timeAlignReady;
   bool                         timeAlignRestart;
   STimeWindow                  timeAlignOriginalScan;
+  int32_t                      timeAlignBoundaryRetries;
+  int64_t                      timeAlignBoundaryRetryAt;
   bool                         timeAlignRepair;
   SSTriggerTimeAlignValidation timeAlignValidation;
   struct STriggerResultChecks *resultChecks;  // pending destination checks owned by this session
@@ -1190,6 +1278,20 @@ typedef struct SSTriggerHistoryContext {
   int32_t                      bindingRoundRetries;
   SSHashObj *pReaderTsdbProgress;  // SSHashObj<vgId, SSTriggerTsdbProgress>
   int32_t    curReaderIdx;
+  size_t     historyPresencePageBytes;
+  size_t     historyPresenceMemoryLimit;
+  size_t     historyPresenceAllocMisses;
+  size_t     historyPresenceReaderFetches;
+  TSKEY      historyCommonEnd;
+  bool       historyCommonExecution;
+  bool       historyMetadataPrefetched;
+  STimeWindow historyPrefetchRange;
+  int64_t    historyPrefetchStartUs;
+  int64_t    historyMetaStartUs;
+  int64_t    historyMetaReadyUs;
+  int64_t    historyFirstDispatchUs;
+  int32_t    recalcBoundsReplies;
+  SArray    *recalcEnds;
 
   SSHashObj *pFirstTsMap;  // SSHashObj<gid, int64_t>, for sliding trigger
   int32_t    trigDataBlockIdx;
@@ -1208,7 +1310,6 @@ typedef struct SSTriggerHistoryContext {
 
   // these fields are shared by all groups and do not need to be destroyed
   bool                    reenterCheck;
-  int64_t                 checkedGroupGid;
   int32_t                 tbIter;
   SSTriggerVirtTableInfo *pCurVirTable;   // only for virtual tables
   SSTriggerTableMeta     *pCurTableMeta;  // only for non-virtual tables
@@ -1265,9 +1366,10 @@ typedef struct SSTriggerCalcSlot {
   SSTriggerCalcRequest req;  // keep in the first place
   uint64_t             generation;
   int64_t              vtableRetryAtMs;  // monotonic deadline; zero when no retry is pending
-  int64_t              manualRedeployDeadlineMs;  // Monotonic deadline for a manual Calc request.
+  int64_t              vtableRetryDeadlineMs;
   int32_t              vtableRetryDelayMs;
   bool                 createTableOnly;
+  bool                 countWindowDefUnsupported;  // old Runner rejected the optional definition frame
   TD_DLIST_NODE(SSTriggerCalcSlot);
 } SSTriggerCalcSlot;
 
@@ -1318,6 +1420,12 @@ typedef struct SSTriggerRecalcRequest {
   TSKEY                        alignedInputFloor;
   bool                       frozen;
   bool                       noMerge;
+  bool                         startupCloses;
+  int32_t                      startupVgId;
+  STimeWindow                  startupStarts;
+  STimeWindow                  startupPrev;
+  SArray                      *pStartupLimits;
+  bool                       notifyHistory;
   bool                       openWindowRepair;
   bool                       stateWindowPreview;
   int32_t                    statePreviewVgId;
@@ -1332,17 +1440,24 @@ typedef struct SSTriggerRecalcRequest {
   struct SStreamTriggerTask   *timeAlignRepairOwner;
   SArray                    *pRepairWaits;  // slot generations captured after original output dispatch
   bool                       retryScheduled;
+  uint64_t                   batchProgressStepId;
+  int32_t                    batchRunnerError;
   SStreamRecalcAttemptState *pPreparedAttempt;
   SStreamRecalcAttemptRef    attempt;
-  SListNode                 *pRetryWaitNode;
+  int64_t                    pendingSeq;
+  bool                       pendingIndexed;
+  SRBTreeNode                pendingIndexNode;
   TD_DLIST_NODE(SSTriggerRecalcRequest);
 } SSTriggerRecalcRequest;
 
 typedef TD_DLIST(SSTriggerRecalcRequest) SSTriggerRecalcReqList;
 
 typedef struct SSTriggerGroupPendingRecalc {
-  int64_t                progressTs;
-  SSTriggerRecalcReqList pendingRequests;
+  int64_t                 progressTs;
+  SSTriggerRecalcReqList  pendingRequests;
+  SSTriggerRecalcRequest *tailEkeyHead;  // first request in the trailing equal-ekey segment
+  int64_t                 nextPendingSeq;
+  SRBTree                 pendingIndex;  // ordered by calcRange.ekey, then descending insertion order
 } SSTriggerGroupPendingRecalc;
 
 typedef enum {
@@ -1372,6 +1487,7 @@ typedef struct SStreamTriggerTask {
   SSHashObj                        *timeAlignSeeds;
   SSHashObj                        *historyTimeAlignSeeds;
   int64_t                           lastTimeAlignId;
+  int32_t                           startupCloseRequests;  // queued or still delivering their outputs
   int32_t                           timeAlignRepairs;
   SRWLatch                          debugGaugesLock;
   SStreamTriggerCommonDebugGauges   commonDebugGauges;
@@ -1432,9 +1548,11 @@ typedef struct SStreamTriggerTask {
   bool    hasPartitionBy;
   bool    isRollup;
   bool    isVirtualTable;
+  bool    useVirtualTime;
   bool    isSuperTable;
   bool    stbPartByTbname;
   bool               partitionByTbname;  // Actual partition expression, including direct child sources.
+  SArray             *pTriggerSourceColIds;  // SArray<col_id_t>, empty preserves legacy source selection.
   bool    ignoreNoDataTrigger;
   bool    hasTriggerFilter;
   int8_t  precision;
@@ -1472,9 +1590,11 @@ typedef struct SStreamTriggerTask {
 
   // task info
   int32_t leaderSnodeId;
+  int32_t reloadCheckpointVersion;
   SRWLatch readerListLock;
   SArray *readerList;  // SArray<SStreamTaskAddr>
   SArray *runnerList;  // SArray<SStreamRunnerTarget>
+  SArray *pCalcReadVgIds;
 
   // virtual table info: old version, to be removed
   SSDataBlock *pVirDataBlock;
@@ -1507,6 +1627,7 @@ typedef struct SStreamTriggerTask {
 
   // boundary between realtime and history
   SSHashObj           *pHistoryCutoffTime;
+  SSHashObj           *pHistoryTimeWindows;  // filtered time windows and predecessor cursors
   SStreamProgressRange historyOriginalRange;
   bool                 historyOriginalRangeValid;
 
@@ -1527,7 +1648,6 @@ typedef struct SStreamTriggerTask {
   SList     *pRecalcRequests;       // SList<SSTriggerRecalcRequest>
   SSHashObj *pRecalcRequestMap;     // SSHashObj<gid, SSTriggerRecalcRequestList>
   SSHashObj *pGroupPendingRecalcs;  // SSHashObj<gid, SSTriggerGroupPendingRecalc>
-  SSTriggerRecalcReqList backoffRecalcRequests;
 
   SRWLatch userRecalcRequestLock;
   SArray  *pUserRecalcRequests;        // SArray<SStreamRecalcReq>
@@ -1537,10 +1657,29 @@ typedef struct SStreamTriggerTask {
 
   // runtime status
   volatile int8_t           checkpointSyncState;
+  volatile int64_t          checkpointSyncRequestId;  // in-flight startup request ID; 0 when idle
   volatile int8_t           historyFinished;
+  int32_t                  restartReplaySeconds;  // runtime-only snapshot fixed for one task activation
+  bool                     restartReplaySecondsValid;
+  bool                     fastRestartReplay;  // runtime-only: recovery allows a bounded WAL lookup
+  int64_t                  fastRestartReplayCutoffUs;  // runtime-only WAL ingest cutoff for fast replay
+  bool                     fastRestartRangeShortened;   // runtime-only: a reader actually skipped WAL prefix
   bool                     stateTrueForHistoryReplay;
   bool                     stateTrueForHistoryCheckpoint;
   volatile int8_t           realtimeStarted;
+  SRWLatch                  reloadAdmission;
+  bool                      reloadDetached;
+  int8_t                    reloadStandby;  // Recovery only. No output or checkpoint publication before commit.
+  int8_t                    reloadCheckpointRead;
+  int32_t                   reloadRecoveryWait;
+  int64_t                   reloadFreezeUntilNs;
+  int64_t                   reloadHandoffOperation;
+  int64_t                   reloadObservedOperation;
+  int64_t                   reloadObservedUntilNs;
+  int32_t                   parsedReloadVersion;
+  int32_t                   restoredReloadVersion;
+  int32_t                   reloadCheckpointError;
+  int32_t                   reloadReaderError;
   volatile int32_t          checkpointVersion;
   volatile int64_t          mgmtReqId;
   volatile int64_t          waitingMgmtReqId;
@@ -1550,6 +1689,9 @@ typedef struct SStreamTriggerTask {
   int64_t                   checkpointSyncRetryMonoUs;
   int64_t                   walCheckpointWakeId;  // Also checked by the timer before retrying delivery.
   int64_t                   historyPullRetryWakeId;
+  int64_t                   historyWakeId;
+  int64_t                   recalcWakeIds[STREAM_TRIGGER_RECALC_SESSIONS];
+  int64_t                   historyAlignFallbackWakeId;
   char                     *streamName;
   uint64_t                  nestedRecoveryGeneration;
   int32_t                   nestedRecoveryError;
@@ -1558,6 +1700,7 @@ typedef struct SStreamTriggerTask {
   SSTriggerRealtimeBundle  *pRealtimeBundle;
   SSTriggerRealtimeContext *pRealtimeContext;
   SSTriggerHistoryContext  *pHistoryContext;
+  SSTriggerHistoryContext  *pRecalcContexts[STREAM_TRIGGER_RECALC_SESSIONS];
   SSHashObj                *resultDispatches;  // live token pair -> calc slot and generation, under calcPoolLock
 } SStreamTriggerTask;
 
@@ -1626,7 +1769,11 @@ void        stTriggerTaskPrevTimeWindow(SStreamTriggerTask *pTask, STimeWindow *
 void        stTriggerTaskNextTimeWindow(SStreamTriggerTask *pTask, STimeWindow *pWindow);
 int32_t     stTriggerTaskDoGenCheckpoint(SStreamTriggerTask *pTask, uint8_t *buf, int64_t *pLen, int32_t version);
 int32_t     stTriggerTaskParseCheckpoint(SStreamTriggerTask *pTask, uint8_t *buf, int64_t len);
+int32_t     streamSyncStartupCheckpoint(SStreamTriggerTask *pTask, SEpSet *epSet);
 #ifdef BUILD_TEST
+bool stTriggerTestReloadRecoveryComplete(SStreamTriggerTask *task);
+bool stTriggerTestHandoffCheckpointDeferred(SStreamTriggerTask *task);
+int32_t stTriggerTestFreezeReload(SStreamTriggerTask *task, const SStreamReloadProbe *probe, int32_t *wait);
 int32_t stTriggerTestGenLegacyStateCheckpoint(SStreamTriggerTask *pTask, uint8_t *buf, int64_t *pLen, int32_t version);
 #endif
 int32_t     stTriggerTaskValidateExtHistory(const SStreamTriggerTask *pTask);
@@ -1652,6 +1799,7 @@ void stTriggerTestShrinkWalVersions(SSTriggerRealtimeContext *ctx,
                                     int64_t nowMonoUs);
 void stTriggerTestSetShadowCalloc(void *(*allocate)(int64_t, int64_t));
 void stTriggerTestPeriodPendingStats(SSTriggerRealtimeContext *pContext, int32_t *pCycles, int64_t *pGroups);
+int32_t stTriggerTestPeriodSeedGroups(SSTriggerRealtimeContext *pContext);
 void stTriggerTestTrimRealtimeContextBuffers(SSTriggerRealtimeContext *pContext);
 void stTriggerTestClearRealtimeContextBuffers(SSTriggerRealtimeContext *pContext);
 const SArray *stTriggerTestStateOrigins(const SSTriggerStateTrueForRuntime *pRuntime);
@@ -1680,6 +1828,7 @@ int32_t stTriggerTestTryPublishDirtyBindings(SSTriggerRealtimeContext *ctx);
 void stTriggerTestShrinkWalBlocks(SSTriggerRealtimeContext *ctx, int64_t nowMonoUs);
 bool stTriggerTestShouldResetWalBlockBeforePull(const SSDataBlock *pBlock, int64_t *pAllocBytes);
 int32_t stTriggerTestResetWalBlock(SSDataBlock **ppBlock, size_t *pDiscardedBytes);
+bool stTriggerTestCanResumeFromSavedCursor(const SStreamTriggerTask *pTask);
 #endif
 
 #ifdef __cplusplus

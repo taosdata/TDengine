@@ -24,8 +24,11 @@ First record the complete error, failing step, actual Windows host, service iden
 | `0x800401F3` / Invalid class string | Service address parsing, actual registered ProgID, deployment location | It is not equivalent to `REGDB_E_CLASSNOTREG`, and not all ProgIDs should be changed to space-separated names. |
 | `0x80040154` / Class not registered | Component registration, registry view, client/server architecture, and vendor-supported setup | An existing installation directory does not prove correct registration. |
 | `0x80070057` / The parameter is incorrect | Configuration, Server compatibility, service identity, and session differences | The error code alone does not prove a Session 0 issue. |
+| `0x800706BA` / The RPC server is unavailable | OPC DA service status, the RPC endpoint mapper and negotiated dynamic port, and access rules in both directions between subnets | Reaching the endpoint mapper does not guarantee that subsequent RPC calls will succeed. |
 | `0x80080005` / Server execution failed | Server startup state, launch/activation/access permissions, and Windows event logs | Switching to an administrator account or stopping the service is not a universal fix. |
 | Connection succeeds but no Point values arrive | Item ID, read permissions, quality, enabled Points, and target mappings | A successful connection does not prove collection and ingestion. |
+
+If several clients on the same Windows collection host report `0x800706BA`, give the network administrator both IP addresses and the time of the error. Ask them to check firewall or security gateway logs for rules that allow traffic in only one direction between the subnets. After any rule changes, repeat the connectivity check and read the test Point using the original service account.
 
 ## 2. Check the actual registered name and architecture {#check-the-actual-registered-name-and-architecture}
 

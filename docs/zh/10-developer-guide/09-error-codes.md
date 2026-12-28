@@ -411,6 +411,11 @@ TSDB 错误码包括 taosc 客户端和服务端，所有语言的连接器无�
 | 0x80000744 | Invalid correlation node                                                   | 相关子查询节点不符合数据契约。                                                                                | 保留现场和日志，github 上报 issue                                                                                                 |
 | 0x80000745 | Correlated subquery active call limit exceeded | 当前节点上同一根查询的活动相关调用数达到上限。 | 减少并发相关子查询调用。 |
 | 0x80000746 | Correlated subquery blocking call limit exceeded | 当前节点的新增阻塞相关调用数达到上限。 | 降低查询负载后重试。 |
+| 0x80000747 | Invalid block handoff plan: mode not decided or inconsistent | 查询计划的块交接模式未确定或前后不一致 | 保留现场和日志，github 上报 issue |
+| 0x80000748 | Operator does not implement block handoff | 查询计划要求块交接的算子未实现该能力 | 保留现场和日志，github 上报 issue |
+| 0x80000749 | Block handoff requires same-process execution | 块交接要求在同一进程内执行，当前并行计划跨进程 | 保留现场和日志，github 上报 issue |
+| 0x8000074A | Block handoff is not allowed in stream execution | 流式计算中不允许使用块交接 | 保留现场和日志，github 上报 issue |
+| 0x8000074B | Block handoff protocol mismatch | 块交接的生产者与消费者协议不一致 | 保留现场和日志，github 上报 issue |
 
 #### grant
 
@@ -644,6 +649,7 @@ TSDB 错误码包括 taosc 客户端和服务端，所有语言的连接器无�
 | 0x800026C9 | Correlated aggregate owner clause not found                                                           | 聚合提升找不到拥有者所在的 SQL 子句                     | 保留 SQL 和日志并上报问题                                   |
 | 0x800026E8 | Virtual table two-pass scan is not supported for this query                                            | 虚拟表上的重扫函数（如 PERCENTILE）查询形状不支持：聚合/窗口未直接位于虚拟扫描之上（中间存在 PROJECT/JOIN/SORT/PARTITION），或源表为外部（联邦）表 | 改写查询，使聚合/窗口直接作用于虚拟表                        |
 | 0x800026E9 | limit cannot be less than 0                                                                            | limit 值非法                                            | 检查并修正 SQL 语句                    |
+| 0x800026EA | ARCHIVE only supports INSERT INTO SELECT into a single existing child table                            | ARCHIVE 用于非子表目标，或用于 VALUES、FILE、自动建表等不支持的写入形式 | 改为写入单个已存在的子表，并使用 INSERT INTO ... ARCHIVE SELECT |
 | 0x800026FF | Parser internal error                                                                                  | 解析器内部错误                                          | 保留现场和日志，github 上报 issue      |
 | 0x80002700 | Planner internal error                                                                                 | 计划期内部错误                                          | 保留现场和日志，github 上报 issue      |
 | 0x80002701 | Expect ts equal                                                                                        | JOIN 条件校验失败                                       | 保留现场和日志，github 上报 issue      |
@@ -855,6 +861,7 @@ TSDB 错误码包括 taosc 客户端和服务端，所有语言的连接器无�
 | 0x8000701F | Failed to load stream timezone | 执行节点无法加载流任务配置的时区 | 安装所需时区数据，或改用节点支持的 IANA 时区 |
 | 0x80007020 | Stream vtable redeploy timeout | 虚拟表运行期改绑触发的流重部署未在限期内完成 | 检查 mnode 部署日志，DROP 后重建该流 |
 | 0x80007021 | Stream task is not ready | 流式计算任务尚未完成虚拟表绑定，暂不能取数 | 通常会自动补发绑定后恢复；若持续出现，在运行该流的 snode 上检查 Trigger 日志中的绑定补发与退避记录，并在 vnode 日志中检查 SET_TABLE 的接收与安装结果 |
+| 0x80007022 | Stream source precision exceeds virtual table precision | 流依赖的虚拟表引用了时间戳精度更高的来源 | 执行 `STOP STREAM`，逐层检查引用链。将来源改为精度相同或更低的表，或在精度足够的数据库中重建虚拟表，然后执行 `START STREAM` |
 | 0x80004100 | Stream task does not exist            | 流式计算任务不存在                    | 具体查看 server 端的错误日志       |
 | 0x80004118 | Stream rollup tag path is illegal     | ROLLUP BY 标签路径非法              | 检查并修正 rollup 标签路径         |
 | 0x80004119 | Invalid ROLLUP BY clause              | 流的 ROLLUP BY 子句非法             | 检查并修正建流语句                 |
@@ -864,6 +871,9 @@ TSDB 错误码包括 taosc 客户端和服务端，所有语言的连接器无�
 | 0x8000411D | External reader has no local SStreamTriggerReaderInfo; trigger must resend uid maxTs hash | 外部 reader 缺少本地流状态 | 保留现场和日志，github 上报 |
 | 0x8000411F | Influxdb tag key is too long or convert error | influxdb tag 的 key 或 value 长度不符合要求 | tag 名超过 64 个字符或者 tag 值超过 256 个字符，会报错。需要修改数据后，重新建流 |
 | 0x80004120 | External timestamp primary key is finer than the microsecond stream cursor | 外部源时间戳主键的精度高于流 reader 使用的微秒游标（如 SQL Server `datetime2(7)` / `datetimeoffset(7)`） | 将外部表时间列的小数精度调整为 6 位或更低后重建流 |
+| 0x80004121 | Stream has no notification URL for historical recalculation | 流未配置 WebSocket 通知地址 | 对已配置通知地址的流发起历史通知补发 |
+| 0x80004122 | Invalid notification persist database in create stream clause | `NOTIFY_PERSIST` 未指定有效的库名，或流运行期间目标库被删除或重建 | 建流失败时，将 `NOTIFY_PERSIST` 改为有效的现有库名后重试。运行期间目标库失效时，先确认需保留的通知数据并保存流定义，再删除受影响的流，并使用有效的目标库重建 |
+| 0x80004123 | Notification persist super table schema is incompatible with the running stream | 目标库中的 `stream_notifications` 是虚拟超级表、设置了 `KEEP`，或列与标签不符合通知表的固定结构 | 检查目标库中的同名超级表，或改用符合要求且没有同名表冲突的数据库创建流 |
 
 #### xnode
 
@@ -879,7 +889,7 @@ TSDB 错误码包括 taosc 客户端和服务端，所有语言的连接器无�
 | 0x80008008 | Xnode xnoded exec failure                             | xnode 进程已退出                                      | 检查 xnoded 进程并重启 taosd                  |
 | 0x80008009 | Xnode xnoded URL is not accessible                    | xnoded 进程未运行                                     | 重启 taosd                                     |
 | 0x8000800A | Xnode xnoded response is null                         | xnoded 响应错误                                       | 重试                                            |
-| 0x8000800C | Xnode request action response not success code        | xnode 请求失败                                       | 检查配置并重试                                  |
+| 0x8000800C | Xnode request action response not success code | xnoded 返回未单独分类的错误，或响应格式不符合预期 | 检查 taosd 和 xnoded 日志，确认失败原因后再决定是否重试 |
 | 0x8000800D | Xnode first-time setup requires username and password | 创建 XNODE 时未提供用户名和密码的错误                | 修正 SQL                                        |
 | 0x8000800E | Xnode username or password error when setup           | 创建 XNODE 时用户名和密码错误                        | 检查用户名和密码                                |
 | 0x8000800F | Xnode task already exist                              | Xnode 任务已经存在                                    | 检查任务配置并修正                              |
@@ -901,15 +911,15 @@ TSDB 错误码包括 taosc 客户端和服务端，所有语言的连接器无�
 | 0x80008025 | No privilege to access xnode task                     | 没有权限操作 xnode 的任务                             | 检查当前用户是否有权限操作 xnode 任务            |
 | 0x80008026 | Xnode DSN protection failed                           | Xnode DSN 保护校验失败                                | 检查 DSN 配置及数据源保护策略后重试              |
 | 0x80008027 | Connection info changed, please re-enter the password and other sensitive values | 连接信息已变更，请重新输入密码等敏感信息 | 修改连接地址等字段后重新输入密码等敏感信息再保存 |
-| 0x80008028 | Xnode is already owned by another cluster             | taosx 已被其他 TDengine 集群纳管                        | 在原集群执行 DROP XNODE 后再注册              |
+| 0x80008028 | Xnode is already owned by another cluster | `CREATE XNODE` 指定的 taosX 实例已被其他 TDengine 集群纳管 | 确需迁移时，先在原集群执行 `DROP XNODE`，再在新集群注册 |
 | 0x80008029 | Invalid xnode task type                               | 创建任务时，`TYPE` 的值不是 `replica`（不区分大小写）               | 创建双活任务时使用 `WITH TYPE 'replica'`，创建普通任务时省略 `TYPE` |
 | 0x8000802A | Option not supported by replica xnode task            | 创建或修改双活任务时，使用了 `FROM DATABASE`、`FROM TOPIC`、`TO DATABASE`、`PARSER` 或 `VIA` | 通过 `FROM` 和 `TO` 指定源端和目标端 DSN，并移除不支持的选项      |
 | 0x8000802B | DSN parameter %s is reserved for replica xnode task   | 创建或修改普通任务时，源端 DSN 包含保留参数 `replica` 或 `msg.consume.excluded` | 移除普通任务源端 DSN 中的保留参数；需要双活任务时，使用 `WITH TYPE 'replica'` 创建 |
 | 0x8000802C | Xnode credential does not match the existing credential; use ALTER XNODE SET USER ... PASS ... or ALTER XNODE SET TOKEN ... to update it | `CREATE XNODE` 传入的用户名/密码或 token 与集群已有的 XNode 凭证不一致 | 使用 `ALTER XNODE SET USER ... PASS ...` 或 `ALTER XNODE SET TOKEN ...` 更新凭证；详见[修改密码的影响与操作](../05-tdengine-sql/07-user-and-privilege/03-password-change-impact.md) |
 | 0x8000802D | A relational target table can be written by one task only. | 另一个任务已使用同一张关系数据库目标表 | 选择其他目标表，或删除占用该目标表的任务 |
-| 0x8000802E | Xnode is busy, please retry later | 同一 Xnode 上正在执行启动、DRAIN 或 UNDRAIN 等生命周期操作 | 等待当前操作完成后重试 |
+| 0x8000802E | Xnode is busy, please retry later | 执行 `DRAIN XNODE` 或 `UNDRAIN XNODE` 时，同一节点上仍有操作在进行 | 等待当前操作完成后重试；迁移进度可通过 `SHOW XNODE JOBS` 查看 |
 | 0x8000802F | No xnode job matches the condition | `REBALANCE XNODE JOBS` 的过滤条件没有匹配到任何 Job，或系统中还没有 Job | 检查过滤条件；Job 尚未创建时先创建任务或 Job |
-| 0x80008030 | Xnode still has jobs | 执行 `UNDRAIN XNODE` 时节点仍有 Job | 删除或迁移这些 Job 后重试 `UNDRAIN XNODE` |
+| 0x80008030 | Xnode still has jobs | 执行 `UNDRAIN XNODE` 时节点仍有 Job，节点保持 `drain` 状态 | 根据提示中的节点 ID 和剩余数量核对 `SHOW XNODE JOBS`，迁移或删除这些 Job 后重试 |
 
 #### 备份/恢复
 
@@ -970,39 +980,55 @@ Java 连接器可能报错的错误码包括 4 种：
 | 0x2306 | Batch is empty!                                                 | prepareStatement 没有绑定参数                  | prepareStatement 添加参数后再执行 executeBatch                                           |
 | 0x2307 | Can not issue data manipulation statements with executeQuery()  | api 调用错误                                   | 更新操作应该使用 executeUpdate()，而不是 executeQuery()                                  |
 | 0x2308 | Can not issue SELECT via executeUpdate()                        | api 调用错误                                   | 查询操作应该使用 executeQuery()，而不是 executeUpdate()                                  |
+| 0x2309 | invalid sql for executeQuery: (?)                               | 用 executeQuery() 执行了非查询 SQL              | 改用 executeUpdate() 或 execute()（历史兼容错误码，当前驱动不再主动抛出）                  |
+| 0x230A | Database not specified or available                             | 未指定数据库或数据库不可用                            | 在 URL 中指定数据库名，或先执行 USE 切换到可用数据库（历史兼容错误码，当前驱动不再主动抛出）                 |
+| 0x230B | invalid sql for executeUpdate: (?)                              | 用 executeUpdate() 执行了查询 SQL              | 改用 executeQuery() 或 execute()（历史兼容错误码，当前驱动不再主动抛出）                   |
+| 0x230C | invalid sql for execute: (?)                                    | 传入 execute() 的 SQL 不合法                   | 检查 SQL 语法与当前连接上下文（历史兼容错误码，当前驱动不再主动抛出）                               |
 | 0x230D | parameter index out of range                                    | 参数越界                                       | 请检查参数的合理范围                                                                     |
 | 0x230E | connection already closed                                       | 连接已经关闭                                   | 请检查 Connection 是否关闭后再次使用，或是连接是否正常                                   |
 | 0x230F | unknown sql type in tdengine                                    | 不支持的数据类型                               | 请检查 TDengine 支持的 Data Type 类型                                               |
 | 0x2310 | can't register JDBC-JNI driver                                  | 不能注册 JNI 驱动                              | 请检查 url 是否填写正确                                                                  |
+| 0x2311 | can't register JDBC-RESTful driver                              | RESTful 驱动注册失败                           | 检查驱动 jar 是否完整、是否被同名驱动覆盖；RESTful 连接已废弃，建议迁移到 WebSocket（历史兼容错误码，当前驱动不再主动抛出） |
+| 0x2312 | url is not set                                                  | JDBC URL 为空或前缀不正确                        | 检查 URL 是否以 jdbc:TAOS://、jdbc:TAOS-WS:// 或 jdbc:TAOS-RS:// 开头        |
+| 0x2313 | invalid sql                                                     | SQL 为空或不合法                               | 检查传入的 SQL 是否为空字符串（历史兼容错误码，当前驱动不再主动抛出）                               |
 | 0x2314 | numeric value out of range                                      | 数字类型超出范围                               | 请检查获取结果集中数值类型是否使用了正确的接口                                           |
 | 0x2315 | unknown taos type in tdengine                                   | 参数传递错误                                   | 在 TDengine 数据类型与 JDBC 数据类型转换时，是否指定了正确的 TDengine 数据类型 |
+| 0x2316 | unknown timestamp precision                                     | 时间戳精度取值非法                                | 检查数据库精度与连接的时间戳精度参数，应为 ms、us 或 ns（历史兼容错误码，当前驱动不再主动抛出）                |
+| 0x2317 | restful client protocol exception                               | REST 请求的 HTTP 协议异常                       | 检查 taosAdapter 地址与端口，以及中间代理是否改写了 HTTP 协议                            |
+| 0x2318 | client I/O error                                                | JDBC 客户端发送 WebSocket 请求或执行 REST 请求时发生 I/O 错误 | 检查 JDBC 客户端与 taosAdapter 之间的网络连接以及 taosAdapter 的运行状态；查看异常原因链和 taosAdapter 日志。如果旧版驱动仅显示 `ERROR (0x2318): null`，这表示驱动未提供异常详情，可查看故障时段的客户端和 taosAdapter 日志。 |
 | 0x2319 | user is required                                                | 参数缺少用户名                                 | 创建连接时缺少用户名信息                                                                 |
 | 0x231A | password is required                                            | 参数缺少密码                                   | 创建连接时缺少密码信息                                                                   |
+| 0x231B | invalid json format                                             | JSON 格式不合法                               | 检查 schemaless/JSON 写入的数据结构（历史兼容错误码，当前驱动不再主动抛出）                      |
+| 0x231C | http entity is null                                             | HTTP 响应体为空                               | 检查 taosAdapter 日志与运行状态，确认请求未在代理层被丢弃                                 |
 | 0x231D | can't create connection with server within                      | 连接失败                                       | 请检查与 taosAdapter 之间的连接情况                                                      |
 | 0x231E | failed to complete the task within the specified time           | 请求处理超时                                   | 通过增加参数 messageWaitTimeout 增加执行耗时，或是请检查与 taosAdapter 之间的连接情况    |
+| 0x231F | restful client query exception                                  | REST 查询执行失败                              | 结合异常消息中的错误描述与 taosAdapter 日志定位                                      |
 | 0x2320 | type convert exception                                          | 类型转换错误                                   | 检查是否没有使用正确的类型                                                               |
 | 0x2321 | TDengine version incompatible                              | 使用了原生连接，且客户端驱动版本与服务端不一致 | TDengine 版本不匹配，请升级至对应版本。或者采用 WebSocket 连接方式                 |
 | 0x2322 | resource has been freed                                         | 资源已经释放                                   | 资源已经释放，请确认操作正确                                                             |
 | 0x2323 | BLOB is unsupported on the server                               | 服务端版本低                                   | 服务端不支持 BLOB 类型，需要升级                                                         |
-| 0x2324 | line bind mode is unsupported on the server                     | 服务端版本低                                   | 服务端不支持行绑定模式，需要升级                                                         |
 | 0x2350 | unknown error                                                   | 未知异常                                       | 未知异常，请在 github 反馈给开发人员                                                     |
+| 0x2351 | failed to create subscription                                   | 创建订阅失败                                   | 检查 topic 是否存在、消费者参数与权限（历史兼容错误码，当前驱动不再主动抛出）                          |
 | 0x2352 | Unsupported encoding                                            | 不支持的字符集                                 | 本地连接下指定了不支持的字符编码集                                                       |
 | 0x2353 | internal error of database, please see taoslog for more details | 本地连接执行 prepareStatement 时出现错误       | 请检查 taos log 进行问题定位                   |
 | 0x2354 | JNI connection is NULL                                          | 连接已经关闭                                   | 本地连接执行命令时，Connection 已经关闭。请检查与 TDengine 的连接情况               |
 | 0x2355 | JNI result set is NULL                                          | 结果集已经关闭                                 | 本地连接获取结果集，结果集异常，请检查连接情况，并重试                                   |
 | 0x2356 | invalid num of fields                                           | 结果集列不匹配                                 | 本地连接获取结果集的 meta 信息不匹配                                                     |
 | 0x2357 | empty sql string                                                | sql 为空                                       | 填写正确的 SQL 进行执行                                                                  |
+| 0x2358 | fetch to the end of resultSet                                   | 结果集已读到末尾                                 | 按 JDBC 语义判断 isAfterLast()/next()，避免越界读取（历史兼容错误码，当前驱动不再主动抛出）         |
 | 0x2359 | JNI alloc memory failed, please see taoslog for more details    | 内存不足                                       | 本地连接分配内存错误，请检查 taos log 进行问题定位                                       |
 | 0x2371 | consumer properties must not be null!                           | 订阅参数为空                                   | 创建订阅时参数为空，请填写正确的参数                                                     |
 | 0x2372 | configs contain empty key, failed to set consumer property      | 订阅参数 key 中包含空值                        | 参数 key 中包含空值，请填写正确的参数                                                    |
 | 0x2373 | failed to set consumer property,                                | 订阅参数 value 中包含空值                      | 参数 value 中包含空值，请填写正确的参数                                                  |
+| 0x2374 | consumer config error                                           | 消费者配置错误                                  | 按异常消息修正配置，例如 consumer 参数中不支持 slaveClusterHost                       |
 | 0x2375 | topic reference has been destroyed                              | topic 引用失效                                 | 创建数据订阅过程中，topic 引用被释放，请检查与 TDengine 的连接情况                  |
 | 0x2376 | failed to set consumer topic, topic name is empty               | topic 为空                                     | 创建数据订阅过程中，订阅 topic 名称为空，请检查指定的 topic 名称是否填写正确             |
 | 0x2377 | consumer reference has been destroyed                           | 消费者引用已失效                               | 订阅数据传输通道已经关闭，请检查与 TDengine 的连接情况                              |
 | 0x2378 | consumer create error                                           | 创建数据订阅失败                               | 请根据错误信息检查 taos log 进行问题定位                                                 |
 | 0x2379 | seek offset must not be a negative number                       | 参数错误                                       | seek 接口参数不能为负值，请使用正确的参数                                                |
 | 0x237A | vGroup not found in result set                                  | vGroup 没有分配给当前 consumer                 | 由于 Rebalance 机制导致 consumer 与 vGroup 不是绑定的关系                                |
-| 0x2390 | background thread write error in Efficient Writing              | 高效写入后台线程写入错误                       | 可以停止写入，重建连接                                                                   |
+| 0x2390 | fast writer write error                                         | 高效写入后台线程写入错误                             | 可以停止写入，重建连接                                                         |
+| 0x2391 | the msg need resend after reconnect                             | 重连后请求需要重发（驱动内部处理）                        | 一般无需处理；若持续出现，检查网络稳定性与 taosAdapter 状态                                |
 
 - [TDengine Java Connector Error Code](https://github.com/taosdata/taos-connector-jdbc/blob/main/src/main/java/com/taosdata/jdbc/TSDBErrorNumbers.java)
 

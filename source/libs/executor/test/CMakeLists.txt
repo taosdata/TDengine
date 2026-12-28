@@ -32,7 +32,16 @@ MESSAGE(STATUS "build parser unit test")
 # PRIVATE "${TD_SOURCE_DIR}/source/libs/executor/inc"
 # )
 # ENDIF ()
-SET(CMAKE_CXX_STANDARD 11)
+# The tests use designated initializers, which MSVC accepts only in C++20
+# mode. /std:c++20 implies /permissive- and strict string literals, so restore
+# the permissive behavior these legacy test fixtures were written for. Pass
+# the options explicitly and in this order: the last conformance setting
+# wins, and CMake would otherwise append its own /std flag after ours.
+IF(MSVC)
+        ADD_COMPILE_OPTIONS($<$<COMPILE_LANGUAGE:CXX>:/std:c++20> $<$<COMPILE_LANGUAGE:CXX>:/permissive> $<$<COMPILE_LANGUAGE:CXX>:/Zc:strictStrings->)
+ELSE()
+        SET(CMAKE_CXX_STANDARD 11)
+ENDIF()
 AUX_SOURCE_DIRECTORY(${CMAKE_CURRENT_SOURCE_DIR} SOURCE_LIST)
 
 ADD_EXECUTABLE(aggregateBatchTests aggregateBatchTests.cpp)
@@ -148,6 +157,22 @@ TARGET_INCLUDE_DIRECTORIES(
         PRIVATE "${TD_SOURCE_DIR}/include/libs/extconnector"
 )
 
+ADD_EXECUTABLE(dataSharderTest dataSharderTest.cpp)
+DEP_ext_gtest(dataSharderTest)
+TARGET_LINK_LIBRARIES(dataSharderTest
+        PRIVATE os util common executor qcom function planner scalar nodes vnode)
+TARGET_INCLUDE_DIRECTORIES(dataSharderTest
+        PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../inc")
+
+ADD_EXECUTABLE(dataSinkFailureTests dataSinkFailureTests.cpp)
+DEP_ext_gtest(dataSinkFailureTests)
+DEP_ext_cppstub(dataSinkFailureTests)
+TARGET_LINK_LIBRARIES(dataSinkFailureTests
+        PRIVATE os util common executor qcom function planner scalar nodes vnode)
+TARGET_INCLUDE_DIRECTORIES(dataSinkFailureTests
+        PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../inc")
+add_test(NAME dataSinkFailureTests COMMAND dataSinkFailureTests)
+
 ADD_EXECUTABLE(queryPlanTests queryPlanTests.cpp)
 DEP_ext_gtest(queryPlanTests)
 DEP_ext_cppstub(queryPlanTests)
@@ -163,7 +188,8 @@ TARGET_INCLUDE_DIRECTORIES(
         PRIVATE "${TD_SOURCE_DIR}/include/libs/extconnector"
 )
 
-ADD_EXECUTABLE(execUtilTests execUtilTests.cpp)
+ADD_EXECUTABLE(execUtilTests execUtilTests.cpp wideKeyTests.cpp
+               distinctFilterTests.cpp)
 DEP_ext_gtest(execUtilTests)
 DEP_ext_cppstub(execUtilTests)
 if(MSVC)
@@ -185,6 +211,45 @@ TARGET_INCLUDE_DIRECTORIES(
         PRIVATE "${TD_SOURCE_DIR}/include/libs/extconnector"
 )
 add_test(NAME execUtilTests COMMAND execUtilTests)
+
+ADD_EXECUTABLE(localMergeTests localMergeTests.cpp)
+DEP_ext_gtest(localMergeTests)
+TARGET_LINK_LIBRARIES(
+        localMergeTests
+        PRIVATE os util common executor qcom function planner scalar nodes vnode
+)
+TARGET_INCLUDE_DIRECTORIES(
+        localMergeTests
+        PUBLIC "${TD_SOURCE_DIR}/include/common"
+        PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../inc"
+)
+add_test(NAME localMergeTests COMMAND localMergeTests)
+
+ADD_EXECUTABLE(localBlockHandoffTests localBlockHandoffTests.cpp)
+DEP_ext_gtest(localBlockHandoffTests)
+TARGET_LINK_LIBRARIES(
+        localBlockHandoffTests
+        PRIVATE os util common executor qcom function planner scalar nodes vnode
+)
+TARGET_INCLUDE_DIRECTORIES(
+        localBlockHandoffTests
+        PUBLIC "${TD_SOURCE_DIR}/include/common"
+        PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../inc"
+)
+add_test(NAME localBlockHandoffTests COMMAND localBlockHandoffTests)
+
+ADD_EXECUTABLE(streamTimeAlignBatchTest streamTimeAlignBatchTest.cpp)
+DEP_ext_gtest(streamTimeAlignBatchTest)
+TARGET_LINK_LIBRARIES(
+        streamTimeAlignBatchTest
+        PRIVATE os util common executor qcom function planner scalar nodes vnode
+)
+TARGET_INCLUDE_DIRECTORIES(
+        streamTimeAlignBatchTest
+        PUBLIC "${TD_SOURCE_DIR}/include/common"
+        PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../inc"
+)
+add_test(NAME streamTimeAlignBatchTest COMMAND streamTimeAlignBatchTest)
 
 ADD_EXECUTABLE(windowFuncFrameTests windowFuncFrameTests.cpp)
 DEP_ext_gtest(windowFuncFrameTests)
@@ -233,6 +298,20 @@ TARGET_INCLUDE_DIRECTORIES(
 )
 add_test(NAME vtbScanRedeployTests COMMAND vtbScanRedeployTests)
 
+ADD_EXECUTABLE(streamNotifyInserterTest streamNotifyInserterTest.cpp)
+DEP_ext_gtest(streamNotifyInserterTest)
+TARGET_LINK_LIBRARIES(
+        streamNotifyInserterTest
+        PRIVATE os util common executor qcom function planner scalar nodes vnode
+)
+TARGET_INCLUDE_DIRECTORIES(
+        streamNotifyInserterTest
+        PUBLIC "${TD_SOURCE_DIR}/include/common"
+        PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../inc"
+        PRIVATE "${TD_SOURCE_DIR}/include/libs/extconnector"
+)
+add_test(NAME streamNotifyInserterTest COMMAND streamNotifyInserterTest)
+
 ADD_EXECUTABLE(vtbRefCachePolicyTests vtbRefCachePolicyTests.cpp)
 DEP_ext_gtest(vtbRefCachePolicyTests)
 if(BUILD_TEST)
@@ -265,3 +344,20 @@ TARGET_INCLUDE_DIRECTORIES(
         PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../inc"
 )
 add_test(NAME sysTableCondTests COMMAND sysTableCondTests)
+
+ADD_EXECUTABLE(subqCacheTests subqCacheTests.cpp)
+DEP_ext_gtest(subqCacheTests)
+if(BUILD_TEST)
+  target_compile_definitions(subqCacheTests PRIVATE BUILD_TEST)
+endif()
+TARGET_LINK_LIBRARIES(
+  subqCacheTests
+  PRIVATE os util common executor qcom function planner scalar nodes vnode
+)
+TARGET_INCLUDE_DIRECTORIES(
+  subqCacheTests
+  PUBLIC "${TD_SOURCE_DIR}/include/common"
+  PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../inc"
+  PRIVATE "${TD_SOURCE_DIR}/include/libs/extconnector"
+)
+add_test(NAME subqCacheTests COMMAND subqCacheTests)

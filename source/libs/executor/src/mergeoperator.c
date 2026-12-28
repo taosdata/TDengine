@@ -301,6 +301,68 @@ static int32_t rebuildSortMergeInfo(SOperatorInfo* pOperator) {
   return TSDB_CODE_SUCCESS;
 }
 
+static int32_t mergeSourceExchangeVgId(const SOperatorInfo* pDownstream, bool* pOk) {
+  *pOk = false;
+  if (pDownstream == NULL || pDownstream->operatorType != QUERY_NODE_PHYSICAL_PLAN_EXCHANGE ||
+      pDownstream->pPhyNode == NULL ||
+      nodeType((SNode*)pDownstream->pPhyNode) != QUERY_NODE_PHYSICAL_PLAN_EXCHANGE) {
+    return 0;
+  }
+  const SExchangePhysiNode* pExchange = (const SExchangePhysiNode*)pDownstream->pPhyNode;
+  if (pExchange->pSrcEndPoints == NULL) {
+    return 0;
+  }
+  int32_t minVgId = INT32_MAX;
+  bool    found = false;
+  SNode*  pNode = NULL;
+  FOREACH(pNode, pExchange->pSrcEndPoints) {
+    if (nodeType(pNode) != QUERY_NODE_DOWNSTREAM_SOURCE) {
+      continue;
+    }
+    const SDownstreamSourceNode* pSource = (const SDownstreamSourceNode*)pNode;
+    if (!found || pSource->addr.nodeId < minVgId) {
+      minVgId = pSource->addr.nodeId;
+      found = true;
+    }
+  }
+  *pOk = found;
+  return minVgId;
+}
+
+static int32_t* mergeSourceOrderByVgId(SOperatorInfo* pOperator, int32_t numOfSources) {
+  int32_t* pOrder = taosMemoryCalloc(numOfSources > 0 ? numOfSources : 1, sizeof(int32_t));
+  if (pOrder == NULL) {
+    return NULL;
+  }
+  int32_t* pKeys = taosMemoryMalloc((numOfSources > 0 ? numOfSources : 1) * sizeof(int32_t));
+  if (pKeys == NULL) {
+    taosMemoryFree(pOrder);
+    return NULL;
+  }
+  for (int32_t i = 0; i < numOfSources; ++i) {
+    pOrder[i] = i;
+    bool ok = false;
+    pKeys[i] = mergeSourceExchangeVgId(pOperator->pDownstream[i], &ok);
+    if (!ok) {
+      taosMemoryFree(pKeys);
+      taosMemoryFree(pOrder);
+      return NULL;
+    }
+  }
+  for (int32_t i = 1; i < numOfSources; ++i) {
+    int32_t idx = pOrder[i];
+    int32_t key = pKeys[idx];
+    int32_t j = i - 1;
+    while (j >= 0 && pKeys[pOrder[j]] > key) {
+      pOrder[j + 1] = pOrder[j];
+      --j;
+    }
+    pOrder[j + 1] = idx;
+  }
+  taosMemoryFree(pKeys);
+  return pOrder;
+}
+
 static int32_t createSortMergePhaseHandle(SOperatorInfo* pOperator) {
   int32_t                     code = TSDB_CODE_SUCCESS;
   int32_t                     lino = 0;
@@ -309,6 +371,7 @@ static int32_t createSortMergePhaseHandle(SOperatorInfo* pOperator) {
   SSortMergeInfo*             pMerge = &pInfo->sortMergeInfo;
   int32_t numOfBufPage =
       (int32_t)pMerge->sortBufSize / pMerge->bufPageSize;
+  int32_t* pSourceOrder = mergeSourceOrderByVgId(pOperator, pMerge->numOfSources);
 
   code = tsortCreateSortHandle(
       pMerge->pSortInfo, SORT_MULTISOURCE_MERGE, pMerge->bufPageSize,
@@ -325,7 +388,8 @@ static int32_t createSortMergePhaseHandle(SOperatorInfo* pOperator) {
        pStream->isMultiGroupCalc);
   tsortSetCompareGroupId(pMerge->pSortHandle, compareGroupId);
 
-  for (int32_t i = 0; i < pMerge->numOfSources; ++i) {
+  for (int32_t k = 0; k < pMerge->numOfSources; ++k) {
+    int32_t i = pSourceOrder != NULL ? pSourceOrder[k] : k;
     SSortSource* pSortSource =
         taosMemoryCalloc(1, sizeof(SSortSource));
     QUERY_CHECK_NULL(pSortSource, code, lino, _return, terrno);
@@ -340,6 +404,11 @@ static int32_t createSortMergePhaseHandle(SOperatorInfo* pOperator) {
     }
   }
 
+  /*
+   * tsortOpen fetches the first block of every source through the downstream operators. A
+   * downstream error longjmps out of the open and must not leak the ordering array.
+   */
+  taosMemoryFreeClear(pSourceOrder);
   code = tsortOpen(pMerge->pSortHandle);
   QUERY_CHECK_CODE(code, lino, _return);
   SBlockOrderInfo* pOrder = taosArrayGet(pMerge->pSortInfo, 0);
@@ -352,6 +421,7 @@ static int32_t createSortMergePhaseHandle(SOperatorInfo* pOperator) {
          pMerge->numOfSources);
 
 _return:
+  taosMemoryFree(pSourceOrder);
   if (code != TSDB_CODE_SUCCESS) {
     finishSortMergeHandle(pMerge);
     qError("%s failed to open merge phase:%d for %s at line:%d, code:%s",
@@ -415,6 +485,22 @@ static int32_t doGetSortedBlockData(SMultiwayMergeOperatorInfo* pInfo, SSortHand
   SSortMergeInfo* pSortMergeInfo = &pInfo->sortMergeInfo;
   *newgroup = false;
   int32_t code = 0;
+
+  if (!(pInfo->groupMerge || pInfo->inputWithGroupId) && tsortBatchAppendSupported(pHandle) &&
+      blockDataGetBlobCol(p).numOfBlobCols == 0) {
+    pInfo->groupId = 0;
+    while (p->info.rows < capacity) {
+      int32_t added = 0;
+      code = tsortAppendSortedRows(pHandle, p, capacity, &added);
+      if (code != TSDB_CODE_SUCCESS) {
+        return code;
+      }
+      if (added == 0) {
+        break;
+      }
+    }
+    return code;
+  }
 
   while (1) {
     STupleHandle* pTupleHandle = NULL;
@@ -493,6 +579,50 @@ static int32_t doGetSortedBlockData(SMultiwayMergeOperatorInfo* pInfo, SSortHand
   return code;
 }
 
+/*
+ * The merge intermediate block has the same column order/types as the sorted
+ * source when matchInfo maps every column to itself. In that common shape the
+ * non-grouped merge can fill the operator result block directly and skip the
+ * second full-block copy through pIntermediateBlock.
+ */
+static bool sortMergeDirectOutputOk(const SMultiwayMergeOperatorInfo* pInfo, const SSDataBlock* pOut,
+                                    const SSDataBlock* pTemplate) {
+  if (pInfo->groupMerge || pInfo->inputWithGroupId || pOut == NULL || pTemplate == NULL ||
+      pOut->pDataBlock == NULL || pTemplate->pDataBlock == NULL) {
+    return false;
+  }
+  const SArray* match = pInfo->sortMergeInfo.matchInfo.pList;
+  if (match == NULL) {
+    return false;
+  }
+  int32_t matchNum = (int32_t)taosArrayGetSize(match);
+  int32_t outNum = (int32_t)taosArrayGetSize(pOut->pDataBlock);
+  int32_t tplNum = (int32_t)taosArrayGetSize(pTemplate->pDataBlock);
+  if (matchNum != outNum || outNum != tplNum || outNum > 64) {
+    return false;
+  }
+  uint64_t seen = 0;
+  for (int32_t i = 0; i < matchNum; ++i) {
+    const SColMatchItem* item = (const SColMatchItem*)taosArrayGet(match, i);
+    if (item == NULL) {
+      return false;
+    }
+    int32_t srcIdx = findDataBlockColIndexBySlotId(pTemplate, item->srcSlotId);
+    int32_t dstIdx = findDataBlockColIndexBySlotId(pOut, item->dstSlotId);
+    if (srcIdx < 0 || dstIdx < 0 || srcIdx != dstIdx || srcIdx >= 64 || (seen & (1ULL << srcIdx))) {
+      return false;
+    }
+    seen |= (1ULL << srcIdx);
+    const SColumnInfoData* pSrc = (const SColumnInfoData*)taosArrayGet(pTemplate->pDataBlock, srcIdx);
+    const SColumnInfoData* pDst = (const SColumnInfoData*)taosArrayGet(pOut->pDataBlock, dstIdx);
+    if (pSrc == NULL || pDst == NULL || pSrc->info.type != pDst->info.type ||
+        pSrc->info.bytes != pDst->info.bytes || pSrc->info.scale != pDst->info.scale) {
+      return false;
+    }
+  }
+  return true;
+}
+
 static int32_t doSortMergePhase(SOperatorInfo* pOperator,
                                 SSDataBlock** pResBlock) {
   SExecTaskInfo*              pTaskInfo = pOperator->pTaskInfo;
@@ -524,7 +654,9 @@ static int32_t doSortMergePhase(SOperatorInfo* pOperator,
     blockDataCleanup(pSortMergeInfo->pIntermediateBlock);
   }
 
-  SSDataBlock* p = pSortMergeInfo->pIntermediateBlock;
+  bool direct = tsortBatchAppendSupported(pHandle) &&
+                sortMergeDirectOutputOk(pInfo, pDataBlock, pSortMergeInfo->pIntermediateBlock);
+  SSDataBlock* p = direct ? pDataBlock : pSortMergeInfo->pIntermediateBlock;
   while (1) {
     code = doGetSortedBlockData(pInfo, pHandle, capacity, p, &newgroup);
     if (code) {
@@ -544,6 +676,22 @@ static int32_t doSortMergePhase(SOperatorInfo* pOperator,
     if (p->info.rows > 0) {
       break;
     }
+  }
+
+  if (direct) {
+    if (pDataBlock->info.rows > 0) {
+      pDataBlock->info.scanPhase = pSortMergeInfo->currentPhase;
+      pDataBlock->info.id.groupId = pInfo->ignoreGroupId ? 0 : pInfo->groupId;
+      pDataBlock->info.dataLoad = 1;
+      if (pSortMergeInfo->inputTimeWindow.skey <= pSortMergeInfo->inputTimeWindow.ekey) {
+        pDataBlock->info.window = pSortMergeInfo->inputTimeWindow;
+      }
+    }
+    qDebug("%s merged phase:%d groupId:0x%" PRIx64 " rows:%" PRId64,
+           GET_TASKID(pTaskInfo), pDataBlock->info.scanPhase,
+           pDataBlock->info.id.groupId, pDataBlock->info.rows);
+    *pResBlock = (pDataBlock->info.rows > 0) ? pDataBlock : NULL;
+    return code;
   }
 
   if (p->info.rows > 0) {
@@ -1063,7 +1211,8 @@ int32_t doColsMerge(SOperatorInfo* pOperator, SSDataBlock** pResBlock) {
       }
       SOperatorInfo*  pExtWinOp = pOperator->pDownstream[i];
       SOperatorParam* pParam = pOperator->pDownstreamGetParams[i];
-      if (pExtWinOp->operatorType == QUERY_NODE_PHYSICAL_PLAN_EXTERNAL_WINDOW &&
+      if ((pExtWinOp->operatorType == QUERY_NODE_PHYSICAL_PLAN_HASH_EXTERNAL ||
+           pExtWinOp->operatorType == QUERY_NODE_PHYSICAL_PLAN_MERGE_ALIGNED_EXTERNAL) &&
           pParam->opType == pExtWinOp->operatorType) {
         // The child adopts this parameter and may free it before a longjmp.
         // This covers both the plain external-window node and the merge-aligned
@@ -1463,6 +1612,8 @@ int32_t createMultiwayMergeOperatorInfo(SOperatorInfo** downStreams, size_t numS
                           optrDefaultBufFn, getMultiwayMergeExplainExecInfo, optrDefaultGetNextExtFn, NULL);
 
   setOperatorResetStateFn(pOperator, resetMultiwayMergeOperState);
+  // The merge operator builds each result in binfo.pRes and returns it directly.
+  optrRegisterResField(pOperator, &pInfo->binfo.pRes);
   code = appendDownstream(pOperator, downStreams, numStreams);
   if (code != TSDB_CODE_SUCCESS) {
     goto _error;

@@ -89,9 +89,9 @@ class Test_ThreeGorges:
         tdLog.info(f"insert into {self.dbname}.a0 values({base_ts + 86770001*2},1000);")
         tdSql.execute(f"insert into {self.dbname}.a0 values({base_ts + 86770001*2},1000);")
         time.sleep(30)
-        tdSql.query(f"select * from {self.dbname}.stb_sxny_cn_drzcfd_test01")
-        if tdSql.getRows() == 0:
-            raise Exception("ERROR:no result!")
+        # Closing day six gives the downstream stream a timestamp beyond both days under test.
+        tdSql.execute(f"insert into {self.dbname}.a0 values({base_ts + 86400000*7},1000);")
+        tdSql.checkRowsLoop(3, f"select * from {self.dbname}.stb_sxny_cn_drzcfd_test01", 100, 1)
         
         
         

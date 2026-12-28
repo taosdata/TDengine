@@ -568,7 +568,7 @@ MySQL 的索引、存储过程和触发器，PostgreSQL 的索引、序列和触
 | 放入虚拟表 | **支持显式选择时间列** | 源对象含可映射为 `TIMESTAMP` 的列时，可通过 [`REFERENCE`](../02-ddl/04-virtualtable.md#显式指定外部时间列) 为外部表或视图指定时间列。直接外部列路径沿用主键时间列要求 |
 | 与带时间线表普通 `JOIN` | **支持** | 可以只按业务键关联，不要求 `ON` 条件包含主时间戳列 |
 
-无主键外部表作为 [TIME_ALIGN](03-function.md#time_align) 的输入时按视图输入处理：按输出行序插值，不要求存在 `TIMESTAMP` 列，时间范围参数无效；有主键的外部表按表输入处理。
+无主键外部表作为 [TIME_ALIGN](03-function.md#time_align) 的输入时按视图输入处理：按输出行序插值，不要求存在 `TIMESTAMP` 列，时间范围参数无效，且不支持 `LINEAR` 方法；有主键的外部表按表输入处理，支持 `PREV`、`NEXT` 和 `LINEAR`。
 
 **不依赖时间线的查询**示例：
 
@@ -616,7 +616,7 @@ FROM oracle_prod.`TELEMETRY`.device_info;
 - PostgreSQL `timestamp`、MySQL `DATETIME` 和 `DATE`、SQL Server `datetime2` / `datetime` / `smalldatetime` / `date`、Oracle `DATE` 与 `TIMESTAMP[(n)]` 等不带时区类型，按连接时区或客户端时区解释。
 - Oracle `TIMESTAMP(n) WITH TIME ZONE` 与 `TIMESTAMP(n) WITH LOCAL TIME ZONE` 属于带时区类型，按其自带的偏移或绝对时刻解释。
 - 单库查询中，TDengine 数据库使用其 `PRECISION`；MySQL、PostgreSQL 和 SQL Server 使用微秒精度，InfluxDB 使用纳秒精度，Oracle 按表内时间列的最大精度使用微秒或纳秒精度（存在 `TIMESTAMP(7-9)` 时为纳秒，`DATE` 的秒精度按毫秒补零）。
-- 多库查询中，结果时间戳采用参与数据库的最高精度，低精度值补零扩展。例如 TDengine 毫秒库与 MySQL 联合查询得到微秒精度；与 InfluxDB 联合查询得到纳秒精度。
+- 多库查询保留每个时间戳输出表达式的精度，`DISTINCT` 按原始值去重。`UNION` 和 `UNION ALL` 将同一输出位置的时间戳转换为该位置的最高精度。通过原生连接或 WebSocket 连接查询时，`taos` 按返回的列精度显示时间戳，详见 [taos shell 参考手册](../../12-operations-and-tooling/04-tools/01-taos-cli.md#时间戳输出)。
 - 创建引用 SQL Server 外部列的虚拟表时，按所用时间列的类型声明检查目标数据库精度。`date`、`smalldatetime`、`datetime2(0-3)` 和 `datetimeoffset(0-3)` 可以用于毫秒库。`datetime`、更细精度或省略精度的 `datetime2` / `datetimeoffset` 要求微秒或更高精度。`REFERENCE` 使用其显式选择的时间列执行此检查。
 - Oracle `DATE` 为秒精度（按毫秒补零），`TIMESTAMP` 默认 `TIMESTAMP(6)`。创建引用 Oracle 外部列的虚拟表时，虚拟表所在数据库的精度不得低于该时间戳列的声明精度：`DATE` 与 `TIMESTAMP(0-3)` 为毫秒，`TIMESTAMP(4-6)` 为微秒，`TIMESTAMP(7-9)` 为纳秒；不满足时返回 `TSDB_CODE_EXT_SCHEMA_CHANGED`。
 

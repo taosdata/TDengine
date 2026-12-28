@@ -659,6 +659,67 @@ bool taosMbsToUcs4Prefix(const char *mbs, size_t mbsLength, char *ucs4,
                            true);
 }
 
+int32_t taosMbsValidatePrefix(const char *string, int32_t length, int32_t maxBytes,
+                              void *charsetCxt, int32_t *prefixBytes) {
+  if (string == NULL || length < 0 || maxBytes < 0) return TSDB_CODE_INVALID_PARA;
+  if (prefixBytes != NULL) *prefixBytes = 0;
+  if (length == 0) return TSDB_CODE_SUCCESS;
+#ifdef DISALLOW_NCHAR_WITHOUT_ICONV
+  return TSDB_CODE_CHARSET_CONVERT_ERROR;
+#else
+  SConvBorrow borrow;
+  iconv_t conv = taosAcquireConv(&borrow, M2C, charsetCxt);
+  if (conv == (iconv_t)-1) return terrno;
+  (void)iconv(conv, NULL, NULL, NULL, NULL);
+  char *cursor = (char *)string;
+  size_t remaining = length;
+  int32_t code = TSDB_CODE_SUCCESS;
+  bool flush = false;
+  for (;;) {
+    TdUcs4 buffer[64];
+    char *out = (char *)buffer;
+    size_t space = sizeof(buffer);
+    size_t before = remaining;
+    size_t result = flush ? iconv(conv, NULL, NULL, &out, &space)
+                          : iconv(conv, &cursor, &remaining, &out, &space);
+    int32_t error = result == (size_t)-1 ? ERRNO : 0;
+    int32_t written = sizeof(buffer) - space;
+    if (taosValidateUcs4(buffer, written) != 0 ||
+        (error != 0 && error != E2BIG) ||
+        (error == 0 && !flush && remaining > 0) ||
+        (error == E2BIG && written == 0 && before == remaining)) {
+      code = TSDB_CODE_CHARSET_CONVERT_ERROR;
+      break;
+    }
+    if (flush && error == 0) break;
+    if (!flush && remaining == 0) flush = true;
+  }
+  if (code == TSDB_CODE_SUCCESS && prefixBytes != NULL) {
+    (void)iconv(conv, NULL, NULL, NULL, NULL);
+    cursor = (char *)string;
+    remaining = TMIN(length, maxBytes);
+    while (remaining > 0) {
+      TdUcs4 buffer[64];
+      char *out = (char *)buffer;
+      size_t space = sizeof(buffer);
+      size_t before = remaining;
+      size_t result = iconv(conv, &cursor, &remaining, &out, &space);
+      int32_t error = result == (size_t)-1 ? ERRNO : 0;
+      if (error == EINVAL) break;
+      if ((error != 0 && error != E2BIG) ||
+          (before == remaining && space == sizeof(buffer))) {
+        code = TSDB_CODE_CHARSET_CONVERT_ERROR;
+        break;
+      }
+    }
+    *prefixBytes = cursor - string;
+  }
+  (void)iconv(conv, NULL, NULL, NULL, NULL);
+  taosReleaseConv(borrow, conv, M2C);
+  return code;
+#endif
+}
+
 // if success, return the number of bytes written to mbs ( >= 0)
 // otherwise return error code ( < 0)
 static int32_t taosUcs4ToMbsImpl(TdUcs4 *ucs4, int32_t ucs4_max_len,

@@ -17,6 +17,7 @@
 
 #include "transComm.h"
 #include "transLog.h"
+#include "tchecksum.h"
 #include "transSasl.h"
 #include "transTLS.h"
 #ifndef NDEBUG
@@ -159,6 +160,7 @@ typedef struct SWorkThrd {
 
   int64_t threadId;  // loop thread id, used to detect calls made from the loop thread
 
+  int8_t loopInited;
   int8_t inited;
 } SWorkThrd;
 
@@ -216,6 +218,9 @@ static void uvWalkCb(uv_handle_t* handle, void* arg);
 static void uvFreeCb(uv_handle_t* handle);
 
 static FORCE_INLINE void uvStartSendRespImpl(SSvrRespMsg* smsg);
+
+/* Diagnostic gauge: segmented (bulk fetch) responses accepted for sending but not yet fully written. */
+static int64_t g_svrSegInflight = 0;
 
 static int32_t uvPrepareSendData(SSvrRespMsg* msg, uv_buf_t* wb);
 static void    uvStartSendResp(SSvrRespMsg* msg);
@@ -1029,7 +1034,7 @@ static int32_t uvMayHandleReleaseReq(SSvrConn* pConn, STransMsgHead* pHead) {
     SSvrRespMsg* srvMsg = taosMemoryCalloc(1, sizeof(SSvrRespMsg));
     if (srvMsg == NULL) {
       tError("conn:%p, recv release, failed to send release-resp since %s", pConn, tstrerror(terrno));
-      taosMemoryFree(pHead);
+      transFreeMsgHead(pHead);
       return terrno;
     }
     srvMsg->msg = tmsg;
@@ -1039,7 +1044,7 @@ static int32_t uvMayHandleReleaseReq(SSvrConn* pConn, STransMsgHead* pHead) {
     transQueuePush(&pConn->resps, &srvMsg->q);
 
     uvStartSendRespImpl(srvMsg);
-    taosMemoryFree(pHead);
+    transFreeMsgHead(pHead);
     return TSDB_CODE_RPC_ASYNC_IN_PROCESS;
   }
   return 0;
@@ -1084,7 +1089,7 @@ bool uvConnMayGetUserInfo(SSvrConn* pConn, STransMsgHead** ppHead, int32_t* msgL
     memcpy(pUser, (char*)pHead + TRANS_MSG_OVERHEAD, offset);
     pConn->userInited = 1;
 
-    taosMemoryFree(pHead);
+    transFreeMsgHead(pHead);
     *ppHead = tHead;
     *msgLen = len - offset;
     return true;
@@ -1149,7 +1154,7 @@ static bool uvHandleReq(SSvrConn* pConn) {
   }
   if (transDecompressMsg((char**)&pHead, &msgLen) < 0) {
     tError("%s conn:%p, recv invalid packet, failed to decompress", transLabel(pInst), pConn);
-    taosMemoryFree(pHead);
+    transFreeMsgHead(pHead);
     return false;
   }
 
@@ -1157,7 +1162,7 @@ static bool uvHandleReq(SSvrConn* pConn) {
     tDebug("%s conn:%p, get user info", transLabel(pInst), pConn);
   } else {
     if (pConn->userInited == 0) {
-      taosMemoryFree(pHead);
+      transFreeMsgHead(pHead);
       tDebug("%s conn:%p, failed get user info since %s", transLabel(pInst), pConn, tstrerror(terrno));
       return false;
     }
@@ -1213,6 +1218,12 @@ static bool uvHandleReq(SSvrConn* pConn) {
   uvSetConnInfo(pConn, &(transMsg.info.conn));
 
   transReleaseExHandle(uvGetConnRefOfThrd(pThrd), pConn->refId);
+
+  if (getenv("TSDB_FETCH_LAT") != NULL && transMsg.msgType == TDMT_SCH_FETCH) {
+    tDebug("SREQ ts=%" PRId64 " tid=%" PRId64 " msgId=%" PRId64 " cts=%" PRId64,
+          (int64_t)taosGetTimestampUs(), (int64_t)taosGetSelfPthreadId(),
+          (int64_t)transMsg.info.traceId.msgId, (int64_t)taosNtoh64(pHead->timestamp));
+  }
 
   (*pInst->cfp)(pInst->parent, &transMsg, NULL);
   return true;
@@ -1430,6 +1441,13 @@ void uvOnSendCb(uv_write_t* req, int status) {
       STraceId*    trace = &smsg->msg.info.traceId;
       tGDebug("%s conn:%p, msg already send out, seqNum:%" PRId64 ", sid:%" PRId64, transLabel(conn->pInst), conn,
               smsg->msg.info.seqNum, smsg->msg.info.qId);
+      if (getenv("TSDB_FETCH_LAT") != NULL) {
+        int64_t segBytes = 0;
+        for (int32_t i = 0; i < smsg->msg.numSegs; ++i) segBytes += smsg->msg.pSegs[i].len;
+        fprintf(stderr, "WRD ts=%" PRId64 " tid=%" PRId64 " msgId=%" PRId64 " segs=%d bytes=%" PRId64 "\n",
+                (int64_t)taosGetTimestampUs(), (int64_t)taosGetSelfPthreadId(),
+                (int64_t)smsg->msg.info.traceId.msgId, smsg->msg.numSegs, segBytes);
+      }
       destroySmsg(smsg);
     }
   } else {
@@ -1467,9 +1485,28 @@ static void uvOnPipeWriteCb(uv_write_t* req, int status) {
   taosMemoryFree(req);
 }
 
+static void transDoCrcSegments(STransMsgHead* pHead, int32_t headLen, const SRpcSeg* segs, int32_t numSegs) {
+  if (!tsRpcCrcEnable || transCrcDisabledByEnv()) {
+    pHead->magicNum = 0;
+    return;
+  }
+  pHead->magicNum = 0;
+  TSCKSUM sum = taosCalcChecksum(0, (const uint8_t*)pHead, headLen);
+  for (int32_t i = 0; i < numSegs; ++i) {
+    if (segs[i].len > 0 && segs[i].pData != NULL) {
+      sum = taosCalcChecksum(sum, (const uint8_t*)segs[i].pData, segs[i].len);
+    }
+  }
+  pHead->magicNum = htonl(sum);
+}
+
 static int32_t uvPrepareSendData(SSvrRespMsg* smsg, uv_buf_t* wb) {
   SSvrConn*  pConn = smsg->pConn;
   STransMsg* pMsg = &smsg->msg;
+  if (pMsg->contLen < 0 || pMsg->contLen >= TRANS_MSG_LIMIT) {
+    tError("%s conn:%p, invalid response contLen:%d", transLabel(pConn->pInst), pConn, pMsg->contLen);
+    return TSDB_CODE_INVALID_MSG;
+  }
   if (pMsg->pCont == 0) {
     pMsg->pCont = (void*)rpcMallocCont(0);
     if (pMsg->pCont == NULL) {
@@ -1500,22 +1537,44 @@ static int32_t uvPrepareSendData(SSvrRespMsg* smsg, uv_buf_t* wb) {
 
   char*   msg = (char*)pHead;
   int32_t len = transMsgLenFromCont(pMsg->contLen);
+  int32_t segTotal = 0;
+  for (int32_t i = 0; i < pMsg->numSegs; ++i) {
+    segTotal += pMsg->pSegs[i].len;
+  }
 
   STrans* pInst = pConn->pInst;
-  if (pMsg->info.compressed == 0 && !taosIpAddrIsEqual(&pConn->clientIp, &pConn->serverIp) &&
-      pInst->compressSize != -1 && pInst->compressSize < pMsg->contLen) {
+  if (pMsg->numSegs > 0) {
+    // The segments follow the contiguous header on the wire; they cannot be compressed in place.
+    pHead->msgLen = htonl((uint32_t)(len + segTotal));
+  } else if (pMsg->info.compressed == 0 && !taosIpAddrIsEqual(&pConn->clientIp, &pConn->serverIp) &&
+             pInst->compressSize != -1 && pInst->compressSize < pMsg->contLen) {
     len = transCompressMsg(pMsg->pCont, pMsg->contLen) + sizeof(STransMsgHead);
     pHead->msgLen = (int32_t)htonl((uint32_t)len);
+  }
+  if (!transFrameLenValid(len)) {
+    tError("%s conn:%p, invalid response frame len:%d, contLen:%d, limit:%d", transLabel(pInst), pConn, len,
+           pMsg->contLen, (int32_t)TRANS_MSG_LIMIT);
+    return TSDB_CODE_INVALID_MSG;
   }
 
   STraceId* trace = &pMsg->info.traceId;
   tGDebug("%s conn:%p, %s is sent to %s, local info:%s, len:%d, seqNum:%" PRId64 ", sid:%" PRId64, transLabel(pInst),
-          pConn, TMSG_INFO(pHead->msgType), pConn->dst, pConn->src, len, pMsg->info.seqNum, pMsg->info.qId);
+          pConn, TMSG_INFO(pHead->msgType), pConn->dst, pConn->src, len + segTotal, pMsg->info.seqNum, pMsg->info.qId);
 
   wb->base = (char*)pHead;
   wb->len = len;
 
-  TAOS_UNUSED(transDoCrc((char*)pHead, len));
+  int64_t crcT0 = getenv("TSDB_FETCH_LAT") != NULL ? taosGetTimestampUs() : 0;
+  if (pMsg->numSegs > 0) {
+    transDoCrcSegments(pHead, len, pMsg->pSegs, pMsg->numSegs);
+  } else {
+    TAOS_UNUSED(transDoCrc((char*)pHead, len));
+  }
+  if (crcT0 != 0) {
+    fprintf(stderr, "SCRC ts=%" PRId64 " tid=%" PRId64 " len=%d segs=%d crcUs=%" PRId64 "\n",
+            (int64_t)taosGetTimestampUs(), (int64_t)taosGetSelfPthreadId(), len, pMsg->numSegs,
+            (int64_t)(taosGetTimestampUs() - crcT0));
+  }
   return 0;
 }
 
@@ -1537,19 +1596,40 @@ static int32_t uvBuildToSendData(SSvrConn* pConn, uv_buf_t** ppBuf, int32_t* buf
   uv_buf_t* pWb = pConn->buf;
 
   int32_t count = 0;
+#define UV_BUF_BATCH_MAX 512
 
   while (transQueueSize(&pConn->resps) > 0) {
+    queue*       head = (queue*)tranQueueHead(&pConn->resps);
+    SSvrRespMsg* pNext = QUEUE_DATA(head, SSvrRespMsg, q);
+    int32_t      need = 1 + pNext->msg.numSegs;
+    if (count > 0 && count + need > UV_BUF_BATCH_MAX) {
+      // Leave the rest for the next write; one uv_write cannot carry an unbounded iovec array.
+      break;
+    }
+    if (count + need > pConn->bufSize) {
+      int32_t   newSize = count + need;
+      uv_buf_t* pNew = taosMemoryRealloc(pConn->buf, newSize * sizeof(uv_buf_t));
+      if (pNew == NULL) {
+        return terrno;
+      }
+      pConn->buf = pNew;
+      pConn->bufSize = newSize;
+    }
     queue*       el = transQueuePop(&pConn->resps);
     SSvrRespMsg* pMsg = QUEUE_DATA(el, SSvrRespMsg, q);
     uv_buf_t     wb;
     code = uvPrepareSendData(pMsg, &wb);
     if (code != 0) {
+      destroySmsg(pMsg);
       return code;
     }
-    pWb[count] = wb;
+    pWb = pConn->buf;
+    pWb[count++] = wb;
+    for (int32_t i = 0; i < pMsg->msg.numSegs; ++i) {
+      pWb[count++] = uv_buf_init((char*)pMsg->msg.pSegs[i].pData, pMsg->msg.pSegs[i].len);
+    }
     pMsg->sent = 1;
     QUEUE_PUSH(toSendQ, &pMsg->q);
-    count++;
   }
 
   if (count == 0) {
@@ -1660,6 +1740,9 @@ static void uvStartSendResp(SSvrRespMsg* smsg) {
     return;
   }
 
+  if (smsg->msg.numSegs > 0) {
+    (void)atomic_add_fetch_64(&g_svrSegInflight, 1);
+  }
   transQueuePush(&pConn->resps, &smsg->q);
   uvStartSendRespImpl(smsg);
   return;
@@ -1668,6 +1751,16 @@ static void uvStartSendResp(SSvrRespMsg* smsg) {
 static FORCE_INLINE void destroySmsg(SSvrRespMsg* smsg) {
   if (smsg == NULL) {
     return;
+  }
+  if (smsg->msg.releaseSegs != NULL) {
+    int64_t inflight = atomic_add_fetch_64(&g_svrSegInflight, -1) - 1;
+    if (getenv("TSDB_FETCH_LAT") != NULL) {
+      tDebug("SEGREL ts=%" PRId64 " tid=%" PRId64 " msgId=%" PRId64 " contLen=%d inflight=%" PRId64,
+            (int64_t)taosGetTimestampUs(), (int64_t)taosGetSelfPthreadId(),
+            (int64_t)smsg->msg.info.traceId.msgId, smsg->msg.contLen, inflight);
+    }
+    smsg->msg.releaseSegs(smsg->msg.segsCtx);
+    smsg->msg.releaseSegs = NULL;
   }
   transFreeMsg(smsg->msg.pCont);
   taosMemoryFree(smsg);
@@ -2081,6 +2174,7 @@ static int32_t addHandleToWorkloop(SWorkThrd* pThrd, char* pipeName) {
     tError("failed to init loop since %s", uv_err_name(code));
     return TSDB_CODE_THIRDPARTY_ERROR;
   }
+  pThrd->loopInited = 1;
 
 #if defined(WINDOWS) || defined(DARWIN)
   code = uv_pipe_init(pThrd->loop, pThrd->pipe, 1);
@@ -2678,7 +2772,6 @@ void* transInitServer(SIpAddr* addr, char* label, int numOfThreads, void* fp, vo
     thrd->fd = fds[0];
     srv->pThreadObj[i] = thrd;
 
-    thrd->inited = 1;
     if ((code = addHandleToWorkloop(thrd, pipeName)) != 0) {
       goto End;
     }
@@ -2691,6 +2784,7 @@ void* transInitServer(SIpAddr* addr, char* label, int numOfThreads, void* fp, vo
       tError("failed to create worker-thread:%d", i);
       goto End;
     }
+    thrd->inited = 1;
   }
 #endif
 
@@ -2880,6 +2974,7 @@ void destroyWorkThrdObj(SWorkThrd* pThrd) {
     return;
   }
   transAsyncPoolDestroy(pThrd->asyncPool);
+  pThrd->asyncPool = NULL;
   uvWhiteListDestroy(pThrd->pWhiteList);
   uvDataTimeWhiteListDestroy(pThrd->pDataTimeWhiteList);
   taosCloseRef(pThrd->connRefMgt);
@@ -2891,7 +2986,16 @@ void destroyWorkThrdObj(SWorkThrd* pThrd) {
     taosThreadMutexDestroy(&pThrd->qidSlotLock);
     pThrd->qidSlotInited = 0;
   }
-  taosMemoryFree(pThrd->loop);
+  if (pThrd->loop != NULL) {
+    // A worker that never started (inited == 0) can still own an initialized loop with
+    // already-opened handles (worker pipe / partially created async pool); close them
+    // before releasing the loop. The inited path has already released the loop.
+    if (pThrd->loopInited && !pThrd->inited) {
+      SRV_RELEASE_UV(pThrd->loop);
+    }
+    taosMemoryFree(pThrd->loop);
+    pThrd->loop = NULL;
+  }
   taosMemoryFree(pThrd);
 }
 void destroyWorkThrd(SWorkThrd* pThrd) {
@@ -2899,17 +3003,30 @@ void destroyWorkThrd(SWorkThrd* pThrd) {
     return;
   }
   if (pThrd->inited) {
-    sendQuitToWorkThrd(pThrd);
+    if (pThrd->asyncPool != NULL) {
+      sendQuitToWorkThrd(pThrd);
+    }
     if ((taosThreadJoin(pThrd->thread, NULL)) != 0) {
       tError("failed to join work-thread");
     }
 
-    SRV_RELEASE_UV(pThrd->loop);
-    TRANS_DESTROY_ASYNC_POOL_MSG(pThrd->asyncPool, SSvrRespMsg, destroySmsgWrapper, NULL);
+    // Destroy the async pool before releasing the loop so transAsyncPoolDestroy
+    // always closes/drains handles on an open loop.
+    if (pThrd->asyncPool != NULL) {
+      TRANS_DESTROY_ASYNC_POOL_MSG(pThrd->asyncPool, SSvrRespMsg, destroySmsgWrapper, NULL);
+      transAsyncPoolDestroy(pThrd->asyncPool);
+      pThrd->asyncPool = NULL;
+    }
+    if (pThrd->loop != NULL) {
+      SRV_RELEASE_UV(pThrd->loop);
+    }
   }
   destroyWorkThrdObj(pThrd);
 }
 void sendQuitToWorkThrd(SWorkThrd* pThrd) {
+  if (pThrd == NULL || pThrd->asyncPool == NULL) {
+    return;
+  }
   SSvrRespMsg* msg = taosMemoryCalloc(1, sizeof(SSvrRespMsg));
   if (msg == NULL) {
     tError("failed to send quit msg to work thread since %s", tstrerror(terrno));
@@ -3039,6 +3156,7 @@ int32_t transSendResponse(const STransMsg* msg) {
   int32_t code = 0;
 
   if (msg->info.noResp) {
+    if (msg->releaseSegs != NULL) msg->releaseSegs(msg->segsCtx);
     rpcFreeCont(msg->pCont);
     tTrace("no need send resp");
     return 0;
@@ -3046,6 +3164,7 @@ int32_t transSendResponse(const STransMsg* msg) {
   SExHandle* exh = msg->info.handle;
 
   if (exh == NULL) {
+    if (msg->releaseSegs != NULL) msg->releaseSegs(msg->segsCtx);
     rpcFreeCont(msg->pCont);
     return 0;
   }
@@ -3069,6 +3188,7 @@ int32_t transSendResponse(const STransMsg* msg) {
     code = TSDB_CODE_RPC_NETWORK_UNAVAIL;
     tError("debug fault injection: fail to queue resp msg, qId:%" PRId64, msg->info.qId);
     (void)srvConnRequestClose(pThrd, msg->info.refIdMgt, refId);
+    if (msg->releaseSegs != NULL) msg->releaseSegs(msg->segsCtx);
     rpcFreeCont(msg->pCont);
     transReleaseExHandle(msg->info.refIdMgt, refId);
     return code;
@@ -3088,9 +3208,12 @@ int32_t transSendResponse(const STransMsg* msg) {
 
   STraceId* trace = (STraceId*)&msg->info.traceId;
   tGTrace("conn:%p, start to send resp (1/2)", exh->handle);
-
+  /* Keyed by connection: round-robin over the async slots lets a later small response land in a
+   * different slot and reach the socket before an earlier large one, which breaks the response
+   * order the client relies on. The slot is reported so the task release of this qid follows the
+   * same FIFO below. */
   int32_t slot = -1;
-  if ((code = transAsyncSendWithIdx(pThrd->asyncPool, &m->q, &slot)) != 0) {
+  if ((code = transAsyncSendByKey(pThrd->asyncPool, &m->q, (uint64_t)refId, &slot)) != 0) {
     tError("failed to queue resp msg since %s, qId:%" PRId64, tstrerror(code), msg->info.qId);
     destroySmsg(m);
     (void)srvConnRequestClose(pThrd, msg->info.refIdMgt, refId);
@@ -3108,11 +3231,13 @@ int32_t transSendResponse(const STransMsg* msg) {
 
 _return1:
   tDebug("handle %p failed to send resp", exh);
+  if (msg->releaseSegs != NULL) msg->releaseSegs(msg->segsCtx);
   rpcFreeCont(msg->pCont);
   transReleaseExHandle(msg->info.refIdMgt, refId);
   return code;
 _return2:
   tDebug("handle %p failed to send resp", exh);
+  if (msg->releaseSegs != NULL) msg->releaseSegs(msg->segsCtx);
   rpcFreeCont(msg->pCont);
   return code;
 }

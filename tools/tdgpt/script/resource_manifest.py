@@ -171,12 +171,8 @@ def _venv_python(venv_dir: Path) -> Path:
     return venv_dir / "Scripts" / "python.exe" if normalized_platform() == "windows" else venv_dir / "bin" / "python3"
 
 
-def validate_tsfm_runtime(
-    runtime_dir: Path, require_completion: bool = True
-) -> Tuple[Dict[str, Any], Path]:
-    logger.debug(
-        "Validating TSFM runtime: dir=%s require_completion=%s", runtime_dir, require_completion
-    )
+def validate_tsfm_runtime(runtime_dir: Path, require_completion: bool = True) -> Tuple[Dict[str, Any], Path]:
+    logger.debug("Validating TSFM runtime: dir=%s require_completion=%s", runtime_dir, require_completion)
     completion = runtime_dir / COMPLETION_FILE
     if require_completion and (
         not completion.is_file()
@@ -262,9 +258,7 @@ def validate_tsfm_runtime(
         # Present on disk but not launchable (missing execute permission, broken
         # link target, missing shared libraries, ...). Surface it as a validation
         # failure with context rather than letting a bare Errno escape.
-        logger.warning(
-            "TSFM runtime Python interpreter is not runnable: %s: %s", python_exe, exc
-        )
+        logger.error("TSFM runtime Python interpreter is not runnable: %s: %s", python_exe, exc)
         raise ValueError(
             f"runtime Python interpreter is not runnable: {python_exe}: {exc}"
         ) from exc
@@ -280,19 +274,17 @@ def validate_tsfm_runtime(
     reported = tuple(map(int, actual_match.groups())) if actual_match else ()
     if (result.returncode or not expected or not reported
             or expected[:2] != reported[:2] or reported[2] < expected[2]):
-        raise ValueError(
-            f"TSFM runtime Python is incompatible: built={built!r}, actual={actual!r}. "
+        msg = (f"TSFM runtime Python is incompatible: built={built!r}, actual={actual!r}. "
             "Use the matching Python or prepare a matching TSFM runtime archive; "
             "with model workers stopped, explicitly run taosanodectl resource import "
             "--package <archive> --expected-sha256 <digest> --replace. "
-            "This validation does not initiate downloads or replacement."
-        )
+            "This validation does not initiate downloads or replacement.")
+        logger.error(msg)
+        raise ValueError(msg)
     if actual != built:
-        logger.info("TSFM runtime uses a newer Python patch: built=%s actual=%s", built, actual)
-
-    logger.debug(
-        "TSFM runtime validated: %s (runtime_id=%s)", runtime_dir, manifest.get("runtime_id")
-    )
+        logger.error("TSFM runtime uses a newer Python patch: built=%s actual=%s", built, actual)
+    else:
+        logger.debug("TSFM runtime validated: %s (runtime_id=%s)", runtime_dir, manifest.get("runtime_id"))
     return manifest, python_exe
 
 

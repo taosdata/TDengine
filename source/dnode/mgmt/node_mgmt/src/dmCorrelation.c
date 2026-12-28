@@ -25,6 +25,8 @@
 #include "tcompression.h"
 #include "tdatablock.h"
 #include "tglobal.h"
+
+static void dmFreeFetchRsp(void* pRsp, int8_t rpcOwned);
 #include "tmsg.h"
 #include "tuuid.h"
 
@@ -98,6 +100,7 @@ struct SCorrelationCall {
   bool                   activeReserved;
   bool                   blockingReserved;
   SRetrieveTableRsp*     pFetchRsp;
+  int8_t                 fetchRspRpcOwned;  /* pFetchRsp is a transport buffer */
   int64_t                chargedBytes;
   int64_t                fetchCharge;
 };
@@ -392,7 +395,8 @@ static void dmReleaseCorrelationCall(SCorrelationCall* pCall) {
   SCorrelationRuntime* pRuntime = pSession->pRuntime;
   bool activeReserved = pCall->activeReserved;
   dmRetainCorrelationRuntime(pRuntime);
-  taosMemoryFree(pCall->pFetchRsp);
+  dmFreeFetchRsp(pCall->pFetchRsp, pCall->fetchRspRpcOwned);
+  pCall->pFetchRsp = NULL;
   taosMemPoolReleaseJobMemory(gMemPoolHandle, pSession->context.pMemPoolJob, pCall->fetchCharge);
   taosMemPoolReleaseJobMemory(gMemPoolHandle, pSession->context.pMemPoolJob, pCall->chargedBytes);
   int32_t code = tsem_destroy(&pCall->ready);
@@ -735,7 +739,19 @@ static void dmCorrelationExecCallback(SExecResult* pResult, void* pParam, int32_
   }
 }
 
-static void dmCorrelationFetchCallback(void* pResult, void* pParam, int32_t code) {
+/* Release a fetch result by the allocator that produced it (transport buffer or ordinary). */
+static void dmFreeFetchRsp(void* pRsp, int8_t rpcOwned) {
+  if (pRsp == NULL) {
+    return;
+  }
+  if (rpcOwned) {
+    rpcFreeCont(pRsp);
+  } else {
+    taosMemoryFree(pRsp);
+  }
+}
+
+static void dmCorrelationFetchCallback(void* pResult, void* pParam, int32_t code, int8_t rpcOwned) {
   SCorrelationCall* pCall = pParam;
   bool              accepted = false;
   int64_t           charge = 0;
@@ -759,13 +775,14 @@ static void dmCorrelationFetchCallback(void* pResult, void* pParam, int32_t code
       pCall->state = CORRELATION_CALL_TERMINAL;
     } else if (TSDB_CODE_SUCCESS == code) {
       pCall->pFetchRsp = pResult;
+      pCall->fetchRspRpcOwned = rpcOwned;
       pCall->fetchCharge = charge;
       accepted = true;
     }
   }
   (void)taosThreadMutexUnlock(&pCall->lock);
   if (!accepted) {
-    taosMemoryFree(pResult);
+    dmFreeFetchRsp(pResult, rpcOwned);
     if (NULL != pCall->pSession) {
       taosMemPoolReleaseJobMemory(gMemPoolHandle, pCall->pSession->context.pMemPoolJob, charge);
     }
@@ -947,6 +964,7 @@ static int32_t dmInvokeCorrelationScalar(SCorrelationTaskSession* pSession,
   SNodeList*                      pTimeRangeInit = NULL;
   SValueNode*                     pCandidate = NULL;
   SRetrieveTableRsp*              pFetchRsp = NULL;
+  int8_t                          fetchRspOwned = 0;
   int64_t                         fetchCharge = 0;
   int64_t                         candidateCharge = 0;
   int64_t                         rows = 0;
@@ -1100,6 +1118,8 @@ static int32_t dmInvokeCorrelationScalar(SCorrelationTaskSession* pSession,
     (void)taosThreadMutexLock(&pCall->lock);
     pFetchRsp = pCall->pFetchRsp;
     pCall->pFetchRsp = NULL;
+    fetchRspOwned = pCall->fetchRspRpcOwned;
+    pCall->fetchRspRpcOwned = 0;
     fetchCharge = pCall->fetchCharge;
     pCall->fetchCharge = 0;
     if (pCall->state == CORRELATION_CALL_FETCHING) {
@@ -1109,7 +1129,9 @@ static int32_t dmInvokeCorrelationScalar(SCorrelationTaskSession* pSession,
     QUERY_CHECK_NULL(pFetchRsp, code, lino, _return, TSDB_CODE_QRY_INVALID_MSG);
     bool completed = pFetchRsp->completed;
     code = dmCollectCorrelationBatch(pTemplate, pFetchRsp, &rows, &pCandidate);
-    taosMemoryFreeClear(pFetchRsp);
+    dmFreeFetchRsp(pFetchRsp, fetchRspOwned);
+    pFetchRsp = NULL;
+    fetchRspOwned = 0;
     taosMemPoolReleaseJobMemory(gMemPoolHandle, pSession->context.pMemPoolJob, fetchCharge);
     fetchCharge = 0;
     QUERY_CHECK_CODE(code, lino, _return);
@@ -1158,7 +1180,8 @@ _return:
   if (NULL != pCall) {
     logCallOrdinal = pCall->key.sequence;
   }
-  taosMemoryFree(pFetchRsp);
+  dmFreeFetchRsp(pFetchRsp, fetchRspOwned);
+  pFetchRsp = NULL;
   taosMemPoolReleaseJobMemory(gMemPoolHandle, NULL != pSession ? pSession->context.pMemPoolJob : NULL, fetchCharge);
   if (NULL != pCall && 0 != pCall->jobId) {
     (void)taosThreadMutexLock(&pCall->lock);

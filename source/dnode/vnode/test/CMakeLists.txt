@@ -15,8 +15,17 @@
 
 MESSAGE(STATUS "tq unit test")
 
-# GoogleTest requires at least C++11
-SET(CMAKE_CXX_STANDARD 11)
+# GoogleTest requires at least C++11. The tests use designated initializers,
+# which MSVC accepts only in C++20 mode. /std:c++20 implies /permissive- and
+# strict string literals, so restore the permissive behavior these legacy test
+# fixtures were written for. Pass the options explicitly and in this order:
+# the last conformance setting wins, and CMake would otherwise append its own
+# /std flag after ours.
+IF(MSVC)
+        ADD_COMPILE_OPTIONS($<$<COMPILE_LANGUAGE:CXX>:/std:c++20> $<$<COMPILE_LANGUAGE:CXX>:/permissive> $<$<COMPILE_LANGUAGE:CXX>:/Zc:strictStrings->)
+ELSE()
+        SET(CMAKE_CXX_STANDARD 11)
+ENDIF()
 
 IF(NOT TD_WINDOWS)
     add_executable(tqTest tqTest.cpp)
@@ -228,6 +237,25 @@ IF(NOT TD_WINDOWS)
              PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/../src/tsdb"
              PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/../inc"
     )
+
+    ADD_EXECUTABLE(tsdbLastStoreTest tsdbLastStoreTest.cpp)
+    DEP_ext_gtest(tsdbLastStoreTest)
+    target_compile_definitions(tsdbLastStoreTest PRIVATE BUILD_TEST)
+    if (CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+        target_compile_options(tsdbLastStoreTest PRIVATE -fpermissive -Wno-error)
+    endif()
+    TARGET_LINK_LIBRARIES(
+             tsdbLastStoreTest
+             PUBLIC os util common vnode
+    )
+    TARGET_INCLUDE_DIRECTORIES(
+             tsdbLastStoreTest
+             PUBLIC "${TD_SOURCE_DIR}/include/common"
+             PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/../src/inc"
+             PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/../src/tsdb"
+             PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/../inc"
+    )
+    add_test(NAME tsdbLastStoreTest COMMAND tsdbLastStoreTest)
 ENDIF()
 
 IF(NOT TD_WINDOWS)

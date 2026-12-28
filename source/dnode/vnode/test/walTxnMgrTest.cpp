@@ -43,6 +43,7 @@ extern "C" {
 #include "walInt.h"
 #include "vnd.h"
 #include "vnodeInt.h"
+#include "tq.h"
 }
 
 // dmNotifyHdl is defined in mgmt_dnode (dmWorker.c) which is not linked in
@@ -234,6 +235,7 @@ TEST_F(TxnMgrUnit, produceThenCommitThenConsume) {
   int32_t  n = txnMgrConsumerGet(pMgr, txnId, taosGetTimestampMs(), &ppMsgs);
   EXPECT_GT(n, 0);
   EXPECT_NE(ppMsgs, nullptr);
+  txnMgrConsumerRelease(pMgr, txnId, ppMsgs);
 }
 
 TEST_F(TxnMgrUnit, produceThenRollbackConsumerSkips) {
@@ -264,6 +266,7 @@ TEST_F(TxnMgrUnit, multipleMetaMsgsInOneTxn) {
   SArray* ppMsgs = nullptr;
   int32_t n = txnMgrConsumerGet(pMgr, txnId, taosGetTimestampMs(), &ppMsgs);
   EXPECT_EQ(n, 5);
+  txnMgrConsumerRelease(pMgr, txnId, ppMsgs);
 }
 
 TEST_F(TxnMgrUnit, twoConcurrentTxnsIsolated) {
@@ -283,6 +286,7 @@ TEST_F(TxnMgrUnit, twoConcurrentTxnsIsolated) {
   int32_t nA = txnMgrConsumerGet(pMgr, txnA, taosGetTimestampMs(), &msgsA);
   EXPECT_EQ(nA, 1);
   EXPECT_NE(msgsA, nullptr);
+  txnMgrConsumerRelease(pMgr, txnA, msgsA);
 
   SArray* msgsB = nullptr;
   int32_t nB = txnMgrConsumerGet(pMgr, txnB, taosGetTimestampMs(), &msgsB);
@@ -334,6 +338,7 @@ TEST_F(TxnMgrUnit, duplicateMetaPutsAccumulate) {
   SArray* ppMsgs = nullptr;
   int32_t n = txnMgrConsumerGet(pMgr, txnId, taosGetTimestampMs(), &ppMsgs);
   EXPECT_EQ(n, 2);
+  txnMgrConsumerRelease(pMgr, txnId, ppMsgs);
 }
 
 TEST_F(TxnMgrUnit, nonMetaMsgTypeIgnored) {
@@ -372,6 +377,7 @@ TEST_F(TxnMgrUnit, getMinWalIndexAfterCommitAndConsume) {
   int64_t nowMs = taosGetTimestampMs();
   int32_t n = txnMgrConsumerGet(pMgr, txnId, nowMs, &ppMsgs);
   EXPECT_GT(n, 0);
+  txnMgrConsumerRelease(pMgr, txnId, ppMsgs);
 
   // After consume, slot is committed and lastConsumeTs is set.
   // Min index still equals the slot's beginIndex (slot not yet evicted).
@@ -399,6 +405,7 @@ TEST_F(TxnMgrUnit, evictionRemovesIdleCommittedSlots) {
   // Consume so lastConsumeTs is set (required for eviction eligibility)
   SArray* ppMsgs = nullptr;
   ASSERT_GT(txnMgrConsumerGet(pMgr, txnId, taosGetTimestampMs(), &ppMsgs), 0);
+  txnMgrConsumerRelease(pMgr, txnId, ppMsgs);
 
   txnMgrEvict(pMgr, taosGetTimestampMs() + 10000);
 
@@ -409,6 +416,116 @@ TEST_F(TxnMgrUnit, evictionRemovesIdleCommittedSlots) {
 
   gTxnWalMaxMemBytes     = origMax;
   gTxnWalEvictAfterIdleSec = origIdle;
+}
+
+static STxnCacheSlot* FindTxnSlot(STxnWalManager* pMgr, txn_id_t txnId) {
+  STxnCacheSlot** ppSlot = (STxnCacheSlot**)taosHashGet(pMgr->pTxnHash, &txnId, sizeof(txnId));
+  return ppSlot ? *ppSlot : nullptr;
+}
+
+TEST_F(TxnMgrUnit, evictionSkipsPinnedSlot) {
+  constexpr txn_id_t txnId = 7002;
+
+  int64_t origMax = gTxnWalMaxMemBytes;
+  int32_t origIdle = gTxnWalEvictAfterIdleSec;
+  gTxnWalMaxMemBytes = 1;
+  gTxnWalEvictAfterIdleSec = 0;
+
+  ASSERT_EQ(txnMgrProducerPut(pMgr, txnId, 310, TDMT_VND_CREATE_TABLE,
+                               kMetaBody, kMetaBodyLen), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(txnMgrProducerPut(pMgr, txnId, 311, TDMT_VND_TXN_COMMIT, nullptr, 0),
+            TSDB_CODE_SUCCESS);
+
+  SArray* ppMsgs = nullptr;
+  ASSERT_GT(txnMgrConsumerGet(pMgr, txnId, taosGetTimestampMs(), &ppMsgs), 0);
+  STxnCacheSlot* pSlot = FindTxnSlot(pMgr, txnId);
+  ASSERT_NE(pSlot, nullptr);
+  EXPECT_EQ(pSlot->pinCount, 1);
+
+  // Pinned slot must survive eviction: consumer may still be draining pMsgs.
+  txnMgrEvict(pMgr, taosGetTimestampMs() + 10000);
+  EXPECT_EQ(FindTxnSlot(pMgr, txnId), pSlot);
+  EXPECT_EQ(pSlot->pMsgs, ppMsgs);
+  ASSERT_EQ(taosArrayGetSize(ppMsgs), 1);
+
+  // Once released, the slot becomes evictable again.
+  txnMgrConsumerRelease(pMgr, txnId, ppMsgs);
+  EXPECT_EQ(pSlot->pinCount, 0);
+  txnMgrEvict(pMgr, taosGetTimestampMs() + 10000);
+  EXPECT_EQ(FindTxnSlot(pMgr, txnId), nullptr);
+
+  gTxnWalMaxMemBytes = origMax;
+  gTxnWalEvictAfterIdleSec = origIdle;
+}
+
+TEST_F(TxnMgrUnit, rollbackWhilePinnedDefersFree) {
+  constexpr txn_id_t txnId = 7003;
+
+  ASSERT_EQ(txnMgrProducerPut(pMgr, txnId, 320, TDMT_VND_CREATE_TABLE,
+                               kMetaBody, kMetaBodyLen), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(txnMgrProducerPut(pMgr, txnId, 321, TDMT_VND_TXN_COMMIT, nullptr, 0),
+            TSDB_CODE_SUCCESS);
+
+  SArray* ppMsgs = nullptr;
+  ASSERT_GT(txnMgrConsumerGet(pMgr, txnId, taosGetTimestampMs(), &ppMsgs), 0);
+  STxnCacheSlot* pSlot = FindTxnSlot(pMgr, txnId);
+  ASSERT_NE(pSlot, nullptr);
+
+  // Rollback arriving while the consumer still borrows pMsgs must not free the array.
+  ASSERT_EQ(txnMgrProducerPut(pMgr, txnId, 322, TDMT_VND_TXN_ROLLBACK, nullptr, 0),
+            TSDB_CODE_SUCCESS);
+  taosRLockLatch(&pSlot->slotLock);
+  bool rolledBack = pSlot->rolledBack;
+  SArray* pMsgsOut = pSlot->pMsgs;
+  taosRUnLockLatch(&pSlot->slotLock);
+  EXPECT_TRUE(rolledBack);
+  EXPECT_EQ(pMsgsOut, ppMsgs);
+  ASSERT_EQ(taosArrayGetSize(ppMsgs), 1);
+
+  // Last release completes the deferred free.
+  txnMgrConsumerRelease(pMgr, txnId, ppMsgs);
+  taosRLockLatch(&pSlot->slotLock);
+  int32_t pinCount = pSlot->pinCount;
+  SArray* pMsgsAfter = pSlot->pMsgs;
+  int64_t slotMem = pSlot->slotMemBytes;
+  taosRUnLockLatch(&pSlot->slotLock);
+  EXPECT_EQ(pinCount, 0);
+  EXPECT_EQ(pMsgsAfter, nullptr);
+  EXPECT_EQ(slotMem, 0);
+}
+
+TEST_F(TxnMgrUnit, destroyHandleReleasesPinWithoutFreeingSlotMsgs) {
+  constexpr txn_id_t txnId = 7004;
+
+  ASSERT_EQ(txnMgrProducerPut(pMgr, txnId, 330, TDMT_VND_CREATE_TABLE,
+                               kMetaBody, kMetaBodyLen), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(txnMgrProducerPut(pMgr, txnId, 331, TDMT_VND_TXN_COMMIT, nullptr, 0),
+            TSDB_CODE_SUCCESS);
+
+  SArray* ppMsgs = nullptr;
+  ASSERT_GT(txnMgrConsumerGet(pMgr, txnId, taosGetTimestampMs(), &ppMsgs), 0);
+  STxnCacheSlot* pSlot = FindTxnSlot(pMgr, txnId);
+  ASSERT_NE(pSlot, nullptr);
+  ASSERT_EQ(pSlot->pinCount, 1);
+
+  // Simulate unsubscribing / closing the vnode while the handle still borrows pMsgs:
+  // destroying the handle must release the pin, not free the slot-owned array.
+  STqHandle handle = {0};
+  handle.pTxnPendingMsgs = ppMsgs;
+  handle.pTxnPendingMgr = pMgr;
+  handle.txnPendingTxnId = txnId;
+  handle.txnPendingIdx = 1;
+  handle.txnPendingFetchVer = 42;
+  tqDestroySTqHandle(&handle);
+
+  EXPECT_EQ(handle.pTxnPendingMsgs, nullptr);
+  EXPECT_EQ(handle.pTxnPendingMgr, nullptr);
+  EXPECT_EQ(handle.txnPendingIdx, 0);
+
+  EXPECT_EQ(pSlot->pinCount, 0);
+  EXPECT_EQ(pSlot->pMsgs, ppMsgs);
+  ASSERT_EQ(taosArrayGetSize(ppMsgs), 1);
+  // TearDown -> txnMgrClose frees the slot's array exactly once (double free before fix).
 }
 
 // ---------------------------------------------------------------------------
@@ -476,6 +593,7 @@ TEST_F(TxnMgrWal, reloadFromWalAfterRestart) {
   SArray* ppMsgs = nullptr;
   int32_t n = txnMgrConsumerGet(pMgr, txnId, taosGetTimestampMs(), &ppMsgs);
   EXPECT_EQ(n, 2);
+  txnMgrConsumerRelease(pMgr, txnId, ppMsgs);
 }
 
 TEST_F(TxnMgrWal, reloadMultipleTxns) {
@@ -506,6 +624,7 @@ TEST_F(TxnMgrWal, reloadMultipleTxns) {
   // txnB was committed with 2 msgs
   SArray* msgsB = nullptr;
   EXPECT_EQ(txnMgrConsumerGet(pMgr, txnB, taosGetTimestampMs(), &msgsB), 2);
+  txnMgrConsumerRelease(pMgr, txnB, msgsB);
 }
 
 // ── 6. Replica-change simulation (1 → N replicas) ─────────────────────────
@@ -536,6 +655,7 @@ TEST_F(TxnMgrWal, followerReloadMirrorsLeaderConsumerOutput) {
   SArray* leaderMsgs = nullptr;
   int32_t leaderN = txnMgrConsumerGet(pMgr, txnId, taosGetTimestampMs(), &leaderMsgs);
   ASSERT_EQ(leaderN, 3);
+  txnMgrConsumerRelease(pMgr, txnId, leaderMsgs);
 
   // Follower: open its own txnMgr against the same WAL (snapshot applied)
   STxnWalManager* pFollowerMgr = txnMgrOpen(pWal, nullptr, 0);
@@ -549,6 +669,7 @@ TEST_F(TxnMgrWal, followerReloadMirrorsLeaderConsumerOutput) {
 
   // Follower consumer must get the same number of msgs as the leader
   EXPECT_EQ(followerN, leaderN);
+  txnMgrConsumerRelease(pFollowerMgr, txnId, followerMsgs);
 
   txnMgrClose(pFollowerMgr);
 }
@@ -570,6 +691,7 @@ TEST_F(TxnMgrWal, oneToThreeReplicaConsumerUnaffected) {
   SArray* msgs0 = nullptr;
   int32_t n0 = txnMgrConsumerGet(pMgr, txnId, taosGetTimestampMs(), &msgs0);
   ASSERT_EQ(n0, 2);
+  txnMgrConsumerRelease(pMgr, txnId, msgs0);
 
   // New replica 1
   STxnWalManager* pMgr1 = txnMgrOpen(pWal, nullptr, 0);
@@ -577,6 +699,7 @@ TEST_F(TxnMgrWal, oneToThreeReplicaConsumerUnaffected) {
   ASSERT_EQ(txnMgrReloadFromWal(pMgr1, pWal, 0, 2), TSDB_CODE_SUCCESS);
   SArray* msgs1 = nullptr;
   EXPECT_EQ(txnMgrConsumerGet(pMgr1, txnId, taosGetTimestampMs(), &msgs1), n0);
+  txnMgrConsumerRelease(pMgr1, txnId, msgs1);
   txnMgrClose(pMgr1);
 
   // New replica 2
@@ -585,6 +708,7 @@ TEST_F(TxnMgrWal, oneToThreeReplicaConsumerUnaffected) {
   ASSERT_EQ(txnMgrReloadFromWal(pMgr2, pWal, 0, 2), TSDB_CODE_SUCCESS);
   SArray* msgs2 = nullptr;
   EXPECT_EQ(txnMgrConsumerGet(pMgr2, txnId, taosGetTimestampMs(), &msgs2), n0);
+  txnMgrConsumerRelease(pMgr2, txnId, msgs2);
   txnMgrClose(pMgr2);
 }
 
@@ -606,6 +730,7 @@ TEST_F(TxnMgrWal, replicaChangeWithRollbackTxn) {
   // Committed txn: follower consumer gets msgs
   SArray* msgsC = nullptr;
   EXPECT_EQ(txnMgrConsumerGet(pFollower, txnCommitted, taosGetTimestampMs(), &msgsC), 1);
+  txnMgrConsumerRelease(pFollower, txnCommitted, msgsC);
 
   // Rolled-back txn: follower consumer skips
   SArray* msgsR = nullptr;
@@ -635,4 +760,5 @@ TEST_F(TxnMgrWal, partialReloadRangeDoesNotExposeUncommitted) {
   // it is the consumer's responsibility to only call after seeing COMMIT in WAL.
   // So the test verifies msgs are buffered (n==2), not that they're "hidden".
   EXPECT_EQ(n, 2);
+  txnMgrConsumerRelease(pMgr, txnId, ppMsgs);
 }

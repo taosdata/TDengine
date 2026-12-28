@@ -152,6 +152,7 @@ struct tmq_t {
   tmr_h       epTimer;
   tmr_h       commitTimer;
   STscObj*    pTscObj;       // connection
+  int8_t      connRefHeld;   // 1 if tmq holds a reference to pTscObj in clientConnRefPool
   SArray*     clientTopics;  // SArray<SMqClientTopic>
   STaosQueue* mqueue;        // queue of rsp
   STaosQueue* delayedTask;  // delayed task queue for heartbeat and auto commit
@@ -400,6 +401,7 @@ void            freeClientVg(void* param);
 void            freeClientTopic(void* param);
 void            tmqFreeRspWrapper(SMqRspWrapper* rspWrapper);
 void            tmqFreeImpl(void* handle);
+void            tmqFreeCreateFailure(tmq_t* pTmq, int32_t rsetId);
 void            tmqClearUnhandleMsg(tmq_t* tmq);
 void            tmqMgmtInit(void);
 int32_t         tmqConsumerCloseImpl(tmq_t* tmq, SMqMgmt* pMgmt,

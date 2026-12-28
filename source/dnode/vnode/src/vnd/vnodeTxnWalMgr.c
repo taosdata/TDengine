@@ -280,7 +280,11 @@ static int32_t txnMgrPutImpl(STxnWalManager *pMgr, txn_id_t txnId, int64_t walIn
     STxnCacheSlot  *pSlot = ppSlot ? *ppSlot : NULL;
     if (pSlot) {
       taosWLockLatch(&pSlot->slotLock);
-      txnMgrFreeSlotMsgs(pSlot, pMgr);  // free msgs immediately, keep slot as tombstone
+      // If a consumer is still draining this slot's msgs, defer the free to the last
+      // release so we never pull the borrowed array out from under it.
+      if (pSlot->pinCount == 0) {
+        txnMgrFreeSlotMsgs(pSlot, pMgr);  // free msgs immediately, keep slot as tombstone
+      }
       pSlot->rolledBack = true;
       // Set lastConsumeTs to now so the eviction timer starts immediately.
       // Without this, lastConsumeTs stays 0 and txnMgrEvict never evicts the tombstone.
@@ -495,18 +499,40 @@ int32_t txnMgrConsumerGet(STxnWalManager *pMgr, txn_id_t txnId, int64_t nowMs, S
     prev = old;
   }
 
-  // Read pMsgs under read lock.
-  taosRLockLatch(&pSlot->slotLock);
+  // Read pMsgs under slotLock and pin it so eviction/rollback cannot free it while
+  // the consumer is draining the array.
+  taosWLockLatch(&pSlot->slotLock);
   int32_t ret;
   *ppMsgs = pSlot->pMsgs;
   ret = (*ppMsgs != NULL) ? (int32_t)taosArrayGetSize(*ppMsgs) : 0;
-  taosRUnLockLatch(&pSlot->slotLock);
+  if (ret > 0) {
+    pSlot->pinCount++;
+  }
+  taosWUnLockLatch(&pSlot->slotLock);
 
   vDebug("txnMgr: consumer TXN_COMMIT txnId=%" PRId64 " - found in cache, beginIndex=%" PRId64
          " cachedMsgs=%d rolledBack=%d",
          txnId, pSlot->beginIndex, ret, (int)pSlot->rolledBack);
 
   return ret;
+}
+
+void txnMgrConsumerRelease(STxnWalManager *pMgr, txn_id_t txnId, SArray *pMsgs) {
+  if (pMgr == NULL || pMsgs == NULL) return;
+
+  STxnCacheSlot **ppSlot = taosHashGet(pMgr->pTxnHash, &txnId, sizeof(txnId));
+  STxnCacheSlot  *pSlot = ppSlot ? *ppSlot : NULL;
+  if (pSlot == NULL) return;
+
+  taosWLockLatch(&pSlot->slotLock);
+  if (pSlot->pMsgs == pMsgs && pSlot->pinCount > 0) {
+    pSlot->pinCount--;
+    // A rollback that arrived while msgs were pinned deferred the free; do it now.
+    if (pSlot->pinCount == 0 && pSlot->rolledBack) {
+      txnMgrFreeSlotMsgs(pSlot, pMgr);
+    }
+  }
+  taosWUnLockLatch(&pSlot->slotLock);
 }
 
 void txnMgrEvict(STxnWalManager *pMgr, int64_t nowMs) {
@@ -524,12 +550,14 @@ void txnMgrEvict(STxnWalManager *pMgr, int64_t nowMs) {
     taosRLockLatch(&pSlot->slotLock);
     bool    committed = pSlot->committed;
     bool    rolledBack = pSlot->rolledBack;
+    int32_t pinCount = pSlot->pinCount;
     int64_t lastConsume = atomic_load_64(&pSlot->lastConsumeTs);
     taosRUnLockLatch(&pSlot->slotLock);
     // Evict committed slots that have been idle long enough (consumer will lazy-load if needed).
     // Also evict rolled-back tombstones: lastConsumeTs is set at rollback time, so they are
     // cleaned up after the same idle threshold without holding memory or hash entries forever.
-    if ((committed || rolledBack) && lastConsume > 0 && (nowMs - lastConsume) > idleThresholdMs) {
+    // Never evict a slot whose pMsgs is currently borrowed by a consumer.
+    if ((committed || rolledBack) && pinCount == 0 && lastConsume > 0 && (nowMs - lastConsume) > idleThresholdMs) {
       if (taosArrayPush(toDelete, &pSlot->txnId) == NULL) {
         vWarn("txnMgr: evict failed to enqueue txnId=%" PRId64 ", skipping", pSlot->txnId);
       }
@@ -544,6 +572,12 @@ void txnMgrEvict(STxnWalManager *pMgr, int64_t nowMs) {
     STxnCacheSlot  *pSlot = ppSlot ? *ppSlot : NULL;
     if (pSlot) {
       taosWLockLatch(&pSlot->slotLock);
+      // Re-check pinCount under the write lock: the slot may have been pinned (or a
+      // deferred rollback free may still be outstanding) after the first pass.
+      if (pSlot->pinCount > 0) {
+        taosWUnLockLatch(&pSlot->slotLock);
+        continue;
+      }
       vDebug("txnMgr: evict txnId=%" PRId64 " slotMem=%" PRId64 " idle=%" PRId64 "ms", *pId, pSlot->slotMemBytes,
              nowMs - atomic_load_64(&pSlot->lastConsumeTs));
       txnMgrFreeSlotMsgs(pSlot, pMgr);

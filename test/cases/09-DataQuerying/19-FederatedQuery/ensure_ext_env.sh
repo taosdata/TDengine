@@ -294,7 +294,7 @@ command -v python3 &>/dev/null || warn "python3 not found; some InfluxDB helpers
 # ──────────────────────────────────────────────────────────────────────────────
 port_open() {
     local port="$1"
-    # Prefer nc (netcat); fall back to curl TCP probe; last resort /dev/tcp
+    # Prefer nc (netcat); fall back to python3/curl TCP probes
     if command -v nc &>/dev/null; then
         nc -z -w 2 127.0.0.1 "$port" 2>/dev/null
         return
@@ -303,8 +303,25 @@ port_open() {
         ncat -z -w 2 127.0.0.1 "$port" 2>/dev/null
         return
     fi
-    # curl can probe TCP without HTTP
-    curl -sf --connect-timeout 2 "telnet://127.0.0.1:${port}" -o /dev/null 2>/dev/null
+    if command -v python3 &>/dev/null; then
+        python3 - "$port" <<'PY' 2>/dev/null
+import socket, sys
+s = socket.socket()
+s.settimeout(2)
+try:
+    s.connect(("127.0.0.1", int(sys.argv[1])))
+except OSError:
+    sys.exit(1)
+finally:
+    s.close()
+PY
+        return
+    fi
+    # curl telnet probe can hang forever when the port accepts the connection
+    # but the server sends no data (for example an HTTP endpoint); bound it.
+    curl -sf --connect-timeout 2 --max-time 2 "telnet://127.0.0.1:${port}" -o /dev/null 2>/dev/null
+    local rc=$?
+    [[ $rc -eq 0 || $rc -eq 28 ]]
     return
 }
 

@@ -73,6 +73,38 @@ add_test(
   COMMAND streamNotifyTest
 )
 
+ADD_EXECUTABLE(streamNotifyPersistTest streamNotifyPersistTest.cpp)
+DEP_ext_gtest(streamNotifyPersistTest)
+DEP_ext_cppstub(streamNotifyPersistTest)
+TARGET_INCLUDE_DIRECTORIES(
+  streamNotifyPersistTest
+  PUBLIC "${TD_SOURCE_DIR}/include/libs/new-stream"
+  PUBLIC "${TD_SOURCE_DIR}/include/libs/executor"
+  PUBLIC "${TD_SOURCE_DIR}/include/libs/qcom"
+  PUBLIC "${TD_SOURCE_DIR}/include/common"
+  PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../inc"
+)
+TARGET_LINK_LIBRARIES(streamNotifyPersistTest PUBLIC ${TAOS_NATIVE_LIB_STATIC} os common executor function index new-stream)
+
+add_test(
+  NAME streamNotifyPersistTest
+  COMMAND streamNotifyPersistTest
+)
+
+ADD_EXECUTABLE(streamNotifySubmitTest streamNotifySubmitTest.cpp)
+DEP_ext_gtest(streamNotifySubmitTest)
+DEP_ext_cppstub(streamNotifySubmitTest)
+TARGET_INCLUDE_DIRECTORIES(
+  streamNotifySubmitTest
+  PUBLIC "${TD_SOURCE_DIR}/include/libs/new-stream"
+  PUBLIC "${TD_SOURCE_DIR}/include/libs/executor"
+  PUBLIC "${TD_SOURCE_DIR}/include/libs/qcom"
+  PUBLIC "${TD_SOURCE_DIR}/include/common"
+  PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../inc"
+)
+TARGET_LINK_LIBRARIES(streamNotifySubmitTest PUBLIC ${TAOS_NATIVE_LIB_STATIC} os common executor function index new-stream)
+add_test(NAME streamNotifySubmitTest COMMAND streamNotifySubmitTest)
+
 ADD_EXECUTABLE(streamReaderTest streamReaderTest.cpp)
 DEP_ext_gtest(streamReaderTest)
 DEP_ext_cppstub(streamReaderTest)

@@ -35,7 +35,7 @@ class M13Common:
     # KNOWN ISSUE, NOT RUN: ADD BASE ON merges the new parent's columns into the MIDDLE of a virtual super table's
     # schema, but the vnode appends the matching column bindings of its existing virtual children at the END
     # (updataTableColRef), so a child's bindings end up on the wrong columns, with or without a txn. Reproduced on a
-    # build without any txn use. Record: docs/releases/TSDB-v3.5.0-[20261231]/05-设计文档/内部优化设计/
+    # build without any txn use. Record: docs/releases/TSDB-v3.4.5-[20261231]/05-设计文档/内部优化设计/
     # 待验证-虚拟超级表中间插入列导致虚拟子表列绑定错位（ADD BASE ON）.md
     # Move these back into M13_SCENARIOS once the vnode keeps bindings aligned with the schema.
     M13_KNOWN_ISSUE_SCENARIOS = [

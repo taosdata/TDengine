@@ -19,6 +19,7 @@
 #define _TD_UTIL_QUEUE_H_
 
 #include "os.h"
+#include "tlockfree.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -44,6 +45,14 @@ shall be used to set up the protection.
 typedef struct STaosQueue STaosQueue;
 typedef struct STaosQset  STaosQset;
 typedef struct STaosQall  STaosQall;
+typedef struct {
+  SRWLatch      lock;
+  uint64_t      lastProcessedQueryId;
+  STaosQueue*   lastQueue;
+  uint64_t      lastQueueMembershipGeneration;
+} SQueryGroupScheduleState;
+
+typedef uint64_t (*FQitemQueryId)(const void* pItem);
 typedef struct {
   void   *ahandle;
   void   *fp;
@@ -112,6 +121,8 @@ void    taosRemoveFromQset(STaosQset *qset, STaosQueue *queue);
 int32_t taosGetQueueNumber(STaosQset *qset);
 
 int32_t taosReadQitemFromQset(STaosQset *qset, void **ppItem, SQueueInfo *qinfo);
+int32_t taosReadQitemFromQsetForQuery(STaosQset *qset, void **ppItem, SQueueInfo *qinfo,
+                                      SQueryGroupScheduleState *pState, FQitemQueryId fpGetQueryId);
 int32_t taosReadAllQitemsFromQset(STaosQset *qset, STaosQall *qall, SQueueInfo *qinfo);
 void    taosResetQsetThread(STaosQset *qset, void *pItem);
 void    taosQueueSetThreadId(STaosQueue *pQueue, int64_t threadId);

@@ -90,6 +90,48 @@ int32_t walNextValidMsg(SWalReader *pReader, bool scanMeta) {
   TAOS_RETURN(TSDB_CODE_WAL_LOG_NOT_EXIST);
 }
 
+int32_t walNextStreamMsg(SWalReader *reader, bool archiveOnly, bool *archive) {
+  if (reader->curVersion > walGetAppliedVer(reader->pWal)) TAOS_RETURN(TSDB_CODE_WAL_LOG_NOT_EXIST);
+  TAOS_CHECK_RETURN(walFetchHead(reader, reader->curVersion));
+  return walFetchStreamBody(reader, archiveOnly, archive);
+}
+
+// Avoid copying large archive bodies once for every stream on the vnode. Small submits use the single-read
+// path, and encrypted records must go through the normal full-body decryption path.
+int32_t walFetchStreamBody(SWalReader *reader, bool archiveOnly, bool *archive) {
+  const SWalCont *head = &reader->pHead->head;
+  *archive = false;
+  if (!walStreamCanProbeSubmit(reader)) {
+    if (archiveOnly) TAOS_RETURN(TSDB_CODE_SUCCESS);
+    TAOS_CHECK_RETURN(walFetchBody(reader));
+    *archive = walIsArchiveSubmit(&reader->pHead->head);
+    TAOS_RETURN(TSDB_CODE_SUCCESS);
+  }
+
+  char    prefix[WAL_TXN_HDR_SIZE + sizeof(SSubmitReq2Msg)];
+  int32_t offset = WAL_IS_TXN_MSG(head) ? WAL_TXN_HDR_SIZE : 0;
+  int32_t len = offset + (int32_t)sizeof(SSubmitReq2Msg);
+  int64_t n = taosReadFile(reader->pLogFile, prefix, len);
+  if (n != len) TAOS_RETURN(n < 0 ? terrno : TSDB_CODE_WAL_FILE_CORRUPTED);
+  SSubmitReq2Msg submit = {0};
+  memcpy(&submit, prefix + offset, sizeof(submit));
+  if (!IS_ARCHIVE_SUBMIT_MSG(&submit)) {
+    if (taosLSeekFile(reader->pLogFile, -len, SEEK_CUR) < 0) return terrno;
+    if (archiveOnly) TAOS_RETURN(TSDB_CODE_SUCCESS);
+    return walFetchBody(reader);
+  }
+
+  // Seeking beyond EOF succeeds on regular files. Reject a truncated record before advancing the cursor.
+  int64_t end = taosLSeekFile(reader->pLogFile, walContBodyLen(head) - (int32_t)sizeof(submit), SEEK_CUR);
+  if (end < 0) return terrno;
+  int64_t size = 0;
+  TAOS_CHECK_RETURN(taosFStatFile(reader->pLogFile, &size, NULL));
+  if (end > size) TAOS_RETURN(TSDB_CODE_WAL_FILE_CORRUPTED);
+  ++reader->curVersion;
+  *archive = true;
+  TAOS_RETURN(TSDB_CODE_SUCCESS);
+}
+
 int64_t walReaderGetCurrentVer(const SWalReader *pReader) { return pReader->curVersion; }
 int64_t walReaderGetValidFirstVer(const SWalReader *pReader) { return walGetFirstVer(pReader->pWal); }
 
@@ -231,6 +273,91 @@ int32_t walReaderSeekVer(SWalReader *pReader, int64_t ver) {
   TAOS_RETURN(TSDB_CODE_SUCCESS);
 }
 
+int32_t walReaderFindVerByIngestTs(SWalReader *pReader, int64_t beginVer, int64_t endVer,
+                                   int64_t ingestTs, SWalIngestTsLookupResult *pResult) {
+  if (pReader == NULL || pResult == NULL || beginVer < 0 || endVer < beginVer) {
+    TAOS_RETURN(TSDB_CODE_INVALID_PARA);
+  }
+  SWalIngestTsLookupResult result = {.ver = beginVer, .requiredPrefixMissing = false};
+  if (beginVer == endVer) {
+    walReadReset(pReader);
+    result.ver = endVer;
+    *pResult = result;
+    TAOS_RETURN(TSDB_CODE_SUCCESS);
+  }
+
+  SWal   *pWal = pReader->pWal;
+  int64_t lo = beginVer;
+  int64_t hi = endVer;
+  int64_t expiredThrough = beginVer - 1;
+  int64_t unprovenThrough = beginVer - 1;
+  int32_t code = TSDB_CODE_SUCCESS;
+  while (lo < hi) {
+    int64_t firstVer = walGetFirstVer(pWal);
+    int64_t commitVer = walGetCommittedVer(pWal);
+    int64_t committedEnd = commitVer == INT64_MAX ? INT64_MAX : commitVer + 1;
+    int64_t searchBegin = TMAX(beginVer, firstVer);
+    int64_t searchEnd = TMIN(endVer, committedEnd);
+    if (lo < searchBegin) {
+      int64_t gapEnd = TMIN(searchBegin - 1, endVer - 1);
+      if (gapEnd >= lo) unprovenThrough = TMAX(unprovenThrough, gapEnd);
+      lo = searchBegin;
+    }
+    if (searchBegin >= searchEnd) {
+      result.ver = firstVer >= endVer ? endVer : TMIN(TMAX(beginVer, firstVer), endVer);
+      goto _exit;
+    }
+    if (hi > searchEnd) hi = searchEnd;
+    if (lo >= hi) {
+      result.ver = TMIN(TMAX(lo, firstVer), endVer);
+      goto _exit;
+    }
+
+    int64_t mid = lo + (hi - lo) / 2;
+    code = walFetchHead(pReader, mid);
+    if (code == TSDB_CODE_WAL_LOG_NOT_EXIST || code == TSDB_CODE_WAL_INVALID_VER ||
+        code == TAOS_SYSTEM_ERROR(ENOENT)) {
+      int64_t newFirst = walGetFirstVer(pWal);
+      if (newFirst > mid) {
+        int64_t gapEnd = TMIN(newFirst - 1, endVer - 1);
+        if (gapEnd >= lo) unprovenThrough = TMAX(unprovenThrough, gapEnd);
+        lo = TMIN(newFirst, searchEnd);
+        walReadReset(pReader);
+        code = TSDB_CODE_SUCCESS;
+        continue;
+      }
+    }
+    if (code != TSDB_CODE_SUCCESS) {
+      goto _exit;
+    }
+
+    if (pReader->pHead->head.ingestTs < ingestTs) {
+      expiredThrough = TMAX(expiredThrough, mid);
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+
+  result.ver = lo < endVer ? lo : endVer;
+_exit:
+  // An exclusive savedVer boundary can still prove that the recycled prefix is
+  // entirely older than the cutoff: ingest time is non-decreasing by version.
+  if (code == TSDB_CODE_SUCCESS && result.ver == endVer && unprovenThrough > expiredThrough) {
+    int64_t commitVer = walGetCommittedVer(pWal);
+    int64_t committedEnd = commitVer == INT64_MAX ? INT64_MAX : commitVer + 1;
+    if (walGetFirstVer(pWal) == endVer && endVer < committedEnd &&
+        walFetchHead(pReader, endVer) == TSDB_CODE_SUCCESS &&
+        pReader->pHead->head.ingestTs < ingestTs) {
+      expiredThrough = TMAX(expiredThrough, endVer - 1);
+    }
+  }
+  result.requiredPrefixMissing = unprovenThrough > expiredThrough;
+  *pResult = result;
+  walReadReset(pReader);
+  TAOS_RETURN(code);
+}
+
 int32_t walFetchHead(SWalReader *pRead, int64_t ver) {
   int64_t code;
   int64_t contLen;
@@ -292,7 +419,7 @@ int32_t walSkipFetchBody(SWalReader *pRead) {
   wDebug("vgId:%d, skip:%" PRId64 ", first index:%" PRId64 ", commit index:%" PRId64 ", last index:%" PRId64
          ", applied index:%" PRId64 ", reader:0x%" PRIx64,
          pRead->pWal->cfg.vgId, pRead->pHead->head.version, pRead->pWal->vers.firstVer, pRead->pWal->vers.commitVer,
-         pRead->pWal->vers.lastVer, pRead->pWal->vers.appliedVer, pRead->readerId);
+         pRead->pWal->vers.lastVer, walGetAppliedVer(pRead->pWal), pRead->readerId);
 
   int32_t plainBodyLen = pRead->pHead->head.bodyLen;
   int32_t cryptedBodyLen = plainBodyLen;
@@ -329,7 +456,7 @@ int32_t walFetchBody(SWalReader *pRead) {
 
   wDebug("vgId:%d, fetch body:%" PRId64 ", first index:%" PRId64 ", commit index:%" PRId64 ", last index:%" PRId64
          ", applied index:%" PRId64 ", reader:0x%" PRIx64,
-         vgId, ver, pVer->firstVer, pVer->commitVer, pVer->lastVer, pVer->appliedVer, id);
+         vgId, ver, pVer->firstVer, pVer->commitVer, pVer->lastVer, atomic_load_64(&pVer->appliedVer), id);
 
   int32_t plainBodyLen = pReadHead->bodyLen;
   int32_t cryptedBodyLen = plainBodyLen;

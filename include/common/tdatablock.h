@@ -38,7 +38,6 @@ typedef struct SBlockOrderInfo {
 
 #define BLOCK_VERSION_1 1
 #define BLOCK_VERSION_2 2
-#define BLOCK_RECYCLE_TIMEOUT_MS 60000
 
 SConstTagColumn* blockDataGetConstTagColumn(const SSDataBlock* pBlock, int32_t slotId);
 
@@ -264,6 +263,7 @@ int32_t colDataMergeCol(SColumnInfoData* pColumnInfoData, int32_t numOfRow1, int
                         const SColumnInfoData* pSource, int32_t numOfRow2);
 int32_t colDataAssign(SColumnInfoData* pColumnInfoData, const SColumnInfoData* pSource, int32_t numOfRows,
                       const SDataBlockInfo* pBlockInfo);
+int32_t colDataReserve(SColumnInfoData* pColumnInfoData, size_t newSize);
 int32_t colDataAssignNRows(SColumnInfoData* pDst, int32_t dstIdx, const SColumnInfoData* pSrc, int32_t srcIdx,
                            int32_t numOfRows);
 // Set allowShared to false when appending different values to the result.
@@ -369,6 +369,11 @@ int32_t blockDataFromBufPage(SSDataBlock* pBlock, const char* buf,
                              size_t pageSize);
 int32_t blockDataExtractBlock(SSDataBlock* pBlock, int32_t startIndex, int32_t rowCount, SSDataBlock** pResBlock);
 
+// Returns the compact serialized column data size. Returns 0 for NULL blocks,
+// missing column storage, or non-positive rows. Returns SIZE_MAX with terrno
+// set to TSDB_CODE_INVALID_PARA for invalid reassigned records or
+// TSDB_CODE_OUT_OF_BUFFER when a column length is unrepresentable or the total
+// overflows.
 size_t blockDataGetSize(const SSDataBlock* pBlock);
 size_t blockDataGetMemorySize(const SSDataBlock* pBlock);
 size_t blockDataGetRowSize(SSDataBlock* pBlock);
@@ -423,6 +428,20 @@ int32_t blockDataGetSortedRows(SSDataBlock* pDataBlock, SArray* pOrderInfo);
 int32_t blockDataGetSortedRowsEx(SSDataBlock* pDataBlock, SArray* pOrderInfo, SBlockSortScratch** ppScratch);
 int32_t blockDataCheck(const SSDataBlock* pDataBlock);
 
+/*
+ * Verify that a block can travel on its own.
+ *
+ * Checks that every var-len column's offsets land inside the buffer the column owns, so that the
+ * block carries everything a reader needs and nothing a reader has to interpret relative to some
+ * other object. Shared payloads are fine: several rows pointing at one in-buffer value is a layout,
+ * not a dangling reference, and this check accepts it.
+ *
+ * This is a diagnostic for the producer, not a restriction on what may be handed over. It never
+ * mutates the block and is meant for test and debug builds, where a producer that builds an
+ * out-of-bounds offset should fail loudly instead of handing a corrupt block to a consumer.
+ */
+int32_t blockDataAssertSelfContained(const SSDataBlock* pBlock);
+
 int32_t colInfoDataEnsureCapacity(SColumnInfoData* pColumn, uint32_t numOfRows, bool clearPayload);
 int32_t blockDataEnsureCapacity(SSDataBlock* pDataBlock, uint32_t numOfRows);
 
@@ -448,19 +467,9 @@ int32_t copyDataBlock(SSDataBlock* pDst, const SSDataBlock* pSrc);
 
 int32_t createDataBlock(SSDataBlock** pResBlock);
 void    blockDataDestroy(SSDataBlock* pBlock);
-// Recycle a completed block for later reuse. The block must no longer be referenced by any operator.
-void    blockDataRecycle(SSDataBlock* pBlock);
-// Updates the coarse clock used when a completed block enters the recycle list.
-void    blockDataRecycleSetCurrentTime(int64_t currentTime);
-// Releases recycle-list blocks that have been idle for at least BLOCK_RECYCLE_TIMEOUT_MS.
-void    blockDataRecycleTrimExpired(int64_t currentTime);
-// Releases every recycle-list block after query execution has stopped during process shutdown.
-void    blockDataRecycleCleanup(void);
 void    blockDataFreeRes(SSDataBlock* pBlock);
 void    blockDataFreeCols(SSDataBlock* pBlock);
 int32_t createOneDataBlock(const SSDataBlock* pDataBlock, bool copyData, SSDataBlock** pResBlock);
-// Acquire an empty block with the template schema, reusing retained column capacity when available.
-int32_t createOneDataBlockFromRecycle(const SSDataBlock* pDataBlock, SSDataBlock** pResBlock, bool* pReused);
 int32_t createOneDataBlockWithColArray(const SSDataBlock* pDataBlock, SArray* pColArray, SSDataBlock** pResBlock);
 int32_t createOneDataBlockWithTwoBlock(const SSDataBlock* pSrcBlock, const SSDataBlock* pTemplateBlock, SArray* pColMap,
                                        SSDataBlock** pResBlock);
@@ -471,6 +480,12 @@ int32_t blockDataAppendColInfo(SSDataBlock* pBlock, SColumnInfoData* pColInfoDat
 SColumnInfoData createColumnInfoData(int16_t type, int32_t bytes, int16_t colId);
 int32_t         bdGetColumnInfoData(const SSDataBlock* pBlock, int32_t index, SColumnInfoData** pColInfoData);
 
+// Returns the encoded size, or -1 with terrno set: TSDB_CODE_INVALID_PARA for
+// invalid block pointers, row counts or column record bounds, and
+// TSDB_CODE_OUT_OF_BUFFER when the row count exceeds the codec limit or the
+// encoded size exceeds INT32_MAX. This preflight does not replace the final
+// semantic checks performed by blockEncode() / blockEncodeInternal(); callers
+// must still check their return values.
 int32_t blockGetEncodeSize(const SSDataBlock* pBlock);
 int32_t blockGetInternalEncodeSize(const SSDataBlock* pBlock);
 int32_t blockEncodeInternal(const SSDataBlock* pBlock, char* data, size_t dataBuflen, int32_t numOfCols);
@@ -520,6 +535,19 @@ int32_t calcStrBytesByType(int8_t type, char* data);
 int64_t blockGetEncodeSizeOfRows(const SSDataBlock* pBlock, int32_t startIndex, int32_t endIndex);
 int32_t blockEncodeAsRows(const SSDataBlock* pBlock, char* data, size_t dataLen, int32_t numOfCols, int32_t startIndex,
                           int32_t endIndex, int32_t* pLen);
+
+// Returns the wire size for rows selected from pBlock. pRowIndexes contains
+// indexes into pBlock and does not need to be contiguous.
+int32_t blockGetEncodeSizeOfSelectedRows(const SSDataBlock* pBlock, const int32_t* pRowIndexes, int32_t numOfRows);
+
+// Returns a safe wire-buffer capacity for selected rows without reading their
+// values. The encoded length may be smaller when variable-length values are
+// present.
+int32_t blockGetEncodeMaxSizeOfSelectedRows(const SSDataBlock* pBlock, int32_t numOfRows, int32_t* pSize);
+
+// Encodes rows selected from pBlock without materializing an intermediate block.
+int32_t blockEncodeSelectedRows(const SSDataBlock* pBlock, char* data, size_t dataLen, int32_t numOfCols,
+                                const int32_t* pRowIndexes, int32_t numOfRows, int32_t* pLen);
 int32_t blockSpecialDecodeLaterPart(SSDataBlock* pBlock, const char* pData, int32_t tsColSlotId, TSKEY start, TSKEY end);
 // Decodes rows whose timestamp is within [start, end] from one normal block in pData[0, dataLen).
 // pEndPos is optional and has the same meaning as blockDecodeBounded; callers retain ownership of pBlock and must

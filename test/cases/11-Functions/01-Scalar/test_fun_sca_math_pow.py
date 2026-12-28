@@ -1848,3 +1848,112 @@ class TestFunScaMathPow:
         tdLog.printNoPrefix("==========step9: check log result of  stable query ============")
 
         self.support_super_table_test_log()
+
+    def test_fun_sca_math_power(self):
+        """ Fun: power() - synonym of pow()
+
+        1. Basic query (positive and negative exponent)
+        2. NULL propagation
+        3. Negative base with fractional exponent (NaN -> NULL)
+        4. Overflow (Inf -> NULL)
+        5. Consistency with pow() for identical inputs
+        6. Error parameters (wrong count / wrong type)
+        7. Table column query
+
+        Since: v3.5.0.0
+
+        Labels: common,ci,integration,functional
+
+        Jira: None
+
+        History:
+            - 2026-12-01 Added POWER synonym test
+        """
+        tdSql.prepare()
+
+        # Reuse the existing data preparation helper so POWER and POW tests share the
+        # same schema and dataset. CI deploys once per test class, so all test methods
+        # must drop and recreate their databases via prepare_datas_pow().
+        tdLog.printNoPrefix("==========step1:create table ==============")
+        self.prepare_datas_pow()
+
+        tdLog.printNoPrefix("==========step2:basic power query ==============")
+        tdSql.query("select power(2, 3)")
+        tdSql.checkData(0, 0, 8.0)
+        tdSql.query("select power(2, -2)")
+        tdSql.checkData(0, 0, 0.25)
+        tdSql.query("select power(-2, 3)")
+        tdSql.checkData(0, 0, -8.0)
+
+        tdLog.printNoPrefix("==========step3:NULL propagation ==============")
+        # NULL in either argument must propagate to NULL, matching MySQL and POW.
+        tdSql.query("select power(NULL, 2)")
+        tdSql.checkData(0, 0, None)
+        tdSql.query("select power(2, NULL)")
+        tdSql.checkData(0, 0, None)
+        tdSql.query("select power(NULL, NULL)")
+        tdSql.checkData(0, 0, None)
+
+        tdLog.printNoPrefix("==========step4:negative base with fractional exponent ==============")
+        # libm pow(-2, 0.5) returns NaN; powFunction converts NaN to NULL.
+        tdSql.query("select power(-2, 0.5)")
+        tdSql.checkData(0, 0, None)
+
+        tdLog.printNoPrefix("==========step5:overflow ==============")
+        # libm pow(1e308, 2) overflows to Inf; powFunction converts Inf to NULL.
+        tdSql.query("select power(1e308, 2)")
+        tdSql.checkData(0, 0, None)
+
+        tdLog.printNoPrefix("==========step6:consistency with pow() ==============")
+        # Compare POWER and POW row by row on table columns using the same inputs.
+        tdSql.query(
+            "select power(c1, 2), pow(c1, 2) from db.t1 order by ts"
+        )
+        rows = tdSql.queryRows
+        # Guard against a silent false positive when the comparison query returns no rows.
+        assert rows > 0, "POWER/POW table column comparison should return rows"
+        for i in range(rows):
+            power_val = tdSql.getData(i, 0)
+            pow_val = tdSql.getData(i, 1)
+            if power_val is None:
+                assert pow_val is None, f"Row {i}: POWER is NULL but POW is {pow_val}"
+            else:
+                assert pow_val is not None, f"Row {i}: POWER is {power_val} but POW is NULL"
+                assert abs(power_val - pow_val) < 1e-9, (
+                    f"Row {i}: POWER={power_val} differs from POW={pow_val}"
+                )
+
+        # Compare constant expressions covering normal values, NULL, NaN and Inf.
+        for expr in [
+            "power(2, 3)",
+            "power(NULL, 2)",
+            "power(2, NULL)",
+            "power(-2, 0.5)",
+            "power(1e308, 2)",
+            "power(2, -2)",
+        ]:
+            pow_expr = expr.replace("power(", "pow(")
+            # tdSql.query() executes the SQL verbatim; a bare expression is not a
+            # valid statement, so prepend SELECT for both POWER and POW queries.
+            tdSql.query(f"select {expr}")
+            power_result = tdSql.getData(0, 0)
+            tdSql.query(f"select {pow_expr}")
+            pow_result = tdSql.getData(0, 0)
+            if power_result is None:
+                assert pow_result is None, f"{expr} is NULL but {pow_expr} is {pow_result}"
+            else:
+                assert pow_result is not None, (
+                    f"{expr} is {power_result} but {pow_expr} is NULL"
+                )
+                assert abs(power_result - pow_result) < 1e-9, (
+                    f"{expr}={power_result} differs from {pow_expr}={pow_result}"
+                )
+
+        tdLog.printNoPrefix("==========step7:error parameters ==============")
+        tdSql.error("select power(2)")
+        tdSql.error("select power(2, 3, 4)")
+        tdSql.error("select power('abc', 2)")
+
+        tdLog.printNoPrefix("==========step8:table column query ==============")
+        tdSql.query("select power(c5, 2) from db.ct1 order by ts")
+        assert tdSql.queryRows > 0, "Table column query should return rows"

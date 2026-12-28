@@ -339,6 +339,9 @@ void dmSendStatusReq(SDnodeMgmt *pMgmt) {
     (*pMgmt->collectVnodeTxnIdleFp)(&req.pTxnActiveQueries);
   }
 
+  // Every component of this build understands the deploy extension, so this dnode declares it and
+  // mnode refuses a notification stream while any peer declares less.
+
   req.statusSeq = pMgmt->statusSeq;
   req.ipWhiteVer = pMgmt->pData->ipWhiteVer;
   req.analVer = taosAnalyGetVersion();
@@ -2270,7 +2273,12 @@ int32_t dmProcessRetrieve(SDnodeMgmt *pMgmt, SRpcMsg *pMsg) {
   }
 
   size_t numOfCols = taosArrayGetSize(pBlock->pDataBlock);
-  size_t dataEncodeBufSize = blockGetEncodeSize(pBlock);
+  int32_t dataEncodeBufSize = blockGetEncodeSize(pBlock);
+  if (dataEncodeBufSize < 0) {
+    code = terrno;
+    blockDataDestroy(pBlock);
+    return code;
+  }
   size = sizeof(SRetrieveMetaTableRsp) + sizeof(int32_t) + sizeof(SSysTableSchema) * numOfCols + dataEncodeBufSize;
 
   SRetrieveMetaTableRsp *pRsp = rpcMallocCont(size);

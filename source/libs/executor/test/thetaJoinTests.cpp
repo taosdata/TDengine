@@ -134,11 +134,19 @@ SSDataBlock* tjtCreateBlock(int32_t blockId, const std::vector<STjtRow>& rows) {
 }
 
 SOperatorInfo* tjtCreateSourceOperator(int32_t blockId, const std::vector<std::vector<STjtRow>>& blocks,
-                                       SExecTaskInfo* pTask) {
+                                       SExecTaskInfo* pTask, int32_t nullBlock = -1, int32_t nullRow = -1,
+                                       int32_t nullSlot = -1) {
   STjtSourceInfo* pInfo = new STjtSourceInfo();
   pInfo->nextBlock = 0;
-  for (const std::vector<STjtRow>& rows : blocks) {
-    pInfo->blocks.push_back(tjtCreateBlock(blockId, rows));
+  for (int32_t blockIdx = 0; blockIdx < (int32_t)blocks.size(); ++blockIdx) {
+    const std::vector<STjtRow>& rows = blocks[blockIdx];
+    SSDataBlock* pBlock = tjtCreateBlock(blockId, rows);
+    if (blockIdx == nullBlock && nullRow >= 0 && nullRow < (int32_t)rows.size() && nullSlot >= 0) {
+      SColumnInfoData* pCol = static_cast<SColumnInfoData*>(taosArrayGet(pBlock->pDataBlock, nullSlot));
+      int32_t dummy = 0;
+      EXPECT_EQ(colDataSetVal(pCol, nullRow, reinterpret_cast<const char*>(&dummy), true), TSDB_CODE_SUCCESS);
+    }
+    pInfo->blocks.push_back(pBlock);
   }
 
   SOperatorInfo* pOperator = static_cast<SOperatorInfo*>(taosMemoryCalloc(1, sizeof(SOperatorInfo)));
@@ -197,6 +205,25 @@ void tjtCreateOutputDesc(SThetaJoinPhysiNode* pJoin) {
   pDesc->totalRowSize = totalRowSize;
   pDesc->outputRowSize = totalRowSize;
   pJoin->node.pOutputDataBlockDesc = pDesc;
+}
+
+constexpr int32_t TJT_COUNT_SLOT = TJT_COL_NUM * 2;
+
+// Append the count-only output slot: one BIGINT column holding the joined row count.
+void tjtEnableCountOnly(SThetaJoinPhysiNode* pJoin) {
+  SSlotDescNode* pSlot = nullptr;
+  EXPECT_EQ(nodesMakeNode(QUERY_NODE_SLOT_DESC, reinterpret_cast<SNode**>(&pSlot)), TSDB_CODE_SUCCESS);
+  EXPECT_NE(pSlot, nullptr);
+  pSlot->slotId = TJT_COUNT_SLOT;
+  pSlot->dataType.type = TSDB_DATA_TYPE_BIGINT;
+  pSlot->dataType.bytes = tDataTypes[TSDB_DATA_TYPE_BIGINT].bytes;
+  EXPECT_EQ(nodesListMakeStrictAppend(&pJoin->node.pOutputDataBlockDesc->pSlots,
+                                      reinterpret_cast<SNode*>(pSlot)),
+            TSDB_CODE_SUCCESS);
+  pJoin->node.pOutputDataBlockDesc->totalRowSize += pSlot->dataType.bytes;
+  pJoin->node.pOutputDataBlockDesc->outputRowSize += pSlot->dataType.bytes;
+  pJoin->countOnly = true;
+  pJoin->countSlotId = TJT_COUNT_SLOT;
 }
 
 // Builds "left.key == right.key" over the joined output block, which is what
@@ -292,13 +319,15 @@ std::vector<std::string> tjtDrain(SOperatorInfo* pOperator) {
 
 std::vector<std::string> tjtRunThetaJoin(EJoinType joinType, EJoinSubType subType,
                                          const std::vector<std::vector<STjtRow>>& leftBlocks,
-                                         const std::vector<std::vector<STjtRow>>& rightBlocks, const char* taskId) {
+                                         const std::vector<std::vector<STjtRow>>& rightBlocks, const char* taskId,
+                                         SNode* pConditions = nullptr) {
   SExecTaskInfo* pTask = tjtCreateTaskInfo(taskId);
   SOperatorInfo* pLeft = tjtCreateSourceOperator(TJT_LEFT_BLK_ID, leftBlocks, pTask);
   SOperatorInfo* pRight = tjtCreateSourceOperator(TJT_RIGHT_BLK_ID, rightBlocks, pTask);
   SOperatorInfo* downstream[] = {pLeft, pRight};
 
   SThetaJoinPhysiNode* pJoinNode = tjtCreateThetaJoinNode(joinType, subType, tjtCreateKeyEqualCond());
+  pJoinNode->node.pConditions = pConditions;
 
   SOperatorInfo* pJoin = nullptr;
   EXPECT_EQ(createThetaJoinOperatorInfo(downstream, 2, pJoinNode, pTask, &pJoin), TSDB_CODE_SUCCESS);
@@ -316,6 +345,86 @@ std::vector<std::string> tjtRunThetaJoin(EJoinType joinType, EJoinSubType subTyp
   nodesDestroyNode(reinterpret_cast<SNode*>(pJoinNode));
   taosMemoryFree(pTask);
   return actual;
+}
+
+struct TjtCrossResult {
+  std::vector<std::string> rows;
+  std::vector<int32_t> blockRows;
+};
+
+TjtCrossResult tjtRunThetaCrossJoin(const std::vector<std::vector<STjtRow>>& leftBlocks,
+                                    const std::vector<std::vector<STjtRow>>& rightBlocks, const char* taskId,
+                                    int32_t nullBlock = -1, int32_t nullRow = -1, int32_t nullSlot = -1) {
+  SExecTaskInfo* pTask = tjtCreateTaskInfo(taskId);
+  SOperatorInfo* pLeft = tjtCreateSourceOperator(TJT_LEFT_BLK_ID, leftBlocks, pTask);
+  SOperatorInfo* pRight = tjtCreateSourceOperator(TJT_RIGHT_BLK_ID, rightBlocks, pTask, nullBlock, nullRow, nullSlot);
+  SOperatorInfo* downstream[] = {pLeft, pRight};
+  SThetaJoinPhysiNode* pJoinNode = tjtCreateThetaJoinNode(JOIN_TYPE_INNER, JOIN_STYPE_NONE, nullptr);
+  SOperatorInfo* pJoin = nullptr;
+  EXPECT_EQ(createThetaJoinOperatorInfo(downstream, 2, pJoinNode, pTask, &pJoin), TSDB_CODE_SUCCESS);
+  EXPECT_NE(pJoin, nullptr);
+  TjtCrossResult result;
+  if (pJoin != nullptr) {
+    while (true) {
+      SSDataBlock* pBlock = nullptr;
+      int32_t code = pJoin->fpSet.getNextFn(pJoin, &pBlock);
+      EXPECT_EQ(code, TSDB_CODE_SUCCESS);
+      if (code != TSDB_CODE_SUCCESS || pBlock == nullptr) break;
+      result.blockRows.push_back(pBlock->info.rows);
+      for (int32_t i = 0; i < pBlock->info.rows; ++i) {
+        result.rows.push_back(tjtRowToString(pBlock, i));
+      }
+    }
+    destroyOperator(pJoin);
+  } else {
+    destroyOperator(pLeft);
+    destroyOperator(pRight);
+  }
+  nodesDestroyNode(reinterpret_cast<SNode*>(pJoinNode));
+  taosMemoryFree(pTask);
+  std::sort(result.rows.begin(), result.rows.end());
+  return result;
+}
+
+int64_t tjtRunThetaJoinCount(EJoinType joinType, EJoinSubType subType, SNode* pFullOnCond, SNode* pConditions,
+                             const std::vector<std::vector<STjtRow>>& leftBlocks,
+                             const std::vector<std::vector<STjtRow>>& rightBlocks, const char* taskId) {
+  SExecTaskInfo* pTask = tjtCreateTaskInfo(taskId);
+  SOperatorInfo* pLeft = tjtCreateSourceOperator(TJT_LEFT_BLK_ID, leftBlocks, pTask);
+  SOperatorInfo* pRight = tjtCreateSourceOperator(TJT_RIGHT_BLK_ID, rightBlocks, pTask);
+  SOperatorInfo* downstream[] = {pLeft, pRight};
+
+  SThetaJoinPhysiNode* pJoinNode = tjtCreateThetaJoinNode(joinType, subType, pFullOnCond);
+  pJoinNode->node.pConditions = pConditions;
+  tjtEnableCountOnly(pJoinNode);
+
+  SOperatorInfo* pJoin = nullptr;
+  EXPECT_EQ(createThetaJoinOperatorInfo(downstream, 2, pJoinNode, pTask, &pJoin), TSDB_CODE_SUCCESS);
+  EXPECT_NE(pJoin, nullptr);
+
+  int64_t count = -1;
+  if (pJoin != nullptr) {
+    int32_t      blockNum = 0;
+    SSDataBlock* pBlock = nullptr;
+    while (pJoin->fpSet.getNextFn(pJoin, &pBlock) == TSDB_CODE_SUCCESS && pBlock != nullptr) {
+      ++blockNum;
+      EXPECT_EQ(pBlock->info.rows, 1);
+      SColumnInfoData* pCol = static_cast<SColumnInfoData*>(taosArrayGet(pBlock->pDataBlock, TJT_COUNT_SLOT));
+      EXPECT_NE(pCol, nullptr);
+      if (pCol != nullptr) {
+        count = *reinterpret_cast<int64_t*>(colDataGetData(pCol, 0));
+      }
+    }
+    EXPECT_EQ(blockNum, 1);
+    destroyOperator(pJoin);
+  } else {
+    destroyOperator(pLeft);
+    destroyOperator(pRight);
+  }
+
+  nodesDestroyNode(reinterpret_cast<SNode*>(pJoinNode));
+  taosMemoryFree(pTask);
+  return count;
 }
 
 }  // namespace
@@ -400,6 +509,141 @@ TEST(thetaJoinTest, innerJoinMatchesAcrossMultipleDownstreamBlocks) {
       "1002|3|33|2000|3|333",
   };
   EXPECT_EQ(actual, expected);
+}
+
+// left.value > threshold over the joined output block.
+SNode* tjtCreateLeftValueGreaterCond(int32_t threshold) {
+  SOperatorNode* pOp = nullptr;
+  EXPECT_EQ(nodesMakeNode(QUERY_NODE_OPERATOR, reinterpret_cast<SNode**>(&pOp)), TSDB_CODE_SUCCESS);
+  EXPECT_NE(pOp, nullptr);
+  pOp->opType = OP_TYPE_GREATER_THAN;
+  pOp->node.resType.type = TSDB_DATA_TYPE_BOOL;
+  pOp->node.resType.bytes = tDataTypes[TSDB_DATA_TYPE_BOOL].bytes;
+  pOp->pLeft = reinterpret_cast<SNode*>(tjtCreateColumn(TJT_RES_BLK_ID, TJT_VAL_SLOT));
+
+  SValueNode* pVal = nullptr;
+  EXPECT_EQ(nodesMakeNode(QUERY_NODE_VALUE, reinterpret_cast<SNode**>(&pVal)), TSDB_CODE_SUCCESS);
+  EXPECT_NE(pVal, nullptr);
+  pVal->node.resType.type = TSDB_DATA_TYPE_INT;
+  pVal->node.resType.bytes = tDataTypes[TSDB_DATA_TYPE_INT].bytes;
+  EXPECT_EQ(nodesSetValueNodeValue(pVal, &threshold), TSDB_CODE_SUCCESS);
+  pVal->translate = true;
+  pOp->pRight = reinterpret_cast<SNode*>(pVal);
+  return reinterpret_cast<SNode*>(pOp);
+}
+
+TEST(thetaJoinTest, countOnlyInnerCrossJoin) {
+  std::vector<std::vector<STjtRow>> left = {{{1000, 1, 11}, {1001, 2, 22}}, {{1002, 3, 33}}};
+  std::vector<std::vector<STjtRow>> right = {{{2000, 4, 44}}, {{2001, 5, 55}}};
+
+  int64_t count = tjtRunThetaJoinCount(JOIN_TYPE_INNER, JOIN_STYPE_NONE, nullptr, nullptr, left, right,
+                                       "thetaCountCrossInner");
+  EXPECT_EQ(count, 6);
+}
+
+TEST(thetaJoinTest, countOnlyLeftOuterCrossJoin) {
+  std::vector<std::vector<STjtRow>> left = {{{1000, 1, 11}, {1001, 2, 22}, {1002, 3, 33}}};
+  std::vector<std::vector<STjtRow>> right = {{{2000, 4, 44}}};
+
+  int64_t count = tjtRunThetaJoinCount(JOIN_TYPE_LEFT, JOIN_STYPE_OUTER, nullptr, nullptr, left, right,
+                                       "thetaCountCrossLeftMatched");
+  EXPECT_EQ(count, 3);
+
+  std::vector<std::vector<STjtRow>> emptyRight;
+  count = tjtRunThetaJoinCount(JOIN_TYPE_LEFT, JOIN_STYPE_OUTER, nullptr, nullptr, left, emptyRight,
+                               "thetaCountCrossLeftUnmatched");
+  EXPECT_EQ(count, 3);
+
+  std::vector<std::vector<STjtRow>> emptyLeft;
+  count = tjtRunThetaJoinCount(JOIN_TYPE_LEFT, JOIN_STYPE_OUTER, nullptr, nullptr, emptyLeft, right,
+                               "thetaCountCrossLeftEmpty");
+  EXPECT_EQ(count, 0);
+}
+
+TEST(thetaJoinTest, countOnlyRightAndFullCrossJoin) {
+  std::vector<std::vector<STjtRow>> left = {{{1000, 1, 11}}};
+  std::vector<std::vector<STjtRow>> right = {{{2000, 4, 44}, {2001, 5, 55}}};
+  std::vector<std::vector<STjtRow>> empty;
+
+  int64_t count = tjtRunThetaJoinCount(JOIN_TYPE_RIGHT, JOIN_STYPE_OUTER, nullptr, nullptr, left, right,
+                                       "thetaCountCrossRightMatched");
+  EXPECT_EQ(count, 2);
+
+  count = tjtRunThetaJoinCount(JOIN_TYPE_RIGHT, JOIN_STYPE_OUTER, nullptr, nullptr, empty, right,
+                               "thetaCountCrossRightUnmatched");
+  EXPECT_EQ(count, 2);
+
+  count = tjtRunThetaJoinCount(JOIN_TYPE_FULL, JOIN_STYPE_OUTER, nullptr, nullptr, left, right,
+                               "thetaCountCrossFullMatched");
+  EXPECT_EQ(count, 2);
+
+  count = tjtRunThetaJoinCount(JOIN_TYPE_FULL, JOIN_STYPE_OUTER, nullptr, nullptr, empty, right,
+                               "thetaCountCrossFullRightOnly");
+  EXPECT_EQ(count, 2);
+
+  count = tjtRunThetaJoinCount(JOIN_TYPE_FULL, JOIN_STYPE_OUTER, nullptr, nullptr, left, empty,
+                               "thetaCountCrossFullLeftOnly");
+  EXPECT_EQ(count, 1);
+}
+
+TEST(thetaJoinTest, countOnlySemiAndAntiCrossJoin) {
+  std::vector<std::vector<STjtRow>> left = {{{1000, 1, 11}, {1001, 2, 22}, {1002, 3, 33}}};
+  std::vector<std::vector<STjtRow>> right = {{{2000, 4, 44}}};
+  std::vector<std::vector<STjtRow>> empty;
+
+  int64_t count = tjtRunThetaJoinCount(JOIN_TYPE_LEFT, JOIN_STYPE_SEMI, nullptr, nullptr, left, right,
+                                       "thetaCountCrossSemi");
+  EXPECT_EQ(count, 3);
+
+  count = tjtRunThetaJoinCount(JOIN_TYPE_LEFT, JOIN_STYPE_SEMI, nullptr, nullptr, left, empty,
+                               "thetaCountCrossSemiEmpty");
+  EXPECT_EQ(count, 0);
+
+  count = tjtRunThetaJoinCount(JOIN_TYPE_LEFT, JOIN_STYPE_ANTI, nullptr, nullptr, left, right,
+                               "thetaCountCrossAnti");
+  EXPECT_EQ(count, 0);
+
+  count = tjtRunThetaJoinCount(JOIN_TYPE_LEFT, JOIN_STYPE_ANTI, nullptr, nullptr, left, empty,
+                               "thetaCountCrossAntiEmpty");
+  EXPECT_EQ(count, 3);
+}
+
+TEST(thetaJoinTest, countOnlyWithOnConditionMatchesRowMode) {
+  std::vector<std::vector<STjtRow>> left = {
+      {{1000, 1, 11}, {1001, 2, 22}},
+      {{1002, 3, 33}, {1003, 4, 44}},
+  };
+  std::vector<std::vector<STjtRow>> right = {{{2000, 2, 222}, {2001, 9, 999}}};
+
+  // Valid theta combinations: INNER, LEFT/RIGHT outer, and LEFT/RIGHT semi/anti.
+  const struct {
+    EJoinType    joinType;
+    EJoinSubType subType;
+  } cases[] = {
+      {JOIN_TYPE_INNER, JOIN_STYPE_NONE},
+      {JOIN_TYPE_LEFT, JOIN_STYPE_OUTER},
+      {JOIN_TYPE_RIGHT, JOIN_STYPE_OUTER},
+      {JOIN_TYPE_LEFT, JOIN_STYPE_SEMI},
+      {JOIN_TYPE_LEFT, JOIN_STYPE_ANTI},
+      {JOIN_TYPE_RIGHT, JOIN_STYPE_SEMI},
+      {JOIN_TYPE_RIGHT, JOIN_STYPE_ANTI},
+  };
+  for (const auto& c : cases) {
+    std::vector<std::string> rows = tjtRunThetaJoin(c.joinType, c.subType, left, right, "thetaCountOnRow");
+    int64_t count = tjtRunThetaJoinCount(c.joinType, c.subType, tjtCreateKeyEqualCond(), nullptr, left, right,
+                                         "thetaCountOn");
+    EXPECT_EQ(count, static_cast<int64_t>(rows.size())) << c.joinType << "/" << c.subType;
+  }
+}
+
+TEST(thetaJoinTest, countOnlyWithFinalFilterMatchesRowMode) {
+  std::vector<std::vector<STjtRow>> left = {{{1000, 1, 11}, {1001, 2, 22}, {1002, 3, 33}}};
+  std::vector<std::vector<STjtRow>> right = {{{2000, 4, 44}, {2001, 5, 55}}};
+
+  // No ON condition: every pair is a match; the final filter keeps left.value > 15.
+  int64_t count = tjtRunThetaJoinCount(JOIN_TYPE_INNER, JOIN_STYPE_NONE, nullptr,
+                                       tjtCreateLeftValueGreaterCond(15), left, right, "thetaCountFinFilter");
+  EXPECT_EQ(count, 4);
 }
 
 namespace {
@@ -1041,4 +1285,71 @@ TEST(thetaJoinTest, floatSortWindowSparseCandidateReduction) {
   EXPECT_FALSE(actual.fallbackToNestedLoop);
   EXPECT_EQ(actual.candidatePairs, kRows);
   EXPECT_EQ(static_cast<int32_t>(actual.rows.size()), kRows);
+}
+
+
+TEST(thetaJoinTest, innerCrossJoinBatchesFixedWidthOutputRows) {
+  std::vector<std::vector<STjtRow>> left = {
+      {{1000, 1, 11}, {1001, 2, 22}, {1002, 3, 33}},
+  };
+  std::vector<std::vector<STjtRow>> right = {
+      {{2000, 4, 44}, {2001, 5, 55}},
+  };
+  TjtCrossResult actual = tjtRunThetaCrossJoin(left, right, "thetaCrossBatchFast");
+  ASSERT_EQ(1u, actual.blockRows.size());
+  EXPECT_EQ(6, actual.blockRows[0]);
+  std::vector<std::string> expected = {
+      "1000|1|11|2000|4|44", "1000|1|11|2001|5|55",
+      "1001|2|22|2000|4|44", "1001|2|22|2001|5|55",
+      "1002|3|33|2000|4|44", "1002|3|33|2001|5|55",
+  };
+  std::sort(expected.begin(), expected.end());
+  EXPECT_EQ(expected, actual.rows);
+}
+
+TEST(thetaJoinTest, innerCrossJoinFallsBackForNullableColumnAndKeepsNulls) {
+  std::vector<std::vector<STjtRow>> left = {
+      {{1000, 1, 11}, {1001, 2, 22}},
+  };
+  std::vector<std::vector<STjtRow>> right = {
+      {{2000, 4, 44}, {2001, 5, 55}},
+  };
+  // A NULL in the right key column clears thetaColAllNonNull and must disable the raw-copy
+  // fast path while preserving the NULL in the joined output.
+  TjtCrossResult actual = tjtRunThetaCrossJoin(left, right, "thetaCrossBatchNull", 0, 1, TJT_KEY_SLOT);
+  ASSERT_EQ(1u, actual.blockRows.size());
+  EXPECT_EQ(4, actual.blockRows[0]);
+  std::vector<std::string> expected = {
+      "1000|1|11|2000|4|44", "1000|1|11|2001|NULL|55",
+      "1001|2|22|2000|4|44", "1001|2|22|2001|NULL|55",
+  };
+  std::sort(expected.begin(), expected.end());
+  EXPECT_EQ(expected, actual.rows);
+}
+
+TEST(thetaJoinTest, innerCrossJoinBatchesAcrossManySmallBlocks) {
+  std::vector<std::vector<STjtRow>> left;
+  std::vector<std::vector<STjtRow>> right;
+  std::vector<std::string> expected;
+  for (int32_t i = 0; i < 8; ++i) {
+    left.push_back({{1000 + i, i, 10 + i}, {2000 + i, i, 20 + i}});
+    right.push_back({{3000 + i, 100 + i, 30 + i}});
+  }
+  for (int32_t i = 0; i < 8; ++i) {
+    for (int32_t li = 0; li < 2; ++li) {
+      int64_t lts = li == 0 ? 1000 + i : 2000 + i;
+      int32_t lval = li == 0 ? 10 + i : 20 + i;
+      for (int32_t ri = 0; ri < 8; ++ri) {
+        int64_t rts = 3000 + ri;
+        int32_t rval = 30 + ri;
+        expected.push_back(std::to_string(lts) + "|" + std::to_string(i) + "|" + std::to_string(lval) + "|" +
+                           std::to_string(rts) + "|" + std::to_string(100 + ri) + "|" + std::to_string(rval));
+      }
+    }
+  }
+  TjtCrossResult actual = tjtRunThetaCrossJoin(left, right, "thetaCrossManyBlocks");
+  ASSERT_EQ(1u, actual.blockRows.size());
+  EXPECT_EQ(128, actual.blockRows[0]);
+  std::sort(expected.begin(), expected.end());
+  EXPECT_EQ(expected, actual.rows);
 }

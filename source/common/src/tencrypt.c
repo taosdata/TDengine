@@ -929,6 +929,7 @@ int32_t taosBackupKeyFiles() {
       uError("failed to back up %s to %s since %s", src, dst, tstrerror(terrno));
       return TSDB_CODE_DNODE_KEY_BACKUP_FAILED;
     }
+#ifndef WINDOWS
     TdFilePtr pFile = taosOpenFile(dst, TD_FILE_READ | TD_FILE_WRITE);
     if (pFile != NULL) {
 #ifndef WINDOWS
@@ -936,6 +937,7 @@ int32_t taosBackupKeyFiles() {
 #endif
       (void)taosCloseFile(&pFile);
     }
+#endif
     uInfo("encryption key file backed up to %s", dst);
   }
 

@@ -179,12 +179,13 @@ typedef struct SWalContCopy {
 // In-memory cache slot for one batch-meta transaction.
 // slotLock: writer = producer (put/rollback/evict), readers = consumers (get).
 typedef struct STxnCacheSlot {
-  SRWLatch         slotLock;  // protects pMsgs, committed, rolledBack, slotMemBytes
+  SRWLatch         slotLock;  // protects pMsgs, committed, rolledBack, slotMemBytes, pinCount
   txn_id_t         txnId;
   int64_t          beginIndex;     // WAL index of TXN_BEGIN (>0 = known; 0 = tombstone created without TXN_BEGIN)
   int64_t          commitIndex;    // WAL index of TXN_COMMIT (0 = not yet committed)
   volatile int64_t lastConsumeTs;  // last consumer access timestamp (ms); updated atomically
   int64_t          slotMemBytes;   // total body bytes in pMsgs (0 after rollback); under slotLock
+  int32_t          pinCount;       // number of consumers holding a borrowed pMsgs; under slotLock
   bool             committed;
   bool             rolledBack;  // pMsgs freed on rollback; slot kept as tombstone
   SArray*          pMsgs;       // SArray<SWalContCopy*>; NULL iff rolledBack
@@ -221,8 +222,13 @@ int32_t txnMgrReloadPut(STxnWalManager* pMgr, txn_id_t txnId, int64_t walIndex, 
 //   >0  pMsgs populated  -  caller delivers atomically
 //    0  rolledBack       -  caller skips
 //   -1  slot not found   -  caller triggers lazy load then calls again
+// On a positive return the slot's pMsgs is pinned for the caller: the caller must NOT
+// free or destroy it, and must call txnMgrConsumerRelease(pMgr, txnId, pMsgs) once it is
+// done with the array. While pinned, eviction/rollback will not free the array.
 int32_t txnMgrConsumerGet(STxnWalManager *pMgr, txn_id_t txnId,
                           int64_t nowMs, SArray **ppMsgs);
+// Releases a pin acquired by txnMgrConsumerGet. pMsgs must be the array returned by that call.
+void    txnMgrConsumerRelease(STxnWalManager *pMgr, txn_id_t txnId, SArray *pMsgs);
 
 // Reload a WAL range [beginVer, endVer] into the cache (startup eager load).
 int32_t txnMgrReloadFromWal(STxnWalManager *pMgr, SWal *pWal,

@@ -17,6 +17,12 @@ This page ingests ordinary Point values. For notifications such as alarms and st
 
 :::
 
+:::warning
+
+A single OPC UA collection task must not exceed 2000 Points. If the number of Points to collect exceeds 2000, split the task.
+
+:::
+
 ## 1. Prepare one controllable Point {#prepare-one-controllable-point}
 
 Confirm each item below before starting. The actual collection host is the taosX host or selected taosX-Agent host; the browser host does not necessarily perform reads.
@@ -26,6 +32,7 @@ Confirm each item below before starting. The actual collection host is the taosX
 | Components and licensing | Matching taosX, taosX-Agent, and OPC plugin versions, with the required features licensed | TDengine TSDB administrator. |
 | Collection location | Actual collection host can access the source endpoint; when using an agent, it can connect to taosX | Deployment operations staff. For port directions, see [Pre-installation and deployment checks](../../../07-deployment-and-security/01-preflight-and-installation.md). |
 | Source endpoint | Host, port, path, and namespace; published address accessible from the collection host | OPC UA administrator. |
+| Cross-subnet communication | Firewalls, security gateways, and access control lists (ACLs) allow traffic in both directions on the TCP connection from the collection host to the OPC UA endpoint. The server sends responses and subscription notifications over this connection without opening a new one | Network administrator. |
 | Secure channel | Security mode and policy; when needed, PEM client certificate, private key, and source trust | Source and certificate administrators. See [OPC UA client certificates](01-certificates.md). |
 | User identity | Anonymous, username/password, or user certificate allowed by the source; at least browse, read, and subscribe permissions for selected Points | Source administrator. Do not grant write/control permissions for ordinary collection. |
 | Test Point | One `Double` Point approved for testing, with complete NodeId, current value, quality, and source timestamp | Obtain permission before changing values; do not change production control Points. |
@@ -159,6 +166,7 @@ Compare source records at the same time and check target values and source times
 | Symptom | Check |
 | --- | --- |
 | Plugin not found | Check the actual collection host, not the browser host. |
+| Connection times out across subnets | Verify the endpoint address and port. Ask the network administrator to check firewall or security gateway logs for both IP addresses at the time of the failure to see whether requests pass but return traffic is blocked. |
 | Secure connection fails | Check policy, mode, certificate trust, and user identity separately; do not disable production security policies. |
 | No Points in the list | Check namespace, NodeId, expression, and browse permissions. |
 | No table or no updates | Check actual expanded table names and case, and changes in Point values/source timestamps. |

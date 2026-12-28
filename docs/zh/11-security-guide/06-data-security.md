@@ -173,7 +173,7 @@ SELECT * FROM information_schema.ins_encrypt_status;
 
 TDengine 支持透明数据加密（Transparent Data Encryption，TDE）：对静态数据文件加密，降低攻击者绕过数据库、直接从文件系统读取敏感信息的风险。应用程序对加密无感知，无需修改业务代码。内置支持国密 SM4、AES 等对称算法（CBC 模式）。
 
-数据库可选的对称算法包括 `SM4-CBC`、`AES-128-CBC` 和对称类型的自定义算法，全部内置算法及其用途见 [加密算法管理](#encrypt-algorithm-management)。
+数据库可选的对称算法包括 `SM4-CBC`、`AES-128-CBC` 和对称类型的自定义算法，详见 [加密算法管理](#encrypt-algorithm-management)。
 
 审计库在 `v3.4.0.0` 起要求 `ENCRYPT_ALGORITHM` 不得为 `none`，详见 [审计与合规 · 创建审计库](./07-audit-and-compliance.md)。
 
@@ -418,78 +418,9 @@ ALTER SYSTEM SET KEY_EXPIRATION 90 DAYS STRATEGY 'ALARM';
 - 历史版本加密数据库可通过指定 `DATA_KEY` 等方式兼容迁入（以实际升级说明为准）。
 - 启用存储安全后，**不能回退**到不支持存储安全的历史版本。
 - `v3.3` 时代的 `CREATE ENCRYPT_KEY` / `taosd -y` 等单密钥流程仅作兼容理解；新部署请使用 `taosk`。
-- `v3.5.0.0` 起，节点每次启动都会与 dnode 1 同步密钥（见 [集群密钥启动同步](#key-sync-at-startup)）。滚动升级请先升级并重启 dnode 1；旧版本节点不认识新的同步消息，不会因此无法启动。
+- `v3.4.5.0` 起，节点每次启动都会与 dnode 1 同步密钥（见 [集群密钥启动同步](#key-sync-at-startup)）。滚动升级请先升级并重启 dnode 1；旧版本节点不认识新的同步消息，不会因此无法启动。
 
 ### 1.13 加密算法管理 {#encrypt-algorithm-management}
-
-TDengine 企业版内置国密算法和国际标准算法，覆盖对称加密、摘要和非对称加密三类，并支持按需接入自定义算法。算法可以通过 taosExplorer 的可视化界面管理，也可以通过 SQL 管理。
-
-#### 1.13.1 内置算法
-
-| `id` | `algorithm_id` | 类型    | 遵循标准              | 密钥或摘要长度   | 主要用途                            |
-| ---- | -------------- | ----- | ----------------- | --------- | ------------------------------- |
-| 1    | `SM4-CBC`      | 对称加密  | GB/T 32907-2016   | 128 位密钥   | 数据库、配置文件、元数据和用户口令加密             |
-| 2    | `AES-128-CBC`  | 对称加密  | FIPS 197          | 128 位密钥   | 数据库、配置文件和元数据加密                  |
-| 7    | `AES-256-CBC`  | 对称加密  | FIPS 197          | 256 位密钥   | 数据库、配置文件和元数据加密                  |
-| 3    | `SM3`          | 摘要    | GB/T 32905-2016   | 256 位摘要   | 加密文件完整性校验、国密 TLS                 |
-| 4    | `SHA-256`      | 摘要    | FIPS 180-4        | 256 位摘要   | 加密文件完整性校验、TLS、SQL 函数 `SHA2()`   |
-| 5    | `SM2`          | 非对称加密 | GB/T 32918-2016   | 256 位密钥   | 国密 TLS 证书、密钥备份文件加密              |
-| 6    | `RSA`          | 非对称加密 | RFC 8017（PKCS #1） | 2048 位及以上 | TLS 证书、密钥备份文件加密                 |
-
-说明：
-
-- RSA 密钥长度小于 2048 位时拒绝使用。
-- 内置算法由系统维护，不能修改或删除。
-
-#### 1.13.2 算法用途与配置
-
-| 用途           | 可选算法                                                  | 配置方式                                                                                                                              |
-| ------------ | ----------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
-| 时序数据加密       | `SM4-CBC`、`AES-128-CBC`，或对称类型的自定义算法                   | 建库时指定 `ENCRYPT_ALGORITHM`，见下文 [1.14 创建加密数据库](#create-encrypted-database)                                                          |
-| 配置文件、元数据加密   | `sm4`、`aes`                                           | `taosk --set-cfg-algorithm`、`--set-meta-algorithm`，见 [1.4 生成密钥](#generate-keys)                                                   |
-| 用户口令加密存储     | `SM4`                                                 | 生成 `DATA_KEY` 后自动启用，见下文 [1.15 加密用户密码](#encrypt-user-passwords)                                                                    |
-| 传输加密         | SM2 证书配合 SM4 / SM3 套件；RSA / ECC 证书配合 AES / SHA-256 套件 | `taos.cfg` 中的 TLS 参数，见 [全链路传输安全 · 国密 TLS](./02-full-trace-transport.md#gm-tls)                                                    |
-| SQL 中的加解密与摘要 | SM4、AES、SM3、SHA-2                                     | `SM4_ENCRYPT`、`SM4_DECRYPT`、`AES_ENCRYPT`、`AES_DECRYPT`、`SM3`、`SHA2` 函数，见 [内置函数](../05-tdengine-sql/04-data-query/03-function.md) |
-
-#### 1.13.3 通过 taosExplorer 管理加密算法 {#encrypt-algorithm-explorer}
-
-taosExplorer 提供 **加密算法** 管理页面，可在浏览器中查看全部算法，添加和删除自定义算法，无需编写 SQL。
-
-**权限要求**
-
-- 查看算法列表：`SYSINFO` 属性为 `1` 的用户。
-- 添加、删除自定义算法：拥有 `SYSSEC` 角色的用户；未启用三权分立时为 `root`。
-
-**查看算法**
-
-1. 登录 taosExplorer，在左侧菜单中选择 **系统管理** &gt; **安全** &gt; **加密算法**。
-2. 页面以列表展示全部算法，列包括 **ID**、**算法标识**、**名称**、**类型**、**来源**、**OpenSSL 名称**、**描述** 和 **引用数**。**引用数** 表示当前使用该算法的数据库数量。
-3. 可以按 **类型**（对称加密、摘要、非对称加密）和 **来源**（内置、自定义）筛选，也可以在搜索框中按算法标识或名称搜索。
-4. 点击算法所在行，右侧显示算法详情，包括引用该算法的数据库列表。
-
-**添加自定义算法**
-
-1. 先将实现自定义算法的 OpenSSL provider 动态库放到 [`encryptExtDir`](../12-operations-and-tooling/03-components/01-taosd.md#encryptextdir) 指定的路径，并在所有 dnode 上重启 `taosd` 使其加载，详见下文 [1.13.5 接入自定义算法](#integrating-custom-algorithms)。
-2. 在 **加密算法** 页面点击 **+ 添加算法**，按以下字段填写表单。
-
-| 表单项        | 是否必填 | 说明                                | 对应 SQL 子句                  |
-| ---------- | ---- | --------------------------------- | -------------------------- |
-| 算法标识       | 是    | 全局唯一，建库时在 `ENCRYPT_ALGORITHM` 中使用 | `CREATE ENCRYPT_ALGR 'id'` |
-| 名称         | 是    | 算法名称                              | `ALGR_NAME`                |
-| 类型         | 是    | 对称加密（CBC 模式）、摘要或非对称加密             | `ALGR_TYPE`                |
-| OpenSSL 名称 | 是    | provider 中注册的算法名                  | `OSSL_ALGR_NAME`           |
-| 描述         | 否    | 便于识别的说明                           | `DESC`                     |
-
-3. 点击 **检测**，taosExplorer 在各 dnode 上检查 provider 是否已加载、能否按 **OpenSSL 名称** 找到该算法，并对类型为对称加密的算法做一次加解密自检。全部 dnode 检测通过后，**提交** 按钮才可用。
-4. 点击 **提交**，算法出现在列表中，**来源** 为 **自定义**，即可在建库时使用。
-
-**删除自定义算法**
-
-在列表中找到该算法，点击 **删除** 并确认。**引用数** 大于 0 时不能删除，页面会列出引用该算法的数据库，需先删除这些数据库。内置算法不显示 **删除** 按钮。
-
-添加和删除操作会写入审计日志，操作名分别为 `createEncryptAlgr` 和 `dropEncryptAlgr`，见 [审计与合规](./07-audit-and-compliance.md)。
-
-#### 1.13.4 通过 SQL 管理加密算法
 
 查看内置与自定义算法：
 
@@ -501,14 +432,9 @@ SHOW ENCRYPT_ALGORITHMS;
 示例输出：
 
 ```text
-id | algorithm_id | name    | desc                     | type                        | source   | ossl_algr_name |
-===================================================================================================================
-1  | SM4-CBC      | SM4     | SM4 symmetric encryption | Symmetric Ciphers CBC mode  | build-in | SM4-CBC:SM4    |
-2  | AES-128-CBC  | AES     | AES symmetric encryption | Symmetric Ciphers CBC mode  | build-in | AES-128-CBC    |
-3  | SM3          | SM3     | SM3 digests              | Digests                     | build-in | SM3            |
-4  | SHA-256      | SHA-256 | SHA2 digests             | Digests                     | build-in | SHA-256        |
-5  | SM2          | SM2     | SM2 Asymmetric Cipher    | Asymmetric Ciphers          | build-in | SM2            |
-6  | RSA          | RSA     | RSA Asymmetric Cipher    | Asymmetric Ciphers          | build-in | RSA            |
+id | algorithm_id | name | desc                        | type                        | source   | ossl_algr_name |
+1  | SM4-CBC      | SM4  | SM4 symmetric encryption    | Symmetric Ciphers CBC mode  | build-in | SM4-CBC:SM4    |
+2  | AES-128-CBC  | AES  | AES symmetric encryption    | Symmetric Ciphers CBC mode  | build-in | AES-128-CBC    |
 ```
 
 | 字段               | 说明                                                      |
@@ -520,13 +446,6 @@ id | algorithm_id | name    | desc                     | type                   
 | `source`         | `built-in` / `customized`（界面也可能显示 `build-in`，以查询结果为准）   |
 | `ossl_algr_name` | OpenSSL / 自定义 provider 中的名称                             |
 
-只查看某一类算法：
-
-```sql
-SELECT algorithm_id, name, `desc` FROM information_schema.ins_encrypt_algorithms
-WHERE type = 'Digests';
-```
-
 添加自定义算法：
 
 ```sql
@@ -534,7 +453,7 @@ CREATE ENCRYPT_ALGR 'vigenere' ALGR_NAME 'vigenere' DESC 'my custom algr'
   ALGR_TYPE 'Symmetric_Ciphers_CBC_mode' OSSL_ALGR_NAME 'vigenere';
 ```
 
-`ALGR_TYPE` 的取值为 `Symmetric_Ciphers_CBC_mode`、`Digests` 或 `Asymmetric_Ciphers`。目前只有对称类型的自定义算法可以用于 `ENCRYPT_ALGORITHM` 建库。
+自定义算法需按 OpenSSL provider 接口实现 so，由 `taosd` 启动时加载；`encryptExtDir` 指定 so 路径（当前仅支持加载单个文件）。同一 so 可包含多个算法，通过 `OSSL_ALGR_NAME` 对应。参考 [OpenSSL provider](https://docs.openssl.org/master/man7/provider/)、[OSSL_PROVIDER-default](https://docs.openssl.org/master/man7/OSSL_PROVIDER-default/)。
 
 删除自定义算法（须先无引用，例如已 `DROP` 使用该算法的数据库）：
 
@@ -543,20 +462,6 @@ DROP ENCRYPT_ALGR 'vigenere';
 ```
 
 内置算法不允许删除。
-
-#### 1.13.5 接入自定义算法 {#integrating-custom-algorithms}
-
-自定义算法需按 OpenSSL provider 接口实现动态库（Linux 上为 `.so`，Windows 上为 `.dll`），由 `taosd` 启动时加载。完整流程如下：
-
-1. 按 OpenSSL provider 接口实现算法，参考 [OpenSSL provider](https://docs.openssl.org/master/man7/provider/)、[OSSL_PROVIDER-default](https://docs.openssl.org/master/man7/OSSL_PROVIDER-default/)。同一个动态库可以包含多个算法，各算法通过 `OSSL_ALGR_NAME` 区分。
-2. 将动态库复制到集群中所有 dnode 的同一路径下，并在每个 dnode 的 `taos.cfg` 中用 [`encryptExtDir`](../12-operations-and-tooling/03-components/01-taosd.md#encryptextdir) 指定该路径（当前仅支持加载单个文件）。
-3. 逐个重启 `taosd`，使其加载动态库。
-4. 通过 taosExplorer 或 `CREATE ENCRYPT_ALGR` 登记算法。
-5. 用该算法建库，写入并查询少量数据，确认加解密正常。
-
-:::warning
-使用自定义算法加密的数据库，在所有 dnode 上都依赖该动态库。删除、替换动态库或修改 `encryptExtDir` 前，须先确认没有数据库引用该算法，否则 `taosd` 无法读取这些数据库的数据。
-:::
 
 ### 1.14 创建加密数据库 {#create-encrypted-database}
 
@@ -608,7 +513,7 @@ SELECT name, `encrypt_algorithm` FROM information_schema.ins_databases;
 
 ### 1.17 集群密钥启动同步 {#key-sync-at-startup}
 
-`v3.5.0.0` 起，企业版 `taosk` 节点每次启动都会在打开 mnode、vnode 等模块之前，与集群同步一次密钥。此前只比较 `keyVersion`，各节点分别执行 `taosk` 生成密钥时版本号可能相同而密钥内容不同，集群会长期处于密钥不一致状态。
+`v3.4.5.0` 起，企业版 `taosk` 节点每次启动都会在打开 mnode、vnode 等模块之前，与集群同步一次密钥。此前只比较 `keyVersion`，各节点分别执行 `taosk` 生成密钥时版本号可能相同而密钥内容不同，集群会长期处于密钥不一致状态。
 
 - **权威源固定为 dnode 1**（`firstEp` 所在节点），不随 mnode leader 变化。
 - **按指纹判断一致**：对 `SVR_KEY`、`DB_KEY`、`CFG_KEY`、`META_KEY`、`DATA_KEY`、算法类型和 `keyVersion` 计算 SHA-256 摘要，启动时比较摘要而不是版本号。日志中只打印指纹前 8 位十六进制，不输出密钥内容。
@@ -839,6 +744,5 @@ systemctl start taosd
 | 库 / 表 DDL    | [数据库](../05-tdengine-sql/02-ddl/01-database.md)、[数据删除](../05-tdengine-sql/03-data-write/02-delete.md)                                                         |
 | SHOW / 系统表   | [SHOW](../05-tdengine-sql/09-system-info/03-show.md)、[元数据表](../05-tdengine-sql/09-system-info/01-meta.md)                                                     |
 | taosd 加密相关参数 | [taosd](../12-operations-and-tooling/03-components/01-taosd.md)（`encryptAlgorithm`、`encryptScope`、`encryptExtDir`、`encryptPassAlgorithm`、`secureEraseMode` 等） |
-| 国密 TLS 传输    | [全链路传输安全 · 国密 TLS](./02-full-trace-transport.md#gm-tls)                                                                                                       |
 | 全链路中的落盘可靠    | [全链路高可靠 · TDE](./03-full-trace-reliability.md)                                                                                                                |
 | 加固清单         | [安全加固建议](./08-security-hardening.md)                                                                                                                          |

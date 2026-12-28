@@ -62,7 +62,7 @@ class TestTimeAlignNestedContinuation:
                               f"(ts <> {self.base + filter_offsets[0]} or temp_p=100) and "
                               f"(ts <> {self.base + filter_offsets[1]} or temp_p={qualify_value})")
 
-        aligned = "table(time_align(table {}, true, 'temp:PREV:_p;beat:PREV:_p'))"
+        aligned = "table(time_align(table {}, true, '*:PREV:_p'))"
         self.source = aligned.format("meter")
         trigger = aligned.format("meters") if grouped else self.source
         partition = "partition by tbname, site" if grouped else ""
@@ -436,7 +436,7 @@ class TestTimeAlignNestedContinuation:
                       f"beat int from {ticks}.v, noise int from {therm}.noise)")
         tdSql.execute("create table probe (ts timestamp, v int)")
         self._insert(probe=[(0, 1)], **{ticks: [(-1000, 1)]})
-        source = "table(time_align(table meter, true, 'temp:PREV:_p;beat:PREV:_p'))"
+        source = "table(time_align(table meter, true, '*:PREV:_p'))"
         state = "state_window(cast(temp_p + beat_p as bigint))"
         predicate = "noise is null and temp_p is not null and beat_p is not null"
         tdSql.execute(
@@ -874,7 +874,7 @@ class TestTimeAlignNestedContinuation:
         tdSql.execute("create table therm(ts timestamp, v int)")
         tdSql.execute("create vtable meter(ts timestamp, m int from ticks.marker, b int from ticks.beat, "
                       "gate int from therm.v, noise int from ticks.noise)")
-        source = "table(time_align(table meter, true, 'm:PREV:_p;b:PREV:_p;gate:PREV:_p'))"
+        source = "table(time_align(table meter, true, '*:PREV:_p'))"
         predicate = f"noise is null and (ts <> {base + 46000} or gate_p=100)"
         tdSql.execute(
             f"create stream live window(event_window(start with ts={base} or (ts={base + 31000} and m_p=1) "

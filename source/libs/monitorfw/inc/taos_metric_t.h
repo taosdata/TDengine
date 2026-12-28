@@ -18,6 +18,7 @@
 #define TAOS_METRIC_T_H
 
 #include <pthread.h>
+#include "osThread.h"
 
 // Public
 #include "taos_metric.h"
@@ -48,7 +49,7 @@ struct taos_metric {
   taos_map_t *samples;                /**< samples          Map comprised of samples for the given metric */
   size_t label_key_count;             /**< label_keys_count The count of labe_keys*/
   taos_metric_formatter_t *formatter; /**< formatter        The metric formatter  */
-  pthread_rwlock_t *rwlock;           /**< rwlock           Required for locking on certain non-atomic operations */
+  TdThreadRwlock *rwlock;           /**< rwlock           Required for locking on certain non-atomic operations */
   const char **label_keys;            /**< labels           Array comprised of const char **/
 };
 

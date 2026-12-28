@@ -58,12 +58,15 @@ extern "C" {
 
 extern SHashObj *gStreamGrpTableHash;
 void stRunnerTestRetryPendingFetchAborts(int64_t startMonoUs);
+int32_t stRunnerTestPendingFetchAbortCount(void);
+int32_t stRunnerTestSelectTimeAlignBatchEnd(const SStreamRunnerTask* pTask, const SSTriggerCalcRequest* pReq,
+                                            SStreamRunnerTaskExecution* pExec, int32_t startWinIdx, int32_t winNum);
 int32_t stmHbAddTaskStatus(int64_t streamId, SStreamHbMsg *pMsg, SStreamTask *pTask, SStreamTaskStats *pStats);
 int32_t processOrgTbVg(SVtbScanDynCtrlInfo *pVtbScan, SExecTaskInfo *pTaskInfo, int32_t rversion);
 int32_t sndTestBuildStreamFetchRsp(SSDataBlock *pBlock, const SStreamRunnerFetchFrame *pFrame, void **data,
                                    size_t *size, int8_t precision, bool finished);
 int32_t exchangeTestSerializeStreamFetchReq(void *buf, int32_t bufLen, SResFetchReq *pReq, int32_t msgType,
-                                            bool needStreamRtInfo, bool needStreamGrpInfo);
+                                            bool needStreamRtInfo, bool needStreamGrpInfo, const SPhysiNode *plan);
 }
 
 namespace {
@@ -180,6 +183,16 @@ struct RunnerCallState {
   std::vector<int32_t>                     resetRunningExecCounts;
   std::vector<SListNode *>                 resetRunningExecNodes;
   SStreamRuntimeInfo                      *pRuntimeInfo = nullptr;
+  int32_t                                  timeAlignBatchSupportedCalls = 0;
+  int32_t                                  timeAlignBatchBeginCalls = 0;
+  int32_t                                  timeAlignBatchAdvanceCalls = 0;
+  int32_t                                  timeAlignBatchEndCalls = 0;
+  bool                                     timeAlignBatchSupported = false;
+  bool                                     timeAlignBatchStopRequested = false;
+  std::vector<int32_t>                     timeAlignBatchBegins;
+  std::vector<int32_t>                     timeAlignBatchEnds;
+  std::vector<int32_t>                     timeAlignBatchAdvanceIndexes;
+  std::vector<int32_t>                     executedWindowIndexes;
   std::vector<std::pair<int64_t, int64_t>> executeBlockingIntervals;
   std::vector<FetchObservation>            fetchObservations;
 };
@@ -510,6 +523,39 @@ int32_t mockStreamExecuteTask(qTaskInfo_t, SSDataBlock **ppBlock, bool *pFinishe
 
 int32_t failCreateOneDataBlock(const SSDataBlock *, bool, SSDataBlock **) { return TSDB_CODE_OUT_OF_MEMORY; }
 
+bool mockQStreamTimeAlignBatchSupported(qTaskInfo_t) {
+  ++gCalls.timeAlignBatchSupportedCalls;
+  return gCalls.timeAlignBatchSupported;
+}
+
+int32_t mockQStreamTimeAlignBatchBegin(qTaskInfo_t, int32_t firstWinIdx, int32_t endWinIdxExclusive) {
+  ++gCalls.timeAlignBatchBeginCalls;
+  gCalls.timeAlignBatchBegins.push_back(firstWinIdx);
+  gCalls.timeAlignBatchEnds.push_back(endWinIdxExclusive);
+  if (gCalls.pRuntimeInfo != nullptr) {
+    gCalls.pRuntimeInfo->funcInfo.curIdx = firstWinIdx;
+    gCalls.pRuntimeInfo->funcInfo.curOutIdx = firstWinIdx;
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+int32_t mockQStreamTimeAlignBatchAdvance(qTaskInfo_t, int32_t nextWinIdx) {
+  ++gCalls.timeAlignBatchAdvanceCalls;
+  gCalls.timeAlignBatchAdvanceIndexes.push_back(nextWinIdx);
+  if (gCalls.pRuntimeInfo != nullptr) {
+    gCalls.pRuntimeInfo->funcInfo.curIdx = nextWinIdx;
+    gCalls.pRuntimeInfo->funcInfo.curOutIdx = nextWinIdx;
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+void mockQStreamTimeAlignBatchEnd(qTaskInfo_t) {
+  ++gCalls.timeAlignBatchEndCalls;
+  gCalls.timeAlignBatchStopRequested = false;
+}
+
+bool mockQStreamTimeAlignBatchStopRequested(qTaskInfo_t) { return gCalls.timeAlignBatchStopRequested; }
+
 int32_t mockStreamForceOutput(qTaskInfo_t, SSDataBlock **ppBlock, int32_t winIndex) {
   ++gCalls.forceOutputCalls;
   gCalls.forceOutputAtExecuteCalls.push_back(gCalls.executeCalls);
@@ -635,7 +681,7 @@ int32_t mockStreamSendNotifyContent(SStreamTask *, const char *, const char *, c
   return gCalls.notifyCode;
 }
 
-int32_t mockStreamSendNotifyContentWithResult(SStreamTask *, const char *, const char *tbname,
+int32_t mockStreamSendNotifyContentInRound(SStreamTask *, SStreamNotifyPersistRound **, const char *, const char *tbname,
                                               const char *triggerTableName, int32_t, int64_t groupId, int8_t,
                                               const SArray *pNotifyAddrUrls, int32_t, const SSTriggerCalcParam *pParams,
                                               int32_t nParam, bool *pAttempted, bool *pAccepted) {
@@ -682,6 +728,22 @@ int64_t mockStreamTaskGetMonotonicUs() { return gCalls.monotonicUs; }
 
 int32_t mockRunnerExecuteTask(qTaskInfo_t, SSDataBlock **ppBlock, bool *pFinished) {
   ++gCalls.executeCalls;
+  if (gCalls.pRuntimeInfo != nullptr) {
+    gCalls.executedWindowIndexes.push_back(gCalls.pRuntimeInfo->funcInfo.curOutIdx);
+  }
+  if (gRunnerResultBlock != nullptr && gRunnerResultBlock->info.rows == 0) {
+    int32_t code = blockDataEnsureCapacity(gRunnerResultBlock, 1);
+    if (code != TSDB_CODE_SUCCESS) return code;
+    auto *tsCol = static_cast<SColumnInfoData *>(taosArrayGet(gRunnerResultBlock->pDataBlock, 0));
+    auto *valueCol = static_cast<SColumnInfoData *>(taosArrayGet(gRunnerResultBlock->pDataBlock, 1));
+    TSKEY ts = 1000;
+    int32_t value = 7;
+    code = colDataSetVal(tsCol, 0, reinterpret_cast<const char *>(&ts), false);
+    if (code != TSDB_CODE_SUCCESS) return code;
+    code = colDataSetVal(valueCol, 0, reinterpret_cast<const char *>(&value), false);
+    if (code != TSDB_CODE_SUCCESS) return code;
+    gRunnerResultBlock->info.rows = 1;
+  }
   *ppBlock = gRunnerResultBlock;
   *pFinished = true;
   return TSDB_CODE_SUCCESS;
@@ -1269,6 +1331,27 @@ bool prepareRunnerMultiGroupRequest(SSTriggerCalcRequest *request, std::initiali
 
 SSDataBlock *makeCacheBlock(TSKEY ts, int32_t value);
 
+struct ScopedStreamTimeAlignBatchExec {
+  explicit ScopedStreamTimeAlignBatchExec(bool enabled)
+      : previous_(atomic_load_8((int8_t volatile*)&tsStreamTimeAlignBatchExec) != 0) {
+    atomic_store_8((int8_t volatile*)&tsStreamTimeAlignBatchExec, enabled);
+  }
+  ~ScopedStreamTimeAlignBatchExec() { atomic_store_8((int8_t volatile*)&tsStreamTimeAlignBatchExec, previous_); }
+
+ private:
+  bool previous_;
+};
+
+struct ScopedStreamTimeAlignCalcMaxWindows {
+  explicit ScopedStreamTimeAlignCalcMaxWindows(int32_t value) : previous_(atomic_load_32(&tsStreamTimeAlignCalcMaxWindows)) {
+    atomic_store_32(&tsStreamTimeAlignCalcMaxWindows, value);
+  }
+  ~ScopedStreamTimeAlignCalcMaxWindows() { atomic_store_32(&tsStreamTimeAlignCalcMaxWindows, previous_); }
+
+ private:
+  int32_t previous_;
+};
+
 class StreamRunnerTest : public ::testing::Test {
  protected:
   void SetUp() override {
@@ -1311,11 +1394,16 @@ class StreamRunnerTest : public ::testing::Test {
     stub_.set(streamForceOutput, mockStreamForceOutput);
     stub_.set(dsPutDataBlock, mockDsPutDataBlock);
     stub_.set(streamSendNotifyContent, mockStreamSendNotifyContent);
-    stub_.set(streamSendNotifyContentWithResult, mockStreamSendNotifyContentWithResult);
+    stub_.set(streamSendNotifyContentInRound, mockStreamSendNotifyContentInRound);
     stub_.set(streamBuildBlockResultNotifyContent, mockStreamBuildBlockResultNotifyContent);
     stub_.set(streamTaskGetMonotonicUs, mockStreamTaskGetMonotonicUs);
     stub_.set(qTaskUsesMultiGroupJoinProtocol, mockQTaskUsesMultiGroupJoinProtocol);
     stub_.set(qTaskMayNeedVtableRedeploy, mockQTaskMayNeedVtableRedeploy);
+    stub_.set(qStreamTimeAlignBatchSupported, mockQStreamTimeAlignBatchSupported);
+    stub_.set(qStreamTimeAlignBatchBegin, mockQStreamTimeAlignBatchBegin);
+    stub_.set(qStreamTimeAlignBatchAdvance, mockQStreamTimeAlignBatchAdvance);
+    stub_.set(qStreamTimeAlignBatchEnd, mockQStreamTimeAlignBatchEnd);
+    stub_.set(qStreamTimeAlignBatchStopRequested, mockQStreamTimeAlignBatchStopRequested);
     stub_.set(qGetTaskMemorySize, mockQGetTaskMemorySize);
 
     ASSERT_EQ(taosThreadMutexInit(&task_.execMgr.lock, nullptr), TSDB_CODE_SUCCESS);
@@ -1363,6 +1451,7 @@ class StreamRunnerTest : public ::testing::Test {
     request_.createTable = 1;
     request_.gid = 42;
     request_.sessionId = 1;
+    request_.countWindowSize = 1;
 
     ASSERT_EQ(stTaskStatsCreate(STREAM_RUNNER_TASK, STREAM_METRIC_DELIVERED_OUTPUT | STREAM_METRIC_RESULT_LATENCY, 1,
                                 1000, &task_.pStats),
@@ -1497,11 +1586,11 @@ class StreamRunnerTest : public ::testing::Test {
 
   int32_t processRunnerFetch(SResFetchReq *request) {
     const int32_t bodyLen =
-        exchangeTestSerializeStreamFetchReq(nullptr, 0, request, TDMT_STREAM_FETCH_FROM_RUNNER, true, false);
+        exchangeTestSerializeStreamFetchReq(nullptr, 0, request, TDMT_STREAM_FETCH_FROM_RUNNER, true, false, nullptr);
     if (bodyLen <= 0) return bodyLen;
     std::vector<uint8_t> body(static_cast<size_t>(bodyLen));
-    const int32_t        encoded =
-        exchangeTestSerializeStreamFetchReq(body.data(), bodyLen, request, TDMT_STREAM_FETCH_FROM_RUNNER, true, false);
+    const int32_t        encoded = exchangeTestSerializeStreamFetchReq(
+        body.data(), bodyLen, request, TDMT_STREAM_FETCH_FROM_RUNNER, true, false, nullptr);
     if (encoded != bodyLen) return encoded;
 
     SRpcMsg msg = {};
@@ -1681,6 +1770,26 @@ class StreamRunnerTest : public ::testing::Test {
     task_.execMgr.stateLockInited = false;
     task_.notification.pNotifyAddrUrls = nullptr;
     gCalls.pRuntimeInfo = nullptr;
+  }
+
+  void PreparePendingFetchAbortForRetry() {
+    ASSERT_TRUE(prepareRunnerMultiGroupRequest(&request_, {101}, 1, false));
+    task_.topTask = false;
+    UseRealOperatorResetTree();
+    auto *pExec = Exec();
+    ASSERT_NE(pExec, nullptr);
+    pExec->runtimeInfo.funcInfo.withExternalWindow = true;
+    gCalls.pRuntimeInfo = &pExec->runtimeInfo;
+    gCalls.executeGroupIds = {101};
+    gCalls.executeBlocks = {NewMultiGroupDataBlock(1, 101)};
+    gCalls.executeFinished = {false};
+
+    ASSERT_EQ(stRunnerTaskExecute(&task_, &request_, 1000), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(RunningExec(), pExec);
+    ASSERT_NE(pExec->pGroupedContinuation, nullptr);
+    atomic_store_64(&resetExecutor_.owner, taosGetSelfPthreadId());
+    ASSERT_EQ(stRunnerTaskAbortFetch(&task_, request_.execId), TSDB_CODE_QRY_IN_EXEC);
+    ASSERT_EQ(stRunnerTestPendingFetchAbortCount(), 1);
   }
 
   Stub                       stub_;
@@ -2927,6 +3036,12 @@ TEST_F(StreamRunnerTest, ReusedExecPropagatesChildResetFailure) {
   SetWindows(1);
   task_.topTask = false;
   leftReset_.code = TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+  auto *pExec = Exec();
+  ASSERT_NE(pExec, nullptr);
+  pExec->everBuilt = true;
+  Stub destroyStub;
+  destroyStub.set(streamDestroyExecTask, mockStreamDestroyExecTask);
+  destroyStub.set(dsDestroyDataSinker, mockDsDestroyDataSinker);
 
   EXPECT_EQ(stRunnerTaskExecute(&task_, &request_, 1000),
             TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR);
@@ -2941,6 +3056,10 @@ TEST_F(StreamRunnerTest, ReusedExecPropagatesChildResetFailure) {
   EXPECT_EQ(resetRight_.status, OP_EXEC_DONE);
   EXPECT_EQ(listNEles(task_.execMgr.pFreeExecs), 1);
   EXPECT_EQ(listNEles(task_.execMgr.pRunningExecs), 0);
+  ASSERT_NE(pExec, nullptr);
+  EXPECT_EQ(pExec->pExecutor, nullptr);
+  EXPECT_FALSE(pExec->resetFailed);
+  EXPECT_EQ(gRunnerDestroyEvents, (std::vector<int32_t>{1, 2}));
 }
 
 TEST_F(StreamRunnerTest, ExplicitRequestStartDrivesBatchWindowLatency) {
@@ -4933,6 +5052,7 @@ TEST_F(StreamRunnerTest, AbortFetchPreservesContinuationWhenExecutorIsBusy) {
     sleepStub.set(taosMsleep, +[](int32_t) { sleptDuringAbort = true; });
     EXPECT_EQ(stRunnerTaskAbortFetch(&task_, request_.execId), TSDB_CODE_QRY_IN_EXEC);
   }
+  ASSERT_EQ(stRunnerTestPendingFetchAbortCount(), 1);
   EXPECT_FALSE(sleptDuringAbort);
   EXPECT_EQ(RunningExec(), pExec);
   EXPECT_EQ(pExec->pGroupedContinuation, pContinuation);
@@ -4986,9 +5106,57 @@ TEST_F(StreamRunnerTest, AbortFetchPreservesContinuationWhenExecutorIsBusy) {
   EXPECT_EQ(listNEles(task_.execMgr.pRunningExecs), 0);
   stRunnerTestRetryPendingFetchAborts(gCalls.monotonicUs);
   EXPECT_EQ(rootReset_.calls, 2);
+  EXPECT_EQ(stRunnerTestPendingFetchAbortCount(), 0);
   gStreamMgmt.stmGrp[gid] = nullptr;
   taosHashCleanup(pStreams);
   if (pExec->pGroupedContinuation != nullptr) UndeployRunnerForCleanup();
+}
+
+TEST_F(StreamRunnerTest, RetryPendingFetchAbortDropsMissingTask) {
+  ASSERT_NO_FATAL_FAILURE(PreparePendingFetchAbortForRetry());
+
+  const auto gid = STREAM_GID(task_.task.streamId);
+  SHashObj *pStreams = taosHashInit(1, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT), false, HASH_ENTRY_LOCK);
+  ASSERT_NE(pStreams, nullptr);
+  SStreamInfo stream = {};
+  ASSERT_EQ(taosHashPut(pStreams, &task_.task.streamId, sizeof(task_.task.streamId), &stream, sizeof(stream)),
+            TSDB_CODE_SUCCESS);
+  gStreamMgmt.stmGrp[gid] = pStreams;
+
+  int64_t key[2] = {task_.task.streamId, task_.task.taskId};
+  ASSERT_EQ(taosHashRemove(gStreamMgmt.taskMap, key, sizeof(key)), TSDB_CODE_SUCCESS);
+  stRunnerTestRetryPendingFetchAborts(gCalls.monotonicUs);
+  EXPECT_EQ(stRunnerTestPendingFetchAbortCount(), 0);
+
+  SStreamTask *pTask = &task_.task;
+  ASSERT_EQ(taosHashPut(gStreamMgmt.taskMap, key, sizeof(key), &pTask, POINTER_BYTES), TSDB_CODE_SUCCESS);
+  gStreamMgmt.stmGrp[gid] = nullptr;
+  taosHashCleanup(pStreams);
+  atomic_store_64(&resetExecutor_.owner, 0);
+  UndeployRunnerForCleanup();
+  EXPECT_EQ(stRunnerTestPendingFetchAbortCount(), 0);
+}
+
+TEST_F(StreamRunnerTest, RetryPendingFetchAbortDropsMissingStream) {
+  ASSERT_NO_FATAL_FAILURE(PreparePendingFetchAbortForRetry());
+
+  const auto gid = STREAM_GID(task_.task.streamId);
+  SHashObj *pStreams = taosHashInit(1, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT), false, HASH_ENTRY_LOCK);
+  ASSERT_NE(pStreams, nullptr);
+  SStreamInfo stream = {};
+  ASSERT_EQ(taosHashPut(pStreams, &task_.task.streamId, sizeof(task_.task.streamId), &stream, sizeof(stream)),
+            TSDB_CODE_SUCCESS);
+  gStreamMgmt.stmGrp[gid] = pStreams;
+
+  ASSERT_EQ(taosHashRemove(pStreams, &task_.task.streamId, sizeof(task_.task.streamId)), TSDB_CODE_SUCCESS);
+  stRunnerTestRetryPendingFetchAborts(gCalls.monotonicUs);
+  EXPECT_EQ(stRunnerTestPendingFetchAbortCount(), 0);
+
+  gStreamMgmt.stmGrp[gid] = nullptr;
+  taosHashCleanup(pStreams);
+  atomic_store_64(&resetExecutor_.owner, 0);
+  UndeployRunnerForCleanup();
+  EXPECT_EQ(stRunnerTestPendingFetchAbortCount(), 0);
 }
 
 TEST_F(StreamRunnerTest, NewCalculationRecoversAbortedFetchWithoutTimer) {
@@ -6968,6 +7136,425 @@ bool prepareRunnerOutputRequest(SSTriggerCalcRequest *request) {
   return gRunnerResultBlock != nullptr;
 }
 
+TEST_F(StreamRunnerTest, TimeAlignBatchExecEnabledByDefaultReusesExecutorAcrossCountWindows) {
+  ASSERT_TRUE(atomic_load_8((int8_t volatile*)&tsStreamTimeAlignBatchExec) != 0);
+  stub_.set(streamExecuteTask, mockRunnerExecuteTask);
+  task_.lowLatencyCalc = true;
+  request_.params = taosArrayInit(3, sizeof(SSTriggerCalcParam));
+  ASSERT_NE(request_.params, nullptr);
+  for (int32_t i = 0; i < 3; ++i) {
+    SSTriggerCalcParam param = {};
+    param.wstart = 1000 + i * 1000;
+    param.wend = param.wstart;
+    param.notifyType = STRIGGER_EVENT_WINDOW_CLOSE;
+    param.eventConditionPath = taosStrdup("0");
+    ASSERT_NE(param.eventConditionPath, nullptr);
+    ASSERT_NE(taosArrayPush(request_.params, &param), nullptr);
+  }
+  request_.triggerType = STREAM_TRIGGER_COUNT;
+  request_.isWindowTrigger = true;
+  request_.stbPartByTbname = 1;
+  request_.createTable = 0;
+  request_.streamId = task_.task.streamId;
+  request_.runnerTaskId = task_.task.taskId;
+  request_.resultAdmission = {request_.streamId, 123, request_.runnerTaskId, request_.sessionId, 92, 0, 1, 3};
+  task_.addOptions = STREAM_OPTION_TIME_ALIGN;
+  gCalls.timeAlignBatchSupported = true;
+  auto *pExec = Exec();
+  ASSERT_NE(pExec, nullptr);
+  gCalls.pRuntimeInfo = &pExec->runtimeInfo;
+  gRunnerResultBlock = makeCacheBlock(1000, 7);
+  ASSERT_NE(gRunnerResultBlock, nullptr);
+
+  ASSERT_EQ(stRunnerTaskExecute(&task_, &request_, 1000), TSDB_CODE_SUCCESS);
+
+  EXPECT_EQ(gCalls.timeAlignBatchSupportedCalls, 1);
+  EXPECT_EQ(gCalls.timeAlignBatchBeginCalls, 1);
+  EXPECT_EQ(gCalls.timeAlignBatchAdvanceCalls, 2);
+  EXPECT_EQ(gCalls.timeAlignBatchEndCalls, 1);
+  EXPECT_EQ(gCalls.timeAlignBatchBegins, (std::vector<int32_t>{0}));
+  EXPECT_EQ(gCalls.timeAlignBatchEnds, (std::vector<int32_t>{3}));
+  EXPECT_EQ(gCalls.timeAlignBatchAdvanceIndexes, (std::vector<int32_t>{1, 2}));
+  EXPECT_EQ(gCalls.executedWindowIndexes, (std::vector<int32_t>{0, 1, 2}));
+  EXPECT_EQ(gCalls.resetCalls, 2);
+  EXPECT_EQ(gCalls.sinkCalls, 3);
+  EXPECT_EQ(gCalls.notifyCalls, 3);
+}
+
+TEST_F(StreamRunnerTest, TimeAlignBatchExecDisabledKeepsPerWindowReset) {
+  ScopedStreamTimeAlignBatchExec batchExec(false);
+  stub_.set(streamExecuteTask, mockRunnerExecuteTask);
+  task_.lowLatencyCalc = true;
+  request_.params = taosArrayInit(3, sizeof(SSTriggerCalcParam));
+  ASSERT_NE(request_.params, nullptr);
+  for (int32_t i = 0; i < 3; ++i) {
+    SSTriggerCalcParam param = {};
+    param.wstart = 1000 + i * 1000;
+    param.wend = param.wstart;
+    ASSERT_NE(taosArrayPush(request_.params, &param), nullptr);
+  }
+  request_.triggerType = STREAM_TRIGGER_COUNT;
+  request_.stbPartByTbname = 1;
+  request_.createTable = 0;
+  request_.streamId = task_.task.streamId;
+  request_.runnerTaskId = task_.task.taskId;
+  request_.resultAdmission = {request_.streamId, 123, request_.runnerTaskId, request_.sessionId, 92, 0, 1, 3};
+  task_.addOptions = STREAM_OPTION_TIME_ALIGN;
+  gCalls.timeAlignBatchSupported = true;
+  auto *pExec = Exec();
+  ASSERT_NE(pExec, nullptr);
+  gCalls.pRuntimeInfo = &pExec->runtimeInfo;
+  gRunnerResultBlock = makeCacheBlock(1000, 7);
+  ASSERT_NE(gRunnerResultBlock, nullptr);
+
+  ASSERT_EQ(stRunnerTaskExecute(&task_, &request_, 1000), TSDB_CODE_SUCCESS);
+
+  EXPECT_EQ(gCalls.timeAlignBatchSupportedCalls, 0);
+  EXPECT_EQ(gCalls.timeAlignBatchBeginCalls, 0);
+  EXPECT_EQ(gCalls.timeAlignBatchAdvanceCalls, 0);
+  EXPECT_EQ(gCalls.timeAlignBatchEndCalls, 0);
+  EXPECT_EQ(gCalls.executedWindowIndexes, (std::vector<int32_t>{0, 1, 2}));
+  EXPECT_EQ(gCalls.resetCalls, 4);
+  EXPECT_EQ(gCalls.sinkCalls, 3);
+  EXPECT_EQ(gCalls.notifyCalls, 3);
+}
+
+TEST_F(StreamRunnerTest, TimeAlignBatchExecFallsBackAtIneligibleWindow) {
+  ScopedStreamTimeAlignBatchExec batchExec(true);
+  stub_.set(streamExecuteTask, mockRunnerExecuteTask);
+  task_.lowLatencyCalc = true;
+  request_.params = taosArrayInit(4, sizeof(SSTriggerCalcParam));
+  ASSERT_NE(request_.params, nullptr);
+  for (int32_t i = 0; i < 4; ++i) {
+    SSTriggerCalcParam param = {};
+    param.wstart = 1000 + i * 1000;
+    param.wend = param.wstart;
+    param.hasPrevWindow = i == 2;
+    ASSERT_NE(taosArrayPush(request_.params, &param), nullptr);
+  }
+  request_.triggerType = STREAM_TRIGGER_COUNT;
+  request_.stbPartByTbname = 1;
+  request_.createTable = 0;
+  request_.streamId = task_.task.streamId;
+  request_.runnerTaskId = task_.task.taskId;
+  request_.resultAdmission = {request_.streamId, 123, request_.runnerTaskId, request_.sessionId, 92, 0, 1, 3};
+  task_.addOptions = STREAM_OPTION_TIME_ALIGN;
+  gCalls.timeAlignBatchSupported = true;
+  auto *pExec = Exec();
+  ASSERT_NE(pExec, nullptr);
+  gCalls.pRuntimeInfo = &pExec->runtimeInfo;
+  gRunnerResultBlock = makeCacheBlock(1000, 7);
+  ASSERT_NE(gRunnerResultBlock, nullptr);
+
+  ASSERT_EQ(stRunnerTaskExecute(&task_, &request_, 1000), TSDB_CODE_SUCCESS);
+
+  EXPECT_EQ(gCalls.timeAlignBatchBeginCalls, 1);
+  EXPECT_EQ(gCalls.timeAlignBatchAdvanceCalls, 1);
+  EXPECT_EQ(gCalls.timeAlignBatchEndCalls, 1);
+  EXPECT_EQ(gCalls.timeAlignBatchSupportedCalls, 3);
+  EXPECT_EQ(gCalls.timeAlignBatchBegins, (std::vector<int32_t>{0}));
+  EXPECT_EQ(gCalls.timeAlignBatchEnds, (std::vector<int32_t>{2}));
+  EXPECT_EQ(gCalls.timeAlignBatchAdvanceIndexes, (std::vector<int32_t>{1}));
+  EXPECT_EQ(gCalls.executedWindowIndexes, (std::vector<int32_t>{0, 1, 2, 3}));
+  EXPECT_EQ(gCalls.resetCalls, 4);
+  EXPECT_EQ(gCalls.sinkCalls, 4);
+  EXPECT_EQ(gCalls.notifyCalls, 4);
+}
+
+TEST_F(StreamRunnerTest, TimeAlignBatchSelectionCoversDefinitionRecalcAndOrderFallbacks) {
+  ScopedStreamTimeAlignBatchExec batchExec(true);
+  auto *pExec = Exec();
+  ASSERT_NE(pExec, nullptr);
+  task_.addOptions = STREAM_OPTION_TIME_ALIGN;
+  request_.triggerType = STREAM_TRIGGER_COUNT;
+  request_.stbPartByTbname = 1;
+  request_.countWindowSize = 1;
+  pExec->runtimeInfo.funcInfo.precision = TSDB_TIME_PRECISION_MILLI;
+  gCalls.timeAlignBatchSupported = true;
+
+  auto setWindows = [&](std::initializer_list<int64_t> timestamps) {
+    taosArrayDestroyEx(pExec->runtimeInfo.funcInfo.pStreamPesudoFuncVals, tDestroySSTriggerCalcParam);
+    pExec->runtimeInfo.funcInfo.pStreamPesudoFuncVals = taosArrayInit(4, sizeof(SSTriggerCalcParam));
+    ASSERT_NE(pExec->runtimeInfo.funcInfo.pStreamPesudoFuncVals, nullptr);
+    for (int64_t timestamp : timestamps) {
+      SSTriggerCalcParam param = {};
+      param.wstart = timestamp;
+      param.wend = timestamp;
+      ASSERT_NE(taosArrayPush(pExec->runtimeInfo.funcInfo.pStreamPesudoFuncVals, &param), nullptr);
+    }
+  };
+  setWindows({1000, 2000, 3000});
+  EXPECT_EQ(stRunnerTestSelectTimeAlignBatchEnd(&task_, &request_, pExec, 0, 3), 3);
+
+  request_.countWindowSize = 0;
+  EXPECT_EQ(stRunnerTestSelectTimeAlignBatchEnd(&task_, &request_, pExec, 0, 3), 0);
+  request_.countWindowSize = 1;
+  request_.manualAttempt.chainId = 1;
+  EXPECT_EQ(stRunnerTestSelectTimeAlignBatchEnd(&task_, &request_, pExec, 0, 3), 0);
+  request_.manualAttempt.chainId = 0;
+  request_.sessionId = STREAM_TRIGGER_FIRST_RECALC_SESSIONID;
+  EXPECT_EQ(stRunnerTestSelectTimeAlignBatchEnd(&task_, &request_, pExec, 0, 3), 0);
+  request_.sessionId = STREAM_TRIGGER_REALTIME_SESSIONID;
+
+  uint64_t paramFallbacks = pExec->runtimeInfo.timeAlignStats.batchFallbackParam;
+  setWindows({1000, 2000, 2000, 3000});
+  EXPECT_EQ(stRunnerTestSelectTimeAlignBatchEnd(&task_, &request_, pExec, 0, 4), 2);
+  EXPECT_EQ(stRunnerTestSelectTimeAlignBatchEnd(&task_, &request_, pExec, 2, 4), 4);
+  EXPECT_EQ(pExec->runtimeInfo.timeAlignStats.batchFallbackParam, paramFallbacks + 1);
+
+  setWindows({1000, 2000, 3000});
+  ScopedStreamTimeAlignCalcMaxWindows maxWindows(2);
+  EXPECT_EQ(stRunnerTestSelectTimeAlignBatchEnd(&task_, &request_, pExec, 0, 3), 3);
+  EXPECT_EQ(pExec->runtimeInfo.timeAlignStats.batchFallbackLimit, 0u);
+
+  auto checkFirstPairFallback = [&](std::initializer_list<int64_t> timestamps) {
+    paramFallbacks = pExec->runtimeInfo.timeAlignStats.batchFallbackParam;
+    setWindows(timestamps);
+    EXPECT_EQ(stRunnerTestSelectTimeAlignBatchEnd(&task_, &request_, pExec, 0, 3), 0);
+    EXPECT_EQ(pExec->runtimeInfo.timeAlignStats.batchFallbackParam, paramFallbacks + 1);
+  };
+  checkFirstPairFallback({1000, 1000, 2000});
+  checkFirstPairFallback({2000, 1000, 2000});
+
+  setWindows({1000, 61000, 121000, 600000});
+  EXPECT_EQ(stRunnerTestSelectTimeAlignBatchEnd(&task_, &request_, pExec, 0, 4), 3);
+  EXPECT_EQ(pExec->runtimeInfo.timeAlignStats.batchFallbackSpan, 1u);
+
+  setWindows({1000, 1001, 61001, 61002});
+  EXPECT_EQ(stRunnerTestSelectTimeAlignBatchEnd(&task_, &request_, pExec, 0, 4), 2);
+  EXPECT_EQ(pExec->runtimeInfo.timeAlignStats.batchFallbackSpan, 2u);
+
+  setWindows({1000, 1001, 31001, 61001, 61002});
+  EXPECT_EQ(stRunnerTestSelectTimeAlignBatchEnd(&task_, &request_, pExec, 0, 5), 3);
+  EXPECT_EQ(pExec->runtimeInfo.timeAlignStats.batchFallbackSpan, 3u);
+
+  setWindows({1000, 61000, 62000, 63000, 63001, 122001, 122002});
+  EXPECT_EQ(stRunnerTestSelectTimeAlignBatchEnd(&task_, &request_, pExec, 0, 7), 3);
+  EXPECT_EQ(pExec->runtimeInfo.timeAlignStats.batchFallbackSpan, 4u);
+  EXPECT_EQ(stRunnerTestSelectTimeAlignBatchEnd(&task_, &request_, pExec, 3, 7), 5);
+  EXPECT_EQ(pExec->runtimeInfo.timeAlignStats.batchFallbackSpan, 5u);
+
+  setWindows({INT64_MIN, INT64_MIN + 1, INT64_MAX});
+  EXPECT_EQ(stRunnerTestSelectTimeAlignBatchEnd(&task_, &request_, pExec, 0, 3), 2);
+  EXPECT_EQ(pExec->runtimeInfo.timeAlignStats.batchFallbackSpan, 6u);
+}
+
+TEST_F(StreamRunnerTest, TimeAlignBatchExecReusesScanBeyondInternalSegmentLimits) {
+  ScopedStreamTimeAlignBatchExec batchExec(true);
+  ScopedStreamTimeAlignCalcMaxWindows maxWindows(2);
+  stub_.set(streamExecuteTask, mockRunnerExecuteTask);
+  task_.lowLatencyCalc = true;
+  request_.params = taosArrayInit(3, sizeof(SSTriggerCalcParam));
+  ASSERT_NE(request_.params, nullptr);
+  for (int64_t timestamp : {1000, 61000, 121000}) {
+    SSTriggerCalcParam param = {};
+    param.wstart = timestamp;
+    param.wend = timestamp;
+    ASSERT_NE(taosArrayPush(request_.params, &param), nullptr);
+  }
+  request_.triggerType = STREAM_TRIGGER_COUNT;
+  request_.precision = TSDB_TIME_PRECISION_MILLI;
+  request_.stbPartByTbname = 1;
+  request_.createTable = 0;
+  request_.streamId = task_.task.streamId;
+  request_.runnerTaskId = task_.task.taskId;
+  request_.resultAdmission = {request_.streamId, 123, request_.runnerTaskId, request_.sessionId, 92, 0, 1, 3};
+  task_.addOptions = STREAM_OPTION_TIME_ALIGN;
+  gCalls.timeAlignBatchSupported = true;
+  auto *pExec = Exec();
+  ASSERT_NE(pExec, nullptr);
+  gCalls.pRuntimeInfo = &pExec->runtimeInfo;
+  gRunnerResultBlock = makeCacheBlock(1000, 7);
+  ASSERT_NE(gRunnerResultBlock, nullptr);
+
+  ASSERT_EQ(stRunnerTaskExecute(&task_, &request_, 1000), TSDB_CODE_SUCCESS);
+
+  EXPECT_EQ(gCalls.timeAlignBatchSupportedCalls, 1);
+  EXPECT_EQ(gCalls.timeAlignBatchBeginCalls, 1);
+  EXPECT_EQ(gCalls.timeAlignBatchAdvanceCalls, 2);
+  EXPECT_EQ(gCalls.timeAlignBatchEndCalls, 1);
+  EXPECT_EQ(gCalls.timeAlignBatchBegins, (std::vector<int32_t>{0}));
+  EXPECT_EQ(gCalls.timeAlignBatchEnds, (std::vector<int32_t>{3}));
+  EXPECT_EQ(gCalls.timeAlignBatchAdvanceIndexes, (std::vector<int32_t>{1, 2}));
+  EXPECT_EQ(gCalls.executedWindowIndexes, (std::vector<int32_t>{0, 1, 2}));
+  EXPECT_EQ(gCalls.resetCalls, 2);
+  EXPECT_EQ(pExec->runtimeInfo.timeAlignStats.batchFallbackLimit, 0u);
+  EXPECT_EQ(pExec->runtimeInfo.timeAlignStats.batchFallbackSpan, 0u);
+  EXPECT_EQ(gCalls.sinkCalls, 3);
+}
+
+TEST_F(StreamRunnerTest, TimeAlignBatchExecSinkPausePreservesSegment) {
+  ScopedStreamTimeAlignBatchExec batchExec(true);
+  stub_.set(streamExecuteTask, mockRunnerExecuteTask);
+  task_.lowLatencyCalc = true;
+  request_.params = taosArrayInit(2, sizeof(SSTriggerCalcParam));
+  ASSERT_NE(request_.params, nullptr);
+  for (int32_t i = 0; i < 2; ++i) {
+    SSTriggerCalcParam param = {};
+    param.wstart = 1000 + i * 1000;
+    param.wend = param.wstart;
+    param.notifyType = STRIGGER_EVENT_WINDOW_CLOSE;
+    ASSERT_NE(taosArrayPush(request_.params, &param), nullptr);
+  }
+  request_.triggerType = STREAM_TRIGGER_COUNT;
+  request_.isWindowTrigger = true;
+  request_.precision = TSDB_TIME_PRECISION_MILLI;
+  request_.stbPartByTbname = 1;
+  request_.createTable = 0;
+  request_.streamId = task_.task.streamId;
+  request_.runnerTaskId = task_.task.taskId;
+  request_.resultAdmission = {request_.streamId, 123, request_.runnerTaskId, request_.sessionId, 92, 0, 1, 2};
+  task_.addOptions = STREAM_OPTION_TIME_ALIGN;
+  gCalls.timeAlignBatchSupported = true;
+  auto *pExec = Exec();
+  ASSERT_NE(pExec, nullptr);
+  gCalls.pRuntimeInfo = &pExec->runtimeInfo;
+  gRunnerResultBlock = makeCacheBlock(1000, 7);
+  ASSERT_NE(gRunnerResultBlock, nullptr);
+  gRunnerSinkCodes = {TSDB_CODE_ACTION_IN_PROGRESS, TSDB_CODE_SUCCESS, TSDB_CODE_SUCCESS};
+  SStreamResultWait wait = {};
+
+  ASSERT_EQ(stRunnerTaskExecuteResumable(&task_, &request_, 1000, &wait), TSDB_CODE_ACTION_IN_PROGRESS);
+  EXPECT_EQ(gCalls.executeCalls, 1);
+  EXPECT_EQ(RunningExec(), pExec);
+  EXPECT_EQ(gCalls.timeAlignBatchBeginCalls, 1);
+  EXPECT_EQ(gCalls.timeAlignBatchAdvanceCalls, 0);
+
+  ASSERT_EQ(stRunnerTaskExecuteResumable(&task_, &request_, 1000, &wait), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(gCalls.executeCalls, 2);
+  EXPECT_EQ(gCalls.executedWindowIndexes, (std::vector<int32_t>{0, 1}));
+  EXPECT_EQ(gCalls.timeAlignBatchAdvanceCalls, 1);
+  EXPECT_EQ(gCalls.timeAlignBatchEndCalls, 1);
+  // The paused first block is retried once without executing its window again.
+  EXPECT_EQ(gCalls.sinkCalls, 3);
+  EXPECT_EQ(gCalls.notifyCalls, 2);
+}
+
+TEST_F(StreamRunnerTest, TimeAlignBatchExecFailureEndsBatchAndResetsTree) {
+  ScopedStreamTimeAlignBatchExec batchExec(true);
+  task_.lowLatencyCalc = true;
+  request_.params = taosArrayInit(3, sizeof(SSTriggerCalcParam));
+  ASSERT_NE(request_.params, nullptr);
+  for (int32_t i = 0; i < 3; ++i) {
+    SSTriggerCalcParam param = {};
+    param.wstart = 1000 + i * 1000;
+    param.wend = param.wstart;
+    ASSERT_NE(taosArrayPush(request_.params, &param), nullptr);
+  }
+  request_.triggerType = STREAM_TRIGGER_COUNT;
+  request_.precision = TSDB_TIME_PRECISION_MILLI;
+  request_.stbPartByTbname = 1;
+  request_.createTable = 0;
+  request_.streamId = task_.task.streamId;
+  request_.runnerTaskId = task_.task.taskId;
+  request_.resultAdmission = {request_.streamId, 123, request_.runnerTaskId, request_.sessionId, 92, 0, 1, 3};
+  task_.addOptions = STREAM_OPTION_TIME_ALIGN;
+  gCalls.timeAlignBatchSupported = true;
+  auto *pExec = Exec();
+  ASSERT_NE(pExec, nullptr);
+  gCalls.pRuntimeInfo = &pExec->runtimeInfo;
+  SSDataBlock *pBlock = makeCacheBlock(1000, 7);
+  ASSERT_NE(pBlock, nullptr);
+  ownedBlocks_.push_back(pBlock);
+  gCalls.executeBlocks = {pBlock, nullptr};
+  gCalls.executeFinished = {false, true};
+  gCalls.executeCodes = {TSDB_CODE_SUCCESS, TSDB_CODE_SUCCESS, TSDB_CODE_INVALID_PARA};
+
+  EXPECT_EQ(stRunnerTaskExecute(&task_, &request_, 1000), TSDB_CODE_INVALID_PARA);
+
+  EXPECT_EQ(gCalls.executeCalls, 3);
+  EXPECT_EQ(gCalls.timeAlignBatchBeginCalls, 1);
+  EXPECT_EQ(gCalls.timeAlignBatchAdvanceCalls, 1);
+  EXPECT_EQ(gCalls.timeAlignBatchEndCalls, 1);
+  EXPECT_EQ(gCalls.resetCalls, 2);
+  EXPECT_EQ(gCalls.sinkCalls, 1);
+  EXPECT_EQ(gCalls.notifyCalls, 1);
+}
+
+TEST_F(StreamRunnerTest, TimeAlignBatchExecBudgetStopUsesPerWindowForRemainingRequest) {
+  ScopedStreamTimeAlignBatchExec batchExec(true);
+  stub_.set(streamExecuteTask, mockRunnerExecuteTask);
+  task_.lowLatencyCalc = true;
+  request_.params = taosArrayInit(3, sizeof(SSTriggerCalcParam));
+  ASSERT_NE(request_.params, nullptr);
+  for (int32_t i = 0; i < 3; ++i) {
+    SSTriggerCalcParam param = {};
+    param.wstart = 1000 + i * 1000;
+    param.wend = param.wstart;
+    ASSERT_NE(taosArrayPush(request_.params, &param), nullptr);
+  }
+  request_.triggerType = STREAM_TRIGGER_COUNT;
+  request_.precision = TSDB_TIME_PRECISION_MILLI;
+  request_.stbPartByTbname = 1;
+  request_.createTable = 0;
+  request_.streamId = task_.task.streamId;
+  request_.runnerTaskId = task_.task.taskId;
+  request_.resultAdmission = {request_.streamId, 123, request_.runnerTaskId, request_.sessionId, 92, 0, 1, 3};
+  task_.addOptions = STREAM_OPTION_TIME_ALIGN;
+  gCalls.timeAlignBatchSupported = true;
+  gCalls.timeAlignBatchStopRequested = true;
+  auto *pExec = Exec();
+  ASSERT_NE(pExec, nullptr);
+  gCalls.pRuntimeInfo = &pExec->runtimeInfo;
+  gRunnerResultBlock = makeCacheBlock(1000, 7);
+  ASSERT_NE(gRunnerResultBlock, nullptr);
+
+  ASSERT_EQ(stRunnerTaskExecute(&task_, &request_, 1000), TSDB_CODE_SUCCESS);
+
+  EXPECT_EQ(gCalls.executedWindowIndexes, (std::vector<int32_t>{0, 1, 2}));
+  EXPECT_EQ(gCalls.timeAlignBatchBegins, (std::vector<int32_t>{0}));
+  EXPECT_EQ(gCalls.timeAlignBatchEnds, (std::vector<int32_t>{3}));
+  EXPECT_EQ(gCalls.timeAlignBatchAdvanceCalls, 0);
+  EXPECT_EQ(gCalls.timeAlignBatchEndCalls, 1);
+  EXPECT_EQ(gCalls.timeAlignBatchSupportedCalls, 1);
+  EXPECT_EQ(gCalls.resetCalls, 4);
+  EXPECT_EQ(gCalls.sinkCalls, 3);
+  EXPECT_EQ(gCalls.notifyCalls, 3);
+}
+
+TEST_F(StreamRunnerTest, TimeAlignBatchExecQuitEndsBatchAndResetsTree) {
+  ScopedStreamTimeAlignBatchExec batchExec(true);
+  task_.lowLatencyCalc = true;
+  request_.params = taosArrayInit(3, sizeof(SSTriggerCalcParam));
+  ASSERT_NE(request_.params, nullptr);
+  for (int32_t i = 0; i < 3; ++i) {
+    SSTriggerCalcParam param = {};
+    param.wstart = 1000 + i * 1000;
+    param.wend = param.wstart;
+    ASSERT_NE(taosArrayPush(request_.params, &param), nullptr);
+  }
+  request_.triggerType = STREAM_TRIGGER_COUNT;
+  request_.precision = TSDB_TIME_PRECISION_MILLI;
+  request_.stbPartByTbname = 1;
+  request_.createTable = 0;
+  request_.streamId = task_.task.streamId;
+  request_.runnerTaskId = task_.task.taskId;
+  request_.resultAdmission = {request_.streamId, 123, request_.runnerTaskId, request_.sessionId, 92, 0, 1, 3};
+  task_.addOptions = STREAM_OPTION_TIME_ALIGN;
+  gCalls.timeAlignBatchSupported = true;
+  auto *pExec = Exec();
+  ASSERT_NE(pExec, nullptr);
+  gCalls.pRuntimeInfo = &pExec->runtimeInfo;
+  SSDataBlock *pBlock = makeCacheBlock(1000, 7);
+  ASSERT_NE(pBlock, nullptr);
+  ownedBlocks_.push_back(pBlock);
+  gCalls.executeBlocks = {pBlock};
+  gCalls.executeFinished = {true};
+  gRunnerQuitTask = &task_;
+  gRunnerQuitAfterExecuteCalls = 1;
+
+  ASSERT_EQ(stRunnerTaskExecute(&task_, &request_, 1000), TSDB_CODE_SUCCESS);
+
+  EXPECT_TRUE(gRunnerQuitLockTaken);
+  EXPECT_EQ(gCalls.timeAlignBatchBeginCalls, 1);
+  EXPECT_EQ(gCalls.timeAlignBatchAdvanceCalls, 1);
+  EXPECT_EQ(gCalls.timeAlignBatchEndCalls, 1);
+  EXPECT_EQ(gCalls.resetCalls, 2);
+  EXPECT_EQ(gCalls.sinkCalls, 0);
+  if (gRunnerQuitLockTaken) taosWUnLockLatch(&task_.task.entryLock);
+  gRunnerQuitTask = nullptr;
+}
+
 TEST_F(StreamRunnerTest, NormalOutputRetriesMissingTableWithSameComputedBlock) {
   stub_.set(streamExecuteTask, mockRunnerExecuteTask);
   ASSERT_TRUE(prepareRunnerOutputRequest(&request_));
@@ -7025,6 +7612,7 @@ TEST_F(StreamRunnerTest, TimeAlignEmptyNotificationKeepsRoundValidation) {
 struct AdmissionBatchTransport {
   std::vector<std::vector<char>> arrivals;
   std::vector<int32_t>           replies;
+  std::vector<int32_t>           affectedRows;
   int32_t                        routed = 0;
   int32_t                        released = 0;
   int32_t                        resumed = 0;
@@ -7047,6 +7635,7 @@ struct AdmissionBatchTransport {
     SDataBuf rsp = {};
     if (reply == 0) {
       SSubmitRsp2 result = {};
+      result.affectedRows = i < state->affectedRows.size() ? state->affectedRows[i] : 0;
       SEncoder    enc = {};
       tEncoderInit(&enc, nullptr, 0);
       EXPECT_EQ(0, tEncodeSSubmitRsp2(&enc, &result));
@@ -7127,6 +7716,7 @@ class StreamRunnerAdmissionBatchTest : public StreamRunnerTest {
     int64_t key[2] = {task_.task.streamId, 0};
     ASSERT_EQ(0, taosHashPut(gStreamGrpTableHash, key, sizeof(key), &table, sizeof(table)));
     auto *inserter = params->streamInserterParam;
+    inserterParam_ = inserter;
     inserter->tbType = TSDB_NORMAL_TABLE;
     inserter->pFields = taosArrayInit(2, sizeof(SFieldWithOptions));
     for (auto &col : columns) {
@@ -7176,7 +7766,79 @@ class StreamRunnerAdmissionBatchTest : public StreamRunnerTest {
   SQueryAutoQWorkerPoolCB worker_ = {};
   SMsgCb                  msgCb_ = {};
   DataSinkHandle          sink_ = nullptr;
+  SStreamInserterParam   *inserterParam_ = nullptr;
 };
+
+// Exercise Runner -> real inserter -> encoded submit -> reply -> Runner stats.
+class BoundStreamRunnerOutputTest : public StreamRunnerAdmissionBatchTest,
+                                    public ::testing::WithParamInterface<int8_t> {
+ protected:
+  void SetUp() override {
+    ASSERT_NO_FATAL_FAILURE(StreamRunnerAdmissionBatchTest::SetUp());
+    task_.addOptions &= ~STREAM_OPTION_TIME_ALIGN;
+    request_.resultAdmission = {};
+    request_.precision = GetParam();
+    request_.gid = 0;
+    task_.output.outTblType = TSDB_SUPER_TABLE;
+    inserterParam_->tbType = TSDB_SUPER_TABLE;
+    inserterParam_->suid = 88;
+    inserterParam_->sver = 1;
+    for (auto *block : gCalls.executeBlocks) {
+      auto *ts = static_cast<SColumnInfoData *>(taosArrayGet(block->pDataBlock, 0));
+      ts->info.precision = GetParam();
+    }
+  }
+  void expectVersions(int64_t expected) {
+    for (const auto &bytes : transport_.arrivals) {
+      const auto *msg = reinterpret_cast<const SSubmitReq2Msg *>(bytes.data());
+      EXPECT_EQ(expected, be64toh(msg->version));
+    }
+  }
+};
+
+TEST_P(BoundStreamRunnerOutputTest, CrossPrecisionPreservesOrdinaryWriteError) {
+  request_.precision = (GetParam() + 2) % 3;
+  transport_.replies = {TSDB_CODE_TDB_TIMESTAMP_OUT_OF_RANGE};
+  EXPECT_EQ(TSDB_CODE_TDB_TIMESTAMP_OUT_OF_RANGE, stRunnerTaskExecute(&task_, &request_, 1000));
+  ASSERT_EQ(1u, transport_.arrivals.size());
+  expectVersions(1);
+  EXPECT_EQ(0u, RotateRunnerSnapshot().period.runner.outputRows);
+}
+
+TEST_P(BoundStreamRunnerOutputTest, CountsOnlyRowsAcknowledgedByFilteredSubmits) {
+  auto *mixed = makeCacheBlock({100, 101, 102}, {7, 8, 9});
+  ASSERT_NE(nullptr, mixed);
+  ownedBlocks_.push_back(mixed);
+  static_cast<SColumnInfoData *>(taosArrayGet(mixed->pDataBlock, 0))->info.precision = GetParam();
+  gCalls.executeBlocks = {mixed};
+  gCalls.executeFinished = {true};
+  transport_.replies = {0};
+  transport_.affectedRows = {1};
+  ASSERT_EQ(0, stRunnerTaskExecute(&task_, &request_, 1000));
+  ASSERT_EQ(1u, transport_.arrivals.size());
+  expectVersions(STREAM_BOUND_OUTPUT_SUBMIT_VERSION + GetParam());
+  const auto snapshot = RotateRunnerSnapshot();
+  EXPECT_EQ(1u, snapshot.period.runner.outputRows);
+  EXPECT_EQ(1u, snapshot.period.runner.outputBlocks);
+  EXPECT_GT(snapshot.runnerGauges.lastOutputAtMs, 0);
+}
+
+TEST_P(BoundStreamRunnerOutputTest, EmptyRepliesDoNotAdvanceOutputGauge) {
+  transport_.replies = {0, 0};
+  transport_.affectedRows = {0, 0};
+  ASSERT_EQ(0, stRunnerTaskExecute(&task_, &request_, 1000));
+  ASSERT_EQ(2u, transport_.arrivals.size());
+  expectVersions(STREAM_BOUND_OUTPUT_SUBMIT_VERSION + GetParam());
+  const auto snapshot = RotateRunnerSnapshot();
+  EXPECT_EQ(0u, snapshot.period.runner.outputRows);
+  EXPECT_EQ(0u, snapshot.period.runner.outputBlocks);
+  EXPECT_EQ(0, snapshot.runnerGauges.lastOutputAtMs);
+}
+
+INSTANTIATE_TEST_SUITE_P(AllPrecisions, BoundStreamRunnerOutputTest,
+                        ::testing::Values(TSDB_TIME_PRECISION_MILLI,
+                                          TSDB_TIME_PRECISION_MICRO,
+                                          TSDB_TIME_PRECISION_NANO));
 
 TEST_F(StreamRunnerAdmissionBatchTest, ResumesOnlyTheDeferredBatchBeforeAnsweringCalc) {
   duplicateWake_ = true;

@@ -355,6 +355,15 @@ SHOW RETENTION retention_id;
 
 显示数据保留（retention）任务列表；`SHOW RETENTION retention_id` 显示指定任务明细。更完整字段见 [`INS_RETENTIONS`](./01-meta.md#ins_retentions) / [`INS_RETENTION_DETAILS`](./01-meta.md#ins_retention_details)。
 
+## SHOW REBUILDS
+
+```sql
+SHOW REBUILDS;
+SHOW REBUILD job_id;
+```
+
+显示数据库级 last 缓存重建任务列表；`SHOW REBUILD job_id` 显示指定任务在各 `vgroup`/`dnode` 上的明细进度。任务由 [`REBUILD DATABASE ... LAST CACHE`](../02-ddl/01-database.md#重建-last-缓存) 创建，仅保存在 mnode 内存中，运行结束后自动从列表删除，mnode 重启后清空。字段含义见 [`INS_LAST_CACHE_BUILDS`](./01-meta.md#ins_last_cache_builds) 与 [`INS_LAST_CACHE_BUILD_DETAILS`](./01-meta.md#ins_last_cache_build_details)。
+
 ## SHOW ROLE COLUMN PRIVILEGES
 
 ```sql

@@ -19,6 +19,7 @@
 #include "osMemPool.h"
 #include "tmempoolInt.h"
 #include "tlog.h"
+#include "tRealloc.h"
 #include "tutil.h"
 #include "taos.h"
 #include "tglobal.h"
@@ -1337,6 +1338,40 @@ _return:
   }
 
   return input.pMem;
+}
+
+static bool mpCanGrowCache(int64_t size) {
+  if (!threadPoolEnabled || threadPoolSession == NULL) {
+    return true;
+  }
+
+  // A rejected normal allocation can retire the query. Only the direct
+  // allocator without a job quota can grow an uncharged cache.
+  SMemPool* pool = gMemPoolHandle;
+  if (tsMemPoolFullFunc || pool == NULL ||
+      taosMemPoolTryLockPool(pool, true) != 0) {
+    return false;
+  }
+
+  int64_t available = atomic_load_64(&tsCurrentAvailMemorySize);
+  int64_t reserve = pool->cfg.reserveSize;
+  bool allowed = atomic_load_32(pool->cfg.jobQuota) == 0 &&
+                 available > reserve && available - reserve > size &&
+                 available - reserve - size >= MP_MIN_FREE_SIZE_AFTER_RESERVE;
+  taosMemPoolUnLockPool(pool, true);
+  return allowed;
+}
+
+void* taosTryReallocCache(void* ptr, int64_t size) {
+  int32_t savedCode = terrno;
+  int32_t savedErrno = errno;
+  void*   result = NULL;
+  if (size > 0 && mpCanGrowCache(size)) {
+    result = taosMemRealloc(ptr, size);
+  }
+  terrno = savedCode;
+  errno = savedErrno;
+  return result;
 }
 
 void *taosMemPoolRealloc(void* poolHandle, void* session, void *ptr, int64_t size, char* fileName, int32_t lineNo) {

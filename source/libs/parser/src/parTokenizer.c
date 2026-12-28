@@ -19,6 +19,7 @@
 #include "parToken.h"
 #include "taosdef.h"
 #include "thash.h"
+#include "tlockfree.h"
 #include "ttokendef.h"
 
 // All the keywords of the SQL language are stored in a hash table
@@ -70,6 +71,8 @@ static SKeyword keywordTable[] = {
     {"BUFSIZE",              TK_BUFSIZE},
     {"BY",                   TK_BY},
     {"CACHE",                TK_CACHE},
+    {"REBUILD",              TK_REBUILD},
+    {"REBUILDS",             TK_REBUILDS},
     {"CACHEMODEL",           TK_CACHEMODEL},
     {"CACHESIZE",            TK_CACHESIZE},
     {"CALC_NOTIFY_ONLY",     TK_CALC_NOTIFY_ONLY},
@@ -107,6 +110,8 @@ static SKeyword keywordTable[] = {
     {"CURRENT_TIMESTAMP",    TK_CURRENT_TIMESTAMP},
     {"CURRENT_USER",         TK_CURRENT_USER},
     {"DATABASE",             TK_DATABASE},
+    {"DATE_ADD",             TK_DATE_ADD},
+    {"DATE_SUB",             TK_DATE_SUB},
     {"DATABASES",            TK_DATABASES},
     {"DBS",                  TK_DBS},
     {"DECIMAL",              TK_DECIMAL},
@@ -157,6 +162,7 @@ static SKeyword keywordTable[] = {
     {"FUNCTION",             TK_FUNCTION},
     {"FUNCTIONS",            TK_FUNCTIONS},
     {"GEOMETRY",             TK_GEOMETRY},
+    {"GET_FORMAT",           TK_GET_FORMAT},
     {"GRANT",                TK_GRANT},
     {"GRANTS",               TK_GRANTS},
     {"FULL",                 TK_FULL},
@@ -164,6 +170,7 @@ static SKeyword keywordTable[] = {
     {"MACHINES",             TK_MACHINES},
     {"GROUP",                TK_GROUP},
     {"HASH_JOIN",            TK_HASH_JOIN},
+    {"PARA_CONTROL",         TK_PARA_CONTROL},
     {"MERGE_JOIN",           TK_MERGE_JOIN},
     {"JOIN_ALGO",            TK_JOIN_ALGO},
     {"HAVING",               TK_HAVING},
@@ -223,6 +230,7 @@ static SKeyword keywordTable[] = {
     {"MINUS",                TK_MINUS},
     {"MNODE",                TK_MNODE},
     {"MNODES",               TK_MNODES},
+    {"MOD",                  TK_MOD},
     {"MODIFY",               TK_MODIFY},
     {"MODULES",              TK_MODULES},
     {"MOUNT",                TK_MOUNT},
@@ -355,6 +363,7 @@ static SKeyword keywordTable[] = {
     {"STT_TRIGGER",          TK_STT_TRIGGER},
     {"SUBSCRIBE",            TK_SUBSCRIBE},
     {"SUBSCRIPTIONS",        TK_SUBSCRIPTIONS},
+    {"SUBDATE",              TK_SUBDATE},
     {"SUBSTR",               TK_SUBSTR},
     {"SUBSTRING",            TK_SUBSTRING},
     {"SYSINFO",              TK_SYSINFO},
@@ -392,6 +401,7 @@ static SKeyword keywordTable[] = {
     {"UNION",                TK_UNION},
     {"UNBOUNDED",            TK_UNBOUNDED},
     {"UNDRAIN",              TK_UNDRAIN},
+    {"UNKNOWN",              TK_UNKNOWN},
     {"UNLIMITED",            TK_UNLIMITED},
     {"UNLOCK",               TK_UNLOCK},
     {"UNSAFE",               TK_UNSAFE},
@@ -441,6 +451,7 @@ static SKeyword keywordTable[] = {
     {"_ISFILLED",            TK_ISFILLED},
     {"_QDURATION",           TK_QDURATION},
     {"_QEND",                TK_QEND},
+    {"_RECV_TIME",           TK_RECV_TIME},
     {"_QSTART",              TK_QSTART},
     {"_ROWTS",               TK_ROWTS},
     {"_TAGS",                TK_QTAGS},
@@ -481,8 +492,10 @@ static SKeyword keywordTable[] = {
     {"BLOB",                 TK_BLOB},
     {"COLS",                 TK_COLS},
     {"NOTIFY",               TK_NOTIFY},
+    {"NOTIFY_PERSIST",       TK_NOTIFY_PERSIST},
     {"NOTIFY_HISTORY",       TK_NOTIFY_HISTORY},
     {"REGEXP",               TK_REGEXP},
+    {"RLIKE",                TK_RLIKE},
     {"ASSIGN",               TK_ASSIGN},
     {"TRUE_FOR",             TK_TRUE_FOR},
     {"META_ONLY",            TK_META_ONLY},
@@ -525,6 +538,7 @@ static SKeyword keywordTable[] = {
     {"EXTRA_INFO",           TK_EXTRA_INFO},
     {"TOKENS",               TK_TOKENS},
     {"IS_AUDIT",             TK_IS_AUDIT},
+    {"RECORD_RECV_TIME",     TK_RECORD_RECV_TIME},
     {"SECURE_DELETE",        TK_SECURE_DELETE},
     {"VNODE_PER_CALL",       TK_VNODE_PER_CALL},
     {"XNODE",                TK_XNODE},
@@ -553,6 +567,7 @@ static SKeyword keywordTable[] = {
     {"PASSWORD",             TK_PASSWORD},
     {"API_TOKEN",            TK_API_TOKEN},
     {"PARALLEL",             TK_PARALLEL},
+    {"DIV",                  TK_DIV},
 };
 // clang-format on
 
@@ -582,21 +597,46 @@ static FORCE_INLINE bool isTimeUnitChar(char c) { return (tokenCharClass[(uint8_
 // isDigitChar should be a little faster than `isdigit` from ctype.h.
 static FORCE_INLINE bool isDigitChar(char c) { return ((unsigned)(c) - '0') < 10; }
 
+static bool isHexDigitChar(char c) {
+  return isDigitChar(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+}
+
+static uint32_t getQuotedBinaryLiteral(const char* z, uint32_t* tokenId) {
+  bool     binary = z[0] == 'b' || z[0] == 'B';
+  uint32_t i = 2;
+  while (z[i] != '\0' && z[i] != '\'') {
+    if (binary ? (z[i] != '0' && z[i] != '1') : !isHexDigitChar(z[i])) {
+      *tokenId = TK_NK_ILLEGAL;
+      return 0;
+    }
+    ++i;
+  }
+  if (z[i] != '\'' || (!binary && (i - 2) % 2 != 0)) {
+    *tokenId = TK_NK_ILLEGAL;
+    return 0;
+  }
+  *tokenId = binary ? TK_NK_BIT_LITERAL : TK_NK_HEX_LITERAL;
+  return i + 1;
+}
+
 static void* keywordHashTable = NULL;
+static SRWLatch keywordInitLock = 0;
 
 static int32_t doInitKeywordsTable(void) {
   int numOfEntries = tListLen(keywordTable);
 
-  keywordHashTable = taosHashInit(numOfEntries, MurmurHash3_32, true, false);
+  SHashObj* table = taosHashInit(numOfEntries, MurmurHash3_32, true, false);
+  if (!table) return terrno;
   for (int32_t i = 0; i < numOfEntries; i++) {
     keywordTable[i].len = (uint8_t)strlen(keywordTable[i].name);
     void*   ptr = &keywordTable[i];
-    int32_t code = taosHashPut(keywordHashTable, keywordTable[i].name, keywordTable[i].len, (void*)&ptr, POINTER_BYTES);
+    int32_t code = taosHashPut(table, keywordTable[i].name, keywordTable[i].len, (void*)&ptr, POINTER_BYTES);
     if (TSDB_CODE_SUCCESS != code) {
-      taosHashCleanup(keywordHashTable);
+      taosHashCleanup(table);
       return code;
     }
   }
+  atomic_store_ptr(&keywordHashTable, table);
   return TSDB_CODE_SUCCESS;
 }
 
@@ -614,11 +654,12 @@ static int32_t tKeywordCode(const char* z, int n) {
     }
   }
 
-  if (keywordHashTable == NULL) {
+  void* table = atomic_load_ptr(&keywordHashTable);
+  if (table == NULL) {
     return TK_NK_ILLEGAL;
   }
 
-  SKeyword** pKey = (SKeyword**)taosHashGet(keywordHashTable, key, n);
+  SKeyword** pKey = (SKeyword**)taosHashGet(table, key, n);
   return (pKey != NULL) ? (*pKey)->type : TK_NK_ID;
 }
 
@@ -628,6 +669,9 @@ static int32_t tKeywordCode(const char* z, int n) {
  */
 uint32_t tGetToken(const char* z, uint32_t* tokenId, char* dupQuoteChar) {
   uint32_t i;
+  if ((z[0] == 'b' || z[0] == 'B' || z[0] == 'x' || z[0] == 'X') && z[1] == '\'') {
+    return getQuotedBinaryLiteral(z, tokenId);
+  }
   switch (*z) {
     case ' ':
     case '\t':
@@ -733,12 +777,15 @@ uint32_t tGetToken(const char* z, uint32_t* tokenId, char* dupQuoteChar) {
       }
     }
     case '!': {
-      if (z[1] != '=') {
-        *tokenId = TK_NK_ILLEGAL;
-        return 1;
-      } else {
+      // Match the two-character `!=` operator first so that it is never
+      // split into a unary `!` followed by `=`. A lone `!` is the symbolic
+      // form of logical NOT (TK_NK_BANG).
+      if (z[1] == '=') {
         *tokenId = TK_NK_BANG_NE;
         return 2;
+      } else {
+        *tokenId = TK_NK_BANG;
+        return 1;
       }
     }
     case '|': {
@@ -760,6 +807,10 @@ uint32_t tGetToken(const char* z, uint32_t* tokenId, char* dupQuoteChar) {
     }
     case '~': {
       *tokenId = TK_NK_BITNOT;
+      return 1;
+    }
+    case '^': {
+      *tokenId = TK_NK_BITXOR;
       return 1;
     }
     case '?': {
@@ -837,17 +888,17 @@ uint32_t tGetToken(const char* z, uint32_t* tokenId, char* dupQuoteChar) {
         for (i = 2; (z[i] == '0' || z[i] == '1'); ++i) {
         }
 
-        if (i == 2) {
+        if (i == 2 || (z[i] & 0x80) != 0 || isIdChar(z[i])) {
           break;
         }
 
         return i;
       } else if (next == 'x' || next == 'X') {  // hex number
         *tokenId = TK_NK_HEX;
-        for (i = 2; isxdigit(z[i]) != 0; ++i) {
+        for (i = 2; isHexDigitChar(z[i]); ++i) {
         }
 
-        if (i == 2) {
+        if (i == 2 || (z[i] & 0x80) != 0 || isIdChar(z[i])) {
           break;
         }
 
@@ -1029,7 +1080,17 @@ SToken tStrGetToken(const char* str, int32_t* i, bool isPrevOptr, bool* pIgnoreC
     // support parse the -/+number format
     if ((isPrevOptr) && (t0.type == TK_NK_MINUS || t0.type == TK_NK_PLUS)) {
       len = tGetToken(&str[*i + t0.n], &type, NULL);
-      if (type == TK_NK_INTEGER || type == TK_NK_FLOAT || type == TK_NK_BIN || type == TK_NK_HEX) {
+      if (type == TK_NK_SPACE) {
+        int32_t gap = len;
+        len = tGetToken(&str[*i + t0.n + gap], &type, NULL);
+        if (type == TK_NK_BIN || type == TK_NK_HEX || type == TK_NK_BIT_LITERAL || type == TK_NK_HEX_LITERAL) {
+          len += gap;
+        } else {
+          type = TK_NK_SPACE;
+        }
+      }
+      if (type == TK_NK_INTEGER || type == TK_NK_FLOAT || type == TK_NK_BIN || type == TK_NK_HEX ||
+          type == TK_NK_BIT_LITERAL || type == TK_NK_HEX_LITERAL) {
         t0.type = type;
         t0.n += len;
       }
@@ -1044,10 +1105,19 @@ SToken tStrGetToken(const char* str, int32_t* i, bool isPrevOptr, bool* pIgnoreC
 
 bool taosIsKeyWordToken(const char* z, int32_t len) { return (tKeywordCode((char*)z, len) != TK_NK_ID); }
 
-int32_t taosInitKeywordsTable() { return doInitKeywordsTable(); }
+bool isArchiveToken(const SToken* pToken) {
+  return NULL != pToken && TK_NK_ID == pToken->type && 7 == pToken->n && 0 == strncasecmp(pToken->z, "archive", 7);
+}
+
+int32_t taosInitKeywordsTable() {
+  taosWLockLatch(&keywordInitLock);
+  int32_t code = atomic_load_ptr(&keywordHashTable) ? TSDB_CODE_SUCCESS : doInitKeywordsTable();
+  taosWUnLockLatch(&keywordInitLock);
+  return code;
+}
 
 void taosCleanupKeywordsTable() {
-  void* m = keywordHashTable;
+  void* m = atomic_load_ptr(&keywordHashTable);
   if (m != NULL && atomic_val_compare_exchange_ptr(&keywordHashTable, m, 0) == m) {
     taosHashCleanup(m);
   }

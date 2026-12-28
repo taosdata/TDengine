@@ -177,6 +177,24 @@ _return:
   CTG_RET(code);
 }
 
+/*
+ * A table-meta response may carry the optional column-range frame after its own frame. The meta
+ * decoder validates that its frame length matches the buffer exactly, so hand it only the meta
+ * frame; the trailing frame is parsed by the caller that knows the requested column.
+ */
+static int32_t ctgTableMetaFrameLen(const char* msg, int32_t msgSize) {
+  if (NULL == msg || msgSize < (int32_t)sizeof(int32_t)) {
+    return msgSize;
+  }
+  int32_t frameLen = 0;
+  memcpy(&frameLen, msg, sizeof(frameLen));
+  if (frameLen < 0 || frameLen > INT32_MAX - (int32_t)sizeof(int32_t)) {
+    return msgSize;
+  }
+  int32_t total = frameLen + (int32_t)sizeof(int32_t);
+  return total <= msgSize ? total : msgSize;
+}
+
 int32_t ctgProcessRspMsg(void* out, int32_t reqType, char* msg, int32_t msgSize, int32_t rspCode, char* target) {
   int32_t code = 0;
 
@@ -313,7 +331,7 @@ int32_t ctgProcessRspMsg(void* out, int32_t reqType, char* msg, int32_t msgSize,
         CTG_ERR_RET(rspCode);
       }
 
-      code = queryProcessMsgRsp[TMSG_INDEX(reqType)](out, msg, msgSize);
+      code = queryProcessMsgRsp[TMSG_INDEX(reqType)](out, msg, ctgTableMetaFrameLen(msg, msgSize));
       if (code) {
         qError("tb:%s, process mnode stablemeta rsp failed, error:%s", target, tstrerror(code));
         CTG_ERR_RET(code);
@@ -334,7 +352,7 @@ int32_t ctgProcessRspMsg(void* out, int32_t reqType, char* msg, int32_t msgSize,
         CTG_ERR_RET(rspCode);
       }
 
-      code = queryProcessMsgRsp[TMSG_INDEX(reqType)](out, msg, msgSize);
+      code = queryProcessMsgRsp[TMSG_INDEX(reqType)](out, msg, ctgTableMetaFrameLen(msg, msgSize));
       if (code) {
         qError("tb:%s, process vnode tablemeta rsp failed, code:%s", target, tstrerror(code));
         CTG_ERR_RET(code);
@@ -598,14 +616,15 @@ _return:
   taosMemoryFree(pMsg->pData);
   taosMemoryFree(pMsg->pEpSet);
 
+  CTG_UNLOCK(CTG_READ, &gCtgMgmt.lock);
   if (pJob) {
-    int32_t code2 = taosReleaseRef(gCtgMgmt.jobPool, cbParam->refId);
-    if (code2) {
-      qError("release catalog job refId:%" PRId64 " failed, error:%s", cbParam->refId, tstrerror(code2));
-    }
+    const int32_t pool = pJob->refPool;
+    const int64_t refId = cbParam->refId;
+    if (atomic_exchange_8(&pJob->inlineCallback, 0)) (void)ctgCallUserCb(pJob);
+    int32_t releaseCode = taosReleaseRef(pool, refId);
+    if (releaseCode) qError("catalog job:%" PRId64 " failed to release reference: %s", refId, tstrerror(releaseCode));
   }
-
-  CTG_API_LEAVE(code);
+  CTG_API_LEAVE_NOLOCK(code);
 }
 
 int32_t ctgMakeMsgSendInfo(SCtgJob* pJob, SArray* pTaskId, int32_t batchId, SArray* pMsgIdx, int32_t msgType,
@@ -620,7 +639,6 @@ int32_t ctgMakeMsgSendInfo(SCtgJob* pJob, SArray* pTaskId, int32_t batchId, SArr
   SCtgTaskCallbackParam* param = taosMemoryCalloc(1, sizeof(SCtgTaskCallbackParam));
   if (NULL == param) {
     qError("calloc %d failed", (int32_t)sizeof(SCtgTaskCallbackParam));
-    taosMemoryFree(msgSendInfo);
     CTG_ERR_JRET(terrno);
   }
 
@@ -642,9 +660,76 @@ int32_t ctgMakeMsgSendInfo(SCtgJob* pJob, SArray* pTaskId, int32_t batchId, SArr
 _return:
 
   taosArrayDestroy(pTaskId);
+  taosArrayDestroy(pMsgIdx);
   destroySendMsgInfo(msgSendInfo);
 
   CTG_RET(code);
+}
+
+typedef struct {
+  SEpSet        eps;
+  SMsgSendInfo* info;
+} SCtgSyncBatch;
+
+static void ctgFreeSyncBatch(void* elem) { destroySendMsgInfo(((SCtgSyncBatch*)elem)->info); }
+
+static int32_t ctgRunSyncBatch(SCtgJob* job, SCtgSyncBatch* batch) {
+  const SMsgSendInfo* info = batch->info;
+  SRpcMsg req = {.msgType = info->msgType, .contLen = info->msgInfo.len};
+  req.pCont = rpcMallocCont(req.contLen);
+  if (!req.pCont) return terrno;
+  memcpy(req.pCont, info->msgInfo.pData, req.contLen);
+  SRpcMsg rsp = {0};
+  int32_t code = rpcSendRecvWithTimeout(job->conn.pTrans, &batch->eps, &req, &rsp, NULL, CATLOG_TIMEOUT);
+  if (!code) code = rsp.code;
+  if (!code) {
+    SDataBuf data = {.msgType = rsp.msgType, .pData = rsp.pCont, .len = rsp.contLen};
+    code = ctgHandleBatchRsp(job, info->param, &data, 0);
+  }
+  rpcFreeCont(rsp.pCont);
+  return code;
+}
+
+int32_t catalogGetVStbRefsSync(SCatalog* pCtg, SRequestConnInfo* pConn, const SCatalogReq* req, SArray** refs) {
+  CTG_API_ENTER();
+  if (!pCtg || !pConn || !req || !refs || !taosArrayGetSize(req->pVStbRefDbs)) {
+    CTG_API_LEAVE(TSDB_CODE_CTG_INVALID_INPUT);
+  }
+  *refs = NULL;
+  SCtgJob* job = NULL;
+  SArray* batches = taosArrayInit(4, sizeof(SCtgSyncBatch));
+  int32_t code = batches ? ctgInitJob(pCtg, pConn, &job, req, NULL, NULL) : terrno;
+  if (!code) {
+    // Reuse the CREATE reference traversal. Replies can enqueue additional hops.
+    job->syncBatches = batches;
+    code = ctgLaunchJob(job);
+    while (!code && taosArrayGetSize(batches)) {
+      SCtgSyncBatch batch = *(SCtgSyncBatch*)taosArrayPop(batches);
+      code = ctgRunSyncBatch(job, &batch);
+      ctgFreeSyncBatch(&batch);
+    }
+    if (!code) code = job->jobResCode;
+    size_t count = taosArrayGetSize(req->pVStbRefDbs);
+    if (!code && (job->taskDone != taosArrayGetSize(job->pTasks) ||
+                  taosArrayGetSize(job->jobRes.pVStbRefDbs) != count)) {
+      code = TSDB_CODE_CTG_INTERNAL_ERROR;
+    }
+    for (size_t i = 0; !code && i < count; ++i) {
+      code = ((SMetaRes*)taosArrayGet(job->jobRes.pVStbRefDbs, i))->code;
+    }
+    if (!code) {
+      *refs = job->jobRes.pVStbRefDbs;
+      job->jobRes.pVStbRefDbs = NULL;
+    }
+    int32_t pool = job->refPool;
+    int64_t id = job->refId;
+    int32_t removeCode = taosRemoveRef(pool, id);
+    if (removeCode) qError("catalog job:%" PRId64 " failed to remove reference: %s", id, tstrerror(removeCode));
+    int32_t releaseCode = taosReleaseRef(pool, id);
+    if (releaseCode) qError("catalog job:%" PRId64 " failed to release reference: %s", id, tstrerror(releaseCode));
+  }
+  taosArrayDestroyEx(batches, ctgFreeSyncBatch);
+  CTG_API_LEAVE(code);
 }
 
 int32_t ctgAsyncSendMsg(SCatalog* pCtg, SRequestConnInfo* pConn, SCtgJob* pJob, SArray* pTaskId, int32_t batchId,
@@ -663,6 +748,12 @@ int32_t ctgAsyncSendMsg(SCatalog* pCtg, SRequestConnInfo* pConn, SCtgJob* pJob, 
   pMsgSendInfo->msgType = msgType;
   *msg = NULL;
 
+  if (pJob->syncBatches) {
+    if (batchId < 0) CTG_ERR_JRET(TSDB_CODE_CTG_INTERNAL_ERROR);
+    SCtgSyncBatch batch = {.eps = pConn->mgmtEps, .info = pMsgSendInfo};
+    if (!taosArrayPush(pJob->syncBatches, &batch)) CTG_ERR_JRET(terrno);
+    return TSDB_CODE_SUCCESS;
+  }
   code = asyncSendMsgToServer(pConn->pTrans, &pConn->mgmtEps, NULL, pMsgSendInfo);
   pMsgSendInfo = NULL;
   if (code) {
@@ -724,9 +815,6 @@ int32_t ctgAddBatch(SCatalog* pCtg, int32_t vgId, SRequestConnInfo* pConn, SCtgT
     newBatch.pTaskIds = taosArrayInit(pJob->subTaskNum, sizeof(int32_t));
     newBatch.pMsgIdxs = taosArrayInit(pJob->subTaskNum, sizeof(int32_t));
     if (NULL == newBatch.pMsgs || NULL == newBatch.pTaskIds || NULL == newBatch.pMsgIdxs) {
-      taosArrayDestroy(newBatch.pMsgs);
-      taosArrayDestroy(newBatch.pTaskIds);
-      taosArrayDestroy(newBatch.pMsgIdxs);
       CTG_ERR_JRET(terrno);
     }
 
@@ -957,6 +1045,7 @@ int32_t ctgLaunchBatchs(SCatalog* pCtg, SCtgJob* pJob, SHashObj* pBatchs) {
     code = ctgAsyncSendMsg(pCtg, &pBatch->conn, pJob, pBatch->pTaskIds, pBatch->batchId, pBatch->pMsgIdxs,
                            pBatch->dbFName, *vgId, pBatch->msgType, &msg, msgSize);
     pBatch->pTaskIds = NULL;
+    pBatch->pMsgIdxs = NULL;
     CTG_ERR_JRET(code);
 
     p = taosHashIterate(pBatchs, p);
@@ -1602,6 +1691,24 @@ int32_t ctgGetTbMetaFromMnodeImpl(SCatalog* pCtg, SRequestConnInfo* pConn, const
   return TSDB_CODE_SUCCESS;
 }
 
+STableRangeReq* ctgFindTableRangeReq(const SCtgJob* pJob, const SName* pName) {
+  if (NULL == pJob || NULL == pJob->pTableRanges || NULL == pName) {
+    return NULL;
+  }
+  int32_t num = (int32_t)taosArrayGetSize(pJob->pTableRanges);
+  for (int32_t i = 0; i < num; ++i) {
+    STableRangeReq* pReq = taosArrayGet(pJob->pTableRanges, i);
+    if (NULL == pReq) {
+      continue;
+    }
+    if (pReq->name.acctId == pName->acctId && 0 == taosStrcasecmp(pReq->name.dbname, pName->dbname) &&
+        0 == taosStrcasecmp(pReq->name.tname, pName->tname)) {
+      return pReq;
+    }
+  }
+  return NULL;
+}
+
 int32_t ctgGetTbMetaFromMnode(SCatalog* pCtg, SRequestConnInfo* pConn, const SName* pTableName, STableMetaOutput* out,
                               SCtgTaskReq* tReq) {
   char dbFName[TSDB_DB_FNAME_LEN];
@@ -1663,6 +1770,42 @@ int32_t ctgGetTbMetaFromVnode(SCatalog* pCtg, SRequestConnInfo* pConn, const SNa
     if (code) {
       ctgError("tb:%s, build vnode tablemeta msg failed, code:%s", tbFName, tstrerror(code));
       CTG_ERR_RET(code);
+    }
+  }
+
+  /*
+   * The optional column-range sample travels in the same table-meta message: its own frame is
+   * appended after the meta request body. A fresh cached range skips the append.
+   */
+  if (pTask != NULL) {
+    STableRangeReq* pRangeReq = ctgFindTableRangeReq(pTask->pJob, pTableName);
+    if (NULL != pRangeReq) {
+      SCatalogColumnRange cached = {0};
+      bool needSample = catalogGetCachedColumnRange(pCtg, pTableName, pRangeReq->colName, &cached) !=
+                            TSDB_CODE_SUCCESS ||
+                        cached.expired;
+      if (needSample && !pRangeReq->sampleRequested) {
+        pRangeReq->sampleRequested = true;
+        STableColumnRangeReq rangeReq = {.version = TABLE_COLUMN_RANGE_VERSION, .flags = pRangeReq->flags};
+        tstrncpy(rangeReq.colName, pRangeReq->colName, sizeof(rangeReq.colName));
+        int32_t rangeLen = tSerializeSTableColumnRangeReq(NULL, 0, &rangeReq);
+        if (rangeLen <= 0) {
+          CTG_ERR_RET(rangeLen < 0 ? rangeLen : TSDB_CODE_CTG_INTERNAL_ERROR);
+        }
+        void* pNew = (*mallocFp)(msgLen + rangeLen);
+        if (NULL == pNew) {
+          CTG_ERR_RET(terrno);
+        }
+        memcpy(pNew, msg, msgLen);
+        int32_t n = tSerializeSTableColumnRangeReq((char*)pNew + msgLen, rangeLen, &rangeReq);
+        if (n < 0) {
+          (*freeFp)(pNew);
+          CTG_ERR_RET(n);
+        }
+        (*freeFp)(msg);
+        msg = pNew;
+        msgLen += n;
+      }
     }
   }
 

@@ -15,13 +15,19 @@
 
 # -*- coding: utf-8 -*-
 
+from contextlib import closing
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+import pytest
+import taos
 import sys
 import random
 import re
 import time
 
 from new_test_framework.utils import tdLog, tdSql, tdDnodes
-import random
+from new_test_framework.utils.sql import TDSql
 
 DBNAME = "db"
 
@@ -867,6 +873,795 @@ class TestFunSample:
         tdSql.query("select sample(c1,2) from db.stb1 partition by c1 ")
         tdSql.query("select c1 ,ind, sample(c1,2) from sample_db.st partition by c1 ")
 
+    def do_basic_sample(self):
+        self.sample_test_run()
+        self.sample_big_data()
+        print("Basic SAMPLE ......................... [ passed ]")
+
+    def do_sample_algorithms(self):
+        tdSql.prepare("test_sample_algorithms", vgroups=2)
+        tdSql.execute("CREATE STABLE meters "
+                      "(ts TIMESTAMP, v INT, quality INT, phase INT, seq INT) "
+                      "TAGS (site INT)")
+        tdSql.execute("CREATE TABLE tt USING meters TAGS (1)")
+        base = 1704067200000
+        data = [(0, 10, 1), (1, 30, 1), (2, 5, 1), (3, 30, 1),
+                (4, 7, 0), (5, 5, 0), (6, 20, 1), (60, 6, None),
+                (61, None, 0), (62, 8, 1), (120, None, 1), (121, None, None)]
+        for offset, value, quality in reversed(data):
+            tdSql.execute(
+                f"INSERT INTO tt VALUES ({base + offset * 1000}, "
+                f"{'NULL' if value is None else value}, "
+                f"{'NULL' if quality is None else quality}, "
+                f"{offset // 60}, {offset})"
+            )
+
+        select = ("SELECT CAST(_wstart AS BIGINT), seq, "
+                  "SAMPLE_M4(v, 'm4', quality = 0), quality = 0 FROM tt ")
+        expected = [(base, 0, 10, False), (base, 1, 30, False),
+                    (base, 2, 5, False), (base, 4, 7, True),
+                    (base, 6, 20, False), (base + 60000, 60, 6, None),
+                    (base + 60000, 61, None, True),
+                    (base + 60000, 62, 8, False)]
+        for window in ["INTERVAL(1m)", "SESSION(ts, 10s)",
+                       "STATE_WINDOW(phase)",
+                       "EXTERNAL_WINDOW((SELECT FIRST(ts), LAST(ts) FROM tt "
+                       "INTERVAL(1m)) w)",
+                       "EVENT_WINDOW START WITH seq IN (0, 60) "
+                       "END WITH seq IN (6, 62)"]:
+            tdSql.queryAndCheckResult([select + window + " ORDER BY ts"],
+                                      [expected])
+        tdSql.queryAndCheckResult(
+            [select + "WHERE phase = 0 COUNT_WINDOW(7) ORDER BY ts DESC"],
+            [expected[:5][::-1]]
+        )
+
+        tdSql.query("SELECT seq, SAMPLE_M4(v, 'last') FROM tt "
+                    "WHERE seq IN (60, 61, 120, 121) INTERVAL(1m) ORDER BY ts")
+        assert tdSql.queryResult == [(60, 6)]
+        tdSql.query("SELECT seq, SAMPLE_M4(v, 'm4'), "
+                    "SAMPLE_M4(quality, 'last', seq = 121) FROM tt "
+                    "WHERE seq >= 120 ORDER BY ts")
+        assert tdSql.queryResult == [(120, None, 1), (121, None, None)]
+        for expr in ("SAMPLE_M4(v)", "SAMPLE_M4(v, 'm4')",
+                     "SAMPLE_M4(v, 'first,last,min,max')",
+                     "SAMPLE_M4(v, 'm4', seq IN (3, 6))"):
+            tdSql.query(f"SELECT seq, {expr} FROM tt WHERE phase = 0 "
+                        "ORDER BY ts")
+            assert tdSql.queryResult == [(i, data[i][1]) for i in (0, 1, 2, 6)]
+
+        # The last non-NULL row already satisfies the retention condition.
+        for selector, expected in (("m4", [(60, 6), (62, 8)]),
+                                   ("last", [(62, 8)])):
+            tdSql.query(f"SELECT seq, SAMPLE_M4(v, '{selector}', "
+                        "seq IN (61, 62)) FROM tt WHERE phase = 1 "
+                        "ORDER BY ts")
+            assert tdSql.queryResult == expected
+
+        for selectors, offsets in [
+            ("first", [0]), ("last", [6]), ("min", [2]), ("max", [1]),
+            (" Min , MAX ", [1, 2]), ("mAx,miN, max", [1, 2]),
+            (" LAST , First, MAX, min ", [0, 1, 2, 6]),
+            ("m4, M4", [0, 1, 2, 6]),
+        ]:
+            tdSql.query(f"SELECT seq, SAMPLE_M4(v, '{selectors}') FROM tt "
+                        "WHERE phase = 0 ORDER BY ts")
+            assert tdSql.queryResult == [(i, data[i][1]) for i in offsets]
+        tdSql.query("SELECT seq, SAMPLE_M4(v, 'Min', seq = 3), "
+                    "SAMPLE_M4(quality, ' FIRST , last', seq = 5), "
+                    "SAMPLE_M4(seq, 'MAX') FROM tt WHERE phase = 0 ORDER BY ts")
+        assert tdSql.queryResult == [(i, data[i][1], data[i][2], i)
+                                     for i in (0, 2, 3, 5, 6)]
+        for invalid in ("", " ", ",min", "max,", "min, ,max", "avg",
+                        "min，max", "reservoir,first", "max,reservoir",
+                        "m4,reservoir", "reservoir,m4", "M4 , first",
+                        "last,m4", "m4,min", "max, M4",
+                        "first,last,min,max,m4",
+                        "last_raw", "last_row", "last, LAST_ROW"):
+            tdSql.error(f"SELECT SAMPLE_M4(v, '{invalid}') FROM tt")
+        tdSql.error("SELECT SAMPLE_M4(v, quality) FROM tt")
+        tdSql.queryAndCheckResult(
+            ["SELECT seq, SAMPLE_M4(v, 'first', quality = 0) "
+             "FROM tt INTERVAL(1m) ORDER BY ts",
+             "SELECT seq, SAMPLE_M4(v, 'M4', v = 5) FROM tt "
+             "WHERE phase = 0 ORDER BY ts",
+             "SELECT seq, SAMPLE_M4(v, 'm4', v IS NULL AND quality = 0) "
+             "FROM tt WHERE v IS NULL ORDER BY ts"],
+            [[(0, 10), (4, 7), (60, 6), (61, None)],
+             [(0, 10), (1, 30), (2, 5), (6, 20)], [(61, None)]]
+        )
+        tdSql.query("SELECT seq, SAMPLE(v, 2) FROM tt")
+        assert len({row[0] for row in tdSql.queryResult}) == 2
+        assert all(row[1] is not None for row in tdSql.queryResult)
+        for suffix in ["WHERE phase = 2", "WHERE phase = 2 INTERVAL(1m)",
+                       "WHERE phase = 8"]:
+            tdSql.query(f"SELECT ts, SAMPLE_M4(v, 'm4') FROM tt {suffix}")
+            tdSql.checkRows(0)
+
+        tdSql.execute("CREATE TABLE tt2 USING meters TAGS (2)")
+        tdSql.execute(f"INSERT INTO tt2 VALUES ({base}, -10, 0, 0, 200)")
+        tdSql.queryAndCheckResult(
+            ["SELECT site, seq, SAMPLE_M4(v, 'first', quality = 0) "
+             "FROM meters PARTITION BY site ORDER BY site, ts"],
+            [[(1, 0, 10), (1, 4, 7), (2, 200, -10)]]
+        )
+        tdSql.execute(f"INSERT INTO tt2 VALUES ({base + 1000}, -20, 1, 0, 201)")
+        tdSql.query("SELECT seq, SAMPLE_M4(v, 'm4'), site FROM meters")
+        # Both extrema share a timestamp but come from different input rows.
+        rows = tdSql.queryResult
+        assert (1, 30, 1) in rows and (201, -20, 2) in rows
+        assert (62, 8, 1) in rows and len(rows) == 4
+        tdSql.query("SELECT CAST(_wstart AS BIGINT), seq, "
+                    "SAMPLE_M4(v, 'first', quality = 0) "
+                    "FROM tt INTERVAL(2m) SLIDING(1m) ORDER BY _wstart, ts")
+        assert tdSql.queryResult == [
+            (base - 60000, 0, 10), (base - 60000, 4, 7),
+            (base, 0, 10), (base, 4, 7),
+            (base + 60000, 60, 6), (base + 60000, 61, None),
+        ]
+        tdSql.queryAndCheckResult(
+            ["SELECT seq, SAMPLE_M4(v, 'first', "
+             "CASE WHEN quality = 0 THEN TRUE ELSE FALSE END) "
+             "FROM tt ORDER BY ts"],
+            [[(0, 10), (4, 7)]]
+        )
+        tdSql.error("SELECT SAMPLE_M4(v, 'm4'), SAMPLE(phase, 1) FROM tt")
+        wide = ("SELECT seq, SAMPLE_M4(v, 'm4', quality = 0), "
+                "SAMPLE_M4(quality, 'M4', seq IN (3, 120)), quality = 0 "
+                "FROM tt INTERVAL(1m) ORDER BY ts")
+        source = {i: (i, v, q, None if q is None else q == 0)
+                  for i, v, q in data}
+        required = {0, 1, 2, 3, 4, 6, 60, 61, 62, 120}
+        tdSql.query(wide)
+        assert tdSql.queryResult == [source[i] for i in sorted(required)]
+        tdSql.query("SELECT seq, SAMPLE_M4(v, 'm4'), "
+                    "SAMPLE_M4(quality, 'm4'), SAMPLE_M4(phase, 'm4') "
+                    "FROM tt WHERE phase = 0 ORDER BY ts")
+        assert tdSql.queryResult == [(i, v, q, 0) for i, v, q in data
+                                     if i in (0, 1, 2, 4, 6)]
+        tdSql.query("SELECT seq, SAMPLE_M4(v, 'm4') AS a, "
+                    "SAMPLE_M4(quality, 'm4') AS b FROM meters "
+                    "WHERE seq IN (1, 201) ORDER BY a")
+        assert tdSql.queryResult == [(201, -20, 1), (1, 30, 1)]
+        for order, expected in (
+                ("b", [(1, 30, -30), (2, 5, -5)]),
+                ("b DESC", [(2, 5, -5), (1, 30, -30)])):
+            tdSql.query("SELECT seq, SAMPLE_M4(v, 'first') AS a, "
+                        "SAMPLE_M4(-v, 'last') AS b FROM tt "
+                        f"WHERE seq IN (1, 2) ORDER BY {order}")
+            assert tdSql.queryResult == expected
+        tdSql.execute("CREATE TABLE dense (ts TIMESTAMP, v INT)")
+        for start in (0, 300):
+            batch = " ".join(f"({base + i}, {i})"
+                             for i in range(start, start + 300))
+            tdSql.execute(f"INSERT INTO dense VALUES {batch}")
+        tdSql.query("SELECT CAST(ts AS BIGINT), SAMPLE_M4(v, 'm4'), "
+                    "SAMPLE_M4(-v, 'M4', v = 10) FROM dense ORDER BY ts")
+        rows = tdSql.queryResult
+        assert [v for _, v, _ in rows] == [0, 10, 599]
+        assert all(ts == base + v and other == -v for ts, v, other in rows)
+        tdSql.query("SELECT seq, SAMPLE_M4(v, 'm4', seq = 121), "
+                    "SAMPLE_M4(CAST(quality AS VARCHAR(10)), 'm4') "
+                    "FROM tt ORDER BY ts")
+        assert tdSql.queryResult == [
+            (i, v, str(q) if q is not None else None) for i, v, q in data
+            if i in (0, 1, 2, 4, 62, 120, 121)
+        ]
+        tdSql.query("SELECT CAST(_wstart AS BIGINT), SAMPLE_M4(v, 'm4') "
+                    "FROM dense COUNT_WINDOW(10, 1)")
+        full = {(base + start, i) for start in range(591)
+                for i in (start, start + 9)}
+        actual = [r for r in tdSql.queryResult if r[0] <= base + 590]
+        assert set(actual) == full and len(actual) == len(full)
+        for args in ("0", "'reservoir'", "'m4+1'", "NULL", "'m4', quality",
+                     "'m4', AVG(v)", "'m4', TRUE, 1"):
+            tdSql.error(f"SELECT SAMPLE_M4(v, {args}) FROM tt")
+        for args in ("v", "v, 0", "v, 1001", "v, 'm4'", "v, 1, 'm4'",
+                     "v, 1, 'reservoir'", "v, 1, 'm4', TRUE"):
+            tdSql.error(f"SELECT SAMPLE({args}) FROM tt")
+        tdSql.error("SELECT SAMPLE_M4() FROM tt")
+
+        tdSql.execute("CREATE TABLE sample_m4 (ts TIMESTAMP, sample_m4 INT)")
+        tdSql.execute(f"INSERT INTO sample_m4 VALUES ({base}, 3) "
+                      f"({base + 1}, 9)")
+        tdSql.query("SELECT SaMpLe_M4 /* predicate */ (sample_m4, 'first', "
+                    "sample_m4 = 9) FROM sample_m4 ORDER BY ts")
+        assert tdSql.queryResult == [(3,), (9,)]
+        for args in ("v > 0, 'first'", "v, v > 0", "v, 'm4', v > 0, 1",
+                     "v, 'm4', TRUE, v > 0"):
+            tdSql.error(f"SELECT SAMPLE_M4({args}) FROM tt",
+                        expectedErrno=0x80002600)
+
+        for other in ("SAMPLE(v, 1)", "TOP(v, 1)", "BOTTOM(v, 1)",
+                      "TAIL(v, 1)"):
+            tdSql.error(f"SELECT SAMPLE_M4(v), {other} FROM tt")
+            tdSql.error(f"SELECT {other}, SAMPLE_M4(v) FROM tt")
+        tdSql.query("SELECT seq, SAMPLE_M4(v), "
+                    "SAMPLE_M4(quality, 'last', seq = 3) "
+                    "FROM tt WHERE phase = 0 ORDER BY ts")
+        assert tdSql.queryResult == [
+            (i, data[i][1], data[i][2]) for i in (0, 1, 2, 3, 6)
+        ]
+
+        for pred, expected in [
+            ("keep_row", [(6, 20, 2)]),
+            ("keep_row = TRUE AND seq < 6", [(0, 10, 2), (6, 20, 2)]),
+        ]:
+            source = (" FROM (SELECT ts, v, seq, 1 + 1 AS c, "
+                      "CAST(1 AS BOOL) AS keep_row FROM tt WHERE phase = 0) q")
+            tdSql.query("SELECT seq, SAMPLE_M4(v, 'last'), "
+                        f"SAMPLE_M4(c, 'last', {pred})" + source)
+            assert sorted(tdSql.queryResult) == expected
+
+        tdSql.error("SELECT SAMPLE_M4(SLEEP(0)) FROM tt",
+                    expectedErrno=0x8000264F)
+        for window in ("", " INTERVAL(1m)"):
+            for expr in ("SAMPLE(SYSDATE(), 2)", "SAMPLE_M4(SYSDATE())"):
+                tdSql.query(f"SELECT {expr} FROM tt" + window)
+                assert tdSql.queryResult
+                assert all(row[0] is not None for row in tdSql.queryResult)
+            tdSql.query("SELECT SAMPLE_M4(v, 'first', SYSDATE() > ts), "
+                        "SAMPLE_M4(SYSDATE(), 'last') FROM tt" + window)
+            assert tdSql.queryResult
+            assert all(row[1] is not None for row in tdSql.queryResult)
+
+        # Plain AGG with constant secondary SAMPLE expressions (must materialize
+        # _select_value).
+        tdSql.query("SELECT seq, SAMPLE_M4(v, 'm4'), SAMPLE_M4(10, 'm4'), "
+                    "SAMPLE_M4('tag', 'm4'), SAMPLE_M4(NULL, 'm4') "
+                    "FROM tt WHERE phase = 0 ORDER BY ts")
+        assert tdSql.queryResult == [
+            (i, data[i][1], 10, "tag", None) for i in (0, 1, 2, 6)
+        ]
+
+        for k in (1, 2, 1000):
+            sample = f"SAMPLE(v, {k})"
+            tdSql.query(f"SELECT {sample} FROM tt WHERE phase = 2")
+            assert tdSql.queryResult == [(None,)]
+            tdSql.query(f"SELECT {sample} FROM tt WHERE phase = 99")
+            tdSql.checkRows(0)
+        tdSql.query("SELECT seq, SAMPLE_M4(v, 'first', quality = 1) "
+                    "FROM tt WHERE phase = 2")
+        assert tdSql.queryResult == [(120, None)]
+
+        for seqs, expected in (("120,121", [None, None]),
+                               ("60,61", [6, None])):
+            tdSql.query(f"SELECT SAMPLE(v, 2), "
+                        f"SAMPLE(CAST(v AS VARCHAR(16)), 2), "
+                        f"SAMPLE(seq, 2) FROM tt "
+                        f"WHERE seq IN ({seqs})")
+            assert [row[0] for row in tdSql.queryResult] == expected
+            assert [row[1] for row in tdSql.queryResult] == [
+                None if v is None else str(v) for v in expected
+            ]
+            assert {row[2] for row in tdSql.queryResult} == {
+                int(seq) for seq in seqs.split(",")
+            }
+
+        for clause, key, null_group in (
+                ("GROUP BY phase", "phase", 2),
+                ("PARTITION BY phase", "phase", 2),
+                ("INTERVAL(1m)", "CAST(_wstart AS BIGINT)", base + 120000)):
+            for expr, expected in (("SAMPLE(v, 2)", [(null_group, None)]),
+                                   ("SAMPLE_M4(v)", [])):
+                tdSql.query(f"SELECT {key}, {expr} FROM tt "
+                            f"WHERE phase >= 1 {clause}")
+                rows = tdSql.queryResult
+                assert [row for row in rows if row[0] == null_group] == expected
+                assert sorted(row[1] for row in rows
+                              if row[0] != null_group) == [6, 8]
+            tdSql.query(f"SELECT {key}, SAMPLE(v, 2), SAMPLE(seq, 2) FROM tt "
+                        f"WHERE phase >= 1 {clause}")
+            assert sorted(row[1:] for row in tdSql.queryResult
+                          if row[0] == null_group) == [(None, 120), (None, 121)]
+
+        # GEOMETRY and JSON support first and last, but not extrema.
+        # VARBINARY supports m4.
+        tdSql.execute("CREATE STABLE typed_st "
+                      "(ts TIMESTAMP, g GEOMETRY(100), vb VARBINARY(16), "
+                      "b BLOB) "
+                      "TAGS (j JSON)")
+        tdSql.execute("CREATE TABLE typed_t1 USING typed_st "
+                      "TAGS ('{\"k\":\"a\"}')")
+        tdSql.execute("CREATE TABLE typed_t2 USING typed_st "
+                      "TAGS ('{\"k\":\"b\"}')")
+        tdSql.execute(f"INSERT INTO typed_t1 VALUES ({base}, "
+                      "'POINT(1 2)', '\\x02', '\\x01')")
+        tdSql.execute(f"INSERT INTO typed_t1 VALUES ({base + 1000}, "
+                      "'POINT(3 4)', '\\x01', '\\x02')")
+        tdSql.execute(f"INSERT INTO typed_t2 VALUES ({base + 2000}, "
+                      "'POINT(5 6)', '\\x03', '\\x03')")
+        for col, sel in [("b", "first"), ("b", "m4"),
+                         ("g", "min"), ("g", "max"), ("g", "m4"),
+                         ("j", "min"), ("j", "max"), ("j", "m4")]:
+            tdSql.error(f"SELECT SAMPLE_M4({col}, '{sel}') FROM typed_st")
+        tdSql.error("SELECT SAMPLE(b, 1) FROM typed_st")
+        tdSql.query("SELECT CAST(ts AS BIGINT), SAMPLE_M4(g, 'first,last') "
+                    "FROM typed_st ORDER BY ts")
+        assert [row[0] for row in tdSql.queryResult] == [base, base + 2000]
+        tdSql.query("SELECT CAST(ts AS BIGINT), SAMPLE_M4(j, 'first,last') "
+                    "FROM typed_st ORDER BY ts")
+        assert [row[0] for row in tdSql.queryResult] == [base, base + 2000]
+        tdSql.query("SELECT CAST(ts AS BIGINT), SAMPLE_M4(vb, 'm4') "
+                    "FROM typed_st ORDER BY ts")
+        assert [row[0] for row in tdSql.queryResult] == [
+            base, base + 1000, base + 2000
+        ]
+
+        # GROUP BY with selectors and preserve_when (phase=2 is all-NULL and
+        # emits 0 rows).
+        tdSql.query("SELECT phase, seq, SAMPLE_M4(v, 'm4', quality = 0) "
+                    "FROM tt GROUP BY phase ORDER BY phase, ts")
+        assert tdSql.queryResult == [
+            (i // 60, i, v) for i, v, _ in data
+            if i in (0, 1, 2, 4, 6, 60, 61, 62)
+        ]
+
+        # Subquery retaining vs dropping primary timestamp.
+        tdSql.query("SELECT seq, SAMPLE_M4(v, 'm4') "
+                    "FROM (SELECT ts, seq, v FROM tt WHERE phase = 0) "
+                    "ORDER BY ts")
+        assert tdSql.queryResult == [(i, data[i][1]) for i in (0, 1, 2, 6)]
+        tdSql.error("SELECT SAMPLE_M4(v, 'm4') FROM (SELECT v FROM tt)")
+        tdSql.error("SELECT SAMPLE_M4(v, 'first', quality = 0) "
+                    "FROM (SELECT v, quality FROM tt)")
+
+        # Cross-block extrema update (>4096 rows) carrying variable-length
+        # subsidiary column.
+        tdSql.execute("CREATE TABLE multiblock (ts TIMESTAMP, v INT, "
+                      "label VARCHAR(32))")
+        source_rows = {}
+        for start in range(0, 5000, 500):
+            vals = []
+            for i in range(start, start + 500):
+                if i == 4500:
+                    v_i, lbl = -1000, "block2_min"
+                elif i == 4600:
+                    v_i, lbl = 99999, "block2_max"
+                elif i == 4999:
+                    v_i, lbl = 50, "block2_last"
+                else:
+                    v_i, lbl = i % 100, f"r{i}"
+                source_rows[base + i] = (v_i, lbl)
+                vals.append(f"({base + i}, {v_i}, '{lbl}')")
+            tdSql.execute("INSERT INTO multiblock VALUES " + " ".join(vals))
+        tdSql.query("SELECT CAST(ts AS BIGINT), SAMPLE_M4(v, 'm4'), label "
+                    "FROM multiblock ORDER BY ts")
+        assert tdSql.queryResult == [
+            (base, 0, "r0"),
+            (base + 4500, -1000, "block2_min"),
+            (base + 4600, 99999, "block2_max"),
+            (base + 4999, 50, "block2_last"),
+        ]
+
+        for label, expected in [
+            ("block2_min", [0, 4500, 4600, 4999]),
+            ("r99", [0, 1, 4500, 4600, 4999]),
+        ]:
+            tdSql.query("SELECT CAST(ts AS BIGINT), "
+                        f"SAMPLE_M4(v, 'm4', label IN ('r1', '{label}')), "
+                        "label FROM multiblock ORDER BY ts")
+            assert tdSql.queryResult == [
+                (base + i, *source_rows[base + i]) for i in expected
+            ]
+
+        tdSql.query("SELECT CAST(ts AS BIGINT), SAMPLE_M4(v, 'first'), label "
+                    "FROM multiblock GROUP BY v % 2")
+        rows = tdSql.queryResult
+        assert sorted(rows) == [(base, 0, "r0"), (base + 1, 1, "r1")]
+        assert all(source_rows[ts] == (v, label) for ts, v, label in rows)
+
+        print("SAMPLE_M4 selectors .............. [ passed ]")
+
+    def do_sample_extrema_and_timeline(self):
+        db = "test_sample_extrema_and_timeline"
+        tdSql.prepare(db, vgroups=2)
+        base = 1704067200000
+        tdSql.execute("CREATE TABLE floats "
+                      "(ts TIMESTAMP, seq INT, f FLOAT, d DOUBLE)")
+        tdSql.execute(f"INSERT INTO floats VALUES ({base}, 0, 0, 0) "
+                      f"({base + 1}, 1, -1e-9, -1e-17) "
+                      f"({base + 2}, 2, 1e-9, 1e-17) "
+                      f"({base + 3}, 3, 0, 0)")
+        for col in ("f", "d"):
+            for selector, expected in (("min", [1]), ("max", [2]),
+                                       ("m4", [0, 1, 2, 3])):
+                tdSql.query(f"SELECT seq, SAMPLE_M4({col}, '{selector}') "
+                            "FROM floats ORDER BY ts")
+                assert [row[0] for row in tdSql.queryResult] == expected
+
+        tdSql.execute("CREATE TABLE keyed "
+                      "(ts TIMESTAMP, id INT PRIMARY KEY, v INT)")
+        tdSql.execute(f"INSERT INTO keyed VALUES ({base}, 1, 20) "
+                      f"({base}, 2, 20) ({base + 1}, 1, 30) "
+                      f"({base + 1}, 2, 30)")
+        for source in ("keyed", "(SELECT ts, id, v FROM keyed "
+                                "ORDER BY ts DESC, id DESC)"):
+            for selector, expected in (("first", (1, 20)),
+                                       ("min", (1, 20)),
+                                       ("max", (1, 30)),
+                                       ("last", (2, 30))):
+                tdSql.query(f"SELECT id, SAMPLE_M4(v, '{selector}') "
+                            f"FROM {source}")
+                assert tdSql.queryResult == [expected]
+            tdSql.query("SELECT id, SAMPLE_M4(v, 'first', v = 20) "
+                        f"FROM {source}")
+            assert tdSql.queryResult == [(1, 20)]
+            tdSql.query("SELECT id, SAMPLE_M4(v, 'last'), "
+                        "SAMPLE_M4(id, 'first', v = 20) "
+                        f"FROM {source} ORDER BY ts")
+            assert tdSql.queryResult == [(1, 20, 1), (2, 30, 2)]
+
+        tdSql.query("SELECT id, SAMPLE_M4(v, 'last') FROM keyed "
+                    "INTERVAL(1m)")
+        assert tdSql.queryResult == [(2, 30)]
+
+        bucket = ("FROM (SELECT TIMETRUNCATE(ts, 1m) AS bucket, id, v "
+                  "FROM keyed WHERE (v = 20 AND id = 2) OR "
+                  "(v = 30 AND id = 1)) q")
+        for selector, expected in (("first", (1, 30)), ("last", (2, 20))):
+            tdSql.query(f"SELECT id, SAMPLE_M4(v, '{selector}') {bucket}")
+            assert tdSql.queryResult == [expected]
+
+        tdSql.execute("CREATE STABLE keyed_st "
+                      "(ts TIMESTAMP, id VARCHAR(16) PRIMARY KEY, v INT) "
+                      "TAGS (site INT)")
+        for site in range(16):
+            tdSql.execute(f"CREATE TABLE keyed_{site} USING keyed_st "
+                          f"TAGS ({site})")
+        tdSql.query("SELECT table_name, vgroup_id "
+                    "FROM information_schema.ins_tables "
+                    f"WHERE db_name = '{db}' AND stable_name = 'keyed_st' "
+                    "ORDER BY table_name")
+        tables_by_vgroup = {}
+        for name, vgroup in tdSql.queryResult:
+            tables_by_vgroup.setdefault(vgroup, name)
+        assert len(tables_by_vgroup) == 2
+        left, right = tables_by_vgroup.values()
+        tdSql.execute(f"INSERT INTO {left} VALUES ({base}, 'z', 10) "
+                      f"({base + 1}, 'b', 30) "
+                      f"{right} VALUES ({base}, 'aa', 10) "
+                      f"({base + 1}, 'a', 30) ({base + 1}, 'bb', NULL)")
+        for selector, expected in (("first", ("aa", 10)),
+                                   ("min", ("aa", 10)),
+                                   ("last", ("b", 30))):
+            tdSql.query(f"SELECT id, SAMPLE_M4(v, '{selector}') FROM keyed_st")
+            assert tdSql.queryResult == [expected]
+        tdSql.query("SELECT id, SAMPLE_M4(v, 'first', v = 10) "
+                    "FROM keyed_st")
+        assert tdSql.queryResult == [("aa", 10)]
+
+        tdSql.execute("CREATE TABLE timeline "
+                      "(ts TIMESTAMP, ordinary TIMESTAMP, v INT)")
+        tdSql.execute("INSERT INTO timeline "
+                      f"VALUES ({base}, {base + 1000}, 10) "
+                      f"({base + 1000}, {base}, 20)")
+        samplers = (("SAMPLE_M4(v, 'first')", 10),
+                    ("SAMPLE_M4(v, 'last')", 20),
+                    ("SAMPLE_M4(v, 'first', v > 0)", 10))
+        sources = [
+            "SELECT ordinary, ts AS primary_ts, v FROM timeline "
+            "ORDER BY ordinary",
+            "SELECT CAST(ts AS TIMESTAMP) AS event_time, v FROM timeline",
+            "SELECT CAST(primary_ts AS TIMESTAMP) AS event_time, v FROM "
+            "(SELECT CAST(ts AS TIMESTAMP) AS primary_ts, v FROM timeline)",
+            "SELECT _wstart AS window_ts, SUM(v) AS v FROM timeline "
+            "INTERVAL(1s)",
+            "SELECT TIMETRUNCATE(ts, 1m) AS bucket, ts AS event_time, v "
+            "FROM timeline WHERE v = 10 UNION ALL "
+            "SELECT TIMETRUNCATE(ts, 1m), CAST(ts AS TIMESTAMP), v "
+            "FROM timeline WHERE v = 20",
+        ]
+        for timestamp in ("ts", "CAST(ts AS TIMESTAMP)"):
+            for projection in (f"TIMETRUNCATE(ts, 1m) AS bucket, {timestamp}",
+                               f"{timestamp}, TIMETRUNCATE(ts, 1m) AS bucket"):
+                sources.append(f"SELECT {projection}, v FROM timeline")
+            sources.append("SELECT bucket, event_time, v FROM "
+                           f"(SELECT TIMETRUNCATE(ts, 1m) AS bucket, "
+                           f"{timestamp} AS event_time, v FROM timeline)")
+        for source in sources:
+            for sampler, expected in samplers:
+                tdSql.query(f"SELECT {sampler} FROM ({source}) src")
+                assert tdSql.queryResult == [(expected,)]
+        for time_expr in ("ordinary", "CAST(ordinary AS TIMESTAMP)",
+                          "CAST(v AS TIMESTAMP)",
+                          "CAST(CAST(ts AS BIGINT) AS TIMESTAMP)"):
+            for sampler, _ in samplers:
+                tdSql.error(f"SELECT {sampler} FROM "
+                            f"(SELECT {time_expr} AS event_time, v "
+                            "FROM timeline) src", expectedErrno=0x80002674)
+
+        tdSql.execute("CREATE TABLE timeline_peer (ts TIMESTAMP, v INT)")
+        tdSql.execute(f"INSERT INTO timeline_peer VALUES ({base}, 100) "
+                      f"({base + 1000}, 200)")
+        join_source = "FROM timeline a JOIN timeline_peer b ON a.ts = b.ts"
+        cases = (
+            ("SAMPLE_M4(a.v, 'first', b.v = 200)", [(10,), (20,)]),
+            ("SAMPLE_M4(a.v + b.v, 'first')", [(110,)]),
+            ("SAMPLE_M4(a.v, 'first'), SAMPLE_M4(b.v, 'last')",
+             [(10, 100), (20, 200)]),
+        )
+        for projection, expected in cases:
+            tdSql.query(f"SELECT {projection} {join_source} ORDER BY a.ts")
+            assert tdSql.queryResult == expected
+        query = ("SELECT a.v, SAMPLE_M4(b.v, 'last', a.v = 10) "
+                 "FROM timeline a JOIN timeline_peer b ON a.ordinary = b.ts")
+        by_left_ts = [(10, 200), (20, 100)]
+        tdSql.query(query)
+        assert sorted(tdSql.queryResult) == by_left_ts
+        for order, expected in (("a.ts", by_left_ts),
+                                ("a.ts DESC", by_left_ts[::-1]),
+                                ("b.ts", by_left_ts[::-1])):
+            tdSql.query(f"{query} ORDER BY {order}")
+            assert tdSql.queryResult == expected
+
+        sources = (
+            ("timeline a JOIN timeline_peer b", 200),
+            ("timeline_peer b JOIN timeline a", 100),
+            ("(SELECT ordinary, v FROM timeline) a JOIN timeline_peer b", 100),
+            ("(SELECT ordinary, CAST(ts AS TIMESTAMP) AS event, v "
+             "FROM timeline) a JOIN timeline_peer b", 200),
+        )
+        for tables, expected in sources:
+            tdSql.query("SELECT SAMPLE_M4(b.v, 'first', a.v < 0) "
+                        f"FROM {tables} ON a.ordinary = b.ts")
+            assert tdSql.queryResult == [(expected,)]
+        tdSql.query("SELECT SAMPLE_M4(b.v, 'first', a.v < 0) FROM "
+                    "TEXT(event_ts TIMESTAMP, v INT) VALUES "
+                    "('2024-01-01 00:00:00', 1) a JOIN timeline_peer b "
+                    "ON a.v = b.v / 100")
+        assert tdSql.queryResult == [(100,)]
+        tdSql.query("SELECT a.v, SAMPLE_M4(b.id, 'first', b.v = 20) "
+                    "FROM timeline a JOIN keyed b ON a.ts = b.ts")
+        assert tdSql.queryResult in ([(10, 1)], [(10, 2)])
+        tdSql.error("SELECT SAMPLE_M4(a.v + b.v, 'first') FROM timeline a "
+                    "FULL JOIN timeline_peer b ON a.ts = b.ts",
+                    expectedErrno=0x80002674)
+        tdSql.query(f"SELECT SAMPLE_M4(a.v, 'first') {join_source}")
+        assert tdSql.queryResult == [(10,)]
+        tdSql.query(f"SELECT SAMPLE_M4(b.v, 'first', b.v = 200), "
+                    f"SAMPLE_M4(b.v, 'last') {join_source} ORDER BY b.ts")
+        assert tdSql.queryResult == [(100, 100), (200, 200)]
+
+        tdSql.query("SELECT SAMPLE(3, 1)")
+        assert tdSql.queryResult == [(3,)]
+        for sql in ("SELECT SAMPLE_M4(3, 'm4')",
+                    "SELECT SAMPLE_M4(CAST(NULL AS INT), 'm4')",
+                    "SELECT SAMPLE_M4(3, 'first', TRUE)"):
+            tdSql.error(sql, expectedErrno=0x80002674)
+
+        print("SAMPLE extrema and timeline .............. [ passed ]")
+
+    def do_sample_sources(self):
+        tdSql.query("SELECT SAMPLE_M4(b.v, 'first') FROM timeline a "
+                    "JOIN timeline_peer b ON a.ordinary = b.ts")
+        assert tdSql.queryResult == [(100,)]
+        for sampler in ("SAMPLE_M4(a.v, 'first', a.v IS NULL)",
+                        "SAMPLE_M4(3, 'first')"):
+            tdSql.error(f"SELECT {sampler} FROM timeline a FULL JOIN "
+                        "timeline_peer b ON a.ts = b.ts",
+                        expectedErrno=0x80002674)
+        tdSql.query("SELECT SAMPLE_M4(3, 'first') FROM "
+                    "(SELECT ordinary, v FROM timeline) a JOIN "
+                    "timeline_peer b ON a.ordinary = b.ts")
+        assert tdSql.queryResult == [(3,)]
+        tdSql.error("SELECT SAMPLE_M4(a.v, 'first') FROM "
+                    "(SELECT ordinary, v FROM timeline) a JOIN "
+                    "timeline_peer b ON a.ordinary = b.ts",
+                    expectedErrno=0x80002674)
+        tdSql.execute("CREATE TABLE sparse (ts TIMESTAMP, v INT)")
+        tdSql.execute("INSERT INTO sparse VALUES (1704067200000, 5)")
+        for tables in ("(timeline a LEFT JOIN sparse b ON a.ts = b.ts)",
+                       "(sparse b RIGHT JOIN timeline a ON a.ts = b.ts)"):
+            tdSql.query("SELECT a.v, SAMPLE_M4(b.v, 'first', "
+                        f"b.v IS NULL) FROM {tables} JOIN timeline_peer c "
+                        "ON a.ts = c.ts ORDER BY a.ts")
+            assert tdSql.queryResult == [(10, 5), (20, None)]
+        tdSql.query("SELECT SAMPLE_M4(a.v, 'last') FROM (timeline a JOIN "
+                    "timeline_peer b ON a.ts = b.ts) LEFT JOIN sparse c "
+                    "ON a.ts = c.ts")
+        assert tdSql.queryResult == [(20,)]
+
+        with TemporaryDirectory() as tmpdir:
+            csv = Path(tmpdir) / "readings.csv"
+            csv.write_text("2024-01-01 00:00:01,7\n2024-01-01 00:00:02,9\n",
+                           encoding="utf-8")
+            source_file = csv.as_posix().replace("'", "''")
+            sources = (
+                "TEXT(event_ts TIMESTAMP, v INT) VALUES "
+                "('2024-01-01 00:00:01',7) ('2024-01-01 00:00:02',9) t",
+                f"FILE('{source_file}', 'event_ts TIMESTAMP, v INT') f",
+            )
+            for source in sources:
+                tdSql.query(f"SELECT SAMPLE_M4(v, 'first') FROM {source}")
+                assert tdSql.queryResult == [(7,)]
+                tdSql.query("SELECT SAMPLE_M4(v, 'first', v = 9) "
+                            f"FROM {source} ORDER BY event_ts")
+                assert tdSql.queryResult == [(7,), (9,)]
+        tdSql.query("SELECT SAMPLE_M4(v_p, 'first') FROM "
+                    "TABLE(TIME_ALIGN(TABLE keyed, FALSE, 'v:prev:_p'))")
+        assert tdSql.queryResult == [(20,)]
+
+        print("SAMPLE on rowsets and joins .............. [ passed ]")
+
+    def do_sample_correlation(self):
+        sub = "(SELECT {} FROM timeline_peer h LIMIT 1)"
+        for expr in ("SAMPLE_M4(r.v, 'first')",
+                     "SAMPLE_M4(r.v, 'first', r.v > 0)"):
+            tdSql.error(f"SELECT {sub.format(expr)} FROM timeline r",
+                        expectedErrno=0x8000264F)
+        tdSql.query(f"SELECT {sub.format('SUM(r.v)')} FROM timeline r")
+        assert tdSql.queryResult == [(30,)]
+        tdSql.query("SELECT r.v, (SELECT SAMPLE_M4(h.v, 'first') "
+                    "FROM timeline_peer h WHERE h.ts = r.ts LIMIT 1) "
+                    "FROM timeline r ORDER BY r.ts")
+        assert tdSql.queryResult == [(10, 100), (20, 200)]
+
+        print("SAMPLE in correlated subqueries .............. [ passed ]")
+
+    def do_sample_window_rows(self):
+        base = 1704067200000
+        values = [10, 30, 5, 30, 7, 5, 20]
+        query = ("SELECT CAST(_wstart AS BIGINT), CAST(ts AS BIGINT), "
+                 "SAMPLE_M4(v, 'first'), "
+                 "SAMPLE_M4(seq, 'last', quality = 0) FROM tt WHERE phase = 0 ")
+        for window, starts in (
+                ("COUNT_WINDOW(3, 1)", range(len(values))),
+                ("EVENT_WINDOW START WITH seq IN (0, 4) "
+                 "END WITH seq IN (2, 6)", (0, 4))):
+            tdSql.query(query + window)
+            expected = []
+            for start in starts:
+                end = min(start + 2, len(values) - 1)
+                positions = {start, end}
+                hits = [i for i in (4, 5) if start <= i <= end]
+                if hits and end not in hits:
+                    positions.add(hits[0])
+                expected.extend((base + start * 1000,
+                                 base + i * 1000, values[i], i)
+                                for i in positions)
+            assert sorted(tdSql.queryResult) == sorted(expected)
+
+        tdSql.execute("CREATE TABLE window_counts (ts TIMESTAMP, v INT)")
+        for i, value in enumerate(("1", "2", "3", "NULL", "NULL", "NULL")):
+            tdSql.execute(f"INSERT INTO window_counts VALUES "
+                          f"({base + i}, {value})")
+        for expr in ("SAMPLE(v, 2)", "SAMPLE_M4(v)"):
+            tdSql.query(f"SELECT CAST(_wstart AS BIGINT), {expr} "
+                        "FROM window_counts COUNT_WINDOW(2) ORDER BY _wstart")
+            expected = [(base, 1), (base, 2), (base + 2, 3)]
+            if expr == "SAMPLE(v, 2)":
+                expected.append((base + 4, None))
+            assert sorted(tdSql.queryResult) == expected
+
+        tdSql.execute("CREATE TABLE event_counts (ts TIMESTAMP, v INT)")
+        for i, flag in enumerate((1, 0, 1, 1, -1, 1, 1, 0, -1)):
+            tdSql.execute(f"INSERT INTO event_counts VALUES "
+                          f"({base + i}, {flag})")
+        tdSql.query("SELECT CAST(_wstart AS BIGINT), SAMPLE_M4(v, 'first') "
+                    "FROM event_counts EVENT_WINDOW START WITH v=1 "
+                    "END WITH v=-1 TRUE_FOR(COUNT 4, START(COUNT 2))")
+        assert tdSql.queryResult == [(base + 5, 1)]
+
+        print("SAMPLE overlapping windows .............. [ passed ]")
+
+    def do_sample_window_consumers(self):
+        base = 1704067200000
+        values = [2, 10, -7, 1, 3, 8]
+        for table in ("win_input", "win_peer"):
+            tdSql.execute(f"CREATE TABLE {table} (ts TIMESTAMP, v INT)")
+            rows = " ".join(f"({base + i}, {v})" for i, v in enumerate(values))
+            tdSql.execute(f"INSERT INTO {table} VALUES {rows}")
+        for order in ("_wstart", "_wend", "ts"):
+            for direction in ("ASC", "DESC"):
+                query = (f"SELECT CAST({order} AS BIGINT), "
+                         "CAST(ts AS BIGINT), SAMPLE_M4(v, 'm4') "
+                         "FROM win_input INTERVAL(2a) "
+                         f"ORDER BY {order} {direction}")
+                tdSql.query(query)
+                rows = tdSql.queryResult
+                assert sorted((ts, val) for _, ts, val in rows) == [
+                    (base + i, v) for i, v in enumerate(values)
+                ]
+                keys = [key for key, _, _ in rows]
+                assert keys == sorted(keys, reverse=direction == "DESC")
+                assert len(set(keys)) == (6 if order == "ts" else 3)
+                tdSql.query(f"EXPLAIN {query}")
+                has_sort = any("-> Sort" in str(row[0])
+                               for row in tdSql.queryResult)
+                assert has_sort == (order == "ts"), tdSql.queryResult
+        expected = [(base + i, values[i], values[i]) for i in (0, 1, 2, 5)]
+        for window in ("SESSION(ts, 10s)", "COUNT_WINDOW(6)",
+                       "INTERVAL(1m) LIMIT 20"):
+            for hint in ("", "/*+ MERGE_JOIN() */", "/*+ HASH_JOIN() */"):
+                query = (f"SELECT {hint} CAST(a.ts AS BIGINT), a.s, b.v FROM "
+                         "(SELECT ts, SAMPLE_M4(v, 'm4') AS s FROM win_input "
+                         f"{window}) a JOIN win_peer b ON a.ts = b.ts")
+                tdSql.query(query)
+                assert sorted(tdSql.queryResult) == expected, query
+                if hint:
+                    tdSql.query(f"EXPLAIN {query}")
+                    plan = "\n".join(str(row[0]) for row in tdSql.queryResult)
+                    if "MERGE_JOIN" in hint:
+                        assert "algo=Merge" in plan and "Sort" in plan, plan
+                    else:
+                        assert "algo=Hash" in plan, plan
+
+        query = ("SELECT /*+ MERGE_JOIN() */ CAST(a.w AS BIGINT), a.s, b.v "
+                 "FROM (SELECT _wstart AS w, SAMPLE_M4(v, 'm4') AS s "
+                 "FROM win_input INTERVAL(2a) ORDER BY _wstart) a "
+                 "JOIN win_peer b ON a.w = b.ts")
+        tdSql.query(query)
+        expected = [(base + i - i % 2, value, values[i - i % 2])
+                    for i, value in enumerate(values)]
+        assert sorted(tdSql.queryResult) == sorted(expected)
+        tdSql.query(f"EXPLAIN {query}")
+        assert any("algo=Merge" in row[0] for row in tdSql.queryResult)
+
+        print("SAMPLE window ordering .............. [ passed ]")
+
+    def do_sample_column_privileges(self):
+        tdSql.query("SHOW GRANTS")
+        if "oss" in tdSql.getData(0, 0).lower():
+            pytest.skip("Column grants require the enterprise edition")
+        db = "test_sample_column_privileges"
+        tdSql.prepare(db)
+        tdSql.execute("CREATE TABLE keyed "
+                      "(ts TIMESTAMP, id INT PRIMARY KEY, v INT)")
+        tdSql.execute("INSERT INTO keyed VALUES (1704067200000, 2, 22) "
+                      "(1704067200000, 1, 11)")
+        user = "sample_column_reader"
+        password = "Sample_123!"
+        tdSql.execute(f"DROP USER IF EXISTS {user}")
+        tdSql.execute(f"CREATE USER {user} PASS '{password}'")
+        try:
+            tdSql.execute(f"GRANT USE ON DATABASE {db} TO {user}")
+            tdSql.execute(f"GRANT SELECT(ts, v) ON TABLE {db}.keyed TO {user}")
+            with closing(taos.connect(user=user, password=password,
+                                      host=self.host, port=self.port)) as conn:
+                with closing(conn.cursor()) as cursor:
+                    reader = TDSql()
+                    reader.init(cursor)
+                    reader.query("SELECT SAMPLE_M4(v, 'first') "
+                                 f"FROM {db}.keyed")
+                    assert reader.queryResult in ([(11,)], [(22,)])
+                    for projection in ("id, SAMPLE_M4(v, 'first')",
+                                       "SAMPLE_M4(v, 'first', id = 1)"):
+                        reader.error(f"SELECT {projection} FROM {db}.keyed",
+                                     expectedErrno=0x800026E1)
+        finally:
+            tdSql.execute(f"DROP USER {user}")
+
+        print("SAMPLE column privileges .............. [ passed ]")
+
+    def do_sample_join_cli(self):
+        db = "test_sample_join_cli"
+        tdSql.prepare(db)
+        tdSql.execute("CREATE TABLE readings (ts TIMESTAMP, v INT, grp INT)")
+        tdSql.execute("CREATE TABLE limits (ts TIMESTAMP, v INT, grp INT)")
+        tdSql.execute("INSERT INTO readings VALUES (1704067202000, 10, 1) "
+                      "(1704067203000, NULL, 2) (1704067204000, 30, 3)")
+        tdSql.execute("INSERT INTO limits VALUES (1704067200000, 200, 2) "
+                      "(1704067201000, 100, 1)")
+        options = f'-c "{self.cfg_path}" -h {self.host} -P {self.port} -d {db}'
+        for tables in ("readings a LEFT ASOF JOIN limits b",
+                       "limits b RIGHT ASOF JOIN readings a"):
+            source = f"FROM {tables} ON a.ts >= b.ts AND a.grp = b.grp"
+            cases = (
+                ("SAMPLE_M4(b.v, 'last', a.grp < 0)", ["200"]),
+                ("SAMPLE_M4(a.v, 'first', b.v = 200)", ["10", "NULL"]),
+                ("SAMPLE_M4(a.grp, 'first', b.v IS NULL)", ["1", "3"]),
+            )
+            for projection, expected in cases:
+                sql = f"SELECT {projection} AS sampled {source}"
+                output = self.taos(f'{options} -s "{sql}"', checkRun=True)
+                count = len(expected)
+                assert any(f"Query OK, {count} row(s)" in s for s in output)
+                assert all(any(s.strip().strip("|").strip() == value
+                               for s in output) for value in expected), output
+
+        print("SAMPLE ASOF joins .............. [ passed ]")
+
     #
     # ------------------ main ------------------
     #
@@ -890,18 +1685,90 @@ class TestFunSample:
         Jira: None
 
         History:
-            - 2025-9-30 Alex Duan Migrated from uncatalog/system-test/2-query/test_sample.py
+            - 2025-9-30 Alex Duan Migrated from
+              uncatalog/system-test/2-query/test_sample.py
 
         """
-        import traceback
-        try:
-            # run in  develop branch
-            self.sample_test_run()
-            self.sample_big_data()
-            pass
-        except Exception as e:
-            traceback.print_exc()
-            raise e
+        self.do_basic_sample()
 
-        #tdSql.close()
+    def test_sample_algorithms(self):
+        """SAMPLE_M4 selectors and conditional row preservation
 
+        1. Select extrema and retain an uncovered match in each window.
+        2. Check NULLs, ties, deduplication, row identity and order.
+        3. Reject invalid selectors, argument counts and predicates.
+        4. Check sliding window output and window consumers in joins.
+
+        Catalog:
+            - Functions/TimeSeries
+
+        Since: v3.4.4.2
+
+        Labels: common,ci,integration,functional
+
+        Jira: None
+
+        History:
+            - 2026-12-10 Tony Zhang Added sampling algorithm coverage
+        """
+        self.do_sample_algorithms()
+        self.do_sample_window_rows()
+        self.do_sample_window_consumers()
+
+    def test_sample_extrema_and_timeline(self):
+        """SAMPLE_M4 preserves exact extrema and orders equal timestamps by key
+
+        1. Preserve distinct near-zero FLOAT and DOUBLE extrema.
+        2. Resolve equal timestamps using integer and variable-length keys.
+        3. Order variable-length composite keys across distinct vgroups.
+        4. Require a primary timestamp for timeline-dependent calls.
+        5. Select across JOIN inputs using the first available timeline.
+        6. Check rowset timestamps, TIME_ALIGN, and correlated aggregates.
+
+        Catalog:
+            - Functions/TimeSeries
+
+        Since: v3.4.4.2
+
+        Labels: common,ci,integration,functional
+
+        Jira: None
+        """
+        self.do_sample_extrema_and_timeline()
+        self.do_sample_sources()
+        self.do_sample_correlation()
+
+    def test_sample_join_cli(self):
+        """Select and preserve joined rows through the taos CLI
+
+        1. Use LEFT and RIGHT ASOF joins with different input timestamp orders.
+        2. Check the last non-NULL sample against the preserved input timeline.
+        3. Preserve a NULL sample and an unmatched outer row by predicate.
+
+        Catalog:
+            - Functions/TimeSeries
+
+        Since: v3.4.4.2
+
+        Labels: common,ci,integration,functional
+
+        Jira: None
+        """
+        self.do_sample_join_cli()
+
+    def test_sample_column_privileges(self):
+        """Apply column grants to SAMPLE_M4 on composite primary keys
+
+        1. Sample a granted column when the tie-breaking key is unavailable.
+        2. Reject explicit references to a key without SELECT permission.
+
+        Catalog:
+            - Functions/TimeSeries
+
+        Since: v3.4.4.2
+
+        Labels: common,ci,integration,functional
+
+        Jira: None
+        """
+        self.do_sample_column_privileges()

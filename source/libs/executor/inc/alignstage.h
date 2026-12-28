@@ -31,7 +31,7 @@ struct SExecTaskInfo;
 typedef struct SAlignStageCol {
   int16_t  srcSlotId;
   int16_t  outSlotId;
-  int8_t   method;  // EAlignMethod: 1 = PREV, 2 = NEXT
+  int8_t   method;  // EAlignMethod: 1 = PREV, 2 = NEXT, 3 = LINEAR
   SDataType type;
   char     name[TSDB_COL_NAME_LEN];
   bool     hasSpan;
@@ -52,7 +52,6 @@ typedef struct SAlignStage SAlignStage;
 int32_t alignStageCreate(SAlignStage** ppStage, const SAlignStageCol* pCols, int32_t numOfCols,
                          int32_t tsSlotId, int32_t spanTsSlotId, const char* tzName, bool mono,
                          int8_t order, struct SExecTaskInfo* pTaskInfo);
-void    alignStageSetMaxHeldRows(SAlignStage* pStage, int64_t maxHeldRows);
 bool    alignStageHasNext(const SAlignStage* pStage);
 
 bool alignStageSeriesStarted(const SAlignStage* stage, uint64_t uid, int8_t phase);

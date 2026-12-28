@@ -52,6 +52,115 @@ TEST(testCase, driverInit_Test) {
   //  taos_init();
 }
 
+static void checkTmqExtSchema(bool withMeta, bool invalidPrecision = false) {
+  auto encode = withMeta ? tEncodeSTaosxRsp : tEncodeMqDataRsp;
+  auto decode = withMeta ? tDecodeSTaosxRsp : tDecodeMqDataRsp;
+  SDataType types[] = {{TSDB_DATA_TYPE_TIMESTAMP, 0, 0, 8},
+                       {TSDB_DATA_TYPE_TIMESTAMP, 1, 0, 8},
+                       {TSDB_DATA_TYPE_TIMESTAMP, 2, 0, 8},
+                       {TSDB_DATA_TYPE_DECIMAL64, 16, 3, 8}};
+  SExtSchema ext[4] = {};
+  SSchema fields[4] = {};
+  for (int i = 0; i < 4; ++i) {
+    fields[i].type = types[i].type;
+    fields[i].bytes = types[i].bytes;
+    ext[i].typeMod = calcTypeMod(&types[i]);
+  }
+  SSchemaWrapper schema = {};
+  schema.nCols = 4;
+  schema.pSchema = fields;
+  SSchemaWrapper single = schema;
+  single.nCols = 1;
+  SSchemaWrapper* blockSchemas[] = {&schema, &single};
+  SExtSchema* extArrays[] = {ext, &ext[1]};
+  SArray extensions = {2, 2, sizeof(extArrays[0]), extArrays};
+  SRetrieveTableRspForTmq block;
+  std::memset(&block, 0, sizeof(block));
+  block.version = RETRIEVE_TABLE_RSP_TMQ_VERSION;
+  block.precision = TSDB_TIME_PRECISION_MICRO;
+  void* data[] = {&block, &block};
+  int32_t sizes[] = {sizeof(block), sizeof(block)};
+  SArray schemas = {2, 2, sizeof(blockSchemas[0]), blockSchemas};
+  SArray blocks = {2, 2, sizeof(data[0]), data};
+  SArray lengths = {2, 2, sizeof(sizes[0]), sizes};
+  uint8_t legacy[512] = {};
+  int32_t legacyLen = 0;
+
+  for (bool extended : {false, true}) {
+    SMqDataRsp rsp = {};
+    rsp.reqOffset.type = TMQ_OFFSET__LOG;
+    rsp.rspOffset.type = TMQ_OFFSET__LOG;
+    rsp.blockNum = 2;
+    rsp.withSchema = 1;
+    rsp.blockData = &blocks;
+    rsp.blockDataLen = &lengths;
+    rsp.blockSchema = &schemas;
+    rsp.blockExtSchemas = extended ? &extensions : nullptr;
+    if (invalidPrecision) ext[0].typeMod = TSDB_TIME_PRECISION_NANO + 1;
+    uint8_t buf[512] = {};
+    SEncoder encoder = {};
+    tEncoderInit(&encoder, buf, sizeof(buf));
+    ASSERT_EQ(encode(&encoder, &rsp), 0);
+    if (extended) {
+      ASSERT_GT(encoder.pos, legacyLen);
+      EXPECT_EQ(memcmp(buf, legacy, legacyLen), 0);
+    } else {
+      legacyLen = encoder.pos;
+      memcpy(legacy, buf, legacyLen);
+    }
+    SDecoder decoder = {};
+    tDecoderInit(&decoder, buf, encoder.pos);
+    SMqRspObj result = {};
+    result.resType = RES_TYPE__TMQ;
+    result.resIter = -1;
+    if (extended && invalidPrecision) {
+      terrno = TSDB_CODE_SUCCESS;
+      EXPECT_EQ(decode(&decoder, &result.dataRsp), TSDB_CODE_INVALID_MSG);
+      EXPECT_EQ(terrno, TSDB_CODE_INVALID_MSG);
+      (withMeta ? tDeleteSTaosxRsp : tDeleteMqDataRsp)(&result.dataRsp);
+      tDecoderClear(&decoder);
+      tEncoderClear(&encoder);
+      return;
+    }
+    ASSERT_EQ(decode(&decoder, &result.dataRsp), 0);
+    SReqResultInfo* info = nullptr;
+    for (int blockIndex = 0; blockIndex < rsp.blockNum; ++blockIndex) {
+      ASSERT_EQ(tmqGetNextResInfo(&result, false, &info), 0);
+      auto* decoded = taos_fetch_fields_e(&result);
+      ASSERT_NE(decoded, nullptr);
+      if (blockIndex == 1) {
+        EXPECT_EQ(taos_num_fields(&result), 1);
+        EXPECT_EQ(decoded[0].precision, TSDB_TIME_PRECISION_MICRO);
+        EXPECT_EQ(info->hasExtSchema, extended);
+        continue;
+      }
+      for (int i = 0; i < 3; ++i) {
+        EXPECT_EQ(decoded[i].precision, extended ? types[i].precision : 1);
+      }
+      EXPECT_EQ(decoded[3].precision, extended ? 16 : 0);
+      EXPECT_EQ(decoded[3].scale, extended ? 3 : 0);
+      EXPECT_EQ(taos_result_precision(&result), TSDB_TIME_PRECISION_MICRO);
+    }
+    doFreeReqResultInfo(info);
+    (withMeta ? tDeleteSTaosxRsp : tDeleteMqDataRsp)(&result.dataRsp);
+    tDecoderClear(&decoder);
+    tEncoderClear(&encoder);
+  }
+}
+
+TEST(tmqColumnPrecision, readsSchemaForEachDataBlock) {
+  checkTmqExtSchema(false);
+}
+
+TEST(tmqColumnPrecision, readsSchemaForEachDataBlockWithMetadata) {
+  checkTmqExtSchema(true);
+}
+
+TEST(tmqColumnPrecision, rejectsInvalidTimestampPrecision) {
+  checkTmqExtSchema(false, true);
+  checkTmqExtSchema(true, true);
+}
+
 TEST(tmqStartTimestamp, acceptsUnixTimestamps) {
   tmq_conf_t* conf = tmq_conf_new();
   ASSERT_NE(conf, nullptr);
@@ -172,6 +281,41 @@ TEST(testCase, invalid_raw_data_response_returns_error_Test) {
   ASSERT_EQ(tmqGetRawDataFromRes(retrieveRsp, kRetrieveLen, &rawData), TSDB_CODE_TMQ_INVALID_MSG);
   ASSERT_EQ(rawData, nullptr);
   ASSERT_EQ(terrno, TSDB_CODE_SUCCESS);
+}
+
+TEST(testCase, fetch_row_distinguishes_block_failure_from_eof_Test) {
+  int64_t payload = 0;
+  void* blocks[] = {nullptr, &payload};
+  void* schemas[] = {nullptr, nullptr};
+  const char* tableNames[] = {"first_table", "failed_table"};
+  int32_t lengths[] = {0, 1};
+  SArray blockData = {2, 2, sizeof(void*), blocks};
+  SArray blockSchema = {2, 2, sizeof(void*), schemas};
+  SArray blockTableNames = {2, 2, sizeof(const char*), tableNames};
+  SArray blockDataLen = {2, 2, sizeof(int32_t), lengths};
+  for (auto type : {RES_TYPE__TMQ, RES_TYPE__TMQ_METADATA}) {
+    SMqRspObj response = {};
+    response.resType = type;
+    response.resIter = 0;
+    response.resInfo.current = response.resInfo.numOfRows = 1;
+    response.dataRsp.blockNum = 1;
+    SMqRspObj failed = response;
+    failed.dataRsp.blockNum = 2;
+    failed.dataRsp.withTbName = true;
+    failed.dataRsp.blockData = &blockData;
+    failed.dataRsp.blockSchema = &blockSchema;
+    failed.dataRsp.blockTbName = &blockTableNames;
+    failed.dataRsp.blockDataLen = &blockDataLen;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+      EXPECT_EQ(taos_fetch_row(&failed), nullptr);
+      EXPECT_EQ(taos_errno(&failed), TSDB_CODE_INVALID_MSG);
+      EXPECT_STRNE(taos_errstr(&failed), "success");
+      EXPECT_STREQ(tmq_get_table_name(&failed), "failed_table");
+      EXPECT_EQ(taos_fetch_row(&response), nullptr);
+      EXPECT_EQ(taos_errno(&response), TSDB_CODE_SUCCESS);
+      EXPECT_STREQ(taos_errstr(&response), "success");
+    }
+  }
 }
 
 TEST(testCase, rejected_poll_response_retains_offset_Test) {

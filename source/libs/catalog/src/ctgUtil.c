@@ -63,6 +63,7 @@ void ctgFreeBatch(SCtgBatch* pBatch) {
 
   taosArrayDestroyEx(pBatch->pMsgs, ctgFreeBatchMsg);
   taosArrayDestroy(pBatch->pTaskIds);
+  taosArrayDestroy(pBatch->pMsgIdxs);
 }
 
 void ctgFreeBatchs(SHashObj* pBatchs) {
@@ -227,7 +228,7 @@ void ctgFreeSMetaData(SMetaData* pData) {
 
 void ctgFreeSCtgUserAuth(SCtgUserAuth* userCache) { tFreeSGetUserAuthRsp(&userCache->userAuth); }
 
-void ctgFreeMetaRent(SCtgRentMgmt* mgmt) {
+static void ctgClearMetaRent(SCtgRentMgmt* mgmt) {
   if (NULL == mgmt->slots) {
     return;
   }
@@ -238,8 +239,14 @@ void ctgFreeMetaRent(SCtgRentMgmt* mgmt) {
       taosArrayDestroy(slot->meta);
       slot->meta = NULL;
     }
+    slot->needSort = false;
   }
+  mgmt->slotRIdx = 0;
+  mgmt->rentCacheSize = sizeof(*mgmt->slots) * mgmt->slotNum;
+}
 
+static void ctgFreeMetaRent(SCtgRentMgmt* mgmt) {
+  ctgClearMetaRent(mgmt);
   taosMemoryFreeClear(mgmt->slots);
   mgmt->rentCacheSize = 0;
 }
@@ -274,6 +281,17 @@ void ctgFreeTbCacheImpl(SCtgTbCache* pCache, bool lock) {
     taosMemoryFreeClear(pCache->pIndex);
     if (lock) {
       CTG_UNLOCK(CTG_WRITE, &pCache->indexLock);
+    }
+  }
+
+  if (pCache->pColumnRanges) {
+    if (lock) {
+      CTG_LOCK(CTG_WRITE, &pCache->metaLock);
+    }
+    taosArrayDestroy(pCache->pColumnRanges);
+    pCache->pColumnRanges = NULL;
+    if (lock) {
+      CTG_UNLOCK(CTG_WRITE, &pCache->metaLock);
     }
   }
 }
@@ -360,12 +378,10 @@ void ctgFreeDbCache(SCtgDBCache* dbCache) {
   ctgFreeTSMACache(dbCache);
 }
 
-void ctgFreeInstDbCache(SHashObj* pDbCache) {
+static void ctgFreeDbEntries(SHashObj* pDbCache) {
   if (NULL == pDbCache) {
     return;
   }
-
-  int32_t dbNum = taosHashGetSize(pDbCache);
 
   void* pIter = taosHashIterate(pDbCache, NULL);
   while (pIter) {
@@ -375,16 +391,12 @@ void ctgFreeInstDbCache(SHashObj* pDbCache) {
 
     pIter = taosHashIterate(pDbCache, pIter);
   }
-
-  taosHashCleanup(pDbCache);
 }
 
-void ctgFreeInstUserCache(SHashObj* pUserCache) {
+static void ctgFreeUserEntries(SHashObj* pUserCache) {
   if (NULL == pUserCache) {
     return;
   }
-
-  int32_t userNum = taosHashGetSize(pUserCache);
 
   void* pIter = taosHashIterate(pUserCache, NULL);
   while (pIter) {
@@ -393,8 +405,13 @@ void ctgFreeInstUserCache(SHashObj* pUserCache) {
 
     pIter = taosHashIterate(pUserCache, pIter);
   }
+}
 
-  taosHashCleanup(pUserCache);
+static void ctgFreeInstCaches(SCatalog* pCtg) {
+  ctgFreeDbEntries(pCtg->dbCache);
+  ctgFreeUserEntries(pCtg->userCache);
+  taosHashCleanup(pCtg->dbCache);
+  taosHashCleanup(pCtg->userCache);
 }
 
 void ctgFreeHandleImpl(SCatalog* pCtg) {
@@ -405,8 +422,7 @@ void ctgFreeHandleImpl(SCatalog* pCtg) {
   ctgFreeMetaRent(&pCtg->tsmaRent);
   ctgDestroyExtSourceCache(pCtg);
 
-  ctgFreeInstDbCache(pCtg->dbCache);
-  ctgFreeInstUserCache(pCtg->userCache);
+  ctgFreeInstCaches(pCtg);
 
   taosMemoryFree(pCtg);
 }
@@ -437,8 +453,7 @@ void ctgFreeHandle(SCatalog* pCtg) {
   ctgFreeMetaRent(&pCtg->tsmaRent);
   ctgDestroyExtSourceCache(pCtg);
 
-  ctgFreeInstDbCache(pCtg->dbCache);
-  ctgFreeInstUserCache(pCtg->userCache);
+  ctgFreeInstCaches(pCtg);
 
   CTG_STAT_NUM_DEC(CTG_CI_CLUSTER, 1);
 
@@ -519,7 +534,21 @@ void ctgClearAllHandleMeta(int64_t* clearedSize, int64_t* clearedNum, bool* roun
   }
 }
 
-void ctgClearHandle(SCatalog* pCtg) {
+// Preserve a usable empty hash even when a global eviction cannot allocate smaller buckets.
+static void ctgResetCacheHash(SHashObj** hash, int32_t initialCapacity, bool shrink) {
+  if (shrink) {
+    SHashObj* empty = taosHashInit(initialCapacity, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BINARY), false,
+                                   HASH_ENTRY_LOCK);
+    if (empty) {
+      taosHashCleanup(*hash);
+      *hash = empty;
+      return;
+    }
+  }
+  taosHashClear(*hash);
+}
+
+void ctgClearHandle(SCatalog* pCtg, bool shrink) {
   if (NULL == pCtg) {
     return;
   }
@@ -527,31 +556,16 @@ void ctgClearHandle(SCatalog* pCtg) {
   int64_t clusterId = pCtg->clusterId;
 
   ctgViewSweepFree(&pCtg->viewSweep);
-  ctgFreeMetaRent(&pCtg->dbRent);
-  ctgFreeMetaRent(&pCtg->stbRent);
-  ctgFreeMetaRent(&pCtg->viewRent);
-  ctgFreeMetaRent(&pCtg->tsmaRent);
+  ctgClearMetaRent(&pCtg->dbRent);
+  ctgClearMetaRent(&pCtg->stbRent);
+  ctgClearMetaRent(&pCtg->viewRent);
+  ctgClearMetaRent(&pCtg->tsmaRent);
   ctgDestroyExtSourceCache(pCtg);
 
-  ctgFreeInstDbCache(pCtg->dbCache);
-  ctgFreeInstUserCache(pCtg->userCache);
-
-  (void)ctgMetaRentInit(&pCtg->dbRent, gCtgMgmt.cfg.dbRentSec, CTG_RENT_DB, sizeof(SDbCacheInfo));
-  (void)ctgMetaRentInit(&pCtg->stbRent, gCtgMgmt.cfg.stbRentSec, CTG_RENT_STABLE, sizeof(SSTableVersion));
-  (void)ctgMetaRentInit(&pCtg->viewRent, gCtgMgmt.cfg.viewRentSec, CTG_RENT_VIEW, sizeof(SViewVersion));
-  (void)ctgMetaRentInit(&pCtg->tsmaRent, gCtgMgmt.cfg.tsmaRentSec, CTG_RENT_TSMA, sizeof(STSMAVersion));
-
-  pCtg->dbCache = taosHashInit(gCtgMgmt.cfg.maxDBCacheNum, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BINARY), false,
-                               HASH_ENTRY_LOCK);
-  if (NULL == pCtg->dbCache) {
-    qError("taosHashInit %d dbCache failed", CTG_DEFAULT_CACHE_DB_NUMBER);
-  }
-
-  pCtg->userCache = taosHashInit(gCtgMgmt.cfg.maxUserCacheNum, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BINARY), false,
-                                 HASH_ENTRY_LOCK);
-  if (NULL == pCtg->userCache) {
-    ctgError("taosHashInit %d user cache failed", gCtgMgmt.cfg.maxUserCacheNum);
-  }
+  ctgFreeDbEntries(pCtg->dbCache);
+  ctgFreeUserEntries(pCtg->userCache);
+  ctgResetCacheHash(&pCtg->dbCache, gCtgMgmt.cfg.maxDBCacheNum, shrink);
+  ctgResetCacheHash(&pCtg->userCache, gCtgMgmt.cfg.maxUserCacheNum, shrink);
 
   TAOS_MEMSET(pCtg->cacheStat.cacheNum, 0, sizeof(pCtg->cacheStat.cacheNum));
 
@@ -888,6 +902,7 @@ void ctgFreeTaskRes(CTG_TASK_TYPE type, void** pRes) {
       break;
     }
     case CTG_TASK_GET_V_STBREFDBS: {
+      taosArrayDestroyEx((SArray*)*pRes, tDestroySVStbRefDbsRsp);
       *pRes = NULL;
       break;
     }
@@ -910,10 +925,8 @@ void ctgFreeSubTaskRes(CTG_TASK_TYPE type, void** pRes) {
       break;
     }
     case CTG_TASK_GET_DB_VGROUP: {
-      if (*pRes) {
-        SDBVgInfo* pInfo = (SDBVgInfo*)*pRes;
-        freeVgInfo(pInfo);
-      }
+      freeVgInfo(*pRes);
+      *pRes = NULL;
       break;
     }
     case CTG_TASK_GET_DB_CFG: {
@@ -2515,7 +2528,7 @@ int32_t ctgChkSetTbAuthRes(SCatalog* pCtg, SCtgAuthReq* req, SCtgAuthRsp* res) {
       goto _return;
     }
 
-    CTG_ERR_JRET(catalogGetCachedTableMeta(pCtg, &req->pRawReq->tbName, &pMeta));
+    CTG_ERR_JRET(ctgGetCachedTbMeta(pCtg, &req->pRawReq->tbName, &pMeta));
     if (NULL == pMeta) {
       if (req->onlyCache) {
         res->metaNotExists = true;
@@ -2572,7 +2585,7 @@ static int32_t ctgGetMetaForAuth(SCatalog* pCtg, SCtgAuthReq* req, SName* pSName
     return TSDB_CODE_SUCCESS;
   }
 
-  return catalogGetCachedTableMeta(pCtg, pSName, ppMeta);
+  return ctgGetCachedTbMeta(pCtg, pSName, ppMeta);
 }
 
 #if 0
@@ -2634,7 +2647,7 @@ static int32_t ctgChkSetTbAuthRsp(SCatalog* pCtg, SCtgAuthReq* req, SCtgAuthRsp*
       goto _return;
     }
 
-    CTG_ERR_JRET(catalogGetCachedTableMeta(pCtg, pSName, &pMeta));
+    CTG_ERR_JRET(ctgGetCachedTbMeta(pCtg, pSName, &pMeta));
     if (NULL == pMeta) {
       if (req->onlyCache) {
         res->metaNotExists = true;

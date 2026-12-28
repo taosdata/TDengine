@@ -943,6 +943,8 @@ static int32_t mndSaveCompactProgress(SMnode *pMnode, int32_t compactId) {
       if (pDetail->compactId == compactId) {
         SSdbRaw *pCommitRaw = mndCompactDetailActionEncode(pDetail);
         if (pCommitRaw == NULL) {
+          sdbCancelFetch(pMnode->pSdb, pIter);
+          sdbRelease(pMnode->pSdb, pDetail);
           mndTransDrop(pTrans);
           code = TSDB_CODE_MND_RETURN_VALUE_NULL;
           if (terrno != 0) code = terrno;
@@ -951,6 +953,7 @@ static int32_t mndSaveCompactProgress(SMnode *pMnode, int32_t compactId) {
         if ((code = mndTransAppendCommitlog(pTrans, pCommitRaw)) != 0) {
           mError("compact:%d, trans:%d, failed to append commit log since %s", pDetail->compactId, pTrans->id,
                  terrstr());
+          sdbFreeRaw(pCommitRaw);
           sdbCancelFetch(pMnode->pSdb, pIter);
           sdbRelease(pMnode->pSdb, pDetail);
           mndTransDrop(pTrans);

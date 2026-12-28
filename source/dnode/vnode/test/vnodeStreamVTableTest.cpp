@@ -31,6 +31,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -45,12 +46,14 @@
 #include "streamReader.h"
 #include "stub.h"
 #include "tarray.h"
+#include "tdatablock.h"
 #include "thash.h"
 #include "tudf.h"
 #include "vnodeInt.h"
 #include "vnodeStreamVTable.h"
 
 extern "C" int32_t vnodeStreamTestRemoveVtableMember(SStreamTriggerReaderInfo *reader, int64_t uid, int64_t version);
+extern "C" int32_t walRollImpl(SWal *pWal);
 
 // Stub: dmNotifyHdl is defined in mgmt_dnode which is not linked in this unit
 // test binary. Provide a minimal definition so the vnode object files resolve.
@@ -582,6 +585,60 @@ TEST(VnodeStreamGroupReadTest, EmptyAndEndpointRanges) {
   }
 }
 
+TEST(VnodeStreamGroupReadTest, RoundsEachGroupBeforeCombiningRanges) {
+  SStreamRuntimeFuncInfo runtime = {};
+  runtime.isMultiGroupCalc = true;
+  runtime.curGrpRead = taosArrayInit_s(sizeof(SSTriggerGroupReadInfo), 2);
+  ASSERT_NE(nullptr, runtime.curGrpRead);
+  setNodeGroupReadRange(&runtime, 0, 101, 100, 900);
+  setNodeGroupReadRange(&runtime, 1, 202, 1100, 2900);
+  STimeRangeNode node = {};
+  node.type = QUERY_NODE_TIME_RANGE;
+  node.needCalc = true;
+  node.pStart = makeStreamRangeBound(OP_TYPE_GREATER_EQUAL, "_twstart");
+  node.pEnd = makeStreamRangeBound(OP_TYPE_LOWER_EQUAL, "_twend");
+  for (auto *bound : {node.pStart, node.pEnd}) {
+    ASSERT_NE(nullptr, bound);
+    auto *op = reinterpret_cast<SOperatorNode *>(bound);
+    op->flag |= OPERATOR_FLAG_TIMESTAMP_COMPARE;
+    auto *column = reinterpret_cast<SColumnNode *>(op->pLeft);
+    column->node.resType.precision = TSDB_TIME_PRECISION_MILLI;
+    auto *func = reinterpret_cast<SFunctionNode *>(op->pRight);
+    func->node.resType.precision = TSDB_TIME_PRECISION_MICRO;
+    auto *value = nodesListGetNode(func->pParameterList, 0);
+    reinterpret_cast<SValueNode *>(value)->node.resType = func->node.resType;
+  }
+  SStreamRuntimeFuncInfo tmp = {};
+  tmp.pStreamPesudoFuncVals = taosArrayInit_s(sizeof(SSTriggerCalcParam), 1);
+  ASSERT_NE(nullptr, tmp.pStreamPesudoFuncVals);
+  STimeWindow combined = {};
+  bool valid = false;
+  SArray *ranges = nullptr;
+  int32_t code = vnodeCalculateNodeGroupReadRanges(&node, &runtime, &tmp, 7,
+                                                   &combined, &valid, &ranges);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, code);
+  ASSERT_TRUE(valid);
+  ASSERT_EQ(2, taosArrayGetSize(ranges));
+  auto *rows = static_cast<SReaderReadRange *>(TARRAY_DATA(ranges));
+  EXPECT_FALSE(rows[0].valid);
+  EXPECT_TRUE(rows[1].valid);
+  EXPECT_EQ(2, combined.skey);
+  EXPECT_EQ(2, combined.ekey);
+  taosArrayDestroy(ranges);
+
+  nodesDestroyNode(node.pEnd);
+  node.pEnd = nullptr;
+  code = vnodeCalculateNodeGroupReadRange(&node, &runtime, &tmp, 7, &combined,
+                                          &valid);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, code);
+  EXPECT_TRUE(valid);
+  EXPECT_EQ(1, combined.skey);
+  EXPECT_EQ(INT64_MAX, combined.ekey);
+  nodesDestroyNode(node.pStart);
+  tDestroyStRtFuncInfo(&tmp);
+  taosArrayDestroy(runtime.curGrpRead);
+}
+
 TEST(VnodeStreamGroupReadTest, RejectsRawSlidingEqualAndReversedRanges) {
   SStreamRuntimeFuncInfo runtime = {};
   runtime.triggerType = STREAM_TRIGGER_SLIDING;
@@ -667,6 +724,41 @@ TEST(VnodeStreamGroupReadTest, RejectsCalculatedExclusiveLowerOverflow) {
   nodesDestroyNode(node.pStart);
   nodesDestroyNode(node.pEnd);
   tDestroyStRtFuncInfo(&temporary);
+  taosArrayDestroy(runtime.curGrpRead);
+}
+
+TEST(VnodeStreamGroupReadTest, StrictUpperAtMaxIsNotUnbounded) {
+  SStreamRuntimeFuncInfo runtime = {};
+  runtime.isMultiGroupCalc = true;
+  runtime.curGrpRead = taosArrayInit_s(sizeof(SSTriggerGroupReadInfo), 2);
+  ASSERT_NE(nullptr, runtime.curGrpRead);
+  setNodeGroupReadRange(&runtime, 0, 101, 1, 10);
+  setNodeGroupReadRange(&runtime, 1, 102, 10, INT64_MAX);
+  STimeRangeNode node = {};
+  node.type = QUERY_NODE_TIME_RANGE;
+  node.needCalc = true;
+  node.pStart = makeStreamRangeBound(OP_TYPE_GREATER_EQUAL, "_twstart");
+  node.pEnd = makeStreamRangeBound(OP_TYPE_LOWER_THAN, "_twend");
+  ASSERT_NE(nullptr, node.pStart);
+  ASSERT_NE(nullptr, node.pEnd);
+  SStreamRuntimeFuncInfo tmp = {};
+  tmp.pStreamPesudoFuncVals = taosArrayInit_s(sizeof(SSTriggerCalcParam), 1);
+  ASSERT_NE(nullptr, tmp.pStreamPesudoFuncVals);
+  STimeWindow combined = {};
+  SArray *ranges = nullptr;
+  bool valid = false;
+  ASSERT_EQ(0, vnodeCalculateNodeGroupReadRanges(&node, &runtime, &tmp, 7,
+                                                &combined, &valid, &ranges));
+  ASSERT_TRUE(valid);
+  ASSERT_EQ(2, taosArrayGetSize(ranges));
+  auto *groups = static_cast<SReaderReadRange *>(TARRAY_DATA(ranges));
+  EXPECT_EQ(9, groups[0].window.ekey);
+  EXPECT_EQ(INT64_MAX - 1, groups[1].window.ekey);
+  EXPECT_EQ(INT64_MAX - 1, combined.ekey);
+  taosArrayDestroy(ranges);
+  nodesDestroyNode(node.pStart);
+  nodesDestroyNode(node.pEnd);
+  tDestroyStRtFuncInfo(&tmp);
   taosArrayDestroy(runtime.curGrpRead);
 }
 
@@ -1387,7 +1479,9 @@ namespace {
 SStreamTriggerReaderInfo *gPullReaderInfo = nullptr;
 int32_t gPullResponseCode = TSDB_CODE_SUCCESS;
 int32_t gPullResponseCount = 0;
+int32_t gPullResponseContLen = 0;
 std::vector<char> gPullResponseBody;
+constexpr int32_t kMaxTestResponseBytes = 16 * 1024 * 1024;
 
 bool readyForStreamRead(int64_t) { return true; }
 
@@ -1428,6 +1522,15 @@ int32_t dispatchPull(SVnode *vnode, SSTriggerPullRequestUnion &request, bool leg
 
 int32_t failBuildVTableList(SStreamTriggerReaderInfo *) {
   return TSDB_CODE_OUT_OF_MEMORY;
+}
+
+int32_t failWalResponseBlockEncode(const SSDataBlock *, char *, size_t, int32_t) {
+  terrno = TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+  return -1;
+}
+
+int32_t nearOverflowWalResponseBlockEncodeSize(const SSDataBlock *block) {
+  return block != nullptr && block->info.rows > 0 ? INT32_MAX - 512 : 0;
 }
 
 class VnodeStreamSetTableTest : public ::testing::Test {
@@ -1832,7 +1935,7 @@ class VnodeStreamWalRecoveryTest : public VnodeStreamSetTableTest {
 
   void TearDown() override {
     stub_.reset(walFetchHead);
-    stub_.reset(walNextValidMsg);
+    stub_.reset(walNextStreamMsg);
     stub_.reset(walReaderSeekVer);
     stub_.reset(taosClockGetTime);
     blockDataDestroy(static_cast<SSDataBlock *>(reader_.metaBlock));
@@ -1949,14 +2052,35 @@ class VnodeStreamWalRecoveryTest : public VnodeStreamSetTableTest {
     ASSERT_EQ(ingestUs, vnode_.pWal->writeHead.head.ingestTs);
   }
 
+  void appendEmptySubmitAt(int64_t ver, int64_t ingestUs) {
+    ingestUs_ = ingestUs;
+    stub_.set(taosClockGetTime, ingestTime);
+    SSubmitReq2 submit{};
+    submit.aSubmitTbData = taosArrayInit(0, sizeof(SSubmitTbData));
+    ASSERT_NE(nullptr, submit.aSubmitTbData);
+    appendSubmitRequest(ver, submit);
+    stub_.reset(taosClockGetTime);
+    ASSERT_EQ(ingestUs, vnode_.pWal->writeHead.head.ingestTs);
+  }
+
   void requestMeta(int64_t cursor, int64_t cutoffNs, int32_t expectedCode, int64_t expectedCursor,
-                   std::initializer_list<int64_t> expectedVersions, int64_t widthRefreshVer = -1) {
+                   std::initializer_list<int64_t> expectedVersions, int64_t widthRefreshVer = -1,
+                   bool restartReplayLookup = false, int64_t restartReplayCutoffUs = 0,
+                   int64_t restartReplayEndVer = 0, bool expectedReplayStartResolved = false,
+                   int64_t expectedReplayStartVer = 0, bool requireAllVersions = false,
+                   bool expectedScanIncomplete = false, int64_t expectedVerTime = -1,
+                   int64_t historyVersion = 0) {
     SSTriggerPullRequestUnion req = {};
     req.base.type = STRIGGER_PULL_WAL_META_NEW;
     req.base.streamId = task_.task.streamId;
     req.base.readerTaskId = task_.task.taskId;
     req.walMetaNewReq.lastVer = cursor;
     req.walMetaNewReq.ctime = cutoffNs;
+    req.walMetaNewReq.requireAllVersions = requireAllVersions;
+    req.walMetaNewReq.restartReplayLookup = restartReplayLookup;
+    req.walMetaNewReq.restartReplayCutoffUs = restartReplayCutoffUs;
+    req.walMetaNewReq.restartReplayEndVer = restartReplayEndVer;
+    req.walMetaNewReq.historyVersion = historyVersion;
     int32_t length = tSerializeSTriggerPullRequest(nullptr, 0, &req.base);
     ASSERT_GT(length, 0);
     std::vector<char> content(sizeof(SMsgHead) + length);
@@ -1972,10 +2096,41 @@ class VnodeStreamWalRecoveryTest : public VnodeStreamSetTableTest {
     ASSERT_EQ(1, gPullResponseCount);
     ASSERT_EQ(expectedCode, gPullResponseCode);
     if (expectedCode == TSDB_CODE_STREAM_NO_DATA) {
-      ASSERT_EQ(2 * sizeof(int64_t), response_.size());
+      int32_t payloadLen = static_cast<int32_t>(response_.size());
+      bool    replayStartResolved = false;
+      int64_t replayStartVer = 0;
+      if (payloadLen >= static_cast<int32_t>(4 * sizeof(int64_t))) {
+        int64_t marker = 0;
+        memcpy(&marker, response_.data() + payloadLen - 2 * sizeof(int64_t), sizeof(marker));
+        if (marker == STREAM_WAL_EMPTY_REPLAY_MARKER) {
+          memcpy(&replayStartVer, response_.data() + payloadLen - sizeof(int64_t),
+                 sizeof(replayStartVer));
+          replayStartResolved = true;
+          payloadLen -= 2 * sizeof(int64_t);
+        }
+      }
+      ASSERT_TRUE(payloadLen == static_cast<int32_t>(2 * sizeof(int64_t)) ||
+                  payloadLen == static_cast<int32_t>(3 * sizeof(int64_t)));
       int64_t nextVer = -1;
+      int64_t verTime = 0;
       memcpy(&nextVer, response_.data(), sizeof(nextVer));
+      memcpy(&verTime, response_.data() + sizeof(int64_t), sizeof(verTime));
+      bool scanIncomplete = false;
+      if (payloadLen == static_cast<int32_t>(3 * sizeof(int64_t))) {
+        int64_t flag = 0;
+        memcpy(&flag, response_.data() + 2 * sizeof(int64_t), sizeof(flag));
+        ASSERT_TRUE(flag == 0 || flag == 1);
+        scanIncomplete = flag == 1;
+      }
       EXPECT_EQ(expectedCursor, nextVer);
+      EXPECT_EQ(expectedScanIncomplete, scanIncomplete);
+      if (expectedVerTime >= 0) {
+        EXPECT_EQ(expectedVerTime, verTime);
+      }
+      EXPECT_EQ(expectedReplayStartResolved, replayStartResolved);
+      if (expectedReplayStartResolved) {
+        EXPECT_EQ(expectedReplayStartVer, replayStartVer);
+      }
     } else if (expectedCode == 0) {
       SSDataBlock        meta = {};
       SSDataBlock        deleted = {};
@@ -1986,6 +2141,14 @@ class VnodeStreamWalRecoveryTest : public VnodeStreamSetTableTest {
       rsp.tableBlock = &tables;
       EXPECT_EQ(0, tDeserializeSStreamWalDataResponse(response_.data(), response_.size(), &rsp, nullptr));
       EXPECT_EQ(expectedCursor, rsp.ver);
+      EXPECT_EQ(expectedScanIncomplete, rsp.walScanIncomplete);
+      if (expectedVerTime >= 0) {
+        EXPECT_EQ(expectedVerTime, rsp.verTime);
+      }
+      EXPECT_EQ(expectedReplayStartResolved, rsp.restartReplayResolved);
+      if (expectedReplayStartResolved) {
+        EXPECT_EQ(expectedReplayStartVer, rsp.replayStartVer);
+      }
       if (widthRefreshVer >= 0) {
         EXPECT_EQ(1, tables.info.rows);
         if (tables.info.rows == 1) {
@@ -2010,17 +2173,118 @@ class VnodeStreamWalRecoveryTest : public VnodeStreamSetTableTest {
     }
   }
 
+  void requestRestartMetaData(int64_t cursor, int64_t restartEndVer, int64_t restartCutoffUs,
+                              int64_t expectedCursor, int64_t expectedReplayStart,
+                              std::initializer_list<int64_t> expectedVersions,
+                              int32_t expectedCode = TSDB_CODE_SUCCESS, bool requireAllVersions = false,
+                              bool expectedScanIncomplete = false, int64_t expectedVerTime = -1) {
+    SSTriggerPullRequestUnion req = {};
+    req.base.type = STRIGGER_PULL_WAL_META_DATA_NEW;
+    req.base.streamId = task_.task.streamId;
+    req.base.readerTaskId = task_.task.taskId;
+    req.walMetaDataNewReq.lastVer = cursor;
+    req.walMetaDataNewReq.requireAllVersions = requireAllVersions;
+    req.walMetaDataNewReq.restartReplayLookup = true;
+    req.walMetaDataNewReq.restartReplayCutoffUs = restartCutoffUs;
+    req.walMetaDataNewReq.restartReplayEndVer = restartEndVer;
+    int32_t length = tSerializeSTriggerPullRequest(nullptr, 0, &req.base);
+    ASSERT_GT(length, 0);
+    std::vector<char> content(sizeof(SMsgHead) + length);
+    ASSERT_EQ(length, tSerializeSTriggerPullRequest(content.data() + sizeof(SMsgHead), length, &req.base));
+    SRpcMsg msg = {};
+    msg.msgType = TDMT_STREAM_TRIGGER_PULL;
+    msg.pCont = content.data();
+    msg.contLen = static_cast<int32_t>(content.size());
+    response_.clear();
+    gPullResponseCount = 0;
+    const int32_t code = vnodeProcessStreamReaderMsg(&vnode_, &msg, nullptr);
+    ASSERT_EQ(expectedCode == TSDB_CODE_STREAM_NO_DATA ? 0 : expectedCode, code);
+    ASSERT_EQ(1, gPullResponseCount);
+    ASSERT_EQ(expectedCode, gPullResponseCode);
+    if (expectedCode == TSDB_CODE_STREAM_NO_DATA) {
+      int32_t payloadLen = static_cast<int32_t>(response_.size());
+      bool    replayStartResolved = false;
+      int64_t replayStartVer = 0;
+      ASSERT_GE(payloadLen, static_cast<int32_t>(4 * sizeof(int64_t)));
+      int64_t marker = 0;
+      memcpy(&marker, response_.data() + payloadLen - 2 * sizeof(int64_t), sizeof(marker));
+      ASSERT_EQ(STREAM_WAL_EMPTY_REPLAY_MARKER, marker);
+      memcpy(&replayStartVer, response_.data() + payloadLen - sizeof(int64_t), sizeof(replayStartVer));
+      replayStartResolved = true;
+      payloadLen -= 2 * sizeof(int64_t);
+      ASSERT_TRUE(payloadLen == static_cast<int32_t>(2 * sizeof(int64_t)) ||
+                  payloadLen == static_cast<int32_t>(3 * sizeof(int64_t)));
+      int64_t nextVer = -1;
+      int64_t verTime = 0;
+      memcpy(&nextVer, response_.data(), sizeof(nextVer));
+      memcpy(&verTime, response_.data() + sizeof(int64_t), sizeof(verTime));
+      bool scanIncomplete = false;
+      if (payloadLen == static_cast<int32_t>(3 * sizeof(int64_t))) {
+        int64_t flag = 0;
+        memcpy(&flag, response_.data() + 2 * sizeof(int64_t), sizeof(flag));
+        ASSERT_TRUE(flag == 0 || flag == 1);
+        scanIncomplete = flag == 1;
+      }
+      EXPECT_EQ(expectedCursor, nextVer);
+      EXPECT_EQ(expectedScanIncomplete, scanIncomplete);
+      if (expectedVerTime >= 0) {
+        EXPECT_EQ(expectedVerTime, verTime);
+      }
+      EXPECT_TRUE(replayStartResolved);
+      EXPECT_EQ(expectedReplayStart, replayStartVer);
+      return;
+    }
+    if (expectedCode != TSDB_CODE_SUCCESS) {
+      return;
+    }
+
+    SSDataBlock        data = {};
+    SSDataBlock        meta = {};
+    SSDataBlock        deleted = {};
+    SSDataBlock        tables = {};
+    SSTriggerWalNewRsp rsp = {};
+    rsp.dataBlock = &data;
+    rsp.metaBlock = &meta;
+    rsp.deleteBlock = &deleted;
+    rsp.tableBlock = &tables;
+    SArray *slices = taosArrayInit(4, 3 * sizeof(int64_t));
+    ASSERT_NE(nullptr, slices);
+    ASSERT_EQ(0, tDeserializeSStreamWalDataResponse(response_.data(), response_.size(), &rsp, slices));
+    EXPECT_EQ(expectedCursor, rsp.ver);
+    EXPECT_EQ(expectedScanIncomplete, rsp.walScanIncomplete);
+    if (expectedVerTime >= 0) {
+      EXPECT_EQ(expectedVerTime, rsp.verTime);
+    }
+    EXPECT_TRUE(rsp.restartReplayResolved);
+    EXPECT_EQ(expectedReplayStart, rsp.replayStartVer);
+    EXPECT_EQ(expectedVersions.size(), meta.info.rows);
+    std::vector<int64_t> actual;
+    if (meta.info.rows > 0) {
+      auto *versions = static_cast<SColumnInfoData *>(taosArrayGet(meta.pDataBlock, 3));
+      for (int32_t i = 0; i < meta.info.rows; ++i) {
+        actual.push_back(*reinterpret_cast<int64_t *>(colDataGetData(versions, i)));
+      }
+    }
+    EXPECT_EQ(std::vector<int64_t>(expectedVersions), actual);
+    blockDataFreeRes(&data);
+    blockDataFreeRes(&meta);
+    blockDataFreeRes(&deleted);
+    blockDataFreeRes(&tables);
+    taosArrayDestroy(slices);
+  }
+
   void request(int32_t type, std::initializer_list<int64_t> versions, int32_t expectedCode,
-               std::initializer_list<int64_t> expectedVersions) {
+               const std::vector<int64_t> &expectedVersions,
+               const std::vector<int64_t> &rangeUids = {101LL, 102LL}) {
     SSTriggerPullRequestUnion req = {};
     req.base.type = static_cast<decltype(req.base.type)>(type);
     req.base.streamId = task_.task.streamId;
     req.base.readerTaskId = task_.task.taskId;
     req.walDataNewReq.versions = taosArrayInit(versions.size(), sizeof(int64_t));
     for (int64_t ver : versions) ASSERT_NE(nullptr, taosArrayPush(req.walDataNewReq.versions, &ver));
-    req.walDataNewReq.ranges = tSimpleHashInit(2, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT));
+    req.walDataNewReq.ranges = tSimpleHashInit(rangeUids.size(), taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT));
     const int64_t range[] = {INT64_MIN, INT64_MAX};
-    for (int64_t uid : {101LL, 102LL}) {
+    for (int64_t uid : rangeUids) {
       ASSERT_EQ(0, tSimpleHashPut(req.walDataNewReq.ranges, &uid, sizeof(uid), range, sizeof(range)));
     }
     int32_t length = tSerializeSTriggerPullRequest(nullptr, 0, &req.base);
@@ -2035,6 +2299,7 @@ class VnodeStreamWalRecoveryTest : public VnodeStreamSetTableTest {
     msg.contLen = content.size();
     response_.clear();
     gPullResponseCount = 0;
+    gPullResponseContLen = 0;
     const int32_t code = vnodeProcessStreamReaderMsg(&vnode_, &msg, nullptr);
     ASSERT_EQ(expectedCode == TSDB_CODE_STREAM_NO_DATA ? 0 : expectedCode, code);
     ASSERT_EQ(1, gPullResponseCount);
@@ -2080,8 +2345,11 @@ class VnodeStreamWalRecoveryTest : public VnodeStreamSetTableTest {
 
   static void captureResponse(SRpcMsg *response) {
     gPullResponseCode = response->code;
+    gPullResponseContLen = response->contLen;
     ++gPullResponseCount;
-    if (response->contLen > 0) {
+    if (response->contLen > kMaxTestResponseBytes) {
+      ADD_FAILURE() << "unexpected oversized test response: " << response->contLen;
+    } else if (response->contLen > 0) {
       auto *data = static_cast<char *>(response->pCont);
       active_->response_.assign(data, data + response->contLen);
     }
@@ -2092,17 +2360,57 @@ class VnodeStreamWalRecoveryTest : public VnodeStreamSetTableTest {
     auto *self = active_;
     self->stub_.reset(walFetchHead);
     const bool recycle = ++self->headCalls_ == self->recycleAt_;
-    if (recycle) self->recycleBefore(2);
+    if (recycle) self->recycleBefore(self->recycleToVer_);
     int32_t code = recycle && self->headError_ != 0 ? self->headError_ : walFetchHead(reader, ver);
     self->stub_.set(walFetchHead, fetchWithRetention);
     return code;
   }
 
-  static int32_t checkReadBeforeEnd(SWalReader *reader, bool meta) {
+  // Simulate retention after a file lookup selected the old segment but before
+  // walReadChangeFile reopened it: the old file handles are closed while the
+  // reader still records the previously open segment.
+  static int32_t fetchStaleSegmentAfterRetention(SWalReader *reader, int64_t ver) {
+    auto *self = active_;
+    self->stub_.reset(walFetchHead);
+    int32_t code = TSDB_CODE_SUCCESS;
+    if (++self->headCalls_ == self->recycleAt_) {
+      EXPECT_EQ(3, reader->curFileFirstVer);
+      (void)taosCloseFile(&reader->pIdxFile);
+      (void)taosCloseFile(&reader->pLogFile);
+      self->recycleBefore(self->recycleToVer_);
+      code = TAOS_SYSTEM_ERROR(ENOENT);
+    } else {
+      code = walFetchHead(reader, ver);
+    }
+    self->stub_.set(walFetchHead, fetchStaleSegmentAfterRetention);
+    return code;
+  }
+
+  // Simulate WAL retention racing the time lookup after a successful probe.
+  static int32_t fetchAndRecycleAfter(SWalReader *reader, int64_t ver) {
+    auto *self = active_;
+    self->stub_.reset(walFetchHead);
+    int32_t code = walFetchHead(reader, ver);
+    self->stub_.set(walFetchHead, fetchAndRecycleAfter);
+    if (code == TSDB_CODE_SUCCESS && ++self->headCalls_ == self->recycleAt_) {
+      self->recycleBefore(self->recycleToVer_);
+    }
+    return code;
+  }
+
+  static int32_t checkReadBeforeEnd(SWalReader *reader, bool archiveOnly, bool *archive) {
     if (reader->curVersion >= 1) return TSDB_CODE_WAL_FILE_CORRUPTED;
-    active_->stub_.reset(walNextValidMsg);
-    int32_t code = walNextValidMsg(reader, meta);
-    active_->stub_.set(walNextValidMsg, checkReadBeforeEnd);
+    active_->stub_.reset(walNextStreamMsg);
+    int32_t code = walNextStreamMsg(reader, archiveOnly, archive);
+    active_->stub_.set(walNextStreamMsg, checkReadBeforeEnd);
+    return code;
+  }
+
+  static int32_t readWithOneMsElapsed(SWalReader *reader, bool archiveOnly, bool *archive) {
+    active_->stub_.reset(walNextStreamMsg);
+    int32_t code = walNextStreamMsg(reader, archiveOnly, archive);
+    active_->stub_.set(walNextStreamMsg, readWithOneMsElapsed);
+    active_->ingestUs_ += 1000;
     return code;
   }
 
@@ -2115,11 +2423,21 @@ class VnodeStreamWalRecoveryTest : public VnodeStreamSetTableTest {
   }
 
   static int32_t failedHead(SWalReader *, int64_t) { return active_->headError_; }
-  static int32_t advanceAfterCaughtUp(SWalReader *reader, bool scanMeta) {
-    active_->stub_.reset(walNextValidMsg);
-    int32_t code = walNextValidMsg(reader, scanMeta);
+
+  static int32_t failBodyBeforeReplayStart(SWalReader *reader, bool archiveOnly, bool *archive) {
+    auto *self = active_;
+    self->stub_.reset(walNextStreamMsg);
+    int32_t code = reader->curVersion < self->minBodyVer_
+                       ? TSDB_CODE_WAL_FILE_CORRUPTED
+                       : walNextStreamMsg(reader, archiveOnly, archive);
+    self->stub_.set(walNextStreamMsg, failBodyBeforeReplayStart);
+    return code;
+  }
+  static int32_t advanceAfterCaughtUp(SWalReader *reader, bool archiveOnly, bool *archive) {
+    active_->stub_.reset(walNextStreamMsg);
+    int32_t code = walNextStreamMsg(reader, archiveOnly, archive);
     if (code == TSDB_CODE_WAL_LOG_NOT_EXIST) walApplyVer(reader->pWal, 1);
-    active_->stub_.set(walNextValidMsg, advanceAfterCaughtUp);
+    active_->stub_.set(walNextStreamMsg, advanceAfterCaughtUp);
     return code;
   }
 
@@ -2143,7 +2461,9 @@ class VnodeStreamWalRecoveryTest : public VnodeStreamSetTableTest {
   STSchema                          *schema_ = nullptr;
   int32_t                            headCalls_ = 0;
   int32_t                            recycleAt_ = 0;
+  int64_t                            recycleToVer_ = 2;
   int32_t                            headError_ = 0;
+  int64_t                            minBodyVer_ = -1;
   int64_t                            ingestUs_ = 0;
 };
 
@@ -3203,6 +3523,77 @@ class VnodeStreamTimeAlignWalTest : public VnodeStreamWalRecoveryTest {
     response_.clear();
     return vnodeProcessStreamReaderMsg(&vnode_, &msg, nullptr);
   }
+
+  void expectRetiredArchiveProbe(ESTriggerPullType type) {
+    task_.task.flags |= STREAM_FLAG_EXTEND_ARCHIVE_BUDGET;
+    vnode_.pWal->cfg.segSize = 1;
+    std::vector<char> body(4 * 1024 * 1024, 0);
+    reinterpret_cast<SSubmitReq2Msg *>(body.data())->version = htobe64(SUBMIT_REQ_MSG_VERSION_ARCHIVE);
+    appendSubmitBody(0, body);
+    appendSubmitBody(1, body);
+    append(2, 101);
+    ingestUs_ = taosGetTimestampUs();
+    stub_.set(taosClockGetTime, ingestTime);
+    recycleAt_ = 2;
+    stub_.set(walFetchHead, fetchWithRetention);
+    SSTriggerPullRequestUnion page{};
+    page.base.type = type;
+    if (type == STRIGGER_PULL_WAL_META_NEW) page.walMetaNewReq.ctime = INT64_MAX;
+    page.base.sessionId = STREAM_TRIGGER_REALTIME_SESSIONID;
+    ASSERT_EQ(0, request(page));
+    EXPECT_EQ(2, headCalls_);
+    ASSERT_EQ(2, walGetFirstVer(vnode_.pWal));
+    ASSERT_EQ(TSDB_CODE_STREAM_NO_DATA, gPullResponseCode);
+    int64_t values[3]{};
+    ASSERT_EQ(sizeof(values), response_.size());
+    memcpy(values, response_.data(), sizeof(values));
+    EXPECT_EQ(1, values[0]);
+    EXPECT_GT(values[1], 0);
+    EXPECT_EQ(1, values[2]);
+    if (type == STRIGGER_PULL_WAL_META_NEW) {
+      requestMeta(values[0], INT64_MAX, 0, 3, {2});
+      return;
+    }
+    page.walMetaDataNewReq.lastVer = values[0];
+    ASSERT_EQ(0, request(page));
+    ASSERT_EQ(TSDB_CODE_STREAM_NO_DATA, gPullResponseCode);
+    ASSERT_EQ(2 * sizeof(int64_t), response_.size());
+    memcpy(&page.walMetaDataNewReq.lastVer, response_.data(), sizeof(int64_t));
+    ASSERT_EQ(2, page.walMetaDataNewReq.lastVer);
+    ASSERT_EQ(0, request(page));
+    ASSERT_EQ(0, gPullResponseCode);
+    ASSERT_NE(nullptr, reader_.metaBlock);
+    ASSERT_EQ(1, static_cast<SSDataBlock *>(reader_.metaBlock)->info.rows);
+  }
+
+  void expectArchivePage(int64_t first, int64_t next, bool incomplete, int32_t pages = 1) {
+    for (auto type : {STRIGGER_PULL_WAL_META_NEW, STRIGGER_PULL_WAL_META_DATA_NEW}) {
+      SCOPED_TRACE(type);
+      SSTriggerPullRequestUnion page{};
+      page.base.type = type;
+      page.base.sessionId = STREAM_TRIGGER_REALTIME_SESSIONID;
+      if (type == STRIGGER_PULL_WAL_META_NEW) {
+        page.walMetaNewReq.lastVer = first;
+        page.walMetaNewReq.ctime = INT64_MAX;
+      } else {
+        page.walMetaDataNewReq.lastVer = first;
+      }
+      ASSERT_EQ(0, request(page));
+      ASSERT_EQ(TSDB_CODE_STREAM_NO_DATA, gPullResponseCode);
+      int64_t values[3] = {};
+      ASSERT_EQ((incomplete ? 3 : 2) * sizeof(int64_t) + (pages - 1) * 2 * sizeof(int64_t), response_.size());
+      memcpy(values, response_.data(), (incomplete ? 3 : 2) * sizeof(int64_t));
+      EXPECT_EQ(next, values[0]);
+      for (int32_t i = 1; i < pages; ++i) {
+        int64_t boundary[2] = {};
+        memcpy(boundary, response_.data() + (1 + 2 * i) * sizeof(int64_t), sizeof(boundary));
+        EXPECT_EQ(next + i, boundary[0]);
+        EXPECT_GT(boundary[1], 0);
+      }
+      EXPECT_GT(values[1], 0);
+      EXPECT_EQ(incomplete ? 1 : 0, values[2]);
+    }
+  }
 };
 
 TEST_F(VnodeStreamTimeAlignWalTest, ForeignSubmitsDeletesAndLaterRowsDoNotChangeTheFrozenPrefix) {
@@ -3564,10 +3955,302 @@ TEST_P(VnodeLocalWalLayoutTest, MixedPrecisionRowAndColumnSubmitsKeepPhysicalKey
 
 INSTANTIATE_TEST_SUITE_P(ReaderWidths, VnodeLocalWalLayoutTest, ::testing::Bool());
 
+TEST_F(VnodeStreamTimeAlignWalTest, ArchiveBudgetStopsBeforeLaterInput) {
+  task_.task.flags = STREAM_FLAG_TRIGGER_READER;
+  std::vector<char> body(4 * 1024 * 1024, 0);
+  reinterpret_cast<SSubmitReq2Msg *>(body.data())->version = htobe64(SUBMIT_REQ_MSG_VERSION_ARCHIVE);
+  appendSubmitBody(0, body);
+  appendSubmitBody(1, body);
+  append(2, 101);
+  ingestUs_ = taosGetTimestampUs();
+  stub_.set(taosClockGetTime, ingestTime);
+  expectArchivePage(0, 1, true);
+  expectArchivePage(1, 2, true);
+
+  // The extension can combine both archive records, but cannot consume the first live input.
+  task_.task.flags |= STREAM_FLAG_EXTEND_ARCHIVE_BUDGET;
+  expectArchivePage(0, 1, true, 2);
+  requestMeta(2, INT64_MAX, 0, 3, {2});
+}
+
+TEST_F(VnodeStreamTimeAlignWalTest, ArchiveReadAheadRequiresNoPeriodicVtableCheck) {
+  task_.task.flags |= STREAM_FLAG_EXTEND_ARCHIVE_BUDGET;
+  std::vector<char> body(4 * 1024 * 1024, 0);
+  reinterpret_cast<SSubmitReq2Msg *>(body.data())->version = htobe64(SUBMIT_REQ_MSG_VERSION_ARCHIVE);
+  for (int64_t ver = 0; ver < 3; ++ver) appendSubmitBody(ver, body);
+  ingestUs_ = taosGetTimestampUs();
+  stub_.set(taosClockGetTime, ingestTime);
+
+  SStreamVTableInfoCache cache{};
+  ASSERT_EQ(0, streamVTableInfoCacheInit(&cache));
+  reader_.vtbCache = &cache;
+  expectArchivePage(0, 1, true, 3);
+  // The check is throttled now, but may become due before the next logical page.
+  cache.valid = true;
+  cache.lastCheckMs = taosGetTimestampMs();
+  expectArchivePage(0, 1, true);
+  cache.lastCheckMs = 0;
+  expectArchivePage(1, 2, true);
+  EXPECT_GT(cache.lastCheckMs, 0);
+  reader_.vtbCache = nullptr;
+  streamVTableInfoCacheDestroy(&cache);
+}
+
+TEST_F(VnodeStreamTimeAlignWalTest, ArchiveProbePropagatesRetainedReadErrors) {
+  task_.task.flags |= STREAM_FLAG_EXTEND_ARCHIVE_BUDGET;
+  std::vector<char> body(4 * 1024 * 1024, 0);
+  reinterpret_cast<SSubmitReq2Msg *>(body.data())->version = htobe64(SUBMIT_REQ_MSG_VERSION_ARCHIVE);
+  appendSubmitBody(0, body);
+  appendSubmitBody(1, body);
+  ingestUs_ = taosGetTimestampUs();
+  stub_.set(taosClockGetTime, ingestTime);
+  stub_.set(walNextStreamMsg, checkReadBeforeEnd);
+  for (auto type : {STRIGGER_PULL_WAL_META_NEW, STRIGGER_PULL_WAL_META_DATA_NEW}) {
+    SSTriggerPullRequestUnion page{};
+    page.base.type = type;
+    page.base.sessionId = STREAM_TRIGGER_REALTIME_SESSIONID;
+    if (type == STRIGGER_PULL_WAL_META_NEW) page.walMetaNewReq.ctime = INT64_MAX;
+    EXPECT_EQ(TSDB_CODE_WAL_FILE_CORRUPTED, request(page));
+  }
+}
+
+TEST_F(VnodeStreamTimeAlignWalTest, ArchiveProbeReturnsCompletedMetaPageWhenNextSegmentIsRetired) {
+  expectRetiredArchiveProbe(STRIGGER_PULL_WAL_META_NEW);
+}
+
+TEST_F(VnodeStreamTimeAlignWalTest, ArchiveProbeReturnsCompletedCombinedPageWhenNextSegmentIsRetired) {
+  expectRetiredArchiveProbe(STRIGGER_PULL_WAL_META_DATA_NEW);
+}
+
+TEST_F(VnodeStreamTimeAlignWalTest, ArchiveBudgetYieldsAtFourMiBOnFastReadsAndMixedPages) {
+  task_.task.flags |= STREAM_FLAG_EXTEND_ARCHIVE_BUDGET;
+  std::vector<char> body(2 * 1024 * 1024, 0);
+  reinterpret_cast<SSubmitReq2Msg *>(body.data())->version = htobe64(SUBMIT_REQ_MSG_VERSION_ARCHIVE);
+  appendSubmitBody(0, body);
+  appendSubmitBody(1, body);
+  append(2, 101);
+  ingestUs_ = taosGetTimestampUs();
+  stub_.set(taosClockGetTime, ingestTime);
+  expectArchivePage(0, 2, true);
+  requestMeta(2, INT64_MAX, 0, 3, {2});
+
+  // The combined reader revisits the same versions to materialize live rows on a mixed page.
+  appendSubmitBody(3, body);
+  appendSubmitBody(4, body);
+  SSTriggerPullRequestUnion mixed{};
+  mixed.base.type = STRIGGER_PULL_WAL_META_DATA_NEW;
+  mixed.walMetaDataNewReq.lastVer = 2;
+  ASSERT_EQ(0, request(mixed));
+  ASSERT_EQ(0, gPullResponseCode);
+  SSDataBlock        meta{}, data{};
+  SSTriggerWalNewRsp rsp{};
+  rsp.metaBlock = &meta;
+  rsp.dataBlock = &data;
+  SArray *slices = taosArrayInit(1, 3 * sizeof(int64_t));
+  ASSERT_NE(nullptr, slices);
+  EXPECT_EQ(0, tDeserializeSStreamWalDataResponse(response_.data(), response_.size(), &rsp, slices));
+  EXPECT_EQ(5, rsp.ver);
+  EXPECT_TRUE(rsp.walScanIncomplete);
+  EXPECT_EQ(1, meta.info.rows);
+  EXPECT_EQ(1, data.info.rows);
+  blockDataFreeRes(&meta);
+  blockDataFreeRes(&data);
+  taosArrayDestroy(slices);
+  taosArrayDestroy(rsp.groupInfos);
+}
+
+TEST_F(VnodeStreamTimeAlignWalTest, StrictReplayDoesNotRereadRetiredArchivePrefix) {
+  vnode_.pWal->cfg.segSize = 1;
+  std::vector<char> body(64 * 1024, 0);
+  reinterpret_cast<SSubmitReq2Msg *>(body.data())->version = htobe64(SUBMIT_REQ_MSG_VERSION_ARCHIVE);
+  appendSubmitBody(0, body);
+  appendSubmitBody(1, body);
+  append(2, 101);
+  recycleAt_ = 4;  // Retire versions 0 and 1 on the first read of the data pass.
+  stub_.set(walFetchHead, fetchWithRetention);
+  SSTriggerPullRequestUnion page{};
+  page.base.type = STRIGGER_PULL_WAL_META_DATA_NEW;
+  page.walMetaDataNewReq.requireAllVersions = true;
+  ASSERT_EQ(0, request(page));
+  ASSERT_EQ(0, gPullResponseCode);
+  ASSERT_EQ(4, headCalls_);
+  ASSERT_EQ(2, walGetFirstVer(vnode_.pWal));
+  SSDataBlock        meta{}, data{};
+  SSTriggerWalNewRsp rsp{};
+  rsp.metaBlock = &meta;
+  rsp.dataBlock = &data;
+  SArray *slices = taosArrayInit(1, 3 * sizeof(int64_t));
+  ASSERT_NE(nullptr, slices);
+  EXPECT_EQ(0, tDeserializeSStreamWalDataResponse(response_.data(), response_.size(), &rsp, slices));
+  EXPECT_EQ(3, rsp.ver);
+  EXPECT_EQ(1, meta.info.rows);
+  EXPECT_EQ(1, data.info.rows);
+  EXPECT_EQ(1, taosArrayGetSize(slices));
+  blockDataFreeRes(&meta);
+  blockDataFreeRes(&data);
+  taosArrayDestroy(slices);
+  taosArrayDestroy(rsp.groupInfos);
+}
+
+TEST_F(VnodeStreamTimeAlignWalTest, StrictReplayStillFailsWhenLiveInputIsRetired) {
+  vnode_.pWal->cfg.segSize = 1;
+  std::vector<char> body(64 * 1024, 0);
+  reinterpret_cast<SSubmitReq2Msg *>(body.data())->version = htobe64(SUBMIT_REQ_MSG_VERSION_ARCHIVE);
+  appendSubmitBody(0, body);
+  append(1, 101);
+  append(2, 101);
+  recycleAt_ = 4;
+  stub_.set(walFetchHead, fetchWithRetention);
+  SSTriggerPullRequestUnion page{};
+  page.base.type = STRIGGER_PULL_WAL_META_DATA_NEW;
+  page.walMetaDataNewReq.requireAllVersions = true;
+  EXPECT_EQ(TSDB_CODE_WAL_LOG_NOT_EXIST, request(page));
+  EXPECT_EQ(TSDB_CODE_WAL_LOG_NOT_EXIST, gPullResponseCode);
+  EXPECT_EQ(2, walGetFirstVer(vnode_.pWal));
+}
+
+TEST_F(VnodeStreamTimeAlignWalTest, ArchiveBudgetResetsPerPollAndConsumesCrossingRecord) {
+  std::vector<char> body(3 * 1024 * 1024, 0);
+  reinterpret_cast<SSubmitReq2Msg *>(body.data())->version = htobe64(SUBMIT_REQ_MSG_VERSION_ARCHIVE);
+  for (int64_t ver = 0; ver < 5; ++ver) appendSubmitBody(ver, body);
+  expectArchivePage(0, 2, true);
+  expectArchivePage(2, 4, true);
+  expectArchivePage(4, 5, false);
+}
+
+TEST_F(VnodeStreamTimeAlignWalTest, ArchiveBudgetExtendsUntilTimeOrByteLimitAndResetsPerPoll) {
+  task_.task.flags |= STREAM_FLAG_EXTEND_ARCHIVE_BUDGET;
+  vnode_.pWal->cfg.segSize = 96 * 1024 * 1024;
+  std::vector<char> body(4 * 1024 * 1024, 0);
+  reinterpret_cast<SSubmitReq2Msg *>(body.data())->version = htobe64(SUBMIT_REQ_MSG_VERSION_ARCHIVE);
+  for (int64_t ver = 0; ver < 18; ++ver) appendSubmitBody(ver, body);
+
+  ingestUs_ = taosGetTimestampUs();
+  stub_.set(taosClockGetTime, ingestTime);
+  stub_.set(walNextStreamMsg, readWithOneMsElapsed);
+  expectArchivePage(0, 1, true, 2);  // 8 MiB in 2 ms
+  expectArchivePage(2, 3, true, 2);
+  stub_.reset(walNextStreamMsg);
+  expectArchivePage(0, 1, true, 16);  // 64 MiB even if the clock never advances
+  expectArchivePage(16, 17, true, 2);
+  expectArchivePage(18, 18, false);
+}
+
+TEST_F(VnodeStreamTimeAlignWalTest, ArchiveReadAheadPreservesPartialPageBeforeLiveInput) {
+  task_.task.flags |= STREAM_FLAG_EXTEND_ARCHIVE_BUDGET;
+  std::vector<char> body(3 * 1024 * 1024, 0);
+  reinterpret_cast<SSubmitReq2Msg *>(body.data())->version = htobe64(SUBMIT_REQ_MSG_VERSION_ARCHIVE);
+  for (int64_t ver = 0; ver < 3; ++ver) appendSubmitBody(ver, body);
+  append(3, 101);
+  ingestUs_ = taosGetTimestampUs();
+  stub_.set(taosClockGetTime, ingestTime);
+  // The first two records finish one page. The third belongs to the page containing the live row.
+  expectArchivePage(0, 2, true);
+  requestMeta(2, INT64_MAX, 0, 4, {3});
+}
+
+TEST_F(VnodeStreamTimeAlignWalTest, FullyReadArchiveBodiesKeepFourMiBBudget) {
+  task_.task.flags |= STREAM_FLAG_EXTEND_ARCHIVE_BUDGET;
+  vnode_.pWal->cfg.segSize = 8 * 1024 * 1024;
+  std::vector<char> body(32 * 1024, 0);
+  reinterpret_cast<SSubmitReq2Msg *>(body.data())->version = htobe64(SUBMIT_REQ_MSG_VERSION_ARCHIVE);
+  for (int64_t ver = 0; ver < 129; ++ver) appendSubmitBody(ver, body);
+  ingestUs_ = taosGetTimestampUs();
+  stub_.set(taosClockGetTime, ingestTime);
+  expectArchivePage(0, 128, true);
+  expectArchivePage(128, 129, false);
+}
+
+TEST_F(VnodeStreamTimeAlignWalTest, ArchiveReadAheadKeepsBoundedRequestsOnOriginalPages) {
+  task_.task.flags |= STREAM_FLAG_EXTEND_ARCHIVE_BUDGET;
+  std::vector<char> body(4 * 1024 * 1024, 0);
+  reinterpret_cast<SSubmitReq2Msg *>(body.data())->version = htobe64(SUBMIT_REQ_MSG_VERSION_ARCHIVE);
+  ingestUs_ = taosGetTimestampUs();
+  stub_.set(taosClockGetTime, ingestTime);
+  appendSubmitBody(0, body);
+  const int64_t cutoffNs = ingestUs_ * 1000;
+  ++ingestUs_;
+  appendSubmitBody(1, body);
+  SSTriggerPullRequestUnion cutoff{};
+  cutoff.base.type = STRIGGER_PULL_WAL_META_NEW;
+  cutoff.base.sessionId = STREAM_TRIGGER_REALTIME_SESSIONID;
+  cutoff.walMetaNewReq.ctime = cutoffNs;
+  ASSERT_EQ(0, request(cutoff));
+  ASSERT_EQ(TSDB_CODE_STREAM_NO_DATA, gPullResponseCode);
+  ASSERT_EQ(3 * sizeof(int64_t), response_.size());
+  int64_t cursor = 0;
+  memcpy(&cursor, response_.data(), sizeof(cursor));
+  EXPECT_EQ(1, cursor);
+  requestMeta(1, cutoffNs, TSDB_CODE_STREAM_NO_DATA, 1, {});
+
+  stub_.set(walNextStreamMsg, checkReadBeforeEnd);
+  SSTriggerPullRequestUnion page{};
+  page.base.type = STRIGGER_PULL_WAL_META_DATA_NEW;
+  page.base.sessionId = STREAM_TRIGGER_REALTIME_SESSIONID;
+  page.walMetaDataNewReq.endVer = 1;
+  ASSERT_EQ(0, request(page));
+  ASSERT_EQ(TSDB_CODE_STREAM_NO_DATA, gPullResponseCode);
+  ASSERT_EQ(3 * sizeof(int64_t), response_.size());
+  int64_t next = 0;
+  memcpy(&next, response_.data(), sizeof(next));
+  EXPECT_EQ(1, next);
+}
+
+TEST_F(VnodeStreamWalRecoveryTest, ArchiveProbeSkipsTxnPayloadAndPreservesOrdinarySubmit) {
+  vnode_.pWal->cfg.segSize = 16 * 1024 * 1024;
+  std::vector<char> body(5 * 1024 * 1024, 'x');
+  auto *submit = reinterpret_cast<SSubmitReq2Msg *>(body.data());
+  submit->version = htobe64(SUBMIT_REQ_MSG_VERSION_ARCHIVE);
+  SWalSyncInfo sync = {};
+  ASSERT_EQ(0, walAppendLog(vnode_.pWal, 0, TDMT_VND_SUBMIT, sync, body.data(), body.size(), 42, nullptr));
+  submit->version = htobe64(1);
+  appendSubmitBody(1, body);
+  std::unique_ptr<SWalReader, decltype(&walCloseReader)> reader(walOpenReader(vnode_.pWal, 0), walCloseReader);
+  ASSERT_NE(nullptr, reader.get());
+  ASSERT_EQ(0, walReaderSeekVer(reader.get(), 0));
+  bool archive = false;
+  ASSERT_EQ(0, walNextStreamMsg(reader.get(), false, &archive));
+  EXPECT_TRUE(archive);
+  EXPECT_EQ(1, reader->curVersion);
+  EXPECT_LT(reader->capacity, static_cast<int64_t>(body.size()));
+  ASSERT_EQ(0, walNextStreamMsg(reader.get(), true, &archive));
+  ASSERT_FALSE(archive);
+  EXPECT_EQ(1, reader->curVersion);
+  EXPECT_LT(reader->capacity, static_cast<int64_t>(body.size()));
+  ASSERT_EQ(0, walFetchBody(reader.get()));
+  EXPECT_EQ(2, reader->curVersion);
+  EXPECT_EQ(0, memcmp(walContBody(&reader->pHead->head), body.data(), body.size()));
+  ASSERT_EQ(0, walReaderSeekVer(reader.get(), 1));
+  ASSERT_EQ(0, walNextStreamMsg(reader.get(), false, &archive));
+  ASSERT_FALSE(archive);
+  EXPECT_EQ(2, reader->curVersion);
+  EXPECT_EQ(0, memcmp(walContBody(&reader->pHead->head), body.data(), body.size()));
+  // Other WAL consumers still get the original archive payload.
+  ASSERT_EQ(0, walReaderSeekVer(reader.get(), 0));
+  ASSERT_EQ(0, walNextValidMsg(reader.get(), false));
+  EXPECT_EQ(42, walContTxnId(&reader->pHead->head));
+  EXPECT_TRUE(walIsArchiveSubmit(&reader->pHead->head));
+  EXPECT_EQ('x', walContBody(&reader->pHead->head)[body.size() - 1]);
+}
+
+TEST_F(VnodeStreamWalRecoveryTest, TruncatedArchiveDoesNotAdvanceCursor) {
+  std::vector<char> body(1024 * 1024, 0);
+  reinterpret_cast<SSubmitReq2Msg *>(body.data())->version = htobe64(SUBMIT_REQ_MSG_VERSION_ARCHIVE);
+  appendSubmitBody(0, body);
+  ASSERT_EQ(0, taosFtruncateFile(vnode_.pWal->pLogFile, sizeof(SWalCkHead) + body.size() - 1));
+  std::unique_ptr<SWalReader, decltype(&walCloseReader)> reader(walOpenReader(vnode_.pWal, 0), walCloseReader);
+  ASSERT_NE(nullptr, reader.get());
+  ASSERT_EQ(0, walReaderSeekVer(reader.get(), 0));
+  bool archive = false;
+  EXPECT_EQ(TSDB_CODE_WAL_FILE_CORRUPTED, walNextStreamMsg(reader.get(), false, &archive));
+  EXPECT_FALSE(archive);
+  EXPECT_EQ(0, reader->curVersion);
+}
+
 TEST_F(VnodeStreamTimeAlignWalTest, BoundedBodyNeverReadsTheNextRecord) {
   append(0, 101);
   append(1, 101);
-  stub_.set(walNextValidMsg, checkReadBeforeEnd);
+  stub_.set(walNextStreamMsg, checkReadBeforeEnd);
   SSTriggerPullRequestUnion page{};
   page.base.type = STRIGGER_PULL_WAL_META_DATA_NEW;
   page.walMetaDataNewReq.lastVer = 0;
@@ -3645,6 +4328,242 @@ TEST_F(VnodeStreamWalRecoveryTest, MetaCutoffKeepsFirstLaterRecordForNextRequest
   requestMeta(0, 1000002000LL, 0, 2, {0, 1});
   requestMeta(2, 1000003000LL, 0, 3, {2});
   requestMeta(3, INT64_MAX, TSDB_CODE_STREAM_NO_DATA, 3, {});
+}
+
+TEST_F(VnodeStreamWalRecoveryTest, RestartReplayLookupStartsAtFirstIngestTimeBoundary) {
+  for (int64_t ver = 0; ver < 10; ++ver) {
+    appendAt(ver, 1000000 + ver * 1000);
+  }
+  minBodyVer_ = 7;
+  stub_.set(walNextStreamMsg, failBodyBeforeReplayStart);
+  requestMeta(0, INT64_MAX, 0, 10, {7, 8, 9}, -1, true, 1000000 + 7 * 1000, 10, true, 7);
+  stub_.reset(walNextStreamMsg);
+  minBodyVer_ = -1;
+}
+
+TEST_F(VnodeStreamWalRecoveryTest, RestartReplayLookupBeforeFirstRecordStartsAtStartVer) {
+  for (int64_t ver = 0; ver < 4; ++ver) {
+    appendAt(ver, 1000000 + ver * 1000);
+  }
+  requestMeta(0, INT64_MAX, 0, 4, {0, 1, 2, 3}, -1, true, 999999, 4, true, 0);
+}
+
+TEST_F(VnodeStreamWalRecoveryTest, RestartReplayLookupSameStartKeepsBaselineScan) {
+  for (int64_t ver = 0; ver < 10; ++ver) {
+    appendAt(ver, 1000000 + ver * 1000);
+  }
+  requestMeta(0, INT64_MAX, 0, 10, {0, 1, 2, 3, 4, 5, 6, 7, 8, 9}, -1, true, 1000000, 5, true, 0);
+  requestRestartMetaData(0, 5, 1000000, 10, 0, {0, 1, 2, 3, 4, 5, 6, 7, 8, 9});
+}
+
+TEST_F(VnodeStreamWalRecoveryTest, RestartReplayLookupSameStartRunsHistoryValidation) {
+  for (int64_t ver = 0; ver < 10; ++ver) {
+    appendAt(ver, 1000000 + ver * 1000);
+  }
+  requestMeta(0, INT64_MAX, TSDB_CODE_INVALID_MSG, 0, {}, -1, true, 1000000, 5, true, 0, true, false, -1,
+              1);
+  requestMeta(0, INT64_MAX, 0, 5, {2, 3, 4}, -1, true, 1000000 + 2 * 1000, 5, true, 2, true, true, -1, 1);
+}
+
+TEST_F(VnodeStreamWalRecoveryTest, RestartReplayLookupPastCheckpointReturnsEmptyAtSavedVer) {
+  for (int64_t ver = 0; ver < 5; ++ver) {
+    appendAt(ver, 1000000 + ver * 1000);
+  }
+  requestMeta(0, INT64_MAX, TSDB_CODE_STREAM_NO_DATA, 5, {}, -1, true, 1000001 + 5 * 1000, 5, true, 5);
+}
+
+TEST_F(VnodeStreamWalRecoveryTest, RestartReplayEmptyPagesCarryResolvedStart) {
+  for (int64_t ver = 0; ver < 5; ++ver) {
+    appendEmptySubmitAt(ver, 1000000 + ver * 1000);
+  }
+  const int64_t cutoffUs = 1000000 + 2 * 1000;
+  requestMeta(0, INT64_MAX, TSDB_CODE_STREAM_NO_DATA, 5, {}, -1, true, cutoffUs, 5, true, 2);
+  requestRestartMetaData(0, 5, cutoffUs, 5, 2, {}, TSDB_CODE_STREAM_NO_DATA);
+}
+
+TEST_F(VnodeStreamWalRecoveryTest, RestartReplayEndCapsRecoveryWithoutLookup) {
+  for (int64_t ver = 0; ver < 6; ++ver) {
+    appendAt(ver, 1000000 + ver * 1000);
+  }
+  requestMeta(0, INT64_MAX, 0, 4, {0, 1, 2, 3}, -1, false, 0, 4, false, 0, false, true);
+}
+
+TEST_F(VnodeStreamWalRecoveryTest, RestartReplayMetaDataUsesCutoffAndCapsAtSaved) {
+  for (int64_t ver = 0; ver < 10; ++ver) {
+    appendAt(ver, 1000000 + ver * 1000);
+  }
+  requestRestartMetaData(0, 10, 1000000 + 7 * 1000, 10, 7, {7, 8, 9});
+}
+
+TEST_F(VnodeStreamWalRecoveryTest, RestartReplayLookupStrictAllowsRetiredPrefixBeforeResolvedStart) {
+  for (int64_t ver = 0; ver < 10; ++ver) {
+    appendAt(ver, 1000000 + ver * 1000);
+  }
+  recycleBefore(5);
+  const int64_t cutoffUs = 1000000 + 7 * 1000;
+  requestMeta(0, INT64_MAX, 0, 10, {7, 8, 9}, -1, true, cutoffUs, 10, true, 7, true);
+  requestRestartMetaData(0, 10, cutoffUs, 10, 7, {7, 8, 9}, TSDB_CODE_SUCCESS, true);
+}
+
+TEST_F(VnodeStreamWalRecoveryTest, RestartReplayLookupStrictAcceptsExpiredHistoryBeforeSaved) {
+  for (int64_t ver = 0; ver < 10; ++ver) {
+    appendAt(ver, 1000000 + ver * 1000);
+  }
+  recycleBefore(5);
+  const int64_t cutoffUs = 1000000 + 10 * 1000;
+  requestMeta(0, INT64_MAX, TSDB_CODE_STREAM_NO_DATA, 10, {}, -1, true, cutoffUs, 10, true, 10, true);
+  requestRestartMetaData(0, 10, cutoffUs, 10, 10, {}, TSDB_CODE_STREAM_NO_DATA, true);
+}
+
+TEST_F(VnodeStreamWalRecoveryTest, RestartReplayLookupStrictRejectsUnprovenRecycledPrefix) {
+  for (int64_t ver = 0; ver < 10; ++ver) {
+    appendAt(ver, 1000000 + ver * 1000);
+  }
+  recycleBefore(5);
+  const int64_t cutoffUs = 1000000 + 5 * 1000;
+  requestMeta(0, INT64_MAX, TSDB_CODE_WAL_LOG_NOT_EXIST, 0, {}, -1, true, cutoffUs, 10, false, 0, true);
+  requestRestartMetaData(0, 10, cutoffUs, 0, 0, {}, TSDB_CODE_WAL_LOG_NOT_EXIST, true);
+}
+
+TEST_F(VnodeStreamWalRecoveryTest, RestartReplayLookupStrictUsesSavedBoundaryHeaderMeta) {
+  const int64_t ingestUs = 1000000 + 10 * 1000;
+  for (int64_t ver = 0; ver <= 10; ++ver) {
+    appendAt(ver, 1000000 + ver * 1000);
+  }
+  recycleBefore(10);
+  const int64_t cutoffUs = ingestUs + 1;
+  requestMeta(0, INT64_MAX, TSDB_CODE_STREAM_NO_DATA, 10, {}, -1, true, cutoffUs, 10, true, 10, true, true,
+              ingestUs);
+}
+
+TEST_F(VnodeStreamWalRecoveryTest, RestartReplayLookupStrictUsesSavedBoundaryHeaderMetaData) {
+  const int64_t ingestUs = 1000000 + 10 * 1000;
+  for (int64_t ver = 0; ver <= 10; ++ver) {
+    appendAt(ver, 1000000 + ver * 1000);
+  }
+  recycleBefore(10);
+  const int64_t cutoffUs = ingestUs + 1;
+  requestRestartMetaData(0, 10, cutoffUs, 10, 10, {}, TSDB_CODE_STREAM_NO_DATA, true, true, ingestUs);
+}
+
+TEST_F(VnodeStreamWalRecoveryTest, RestartReplayLookupStrictRejectsUnexpiredSavedHeaderMeta) {
+  const int64_t ingestUs = 1000000 + 10 * 1000;
+  for (int64_t ver = 0; ver <= 10; ++ver) {
+    appendAt(ver, 1000000 + ver * 1000);
+  }
+  recycleBefore(10);
+  requestMeta(0, INT64_MAX, TSDB_CODE_WAL_LOG_NOT_EXIST, 0, {}, -1, true, ingestUs, 10, false, 0, true);
+}
+
+TEST_F(VnodeStreamWalRecoveryTest, RestartReplayLookupStrictRejectsUnexpiredSavedHeaderMetaData) {
+  const int64_t ingestUs = 1000000 + 10 * 1000;
+  for (int64_t ver = 0; ver <= 10; ++ver) {
+    appendAt(ver, 1000000 + ver * 1000);
+  }
+  recycleBefore(10);
+  requestRestartMetaData(0, 10, ingestUs, 0, 0, {}, TSDB_CODE_WAL_LOG_NOT_EXIST, true);
+}
+
+TEST_F(VnodeStreamWalRecoveryTest, RestartReplayLookupStrictRejectsGapPastSaved) {
+  for (int64_t ver = 0; ver < 15; ++ver) {
+    appendAt(ver, 1000000 + ver * 1000);
+  }
+  recycleBefore(11);
+  const int64_t cutoffUs = 1000000 + 20 * 1000;
+  requestMeta(0, INT64_MAX, TSDB_CODE_WAL_LOG_NOT_EXIST, 10, {}, -1, true, cutoffUs, 10, true, 10, true);
+  requestRestartMetaData(0, 10, cutoffUs, 10, 10, {}, TSDB_CODE_WAL_LOG_NOT_EXIST, true);
+}
+
+TEST_F(VnodeStreamWalRecoveryTest, RestartReplayEmptyHistoryReportsAppliedBacklogTimestamp) {
+  for (int64_t ver = 0; ver < 5; ++ver) {
+    appendAt(ver, 1000000 + ver * 1000);
+  }
+  for (int64_t ver = 5; ver < 10; ++ver) {
+    appendAt(ver, 2000000 + ver * 1000);
+  }
+  const int64_t cutoffUs = 1500000;
+  const int64_t backlogVerTime = 2000000 + 5 * 1000;
+  requestMeta(0, INT64_MAX, TSDB_CODE_STREAM_NO_DATA, 5, {}, -1, true, cutoffUs, 5, true, 5, false, true,
+              backlogVerTime);
+  requestRestartMetaData(0, 5, cutoffUs, 5, 5, {}, TSDB_CODE_STREAM_NO_DATA, false, true, backlogVerTime);
+}
+
+TEST_F(VnodeStreamWalRecoveryTest, RestartReplayLookupConvergesToRecycledShrunkUpperBound) {
+  for (int64_t ver = 0; ver < 10; ++ver) {
+    appendAt(ver, 1000000 + ver * 1000);
+  }
+  const int64_t cutoffUs = 1000000 + 5 * 1000;
+  recycleAt_ = 1;
+  recycleToVer_ = 5;
+  stub_.set(walFetchHead, fetchAndRecycleAfter);
+  requestMeta(0, INT64_MAX, 0, 10, {5, 6, 7, 8, 9}, -1, true, cutoffUs, 10, true, 5);
+  stub_.reset(walFetchHead);
+}
+
+TEST_F(VnodeStreamWalRecoveryTest, RestartReplayLookupStrictRejectsRecycledResolvedCandidateMeta) {
+  for (int64_t ver = 0; ver < 10; ++ver) {
+    appendAt(ver, 1000000 + ver * 1000);
+  }
+  const int64_t cutoffUs = 1000000 + 5 * 1000;
+  recycleAt_ = 1;
+  recycleToVer_ = 8;
+  stub_.set(walFetchHead, fetchAndRecycleAfter);
+  requestMeta(0, INT64_MAX, TSDB_CODE_WAL_LOG_NOT_EXIST, 0, {}, -1, true, cutoffUs, 10, false, 0, true);
+  stub_.reset(walFetchHead);
+}
+
+TEST_F(VnodeStreamWalRecoveryTest, RestartReplayLookupStrictRejectsRecycledResolvedCandidateMetaData) {
+  for (int64_t ver = 0; ver < 10; ++ver) {
+    appendAt(ver, 1000000 + ver * 1000);
+  }
+  const int64_t cutoffUs = 1000000 + 5 * 1000;
+  recycleAt_ = 1;
+  recycleToVer_ = 8;
+  stub_.set(walFetchHead, fetchAndRecycleAfter);
+  requestRestartMetaData(0, 10, cutoffUs, 0, 0, {}, TSDB_CODE_WAL_LOG_NOT_EXIST, true);
+  stub_.reset(walFetchHead);
+}
+
+TEST_F(VnodeStreamWalRecoveryTest, RestartReplayLookupConvergesBeyondRecycledShrunkUpperBound) {
+  for (int64_t ver = 0; ver < 10; ++ver) {
+    appendAt(ver, 1000000 + ver * 1000);
+  }
+  const int64_t cutoffUs = 1000000 + 5 * 1000;
+  recycleAt_ = 1;
+  recycleToVer_ = 8;
+  stub_.set(walFetchHead, fetchAndRecycleAfter);
+  requestMeta(0, INT64_MAX, 0, 10, {8, 9}, -1, true, cutoffUs, 10, true, 8);
+  stub_.reset(walFetchHead);
+}
+
+TEST_F(VnodeStreamWalRecoveryTest, RestartReplayLookupNonStrictConvergesAfterRetentionProbeError) {
+  for (int64_t ver = 0; ver < 10; ++ver) {
+    appendAt(ver, 1000000 + ver * 1000);
+  }
+  const int64_t cutoffUs = 1000000 + 5 * 1000;
+  recycleAt_ = 2;
+  recycleToVer_ = 8;
+  stub_.set(walFetchHead, fetchWithRetention);
+  requestMeta(0, INT64_MAX, 0, 10, {8, 9}, -1, true, cutoffUs, 10, true, 8);
+  stub_.reset(walFetchHead);
+}
+
+TEST_F(VnodeStreamWalRecoveryTest, RestartReplayLookupReopensSegmentAfterStaleFileRetentionError) {
+  vnode_.pWal->cfg.segSize = 16 * 1024 * 1024;
+  for (int64_t ver = 0; ver < 3; ++ver) {
+    appendAt(ver, 1000000 + ver * 1000);
+  }
+  ASSERT_EQ(0, walRollImpl(vnode_.pWal));
+  for (int64_t ver = 3; ver < 10; ++ver) {
+    appendAt(ver, 1000000 + ver * 1000);
+  }
+
+  const int64_t cutoffUs = 1000000 + 5 * 1000;
+  recycleAt_ = 2;
+  recycleToVer_ = 3;
+  stub_.set(walFetchHead, fetchStaleSegmentAfterRetention);
+  requestMeta(0, INT64_MAX, 0, 10, {5, 6, 7, 8, 9}, -1, true, cutoffUs, 10, true, 5);
+  stub_.reset(walFetchHead);
 }
 
 TEST_F(VnodeStreamWalRecoveryTest, MetaKeepsRollupGroupsAcrossNestedAutoCreate) {
@@ -3839,9 +4758,9 @@ TEST_F(VnodeStreamWalRecoveryTest, MetaAppliedVersionAdvanceAfterCaughtUpDoesNot
   append(0);
   append(1);
   vnode_.pWal->vers.appliedVer = 0;
-  stub_.set(walNextValidMsg, advanceAfterCaughtUp);
+  stub_.set(walNextStreamMsg, advanceAfterCaughtUp);
   requestMeta(0, INT64_MAX, 0, 1, {0});
-  stub_.reset(walNextValidMsg);
+  stub_.reset(walNextStreamMsg);
   walApplyVer(vnode_.pWal, 1);
   requestMeta(1, INT64_MAX, 0, 2, {1});
 }
@@ -3859,6 +4778,54 @@ TEST_F(VnodeStreamWalRecoveryTest, RetainedVersionsRemainReadable) {
   append(1, 102);
   request(STRIGGER_PULL_WAL_DATA_NEW, {0, 1}, 0, {0, 1});
   request(STRIGGER_PULL_WAL_CALC_DATA_NEW, {1, 0}, 0, {0, 1});
+}
+
+TEST_F(VnodeStreamWalRecoveryTest, WalDataBlockEncodeFailureIsReportedNotSentAsLength) {
+  append(0);
+  stub_.set(blockEncode, failWalResponseBlockEncode);
+  for (int32_t type : {static_cast<int32_t>(STRIGGER_PULL_WAL_DATA_NEW),
+                       static_cast<int32_t>(STRIGGER_PULL_WAL_CALC_DATA_NEW)}) {
+    SCOPED_TRACE(type);
+    request(type, {0}, TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR, {});
+    EXPECT_EQ(0, gPullResponseContLen);
+    EXPECT_TRUE(response_.empty());
+  }
+}
+
+TEST_F(VnodeStreamWalRecoveryTest, WalDataResponseCumulativeOverflowRemainsRetryable) {
+  constexpr int32_t kTableCount = 40;
+  std::vector<int64_t> rangeUids;
+  SSubmitReq2 submit{};
+  submit.aSubmitTbData = taosArrayInit(kTableCount, sizeof(SSubmitTbData));
+  ASSERT_NE(nullptr, submit.aSubmitTbData);
+  for (int32_t i = 0; i < kTableCount; ++i) {
+    const int64_t uid = 201 + i;
+    rangeUids.push_back(uid);
+    int64_t key[2] = {0, uid};
+    ASSERT_EQ(0, tSimpleHashPut(reader_.uidHashTrigger, key, sizeof(key), &columns_, sizeof(columns_)));
+    ASSERT_EQ(0, tSimpleHashPut(reader_.uidHashCalc, key, sizeof(key), &columns_, sizeof(columns_)));
+    ASSERT_EQ(0, taosHashPut(reader_.triggerTableSchemaMapVTable, &uid, sizeof(uid), &schema_, sizeof(schema_)));
+    addSubmitTable(submit, 0, uid, {0});
+  }
+  appendSubmitRequest(0, submit);
+
+  stub_.set(blockGetEncodeSize, nearOverflowWalResponseBlockEncodeSize);
+  for (int32_t type : {static_cast<int32_t>(STRIGGER_PULL_WAL_DATA_NEW),
+                       static_cast<int32_t>(STRIGGER_PULL_WAL_CALC_DATA_NEW)}) {
+    SCOPED_TRACE(type);
+    request(type, {0}, TSDB_CODE_OUT_OF_BUFFER, {}, rangeUids);
+    EXPECT_EQ(0, gPullResponseContLen);
+    EXPECT_TRUE(response_.empty());
+  }
+  stub_.reset(blockGetEncodeSize);
+
+  const std::vector<int64_t> expectedVersions(kTableCount, 0);
+  for (int32_t type : {static_cast<int32_t>(STRIGGER_PULL_WAL_DATA_NEW),
+                       static_cast<int32_t>(STRIGGER_PULL_WAL_CALC_DATA_NEW)}) {
+    SCOPED_TRACE(type);
+    request(type, {0}, 0, expectedVersions, rangeUids);
+    EXPECT_GT(gPullResponseContLen, 0);
+  }
 }
 
 TEST_F(VnodeStreamWalRecoveryTest, ExpiredVersionsDoNotFailTriggerOrCalcReader) {
@@ -4363,6 +5330,11 @@ class VnodeSparseRefResolveTest : public ::testing::Test {
   }
   static void clearReader(SMetaReader *) {}
   static void getMnodeEps(SEpSet *eps) { memset(eps, 0, sizeof(*eps)); }
+  static int32_t failFirstMemoPut(SStreamDbRouteMemo *, const char *,
+                                  SUseDbRsp *) {
+    active_->stub_.reset(streamDbRouteMemoPut);
+    return TSDB_CODE_OUT_OF_MEMORY;
+  }
   static int32_t lookupTableByName(SMetaReader *, const char *) { return active_->tableLookupError_; }
   static int32_t lookupPhysicalTableByName(SMetaReader *reader, const char *name) {
     auto *self = active_;
@@ -4444,6 +5416,10 @@ class VnodeSparseRefResolveTest : public ::testing::Test {
     if (info->msgType == TDMT_MND_GET_DB_INFO) {
       ++self->routeRequests_;
       SUseDbRsp route = {};
+      SUseDbReq req = {};
+      EXPECT_EQ(0, tDeserializeSUseDbReq(info->msgInfo.pData,
+                                         info->msgInfo.len, &req));
+      route.precision = self->dbPrecision_[req.db];
       bool       splitRoute = self->splitLocalRemoteRoute_ || self->allRemoteSplit_;
       route.vgNum = splitRoute ? 2 : 1;
       route.pVgroupInfos = taosArrayInit(route.vgNum, sizeof(SVgroupInfo));
@@ -4570,7 +5546,11 @@ class VnodeSparseRefResolveTest : public ::testing::Test {
                                                                        : intermediateTarget->second.col;
             item.terminated = false;
             item.nextRef.hasRef = true;
-            tstrncpy(item.nextRef.refDbName, group->dbName, sizeof(item.nextRef.refDbName));
+            const char *db = self->intermediateNextDb_.empty()
+                                 ? group->dbName
+                                 : self->intermediateNextDb_.c_str();
+            tstrncpy(item.nextRef.refDbName, db,
+                     sizeof(item.nextRef.refDbName));
             tstrncpy(item.nextRef.refTableName, nextTable.c_str(), sizeof(item.nextRef.refTableName));
             tstrncpy(item.nextRef.refColName, nextCol.c_str(), sizeof(item.nextRef.refColName));
             taosArrayPush(reply.items, &item);
@@ -4925,6 +5905,8 @@ class VnodeSparseRefResolveTest : public ::testing::Test {
   int8_t transientErrorKind_ = -1;
   int32_t transientErrorCode_ = 0;
   std::string intermediateTable_;
+  std::string intermediateNextDb_;
+  std::unordered_map<std::string, int8_t> dbPrecision_;
   std::string intermediateNextTable_;
   std::string intermediateNextCol_;
   std::unordered_map<std::string, SIntermediateResolveTarget> intermediateTargets_;
@@ -4964,6 +5946,136 @@ class VnodeSparseRefResolveTest : public ::testing::Test {
 };
 
 VnodeSparseRefResolveTest *VnodeSparseRefResolveTest::active_ = nullptr;
+
+TEST_F(VnodeSparseRefResolveTest, ChecksDeduplicatedSourceAgainstBothHosts) {
+  vnode_.config.tsdbCfg.precision = TSDB_TIME_PRECISION_NANO;
+  dbPrecision_["1.coarse"] = TSDB_TIME_PRECISION_MILLI;
+  dbPrecision_["1.fine"] = TSDB_TIME_PRECISION_MICRO;
+  dbPrecision_["1.source"] = TSDB_TIME_PRECISION_MICRO;
+  intermediateNextDb_ = "source";
+  int64_t uid = 2;
+  ASSERT_NE(nullptr, taosArrayPush(uids_, &uid));
+  for (const char *name : {"fine", "coarse"}) {
+    SColRef ref = makePhysicalRef(columnList_.size() + 1, name, "v");
+    tstrncpy(ref.refDbName, name, sizeof(ref.refDbName));
+    columnList_.push_back(ref);
+    intermediateTargets_[name] = {"leaf", "v"};
+  }
+  for (int i = 0; i < 2; ++i) {
+    expectResolveRequest({columnList_[0].refTableName,
+                          columnList_[1].refTableName}, {1, 1});
+    expectResolveRequest({"leaf"}, {1});
+    int32_t rc = streamResolveVTableRefChain(&vnode_, &shared_, nullptr, -1,
+                                            uids_, nullptr, nullptr, &results_,
+                                            0);
+    EXPECT_EQ(TSDB_CODE_STREAM_VTB_PRECISION_MISMATCH, rc);
+    EXPECT_EQ(nullptr, results_);
+    std::swap(columnList_[0], columnList_[1]);
+  }
+  EXPECT_EQ(6, routeRequests_);
+}
+
+TEST_F(VnodeSparseRefResolveTest, RechecksSourceOnAllCachedHop) {
+  vnode_.config.tsdbCfg.precision = TSDB_TIME_PRECISION_MICRO;
+  dbPrecision_["1.source"] = TSDB_TIME_PRECISION_MICRO;
+  dbPrecision_["1.middle"] = TSDB_TIME_PRECISION_MILLI;
+  intermediateNextDb_ = "source";
+  intermediateTargets_["mid"] = {"leaf", "v"};
+  int64_t uid = 2;
+  ASSERT_NE(nullptr, taosArrayPush(uids_, &uid));
+  for (const char *db : {"source", "middle"}) {
+    col_id_t cid = (col_id_t)columnList_.size() + 1;
+    auto ref = makePhysicalRef(cid, cid == 1 ? "leaf" : "mid", "v");
+    tstrncpy(ref.refDbName, db, sizeof(ref.refDbName));
+    columnList_.push_back(ref);
+    ASSERT_NE(nullptr, taosArrayPush(cols_, &cid));
+  }
+  expectResolveRequest({"leaf", "mid"}, {1, 1});
+  SStreamTriggerReaderInfo reader{};
+  reader.vtbCache = &shared_;
+  int32_t rc = streamResolveVTableGroupRefs(&vnode_, &reader, -1, uids_, cols_,
+                                           nullptr, &results_);
+  EXPECT_EQ(TSDB_CODE_STREAM_VTB_PRECISION_MISMATCH, rc);
+  EXPECT_EQ(rc, shared_.terminalError);
+  EXPECT_EQ(nullptr, results_);
+  EXPECT_EQ(2, routeRequests_);
+  EXPECT_EQ(1, resolveRequests_);
+}
+
+TEST_F(VnodeSparseRefResolveTest, RechecksCachedSourceAcrossUidBatches) {
+  vnode_.config.tsdbCfg.precision = TSDB_TIME_PRECISION_MICRO;
+  dbPrecision_["1.source"] = TSDB_TIME_PRECISION_MICRO;
+  dbPrecision_["1.middle"] = TSDB_TIME_PRECISION_MILLI;
+  intermediateNextDb_ = "source";
+  intermediateTargets_["mid"] = {"leaf", "v"};
+  int64_t last = STREAM_VTB_RESOLVE_UID_CHUNK + 1;
+  for (int64_t uid = 1; uid <= last; ++uid) {
+    ASSERT_NE(nullptr, taosArrayPush(uids_, &uid));
+  }
+  auto direct = makePhysicalRef(1, "leaf", "v");
+  auto indirect = makePhysicalRef(1, "mid", "v");
+  tstrncpy(direct.refDbName, "source", sizeof(direct.refDbName));
+  tstrncpy(indirect.refDbName, "middle", sizeof(indirect.refDbName));
+  uidRefs_[1].cols.push_back(direct);
+  uidRefs_[last].cols.push_back(indirect);
+  expectResolveRequest({"leaf"}, {1});
+  expectResolveRequest({"mid"}, {1});
+  auto rc = streamResolveVTableRefChain(&vnode_, &shared_, nullptr, -1, uids_,
+                                       nullptr, nullptr, &results_, 0);
+  EXPECT_EQ(TSDB_CODE_STREAM_VTB_PRECISION_MISMATCH, rc);
+  EXPECT_EQ(nullptr, results_);
+  EXPECT_EQ(2, routeRequests_);
+  EXPECT_EQ(2, resolveRequests_);
+}
+
+TEST_F(VnodeSparseRefResolveTest, RouteMemoReusesPrecisionAfterMiss) {
+  // The first route is usable even if the memo fails to retain it.
+  stub_.set(streamDbRouteMemoPut, failFirstMemoPut);
+  vnode_.config.tsdbCfg.precision = TSDB_TIME_PRECISION_MICRO;
+  dbPrecision_["1.source"] = TSDB_TIME_PRECISION_MICRO;
+  auto ref = makePhysicalRef(1, "leaf", "v");
+  tstrncpy(ref.refDbName, "source", sizeof(ref.refDbName));
+  int64_t last = STREAM_VTB_RESOLVE_UID_CHUNK + 1;
+  for (int64_t uid = 1; uid <= last; ++uid) {
+    ASSERT_NE(nullptr, taosArrayPush(uids_, &uid));
+  }
+  uidRefs_[1].cols.push_back(ref);
+  uidRefs_[last].cols.push_back(ref);
+  expectResolveRequest({"leaf"}, {1});
+
+  auto rc = streamResolveVTableRefChain(&vnode_, &shared_, nullptr, -1, uids_,
+                                       nullptr, nullptr, &results_, 0);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, rc);
+  EXPECT_NE(nullptr, tSimpleHashGet(results_, &last, sizeof(last)));
+  EXPECT_EQ(1, resolveRequests_);
+  EXPECT_EQ(2, routeRequests_);
+}
+
+TEST_F(VnodeSparseRefResolveTest, RefreshesPrecisionAndIgnoresTagPrecision) {
+  vnode_.config.tsdbCfg.precision = TSDB_TIME_PRECISION_MICRO;
+  dbPrecision_["1.source"] = TSDB_TIME_PRECISION_MILLI;
+  dbPrecision_["1.tags"] = TSDB_TIME_PRECISION_NANO;
+  int64_t uid = 1;
+  ASSERT_NE(nullptr, taosArrayPush(uids_, &uid));
+  column_ = makePhysicalRef(1, "remote", "v");
+  columnCount_ = 1;
+  tstrncpy(column_.refDbName, "source", sizeof(column_.refDbName));
+  tstrncpy(ref_.refDbName, "tags", sizeof(ref_.refDbName));
+  auto resolveRefs = [&] {
+    expectResolveRequest({"remote", "remote"}, {1, 1});
+    return streamResolveVTableRefChain(&vnode_, &shared_, nullptr, -1, uids_,
+                                      nullptr, tags_, &results_, 0);
+  };
+  ASSERT_EQ(0, resolveRefs());
+  tSimpleHashCleanup(results_);
+  results_ = nullptr;
+  dbPrecision_["1.source"] = -1;
+  EXPECT_EQ(TSDB_CODE_INVALID_MSG, resolveRefs());
+  EXPECT_EQ(nullptr, results_);
+  dbPrecision_["1.source"] = TSDB_TIME_PRECISION_NANO;
+  EXPECT_EQ(TSDB_CODE_STREAM_VTB_PRECISION_MISMATCH, resolveRefs());
+  EXPECT_EQ(nullptr, results_);
+}
 
 class VnodeInitialPartitionTest : public VnodeSparseRefResolveTest,
                                   public testing::WithParamInterface<std::tuple<bool, bool>> {

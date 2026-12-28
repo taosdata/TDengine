@@ -115,6 +115,65 @@ class TestPartitionCompactSpill:
 
     # --- impl ---
 
+    def do_partition_limit_offset(self):
+        tdSql.execute("drop database if exists test_partition_limit")
+        tdSql.execute("create database test_partition_limit vgroups 1")
+        tdSql.execute("use test_partition_limit")
+        tdSql.execute("create table t (ts timestamp, k varchar(1024), gid int)")
+        first = "wide-partition-key-a"
+        second = "wide-partition-key-b"
+        ts = self.BASE_TS
+        tdSql.execute(
+            f"insert into t values ({ts}, '{first}', 1) "
+            f"({ts + 1}, '{first}', 2) ({ts + 2}, '{second}', 1) "
+            f"({ts + 3}, '{second}', 2)"
+        )
+
+        tdSql.query("select k from t partition by k limit 1", queryTimes=1)
+        tdSql.checkEqual(sorted(tdSql.queryResult), [(first,), (second,)])
+
+        # Strict checks expose invalid offsets when merging projected blocks.
+        show = "show dnode 1 variables like 'safetyCheckLevel'"
+        alter = "alter all dnodes 'safetyCheckLevel'"
+        tdSql.query(show)
+        tdSql.checkRows(1)
+        previous = tdSql.getData(0, 2)
+        try:
+            if previous != "2":
+                tdSql.execute(f"{alter} '2'")
+                tdSql.checkDataLoop(0, 2, "2", show)
+            tdSql.query(
+                "select k, gid + 1 from "
+                "(select k, gid from t partition by k limit 10) q",
+                queryTimes=1,
+            )
+            tdSql.checkEqual(
+                sorted(tdSql.queryResult),
+                [(first, 2), (first, 3), (second, 2), (second, 3)],
+            )
+
+            # Each gid has two distinct payloads. The two slices must
+            # recover both values regardless of partition output order.
+            slices = []
+            for clause in ("limit 1", "limit 10 offset 1"):
+                tdSql.query(
+                    "select gid + 1, k from "
+                    f"(select gid, k from t partition by gid {clause}) q",
+                    queryTimes=1,
+                )
+                gids = sorted(row[0] for row in tdSql.queryResult)
+                tdSql.checkEqual(gids, [2, 3])
+                slices.extend(tdSql.queryResult)
+            tdSql.checkEqual(
+                sorted(slices),
+                [(2, first), (2, second), (3, first), (3, second)],
+            )
+        finally:
+            if previous != "2":
+                tdSql.execute(f"{alter} '{previous}'")
+                tdSql.checkDataLoop(0, 2, previous, show)
+        print("partition limit and offset ...................... [ passed ]")
+
     def do_compact_spill(self):
         tdSql.query(
             "select count(*), sum(gid), sum(length(value)) from "
@@ -142,6 +201,33 @@ class TestPartitionCompactSpill:
         tdSql.checkData(0, 2, self.expected_metric_rows)
         tdSql.checkData(0, 3, self.expected_metric_sum)
         print("partition compact spill nulls .................. [ passed ]")
+
+    def do_wide_key_spill(self):
+        # The hot key encodes to 17 bytes, or 6 when value is NULL.
+        sql = (
+            "select count(*), sum(gid), count(value), sum(length(value)), "
+            "count(metric), sum(metric), sum(case when value = "
+            "(case when gid = -1 then 'hot-value' "
+            "else concat('value-', cast(gid as varchar(12))) end) "
+            "then 1 else 0 end), min(cast(ts as bigint)), "
+            "max(cast(ts as bigint)) from "
+            f"(select ts, gid, value, metric from {self.TABLE_NAME} "
+            "partition by gid, value)"
+        )
+        tdSql.query("explain " + sql)
+        assert any("Partition" in row[0] for row in tdSql.queryResult)
+        tdSql.query(sql, queryTimes=1)
+        tdSql.checkRows(1)
+        tdSql.checkData(0, 0, self.expected_rows)
+        tdSql.checkData(0, 1, self.expected_gid_sum)
+        tdSql.checkData(0, 2, self.expected_value_rows)
+        tdSql.checkData(0, 3, self.expected_length_sum)
+        tdSql.checkData(0, 4, self.expected_metric_rows)
+        tdSql.checkData(0, 5, self.expected_metric_sum)
+        tdSql.checkData(0, 6, self.expected_value_rows)
+        tdSql.checkData(0, 7, self.BASE_TS)
+        tdSql.checkData(0, 8, self.BASE_TS + self.expected_rows - 1)
+        print("partition wide key spill ................... [ passed ]")
 
     def do_interp_reserved_column_spill(self):
         start = self.BASE_TS
@@ -241,6 +327,27 @@ class TestPartitionCompactSpill:
 
     # --- main ---
 
+    def test_partition_limit_offset(self):
+        """Verify variable-length columns after partition LIMIT and OFFSET
+
+        1. Keep one row per partition with a shared wide key.
+        2. Merge projected blocks containing repeated key offsets.
+        3. Skip one row per partition before merging VARCHAR payloads.
+
+        Catalog:
+            - Query:PartitionBy
+
+        Since: v3.5.0.0
+
+        Labels: common,ci
+
+        Jira: None
+
+        History:
+            - 2026-12-22 Tony Zhang Cover partition LIMIT and OFFSET
+        """
+        self.do_partition_limit_offset()
+
     def test_page_growth_capacity(self):
         """Verify page growth leaves room for the next row
 
@@ -273,6 +380,8 @@ class TestPartitionCompactSpill:
            survive the spill round trip
         5. Verify expression grouping with fill(prev) replays reserved
            columns through encrypted Partition spill files
+        6. Revisit mixed-width composite keys after a spill and verify
+           both projected key columns and the nullable payload
 
         Catalog:
             - Query:PartitionBy
@@ -288,9 +397,11 @@ class TestPartitionCompactSpill:
             - 2026-07-30 Tony Cap the regression runtime at six minutes
             - 2026-08-03 Tony Cover NULL round trip through the spill path
             - 2026-09-10 Tony Cover reserved columns in INTERP spill replay
+            - 2026-12-16 Tony Zhang Check composite partition key replay
 
         """
         self.prepare_data()
         self.do_compact_spill()
         self.do_compact_spill_nulls()
+        self.do_wide_key_spill()
         self.do_interp_reserved_column_spill()

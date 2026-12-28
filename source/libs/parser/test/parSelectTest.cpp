@@ -419,8 +419,23 @@ TEST_F(ParserSelectDdlTest, correlatedAggregateOwnershipErrors) {
       TSDB_CODE_PAR_ILLEGAL_USE_AGG_FUNCTION);
   run("SELECT SUM((SELECT COUNT(r.c1) FROM st1s1 h LIMIT 1)) FROM t1 r",
       TSDB_CODE_PAR_AGG_FUNC_NESTING);
+  run("SELECT (SELECT SAMPLE_M4(r.c1, 'first') FROM st1s1 h LIMIT 1) "
+      "FROM t1 r", TSDB_CODE_PAR_NOT_ALLOWED_FUNC);
+  run("SELECT (SELECT SAMPLE_M4(r.c1, 'first', r.c2 > 0) "
+      "FROM st1s1 h LIMIT 1) FROM t1 r", TSDB_CODE_PAR_NOT_ALLOWED_FUNC);
   run("SELECT r.c2, (SELECT r.c1 FROM st1s1 h LIMIT 1) FROM t1 r GROUP BY r.c2",
       TSDB_CODE_PAR_GROUPBY_LACK_EXPRESSION);
+}
+
+TEST_F(ParserSelectDdlTest, sampleFoldedPredicate) {
+  useDb("root", "test");
+  run("SELECT SAMPLE_M4(c1, 'last'), SAMPLE_M4(c, 'last', keep_row) "
+      "FROM (SELECT ts, c1, 1 + 1 AS c, CAST(1 AS BOOL) AS keep_row "
+      "FROM t1) q");
+  run("SELECT SAMPLE_M4(c1, 'last'), "
+      "SAMPLE_M4(c, 'last', keep_row = TRUE AND c1 > 0) "
+      "FROM (SELECT ts, c1, 1 + 1 AS c, CAST(1 AS BOOL) AS keep_row "
+      "FROM t1) q");
 }
 
 TEST_F(ParserSelectDdlTest, mixedAggregateRemainsInInnerScope) {
@@ -675,6 +690,62 @@ TEST_F(ParserSelectDdlTest, oracleVtableBindingKeepsExactRules) {
 #endif
 }
 
+TEST_F(ParserSelectDdlTest, virtualDataReferencesRequireLosslessTime) {
+  useDb("root", "test");
+  g_mockCatalogService->createTableBuilder("testus", "vt_ns",
+                                           TSDB_NORMAL_TABLE, 2, 1)
+      .setPrecision(TSDB_TIME_PRECISION_NANO)
+      .setVgid(2)
+      .addColumn("ts", TSDB_DATA_TYPE_TIMESTAMP)
+      .addColumn("v", TSDB_DATA_TYPE_INT)
+      .addTag("site", TSDB_DATA_TYPE_INT)
+      .done();
+  g_mockCatalogService->createTableBuilder("test", "vt_old",
+                                           TSDB_VIRTUAL_NORMAL_TABLE, 2)
+      .setPrecision(TSDB_TIME_PRECISION_MILLI)
+      .setVgid(2)
+      .addColumn("ts", TSDB_DATA_TYPE_TIMESTAMP)
+      .addColumn("v", TSDB_DATA_TYPE_INT)
+      .done();
+  g_mockCatalogService->createTableBuilder("test", "vt_parent",
+                                           TSDB_SUPER_TABLE, 2, 1)
+      .setVirtualSuperTable(true)
+      .setPrecision(TSDB_TIME_PRECISION_MILLI)
+      .addColumn("ts", TSDB_DATA_TYPE_TIMESTAMP)
+      .addColumn("v", TSDB_DATA_TYPE_INT)
+      .addTag("site", TSDB_DATA_TYPE_INT)
+      .done();
+
+  runAsyncOnly("create vtable testus.vt_up (ts timestamp, "
+               "v int from test.t1.c1)");
+  runAsyncOnly("create vtable vt_tags (ts timestamp, v int from test.t1.c1) "
+               "tags (site int from testus.vt_ns.site)");
+  runAsyncOnly("create vtable vt_mixed (ts timestamp, v int from test.t1.c1, "
+               "bad int from testus.vt_ns.v)",
+               TSDB_CODE_PAR_INVALID_REF_COLUMN_TYPE);
+  runAsyncOnly("create vtable vt_child (v from testus.vt_ns.v) "
+               "using test.vt_parent tags(1)",
+               TSDB_CODE_PAR_INVALID_REF_COLUMN_TYPE);
+  runAsyncOnly("alter vtable vt_old add column bad int from testus.vt_ns.v",
+               TSDB_CODE_PAR_INVALID_REF_COLUMN_TYPE);
+  runAsyncOnly("alter vtable vt_old alter column v set testus.vt_ns.v",
+               TSDB_CODE_PAR_INVALID_REF_COLUMN_TYPE);
+
+  SColRef ref{};
+  ref.hasRef = true;
+  ref.id = 2;
+  tstrncpy(ref.refDbName, "testus", sizeof(ref.refDbName));
+  tstrncpy(ref.refTableName, "vt_ns", sizeof(ref.refTableName));
+  tstrncpy(ref.refColName, "v", sizeof(ref.refColName));
+  g_mockCatalogService->setTableRefs("test", "vt_old", {ref}, {});
+  runAsyncOnly("create vtable testus.vt_nested (ts timestamp, "
+               "v int from test.vt_old.v)",
+               TSDB_CODE_PAR_INVALID_REF_COLUMN_TYPE);
+  runAsyncOnly("select ts from vt_old", TSDB_CODE_PAR_INVALID_REF_COLUMN_TYPE);
+  runAsyncOnly("alter vtable vt_old alter column v set test.t1.c1");
+  runAsyncOnly("alter vtable vt_old alter column v set null");
+}
+
 TEST_F(ParserSelectDdlTest, nonCorrelatedAggregateKeepsRemoteValue) {
   useDb("root", "test");
   setCheckDdlFunc([](const SQuery* pQuery, ParserStage stage) {
@@ -713,6 +784,33 @@ TEST_F(ParserSelectDdlTest, constantChecksRequireExplicitStage) {
   run("SELECT c1 FROM t1", TSDB_CODE_SUCCESS, PARSER_STAGE_CALC_CONST);
   EXPECT_TRUE(translated);
   EXPECT_TRUE(folded);
+}
+
+TEST_F(ParserSelectDdlTest, positiveWhereMembershipAndFiniteDomains) {
+  useDb("root", "test");
+  for (const std::string type : {"bool", "tinyint", "tinyint unsigned"}) {
+    std::string left = "cast(c1 as " + type + ")";
+    std::string rhs = "(select " + left + " from t1)";
+    for (const auto& item : std::vector<std::pair<std::string, ESubQueryType>>{
+             {"select " + left + " in " + rhs + " from t1", E_SUB_QUERY_COLUMN_DEDUP_SAT},
+             {"select ts from t1 where " + left + " in " + rhs, E_SUB_QUERY_COLUMN_IN_SAT_TRUE_ONLY},
+             {"select ts from t1 where " + left + " not in " + rhs, E_SUB_QUERY_COLUMN_NOT_IN_SAT_TRUE_ONLY},
+             {"select ts from t1 where Not (" + left + " in " + rhs + ")", E_SUB_QUERY_COLUMN_DEDUP_SAT},
+             {"select ts from t1 where c1 in " + rhs, E_SUB_QUERY_COLUMN_IN_TRUE_ONLY}}) {
+      SCOPED_TRACE(item.first);
+      bool checked = false;
+      setCheckDdlFunc([&](const SQuery* query, ParserStage stage) {
+        if (stage != PARSER_STAGE_CALC_CONST) return;
+        checked = true;
+        const auto* outer = (const SSelectStmt*)query->pRoot;
+        ASSERT_EQ(1, LIST_LENGTH(outer->pSubQueries));
+        const auto* inner = (const SSelectStmt*)nodesListGetNode(outer->pSubQueries, 0);
+        EXPECT_EQ(item.second, inner->subQType);
+      });
+      run(item.first, TSDB_CODE_SUCCESS, PARSER_STAGE_CALC_CONST);
+      ASSERT_TRUE(checked);
+    }
+  }
 }
 
 TEST_F(ParserSelectDdlTest, emptyScalarSubqueryKeepsTypeAndAlias) {
@@ -982,6 +1080,7 @@ TEST_F(ParserSelectDdlTest, emptyUnionBranchKeepsInSubqueryType) {
         const SNode* pSubquery = nodesListGetNode(pSelect->pSubQueries, i);
         ASSERT_EQ(QUERY_NODE_SET_OPERATOR, nodeType(pSubquery));
         const auto* pSet = (const SSetOperator*)pSubquery;
+        EXPECT_EQ(E_SUB_QUERY_COLUMN_DEDUP, pSet->subQType);
         ASSERT_NE(nullptr, pSet->pOrigSubquerySql);
         originalSql[i] = pSet->pOrigSubquerySql;
       }
@@ -1002,7 +1101,7 @@ TEST_F(ParserSelectDdlTest, emptyUnionBranchKeepsInSubqueryType) {
       const SNode* pSubquery = nodesListGetNode(pSelect->pSubQueries, i);
       ASSERT_EQ(QUERY_NODE_SELECT_STMT, nodeType(pSubquery));
       const auto* pInner = (const SSelectStmt*)pSubquery;
-      EXPECT_EQ(E_SUB_QUERY_COLUMN, pInner->subQType);
+      EXPECT_EQ(E_SUB_QUERY_COLUMN_DEDUP, pInner->subQType);
       EXPECT_FALSE(pInner->isEmptyResult);
       ASSERT_NE(nullptr, pInner->pOrigSubquerySql);
       EXPECT_EQ(originalSql[i], pInner->pOrigSubquerySql);
@@ -1097,6 +1196,9 @@ TEST_F(ParserSelectDdlTest, externalColumnFilterValidation) {
   runAsyncOnly("create vtable v_filter_ok (ts timestamp, value double from "
                "ext_filter_pg.fake_db.metrics.value where (device = 7) and value >= 1.5 and active = true and "
                "created_at < '2026-01-01' and time_of_day >= 45000000000)");
+  runAsyncOnly("create vtable v_filter_binary (ts timestamp, value double from "
+               "ext_filter_pg.fake_db.metrics.value where device = X'07')",
+               TSDB_CODE_VTABLE_INVALID_EXT_FILTER);
   runAsyncOnly("create vtable test.v_filter_low_precision (ts timestamp, value double from "
                "ext_filter_pg.fake_db.metrics.value where device = 7)",
                TSDB_CODE_PAR_INVALID_REF_COLUMN_TYPE);
@@ -1145,6 +1247,9 @@ TEST_F(ParserSelectDdlTest, externalColumnFilterValidation) {
                                         "fake_user", "fake_db", "");
   g_mockCatalogService->createExtTable("ext_filter_influx", "fake_db", "", "metrics", influxColumns,
                                        TSDB_TIME_PRECISION_NANO);
+  runAsyncOnly("create vtable v_influx_ns (ts timestamp, value double from "
+               "ext_filter_influx.fake_db.metrics.value)",
+               TSDB_CODE_PAR_INVALID_REF_COLUMN_TYPE);
   runAsyncOnly("create vtable v_filter_influx (ts timestamp, value double from "
                "ext_filter_influx.fake_db.metrics.value where device = 'd1')",
                TSDB_CODE_VTABLE_EXT_FILTER_NOT_SUPPORTED);
@@ -1158,6 +1263,9 @@ TEST_F(ParserSelectDdlTest, externalColumnFilterValidation) {
   alterTable.done();
   runAsyncOnly("alter vtable v_filter_alter add column value2 double from "
                "ext_filter_pg.fake_db.metrics.value where device = 8");
+  runAsyncOnly("alter vtable v_filter_alter add column value2 double from "
+               "ext_filter_pg.fake_db.metrics.value where device = 0b1000",
+               TSDB_CODE_VTABLE_INVALID_EXT_FILTER);
   runAsyncOnly("alter vtable v_filter_alter alter column value set "
                "ext_filter_pg.fake_db.metrics.value where device = 9");
   runAsyncOnly("alter vtable v_filter_alter alter column value set null");
@@ -1198,6 +1306,42 @@ TEST_F(ParserSelectDdlTest, externalColumnFilterValidation) {
                "ext_filter_two_ts.fake_db.metrics.value)",
                TSDB_CODE_EXT_NO_TS_PRIMARY_KEY);
 #endif
+}
+
+TEST_F(ParserSelectTest, binaryLiteralExternalExpressions) {
+  useDb("root", "test");
+  run("SELECT c1 FROM v_stream_t2 WHERE c1 = 1");
+  run("SELECT c1 FROM v_stream_t2 WHERE c1 = X'01'");
+  run("SELECT c1 FROM v_stream_t2 WHERE c1 = X'01' + 0");
+  run("SELECT c1 FROM v_stream_t2 WHERE c1 = CAST(X'01' AS INT)");
+  run("SELECT c1 FROM v_stream_t2 WHERE c1 = LENGTH(X'01')");
+  run("SELECT c1 + X'01' FROM v_stream_t2");
+#ifndef TD_ENTERPRISE
+  GTEST_SKIP() << "Federated query parse path is gated by TD_ENTERPRISE";
+#else
+  FederatedFlagGuard guard;
+  registerExternalTimelineTable("ext_binary_guard");
+
+  runAsyncOnly("SELECT id FROM ext_binary_guard.metrics WHERE id = 1");
+  runAsyncOnly("SELECT id FROM ext_binary_guard.metrics WHERE id = X'01'");
+  runAsyncOnly("SELECT id FROM ext_binary_guard.metrics WHERE id = X'01' + 0");
+  runAsyncOnly("SELECT id FROM ext_binary_guard.metrics WHERE id = CAST(X'01' AS INT)");
+  runAsyncOnly("SELECT id FROM ext_binary_guard.metrics WHERE id = LENGTH(X'01')");
+  runAsyncOnly("SELECT id + X'01' FROM ext_binary_guard.metrics");
+  runAsyncOnly("SELECT id FROM (SELECT id + X'01' AS id FROM ext_binary_guard.metrics) a");
+  runAsyncOnly("SELECT t.c1 FROM t1 t JOIN ext_binary_guard.metrics e ON t.ts = e.ts AND e.id = X'01'");
+#endif
+}
+
+TEST_F(ParserSelectTest, binaryLiteralCastKeepsVarbinaryColumnRestriction) {
+  useDb("root", "test");
+  g_mockCatalogService->createTableBuilder("test", "cast_binary_input", TSDB_NORMAL_TABLE, 2)
+      .setVgid(1)
+      .addColumn("ts", TSDB_DATA_TYPE_TIMESTAMP)
+      .addColumn("payload", TSDB_DATA_TYPE_VARBINARY, 10 + VARSTR_HEADER_SIZE)
+      .done();
+  run("SELECT CAST(payload AS INT) FROM cast_binary_input", TSDB_CODE_FUNC_FUNTION_PARA_TYPE);
+  run("SELECT CAST(X'01' AS INT) FROM cast_binary_input");
 }
 
 namespace {
@@ -1289,6 +1433,253 @@ TEST_F(ParserSelectTest, condition) {
   run("SELECT * FROM t1 WHERE c1 > 10 and c1 is not null");
 
   run("SELECT * FROM t1 WHERE TBNAME like 'fda%' or TS > '2021-05-05 18:19:01.000'");
+}
+
+TEST_F(ParserSelectDdlTest, isBooleanTestSyntaxAndPrecedence) {
+  useDb("root", "test");
+
+  const char* sqls[] = {
+      "SELECT c1 FROM t1 WHERE c1 IS TRUE",
+      "SELECT c1 FROM t1 WHERE c1 IS FALSE",
+      "SELECT c1 FROM t1 WHERE c1 IS UNKNOWN",
+      "SELECT c1 FROM t1 WHERE c1 IS NOT TRUE",
+      "SELECT c1 FROM t1 WHERE c1 IS NOT FALSE",
+      "SELECT c1 FROM t1 WHERE c1 IS NOT UNKNOWN",
+  };
+  const EOperatorType expected[] = {
+      OP_TYPE_IS_TRUE, OP_TYPE_IS_FALSE, OP_TYPE_IS_UNKNOWN,
+      OP_TYPE_IS_NOT_TRUE, OP_TYPE_IS_NOT_FALSE, OP_TYPE_IS_NOT_UNKNOWN,
+  };
+  for (int32_t i = 0; i < 6; ++i) {
+    setCheckDdlFunc([&expected, i](const SQuery* pQuery, ParserStage stage) {
+      if (PARSER_STAGE_TRANSLATE != stage) return;
+      const auto* pSelect = (const SSelectStmt*)pQuery->pRoot;
+      ASSERT_NE(nullptr, pSelect->pWhere);
+      ASSERT_EQ(QUERY_NODE_OPERATOR, nodeType(pSelect->pWhere));
+      EXPECT_EQ(expected[i], ((const SOperatorNode*)pSelect->pWhere)->opType);
+    });
+    run(sqls[i]);
+  }
+
+  // IS shares the same precedence tier as IS NULL, so AND binds looser than IS.
+  setCheckDdlFunc([](const SQuery* pQuery, ParserStage stage) {
+    if (PARSER_STAGE_TRANSLATE != stage) return;
+    const auto* pSelect = (const SSelectStmt*)pQuery->pRoot;
+    ASSERT_EQ(QUERY_NODE_LOGIC_CONDITION, nodeType(pSelect->pWhere));
+    const auto* pAnd = (const SLogicConditionNode*)pSelect->pWhere;
+    ASSERT_EQ(LOGIC_COND_TYPE_AND, pAnd->condType);
+    const SNode* pLeft = nodesListGetNode(pAnd->pParameterList, 0);
+    const SNode* pRight = nodesListGetNode(pAnd->pParameterList, 1);
+    ASSERT_EQ(QUERY_NODE_OPERATOR, nodeType(pLeft));
+    EXPECT_EQ(OP_TYPE_IS_TRUE, ((const SOperatorNode*)pLeft)->opType);
+    ASSERT_EQ(QUERY_NODE_OPERATOR, nodeType(pRight));
+    EXPECT_EQ(OP_TYPE_IS_NOT_NULL, ((const SOperatorNode*)pRight)->opType);
+  });
+  run("SELECT c1 FROM t1 WHERE c1 IS TRUE AND c2 IS NOT NULL");
+}
+
+TEST_F(ParserSelectDdlTest, isBooleanTestUnknownRemainsNonReserved) {
+  useDb("root", "test");
+  run("SELECT c1 AS unknown FROM t1");
+  run("SELECT true, false FROM t1");
+}
+
+// Verify that NOT accepts arbitrary scalar expressions (not only predicates) in
+// SELECT projections, and that its precedence is looser than comparison/arithmetic
+// but tighter than AND/OR, matching MySQL semantics.
+TEST_F(ParserSelectDdlTest, notOperatorScalarAndPrecedence) {
+  useDb("root", "test");
+
+  // NOT on a bare column: projection must be a LOGIC_CONDITION(NOT) node whose
+  // single parameter is the column reference.
+  setCheckDdlFunc([](const SQuery* pQuery, ParserStage stage) {
+    if (PARSER_STAGE_TRANSLATE != stage) return;
+    const auto* pSelect = (const SSelectStmt*)pQuery->pRoot;
+    ASSERT_EQ(1, LIST_LENGTH(pSelect->pProjectionList));
+    const SNode* pProj = nodesListGetNode(pSelect->pProjectionList, 0);
+    ASSERT_EQ(QUERY_NODE_LOGIC_CONDITION, nodeType(pProj));
+    const auto* pNot = (const SLogicConditionNode*)pProj;
+    EXPECT_EQ(LOGIC_COND_TYPE_NOT, pNot->condType);
+    ASSERT_EQ(1, LIST_LENGTH(pNot->pParameterList));
+    EXPECT_EQ(QUERY_NODE_COLUMN, nodeType(nodesListGetNode(pNot->pParameterList, 0)));
+  });
+  run("SELECT NOT c1 FROM t1");
+
+  // Nested NOT: NOT NOT c1 produces two nested LOGIC_CONDITION(NOT) nodes.
+  setCheckDdlFunc([](const SQuery* pQuery, ParserStage stage) {
+    if (PARSER_STAGE_TRANSLATE != stage) return;
+    const auto* pSelect = (const SSelectStmt*)pQuery->pRoot;
+    const SNode* pProj = nodesListGetNode(pSelect->pProjectionList, 0);
+    ASSERT_EQ(QUERY_NODE_LOGIC_CONDITION, nodeType(pProj));
+    const auto* pOuter = (const SLogicConditionNode*)pProj;
+    EXPECT_EQ(LOGIC_COND_TYPE_NOT, pOuter->condType);
+    const SNode* pInner = nodesListGetNode(pOuter->pParameterList, 0);
+    ASSERT_EQ(QUERY_NODE_LOGIC_CONDITION, nodeType(pInner));
+    const auto* pNot = (const SLogicConditionNode*)pInner;
+    EXPECT_EQ(LOGIC_COND_TYPE_NOT, pNot->condType);
+    EXPECT_EQ(QUERY_NODE_COLUMN, nodeType(nodesListGetNode(pNot->pParameterList, 0)));
+  });
+  run("SELECT NOT NOT c1 FROM t1");
+
+  // Precedence: NOT binds looser than +, so NOT 1+1 is NOT(1+1).
+  // At TRANSLATE stage the addition is still an OPERATOR node (constant folding
+  // happens later in CALC_CONST), so assert the ADD node under NOT.
+  setCheckDdlFunc([](const SQuery* pQuery, ParserStage stage) {
+    if (PARSER_STAGE_TRANSLATE != stage) return;
+    const auto* pSelect = (const SSelectStmt*)pQuery->pRoot;
+    const SNode* pProj = nodesListGetNode(pSelect->pProjectionList, 0);
+    ASSERT_EQ(QUERY_NODE_LOGIC_CONDITION, nodeType(pProj));
+    const auto* pNot = (const SLogicConditionNode*)pProj;
+    EXPECT_EQ(LOGIC_COND_TYPE_NOT, pNot->condType);
+    const SNode* pOperand = nodesListGetNode(pNot->pParameterList, 0);
+    ASSERT_EQ(QUERY_NODE_OPERATOR, nodeType(pOperand));
+    EXPECT_EQ(OP_TYPE_ADD, ((const SOperatorNode*)pOperand)->opType);
+  });
+  run("SELECT NOT 1+1");
+
+  // Precedence: NOT binds looser than comparison, so NOT c1 > 1 is NOT(c1 > 1).
+  setCheckDdlFunc([](const SQuery* pQuery, ParserStage stage) {
+    if (PARSER_STAGE_TRANSLATE != stage) return;
+    const auto* pSelect = (const SSelectStmt*)pQuery->pRoot;
+    const SNode* pProj = nodesListGetNode(pSelect->pProjectionList, 0);
+    ASSERT_EQ(QUERY_NODE_LOGIC_CONDITION, nodeType(pProj));
+    const auto* pNot = (const SLogicConditionNode*)pProj;
+    EXPECT_EQ(LOGIC_COND_TYPE_NOT, pNot->condType);
+    const SNode* pOperand = nodesListGetNode(pNot->pParameterList, 0);
+    ASSERT_EQ(QUERY_NODE_OPERATOR, nodeType(pOperand));
+    EXPECT_EQ(OP_TYPE_GREATER_THAN, ((const SOperatorNode*)pOperand)->opType);
+  });
+  run("SELECT NOT c1 > 1 FROM t1");
+
+  // Scalar NOT in WHERE: NOT c1 builds a LOGIC_CONDITION(NOT) condition.
+  setCheckDdlFunc([](const SQuery* pQuery, ParserStage stage) {
+    if (PARSER_STAGE_TRANSLATE != stage) return;
+    const auto* pSelect = (const SSelectStmt*)pQuery->pRoot;
+    ASSERT_NE(nullptr, pSelect->pWhere);
+    ASSERT_EQ(QUERY_NODE_LOGIC_CONDITION, nodeType(pSelect->pWhere));
+    const auto* pNot = (const SLogicConditionNode*)pSelect->pWhere;
+    EXPECT_EQ(LOGIC_COND_TYPE_NOT, pNot->condType);
+  });
+  run("SELECT c1 FROM t1 WHERE NOT c1");
+
+  // Existing predicate NOT remains valid. setCheckDdlFunc persists across run()
+  // calls within a test case, so clear the WHERE-specific assertion before this
+  // projection-only query (which has no WHERE clause).
+  setCheckDdlFunc({});
+  run("SELECT NOT (c1 > 1) FROM t1");
+}
+
+TEST_F(ParserSelectDdlTest, unaryBangNotSyntaxAndPrecedence) {
+  useDb("root", "test");
+
+  // `!c1` builds the same LOGIC_COND_TYPE_NOT node as keyword NOT.
+  setCheckDdlFunc([](const SQuery* pQuery, ParserStage stage) {
+    if (PARSER_STAGE_TRANSLATE != stage) return;
+    const auto* pSelect = (const SSelectStmt*)pQuery->pRoot;
+    ASSERT_EQ(1, LIST_LENGTH(pSelect->pProjectionList));
+    const SNode* pExpr = nodesListGetNode(pSelect->pProjectionList, 0);
+    ASSERT_EQ(QUERY_NODE_LOGIC_CONDITION, nodeType(pExpr));
+    const auto* pNot = (const SLogicConditionNode*)pExpr;
+    ASSERT_EQ(LOGIC_COND_TYPE_NOT, pNot->condType);
+    ASSERT_EQ(1, LIST_LENGTH(pNot->pParameterList));
+    EXPECT_EQ(QUERY_NODE_COLUMN, nodeType(nodesListGetNode(pNot->pParameterList, 0)));
+  });
+  run("SELECT !c1 FROM t1");
+
+  // NULL operand is accepted and still produces a NOT node.
+  setCheckDdlFunc([](const SQuery* pQuery, ParserStage stage) {
+    if (PARSER_STAGE_TRANSLATE != stage) return;
+    const auto* pSelect = (const SSelectStmt*)pQuery->pRoot;
+    const SNode* pExpr = nodesListGetNode(pSelect->pProjectionList, 0);
+    ASSERT_EQ(QUERY_NODE_LOGIC_CONDITION, nodeType(pExpr));
+    EXPECT_EQ(LOGIC_COND_TYPE_NOT, ((const SLogicConditionNode*)pExpr)->condType);
+  });
+  run("SELECT !NULL FROM t1");
+
+  // `!!c1` nests two NOT nodes.
+  setCheckDdlFunc([](const SQuery* pQuery, ParserStage stage) {
+    if (PARSER_STAGE_TRANSLATE != stage) return;
+    const auto* pSelect = (const SSelectStmt*)pQuery->pRoot;
+    const SNode* pExpr = nodesListGetNode(pSelect->pProjectionList, 0);
+    ASSERT_EQ(QUERY_NODE_LOGIC_CONDITION, nodeType(pExpr));
+    const auto* pOuter = (const SLogicConditionNode*)pExpr;
+    ASSERT_EQ(LOGIC_COND_TYPE_NOT, pOuter->condType);
+    const SNode* pInnerNode = nodesListGetNode(pOuter->pParameterList, 0);
+    ASSERT_EQ(QUERY_NODE_LOGIC_CONDITION, nodeType(pInnerNode));
+    EXPECT_EQ(LOGIC_COND_TYPE_NOT, ((const SLogicConditionNode*)pInnerNode)->condType);
+  });
+  run("SELECT !!c1 FROM t1");
+
+  // `!=` stays one token: `!c1 != c2` is NOT_EQUAL with a NOT left operand.
+  setCheckDdlFunc([](const SQuery* pQuery, ParserStage stage) {
+    if (PARSER_STAGE_TRANSLATE != stage) return;
+    const auto* pSelect = (const SSelectStmt*)pQuery->pRoot;
+    const SNode* pExpr = nodesListGetNode(pSelect->pProjectionList, 0);
+    ASSERT_EQ(QUERY_NODE_OPERATOR, nodeType(pExpr));
+    const auto* pOp = (const SOperatorNode*)pExpr;
+    EXPECT_EQ(OP_TYPE_NOT_EQUAL, pOp->opType);
+    EXPECT_NE(0, pOp->flag & OPERATOR_FLAG_BANG_NE);
+    ASSERT_EQ(QUERY_NODE_LOGIC_CONDITION, nodeType(pOp->pLeft));
+    EXPECT_EQ(LOGIC_COND_TYPE_NOT, ((const SLogicConditionNode*)pOp->pLeft)->condType);
+  });
+  run("SELECT !c1 != c2 FROM t1");
+
+  // Parenthesized comparisons are boolean primaries, so `!` must accept them
+  // as operands without changing the `!c1 != c2` binding above.
+  setCheckDdlFunc([](const SQuery* pQuery, ParserStage stage) {
+    if (PARSER_STAGE_TRANSLATE != stage) return;
+    const auto* pSelect = (const SSelectStmt*)pQuery->pRoot;
+    const SNode* pExpr = nodesListGetNode(pSelect->pProjectionList, 0);
+    ASSERT_EQ(QUERY_NODE_LOGIC_CONDITION, nodeType(pExpr));
+    const auto* pNot = (const SLogicConditionNode*)pExpr;
+    ASSERT_EQ(LOGIC_COND_TYPE_NOT, pNot->condType);
+    ASSERT_EQ(1, LIST_LENGTH(pNot->pParameterList));
+    const SNode* pInnerNode = nodesListGetNode(pNot->pParameterList, 0);
+    ASSERT_EQ(QUERY_NODE_OPERATOR, nodeType(pInnerNode));
+    const auto* pOp = (const SOperatorNode*)pInnerNode;
+    EXPECT_EQ(OP_TYPE_NOT_EQUAL, pOp->opType);
+    EXPECT_NE(0, pOp->flag & OPERATOR_FLAG_BANG_NE);
+  });
+  run("SELECT !(c1 != c2) FROM t1");
+
+  // `!` binds tighter than `=`; keyword NOT binds looser.
+  setCheckDdlFunc([](const SQuery* pQuery, ParserStage stage) {
+    if (PARSER_STAGE_TRANSLATE != stage) return;
+    const auto* pSelect = (const SSelectStmt*)pQuery->pRoot;
+    const SNode* pExpr = nodesListGetNode(pSelect->pProjectionList, 0);
+    ASSERT_EQ(QUERY_NODE_OPERATOR, nodeType(pExpr));
+    const auto* pOp = (const SOperatorNode*)pExpr;
+    EXPECT_EQ(OP_TYPE_EQUAL, pOp->opType);
+    ASSERT_EQ(QUERY_NODE_LOGIC_CONDITION, nodeType(pOp->pLeft));
+    EXPECT_EQ(LOGIC_COND_TYPE_NOT, ((const SLogicConditionNode*)pOp->pLeft)->condType);
+  });
+  run("SELECT !2 = 1 FROM t1");
+
+  setCheckDdlFunc([](const SQuery* pQuery, ParserStage stage) {
+    if (PARSER_STAGE_TRANSLATE != stage) return;
+    const auto* pSelect = (const SSelectStmt*)pQuery->pRoot;
+    const SNode* pExpr = nodesListGetNode(pSelect->pProjectionList, 0);
+    ASSERT_EQ(QUERY_NODE_LOGIC_CONDITION, nodeType(pExpr));
+    const auto* pNot = (const SLogicConditionNode*)pExpr;
+    ASSERT_EQ(LOGIC_COND_TYPE_NOT, pNot->condType);
+    const SNode* pInnerNode = nodesListGetNode(pNot->pParameterList, 0);
+    ASSERT_EQ(QUERY_NODE_OPERATOR, nodeType(pInnerNode));
+    EXPECT_EQ(OP_TYPE_EQUAL, ((const SOperatorNode*)pInnerNode)->opType);
+  });
+  run("SELECT NOT 2 = 1 FROM t1");
+
+  // `!1+1` is `(!1)+1`.
+  setCheckDdlFunc([](const SQuery* pQuery, ParserStage stage) {
+    if (PARSER_STAGE_TRANSLATE != stage) return;
+    const auto* pSelect = (const SSelectStmt*)pQuery->pRoot;
+    const SNode* pExpr = nodesListGetNode(pSelect->pProjectionList, 0);
+    ASSERT_EQ(QUERY_NODE_OPERATOR, nodeType(pExpr));
+    const auto* pOp = (const SOperatorNode*)pExpr;
+    EXPECT_EQ(OP_TYPE_ADD, pOp->opType);
+    ASSERT_EQ(QUERY_NODE_LOGIC_CONDITION, nodeType(pOp->pLeft));
+    EXPECT_EQ(LOGIC_COND_TYPE_NOT, ((const SLogicConditionNode*)pOp->pLeft)->condType);
+  });
+  run("SELECT !1+1 FROM t1");
 }
 
 TEST_F(ParserSelectTest, pseudoColumn) {
@@ -2351,6 +2742,66 @@ TEST_F(ParserSelectTest, nestedJoinDirectInputs) {
       "WINDOW_OFFSET(-1s, 1s)");
 }
 
+TEST_F(ParserSelectDdlTest, explainUsesColumnTimestampPrecision) {
+  useDb("root", "test");
+  g_mockCatalogService
+      ->createTableBuilder("testus", "t_nano_explain", TSDB_NORMAL_TABLE, 2)
+      .setPrecision(TSDB_TIME_PRECISION_NANO)
+      .setVgid(1)
+      .addColumn("ts", TSDB_DATA_TYPE_TIMESTAMP)
+      .done();
+  const std::string sql =
+      "SELECT a.ts, b.ts FROM t1 a LEFT WINDOW JOIN testus.t_nano_explain b "
+      "WINDOW_OFFSET(-1s, 1s)";
+  setCheckDdlFunc([](const SQuery* query, ParserStage stage) {
+    if (stage != PARSER_STAGE_TRANSLATE) return;
+    const SNode* root = query->pRoot;
+    if (nodeType(root) == QUERY_NODE_EXPLAIN_STMT) {
+      root = reinterpret_cast<const SExplainStmt*>(root)->pQuery;
+    }
+    ASSERT_EQ(nodeType(root), QUERY_NODE_SELECT_STMT);
+    const auto* select = reinterpret_cast<const SSelectStmt*>(root);
+    const SNode* field = nodesListGetNode(select->pProjectionList, 1);
+    ASSERT_NE(field, nullptr);
+    const auto* expr = reinterpret_cast<const SExprNode*>(field);
+    EXPECT_EQ(expr->resType.precision, TSDB_TIME_PRECISION_NANO);
+  });
+  run(sql);
+  run("EXPLAIN " + sql);
+  run("EXPLAIN ANALYZE " + sql);
+}
+
+TEST_F(ParserSelectDdlTest, timestampSetMembershipSortUsesEncodedColumn) {
+  useDb("root", "test");
+  g_mockCatalogService
+      ->createTableBuilder("testus", "t_nano_membership", TSDB_NORMAL_TABLE, 2)
+      .setPrecision(TSDB_TIME_PRECISION_NANO)
+      .setVgid(1)
+      .addColumn("ts", TSDB_DATA_TYPE_TIMESTAMP)
+      .done();
+  setCheckDdlFunc([](const SQuery* query, ParserStage stage) {
+    if (stage != PARSER_STAGE_TRANSLATE) return;
+    ASSERT_EQ(nodeType(query->pRoot), QUERY_NODE_SELECT_STMT);
+    const auto* select = reinterpret_cast<const SSelectStmt*>(query->pRoot);
+    const SNode* inner = nodesListGetNode(select->pSubQueries, 0);
+    ASSERT_NE(inner, nullptr);
+    ASSERT_EQ(nodeType(inner), QUERY_NODE_SET_OPERATOR);
+    const auto* set = reinterpret_cast<const SSetOperator*>(inner);
+    const auto* order = reinterpret_cast<const SOrderByExprNode*>(
+        nodesListGetNode(set->pOrderByList, 0));
+    ASSERT_NE(order, nullptr);
+    ASSERT_NE(order->pExpr, nullptr);
+    ASSERT_EQ(nodeType(order->pExpr), QUERY_NODE_COLUMN);
+    const auto* key = reinterpret_cast<const SColumnNode*>(order->pExpr);
+    EXPECT_EQ(key->node.resType.type, TSDB_DATA_TYPE_VARBINARY);
+    EXPECT_FALSE(key->isPrimTs);
+    EXPECT_EQ(set->timeLineResMode, TIME_LINE_NONE);
+  });
+  run("SELECT ts IN (SELECT ts FROM t1 UNION ALL "
+      "SELECT ts FROM testus.t_nano_membership ORDER BY ts DESC LIMIT 1) "
+      "FROM t1");
+}
+
 // The planner checks precision and offset units after choosing the JOIN
 // input's effective time column, which can differ from subtree precision.
 TEST_F(ParserSelectTest, windowJoinOverJoinInputDefersTimeChecks) {
@@ -2863,6 +3314,101 @@ TEST_F(ParserSelectTest, FederatedUnknownColumnFailsAtEveryReferencedExpressionP
       runAsyncOnly(sql, TSDB_CODE_EXT_TYPE_NOT_MAPPABLE);
     }
   }
+#endif
+}
+
+// RLIKE / NOT RLIKE map to the MATCH / NMATCH operators; the four regexp functions are ordinary builtins.
+TEST_F(ParserSelectTest, rlikeOperator) {
+  useDb("root", "test");
+
+  run("SELECT c2 RLIKE '^a' FROM t1");
+  run("SELECT c2 NOT RLIKE '^a' FROM t1");
+  run("SELECT * FROM t1 WHERE c2 RLIKE '[0-9]+'");
+  run("SELECT * FROM t1 WHERE c2 NOT RLIKE '[0-9]+'");
+  run("SELECT * FROM t1 WHERE c2 rlike '^a' AND c1 > 1");
+  run("SELECT CASE WHEN c2 RLIKE '^a' THEN 1 ELSE 0 END FROM t1");
+  run("SELECT c2, COUNT(*) FROM t1 GROUP BY c2 HAVING c2 RLIKE '^a'");
+  run("SELECT tbname FROM st1 WHERE tag2 RLIKE '^d' GROUP BY tbname");
+
+  // RLIKE is only an operator where an operator can appear: a bare alias is a syntax error,
+  // AS and backquotes keep the old spelling usable.
+  run("SELECT c1 AS rlike FROM t1");
+  run("SELECT c1 `rlike` FROM t1");
+  runParseOnly("SELECT c1 rlike FROM t1", TSDB_CODE_PAR_SYNTAX_ERROR);
+}
+
+TEST_F(ParserSelectTest, rlikeKeywordAsIdentifier) {
+  useDb("root", "test");
+
+  // %fallback NK_ID: rlike remains a legal identifier wherever an identifier is expected.
+  run("CREATE TABLE rlike (ts TIMESTAMP, rlike INT)", TSDB_CODE_SUCCESS, PARSER_STAGE_PARSE);
+  run("CREATE DATABASE rlike", TSDB_CODE_SUCCESS, PARSER_STAGE_PARSE);
+  run("DROP DATABASE rlike", TSDB_CODE_SUCCESS, PARSER_STAGE_PARSE);
+  run("CREATE STABLE rlike_st (ts TIMESTAMP, v INT) TAGS (rlike INT)", TSDB_CODE_SUCCESS, PARSER_STAGE_PARSE);
+}
+
+TEST_F(ParserSelectTest, regexpFunctions) {
+  useDb("root", "test");
+
+  run("SELECT REGEXP_LIKE(c2, 'a') FROM t1");
+  run("SELECT REGEXP_LIKE(c2, 'a', 'i') FROM t1");
+  run("SELECT REGEXP_SUBSTR(c2, '[0-9]+') FROM t1");
+  run("SELECT REGEXP_SUBSTR(c2, '[0-9]+', 2, 1, 'i') FROM t1");
+  run("SELECT REGEXP_INSTR(c2, '[0-9]+', 1, 1, 1, 'i') FROM t1");
+  run("SELECT REGEXP_REPLACE(c2, '[0-9]+', '#') FROM t1");
+  run("SELECT REGEXP_REPLACE(c2, '[0-9]+', '#', 1, 0, 'i') FROM t1");
+  run("SELECT regexp_replace(c2, '[0-9]+', c2) FROM t1");
+  run("SELECT * FROM t1 WHERE REGEXP_LIKE(c2, '^a')");
+
+  // argument count and type
+  run("SELECT REGEXP_LIKE(c2) FROM t1", TSDB_CODE_FUNC_FUNTION_PARA_NUM);
+  run("SELECT REGEXP_LIKE(c2, 'a', 'i', 'i') FROM t1", TSDB_CODE_FUNC_FUNTION_PARA_NUM);
+  run("SELECT REGEXP_REPLACE(c2, 'a') FROM t1", TSDB_CODE_FUNC_FUNTION_PARA_NUM);
+  run("SELECT REGEXP_LIKE(c1, 'a') FROM t1", TSDB_CODE_FUNC_FUNTION_PARA_TYPE);
+  run("SELECT REGEXP_SUBSTR(c2, 'a', 1.5) FROM t1", TSDB_CODE_FUNC_FUNTION_PARA_TYPE);
+  run("SELECT REGEXP_INSTR(c2, 'a', 1, 1, 0.0) FROM t1", TSDB_CODE_FUNC_FUNTION_PARA_TYPE);
+
+  // match_type: lower case c i m n u only
+  run("SELECT REGEXP_LIKE(c2, 'a', 'cimnu') FROM t1");
+  run("SELECT REGEXP_LIKE(c2, 'a', 'I') FROM t1", TSDB_CODE_FUNC_FUNTION_PARA_VALUE);
+  run("SELECT REGEXP_LIKE(c2, 'a', 'x') FROM t1", TSDB_CODE_FUNC_FUNTION_PARA_VALUE);
+
+  // the pattern of the three non-boolean functions must be a constant, REGEXP_LIKE accepts a column
+  run("SELECT REGEXP_LIKE(c2, c2) FROM t1");
+  run("SELECT REGEXP_SUBSTR(c2, c2) FROM t1", TSDB_CODE_FUNC_FUNTION_PARA_TYPE);
+  run("SELECT REGEXP_INSTR(c2, c2) FROM t1", TSDB_CODE_FUNC_FUNTION_PARA_TYPE);
+  run("SELECT REGEXP_REPLACE(c2, c2, 'x') FROM t1", TSDB_CODE_FUNC_FUNTION_PARA_TYPE);
+
+  // a malformed constant ASCII pattern is rejected at translate time
+  run("SELECT REGEXP_LIKE(c2, '(') FROM t1", TSDB_CODE_PAR_REGULAR_EXPRESSION_ERROR);
+  run("SELECT REGEXP_REPLACE(c2, '[a', 'x') FROM t1", TSDB_CODE_PAR_REGULAR_EXPRESSION_ERROR);
+}
+
+TEST_F(ParserSelectTest, FederatedMissingDatabaseOrSourceMessage) {
+#ifndef TD_ENTERPRISE
+  GTEST_SKIP() << "Federated query parse path is gated by TD_ENTERPRISE";
+#else
+  useDb("root", "test");
+  {
+    FederatedFlagGuard guard;
+
+    // 2-segment reference whose first segment is neither a local database nor
+    // an external source reports both possibilities.
+    runAsyncOnly("SELECT * FROM information.ins_databases", TSDB_CODE_EXT_SOURCE_NOT_FOUND);
+    EXPECT_EQ(getLastMsg(),
+              "Database 'information' does not exist, and external source 'information' was not found");
+
+    runAsyncOnly("DESCRIBE nonexist_src.some_ns.path_t", TSDB_CODE_EXT_SOURCE_NOT_FOUND);
+    EXPECT_EQ(getLastMsg(), "External source 'nonexist_src' not found");
+
+    runAsyncOnly("SELECT * FROM nonexist_src.some_ns.path_t", TSDB_CODE_EXT_SOURCE_NOT_FOUND);
+    EXPECT_EQ(getLastMsg(), "External source 'nonexist_src' not found");
+  }
+
+  // Federated query disabled: the original local table/database error path is unchanged
+  // and no federated-query message is written.
+  runAsyncOnly("SELECT * FROM information.ins_databases", TSDB_CODE_PAR_TABLE_NOT_EXIST);
+  EXPECT_EQ(getLastMsg(), "");
 #endif
 }
 

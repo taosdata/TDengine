@@ -43,8 +43,6 @@ sidebar_label: 连接器选择
 | InfluxDB   | 时间范围读取        | taosX/Agent 主机；配套插件、源版本认证和 DBRP 条件。 | 按网络选择。 | [InfluxDB](05-databases/08-influxdb.md)     |
 | OpenTSDB   | Metric 时间范围   | taosX/Agent 主机；源查询服务与访问条件。          | 按网络选择。 | [OpenTSDB](05-databases/09-opentsdb.md)     |
 
-使用 DM8 前，请先确认配套情况，再进行配置，具体见 [达梦 DM8](05-databases/04-dm8.md)。
-
 ## 3. 工业采集 {#工业采集}
 
 | 连接器             | 读取方式               | 执行位置及依赖                                   | 代理选择                           | 指南                                                                                      |

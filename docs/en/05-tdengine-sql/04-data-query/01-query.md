@@ -175,7 +175,7 @@ The currently supported Hints list is as follows:
 |     BATCH_SCAN      | None          | Use batch table reading                                                                                                                                                               | Supertable JOIN statements                      |
 |    NO_BATCH_SCAN    | None          | Use sequential table reading                                                                                                                                                          | Supertable JOIN statements                      |
 |   SORT_FOR_GROUP    | None          | Use sort method for grouping, conflicts with PARTITION_FIRST                                                                                                                          | When partition by list includes regular columns |
-|   PARTITION_FIRST   | None          | Prefer an independent Partition operator to form partitions; conflicts with SORT_FOR_GROUP                                                                                            | When the PARTITION BY list includes regular columns; starting from v3.4.3.0, also for STATE_WINDOW queries on a supertable partitioned by tag columns or tbname |
+| [`PARTITION_FIRST`](#partition_first) | None | Collect rows from the same group before computing its result. Conflicts with `SORT_FOR_GROUP` | `PARTITION BY` with regular columns, state windows partitioned by tags or `tbname` since v3.4.3.0, and simple grouped aggregates with at least one regular grouping column since v3.4.5. Try it when rows from a few groups are frequently interleaved |
 |  PARA_TABLES_SORT   | None          | When sorting supertable data by timestamp, use memory instead of temporary disk space. When there are many subtables and rows are large, it will use a lot of memory and may cause OOM | When sorting supertable data by timestamp       |
 |  SMALLDATA_TS_SORT  | None          | When sorting supertable data by timestamp, if the query column length is greater than or equal to 256 but the number of rows is not large, using this hint can improve performance    | When sorting supertable data by timestamp       |
 | SMALLDATA_SCAN_SORT | None          | When a supertable query needs timestamp-ordered scan output, use a plain table scan plus a sort instead of a table merge scan; for small per-vnode data this can be faster. It applies wherever the engine would otherwise use a table merge scan to produce timestamp order: ORDER BY ts, and also SESSION / STATE_WINDOW (no explicit ORDER BY required). It has no effect on INTERVAL windows (which do not use a table merge scan), nor on ORDER BY of non-timestamp columns | Small per-vnode supertable data needing timestamp order |
@@ -207,7 +207,7 @@ SELECT
   /*+ PARTITION_FIRST() */ COUNT(*),
   c1
 FROM stable1
-PARTITION BY c1;
+GROUP BY c1;
 
 SELECT
   /*+ PARTITION_FIRST() */ gid,
@@ -264,59 +264,26 @@ INTERVAL(1m)
 LIMIT 5;
 ```
 
-### NO_CONCURRENT_LAST_SCAN
+### PARTITION_FIRST
 
-Eligible grouped and ungrouped queries combining last-value and other
-aggregates use parallel cache and table scans by default. Add
-`/*+ NO_CONCURRENT_LAST_SCAN() */` after the owning `SELECT` to disable this
-split and use the shared scan path. The name is case-insensitive and takes
-no parameters. Use empty parentheses; omitting them or supplying parameters
-causes the hint to be ignored, preserving the default behavior.
+#### Grouped aggregates without windows
 
-```sql
--- Concurrent scans by default
-SELECT
-  tbname,
-  COUNT(*),
-  LAST(current)
-FROM meters
-PARTITION BY tbname;
+Since v3.4.5, a simple `GROUP BY` or `PARTITION BY` aggregate on a single normal table, child table, or supertable can use `PARTITION_FIRST()` to collect rows by key before aggregating each group. The grouping key must include a regular column and may also include tags or `tbname`. If the key consists only of tags, `tbname`, or both, the hint has no effect on these aggregates.
 
--- Disable grouped concurrent splitting
-SELECT
-  /*+ NO_CONCURRENT_LAST_SCAN() */ tbname,
-  COUNT(*),
-  LAST(current)
-FROM meters
-PARTITION BY tbname;
+The query may include `WHERE`. The select list may contain only grouping keys and supported aggregate results. This optimization does not apply to queries with `DISTINCT`, `HAVING`, `ORDER BY`, `LIMIT`, `SLIMIT`, or subqueries, or to queries that also return other columns from the row containing an extreme value.
 
--- Disable ungrouped concurrent splitting
-SELECT
-  /*+ NO_CONCURRENT_LAST_SCAN() */ COUNT(*),
-  LAST(current)
-FROM meters;
-```
+:::tip
 
-For eligible grouped queries, the planner splits cache-eligible `LAST` and
-`LAST_ROW` from other aggregates into cache-scan and ordinary-scan branches. A parent
-aggregate combines their results by the complete grouping key. Eligible
-`TAG` and `tbname` grouping, including equivalent `GROUP BY` queries, is
-supported. Cache mode, filters, time ranges, grouping expressions, and
-function arguments must still meet the existing eligibility rules.
-Ineligible queries keep their original plans.
+Try `PARTITION_FIRST()` when rows from different groups are frequently interleaved (for example, A, B, A, B), each group has many rows, and the grouped data fits in memory. The default is usually sufficient when rows from each group occur in long runs, each group has few rows, or the grouped data spills to disk. Use `EXPLAIN ANALYZE` to compare the execution time of the same query with and without the hint.
 
-The hint also controls mixed aggregates without `PARTITION BY` or `GROUP BY`.
-They use the existing split rules by default and share an ordinary scan
-when the hint is specified.
-Standalone last-value cache scans retain their existing behavior.
+:::
 
-The hint applies only to its own `SELECT`. An outer hint does not disable
-concurrent scans inside a subquery or another `UNION` branch. Use
-`EXPLAIN VERBOSE TRUE` to check for `Last Row Scan` and `Table Scan` in the
-default plan. Grouped queries also use a combining `GroupAggregate`.
-Branches and the parent aggregate add fixed overhead, so use workload
-measurements to decide whether to apply the hint when there are many groups
-with few rows each.
+#### Supertable state windows
+
+`PARTITION BY … STATE_WINDOW(…)` always computes state windows in timestamp order within each partition.
+
+- **The key includes a regular column** (possibly alongside tags or `tbname`). Rows from the same child table can belong to different partitions. TDengine partitions the rows by key first, with or without `PARTITION_FIRST()`.
+- **The key consists only of tags, `tbname`, or both.** All rows from a child table belong to the same partition. By default, TDengine can compute windows directly using each child table’s partition. Starting in v3.4.3.0, use `PARTITION_FIRST()` to collect rows by partition before computing windows. Try the hint when there are many partitions with few rows each.
 
 ### FAST_INTERVAL
 
@@ -374,13 +341,59 @@ An `interval_limit=25` field on Table Scan indicates that pruning is enabled. Fo
 
 This optimization is intended mainly for queries needing only a few windows. A large `LIMIT`, or a plan that cannot reduce scanning, can incur additional window-tracking overhead. Use `EXPLAIN ANALYZE` to compare scanned rows and query time before enabling it for a workload.
 
-### PARTITION_FIRST
+### NO_CONCURRENT_LAST_SCAN
 
-Starting from v3.4.3.0, `PARTITION_FIRST` also applies to state-window queries on a supertable partitioned by tag columns or `tbname`. In this execution path, Table Merge Scan first scans the relevant subtables, an independent Partition operator then forms partitions by the tag columns or `tbname`, and `STATE_WINDOW` calculates windows within each partition. A multi-vnode query preserves the primary-timestamp order within each partition. If the table has a second primary key, it is also used to determine the order of rows with the same timestamp.
+Eligible grouped and ungrouped queries combining last-value and other
+aggregates use parallel cache and table scans by default. Add
+`/*+ NO_CONCURRENT_LAST_SCAN() */` after the owning `SELECT` to disable this
+split and use the shared scan path. The name is case-insensitive and takes
+no parameters. Use empty parentheses; omitting them or supplying parameters
+causes the hint to be ignored, preserving the default behavior.
 
-When the `PARTITION BY` list contains a regular data column, or both tag and regular data columns, TDengine retains an independent Partition operator with or without `PARTITION_FIRST`. A regular column can change from row to row and therefore cannot be grouped in advance from subtable tags during the scan. Multi-vnode queries also preserve the primary-timestamp order and the optional second-primary-key order within each partition. For these queries, the hint normally does not change the operator shape and is not expected to provide an additional scan-performance gain.
+```sql
+-- Concurrent scans by default
+SELECT
+  tbname,
+  COUNT(*),
+  LAST(current)
+FROM meters
+PARTITION BY tbname;
 
-This hint does not change query-result semantics. For tag-only or `tbname` partitions, it is intended mainly to reduce scan-group switching and small-block scheduling overhead when there are many small partitions. A workload with a few large partitions might not benefit because it incurs additional repartitioning work. Use `EXPLAIN` to verify that the plan contains an independent Partition operator, and use `EXPLAIN ANALYZE` to compare execution time and resource usage with and without the hint. Without this hint, TDengine continues to use the default plan.
+-- Disable grouped concurrent splitting
+SELECT
+  /*+ NO_CONCURRENT_LAST_SCAN() */ tbname,
+  COUNT(*),
+  LAST(current)
+FROM meters
+PARTITION BY tbname;
+
+-- Disable ungrouped concurrent splitting
+SELECT
+  /*+ NO_CONCURRENT_LAST_SCAN() */ COUNT(*),
+  LAST(current)
+FROM meters;
+```
+
+For eligible grouped queries, the planner splits cache-eligible `LAST` and
+`LAST_ROW` from other aggregates into cache-scan and ordinary-scan branches. A parent
+aggregate combines their results by the complete grouping key. Eligible
+`TAG` and `tbname` grouping, including equivalent `GROUP BY` queries, is
+supported. Cache mode, filters, time ranges, grouping expressions, and
+function arguments must still meet the existing eligibility rules.
+Ineligible queries keep their original plans.
+
+The hint also controls mixed aggregates without `PARTITION BY` or `GROUP BY`.
+They use the existing split rules by default and share an ordinary scan
+when the hint is specified.
+Standalone last-value cache scans retain their existing behavior.
+
+The hint applies only to its own `SELECT`. An outer hint does not disable
+concurrent scans inside a subquery or another `UNION` branch. Use
+`EXPLAIN VERBOSE TRUE` to check for `Last Row Scan` and `Table Scan` in the
+default plan. Grouped queries also use a combining `GroupAggregate`.
+Branches and the parent aggregate add fixed overhead, so use workload
+measurements to decide whether to apply the hint when there are many groups
+with few rows each.
 
 Compare the plans for state windows partitioned by meter. The second statement specifies the hint without changing the window results:
 
@@ -590,6 +603,27 @@ SELECT
   MAX(current)
 FROM meters;
 ```
+
+**\_RECV\_TIME**
+
+`_recv_time` is the time when the data reached the server, of type `TIMESTAMP`. Only tables with the table option [`RECORD_RECV_TIME`](../02-ddl/02-table.md#record-receive-time) enabled have this pseudo column; referencing it on a table where the option is off raises an error instead of returning `NULL`.
+
+```sql
+-- View the receive time of each row
+SELECT ts, current, _recv_time FROM meters;
+
+-- Count the rows that reached the server in a time range
+SELECT COUNT(*) FROM meters
+  WHERE _recv_time >= '2026-11-20 00:00:00'
+    AND _recv_time < '2026-11-20 01:00:00';
+```
+
+- The receive time is unrelated to the data timestamp `ts`: `ts` is provided by the writer, so the two are close for real-time writes but may differ greatly for backfilled historical data. When measuring link latency, restrict both `ts` and `_recv_time` to the same window.
+- All rows in the same write request share the same value; overwriting a row with the same primary key updates it to the receive time of the new request.
+- Rows written before the option was enabled read `NULL`.
+- `SELECT *` and `DESCRIBE` do not show the column; the hidden column is generated by the server and cannot be written by users.
+- The value is the local clock of the leader node, with the same precision as the database (millisecond resolution in microsecond- and nanosecond-precision databases). It does not include Raft replication or storage write time and does not mean the data is already queryable.
+- It can be used in the `SELECT` list, `WHERE`, and `ORDER BY`, and is available for supertables, subtables, and basic tables.
 
 **\_IROWTS**
 

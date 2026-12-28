@@ -70,7 +70,8 @@ typedef enum ETimeLineSource {
 } ETimeLineSource;
 
 typedef struct SLogicNode {
-  ENodeType          type;
+  ENodeType             type;
+  SParaOperatorPlanInfo paraPlan;
   bool               dynamicOp;
   bool               stmtRoot;
   SNodeList*         pTargets;  // SColumnNode
@@ -149,6 +150,9 @@ typedef struct SScanLogicNode {
   int8_t             tableType;
   uint64_t           tableId;
   uint64_t           stableId;
+  // The scanned table declares user primary-key columns besides the timestamp, so ts is not
+  // unique within it. Read from the table meta when the scan is built.
+  bool               tableHasPk;
   SVgroupsInfo*      pVgroupList;
   EScanType          scanType;
   uint8_t            scanSeq[2];  // first is scan count, and second is reverse scan count
@@ -195,6 +199,7 @@ typedef struct SScanLogicNode {
   SArray*            pTsmaTargetTbVgInfo;
   SArray*            pTsmaTargetTbInfo;
   SNodeList*         pGroupTags;
+  SNodeList*         pEmptyGroupTags;
   bool               groupSort;
   int8_t             cacheLastMode;
   bool               hasNormalCols;  // neither tag column nor primary key tag column
@@ -241,6 +246,14 @@ typedef struct SScanLogicNode {
   char        referenceDbFName[TSDB_DB_FNAME_LEN];
   SNode*      pReferenceFilter;
   bool        twoPassRescanSource;  // vtable two-pass: origin keeps reader alive for phase-2 rescan
+  // Time-sliced ASOF build scan: besides its shard window, emit the newest row before the
+  // window start (the candidate a probe row at the window's beginning may still match).
+  bool        temporalCarry;
+  // Time-sliced WINDOW join build scan: every shard reads [winStart + begin, winEnd + end] to
+  // cover matches that cross the slice boundary by the window offsets.
+  bool        temporalWinExpand;
+  int64_t     temporalWinBeginOffset;
+  int64_t     temporalWinEndOffset;
   // --- table count scan extension (valid only when scanType == SCAN_TYPE_TABLE_COUNT) ---
   // ins_tables row type filter (TSDB_* table entry type); 0 = no filter.
   int8_t      tbCountType;
@@ -271,6 +284,18 @@ typedef struct SJoinLogicNode {
   bool           seqWinGroup;
   bool           grpJoin;
   bool           multiGroupJoin;
+  // The parent aggregate only needs the joined row count: the join emits one BIGINT count
+  // column instead of the joined rows (see planRewriteJoinCountOnly).
+  bool           countOnly;
+  // Plan proof for the count-only hash build: both inputs are the same sub-table with the same
+  // bounded time range and the first hash key is that table's primary timestamp. Equal ts then
+  // identifies the same physical row, so the build side can keep a set of ts values instead of
+  // the full hash keys (see planJoinTimePartitionInfo).
+  bool           countOnlyTsSet;
+  // Same-stable form of countOnlyTsSet: the inputs scan the same super table and the only match
+  // condition is primary-ts equality. A ts value may repeat across child tables, so the build
+  // stores a row count per ts and every probe contributes that count.
+  bool           countOnlyTsCounted;
   // Algorithm hint consumed by planner; rules may reset it when the request is incompatible.
   EJoinAlgorithm joinAlgoHint;
   bool           batchScanHint;
@@ -365,6 +390,8 @@ typedef struct SAggLogicNode {
   bool       hasLast;
   bool       hasTimeLineFunc;
   bool       onlyHasKeepOrderFunc;
+  // Without group keys, the scan groups by tag. With keys, its input
+  // already identifies the outer partition across aggregation stages.
   bool       hasGroupKeyOptimized;
   bool       isGroupTb;
   bool       isPartTb;  // true if partition keys has tbname
@@ -372,6 +399,12 @@ typedef struct SAggLogicNode {
   bool       concurrentLastScan;
   bool       hasMixedDistinct;    // optimizer set: child[0]=non-distinct, child[1]=distinct
   int32_t    numDistinctFuncs;    // number of distinct functions (trailing in pAggFuncs)
+  /*
+   * The partial half of a two-phase aggregate. Its result rows are per-group accumulation
+   * states that the final aggregate merges, so the operator may publish them more than once
+   * (see the bounded group table in the hash group-by executor) without changing the result.
+   */
+  bool       partialAgg;
   SNodeList* pTsmaSubplans;
 } SAggLogicNode;
 
@@ -522,16 +555,24 @@ typedef struct SVnodeModifyLogicNode {
   // DELETE with an ordinary column filter: the deleter derives precise ranges from the scanned ts
   // values, so count()/first()/last() are not computed and pStartTs carries the ts column instead.
   bool             deleteRangeMode;
+  bool             archive;  // INSERT INTO ... ARCHIVE SELECT
 } SVnodeModifyLogicNode;
 
 typedef struct SExchangeLogicNode {
   SLogicNode node;
+  SExchangeParaContract paraContract;
   int32_t    srcStartGroupId;
   int32_t    srcEndGroupId;
   bool       seqRecvData;
   bool       dynTbname;
   bool       fastInterval;
   bool       localBlockExchange;
+  /*
+   * Every consumer reads all sources in full, each with its own fetch cursor: the exchange
+   * carries no shard assignment of its own and is not filtered by the consumer's input range.
+   * Used for a materialisation several consumers replay (theta join's right input).
+   */
+  bool       broadcastSources;
 } SExchangeLogicNode;
 
 typedef struct SMergeLogicNode {
@@ -548,6 +589,12 @@ typedef struct SMergeLogicNode {
   bool       ignoreGroupId;
   bool       inputWithGroupId;
   bool       outerGroupPhaseMode;
+  // A merge over the execution groups a split just created is the consumer half of that split.
+  // Unlike an exchange it does not build its sources itself: its physical form synthesizes one
+  // exchange per channel, and those synthesized exchanges are what build the downstream sources.
+  // So the decision is recorded here and copied onto each of them -- otherwise the sources come
+  // out planned for COPY while the producers below were planned for TRANSFER.
+  bool       localBlockExchange;
 } SMergeLogicNode;
 
 typedef enum EWindowAlgorithm {
@@ -716,6 +763,7 @@ typedef struct SPartitionLogicNode {
   SNodeList* pInterpPreSplitPartitionKeys;
   SNodeList* pInterpPreSplitGroupTags;
 
+  bool     partitionFirstAgg;
   bool     interpPreSplitGroupSort;
   bool     phasedMode;  // true for interp phase-aware partition execution
   // Candidate until post-split installs a tbname group tag and groupSort on
@@ -766,6 +814,10 @@ typedef struct SLogicSubplan {
   bool          dynTbname;
   bool          pushedDown;  // true when this whole subquery subplan has been absorbed by an ancestor FQ remote plan
   bool          execOnChildNode;
+  // Scheduler-local: the unit's result stream must reach the client in issue order (the query's
+  // answer depends on it, e.g. an ORDER BY whose sort the scan absorbed). Not serialized; the
+  // client scheduler decides fetch pipelining from it.
+  bool          keepResultOrder;
 } SLogicSubplan;
 
 typedef struct SQueryLogicPlan {
@@ -793,7 +845,8 @@ typedef struct SDataBlockDescNode {
 } SDataBlockDescNode;
 
 typedef struct SPhysiNode {
-  ENodeType           type;
+  ENodeType             type;
+  SParaOperatorPlanInfo paraPlan;
   bool                dynamicOp;
   EOrder              inputTsOrder;      // timestamp ordering of input data (ASC/DESC/UNKNOWN)
   EOrder              outputTsOrder;     // timestamp ordering of output data (ASC/DESC/UNKNOWN)
@@ -806,6 +859,10 @@ typedef struct SPhysiNode {
   SNode*              pLimit;
   SNode*              pSlimit;
   bool                forceCreateNonBlockingOptr;
+  // Plan-level decision for how this operator's output block reaches its consumer.
+  // Must be explicitly COPY or TRANSFER; BLOCK_HANDOFF_UNSET is rejected by
+  // qPlanValidateBlockHandoff(). See EBlockHandoffMode in tmsg.h.
+  EBlockHandoffMode   blockHandoff;
 } SPhysiNode;
 
 typedef struct SScanPhysiNode {
@@ -831,6 +888,10 @@ typedef struct SScanPhysiNode {
 typedef struct STagScanPhysiNode {
   SScanPhysiNode scan;
   bool           onlyMetaCtbIdx;  // no tbname, tag index not used.
+  // Group-ordered table list: the tables are materialised ordered by these tag columns and the
+  // table list carries the group offsets, which is what a GROUP-dimension parallel shard slices.
+  SNodeList*     pGroupTags;
+  bool           groupSort;
 } STagScanPhysiNode;
 
 typedef SScanPhysiNode SBlockDistScanPhysiNode;
@@ -989,9 +1050,14 @@ typedef struct STableScanPhysiNode {
   int8_t         igCheckUpdate;
   bool           filesetDelimited;
   bool           needCountEmptyTable;
+  SNodeList*     pEmptyGroupTags;  // Inner keys for empty tag groups only.
   bool           paraTablesSort;
   bool           smallDataTsSort;
   bool           twoPassRescanSource;  // vtable two-pass: qworker keeps task/sink/reader alive for phase-2 rescan
+  bool           temporalCarry;  // time-sliced ASOF build scan: also emit the newest row before the window
+  bool           temporalWinExpand;       // time-sliced WINDOW build scan: widen each slice by the offsets
+  int64_t        temporalWinBeginOffset;
+  int64_t        temporalWinEndOffset;
 } STableScanPhysiNode;
 
 // A peer predating boundary reads needs every possible seed row. A dynamic
@@ -1203,6 +1269,8 @@ typedef struct SSortMergeJoinPhysiNode {
   SQueryStat   inputStat[2];
   bool         seqWinGroup;
   bool         grpJoin;
+  bool         countOnly;    // Emit only the joined row count (parent aggregate is COUNT(*)).
+  int16_t      countSlotId;  // Output slot holding the count; valid when countOnly is set.
 } SSortMergeJoinPhysiNode;
 
 typedef struct SHashJoinPhysiNode {
@@ -1230,6 +1298,14 @@ typedef struct SHashJoinPhysiNode {
   SNode* pColEqCond;
   SNode* pTagEqCond;
   bool   multiGroupJoin;
+  bool   countOnly;    // Emit only the joined row count (parent aggregate is COUNT(*)).
+  int16_t countSlotId;  // Output slot holding the count; valid when countOnly is set.
+  // The count-only build keys reduce to a unique primary timestamp (same sub-table self-join):
+  // the executor may keep a ts set instead of key->rows hash entries.
+  bool   countOnlyTsSet;
+  // Same-stable form: a ts may repeat across child tables, so each slot also carries the number
+  // of build rows that hold that ts.
+  bool   countOnlyTsCounted;
 } SHashJoinPhysiNode;
 
 // Theta join currently uses the hash join physical layout and wire codec.
@@ -1302,15 +1378,20 @@ typedef struct SAggPhysiNode {
   SNodeList* pGroupKeys;
   SNodeList* pAggFuncs;
   bool       mergeDataBlock;
+  // See SAggLogicNode.hasGroupKeyOptimized.
   bool       groupKeyOptimized;
   bool       hasCountLikeFunc;
   bool       hasMixedDistinct;    // true when AGG has 2 children: child[0]=non-distinct, child[1]=distinct
   int32_t    numDistinctFuncs;    // number of distinct functions (trailing in pAggFuncs when hasMixedDistinct)
+  // The partial half of a two-phase aggregate: its rows are mergeable group states, so the
+  // executor may flush the group table in bounded batches instead of holding every group.
+  bool       partialAgg;
 } SAggPhysiNode;
 
 
 typedef struct SExchangePhysiNode {
   SPhysiNode node;
+  SExchangeParaContract paraContract;
   // for set operators, there will be multiple execution groups under one exchange, and the ids of these execution
   // groups are consecutive
   int32_t    srcStartGroupId;
@@ -1323,6 +1404,20 @@ typedef struct SExchangePhysiNode {
   bool       dynTbname;
   bool       fastInterval;
   bool       localBlockExchange;
+  /*
+   * Every consumer reads all sources in full, each with its own fetch cursor, instead of being
+   * assigned the shards its input range covers. The sources are the output shards of a replay
+   * producer (SParaExecDesc.replayOutput).
+   */
+  bool       broadcastSources;
+  /*
+   * The consumer reads only the sources whose output shard id falls in its own input range,
+   * even though the exchange carries no producer contract. The qworker arms this on the
+   * contractless exchanges a merge synthesizes when it clones a fragment once per published
+   * input shard; without it every clone would read every shard and they would share one block
+   * stream. Set at run time on the clone; never serialized.
+   */
+  bool       filterSourcesByShard;
 } SExchangePhysiNode;
 
 typedef struct SMergePhysiNode {
@@ -1338,6 +1433,9 @@ typedef struct SMergePhysiNode {
   bool       ignoreGroupId;
   bool       inputWithGroupId;
   bool       outerGroupPhaseMode;
+  // Copied verbatim onto every exchange this merge synthesizes, so the sources those exchanges
+  // build agree with the mode the producers below them were planned for.
+  bool       localBlockExchange;
 } SMergePhysiNode;
 
 typedef struct SWindowPhysiNode {
@@ -1474,6 +1572,23 @@ typedef struct SExternalWindowPhysiNode {
   SNode*           pSubquery;
   bool               broadcastInputReusable;
   bool               broadcastReaderBatch;
+  /*
+   * Parallel external-window shard: apply only this slice of the subquery's window rows.
+   * The qworker fetches the window list once while preparing the scan shards, splits it into
+   * one contiguous run per execution shard and stamps the run on each shard's plan clone.
+   * extWinRowCount == 0 keeps the serial behavior (every window row).
+   */
+  int64_t            extWinRowStart;
+  int64_t            extWinRowCount;
+  /*
+   * Runtime-only window-run handoff: the qworker already fetched the subquery's window rows
+   * while preparing the shards, so each shard's operator builds its trigger list from this
+   * borrowed array instead of fetching the same subquery over RPC again. Never serialized or
+   * cloned; the array outlives every shard task (the qworker task context owns it).
+   */
+  STimeWindow*       extWinInjected;
+  int32_t            extWinInjectedNum;
+  int32_t            timeRangePushDownTarget;  // Local scan node type, or zero to disable pushdown.
 } SExternalWindowPhysiNode;
 
 typedef struct SWindowFuncPhysiNode {
@@ -1551,6 +1666,50 @@ typedef struct SDataDispatcherNode {
   bool          localBlockExchange;
 } SDataDispatcherNode;
 
+/*
+ * Output-shard sink. It sits beside SDataDispatcherNode rather than inside it: the two are
+ * different sinks with different vtables, and which one a subplan gets is decided by the plan, not
+ * by a flag the dispatcher reads. Everything the sharder needs is known when the plan is built --
+ * the routing mode, how many output shards there are, which input slots carry the GROUP BY key,
+ * and how many producers will feed it -- so the node carries it and the sink is created from the
+ * node alone. Runtime values (the actual input shard descriptors) are published by the producers
+ * as they register, exactly as they are for every other sink.
+ */
+typedef struct SDataSharderNode {
+  SDataSinkNode   sink;
+  bool            localBlockExchange;
+  // Queued blocks carry the per-column slot ids (internal encoding), which the consumer of a
+  // virtual-table scan uses to place each column. Same meaning as the dispatcher's field.
+  bool            dynamicSchema;
+  EOutputShardMode outputMode;
+  int32_t         outputShardCount;
+  int32_t         inputShardCount;
+  SArray*         pGroupKeySlots;  // SArray<int16_t>; NULL keeps legacy block group routing
+  // OUTPUT_SHARD_RANGE contract: route each row by the sort-key value in rangeKeySlot, whose
+  // type is rangeKeyType; pRangeBounds holds the outputShardCount - 1 interior boundaries
+  // (SArray<int64_t>, order-preserving encoding). rangeBoundsSampled defers the bounds to the
+  // executing side (sampled from the sort column's SMA). shardOrderedOutput makes the sink serve
+  // the outputs in shard-id order.
+  int16_t         rangeKeySlot;
+  int8_t          rangeKeyType;
+  bool            rangeBoundsSampled;
+  bool            shardOrderedOutput;
+  /*
+   * From SParaExecDesc.replayOutput: every consumer replays the whole output stream from its own
+   * cursor, so the sink retains queued blocks until it is destroyed instead of releasing them
+   * when every known consumer has advanced.
+   */
+  bool            replayOutput;
+  SArray*         pRangeBounds;
+  // Sample-domain contract: when set (and pRangeBounds is NULL), the executing qworker derives
+  // outputShardCount - 1 evenly spaced boundaries over the domain [rangeDomainLo, rangeDomainHi]
+  // after it has clamped the shard count to its own task budget, so a client/server shard-count
+  // mismatch never leaves the shard widths uneven.
+  bool            rangeDomainValid;
+  int64_t         rangeDomainLo;
+  int64_t         rangeDomainHi;
+} SDataSharderNode;
+
 typedef struct SDataInserterNode {
   SDataSinkNode sink;
   int32_t       numOfTables;
@@ -1568,6 +1727,7 @@ typedef struct SQueryInserterNode {
   int32_t       vgId;
   SEpSet        epSet;
   bool          explain;
+  bool          archive;  // submits carry SUBMIT_REQ_MSG_VERSION_ARCHIVE
 } SQueryInserterNode;
 
 typedef struct SDataDeleterNode {
@@ -1605,6 +1765,9 @@ typedef struct SSubplan {
   SNodeList*     pSubQ;         // the subqueries' subplans,from which to fetch the result
   SNode*         pTagCond;
   SNode*         pTagIndexCond;
+  // Static execution-parallelism contract shared by every runtime para clone of this subplan.
+  SParaExecDesc  para;
+  SLocalMergeRuntimeContract* pLocalMergeContract;  // scheduler-installed runtime contract for node-scope local merge
   SSHashObj*     pVTables;      // for stream virtual tables
   bool           showRewrite;
   bool           isView;
@@ -1622,7 +1785,11 @@ typedef struct SSubplan {
   bool           inheritedMultiGroupJoin;
   bool           dynTbname;
   bool           localBlockExchange;
+  ESubQueryType  localPreprocSubQType;  // Scheduler-local mode for a transparent subquery exchange.
   bool           execOnChildNode;
+  // Scheduler-local: the unit's result stream must reach the client in issue order. Copied from
+  // the logic subplan; never encoded in the task message.
+  bool           keepResultOrder;
   bool           subqueryDepsKnown;
   SArray*        pSubqueryDeps;  // Direct reads of this task, indexed in the SQL-wide child job list.
   int16_t        userAppId;  // encoded from client user_app, propagated for server-side use
@@ -1682,6 +1849,9 @@ typedef struct SQueryPlan {
   ENodeType     type;
   ESubQueryType subQType;
   uint64_t      queryId;
+  uint64_t      costSignature;  // AST fingerprint used by the same-process calibration cache
+  uint64_t      planFingerprint;  // logical plan shape, paired with costSignature for calibration
+  uint64_t      dataEpoch;        // metadata epoch the plan was built from
   int32_t       numOfSubplans;
   SNodeList*    pSubplans;  // Element is SNodeListNode. The execution level of subplan, starting from 0.
   SNodeList*    pChildren;  // Element is SQueryPlan*
@@ -1694,7 +1864,17 @@ typedef struct SQueryPlan {
   SNodeList*    pCorrelationTemplates;  // Owned; not auto-started child jobs.
   bool          subqueryDepsKnown;
   SArray*       pSubqueryDeps;  // Owned int32_t indices into the SQL's child jobs.
+  // Planner-set: the plan reached parallel-execution analysis. The scheduler sizes the fetch
+  // pipeline from it and reports it to the client; false keeps the serial fetch path. Local to
+  // the planner/scheduler hand-off -- a decoded plan defaults to false and stays serial.
+  bool          paraExecution;
 } SQueryPlan;
+
+// Count physical subplans owned by pPlan's local DAG only.
+int32_t nodesGetLocalSubplanNum(const SQueryPlan* pPlan, int32_t* pNum);
+
+// Count local physical subplans and the already validated child query plans.
+int32_t nodesGetTotalSubplanNum(const SQueryPlan* pPlan, int32_t* pNum);
 
 const char* dataOrderStr(EDataOrderLevel order);
 

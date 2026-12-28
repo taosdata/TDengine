@@ -81,6 +81,9 @@ extern void *gTdSeam_metaTagFilterCachesClearAll;
 extern void *gTdSeam_metaTagFilterCachesClearSuid;
 extern void *gTdSeam_metaRLock;
 extern void *gTdSeam_metaULock;
+extern void *gTdSeam_metaGetNameIdxUid;
+extern void *gTdSeam_metaCreateTable2;
+extern void *gTdSeam_metaTxnIdxUpsert;
 
 /* vnode */
 extern void *gTdSeam_vnodeAsync;
@@ -109,6 +112,7 @@ extern void *gTdSeam_qNeedReset;
 extern void *gTdSeam_qResetTableScan;
 extern void *gTdSeam_qFinishReaderGroupRead;
 extern void *gTdSeam_qSetTaskId;
+extern void *gTdSeam_asyncSendMsgToServer;
 extern void *gTdSeam_qEnableReaderGroupOutput;
 extern void *gTdSeam_qUpdateOperatorParam;
 extern void *gTdSeam_qSetStreamGen;
