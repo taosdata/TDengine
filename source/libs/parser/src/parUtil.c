@@ -1417,6 +1417,13 @@ static int32_t reserveTableReqInCache(int32_t acctId, const char* pDb, const cha
   char    fullName[TSDB_TABLE_FNAME_LEN];
   int32_t len = snprintf(fullName, sizeof(fullName), "%d.%s.%s", acctId, pDb, pTable);
   if (len < 0 || len >= (int32_t)sizeof(fullName)) {
+    // The key holds both names; report the database when its part alone overflows
+    // so an overlong database name is not reported as an overlong table name.
+    char    dbFName[TSDB_DB_FNAME_LEN];
+    int32_t dbLen = snprintf(dbFName, sizeof(dbFName), "%d.%s", acctId, pDb);
+    if (dbLen < 0 || dbLen >= (int32_t)sizeof(dbFName)) {
+      return TSDB_CODE_TSC_INVALID_DB_LENGTH;
+    }
     return TSDB_CODE_TSC_INVALID_TABLE_ID_LENGTH;
   }
   return reserveTableReqInCacheImpl(fullName, len, pTables);
