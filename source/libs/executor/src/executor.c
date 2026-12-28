@@ -261,6 +261,29 @@ int32_t getCurrentMnodeEpset(SEpSet* pEpSet) {
   return TSDB_CODE_SUCCESS;
 }
 
+/*
+ * Replace *pEpSet with this dnode's current MNode endpoints when the executor runs inside a dnode
+ * and the endpoints are known; leave the caller's value untouched otherwise.
+ *
+ * A client's physical plan carries a snapshot of the MNode endpoints the client used. In a
+ * single-node deployment reached through a public/NAT entry that snapshot is the client's entry
+ * address, which the server cannot reach from itself: an internal RPC sent there recurses through
+ * the NAT/security group and times out. Server-side MNode RPCs must use the node's current MNode
+ * endpoints and keep the plan value only as a fallback (client-side planning, unit tests).
+ */
+void execPreferCurrentMnodeEpset(SEpSet* pEpSet) {
+  if (NULL == pEpSet || NULL == gExecInfo.dnode || NULL == gExecInfo.getMnode) {
+    return;
+  }
+
+  SEpSet mnodeEpSet = {0};
+  if (getCurrentMnodeEpset(&mnodeEpSet) != TSDB_CODE_SUCCESS || mnodeEpSet.numOfEps <= 0) {
+    return;
+  }
+
+  *pEpSet = mnodeEpSet;
+}
+
 void doDestroyFetchObj(void* param) {
   if (param == NULL) {
     return;

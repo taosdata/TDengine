@@ -71,6 +71,7 @@
 #include "storageapi.h"
 #include "stream.h"
 #include "streamMsg.h"
+#include "systable.h"
 #include "tdTestSeam.h"
 
 // The vnode test entry links metadata objects without the dnode daemon.
@@ -82,6 +83,7 @@ SDmNotifyHandle dmNotifyHdl = {};
 int32_t buildVirtualSuperTableScanChildTableMap(SOperatorInfo* pOperator);
 SStreamVcColsCache* sysTableScanAcquireVcColsCache(const SStoreMeta* pMeta, void* pVnode, int32_t vgId, int64_t suid,
                                                  const uint64_t fingerprint[2], int64_t vtableGen);
+SEpSet* sysTableScanTestGetEpSet(SOperatorInfo* pOperator);
 }
 #include "stub.h"
 #include "tRealloc.h"
@@ -189,6 +191,141 @@ TEST(VcColsCache, StreamScanCanBeCreatedWithoutReservingResultRows) {
   ASSERT_NE(nullptr, op);
   EXPECT_EQ(32768, op->resultInfo.capacity);
   destroyOperator(op);
+}
+
+struct ExecInfoGuard {
+  SGlobalExecInfo saved = gExecInfo;
+  ~ExecInfoGuard() { gExecInfo = saved; }
+};
+
+struct SysTableScanEpsetCase {
+  SSlotDescNode             slot{};
+  SListCell                 cell{nullptr, nullptr, reinterpret_cast<SNode*>(&slot)};
+  SNodeList                 slots{1, &cell, &cell};
+  SDataBlockDescNode        desc{};
+  SSystemTableScanPhysiNode scan{};
+  SExecTaskInfo             task{};
+  SReadHandle               handle{};
+  SOperatorInfo*            op = nullptr;
+
+  explicit SysTableScanEpsetCase(const char* table) {
+    slot.type = QUERY_NODE_SLOT_DESC;
+    slot.dataType.type = TSDB_DATA_TYPE_BIGINT;
+    slot.dataType.bytes = sizeof(int64_t);
+    slot.output = true;
+    desc.pSlots = &slots;
+    scan.scan.node.pOutputDataBlockDesc = &desc;
+    // What a client that reached a single-node server through a public/NAT entry
+    // leaves in the plan.
+    scan.mgmtEpSet.numOfEps = 1;
+    scan.mgmtEpSet.inUse = 0;
+    scan.mgmtEpSet.eps[0].port = 6030;
+    tstrncpy(scan.mgmtEpSet.eps[0].fqdn, "203.0.113.10", sizeof(scan.mgmtEpSet.eps[0].fqdn));
+    (void)tNameAddTbName(&scan.scan.tableName, table, (int32_t)strlen(table));
+  }
+
+  ~SysTableScanEpsetCase() {
+    if (op != nullptr) {
+      destroyOperator(op);
+    }
+  }
+
+  bool create() {
+    return createSysTableScanOperatorInfo(&handle, &scan, nullptr, "", &task, &op) == 0 && op != nullptr;
+  }
+
+  const SEpSet* epSet() { return op != nullptr ? sysTableScanTestGetEpSet(op) : nullptr; }
+};
+
+static void initCurrentMnodeEpsetForTest(void* dnode) {
+  gExecInfoInit(dnode, nullptr, [](void*, SEpSet* pEpSet) {
+    pEpSet->numOfEps = 1;
+    pEpSet->inUse = 0;
+    pEpSet->eps[0].port = 6031;
+    tstrncpy(pEpSet->eps[0].fqdn, "mnode-current", sizeof(pEpSet->eps[0].fqdn));
+  });
+}
+
+static void initEmptyCurrentMnodeEpsetForTest(void* dnode) {
+  gExecInfoInit(dnode, nullptr, [](void*, SEpSet* pEpSet) {
+    pEpSet->numOfEps = 0;
+    pEpSet->inUse = 0;
+  });
+}
+
+static void expectPlanEntryEndpoint(const SEpSet* eps) {
+  ASSERT_NE(nullptr, eps);
+  EXPECT_EQ(1, eps->numOfEps);
+  EXPECT_STREQ("203.0.113.10", eps->eps[0].fqdn);
+  EXPECT_EQ(6030, eps->eps[0].port);
+}
+
+TEST(SysTableScanMnodeEpset, MnodeTablesUseCurrentDnodeEndpoints) {
+  ExecInfoGuard guard;
+  initCurrentMnodeEpsetForTest(this);
+
+  // MNode-bound system tables must drop the plan entry address the server cannot reach.
+  {
+    SysTableScanEpsetCase c(TSDB_INS_TABLE_DATABASES);
+    ASSERT_TRUE(c.create());
+    const SEpSet* eps = c.epSet();
+    ASSERT_NE(nullptr, eps);
+    EXPECT_EQ(1, eps->numOfEps);
+    EXPECT_STREQ("mnode-current", eps->eps[0].fqdn);
+    EXPECT_EQ(6031, eps->eps[0].port);
+  }
+
+  // Dnode-bound system tables keep the endpoint selected by the planner.
+  const char* dnodeTables[] = {TSDB_INS_TABLE_DNODE_VARIABLES, TSDB_INS_TABLE_CPU_ALLOCATION};
+  for (const char* table : dnodeTables) {
+    SysTableScanEpsetCase c(table);
+    ASSERT_TRUE(c.create()) << table;
+    expectPlanEntryEndpoint(c.epSet());
+  }
+
+  // Without known MNode endpoints on this node, keep the plan endpoint.
+  initEmptyCurrentMnodeEpsetForTest(this);
+  {
+    SysTableScanEpsetCase c(TSDB_INS_TABLE_DATABASES);
+    ASSERT_TRUE(c.create());
+    expectPlanEntryEndpoint(c.epSet());
+  }
+
+  // Without a dnode executor context (client-side planning, unit tests) the plan
+  // endpoint remains the fallback.
+  gExecInfo = {};
+  {
+    SysTableScanEpsetCase c(TSDB_INS_TABLE_DATABASES);
+    ASSERT_TRUE(c.create());
+    expectPlanEntryEndpoint(c.epSet());
+  }
+}
+
+TEST(MnodeEpsetPreference, HelperOnlyReplacesEndpointWhenCurrentSetIsKnown) {
+  ExecInfoGuard guard;
+  SEpSet plan = {};
+  plan.numOfEps = 1;
+  plan.inUse = 0;
+  plan.eps[0].port = 6030;
+  tstrncpy(plan.eps[0].fqdn, "203.0.113.10", sizeof(plan.eps[0].fqdn));
+
+  gExecInfo = {};
+  SEpSet eps = plan;
+  execPreferCurrentMnodeEpset(&eps);
+  expectPlanEntryEndpoint(&eps);
+  execPreferCurrentMnodeEpset(nullptr);
+
+  initEmptyCurrentMnodeEpsetForTest(this);
+  eps = plan;
+  execPreferCurrentMnodeEpset(&eps);
+  expectPlanEntryEndpoint(&eps);
+
+  initCurrentMnodeEpsetForTest(this);
+  eps = plan;
+  execPreferCurrentMnodeEpset(&eps);
+  EXPECT_EQ(1, eps.numOfEps);
+  EXPECT_STREQ("mnode-current", eps.eps[0].fqdn);
+  EXPECT_EQ(6031, eps.eps[0].port);
 }
 
 TEST(VcColsCache, StreamRootLookupDoesNotEnumerateChildren) {
