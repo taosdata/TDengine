@@ -515,6 +515,7 @@ class TestGroupedCacheSplit:
         for mode in ("both", "last_value", "last_row", "none"):
             self.prepare(mode)
             try:
+                # CACHEMODEL none scans raw data instead of reading last.db.
                 self.do_grouping(mode != "none")
                 if mode == "both":
                     self.do_hint_control()

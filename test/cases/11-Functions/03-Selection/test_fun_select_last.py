@@ -2390,10 +2390,10 @@ class TestFunLast:
         tdSql.checkData(0, 1, last_ts)
 
         explain_res = self.explain_sql(sql)
-        if cacheModel == "both" or cacheModel == "last_value":
-            self.check_explain_res_has_row("Last Row Scan", explain_res, sql)
-        else:
+        if cacheModel == "none":
             self.check_explain_res_has_row("Table Scan", explain_res, sql)
+        else:
+            self.check_explain_res_has_row("Last Row Scan", explain_res, sql)
         
         
         sql = f'select last(ts), tbname from test_last_tbname.test_t1;'
@@ -2403,10 +2403,10 @@ class TestFunLast:
         tdSql.checkData(0, 1, "test_t1")  
 
         explain_res = self.explain_sql(sql)
-        if cacheModel == "both" or cacheModel == "last_value":
-            self.check_explain_res_has_row("Last Row Scan", explain_res, sql)
-        else:
+        if cacheModel == "none":
             self.check_explain_res_has_row("Table Scan", explain_res, sql)
+        else:
+            self.check_explain_res_has_row("Last Row Scan", explain_res, sql)
 
         sql = f'select tbname, last(ts), tbname from test_last_tbname.test_t1;'
         tdSql.query(sql)
@@ -2416,10 +2416,10 @@ class TestFunLast:
         tdSql.checkData(0, 2, "test_t1") 
 
         explain_res = self.explain_sql(sql)
-        if cacheModel == "both" or cacheModel == "last_value":
-            self.check_explain_res_has_row("Last Row Scan", explain_res, sql)
-        else:
+        if cacheModel == "none":
             self.check_explain_res_has_row("Table Scan", explain_res, sql)
+        else:
+            self.check_explain_res_has_row("Last Row Scan", explain_res, sql)
 
         tdSql.execute("drop table if exists test_last_tbname.test_t1 ;")
         tdSql.execute("drop stable if exists test_last_tbname.st;")

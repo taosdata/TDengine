@@ -984,8 +984,9 @@ TEST_F(PlanOptimizeTest, LastRowScan) {
   run("SELECT LAST_ROW(c1) FROM st1 PARTITION BY TBNAME");
   ASSERT_TRUE(planContains("\"BatchMultiTableRead\":true"));
 
+  // last.db serves LAST() under every enabled cache model, including last_row.
   run("SELECT tbname, LAST(c1) FROM st1 GROUP BY tbname");
-  ASSERT_FALSE(planContains("\"BatchMultiTableRead\""));
+  EXPECT_TRUE(planContains("\"BatchMultiTableRead\":true"));
 
   run("SELECT LAST_ROW(c1), SUM(c3) FROM t1");
   ASSERT_TRUE(planContains("\"BatchMultiTableRead\":true"));
@@ -993,10 +994,10 @@ TEST_F(PlanOptimizeTest, LastRowScan) {
   run("SELECT LAST_ROW(tag1) FROM st1");
 
   run("SELECT LAST(c1) FROM st1");
-  ASSERT_FALSE(planContains("\"BatchMultiTableRead\""));
+  EXPECT_TRUE(planContains("\"BatchMultiTableRead\":true"));
 
   run("SELECT LAST(c1), c2 FROM st1");
-  ASSERT_FALSE(planContains("\"BatchMultiTableRead\""));
+  EXPECT_FALSE(planContains("\"BatchMultiTableRead\""));
 }
 
 TEST(PlanGroupMergeTest, TerminalAndTransparentConsumers) {
