@@ -50,9 +50,9 @@ productName="TDengine TSDB"
 
 function usage() {
   echo -e "\nUsage: $(basename $0) [-e <yes|no>] [-d <install_dir>]"
-  echo "-e: silent mode, specify whether to remove all the data, log and configuration files."
-  echo "  yes: remove the data, log, and configuration files."
-  echo "  no:  don't remove the data, log, and configuration files."
+  echo "-e: silent mode, specify whether to remove all the data, plugins, logs and configuration files."
+  echo "  yes: remove the data, plugins, logs and configuration files."
+  echo "  no:  don't remove the data, plugins, logs and configuration files."
   echo "-d: (optional) custom install directory, e.g. /usr/local/${PREFIX} (only needed if auto-detect fails)"
   echo "-m: package role (full, core or extension)"
 }
@@ -67,10 +67,10 @@ while getopts "e:d:hm:" opt; do
       interactive_remove="no"
       if [ "$OPTARG" == "yes" ]; then
         remove_flag="true"
-        echo "Remove all the data, log, and configuration files."
+        echo "Remove all the data, plugins, logs and configuration files."
       elif [ "$OPTARG" == "no" ]; then
         remove_flag="false"
-        echo "Do not remove the data, log, and configuration files."
+        echo "Do not remove the data, plugins, logs and configuration files."
       else
         echo "Invalid option for -e: $OPTARG"
         usage
@@ -497,17 +497,15 @@ function remove_install_dir() {
     "${driver_dir}" \
     "${examples_dir}" \
     "${include_dir}" \
-    "${plugins_dir}" \
     "${share_dir}"
   do
     if [ -d "${dir:?}" ]; then
       rm -rf "${dir:?}"
     fi
   done
-  # Remove a misplaced plugin tree created by older extension installers.
-  # The supported install location is ${installDir}/plugins.
-  if [ -d "${install_main_dir:?}/taosx/plugins" ]; then
-    rm -rf "${install_main_dir:?}/taosx/plugins"
+  # Preserve user plugins alongside data, including the legacy extension path.
+  if [ "$remove_flag" = "true" ]; then
+    rm -rf "${plugins_dir:?}" "${install_main_dir:?}/taosx/plugins"
     rmdir "${install_main_dir:?}/taosx" 2>/dev/null || :
   fi
   rm -f "${install_main_dir:?}/.extension-files" \
@@ -612,9 +610,10 @@ if [ "$packageRole" == "extension" ]; then
 fi
 
 if [ "$interactive_remove" == "yes" ]; then
-  echo -e "\nDo you want to remove all the data, log and configuration files? [y/n]"
+  echo -e "\nDo you want to remove all the data, plugins, logs and configuration files? [y/n]"
   read answer
   if [ X$answer == X"y" ] || [ X$answer == X"Y" ]; then
+    # Keep the confirmation phrase used by existing uninstall automation.
     confirmMsg="I confirm that I would like to delete all data, log and configuration files"
     echo "Please enter '${confirmMsg}' to continue"
     read answer
