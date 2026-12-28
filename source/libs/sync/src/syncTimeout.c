@@ -132,6 +132,10 @@ int32_t syncNodeOnTimeout(SSyncNode* ths, const SRpcMsg* pRpc) {
       ++(ths->electTimerCounter);
 
       TAOS_CHECK_RETURN(syncNodeElect(ths));
+    } else {
+      // The election timer logic clock has advanced beyond this timeout, so drop the stale election timeout.
+      sError("vgId:%d, drop stale election timeout, lc:%" PRIu64 " msgLc:%" PRIu64, ths->vgId,
+             atomic_load_64(&ths->electTimerLogicClock), pMsg->logicClock);
     }
 
   } else if (pMsg->timeoutType == SYNC_TIMEOUT_HEARTBEAT) {
