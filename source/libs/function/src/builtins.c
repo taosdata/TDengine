@@ -4087,6 +4087,10 @@ static int32_t translateMySqlTime(SFunctionNode* pFunc, char* pErrBuf, int32_t l
     case FUNCTION_TYPE_MYSQL_STR_TO_DATE:
       textBytes = sizeof("YYYY-MM-DD HH:MM:SS.ffffff") - 1;
       break;
+    case FUNCTION_TYPE_MYSQL_CONVERT_TZ:
+      // 'YYYY-MM-DD HH:MM:SS.ffffff' is 26 bytes; 32 covers it with margin.
+      textBytes = 32;
+      break;
     case FUNCTION_TYPE_MYSQL_TIMESTAMPADD:
     case FUNCTION_TYPE_MYSQL_ADDTIME:
     case FUNCTION_TYPE_MYSQL_SUBTIME: {
@@ -11885,6 +11889,10 @@ const SBuiltinFuncDefinition funcMgtBuiltins[] = {
   // SEC_TO_TIME: seconds may be numeric (integer/float/DECIMAL) or a VARCHAR/NCHAR numeric prefix, or NULL,
   // which is exactly the existing numeric-or-text interval expression type set.
   MYSQL_TIME_BUILTIN("sec_to_time", FUNCTION_TYPE_MYSQL_SEC_TO_TIME, 1, 1, MYSQL_TIME_INTERVAL_EXPR_TYPES, 0),
+  // CONVERT_TZ(dt, from_tz, to_tz): dt is a date-time text or TIMESTAMP column; from_tz/to_tz are fixed offsets
+  // ('+08:00') or IANA timezone names. Any invalid input yields row-level NULL (MySQL semantics).
+  MYSQL_TIME_BUILTIN3("convert_tz", FUNCTION_TYPE_MYSQL_CONVERT_TZ, 3, 3, MYSQL_TIME_DATE_TYPES,
+                      MYSQL_TIME_STRING_TYPES, MYSQL_TIME_STRING_TYPES),
   // MySQL regular expression functions: appended last so existing function IDs stay unchanged.
   {
     .name = "regexp_like",
