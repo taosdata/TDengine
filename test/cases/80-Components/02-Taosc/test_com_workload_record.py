@@ -44,7 +44,6 @@ from new_test_framework.utils import tdCom, tdLog, tdSql
 RECORD_CFG = "workloadRecord"
 DIR_CFG = "workloadRecordDir"
 BUF_CFG = "workloadRecordBufferSize"
-WLR_FILE_HEADER_SIZE = 68
 
 
 class TestWorkloadRecord:
@@ -589,14 +588,14 @@ class TestWorkloadRecord:
 
         History:
             - 2026-07-29 Claude Initial design-stage suite
+            - 2026-12-28 AlexDuan Wait for a decodable in-flight BEGIN frame before killing the client
         """
         self._require_replay()
 
         d = self._new_dir()
         self._write_cfg(**{RECORD_CFG: 1, DIR_CFG: d})
-        # sleep() deterministically keeps the public query call in flight. Polling for
-        # bytes beyond the fixed file header proves its BEGIN frame reached disk before
-        # the process is killed; a fast metadata query made this test skip routinely.
+        # sleep() deterministically keeps the public query call in flight; a fast
+        # metadata query made this test skip routinely.
         long_sql = "select sleep(60);"
         p = subprocess.Popen(
             [self.taos, "-c", self.clientCfgDir, "-s", long_sql],
@@ -605,13 +604,26 @@ class TestWorkloadRecord:
         )
         try:
             begin_captured = False
+            # A byte count proves nothing: the writer emits the segment header at
+            # driver init, records the connect call before the query, and writes each
+            # frame in three parts, so a size check can pass on a header-only segment,
+            # on the connect frames, or mid-frame -- each leaving a torn or empty
+            # recording when the client is killed. Only inspect, the sanctioned
+            # reader, can confirm the whole in-flight BEGIN (CRC and trailing
+            # delimiter included) decodes.
+            last_size = -1
             for _ in range(600):
                 if p.poll() is not None:
                     pytest.fail(f"sleep query exited before BEGIN was captured: {p.returncode}")
                 paths = [os.path.join(d, name) for name in self._segments(d)]
-                if any(os.path.getsize(path) > WLR_FILE_HEADER_SIZE for path in paths):
-                    begin_captured = True
-                    break
+                size = max((os.path.getsize(path) for path in paths), default=0)
+                if size > 0 and size != last_size:
+                    last_size = size
+                    _, out = self._inspect(d, verbose=True)
+                    match = re.search(r"unfinished calls\s*:\s*(\d+)", out, flags=re.IGNORECASE)
+                    if match and int(match.group(1)) == 1 and "select sleep(60)" in out.lower():
+                        begin_captured = True
+                        break
                 time.sleep(0.05)
             if not begin_captured:
                 pytest.fail("timed out waiting for the in-flight BEGIN frame")
