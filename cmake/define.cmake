@@ -257,7 +257,8 @@ ELSE()
 
     IF(BUILD_COVERAGE)
         MESSAGE(STATUS "Test coverage mode, add extra flags")
-        SET(GCC_COVERAGE_COMPILE_FLAGS "-fprofile-arcs -ftest-coverage")
+        # atomic keeps counters intact when taosd threads update the same gcda.
+        SET(GCC_COVERAGE_COMPILE_FLAGS "-fprofile-arcs -ftest-coverage -fprofile-update=atomic")
         SET(GCC_COVERAGE_LINK_FLAGS "-lgcov --coverage")
         SET(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} ${GCC_COVERAGE_COMPILE_FLAGS} ${GCC_COVERAGE_LINK_FLAGS}")
         SET(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} ${GCC_COVERAGE_COMPILE_FLAGS} ${GCC_COVERAGE_LINK_FLAGS}")

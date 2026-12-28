@@ -713,14 +713,34 @@ class TaosD:
                         check_cmd = f"ps -efww | grep -wi {nodeDict['name']} | grep {i['config_dir']} | grep -v grep | wc -l"
                         result = self._remote.cmd(fqdn, [check_cmd])
                         if int(result[0].strip()) > 0:
-                            killCmd = [
-                                f"ps -efww | grep -wi {nodeDict['name']} | grep {i['config_dir']} | grep -v grep | awk '{{print $2}}' | xargs kill -9 > /dev/null 2>&1"]
-                            self._remote.cmd(fqdn, killCmd)
-                            if not self._taosd_wait_exit(fqdn, i["config_dir"], timeout=5):
-                                self.logger.error(
-                                    "taosd did not exit after destroy kill -9: %s",
-                                    i["config_dir"],
-                                )
+                            match = (
+                                f"ps -efww | grep -wi {nodeDict['name']} | grep {i['config_dir']} | "
+                                "grep -v grep | awk '{print $2}'"
+                            )
+                            # Coverage runs set GCOV_PREFIX. SIGKILL skips the gcov
+                            # exit hook, so a case that did reach the function looks
+                            # like a miss. SIGINT lets taosd exit and write gcda.
+                            if os.environ.get("GCOV_PREFIX"):
+                                self._remote.cmd(fqdn, [f"{match} | xargs kill -INT > /dev/null 2>&1"])
+                                if not self._taosd_wait_exit(fqdn, i["config_dir"], timeout=15):
+                                    self.logger.info(
+                                        "taosd still exiting after SIGINT, escalate to SIGKILL: %s",
+                                        i["config_dir"],
+                                    )
+                                    self._remote.cmd(fqdn, [f"{match} | xargs kill -9 > /dev/null 2>&1"])
+                                    if not self._taosd_wait_exit(fqdn, i["config_dir"], timeout=5):
+                                        self.logger.error(
+                                            "taosd did not exit after destroy kill -9: %s",
+                                            i["config_dir"],
+                                        )
+                            else:
+                                killCmd = [f"{match} | xargs kill -9 > /dev/null 2>&1"]
+                                self._remote.cmd(fqdn, killCmd)
+                                if not self._taosd_wait_exit(fqdn, i["config_dir"], timeout=5):
+                                    self.logger.error(
+                                        "taosd did not exit after destroy kill -9: %s",
+                                        i["config_dir"],
+                                    )
                         if not self._taosd_wait_running_lock_release(fqdn, i, timeout=10):
                             self.logger.error(
                                 "running lock is still held after destroying taosd: %s",
