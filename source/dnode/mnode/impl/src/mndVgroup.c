@@ -2582,6 +2582,17 @@ int32_t mndSetMoveVgroupInfoToTrans(SMnode *pMnode, STrans *pTrans, SDbObj *pDb,
     }
   }
 
+  // TS-FIX: drop-dnode migrates vnodes to another dnode; keep the arbgroup's member dnode mapping
+  // in sync so the arbitrator can still match vnode heartbeats (mndArbIsNeedUpdateTokenByHeartBeat
+  // matches by members[i].info.dnodeId). The helper also clears an assignedLeader that points to a
+  // removed dnode. Committed in the same transaction as the vgroup change so the two tables can
+  // never diverge, for both the force and non-force branches.
+  if (pDb != NULL && pDb->cfg.withArbitrator && newVg.replica == 2) {
+    mInfo("vgId:%d, trans:%d, syncing arbgroup member dnode mapping to [%d,%d], force:%d", newVg.vgId, pTrans->id,
+          newVg.vnodeGid[0].dnodeId, newVg.vnodeGid[1].dnodeId, force);
+    TAOS_CHECK_RETURN(mndSetUpdateArbGroupDnodeByVgObj(pMnode, pTrans, &newVg));
+  }
+
   mInfo("vgId:%d, vgroup info after move, replica:%d", newVg.vgId, newVg.replica);
   for (int32_t i = 0; i < newVg.replica; ++i) {
     mInfo("vgId:%d, vnode:%d dnode:%d", newVg.vgId, i, newVg.vnodeGid[i].dnodeId);

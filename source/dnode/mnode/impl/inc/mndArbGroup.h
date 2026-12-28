@@ -62,8 +62,9 @@ void mndArbCheckSync(SArbGroup *pArbGroup, int64_t nowMs, ECheckSyncOp *pOp, SAr
 // Returns TSDB_CODE_INVALID_PARA if pVgObj->replica != 2.
 int32_t mndArbGroupUpdateDnodeByVgObj(SArbGroup *pOld, SVgObj *pVgObj, SArbGroup *pNew);
 
-// Apply the redistributed member dnodeId realignment onto pOld. Exposed for unit testing; the
-// assignedLeader fields and version-gated token/isSync fields are left to mndArbGroupActionUpdate.
+// Apply the realigned member dnodeId (from redistribute or drop-dnode vnode migration) onto pOld.
+// Exposed for unit testing; the assignedLeader fields and version-gated token/isSync fields are
+// left to mndArbGroupActionUpdate.
 void mndArbGroupApplyDnodeRealign(SArbGroup *pOld, const SArbGroup *pNew);
 
 // Transactional wrapper: acquire the live arbgroup for pVgObj->vgId, apply
