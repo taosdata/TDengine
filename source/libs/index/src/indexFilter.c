@@ -194,7 +194,7 @@ static bool sifIsSortedUniqueUids(const SArray *uids) {
   return true;
 }
 
-static int32_t sifIntersectUids(SArray *dst, const SArray *src) {
+int32_t sifIntersectUids(SArray *dst, const SArray *src) {
   if (!sifIsSortedUniqueUids(dst)) {
     sifSortUniqueUids(dst);
   }

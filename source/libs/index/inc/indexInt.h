@@ -146,6 +146,10 @@ void    idxReleaseRef(int64_t ref);
     ty = (ty << 4) | oldTy;                \
   } while (0)
 
+// Intersects UID arrays for tag index AND logic; sorts/deduplicates as needed without
+// mutating src. Exported for unit tests.
+int32_t sifIntersectUids(SArray *dst, const SArray *src);
+
 #ifdef __cplusplus
 }
 #endif
