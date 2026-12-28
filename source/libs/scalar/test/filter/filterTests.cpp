@@ -3302,3 +3302,51 @@ TEST(columnTest, match_filter_two_units_same_pattern) {
   blockDataDestroy(pBlock);
   DestroyRegexCache();
 }
+
+TEST(columnTest, match_filter_invalid_pattern_releases_previous_matchers) {
+  // Destroy the process-wide regex cache on every exit path, including ASSERT
+  // failures that return before the manual cleanup at the end of the test.
+  struct RegexCacheGuard {
+    RegexCacheGuard() { EXPECT_EQ(InitRegexCache(), TSDB_CODE_SUCCESS); }
+    ~RegexCacheGuard() { DestroyRegexCache(); }
+  } cacheGuard;
+  const char *values[] = {"dev-1", "dev-x", "prod-2", "dev-30"};
+  char        colBuf[256] = {0};
+  flttMakeVarcharColumnValues(colBuf, sizeof(colBuf), values, 4);
+
+  SNode       *pLeft1 = NULL;
+  SNode       *pLeft2 = NULL;
+  SNode       *pRight1 = NULL;
+  SNode       *pRight2 = NULL;
+  SNode       *pOp1 = NULL;
+  SNode       *pOp2 = NULL;
+  SNode       *pLogic = NULL;
+  SSDataBlock *pBlock = NULL;
+  ASSERT_EQ(flttMakeColumnNode(&pLeft1, &pBlock, TSDB_DATA_TYPE_VARCHAR, 16, 4, colBuf), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(flttMakeColumnNode(&pLeft2, NULL, TSDB_DATA_TYPE_VARCHAR, 16, 0, NULL), TSDB_CODE_SUCCESS);
+  char patBuf1[64] = {0};
+  char patBuf2[64] = {0};
+  STR_TO_VARSTR(patBuf1, "dev-[0-9]+");
+  STR_TO_VARSTR(patBuf2, "[");
+  ASSERT_EQ(flttMakeValueNode(&pRight1, TSDB_DATA_TYPE_VARCHAR, patBuf1), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(flttMakeValueNode(&pRight2, TSDB_DATA_TYPE_VARCHAR, patBuf2), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(flttMakeOpNode(&pOp1, OP_TYPE_MATCH, TSDB_DATA_TYPE_BOOL, pLeft1, pRight1), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(flttMakeOpNode(&pOp2, OP_TYPE_MATCH, TSDB_DATA_TYPE_BOOL, pLeft2, pRight2), TSDB_CODE_SUCCESS);
+  SNode *params[] = {pOp1, pOp2};
+  ASSERT_EQ(flttMakeLogicNode(&pLogic, LOGIC_COND_TYPE_AND, params, 2), TSDB_CODE_SUCCESS);
+
+  int32_t      liveBefore = taosRegexMatcherTestLiveCount();
+  int32_t      acquireBefore = taosRegexMatcherTestAcquireCount();
+  SFilterInfo *pFilter = NULL;
+  ASSERT_EQ(filterInitFromNode(pLogic, &pFilter, 0, NULL), TSDB_CODE_PAR_REGULAR_EXPRESSION_ERROR);
+  EXPECT_EQ(pFilter, nullptr);
+  // The first MATCH unit must actually have compiled its matcher before the
+  // second unit's invalid pattern was rejected; without the acquire-counter
+  // check a "validate every pattern first, then compile" implementation would
+  // also leave the live count unchanged.
+  EXPECT_EQ(taosRegexMatcherTestAcquireCount(), acquireBefore + 1);
+  // filter cleanup must release the matcher acquired by the first unit.
+  EXPECT_EQ(taosRegexMatcherTestLiveCount(), liveBefore);
+  nodesDestroyNode(pLogic);
+  blockDataDestroy(pBlock);
+}
