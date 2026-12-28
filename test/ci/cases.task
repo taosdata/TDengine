@@ -1818,6 +1818,7 @@
 ,,y,.,./ci/pytest.sh pytest cases/50-Others/03-RewriteEndpoint/test_rewrite_endpoint_apply.py
 ,,y,.,./ci/pytest.sh pytest cases/50-Others/03-RewriteEndpoint/test_rewrite_endpoint_other.py
 ,,y,.,./ci/pytest.sh pytest cases/50-Others/03-RewriteEndpoint/test_rewrite_endpoint_service.py
+,,y,.,./ci/pytest.sh pytest cases/50-Others/03-RewriteEndpoint/test_offline_split_vgroup.py
 ## 50-Others
 ,,y,.,./ci/pytest.sh pytest cases/50-Others/test_enterprise_feature_reminder.py
 ,,y,.,./ci/pytest.sh pytest cases/50-Others/test_wrapper_config_dir_logs.py

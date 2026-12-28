@@ -88,6 +88,7 @@ typedef struct TdDir {
 #include <unistd.h>
 #ifndef TD_ASTRA
 #include <wordexp.h>
+#include <sys/syscall.h>
 #endif
 
 typedef struct dirent dirent;
@@ -97,6 +98,26 @@ typedef struct dirent TdDirEntry;
 #endif
 
 #define TDDIRMAXLEN 1024
+#define TAOS_DIR_TREE_MAX_DEPTH 10
+
+int32_t taosRenameDirNoReplace(const char *source, const char *destination) {
+  if (source == NULL || destination == NULL) return terrno = TSDB_CODE_INVALID_PARA;
+#if defined(WINDOWS) || defined(TD_ASTRA)
+  (void)source;
+  (void)destination;
+  return terrno = TSDB_CODE_OPS_NOT_SUPPORT;
+#endif
+#if defined(LINUX) && defined(SYS_renameat2)
+  if (syscall(SYS_renameat2, AT_FDCWD, source, AT_FDCWD, destination, 1) != 0) {
+    return terrno = TAOS_SYSTEM_ERROR(errno);
+  }
+  return 0;
+#else
+  (void)source;
+  (void)destination;
+  return terrno = TSDB_CODE_OPS_NOT_SUPPORT;
+#endif
+}
 
 #ifdef WINDOWS
 static bool taosDirEntryIsReparsePoint(TdDirEntryPtr pDirEntry) {
@@ -293,6 +314,240 @@ int32_t taosRemovePrivateDir(const char *path) {
   if (code != 0) terrno = code;
   return code;
 #endif
+}
+
+#if !defined(WINDOWS) && !defined(TD_ASTRA)
+static int32_t taosCopyDirEntries(int sourceFd, int destinationFd, int32_t depth) {
+  int32_t code = 0;
+  int iterFd = dup(sourceFd);
+  if (iterFd < 0) return TAOS_SYSTEM_ERROR(ERRNO);
+  DIR *dir = fdopendir(iterFd);
+  if (dir == NULL) {
+    code = TAOS_SYSTEM_ERROR(ERRNO);
+    close(iterFd);
+    return code;
+  }
+  struct dirent *entry = NULL;
+  while (true) {
+    errno = 0;
+    entry = readdir(dir);
+    if (entry == NULL) {
+      if (errno != 0) code = TAOS_SYSTEM_ERROR(errno);
+      break;
+    }
+    if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) continue;
+    struct stat info = {0};
+    if (fstatat(sourceFd, entry->d_name, &info, AT_SYMLINK_NOFOLLOW) != 0) {
+      code = TAOS_SYSTEM_ERROR(errno);
+      break;
+    }
+    if (S_ISDIR(info.st_mode)) {
+      if (depth >= TAOS_DIR_TREE_MAX_DEPTH) { code = TSDB_CODE_OUT_OF_RANGE; break; }
+      int childSource = openat(sourceFd, entry->d_name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+      if (childSource < 0) { code = TAOS_SYSTEM_ERROR(errno); break; }
+      if (mkdirat(destinationFd, entry->d_name, 0700) != 0) {
+        code = TAOS_SYSTEM_ERROR(errno);
+        close(childSource);
+        break;
+      }
+      int childDestination = openat(destinationFd, entry->d_name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+      if (childDestination < 0) code = TAOS_SYSTEM_ERROR(errno);
+      else {
+        code = taosCopyDirEntries(childSource, childDestination, depth + 1);
+        close(childDestination);
+      }
+      close(childSource);
+    } else if (S_ISREG(info.st_mode)) {
+      int input = openat(sourceFd, entry->d_name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+      if (input < 0) { code = TAOS_SYSTEM_ERROR(errno); break; }
+      struct stat opened = {0};
+      if (fstat(input, &opened) != 0 || !S_ISREG(opened.st_mode)) {
+        close(input);
+        code = TSDB_CODE_INVALID_DATA_FMT;
+        break;
+      }
+      int output = openat(destinationFd, entry->d_name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+      if (output < 0) {
+        code = TAOS_SYSTEM_ERROR(errno);
+        close(input);
+        break;
+      }
+      char buffer[65536];
+      while (code == 0) {
+        ssize_t count = read(input, buffer, sizeof(buffer));
+        if (count < 0) { code = TAOS_SYSTEM_ERROR(errno); break; }
+        if (count == 0) break;
+        ssize_t offset = 0;
+        while (offset < count) {
+          ssize_t written = write(output, buffer + offset, count - offset);
+          if (written < 0) { code = TAOS_SYSTEM_ERROR(errno); break; }
+          if (written == 0) { code = TSDB_CODE_FAILED; break; }
+          offset += written;
+        }
+      }
+      if (output >= 0) {
+        if (code == 0 && fsync(output) != 0) code = TAOS_SYSTEM_ERROR(errno);
+        if (close(output) != 0 && code == 0) code = TAOS_SYSTEM_ERROR(errno);
+      }
+      close(input);
+    } else {
+      code = TSDB_CODE_INVALID_DATA_FMT;
+    }
+    if (code != 0) break;
+  }
+  if (code == 0 && fsync(destinationFd) != 0) code = TAOS_SYSTEM_ERROR(errno);
+  closedir(dir);
+  return code;
+}
+
+static int taosOpenDirPathNoFollow(const char *path) {
+  if (path == NULL || path[0] != '/' || strstr(path, "//") != NULL ||
+      (strlen(path) > 1 && path[strlen(path) - 1] == '/')) {
+    errno = EINVAL;
+    return -1;
+  }
+  char copy[PATH_MAX];
+  if (strlen(path) >= sizeof(copy)) { errno = ENAMETOOLONG; return -1; }
+  strcpy(copy, path);
+  int fd = open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+  if (fd < 0) return -1;
+  char *save = NULL;
+  for (char *part = strtok_r(copy, "/", &save); part != NULL; part = strtok_r(NULL, "/", &save)) {
+    if (strcmp(part, ".") == 0 || strcmp(part, "..") == 0) { close(fd); errno = EINVAL; return -1; }
+    int next = openat(fd, part, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    int saved = errno;
+    close(fd);
+    if (next < 0) { errno = saved; return -1; }
+    fd = next;
+  }
+  return fd;
+}
+
+static int32_t taosFsyncDirTreeAt(int directory, int32_t depth) {
+  int iterFd = dup(directory);
+  if (iterFd < 0) return TAOS_SYSTEM_ERROR(errno);
+  DIR *dir = fdopendir(iterFd);
+  if (dir == NULL) {
+    int32_t code = TAOS_SYSTEM_ERROR(errno);
+    close(iterFd);
+    return code;
+  }
+  int32_t code = 0;
+  for (;;) {
+    errno = 0;
+    struct dirent *entry = readdir(dir);
+    if (entry == NULL) {
+      if (errno != 0) code = TAOS_SYSTEM_ERROR(errno);
+      break;
+    }
+    if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0) continue;
+    struct stat info = {0};
+    if (fstatat(directory, entry->d_name, &info, AT_SYMLINK_NOFOLLOW) != 0) {
+      code = TAOS_SYSTEM_ERROR(errno);
+      break;
+    }
+    int flags = O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK;
+    if (S_ISDIR(info.st_mode)) {
+      if (depth >= TAOS_DIR_TREE_MAX_DEPTH) { code = TSDB_CODE_OUT_OF_RANGE; break; }
+      flags |= O_DIRECTORY;
+    }
+    else if (!S_ISREG(info.st_mode)) { code = TSDB_CODE_INVALID_DATA_FMT; break; }
+    int child = openat(directory, entry->d_name, flags);
+    if (child < 0) { code = TAOS_SYSTEM_ERROR(errno); break; }
+    struct stat opened = {0};
+    if (fstat(child, &opened) != 0) code = TAOS_SYSTEM_ERROR(errno);
+    else if (S_ISDIR(info.st_mode) && S_ISDIR(opened.st_mode)) code = taosFsyncDirTreeAt(child, depth + 1);
+    else if (S_ISREG(info.st_mode) && S_ISREG(opened.st_mode)) {
+      if (fsync(child) != 0) code = TAOS_SYSTEM_ERROR(errno);
+    } else code = TSDB_CODE_INVALID_DATA_FMT;
+    if (close(child) != 0 && code == 0) code = TAOS_SYSTEM_ERROR(errno);
+    if (code != 0) break;
+  }
+  if (code == 0 && fsync(directory) != 0) code = TAOS_SYSTEM_ERROR(errno);
+  if (closedir(dir) != 0 && code == 0) code = TAOS_SYSTEM_ERROR(errno);
+  return code;
+}
+#endif
+
+int32_t taosFsyncDirTreeNoFollow(const char *path) {
+  if (path == NULL) return terrno = TSDB_CODE_INVALID_PARA;
+#if defined(WINDOWS) || defined(TD_ASTRA)
+  return terrno = TSDB_CODE_OPS_NOT_SUPPORT;
+#else
+  int fd = taosOpenDirPathNoFollow(path);
+  if (fd < 0) return TAOS_SYSTEM_ERROR(errno);
+  int32_t code = taosFsyncDirTreeAt(fd, 0);
+  if (close(fd) != 0 && code == 0) code = TAOS_SYSTEM_ERROR(errno);
+  return code;
+#endif
+}
+
+int32_t taosCopyDirNoFollow(const char *source, const char *destination) {
+  if (source == NULL || destination == NULL) return terrno = TSDB_CODE_INVALID_PARA;
+#if defined(WINDOWS) || defined(TD_ASTRA)
+  return terrno = TSDB_CODE_OPS_NOT_SUPPORT;
+#else
+  if (destination[0] != '/') return terrno = TSDB_CODE_INVALID_PARA;
+  char parent[PATH_MAX];
+  size_t length = strlen(destination);
+  if (length == 0 || length >= sizeof(parent) || destination[length - 1] == '/' || strstr(destination, "//") != NULL) {
+    return terrno = TSDB_CODE_INVALID_PARA;
+  }
+  strcpy(parent, destination);
+  char *name = strrchr(parent, '/');
+  if (name == NULL || name[1] == '\0') return TSDB_CODE_INVALID_PARA;
+  char leaf[PATH_MAX];
+  strcpy(leaf, name + 1);
+  if (strcmp(leaf, ".") == 0 || strcmp(leaf, "..") == 0) return TSDB_CODE_INVALID_PARA;
+  if (name == parent) name[1] = '\0'; else *name = '\0';
+  int sourceFd = taosOpenDirPathNoFollow(source);
+  if (sourceFd < 0) return TAOS_SYSTEM_ERROR(errno);
+  int parentFd = taosOpenDirPathNoFollow(parent);
+  if (parentFd < 0) { int32_t code = TAOS_SYSTEM_ERROR(errno); close(sourceFd); return code; }
+  int32_t code = 0;
+  if (mkdirat(parentFd, leaf, 0700) != 0) code = TAOS_SYSTEM_ERROR(errno);
+  else {
+    int destinationFd = openat(parentFd, leaf, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (destinationFd < 0) code = TAOS_SYSTEM_ERROR(errno);
+    else {
+      code = taosCopyDirEntries(sourceFd, destinationFd, 0);
+      if (code != 0) (void)taosClearDirAt(destinationFd);
+      close(destinationFd);
+    }
+    if (code == 0 && fsync(parentFd) != 0) code = TAOS_SYSTEM_ERROR(errno);
+    if (code != 0) TAOS_UNUSED(unlinkat(parentFd, leaf, AT_REMOVEDIR));
+  }
+  close(parentFd);
+  close(sourceFd);
+  return code;
+#endif
+}
+
+int32_t taosFsyncDirectory(const char *path) {
+  if (path == NULL) return terrno = TSDB_CODE_INVALID_PARA;
+#if defined(WINDOWS) || defined(TD_ASTRA)
+  return terrno = TSDB_CODE_OPS_NOT_SUPPORT;
+#else
+  int fd = taosOpenDirPathNoFollow(path);
+  if (fd < 0) return TAOS_SYSTEM_ERROR(errno);
+  int32_t code = fsync(fd) == 0 ? 0 : TAOS_SYSTEM_ERROR(errno);
+  if (close(fd) != 0 && code == 0) code = TAOS_SYSTEM_ERROR(errno);
+  return code;
+#endif
+}
+
+int32_t taosMkDirExclusive(const char *dirname) {
+  if (dirname == NULL || dirname[0] == '\0') return terrno = TSDB_CODE_INVALID_PARA;
+#ifdef WINDOWS
+  int32_t code = _mkdir(dirname, 0700);
+#else
+  int32_t code = mkdir(dirname, 0700);
+#endif
+  if (code != 0) {
+    terrno = TAOS_SYSTEM_ERROR(ERRNO);
+    return terrno;
+  }
+  return 0;
 }
 
 int32_t taosMkDir(const char *dirname) {
@@ -756,6 +1011,17 @@ bool taosDirEntryIsRegular(TdDirEntryPtr pDirEntry) {
     default:
       return true;
   }
+#endif
+}
+
+bool taosDirEntryIsKnownRegular(TdDirEntryPtr entry) {
+  if (entry == NULL) return false;
+#if defined(WINDOWS)
+  return taosDirEntryIsRegular(entry);
+#elif defined(TD_ASTRA)
+  return false;
+#else
+  return ((dirent *)entry)->d_type == DT_REG;
 #endif
 }
 

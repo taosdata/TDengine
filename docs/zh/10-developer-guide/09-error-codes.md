@@ -367,6 +367,7 @@ TSDB 错误码包括 taosc 客户端和服务端，所有语言的连接器无�
 | 0x80000542 | Exceed max column id                               | ColumnId 超过 int16_t 类型上限 (32767) | 检查并修正 SQL 语句 |
 | 0x80000544 | Vnode is already closed                            | Vnode 已经处于关闭状态，无法重复关闭     | 上报问题           |
 | 0x80000545 | Vnode is not in closed state                       | Vnode 不处于关闭状态，无法执行该操作     | 上报问题           |
+| 0x80000548 | Offline split WAL version mismatch                | 离线分裂虚拟组时，WAL 版本与 vnode 提交版本不一致 | 使用操作前的完整备份手动恢复数据后启动 taosd；停止所有写入并成功执行 `FLUSH DATABASE`，再次停止 taosd，重新备份后重试分裂 |
 
 #### tsdb
 

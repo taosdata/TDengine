@@ -457,6 +457,7 @@ static int vnodeCommitImpl(SCommitInfo *pInfo) {
 
   // blob storage engine commit
   code = bseCommit(pVnode->pBse);
+  TSDB_CHECK_CODE(code, lino, _exit);
   // commit info
   code = vnodeCommitInfo(dir);
   TSDB_CHECK_CODE(code, lino, _exit);

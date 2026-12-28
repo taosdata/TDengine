@@ -17,6 +17,7 @@
 
 #include <gtest/gtest.h>
 #include <iostream>
+#include <string>
 
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wwrite-strings"
@@ -30,6 +31,33 @@
 
 #include "os.h"
 #include "tlog.h"
+
+#if !defined(WINDOWS) && !defined(TD_ASTRA)
+TEST(osDirTests, CopyAndFsyncDirectoryDepthLimit) {
+  char root[] = "/tmp/taos-dir-depth-XXXXXX";
+  ASSERT_NE(nullptr, mkdtemp(root));
+  struct DirectoryGuard {
+    const char* path;
+    ~DirectoryGuard() { taosRemoveDir(path); }
+  } guard{root};
+  std::string source = std::string(root) + "/source";
+  std::string destination = std::string(root) + "/destination";
+  ASSERT_EQ(0, taosMkDir(source.c_str()));
+  std::string nested = source;
+  for (int32_t depth = 0; depth < 10; ++depth) {
+    nested += "/d";
+    ASSERT_EQ(0, taosMkDir(nested.c_str()));
+  }
+  ASSERT_EQ(0, taosFsyncDirTreeNoFollow(source.c_str()));
+  ASSERT_EQ(0, taosCopyDirNoFollow(source.c_str(), destination.c_str()));
+  ASSERT_EQ(0, taosRemovePrivateDir(destination.c_str()));
+  nested += "/d";
+  ASSERT_EQ(0, taosMkDir(nested.c_str()));
+  EXPECT_EQ(TSDB_CODE_OUT_OF_RANGE, taosFsyncDirTreeNoFollow(source.c_str()));
+  EXPECT_EQ(TSDB_CODE_OUT_OF_RANGE, taosCopyDirNoFollow(source.c_str(), destination.c_str()));
+  EXPECT_FALSE(taosCheckExistFile(destination.c_str()));
+}
+#endif
 
 // Helper functions to build platform-specific test paths
 static void buildTestPath(char* buf, size_t bufSize, const char* relativePath) {

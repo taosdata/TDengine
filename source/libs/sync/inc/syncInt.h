@@ -119,6 +119,7 @@ typedef struct SPeerState {
 } SPeerState;
 
 struct SSyncNode {
+  bool strictOfflineReplay;
   // init by SSyncInfo
   SyncGroupId vgId;
   SyncGroupId mountVgId;

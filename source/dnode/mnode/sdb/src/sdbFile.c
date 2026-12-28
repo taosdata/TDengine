@@ -26,6 +26,7 @@
 // here (a single predictable NULL check per record) lets the regression test reproduce the exact
 // race the fix closes without any production behavior change.
 void (*tsSdbWriteRecordHook)(void) = NULL;
+void (*tsSdbBeforeCloseHook)(void) = NULL;
 #include "osTime.h"
 #include "sync.h"
 #include "tchecksum.h"
@@ -1010,15 +1011,13 @@ int32_t sdbWriteFileImp(SSdb *pSdb, int32_t skip_type) {
     }
   }
 
-  if (taosCloseFile(&pFile) != 0) {
-    code = taosRenameFile(tmpfile, curfile);
-  }
+  if (code == 0 && tsSdbBeforeCloseHook != NULL) tsSdbBeforeCloseHook();
+  terrno = 0;
+  int32_t closeCode = taosCloseFile(&pFile);
+  if (code == 0 && closeCode != 0) code = terrno != 0 ? terrno : TSDB_CODE_FAILED;
 
   if (code == 0) {
     code = taosRenameFile(tmpfile, curfile);
-    if (code != 0) {
-      mError("failed to write sdb file:%s since %s", curfile, tstrerror(code));
-    }
   }
 
   if (code != 0) {

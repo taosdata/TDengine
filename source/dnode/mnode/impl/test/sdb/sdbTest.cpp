@@ -10,6 +10,8 @@
  */
 
 #include <gtest/gtest.h>
+#include <fstream>
+#include <iterator>
 
 #include "sdb.h"
 #include "tglobal.h"
@@ -17,6 +19,11 @@
 #include "tjson.h"
 #include "mnode.h"
 #include "mndDef.h"
+#if defined(__linux__)
+#include <unistd.h>
+// The test hook closes a raw descriptor; avoid the debug wrapper macro so the real POSIX close is called.
+#undef close
+#endif
 
 // Declared by hand on purpose: mndCompact.h / mndCompactDetail.h include mndInt.h, whose full struct SMnode
 // conflicts with the test-only SMnode defined below.
@@ -40,6 +47,7 @@ int32_t mndCompactDetailLoadFilter(SSdb *pSdb, SSdbRaw *pRaw, int32_t phase);
 // reference it.
 extern "C" {
   extern void (*tsSdbWriteRecordHook)(void);
+  extern void (*tsSdbBeforeCloseHook)(void);
 }
 
 // Test-only state for the encryption-consistency regression test (04_Encryption_Snapshot_Consistency).
@@ -87,12 +95,14 @@ class MndTestSdb : public ::testing::Test {
     tsEncryptKeysStatus = TSDB_ENCRYPT_KEY_STAT_NOT_EXIST;
     // Reset any test-injected global hook/state left over from a previously failed case.
     tsSdbWriteRecordHook = NULL;
+    tsSdbBeforeCloseHook = NULL;
     gSdbConsistencyHookFlipped = 0;
   }
   void TearDown() override {
     // Always restore global state so a failed ASSERT earlier in a test cannot leak the hook or the
     // forced key status into subsequent test cases (RAII-style safety for the process-wide globals).
     tsSdbWriteRecordHook = NULL;
+    tsSdbBeforeCloseHook = NULL;
     gSdbConsistencyHookFlipped = 0;
     tsEncryptKeysStatus = savedEncryptKeysStatus;
   }
@@ -1649,6 +1659,56 @@ static SSdb *sdbGuardTestInit(const char *testPath, SMnode *pMnode, bool mnodeJs
   pSdb->pMnodeForCallback = pSdb;
   return pSdb;
 }
+
+#if defined(__linux__)
+static char offlineSnapshotTmpPath[PATH_MAX];
+static bool offlineSnapshotDescriptorClosed;
+
+static void closeOfflineSnapshotDescriptor() {
+  if (offlineSnapshotDescriptorClosed) return;
+  char fdPath[64];
+  char target[PATH_MAX];
+  for (int fd = 3; fd < 1024; ++fd) {
+    snprintf(fdPath, sizeof(fdPath), "/proc/self/fd/%d", fd);
+    ssize_t length = readlink(fdPath, target, sizeof(target) - 1);
+    if (length < 0 || length >= (ssize_t)(sizeof(target) - 1)) continue;
+    target[length] = '\0';
+    if (strcmp(target, offlineSnapshotTmpPath) == 0) {
+      offlineSnapshotDescriptorClosed = close(fd) == 0;
+      return;
+    }
+  }
+}
+
+TEST_F(MndTestSdb, OfflineSnapshotReportsCloseFailure) {
+  const char *testPath = TD_TMP_DIR_PATH "mnode_offline_snapshot_failure";
+  SMnode mnode = {0};
+  SSdb *sdb = sdbGuardTestInit(testPath, &mnode, false);
+  ASSERT_NE(sdb, nullptr);
+  ASSERT_EQ(sdbWriteFileForDump(sdb, -1), 0);
+  char snapshotPath[PATH_MAX];
+  snprintf(snapshotPath, sizeof(snapshotPath), "%s%ssdb.data", sdb->currDir, TD_DIRSEP);
+  std::ifstream beforeFile(snapshotPath, std::ios::binary);
+  std::string before((std::istreambuf_iterator<char>(beforeFile)), std::istreambuf_iterator<char>());
+  ASSERT_FALSE(before.empty());
+  snprintf(offlineSnapshotTmpPath, sizeof(offlineSnapshotTmpPath), "%s%ssdb.data", sdb->tmpDir, TD_DIRSEP);
+  offlineSnapshotDescriptorClosed = false;
+  tsSdbBeforeCloseHook = closeOfflineSnapshotDescriptor;
+  int32_t code = sdbWriteFileForDump(sdb, -1);
+  tsSdbBeforeCloseHook = NULL;
+  EXPECT_TRUE(offlineSnapshotDescriptorClosed);
+  EXPECT_EQ(code, TAOS_SYSTEM_ERROR(EBADF));
+  std::ifstream afterFile(snapshotPath, std::ios::binary);
+  std::string after((std::istreambuf_iterator<char>(afterFile)), std::istreambuf_iterator<char>());
+  EXPECT_EQ(after, before);
+  sdbCleanup(sdb);
+  taosRemoveDir(testPath);
+}
+#else
+TEST_F(MndTestSdb, OfflineSnapshotReportsCloseFailure) {
+  GTEST_SKIP() << "close failure injection requires Linux /proc/self/fd";
+}
+#endif
 
 // Regression: only data (not meta) encryption is enabled. taosk keys load fine, so
 // tsEncryptKeysStatus == LOADED, but tsMetaKey is legitimately empty and sdb.data is plaintext.

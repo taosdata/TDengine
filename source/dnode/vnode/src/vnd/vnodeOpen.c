@@ -20,6 +20,8 @@
 #include "tq.h"
 #include "tsdb.h"
 #include "streamReader.h"
+#include "tencrypt.h"
+#include "cJSON.h"
 #include "vnd.h"
 
 void vnodeGetPrimaryDir(const char *relPath, int32_t diskPrimary, STfs *pTfs, char *buf, size_t bufLen) {
@@ -220,9 +222,59 @@ static int32_t vnodeVgroupIdLen(int32_t vgId) {
   return strlen(tmp);
 }
 
+static bool vnodeFileMatchesVgroup(const char *name, int32_t vgId) {
+  char prefix[64];
+  int32_t length = snprintf(prefix, sizeof(prefix), "v%d", vgId);
+  if (length < 0 || length >= sizeof(prefix) || strncmp(name, prefix, length) != 0) return false;
+  // A following digit belongs to the vgId, not to the filename suffix.
+  return name[length] < '0' || name[length] > '9';
+}
+
+static int32_t vnodeRenameSingleDiskFiles(const char *srcPath, int32_t srcVgId, int32_t dstVgId,
+                                          int32_t diskPrimary, STfs *pTfs) {
+  char dir[TSDB_PATH_LEN], tsdbDir[TSDB_PATH_LEN];
+  vnodeGetPrimaryDir(srcPath, diskPrimary, pTfs, dir, sizeof(dir));
+  int32_t length = snprintf(tsdbDir, sizeof(tsdbDir), "%s%stsdb", dir, TD_DIRSEP);
+  if (length < 0 || length >= sizeof(tsdbDir)) return TSDB_CODE_INVALID_PARA;
+  terrno = 0;
+  TdDirPtr handle = taosOpenDir(tsdbDir);
+  if (handle == NULL) return terrno != 0 ? terrno : TSDB_CODE_INVALID_CFG;
+  int32_t code = 0;
+  TdDirEntryPtr entry;
+  while (true) {
+    terrno = 0;
+    entry = taosReadDir(handle);
+    if (entry == NULL) {
+      if (terrno != 0) code = terrno;
+      break;
+    }
+    const char *name = taosGetDirEntryName(entry);
+    if (!vnodeFileMatchesVgroup(name, srcVgId)) continue;
+    char oldName[TSDB_FILENAME_LEN], newName[TSDB_FILENAME_LEN];
+    int oldLen = snprintf(oldName, sizeof(oldName), "%s%stsdb%s%s", srcPath, TD_DIRSEP, TD_DIRSEP, name);
+    int newLen = snprintf(newName, sizeof(newName), "%s%stsdb%sv%d%s", srcPath, TD_DIRSEP, TD_DIRSEP,
+                          dstVgId, name + 1 + vnodeVgroupIdLen(srcVgId));
+    if (oldLen < 0 || oldLen >= sizeof(oldName) || newLen < 0 || newLen >= sizeof(newName)) {
+      code = TSDB_CODE_OUT_OF_BUFFER;
+      break;
+    }
+    code = tfsRename(pTfs, diskPrimary, oldName, newName);
+    if (code != 0) break;
+  }
+  int32_t closeCode = taosCloseDir(&handle);
+  if (code == 0) code = closeCode;
+  return code;
+}
+
 int32_t vnodeRenameVgroupId(const char *srcPath, const char *dstPath, int32_t srcVgId, int32_t dstVgId,
                             int32_t diskPrimary, STfs *pTfs) {
   int32_t ret = 0;
+
+  if (pTfs != NULL && tfsGetLevel(pTfs) == 1 && tfsGetDisksAtLevel(pTfs, 0) == 1) {
+    ret = vnodeRenameSingleDiskFiles(srcPath, srcVgId, dstVgId, diskPrimary, pTfs);
+    if (ret != 0) return ret;
+    return tfsRename(pTfs, diskPrimary, srcPath, dstPath);
+  }
 
   char oldRname[TSDB_FILENAME_LEN] = {0};
   char newRname[TSDB_FILENAME_LEN] = {0};
@@ -234,8 +286,13 @@ int32_t vnodeRenameVgroupId(const char *srcPath, const char *dstPath, int32_t sr
 
   STfsDir *tsdbDir = NULL;
   int32_t  tret = tfsOpendir(pTfs, tsdbPath, &tsdbDir);
+  if (tret != 0) {
+    vError("vgId:%d, failed to open tsdb directory %s since %s", srcVgId, tsdbPath, tstrerror(tret));
+    return tret;
+  }
   if (tsdbDir == NULL) {
-    return 0;
+    vError("vgId:%d, failed to open tsdb directory %s", srcVgId, tsdbPath);
+    return TSDB_CODE_INVALID_CFG;
   }
 
   while (1) {
@@ -247,15 +304,7 @@ int32_t vnodeRenameVgroupId(const char *srcPath, const char *dstPath, int32_t sr
     char *tsdbFilePrefixPos = strstr(oldRname, tsdbFilePrefix);
     if (tsdbFilePrefixPos == NULL) continue;
 
-    int32_t tsdbFileVgId = 0;
-    ret = taosStr2int32(tsdbFilePrefixPos + prefixLen, &tsdbFileVgId);
-    if (ret != 0) {
-      vError("vgId:%d, failed to get tsdb file vgid since %s", dstVgId, tstrerror(ret));
-      tfsClosedir(tsdbDir);
-      return ret;
-    }
-
-    if (tsdbFileVgId == srcVgId) {
+    if (vnodeFileMatchesVgroup(tsdbFilePrefixPos + prefixLen - 1, srcVgId)) {
       char *tsdbFileSurfixPos = tsdbFilePrefixPos + prefixLen + vnodeVgroupIdLen(srcVgId);
 
       tsdbFilePrefixPos[prefixLen] = 0;
@@ -279,6 +328,247 @@ int32_t vnodeRenameVgroupId(const char *srcPath, const char *dstPath, int32_t sr
     vError("vgId:%d, failed to rename dir from %s to %s since %s", dstVgId, srcPath, dstPath, terrstr());
   }
   return ret;
+}
+
+int32_t vnodeOfflineSplitCheckWalFiles(const char *walDir) {
+  if (walDir == NULL) return TSDB_CODE_INVALID_PARA;
+  char pendingPath[TSDB_PATH_LEN];
+  int32_t length = snprintf(pendingPath, sizeof(pendingPath), "%s%stxn.pending", walDir, TD_DIRSEP);
+  if (length < 0 || length >= sizeof(pendingPath)) return TSDB_CODE_INVALID_PARA;
+  int64_t size = -1;
+  if (taosStatFile(pendingPath, &size, NULL, NULL) != 0 || size != 0) return TSDB_CODE_INVALID_CFG;
+  TdDirPtr dir = taosOpenDir(walDir);
+  if (dir == NULL) return TSDB_CODE_INVALID_CFG;
+  bool found = false;
+  TdDirEntryPtr entry;
+  terrno = 0;
+  while ((entry = taosReadDir(dir)) != NULL) {
+    const char *name = taosGetDirEntryName(entry);
+    // WAL metadata uses the meta-ver<version> naming rule; meta-ver.tmp is excluded because '.' is not a digit.
+    if (strncmp(name, "meta-ver", 8) != 0 || name[8] == '\0') continue;
+    const char *digit = name + 8;
+    while (*digit >= '0' && *digit <= '9') ++digit;
+    if (*digit == '\0') found = true;
+  }
+  int32_t code = terrno;
+  int32_t closeCode = taosCloseDir(&dir);
+  if (code != 0) return code;
+  if (closeCode != 0) return closeCode;
+  return found ? 0 : TSDB_CODE_INVALID_CFG;
+}
+
+static int32_t vnodeOfflineSplitCheckRenamedFiles(const char *dstDir, int32_t srcVgId) {
+  char path[TSDB_PATH_LEN];
+  int32_t length = snprintf(path, sizeof(path), "%s%stsdb", dstDir, TD_DIRSEP);
+  if (length < 0 || length >= sizeof(path)) return TSDB_CODE_INVALID_PARA;
+  TdDirPtr dir = taosOpenDir(path);
+  if (dir == NULL) return terrno != 0 ? terrno : TSDB_CODE_INVALID_CFG;
+  int32_t code = 0;
+  TdDirEntryPtr entry;
+  terrno = 0;
+  while ((entry = taosReadDir(dir)) != NULL) {
+    if (vnodeFileMatchesVgroup(taosGetDirEntryName(entry), srcVgId)) {
+      code = TSDB_CODE_INVALID_CFG;
+      break;
+    }
+  }
+  if (code == 0 && terrno != 0) code = terrno;
+  int32_t closeCode = taosCloseDir(&dir);
+  if (code == 0) code = closeCode;
+  if (code != 0) vError("vgId:%d, offline split could not verify renamed tsdb files: %s", srcVgId, tstrerror(code));
+  return code;
+}
+
+int32_t vnodeOfflineSplitMaterialize(const char *srcPath, const char *dstPath, const SAlterVnodeHashRangeReq *req,
+                                     uint32_t expectedBegin, uint32_t expectedEnd, int32_t diskPrimary, STfs *tfs) {
+  if (srcPath == NULL || dstPath == NULL || req == NULL || tfs == NULL || diskPrimary != 0 ||
+      req->srcVgId <= 1 || req->dstVgId <= 1 || req->srcVgId == req->dstVgId ||
+      req->hashBegin > req->hashEnd || expectedBegin > expectedEnd ||
+      !tfsIsSingleDiskLayout(tfs)) {
+    vError("offline split: invalid arguments or unsupported disk layout");
+    return TSDB_CODE_INVALID_PARA;
+  }
+  if (tsCfgKey[0] != '\0' || tsDataKey[0] != '\0') {
+    vError("vgId:%d, offline split does not support encrypted configuration or data", req->srcVgId);
+    return TSDB_CODE_OPS_NOT_SUPPORT;
+  }
+#ifdef TD_ENTERPRISE
+  if (tsSsEnabled) {
+    vError("vgId:%d, offline split does not support shared storage", req->srcVgId);
+    return TSDB_CODE_INVALID_CFG;
+  }
+#endif
+  char expectedSrc[64], expectedDst[64], srcDir[TSDB_PATH_LEN], dstDir[TSDB_PATH_LEN], walDir[TSDB_PATH_LEN];
+  snprintf(expectedSrc, sizeof(expectedSrc), "vnode%svnode%d", TD_DIRSEP, req->srcVgId);
+  snprintf(expectedDst, sizeof(expectedDst), "vnode%svnode%d", TD_DIRSEP, req->dstVgId);
+  if (strcmp(srcPath, expectedSrc) != 0 || strcmp(dstPath, expectedDst) != 0) return TSDB_CODE_INVALID_PARA;
+  vnodeGetPrimaryDir(srcPath, diskPrimary, tfs, srcDir, sizeof(srcDir));
+  vnodeGetPrimaryDir(dstPath, diskPrimary, tfs, dstDir, sizeof(dstDir));
+  char tsdbDir[TSDB_PATH_LEN];
+  int32_t tsdbLen = snprintf(tsdbDir, sizeof(tsdbDir), "%s%stsdb", srcDir, TD_DIRSEP);
+  if (tsdbLen < 0 || tsdbLen >= sizeof(tsdbDir)) return TSDB_CODE_INVALID_PARA;
+  TdDirPtr tsdbHandle = taosOpenDir(tsdbDir);
+  if (tsdbHandle == NULL) {
+    vError("vgId:%d, offline split cannot open tsdb directory %s: %s", req->srcVgId, tsdbDir, terrstr());
+    return terrno != 0 ? terrno : TSDB_CODE_INVALID_CFG;
+  }
+  int32_t closeCode = taosCloseDir(&tsdbHandle);
+  if (closeCode != 0) return closeCode;
+  if (taosCheckExistFile(dstDir)) {
+    vError("vgId:%d, offline split destination already exists: %s", req->dstVgId, dstDir);
+    return TSDB_CODE_INVALID_CFG;
+  }
+  int32_t len = snprintf(walDir, sizeof(walDir), "%s%swal", srcDir, TD_DIRSEP);
+  if (len < 0 || len >= sizeof(walDir)) return TSDB_CODE_INVALID_PARA;
+  int32_t code = vnodeOfflineSplitCheckWalFiles(walDir);
+  if (code != 0) {
+    vError("vgId:%d, offline split rejected WAL files in %s: %s", req->srcVgId, walDir, tstrerror(code));
+    return code;
+  }
+  SVnodeInfo info = {0};
+  info.config = vnodeCfgDefault;
+  code = vnodeLoadInfo(srcDir, &info);
+  if (code != 0) return code;
+  if (info.config.vgId != req->srcVgId || info.config.walCfg.vgId != req->srcVgId || info.config.hashChange ||
+      info.config.syncCfg.replicaNum != 1 || info.config.syncCfg.totalReplicaNum != 1 ||
+      info.config.syncCfg.myIndex != 0 || info.config.mountVgId != 0 || info.config.isTsma || info.config.isRsma ||
+      info.config.hashBegin != expectedBegin || info.config.hashEnd != expectedEnd ||
+      req->hashBegin < info.config.hashBegin ||
+      req->hashEnd > info.config.hashEnd || info.config.walCfg.encryptAlgr ||
+      info.config.walCfg.encryptData.encryptAlgrName[0] ||
+      info.config.tsdbCfg.encryptAlgr || info.config.tsdbCfg.encryptData.encryptAlgrName[0] ||
+      info.config.tdbEncryptAlgr || info.config.tdbEncryptData.encryptAlgrName[0]) {
+    vError("vgId:%d, offline split rejected vnode identity, range, replica or encryption configuration", req->srcVgId);
+    return TSDB_CODE_INVALID_CFG;
+  }
+  // walInspect resolves diskId -1 via path and diskId 0 via diskPaths, not
+  // walCfg.relDir. Both point to this working copy's WAL directory. The vnode
+  // config and WAL vgId were checked above; encrypted data is rejected above.
+  const char *disks[] = {walDir};
+  // This full WAL scan is for offline split materialization, not normal vnode startup.
+  // No replay callback is needed: unknown tail records are unsafe by default,
+  // and the version check below rejects any tail, including otherwise safe noops.
+  SWalInspectOption option = {.path = walDir, .diskPaths = disks, .numOfDisks = 1, .cfg = info.config.walCfg,
+                              .snapshotIndex = info.state.committed, .snapshotTerm = info.state.commitTerm,
+                              .inspectAllRecords = true};
+  SWalInspectResult result = {0};
+  code = walInspect(&option, &result);
+  if (code != 0) return code;
+  if (result.versions.snapshotVer != info.state.committed || result.versions.commitVer != info.state.committed ||
+      result.versions.lastVer != info.state.committed) {
+    vError("vgId:%d, offline split rejected WAL versions snapshot:%" PRId64 " commit:%" PRId64 " last:%" PRId64
+           " vnode:%" PRId64, req->srcVgId, result.versions.snapshotVer, result.versions.commitVer,
+           result.versions.lastVer, info.state.committed);
+    return TSDB_CODE_VND_OFFLINE_SPLIT_WAL_VERSION_MISMATCH;
+  }
+  char raftPath[TSDB_PATH_LEN];
+  len = snprintf(raftPath, sizeof(raftPath), "%s%ssync%sraft_store.json", srcDir, TD_DIRSEP, TD_DIRSEP);
+  if (len < 0 || len >= sizeof(raftPath)) return TSDB_CODE_INVALID_PARA;
+  char *raftData = NULL;
+  int32_t raftLen = 0;
+  code = taosReadCfgFile(raftPath, &raftData, &raftLen);
+  if (code != 0) return code;
+  SJson *raft = tjsonParse(raftData);
+  taosMemoryFree(raftData);
+  if (raft == NULL) return TSDB_CODE_INVALID_JSON_FORMAT;
+  if (!cJSON_IsString(tjsonGetObjectItem(raft, "vote_for_addr")) ||
+      !cJSON_IsNumber(tjsonGetObjectItem(raft, "vote_for_vgid")) ||
+      !cJSON_IsString(tjsonGetObjectItem(raft, "current_term"))) {
+    tjsonDelete(raft);
+    return TSDB_CODE_INVALID_CFG;
+  }
+  const char *voteAddr = cJSON_GetStringValue(tjsonGetObjectItem(raft, "vote_for_addr"));
+  int64_t term = -1;
+  code = taosStr2int64(cJSON_GetStringValue(tjsonGetObjectItem(raft, "current_term")), &term);
+  double voteVg = cJSON_GetNumberValue(tjsonGetObjectItem(raft, "vote_for_vgid"));
+  bool emptyVote = strcmp(voteAddr, "0") == 0 && voteVg == 0;
+  tjsonDelete(raft);
+  if (code != 0 || term < 0 || !emptyVote) return TSDB_CODE_INVALID_CFG;
+  len = snprintf(raftPath, sizeof(raftPath), "%s%ssync%sraft_config.json", srcDir, TD_DIRSEP, TD_DIRSEP);
+  if (len < 0 || len >= sizeof(raftPath)) return TSDB_CODE_INVALID_PARA;
+  raftData = NULL;
+  code = taosReadCfgFile(raftPath, &raftData, &raftLen);
+  if (code != 0) return code;
+  raft = tjsonParse(raftData);
+  taosMemoryFree(raftData);
+  if (raft == NULL) return TSDB_CODE_INVALID_JSON_FORMAT;
+  const SJson *raftCfg = tjsonGetObjectItem(raft, "RaftCfg");
+  const SJson *syncCfg = raftCfg ? tjsonGetObjectItem(raftCfg, "SSyncCfg") : NULL;
+  const SJson *nodes = syncCfg ? tjsonGetObjectItem(syncCfg, "nodeInfo") : NULL;
+  const SJson *node = nodes && tjsonGetArraySize(nodes) == 1 ? tjsonGetArrayItem(nodes, 0) : NULL;
+  int32_t replica = 0, index = -1, version = -1, nodeId = -1, port = -1;
+  int64_t clusterId = -1;
+  char fqdn[TSDB_FQDN_LEN] = {0}, role[16] = {0};
+  if (node == NULL || !cJSON_IsNumber(tjsonGetObjectItem(syncCfg, "replicaNum")) ||
+      !cJSON_IsNumber(tjsonGetObjectItem(syncCfg, "myIndex")) ||
+      !cJSON_IsNumber(tjsonGetObjectItem(syncCfg, "changeVersion")) ||
+      !cJSON_IsNumber(tjsonGetObjectItem(node, "nodePort")) ||
+      !cJSON_IsString(tjsonGetObjectItem(node, "nodeId")) ||
+      !cJSON_IsString(tjsonGetObjectItem(node, "clusterId")) ||
+      !cJSON_IsString(tjsonGetObjectItem(node, "nodeFqdn")) ||
+      !cJSON_IsString(tjsonGetObjectItem(node, "isReplica"))) {
+    code = TSDB_CODE_INVALID_CFG;
+  }
+  int32_t parseCode = code;
+  if (parseCode == 0) { tjsonGetInt32ValueFromDouble(syncCfg, "replicaNum", replica, parseCode); }
+  if (parseCode == 0) { tjsonGetInt32ValueFromDouble(syncCfg, "myIndex", index, parseCode); }
+  if (parseCode == 0) { tjsonGetInt32ValueFromDouble(syncCfg, "changeVersion", version, parseCode); }
+  if (parseCode == 0) { tjsonGetInt32ValueFromDouble(node, "nodePort", port, parseCode); }
+  int64_t parsedNodeId = -1;
+  if (parseCode == 0) parseCode = taosStr2int64(cJSON_GetStringValue(tjsonGetObjectItem(node, "nodeId")), &parsedNodeId);
+  if (parseCode == 0) parseCode = taosStr2int64(cJSON_GetStringValue(tjsonGetObjectItem(node, "clusterId")), &clusterId);
+  if (parseCode == 0 && (parsedNodeId < 1 || parsedNodeId > INT32_MAX)) parseCode = TSDB_CODE_INVALID_CFG;
+  if (parseCode == 0) nodeId = (int32_t)parsedNodeId;
+  if (parseCode == 0) parseCode = tjsonGetStringValue1(node, "nodeFqdn", fqdn, sizeof(fqdn));
+  if (parseCode == 0) parseCode = tjsonGetStringValue1(node, "isReplica", role, sizeof(role));
+  tjsonDelete(raft);
+  SNodeInfo *local = &info.config.syncCfg.nodeInfo[0];
+  if (parseCode != 0 || replica != 1 || index != 0 || version != info.config.syncCfg.changeVersion ||
+      nodeId != local->nodeId || clusterId != local->clusterId || port != local->nodePort ||
+      strcmp(fqdn, local->nodeFqdn) != 0 || strcmp(role, "true") != 0) return TSDB_CODE_INVALID_CFG;
+  SMsgCb msgCb = {0};
+  SVnode *vnode = vnodeOpen(srcPath, diskPrimary, tfs, NULL, msgCb, false);
+  if (vnode == NULL) return terrno;
+  if (taosHashGetSize(vnode->pTxnHash) != 0 || taosHashGetSize(vnode->pTxnMetaCache) != 0 ||
+      vnode->pTxnWalMgr == NULL || taosHashGetSize(vnode->pTxnWalMgr->pTxnHash) != 0 ||
+      atomic_load_8(&vnode->vacuumRunning)) {
+    code = TSDB_CODE_INVALID_CFG;
+    vError("vgId:%d, offline split rejected nonempty transaction state", req->srcVgId);
+  }
+  vnodeClose(vnode);
+  if (code != 0) return code;
+  // vnodeOpen can persist endpoint changes to this disposable copy.
+  info = (SVnodeInfo){0};
+  info.config = vnodeCfgDefault;
+  code = vnodeLoadInfo(srcDir, &info);
+  if (code != 0) return code;
+  info.config.vgId = req->dstVgId;
+  info.config.walCfg.vgId = req->dstVgId;
+  code = vnodeSaveInfo(srcDir, &info);
+  if (code != 0) return code;
+  code = vnodeCommitInfo(srcDir);
+  if (code != 0) return code;
+  code = vnodeRenameVgroupId(srcPath, dstPath, req->srcVgId, req->dstVgId, diskPrimary, tfs);
+  if (code != 0) return code;
+  code = vnodeOfflineSplitCheckRenamedFiles(dstDir, req->srcVgId);
+  if (code != 0) return code;
+  vnode = vnodeOpen(dstPath, diskPrimary, tfs, NULL, msgCb, false);
+  if (vnode == NULL) return terrno;
+  vnode->config.hashBegin = req->hashBegin;
+  vnode->config.hashEnd = req->hashEnd;
+  vnode->config.hashChange = false;
+  code = metaTrimTables(vnode->pMeta, vnode->state.committed);
+  // vnodeSyncCommit persists vnode->config together with the trimmed metadata.
+  if (code == 0) code = vnodeSyncCommit(vnode);
+  vnodeClose(vnode);
+  if (code != 0) {
+    vError("vgId:%d, offline split materialization failed: %s; discard the working copy", req->dstVgId,
+           tstrerror(code));
+  } else {
+    vInfo("vgId:%d, offline split materialized hash range [%" PRIu32 ", %" PRIu32 "]", req->dstVgId,
+          req->hashBegin, req->hashEnd);
+  }
+  return code;
 }
 
 int32_t vnodeAlterHashRange(const char *srcPath, const char *dstPath, SAlterVnodeHashRangeReq *pReq,

@@ -92,12 +92,16 @@ static int32_t walInspectMetaName(const char *dir, char *path, int32_t size, boo
   return 0;
 }
 
-static int32_t walInspectMeta(const cJSON *json, SWalVer *ver, SArray *files) {
+static int32_t walInspectMeta(const cJSON *json, SWalVer *ver, SArray *files, bool strict) {
   const cJSON *meta = cJSON_GetObjectItem(json, "meta");
   TAOS_CHECK_RETURN(walInspectInteger(meta, "firstVer", &ver->firstVer));
   TAOS_CHECK_RETURN(walInspectInteger(meta, "snapshotVer", &ver->snapshotVer));
   TAOS_CHECK_RETURN(walInspectInteger(meta, "commitVer", &ver->commitVer));
   TAOS_CHECK_RETURN(walInspectInteger(meta, "lastVer", &ver->lastVer));
+  if (strict && cJSON_GetObjectItem(meta, "keepVersion") != NULL) {
+    int64_t ignoredKeepVersion = 0;
+    TAOS_CHECK_RETURN(walInspectInteger(meta, "keepVersion", &ignoredKeepVersion));
+  }
   const cJSON *array = cJSON_GetObjectItem(json, "files");
   if (!cJSON_IsArray(array)) return TSDB_CODE_INVALID_JSON_FORMAT;
   for (int32_t i = 0; i < cJSON_GetArraySize(array); ++i) {
@@ -106,6 +110,12 @@ static int32_t walInspectMeta(const cJSON *json, SWalVer *ver, SArray *files) {
     TAOS_CHECK_RETURN(walInspectInteger(item, "firstVer", &info.firstVer));
     TAOS_CHECK_RETURN(walInspectInteger(item, "lastVer", &info.lastVer));
     TAOS_CHECK_RETURN(walInspectInteger(item, "fileSize", &info.fileSize));
+    if (strict) {
+      TAOS_CHECK_RETURN(walInspectInteger(item, "createTs", &info.createTs));
+      TAOS_CHECK_RETURN(walInspectInteger(item, "closeTs", &info.closeTs));
+      // WAL uses -1 for an open or otherwise unset segment timestamp.
+      if (info.createTs < -1 || info.closeTs < -1) return TSDB_CODE_WAL_FILE_CORRUPTED;
+    }
     // A newly rolled, still-empty segment retains the -1 lastVer sentinel.
     if (info.lastVer == -1 && info.firstVer >= 0 && info.fileSize == 0) {
       info.lastVer = info.firstVer - 1;
@@ -256,7 +266,17 @@ static int32_t walInspectSegment(const SWalInspectOption *opt,
        (count == 0 && logSize != 0))) {
     code = TSDB_CODE_WAL_FILE_CORRUPTED;
   }
-  for (int32_t i = 0; code == 0 && count > 0 && i < 2; ++i) {
+  if (code == 0 && opt->inspectAllRecords) {
+    int64_t previousEnd = 0;
+    for (int64_t slot = 0; code == 0 && slot < count; ++slot) {
+      SWalIdxEntry entry = {0};
+      code = walReadIdxEntry(idx, info->firstVer, info->firstVer + slot, &entry);
+      if (code == 0 && entry.offset != previousEnd) code = TSDB_CODE_WAL_FILE_CORRUPTED;
+      if (code == 0) code = walInspectRecord(opt, log, &entry, logSize, &previousEnd, NULL);
+    }
+    if (code == 0 && previousEnd != logSize) code = TSDB_CODE_WAL_FILE_CORRUPTED;
+  }
+  for (int32_t i = 0; code == 0 && !opt->inspectAllRecords && count > 0 && i < 2; ++i) {
     int64_t      slot = i == 0 ? 0 : count - 1;
     SWalIdxEntry entry = {0};
     code = walReadIdxEntry(idx, info->firstVer, info->firstVer + slot, &entry);
@@ -402,6 +422,10 @@ int32_t walInspect(const SWalInspectOption *opt, SWalInspectResult *result) {
   int32_t code = walInspectMetaName(opt->path, path, sizeof(path), &absent);
   if (code != 0) goto _exit;
   if (absent) {
+    if (opt->inspectAllRecords) {
+      code = TSDB_CODE_WAL_FILE_CORRUPTED;
+      goto _exit;
+    }
     // Without a WAL the last durably persisted position is all there is, so the
     // commit and last positions equal the snapshot position, and the record just
     // below it is the last one that was not verified.
@@ -421,7 +445,7 @@ int32_t walInspect(const SWalInspectOption *opt, SWalInspectResult *result) {
     code = TSDB_CODE_INVALID_JSON_FORMAT;
     goto _exit;
   }
-  code = walInspectMeta(json, ver, files);
+  code = walInspectMeta(json, ver, files, opt->inspectAllRecords);
   if (code != 0) goto _exit;
   if (opt->snapshotIndex < -1 || opt->snapshotTerm < -1 ||
       (opt->snapshotIndex >= 0 && opt->snapshotTerm < 0) ||
