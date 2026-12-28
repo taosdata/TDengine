@@ -186,6 +186,7 @@ int32_t expFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutpu
 int32_t lnFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 int32_t modFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 int32_t signFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
+int32_t factorialFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 int32_t degreesFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 int32_t radiansFunction(SScalarParam *pInput, int32_t inputNum, SScalarParam *pOutput);
 // Returns RAND's signed 32-bit seed, or INT64_MIN when no seed is supplied.

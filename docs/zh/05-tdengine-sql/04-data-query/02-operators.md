@@ -191,6 +191,16 @@ SELECT location FROM power.meters WHERE groupId = 2;
 | 20 | `IS [NOT] TRUE`         | 除 `BLOB`、`MEDIUMBLOB`、`JSON` 外的所有类型 | 布尔测试：仅非 NULL 且非 0 为真，结果永不为 NULL |
 | 21 | `IS [NOT] FALSE`        | 除 `BLOB`、`MEDIUMBLOB`、`JSON` 外的所有类型 | 布尔测试：仅非 NULL 且为 0 为真，结果永不为 NULL |
 | 22 | `IS [NOT] UNKNOWN`      | 除 `BLOB`、`MEDIUMBLOB`、`JSON` 外的所有类型 | 布尔测试：仅 NULL 为真，结果永不为 NULL |
+| 23 | `<=>`                   | 除 `BLOB`、`MEDIUMBLOB`、`JSON` 外的所有类型 | NULL 安全等于：两边都是 NULL 返回 1，只有一边是 NULL 返回 0，其余情况与 `=` 相同；结果永不为 NULL |
+
+`<=>` 的结果永远不为 NULL：`NULL <=> NULL` 为 1，`NULL <=> 表达式` 与 `表达式 <=> NULL` 为 0；非 NULL 操作时与 `=` 使用相同的类型转换规则。该运算符从 `v3.5.0.0` 起支持。
+
+```sql
+SELECT NULL <=> NULL;  -- 1
+SELECT NULL <=> 1;     -- 0
+SELECT 1 <=> 1;        -- 1
+SELECT ts FROM t WHERE c1 <=> NULL;
+```
 
 `IS TRUE`、`IS FALSE`、`IS UNKNOWN` 的结果始终为 0 或 1，不会为 NULL。`NULL IS TRUE` 为 0，`NULL IS NOT TRUE` 为 1。字符串先按数值转换后再判定，因此 `'1'` 为真，`'0'` 和 `'abc'` 为假。`IS NOT X` 等价于 `IS X` 结果取反。
 
@@ -331,10 +341,11 @@ SELECT 'abc' NOT RLIKE '[0-9]+';       -- true
 | 2 | `OR`  | `BOOL` | 逻辑或：任一条件为 `TRUE` 时返回 `TRUE`；两者都为 `FALSE` 时返回 `FALSE` |
 | 3 | `NOT` | 除 `BLOB`、`MEDIUMBLOB`、`JSON` 外的所有类型 | 逻辑非：`NOT 0` 返回 1，`NOT 非 0` 返回 0，`NOT NULL` 返回 NULL，`v3.4.5` 起支持任意表达式位置 |
 | 4 | `!` | `BOOL` | `NOT` 的符号形式：`!expr` 等价于 `NOT expr` |
+| 5 | `XOR` | `BOOL` / 数值 | 逻辑异或：任一操作数为 `NULL` 时返回 `NULL`；否则非零操作数个数为奇数时返回 `1`，为偶数时返回 `0` |
 
 `!` 与一元 `-` 同级，优先级高于关键字 `NOT`，因此 `!2 = 1` 按 `(!2) = 1` 计算，而 `NOT 2 = 1` 按 `NOT (2 = 1)` 计算。`!!expr` 表示连续两次逻辑非，`!NULL` 返回 `NULL`。`!=` 是单独的“不等于”比较运算符，不受 `!` 影响。
 
-计算逻辑条件时会进行短路优化：对 `AND`，第一个条件为 `FALSE` 时不再计算第二个条件，直接返回 `FALSE`；对 `OR`，第一个条件为 `TRUE` 时不再计算第二个条件，直接返回 `TRUE`。
+计算逻辑条件时会进行短路优化：对 `AND`，第一个条件为 `FALSE` 时不再计算第二个条件，直接返回 `FALSE`；对 `OR`，第一个条件为 `TRUE` 时不再计算第二个条件，直接返回 `TRUE`。`XOR` 不进行短路，因为每个操作数都会影响结果。非 `NULL` 的非零值按 `TRUE` 处理，例如 `SELECT 1 XOR 1 XOR 1` 返回 `1`，`SELECT 2 XOR 3` 返回 `0`。
 
 `NOT expr` 对任意表达式取逻辑非，结果类型为 BOOL，遵循三值逻辑。字符串操作数按数值解析后再判定真假（与 `IS TRUE` 一致）：非零数字串（如 `'1'`、`'2'`、`'-1'`）为真，`'0'`、`'abc'`、空字符串为假。NCHAR 值先转换为当前字符集的字符串再解析。
 
@@ -391,4 +402,5 @@ LIMIT 10;
 | 8 | 比较运算符（`=`、`<>`、`<`、`<=`、`>`、`>=`、`LIKE`、`IN` 等） | — |
 | 9 | `NOT` | — |
 | 10 | `AND` | 左结合 |
-| 11（最低） | `OR` | 左结合 |
+| 11 | `XOR` | 左结合 |
+| 12（最低） | `OR` | 左结合 |

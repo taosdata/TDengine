@@ -76,6 +76,8 @@ const char *operatorTypeStr(EOperatorType type) {
       return "<";
     case OP_TYPE_LOWER_EQUAL:
       return "<=";
+    case OP_TYPE_NULL_SAFE_EQUAL:
+      return "<=>";
     case OP_TYPE_EQUAL:
       return "=";
     case OP_TYPE_NOT_EQUAL:
@@ -386,6 +388,13 @@ static int32_t nodesNodeToSQLInternal(SNode *pNode, char *buf, int32_t bufSize, 
       SLogicConditionNode *pLogicNode = (SLogicConditionNode *)pNode;
       SNode               *node = NULL;
       bool                 first = true;
+
+      // Logical XOR is not portable across external SQL dialects. Keep this
+      // renderer consistent with nodesRemotePlanToSQL.c, which refuses to push
+      // XOR down, so callers fall back instead of emitting invalid remote SQL.
+      if (LOGIC_COND_TYPE_XOR == pLogicNode->condType) {
+        return TSDB_CODE_EXT_SYNTAX_UNSUPPORTED;
+      }
 
       NODES_ERR_RET(nodesSqlAppend(buf, bufSize, len, "("));
 

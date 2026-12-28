@@ -49,6 +49,9 @@ typedef struct SRawExprNode {
   uint32_t  n;
   SNode*    pNode;
   bool      isPseudoColumn;
+  // Set by the parser for MySQL-style truthy boolean operands (XOR support).
+  // Only used while the raw AST is being built; cleared before translation.
+  bool      isTruthyBool;
 } SRawExprNode;
 
 typedef struct SExprNode {

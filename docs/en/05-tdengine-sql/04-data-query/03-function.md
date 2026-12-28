@@ -722,6 +722,54 @@ taos> SELECT TRUNCATE(8888.88, -1);
 Query OK, 1 row(s) in set
 ```
 
+### FACTORIAL
+
+```sql
+FACTORIAL(expr)
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: Returns the factorial of `expr`. For non-negative inputs whose value truncated toward zero is in `[0, 20]`, it returns the factorial, where `0! = 1` and `20! = 2432902008176640000`. It returns `NULL` for `NULL`, negative values, values greater than `20` after truncation, and `NaN`/`±Inf`.
+
+**Version**: v3.5.0.0
+
+**Return Result Type**: BIGINT.
+
+**Applicable Data Types**: Signed and unsigned integer types, `FLOAT`, `DOUBLE`, `DECIMAL`, and `NULL`. Unsigned integers are evaluated using their unsigned value. Positive fractional `FLOAT`, `DOUBLE`, and `DECIMAL` values are truncated toward zero and evaluated with the integer rules; negative values return `NULL`.
+
+**Nested Subquery Support**: Applicable to both inner and outer queries.
+
+**Applicable to**: Tables, supertables, virtual tables, and scalar expressions in stream calculations.
+
+**Usage Instructions**:
+
+- Positive fractional inputs (such as `1.5`, `5.5`, `20.9`, and `20.0000000001`) are truncated toward zero before evaluation, for example `5.5` returns `5! = 120`, `20.9` returns `20!`, and values greater than `20` after truncation (such as `21.5`) return `NULL`; negative values (such as `-0.5` and `-1.5`) return `NULL`.
+- Unsigned integers and `DECIMAL` are evaluated with their exact original-type values, without converting to signed integers or floating point first.
+- Non-numeric types (such as strings, timestamps, and booleans) cause a parameter type error.
+
+**Example**:
+
+```sql
+taos> SELECT FACTORIAL(5);
+ factorial(5) |
+===============
+          120 |
+Query OK, 1 row(s) in set
+
+taos> SELECT FACTORIAL(20);
+     factorial(20)     |
+========================
+ 2432902008176640000 |
+Query OK, 1 row(s) in set
+
+taos> SELECT FACTORIAL(21);
+ factorial(21) |
+===============
+          NULL |
+Query OK, 1 row(s) in set
+```
+
 ### EXP
 
 ```sql
@@ -4920,6 +4968,49 @@ taos> SELECT microsecond('2019-12-31 23:59:59.000010');
                                         10 |
 ```
 
+### LAST_DAY
+
+```sql
+LAST_DAY(date)
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: Returns the last day of the month for the input date.
+
+**Version**: `v3.5.0.0`
+
+**Return Type**: `VARCHAR`, always in the `YYYY-MM-DD` format.
+
+**Applicable Data Types**: TIMESTAMP, or VARCHAR and NCHAR in a date and time format.
+
+**Nested Subquery Support**: Applicable to both inner and outer queries.
+
+**Applicable to**: Tables and supertables.
+
+**Usage**:
+
+- Only the year and month of the input date are used; the day and the hour, minute, and second are ignored.
+- Leap-year February follows the Gregorian calendar rule: a leap year returns day `29`, otherwise day `28`. For example, `LAST_DAY('2024-02-10')` returns `2024-02-29`, and `LAST_DAY('2023-02-10')` returns `2023-02-28`.
+- If `date` is NULL or an invalid calendar date, the function returns NULL.
+- Text arguments accept the `YYYY-MM-DD[ HH:MM:SS[.ffffff]]` format. Text without a timezone is parsed in the current connection timezone. A `TIMESTAMP` input uses the current connection timezone to determine the local date first.
+
+**Example**:
+
+```sql
+taos> SELECT LAST_DAY('2003-02-03');
+ last_day('2003-02-03') |
+=========================
+ 2003-02-28             |
+Query OK, 1 row(s) in set
+
+taos> SELECT LAST_DAY('2004-02-11');
+ last_day('2004-02-11') |
+=========================
+ 2004-02-29             |
+Query OK, 1 row(s) in set
+```
+
 ### MINUTE
 
 ```sql
@@ -5341,6 +5432,47 @@ taos> SELECT SUBTIME('2024-01-01 01:00:00', '02:30:00');
  2023-12-31 22:30:00                        |
 ```
 
+### TIMESTAMP
+
+```sql
+TIMESTAMP(expr)
+TIMESTAMP(expr1, expr2)
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: With a single argument, returns the date or datetime expression `expr` as a datetime value. With two arguments, adds the time expression `expr2` to the date or datetime expression `expr1` and returns the result as a datetime value. Compatible with MySQL 8.0 `TIMESTAMP(expr)` / `TIMESTAMP(expr1,expr2)`.
+
+**Version**: `v3.5.0.0`
+
+**Return Type**: `VARCHAR` text in `YYYY-MM-DD HH:MM:SS[.ffffff]` format, with trailing fractional zeros trimmed. TDengine has no separate `DATETIME` type, so the result cannot be used directly as a `TIMESTAMP`.
+
+**Usage**:
+
+- `expr` / `expr1` accepts VARCHAR, NCHAR, or TIMESTAMP values representing a date or datetime. Numeric dates such as `20231231` are rejected with a parameter type error.
+- `expr2` accepts VARCHAR or NCHAR values representing a MySQL `TIME` expression, including `[-]HH:MM:SS[.ffffff]`, `[-]HH:MM`, and `[-]D HH:MM:SS[.ffffff]`. Hours may exceed 24; durations beyond `838:59:59` are clipped to `838:59:59` following MySQL `TIME` rules.
+- Microsecond precision is preserved through addition and subtraction, including day carry and borrow. The result must fall within the MySQL `DATETIME` range `1000-01-01 00:00:00` to `9999-12-31 23:59:59.999999`.
+- If `expr`, `expr1`, or `expr2` is NULL, the function returns NULL. Invalid date or time text, invalid dates (for example, `2024-02-30`), and out-of-range results return NULL for that row. Invalid argument count (0 or more than 2) or invalid argument type raises an error.
+
+**Example**:
+
+```sql
+taos> SELECT timestamp('2003-12-31');
+ timestamp('2003-12-31') |
+==========================
+ 2003-12-31 00:00:00     |
+
+taos> SELECT timestamp('2003-12-31 12:00:00', '12:00:00');
+ timestamp('2003-12-31 12:00:00', '12:00:00') |
+==============================================
+ 2004-01-01 00:00:00                         |
+
+taos> SELECT timestamp('2003-12-31 12:00:00.123456', '12:00:00.000001');
+ timestamp('2003-12-31 12:00:00.123456', '12:00:00.000001') |
+=============================================================
+ 2004-01-01 00:00:00.123457                                 |
+```
+
 ### SYSDATE
 
 ```sql
@@ -5699,6 +5831,55 @@ taos> SELECT time_to_sec('2024-01-02 03:04:05');
  time_to_sec('2024-01-02 03:04:05') |
 =====================================
                               11045 |
+```
+
+### CONVERT_TZ
+
+```sql
+CONVERT_TZ(dt, from_tz, to_tz)
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: Converts the datetime argument `dt` from time zone `from_tz` to time zone `to_tz` and returns the result as a text string.
+
+**Version**: `v3.5.0.0`
+
+**Return Type**: `VARCHAR`, in the format `YYYY-MM-DD HH:MM:SS[.ffffff]`.
+
+**Applicable Data Types**: `dt` accepts TIMESTAMP, VARCHAR, NCHAR, or NULL. `from_tz` and `to_tz` accept VARCHAR, NCHAR, or NULL.
+
+**Nested Subquery Support**: Applicable to both inner and outer queries.
+
+**Applicable to**: Tables and supertables.
+
+**Usage**:
+
+- `dt` is interpreted as a wall-clock datetime in time zone `from_tz`; the result is the corresponding wall-clock datetime in time zone `to_tz`.
+- `from_tz` and `to_tz` accept fixed offsets such as `'+08:00'`, `'-05:00'`, `'+0800'`, or `'-5'`, as well as IANA time zone names such as `'UTC'`, `'America/New_York'`, or `'Asia/Shanghai'`.
+- IANA time zone names rely on the operating system `zoneinfo` database (e.g. `/usr/share/zoneinfo`). If the database is missing on the deployment host, IANA names are treated as invalid and return NULL; fixed offsets are unaffected.
+- If `dt` contains fractional seconds, the result preserves the same fractional part. Otherwise, no `.ffffff` suffix is output.
+- Daylight saving time transitions follow MySQL 8 semantics: during the spring-forward gap, the skipped wall-clock is interpreted using the offset before the switch; during the fall-back overlap, the first occurrence (DST offset) is used.
+- The year is restricted to the range `[1000, 9999]`. If `dt` or the converted result is outside this range, the function returns NULL.
+- If `dt`, `from_tz`, or `to_tz` is NULL, or if `dt` is an invalid datetime string, or if `from_tz` / `to_tz` cannot be resolved, the function returns NULL.
+
+**Example**:
+
+```sql
+taos> SELECT convert_tz('2023-01-01 00:00:00', '+00:00', '+08:00');
+ convert_tz('2023-01-01 00:00:00', '+00:00', '+08:00') |
+========================================================
+ 2023-01-01 08:00:00                                   |
+
+taos> SELECT convert_tz('2023-01-01 00:00:00', 'UTC', 'America/New_York');
+ convert_tz('2023-01-01 00:00:00', 'UTC', 'America/New_York') |
+===============================================================
+ 2022-12-31 19:00:00                                         |
+
+taos> SELECT convert_tz('2023-11-05 01:30:00', 'America/New_York', 'UTC');
+ convert_tz('2023-11-05 01:30:00', 'America/New_York', 'UTC') |
+==============================================================
+ 2023-11-05 05:30:00                                         |
 ```
 
 ### TODAY

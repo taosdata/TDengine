@@ -1408,6 +1408,18 @@ TEST_F(ParserSelectTest, constant) {
   run("SELECT * FROM t1 WHERE -2");
 }
 
+TEST_F(ParserSelectTest, timestampFunctionCoexistsWithKeyword) {
+  useDb("root", "test");
+
+  // Function calls with one, two and invalid argument counts must parse as function nodes.
+  run("SELECT TIMESTAMP('2003-12-31'), TIMESTAMP('2003-12-31 12:00:00', '12:00:00') FROM t1");
+  run("SELECT TIMESTAMP(), TIMESTAMP('2003-12-31', '12:00:00', 1) FROM t1",
+      TSDB_CODE_FUNC_FUNTION_PARA_NUM, PARSER_STAGE_TRANSLATE);
+
+  // Existing TIMESTAMP keyword positions must remain intact.
+  run("SELECT 123, timestamp '2022-02-09 17:30:20', TIMESTAMP(ts) FROM t1");
+}
+
 TEST_F(ParserSelectTest, expression) {
   useDb("root", "test");
 
@@ -3317,6 +3329,59 @@ TEST_F(ParserSelectTest, FederatedUnknownColumnFailsAtEveryReferencedExpressionP
 #endif
 }
 
+TEST_F(ParserSelectDdlTest, nullSafeEqualLexerBoundaries) {
+  useDb("root", "test");
+  // Column operands keep the projection an operator node, so the AST check
+  // really verifies that every '<' prefixed token is still intact.
+  struct Case {
+    const char*  sql;
+    EOperatorType opType;
+  };
+  const Case cases[] = {
+      {"SELECT c1 <= c2 FROM t1", OP_TYPE_LOWER_EQUAL},
+      {"SELECT c1 <> c2 FROM t1", OP_TYPE_NOT_EQUAL},
+      {"SELECT c1 << c2 FROM t1", OP_TYPE_BIT_LSHIFT},
+      {"SELECT c1 < c2 FROM t1", OP_TYPE_LOWER_THAN},
+      {"SELECT c1 <=> c2 FROM t1", OP_TYPE_NULL_SAFE_EQUAL},
+  };
+  for (const auto& item : cases) {
+    bool checked = false;
+    setCheckDdlFunc([&](const SQuery* pQuery, ParserStage stage) {
+      if (PARSER_STAGE_TRANSLATE != stage) {
+        return;
+      }
+      const SSelectStmt* select = reinterpret_cast<const SSelectStmt*>(pQuery->pRoot);
+      const SNode* proj = nodesListGetNode(select->pProjectionList, 0);
+      ASSERT_NE(nullptr, proj);
+      ASSERT_EQ(QUERY_NODE_OPERATOR, nodeType(proj));
+      EXPECT_EQ(item.opType, ((const SOperatorNode*)proj)->opType);
+      checked = true;
+    });
+    run(item.sql, TSDB_CODE_SUCCESS, PARSER_STAGE_TRANSLATE);
+    EXPECT_TRUE(checked);
+    setCheckDdlFunc({});
+  }
+}
+
+TEST_F(ParserSelectDdlTest, nullSafeEqualBuildsOperatorNode) {
+  useDb("root", "test");
+  bool checked = false;
+  setCheckDdlFunc([&](const SQuery* pQuery, ParserStage stage) {
+    if (PARSER_STAGE_TRANSLATE != stage) {
+      return;
+    }
+    const SSelectStmt* select = reinterpret_cast<const SSelectStmt*>(pQuery->pRoot);
+    const SNode* proj = nodesListGetNode(select->pProjectionList, 0);
+    ASSERT_NE(nullptr, proj);
+    ASSERT_EQ(QUERY_NODE_OPERATOR, nodeType(proj));
+    EXPECT_EQ(OP_TYPE_NULL_SAFE_EQUAL, ((const SOperatorNode*)proj)->opType);
+    checked = true;
+  });
+  run("SELECT c1 <=> c2 FROM t1", TSDB_CODE_SUCCESS, PARSER_STAGE_TRANSLATE);
+  EXPECT_TRUE(checked);
+  setCheckDdlFunc({});
+}
+
 // RLIKE / NOT RLIKE map to the MATCH / NMATCH operators; the four regexp functions are ordinary builtins.
 TEST_F(ParserSelectTest, rlikeOperator) {
   useDb("root", "test");
@@ -3469,6 +3534,28 @@ TEST_F(ParserSelectTest, joinDuplicateTableAliasRejected) {
       "FROM t1 a JOIN st1s1 b ON a.ts = b.ts");
   run("SELECT COUNT(*) FROM (SELECT ts FROM t1) "
       "CROSS JOIN (SELECT ts FROM st1s1)");
+}
+
+TEST_F(ParserSelectTest, LogicalXorSyntaxAndPrecedence) {
+  useDb("root", "test");
+
+  // Without XOR, bare scalar expressions as AND/OR operands must still be
+  // rejected at the operator, preserving the legacy syntax error.
+  run("SELECT 1 + 1 AND 1 FROM t1", TSDB_CODE_PAR_SYNTAX_ERROR, PARSER_STAGE_PARSE);
+  run("SELECT 1 OR 2 FROM t1", TSDB_CODE_PAR_SYNTAX_ERROR, PARSER_STAGE_PARSE);
+
+  // With XOR, MySQL-style truthy boolean operands are accepted.
+  run("SELECT 1 XOR 0 FROM t1");
+  run("SELECT c1 XOR 1 FROM t1 WHERE c1 XOR 2");
+  run("SELECT c1 FROM t1 WHERE 1 + 1 XOR 1");
+
+  // Parentheses and precedence: AND > XOR > OR.
+  run("SELECT 1 OR 1 XOR 0 AND 1 FROM t1");
+  run("SELECT (1 OR 1) XOR (0 OR 0) FROM t1");
+  run("SELECT 1 XOR (1 OR 0) FROM t1");
+
+  // XOR in a later statement must not relax the grammar for the first one.
+  run("SELECT 1 OR 2 FROM t1; SELECT 1 XOR 0", TSDB_CODE_PAR_SYNTAX_ERROR, PARSER_STAGE_PARSE);
 }
 
 }  // namespace ParserTest

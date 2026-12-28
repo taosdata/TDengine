@@ -462,6 +462,7 @@ char* functions[] = {
     "truncate(",      "exp(",
     "ln(",            "mod(",
     "rand(",          "sign(",
+    "factorial(",
     "degrees(",       "radians(",
     "greatest(",      "least(",
     "char_length(",   "char(",

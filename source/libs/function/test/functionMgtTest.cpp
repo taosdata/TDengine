@@ -2531,6 +2531,126 @@ TEST(FunctionMgtTest, validatesMySqlDateTimeRuntimeParameters) {
   EXPECT_EQ(TSDB_CODE_FUNC_FUNTION_PARA_TYPE, fmValidateFuncInputTypes(yearId, invalidClock, 4));
 }
 
+TEST(FunctionMgtTest, timestampFunctionRegistrationAndRuntimeContext) {
+  ASSERT_EQ(TSDB_CODE_SUCCESS, fmFuncMgtInit());
+  const int32_t functionId = fmGetFuncId("timestamp");
+  ASSERT_GE(functionId, 0);
+  EXPECT_LT(functionId, funcMgtBuiltinsNum);
+  EXPECT_EQ(FUNCTION_TYPE_MYSQL_TIMESTAMP, fmGetFuncType("timestamp"));
+
+  // Valid single and two-argument layouts including the three hidden runtime parameters.
+  const int8_t single[] = {TSDB_DATA_TYPE_VARCHAR, TSDB_DATA_TYPE_TINYINT, TSDB_DATA_TYPE_TINYINT,
+                           TSDB_DATA_TYPE_BIGINT};
+  const int8_t doubleArg[] = {TSDB_DATA_TYPE_VARCHAR, TSDB_DATA_TYPE_VARCHAR, TSDB_DATA_TYPE_TINYINT,
+                              TSDB_DATA_TYPE_TINYINT, TSDB_DATA_TYPE_BIGINT};
+  EXPECT_EQ(TSDB_CODE_SUCCESS,
+            fmValidateFuncInputTypes(functionId, single, static_cast<int32_t>(sizeof(single) / sizeof(single[0]))));
+  EXPECT_EQ(TSDB_CODE_SUCCESS,
+            fmValidateFuncInputTypes(functionId, doubleArg,
+                                     static_cast<int32_t>(sizeof(doubleArg) / sizeof(doubleArg[0]))));
+
+  // Invalid type and missing hidden runtime context.
+  const int8_t badType[] = {TSDB_DATA_TYPE_BIGINT, TSDB_DATA_TYPE_TINYINT, TSDB_DATA_TYPE_TINYINT,
+                            TSDB_DATA_TYPE_BIGINT};
+  const int8_t missing[] = {TSDB_DATA_TYPE_VARCHAR};
+  EXPECT_NE(TSDB_CODE_SUCCESS,
+            fmValidateFuncInputTypes(functionId, badType, static_cast<int32_t>(sizeof(badType) / sizeof(badType[0]))));
+  EXPECT_NE(TSDB_CODE_SUCCESS,
+            fmValidateFuncInputTypes(functionId, missing, static_cast<int32_t>(sizeof(missing) / sizeof(missing[0]))));
+}
+
+TEST_F(MySqlTimeScalarTest, TimestampSingleArgumentCases) {
+  struct ZoneGuard {
+    timezone_t value;
+    ~ZoneGuard() { tzfree(value); }
+  } zone{tzalloc("UTC")};
+  ASSERT_NE(nullptr, zone.value);
+
+  struct Case {
+    const char* date;
+    const char* expected;
+  };
+  const Case cases[] = {
+      {"2003-12-31", "2003-12-31 00:00:00"},
+      {"2003-12-31 12:00:00.123456", "2003-12-31 12:00:00.123456"},
+      {"2003-12-31 12:00:00.120000", "2003-12-31 12:00:00.12"},
+      {"1000-01-01", "1000-01-01 00:00:00"},
+      {"9999-12-31 23:59:59.999999", "9999-12-31 23:59:59.999999"},
+      {"0999-01-01", NULL},
+      {"2024-02-30", NULL},
+      {"12:00:00", NULL},
+  };
+  const int32_t rows = static_cast<int32_t>(sizeof(cases) / sizeof(cases[0]));
+  ASSERT_NO_FATAL_FAILURE(initialize("timestamp", {TSDB_DATA_TYPE_VARCHAR}, TSDB_DATA_TYPE_VARCHAR, rows));
+  input_[0].tz = zone.value;
+  for (int32_t i = 0; i < rows; ++i) {
+    ASSERT_EQ(TSDB_CODE_SUCCESS, setText(0, i, cases[i].date));
+  }
+  ASSERT_EQ(TSDB_CODE_SUCCESS, execute());
+  for (int32_t i = 0; i < rows; ++i) {
+    SCOPED_TRACE(i);
+    if (cases[i].expected == NULL) {
+      EXPECT_TRUE(colDataIsNull_s(output_.columnData, i)) << cases[i].date;
+    } else {
+      ASSERT_FALSE(colDataIsNull_s(output_.columnData, i)) << cases[i].date;
+      const char* data = colDataGetData(output_.columnData, i);
+      EXPECT_EQ(cases[i].expected, std::string(varDataVal(data), varDataLen(data)));
+    }
+  }
+}
+
+TEST_F(MySqlTimeScalarTest, TimestampTwoArgumentCases) {
+  struct ZoneGuard {
+    timezone_t value;
+    ~ZoneGuard() { tzfree(value); }
+  } zone{tzalloc("UTC")};
+  ASSERT_NE(nullptr, zone.value);
+
+  struct Case {
+    const char* date;
+    const char* time;
+    const char* expected;
+  };
+  // NULL time means the second argument is NULL for that row, so NULL is expected.
+  const Case cases[] = {
+      {"2003-12-31 12:00:00", "12:00:00", "2004-01-01 00:00:00"},
+      {"2003-12-31 12:00:00.123456", "12:00:00.000001", "2004-01-01 00:00:00.123457"},
+      {"2003-12-31 12:00:00.120000", "00:00:00", "2003-12-31 12:00:00.12"},
+      {"2003-12-31 12:00:00.000001", "-00:00:01", "2003-12-31 11:59:59.000001"},
+      {"2024-02-28 23:59:59.999999", "00:00:01", "2024-02-29 00:00:00.999999"},
+      {"2003-12-31 12:00:00", "1 12:00:00", "2004-01-02 00:00:00"},
+      {"2004-01-01 00:00:00", "99:00:00", "2004-01-05 03:00:00"},
+      {"2003-12-31", NULL, NULL},
+      {"9999-12-31 23:59:59", "00:00:01", NULL},
+      {"2003-12-31", "12:99:00", NULL},
+      {"2003-12-31", "2004-01-01", NULL},
+  };
+  const int32_t rows = static_cast<int32_t>(sizeof(cases) / sizeof(cases[0]));
+  ASSERT_NO_FATAL_FAILURE(initialize("timestamp", {TSDB_DATA_TYPE_VARCHAR, TSDB_DATA_TYPE_VARCHAR},
+                                     TSDB_DATA_TYPE_VARCHAR, rows));
+  input_[0].tz = zone.value;
+  input_[1].tz = zone.value;
+  for (int32_t i = 0; i < rows; ++i) {
+    ASSERT_EQ(TSDB_CODE_SUCCESS, setText(0, i, cases[i].date));
+    if (cases[i].time == NULL) {
+      colDataSetNULL(input_[1].columnData, i);
+    } else {
+      ASSERT_EQ(TSDB_CODE_SUCCESS, setText(1, i, cases[i].time));
+    }
+  }
+  ASSERT_EQ(TSDB_CODE_SUCCESS, execute());
+  for (int32_t i = 0; i < rows; ++i) {
+    SCOPED_TRACE(i);
+    if (cases[i].expected == NULL) {
+      EXPECT_TRUE(colDataIsNull_s(output_.columnData, i)) << cases[i].date;
+    } else {
+      ASSERT_FALSE(colDataIsNull_s(output_.columnData, i)) << cases[i].date;
+      const char* data = colDataGetData(output_.columnData, i);
+      EXPECT_EQ(cases[i].expected, std::string(varDataVal(data), varDataLen(data)));
+    }
+  }
+}
+
 TEST(FunctionMgtTest, validatesAllMySqlDateTimeUserInputTypes) {
   ASSERT_EQ(TSDB_CODE_SUCCESS, fmFuncMgtInit());
   const std::vector<int8_t> strings = {TSDB_DATA_TYPE_NULL, TSDB_DATA_TYPE_VARCHAR, TSDB_DATA_TYPE_NCHAR};
@@ -2561,7 +2681,7 @@ TEST(FunctionMgtTest, validatesAllMySqlDateTimeUserInputTypes) {
       {"from_unixtime", 1, {numbers, strings}}, {"hour", 1, {dates}},
       {"microsecond", 1, {dates}}, {"minute", 1, {dates}}, {"month", 1, {dates}},
       {"monthname", 1, {dates}}, {"quarter", 1, {dates}}, {"second", 1, {dates}},
-      {"str_to_date", 2, {strings, strings}}, {"to_days", 1, {dates}},
+      {"str_to_date", 2, {strings, strings}}, {"timestamp", 1, {dates, strings}}, {"to_days", 1, {dates}},
       {"to_seconds", 1, {dates}}, {"unix_timestamp", 0, {dates}},
       {"year", 1, {dates}}, {"yearweek", 1, {dates, modes}},
       {"time_format", 2, {dates, strings}}, {"get_format", 2, {strings, strings}},
@@ -2688,6 +2808,8 @@ TEST(FunctionMgtTest, registersMySqlTimestampDiffFamily) {
   static_assert(FUNCTION_TYPE_MYSQL_SEC_TO_TIME == FUNCTION_TYPE_MYSQL_SUBDATE + 1, "append after SUBDATE");
   static_assert(FUNCTION_TYPE_MYSQL_SEC_TO_TIME - FUNCTION_TYPE_MYSQL_CURDATE <= INT8_MAX,
                 "SEC_TO_TIME operation code must fit");
+  static_assert(FUNCTION_TYPE_MYSQL_TIMESTAMP > FUNCTION_TYPE_MYSQL_SUBDATE, "append after part-3 block");
+  static_assert(FUNCTION_TYPE_MYSQL_TIMESTAMP - FUNCTION_TYPE_MYSQL_CURDATE <= INT8_MAX, "operation code must fit");
 
   const struct {
     const char*   name;
@@ -2701,6 +2823,7 @@ TEST(FunctionMgtTest, registersMySqlTimestampDiffFamily) {
       {"period_add", FUNCTION_TYPE_MYSQL_PERIOD_ADD, false},
       {"period_diff", FUNCTION_TYPE_MYSQL_PERIOD_DIFF, false},
       {"sec_to_time", FUNCTION_TYPE_MYSQL_SEC_TO_TIME, true},
+      {"timestamp", FUNCTION_TYPE_MYSQL_TIMESTAMP, true},
   };
   for (const auto& function : functions) {
     SCOPED_TRACE(function.name);
@@ -2726,6 +2849,7 @@ TEST(FunctionMgtTest, registersMySqlTimestampDiffFamily) {
   EXPECT_TRUE(fmIsMySqlTimeFunc(FUNCTION_TYPE_MYSQL_CURDATE));
   EXPECT_TRUE(fmIsMySqlTimeFunc(FUNCTION_TYPE_MYSQL_YEARWEEK));
   EXPECT_TRUE(fmIsMySqlTimeFunc(FUNCTION_TYPE_MYSQL_SEC_TO_TIME));
+  EXPECT_TRUE(fmIsMySqlTimeFunc(FUNCTION_TYPE_MYSQL_TIMESTAMP));
 }
 
 TEST(FunctionMgtTest, validatesMySqlTimestampAddRuntimeContext) {
@@ -2756,6 +2880,8 @@ TEST(FunctionMgtTest, validatesMySqlDateTimeOperationCodes) {
                                      TSDB_DATA_TYPE_TINYINT, TSDB_DATA_TYPE_TINYINT, TSDB_DATA_TYPE_BIGINT};
   static const int8_t timeTypes[] = {TSDB_DATA_TYPE_VARCHAR, TSDB_DATA_TYPE_VARCHAR, TSDB_DATA_TYPE_TINYINT,
                                      TSDB_DATA_TYPE_TINYINT, TSDB_DATA_TYPE_BIGINT};
+  static const int8_t timestampSingleTypes[] = {TSDB_DATA_TYPE_VARCHAR, TSDB_DATA_TYPE_TINYINT,
+                                                TSDB_DATA_TYPE_TINYINT, TSDB_DATA_TYPE_BIGINT};
   const struct {
     const char* name;
     EFunctionType type;
@@ -2766,6 +2892,8 @@ TEST(FunctionMgtTest, validatesMySqlDateTimeOperationCodes) {
       {"timestampdiff", FUNCTION_TYPE_MYSQL_TIMESTAMPDIFF, diffTypes, 6, 4},
       {"addtime", FUNCTION_TYPE_MYSQL_ADDTIME, timeTypes, 5, 3},
       {"subtime", FUNCTION_TYPE_MYSQL_SUBTIME, timeTypes, 5, 3},
+      {"timestamp", FUNCTION_TYPE_MYSQL_TIMESTAMP, timeTypes, 5, 3},
+      {"timestamp", FUNCTION_TYPE_MYSQL_TIMESTAMP, timestampSingleTypes, 4, 2},
   };
   for (const auto& function : functions) {
     SCOPED_TRACE(function.name);

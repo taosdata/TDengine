@@ -4416,6 +4416,13 @@ static int32_t dynAppendLogicCondition(SDynSQL* s, const SLogicConditionNode* pL
     dynSQLAppendChar(s, ')');
     return TSDB_CODE_SUCCESS;
   }
+  // Logical XOR is not available in every remote dialect. Returning
+  // unsupported keeps this predicate local instead of rendering it as OR
+  // through the generic separator below.
+  if (pLogic->condType == LOGIC_COND_TYPE_XOR) {
+    qDebug("FQ-SQL: logical XOR pushdown is not supported, evaluate locally");
+    return TSDB_CODE_EXT_SYNTAX_UNSUPPORTED;
+  }
   const char* sep = (pLogic->condType == LOGIC_COND_TYPE_AND) ? " AND " : " OR ";
   bool first = true;
   // AND with exactly 2 children: check for BETWEEN pattern

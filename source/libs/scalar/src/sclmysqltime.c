@@ -45,12 +45,30 @@ typedef struct {
   int32_t textCapacity;
   char*   ncharBuffer;
   int32_t ncharCapacity;
+  // CONVERT_TZ timezone cache slots: from-zone (index 0) and to-zone (index 1). The cache key is the
+  // raw timezone argument text; a constant column hits the same slot on every row instead of
+  // re-opening /usr/share/zoneinfo for IANA names.
+  char       zoneName[2][64];
+  bool       zoneCached[2];
+  bool       zoneResolved[2];
+  bool       zoneIsFixed[2];
+  int64_t    zoneFixedOffset[2];
+  timezone_t zoneZone[2];
 } SMySqlTimeScratch;
 
 typedef struct {
   bool    parsed;
   int64_t ticks;
 } SMySqlOffsetInstant;
+
+// A resolved timezone argument of CONVERT_TZ. Fixed offsets are consumed arithmetically; IANA names
+// are consumed through the OS zoneinfo handle. `resolved=false` means the caller must emit row NULL.
+typedef struct {
+  bool       resolved;
+  bool       isFixed;
+  int64_t    fixedOffset;  // seconds, east-positive convention matching offsetOfTimezone() return
+  timezone_t zone;         // non-NULL only when isFixed == false
+} SMySqlResolvedZone;
 
 static int32_t mysqlGrowBuffer(char** buffer, int32_t* capacity, int32_t required) {
   if (*capacity >= required) return TSDB_CODE_SUCCESS;
@@ -326,6 +344,83 @@ static int32_t mysqlWriteText(SScalarParam* output, int32_t row, const char* tex
   varDataSetLen(data, length);
   memcpy(varDataVal(data), text, (size_t)length);
   return colDataSetVal(output->columnData, row, data, false);
+}
+
+// Parse a MySQL TIME expression for TIMESTAMP(expr1, expr2). Pure time text only;
+// tMysqlParseCivil clips durations beyond 838:59:59 the same way MySQL does.
+// For NCHAR input, mysqlInputText decodes into scratch->textBuffer and returns a pointer to it;
+// the caller must copy/consume the parsed delta before writing anything into that buffer.
+static bool mysqlTimestampDelta(const SScalarParam* param, int32_t row, int64_t* deltaUs,
+                                SMySqlTimeScratch* scratch, int32_t* code) {
+  const char* text = NULL;
+  int32_t     length = 0;
+  if (!mysqlInputText(param, row, &text, &length, scratch, code)) return false;
+  if (length <= 0) return false;
+  SMySqlCivilTime time = {0};
+  if (tMysqlParseCivil(text, length, true, &time) != MYSQL_TIME_PARSE_OK || time.hasDate) return false;
+  int64_t seconds = (int64_t)time.hour * 3600 + (int64_t)time.minute * 60 + time.second;
+  int64_t micros = seconds * 1000000LL + time.microsecond;
+  *deltaUs = time.negativeTime ? -micros : micros;
+  return true;
+}
+
+// Add microsecond delta to a wall-clock datetime without Unix epoch or timezone conversion.
+// The result must fit the MySQL DATETIME range 1000-01-01 .. 9999-12-31 23:59:59.999999.
+static bool mysqlTimestampResult(const SMySqlCivilTime* expr1, int64_t deltaUs, SMySqlCivilTime* result) {
+  if (!expr1->hasDate || expr1->year < 1000 || expr1->year > 9999 || expr1->month < 1 ||
+      expr1->month > 12 || expr1->day < 1 || expr1->hour < 0 || expr1->hour >= 24 ||
+      expr1->minute < 0 || expr1->minute >= 60 || expr1->second < 0 || expr1->second >= 60 ||
+      expr1->microsecond < 0 || expr1->microsecond >= 1000000) {
+    return false;
+  }
+  int64_t dayNumber = tMysqlDayNumber(expr1->year, expr1->month, expr1->day);
+  if (dayNumber < 0) return false;
+  const int64_t usPerDay = 86400LL * 1000000LL;
+  // MySQL TIME is capped at 838:59:59.999999 (< 35 days); bound deltaUs explicitly so this helper
+  // cannot silently overflow int64_t even if the upstream parser later relaxes that cap.
+  const int64_t maxDeltaUs = 40LL * usPerDay;
+  if (deltaUs > maxDeltaUs || deltaUs < -maxDeltaUs) return false;
+  int64_t       dayUs = ((int64_t)expr1->hour * 3600 + expr1->minute * 60 + expr1->second) * 1000000LL +
+                        expr1->microsecond;
+  int64_t total = dayUs + deltaUs;
+  int64_t carry = total / usPerDay;
+  int64_t rem = total % usPerDay;
+  if (rem < 0) {
+    rem += usPerDay;
+    --carry;
+  }
+  int64_t resultDay = dayNumber + carry;
+  if (resultDay < tMysqlDayNumber(1000, 1, 1) || resultDay > tMysqlDayNumber(9999, 12, 31)) return false;
+  if (!tMysqlFromDayNumber(resultDay, result)) return false;
+  result->hour = (int32_t)(rem / 3600000000LL);
+  rem %= 3600000000LL;
+  result->minute = (int32_t)(rem / 60000000LL);
+  rem %= 60000000LL;
+  result->second = (int32_t)(rem / 1000000LL);
+  result->microsecond = (int32_t)(rem % 1000000LL);
+  result->hasTime = true;
+  return true;
+}
+
+// Format YYYY-MM-DD HH:MM:SS[.ffffff] with trailing fractional zeros trimmed.
+// Uses a local buffer so scratch->textBuffer (which may hold NCHAR expr2 text) is never overwritten.
+static int32_t mysqlWriteTimestamp(SScalarParam* output, int32_t row, const SMySqlCivilTime* civil,
+                                   SMySqlTimeScratch* scratch) {
+  char    buffer[32];
+  int32_t length = snprintf(buffer, sizeof(buffer), "%04d-%02d-%02d %02d:%02d:%02d", civil->year, civil->month,
+                            civil->day, civil->hour, civil->minute, civil->second);
+  // Worst case adds '.' plus 6 fractional digits; reject any truncation or encoding error before indexing buffer.
+  if (length < 0 || length + 8 > (int32_t)sizeof(buffer)) return TSDB_CODE_FUNC_FUNTION_PARA_VALUE;
+  if (civil->microsecond > 0) {
+    char    fraction[8];
+    int32_t digits = 6;
+    snprintf(fraction, sizeof(fraction), "%06d", civil->microsecond);
+    while (digits > 0 && fraction[digits - 1] == '0') --digits;
+    buffer[length++] = '.';
+    memcpy(buffer + length, fraction, (size_t)digits);
+    length += digits;
+  }
+  return mysqlWriteText(output, row, buffer, length, scratch);
 }
 
 static int32_t mysqlWriteFormat(SScalarParam* output, int32_t row, const SMySqlCivilTime* civil, const char* format,
@@ -1813,6 +1908,177 @@ static bool mysqlCivilCompleteDate(const SMySqlCivilTime* civil) {
   return civil->day <= mysqlDaysInMonthValue(civil->year, civil->month);
 }
 
+// ---------------------------------------------------------------------------
+// CONVERT_TZ(dt, from_tz, to_tz) helpers.
+//
+// Pipeline per row: civil under from_tz -> absolute UTC (seconds + micros) -> civil under to_tz.
+// Fixed-offset zones (+08:00, -5) use the arithmetic shortcut; IANA names (America/New_York) reuse
+// the framework's mysqlToTicksExact / mysqlFromTicksExact which already encode DST gap/overlap
+// semantics matching MySQL (spring gap falls back to pre-transition offset; autumn overlap takes
+// the first occurrence).
+// ---------------------------------------------------------------------------
+
+// Resolve a timezone argument text into a reusable SMySqlResolvedZone. Fixed offsets are detected
+// via offsetOfTimezone() (east-positive: +08 -> -28800, i.e. utc = wall + offset). Anything else
+// is treated as an IANA name and opened via tzalloc(). Returns false (caller emits row NULL) when
+// neither path succeeds. The cache slot (0=from, 1=to) is reused when the same name repeats.
+static bool mysqlResolveZone(const char* text, int32_t length, int32_t slot, SMySqlTimeScratch* scratch,
+                             SMySqlResolvedZone* out) {
+  if (length <= 0 || length >= (int32_t)sizeof(scratch->zoneName[slot])) {
+    return false;
+  }
+  if (scratch->zoneCached[slot] && strncmp(scratch->zoneName[slot], text, (size_t)length) == 0 &&
+      scratch->zoneName[slot][length] == '\0') {
+    if (!scratch->zoneResolved[slot]) return false;
+    *out = (SMySqlResolvedZone){.resolved = true,
+                                .isFixed = scratch->zoneIsFixed[slot],
+                                .fixedOffset = scratch->zoneFixedOffset[slot],
+                                .zone = scratch->zoneZone[slot]};
+    return true;
+  }
+  char name[64];
+  if (length >= (int32_t)sizeof(name)) return false;
+  memcpy(name, text, (size_t)length);
+  name[length] = '\0';
+
+  int64_t offset = 0;
+  bool    resolved = false;
+  bool    isFixed = false;
+  if (offsetOfTimezone(name, &offset) == TSDB_CODE_SUCCESS) {
+    resolved = true;
+    isFixed = true;
+  } else {
+    timezone_t zone = tzalloc(name);
+    if (zone != NULL) {
+      resolved = true;
+      isFixed = false;
+      out->zone = zone;
+    }
+  }
+  // Release any IANA zone cached in this slot before overwriting. The cache slot is reused across
+  // rows; switching from one IANA name to another (or from an IANA name to a fixed offset) would
+  // otherwise leak the previously tzalloc'd timezone_t.
+  if (scratch->zoneZone[slot] != NULL) {
+    tzfree(scratch->zoneZone[slot]);
+    scratch->zoneZone[slot] = NULL;
+  }
+  // Update the cache slot unconditionally so a repeated invalid name does not re-open zoneinfo.
+  memcpy(scratch->zoneName[slot], name, (size_t)length + 1);
+  scratch->zoneCached[slot] = true;
+  scratch->zoneResolved[slot] = resolved;
+  scratch->zoneIsFixed[slot] = isFixed;
+  scratch->zoneFixedOffset[slot] = offset;
+  scratch->zoneZone[slot] = isFixed ? NULL : (resolved ? out->zone : NULL);
+  if (!resolved) return false;
+  *out = (SMySqlResolvedZone){
+      .resolved = true, .isFixed = isFixed, .fixedOffset = offset, .zone = isFixed ? NULL : out->zone};
+  return true;
+}
+
+// Wall-clock civil under `zone` -> absolute UTC seconds + microseconds. Fixed-offset zones use the
+// arithmetic shortcut (utcSeconds = wallSeconds + offset, east-positive convention). IANA zones
+// go through mysqlToTicksExact at MICRO precision; DST gap/overlap is decided by the framework.
+static bool mysqlCivilToUtc(const SMySqlCivilTime* civil, const SMySqlResolvedZone* zone, int64_t* utcSeconds,
+                            int32_t* utcMicros) {
+  if (zone->isFixed) {
+    int64_t wallSeconds = 0;
+    if (!mysqlWallSeconds(civil, &wallSeconds)) return false;
+    *utcSeconds = wallSeconds + zone->fixedOffset;
+    *utcMicros = civil->microsecond;
+    return true;
+  }
+  int64_t ticks = 0;
+  if (!mysqlToTicksExact(civil, TSDB_TIME_PRECISION_MICRO, zone->zone, false, 0, &ticks)) {
+    return false;
+  }
+  *utcSeconds = ticks / 1000000LL;
+  int32_t micro = (int32_t)(ticks % 1000000LL);
+  if (micro < 0) {
+    *utcSeconds -= 1;
+    micro += 1000000;
+  }
+  *utcMicros = micro;
+  return true;
+}
+
+// Absolute UTC seconds + microseconds -> wall-clock civil under `zone`. Fixed-offset zones invert
+// the arithmetic shortcut (wallSeconds = utcSeconds - offset). IANA zones go through
+// mysqlFromTicksExact at MICRO precision.
+static bool mysqlUtcToCivil(int64_t utcSeconds, int32_t utcMicros, const SMySqlResolvedZone* zone,
+                            SMySqlCivilTime* out) {
+  if (zone->isFixed) {
+    int64_t wallSeconds = utcSeconds - zone->fixedOffset;
+    int64_t dayBase = tMysqlDayNumber(1970, 1, 1);
+    int64_t totalDays = wallSeconds / 86400LL;
+    int64_t remainder = wallSeconds % 86400LL;
+    if (wallSeconds < 0 && remainder != 0) {
+      --totalDays;
+      remainder += 86400LL;
+    }
+    if (!tMysqlFromDayNumber(dayBase + totalDays, out)) return false;
+    out->hour = (int32_t)(remainder / 3600);
+    out->minute = (int32_t)((remainder % 3600) / 60);
+    out->second = (int32_t)(remainder % 60);
+    out->microsecond = utcMicros;
+    out->hasDate = true;
+    out->hasTime = true;
+    return true;
+  }
+  int64_t ticks = utcSeconds * 1000000LL + utcMicros;
+  return mysqlFromTicksExact(ticks, TSDB_TIME_PRECISION_MICRO, zone->zone, out, NULL);
+}
+
+// CONVERT_TZ row pipeline. Any failure returns valid=false so the caller emits row-level NULL
+// (MySQL semantics: invalid dt, invalid timezone, year out of [1000,9999], overflow -> NULL).
+static int32_t mysqlConvertTzRow(SScalarParam* input, int32_t row, SScalarParam* output, SMySqlTimeScratch* scratch,
+                                 bool* valid) {
+  int32_t code = TSDB_CODE_SUCCESS;
+  *valid = false;
+
+  SMySqlCivilTime civil = {0};
+  if (!mysqlCivil(&input[0], row, false, &civil, scratch, &code, NULL)) {
+    return code == TSDB_CODE_SUCCESS ? TSDB_CODE_SUCCESS : code;
+  }
+  if (!mysqlCivilCompleteDate(&civil) || civil.year < 1000 || civil.year > 9999) {
+    return TSDB_CODE_SUCCESS;
+  }
+
+  char    fromText[64] = {0};
+  char    toText[64] = {0};
+  int32_t fromLen = 0;
+  int32_t toLen = 0;
+  if (!mysqlText(&input[1], row, fromText, (int32_t)sizeof(fromText), &fromLen, scratch, &code)) {
+    return code == TSDB_CODE_SUCCESS ? TSDB_CODE_SUCCESS : code;
+  }
+  if (!mysqlText(&input[2], row, toText, (int32_t)sizeof(toText), &toLen, scratch, &code)) {
+    return code == TSDB_CODE_SUCCESS ? TSDB_CODE_SUCCESS : code;
+  }
+
+  SMySqlResolvedZone fromZone = {0};
+  SMySqlResolvedZone toZone = {0};
+  if (!mysqlResolveZone(fromText, fromLen, 0, scratch, &fromZone)) return TSDB_CODE_SUCCESS;
+  if (!mysqlResolveZone(toText, toLen, 1, scratch, &toZone)) return TSDB_CODE_SUCCESS;
+
+  int64_t utcSeconds = 0;
+  int32_t utcMicros = 0;
+  if (!mysqlCivilToUtc(&civil, &fromZone, &utcSeconds, &utcMicros)) return TSDB_CODE_SUCCESS;
+
+  SMySqlCivilTime outCivil = {0};
+  if (!mysqlUtcToCivil(utcSeconds, utcMicros, &toZone, &outCivil)) return TSDB_CODE_SUCCESS;
+  if (!mysqlCivilCompleteDate(&outCivil) || outCivil.year < 1000 || outCivil.year > 9999) {
+    return TSDB_CODE_SUCCESS;
+  }
+
+  char    buffer[32] = {0};
+  int32_t length = snprintf(buffer, sizeof(buffer), "%04d-%02d-%02d %02d:%02d:%02d", outCivil.year, outCivil.month,
+                            outCivil.day, outCivil.hour, outCivil.minute, outCivil.second);
+  if (outCivil.microsecond > 0) {
+    length += snprintf(buffer + length, sizeof(buffer) - (size_t)length, ".%06d", outCivil.microsecond);
+  }
+  *valid = true;
+  return mysqlWriteText(output, row, buffer, length, scratch);
+}
+
 static bool mysqlCivilAddMonths(SMySqlCivilTime* civil, int64_t deltaMonths) {
   int64_t base = (int64_t)civil->year * 12 + (civil->month - 1);
   int64_t total = 0;
@@ -2179,6 +2445,12 @@ static int32_t mysqlTimeFunctionImpl(SScalarParam* input, int32_t inputNum, SSca
         }
         break;
       }
+      case FUNCTION_TYPE_MYSQL_CONVERT_TZ:
+        // MySQL CONVERT_TZ: dt civil under from_tz -> UTC -> civil under to_tz. Any invalid input
+        // (NULL argument, illegal dt, illegal timezone, year out of [1000,9999], overflow) yields
+        // row-level NULL; only genuine resource errors propagate via `code`.
+        code = mysqlConvertTzRow(input, row, output, scratch, &valid);
+        break;
       case FUNCTION_TYPE_MYSQL_EXTRACT: {
         // Same lazy cache as TIMESTAMPDIFF: a constant unit is parsed once. An unknown unit stays INVALID, which
         // mysqlUnitValue turns into NULL, as before.
@@ -2376,6 +2648,20 @@ static int32_t mysqlTimeFunctionImpl(SScalarParam* input, int32_t inputNum, SSca
         }
         break;
       }
+      case FUNCTION_TYPE_MYSQL_TIMESTAMP: {
+        // Reject time-only expr1; TIMESTAMP columns, DATE/DATETIME text and offsets go through mysqlCivil.
+        valid = mysqlCivil(&input[0], row, false, &civil, scratch, &code, NULL);
+        if (!valid) break;
+        int64_t deltaUs = 0;
+        if (argumentCount == 2) {
+          valid = mysqlTimestampDelta(&input[1], row, &deltaUs, scratch, &code);
+          if (!valid) break;
+        }
+        SMySqlCivilTime result = {0};
+        valid = mysqlTimestampResult(&civil, deltaUs, &result);
+        if (valid) code = mysqlWriteTimestamp(output, row, &result, scratch);
+        break;
+      }
       default:
       mysql_date_path:
         valid = mysqlCivil(&input[0], row,
@@ -2417,6 +2703,16 @@ static int32_t mysqlTimeFunctionImpl(SScalarParam* input, int32_t inputNum, SSca
             valid = dayNumber >= 0;
             value = dayNumber - tMysqlDayNumber(civil.year, 1, 1) + 1;
             break;
+          case FUNCTION_TYPE_MYSQL_LAST_DAY: {
+            // Return the last calendar day of the input month as 'YYYY-MM-DD'. mysqlDaysInMonth already
+            // encodes the leap-year rule (year 0 is non-leap). Invalid dates (day > daysInMonth) are
+            // rejected by mysqlCivil above and surface as a row NULL via the !valid path at loop end.
+            char    result[16];
+            int32_t len = snprintf(result, sizeof(result), "%04d-%02d-%02d", civil.year, civil.month,
+                                   mysqlDaysInMonth(civil.year, civil.month));
+            code = mysqlWriteText(output, row, result, len, scratch);
+            break;
+          }
           case FUNCTION_TYPE_MYSQL_HOUR:
             value = civil.hour;
             break;
@@ -2492,7 +2788,8 @@ static int32_t mysqlTimeFunctionImpl(SScalarParam* input, int32_t inputNum, SSca
         }
         if (!valid || code != TSDB_CODE_SUCCESS) break;
         if (op != FUNCTION_TYPE_MYSQL_DATE_FORMAT && op != FUNCTION_TYPE_MYSQL_DAYNAME &&
-            op != FUNCTION_TYPE_MYSQL_MONTHNAME && op != FUNCTION_TYPE_MYSQL_UNIX_TIMESTAMP) {
+            op != FUNCTION_TYPE_MYSQL_MONTHNAME && op != FUNCTION_TYPE_MYSQL_LAST_DAY &&
+            op != FUNCTION_TYPE_MYSQL_UNIX_TIMESTAMP) {
           code = colDataSetVal(output->columnData, row, (char*)&value, false);
         }
         break;
@@ -2510,6 +2807,16 @@ int32_t mysqlTimeFunction(SScalarParam* input, int32_t inputNum, SScalarParam* o
   taosMemoryFree(scratch.formatBuffer);
   taosMemoryFree(scratch.textBuffer);
   taosMemoryFree(scratch.ncharBuffer);
+  // The scratch is stack-allocated; release any IANA timezone_t cached by CONVERT_TZ so the
+  // tzalloc'd memory does not leak across function invocations.
+  if (scratch.zoneZone[0] != NULL) {
+    tzfree(scratch.zoneZone[0]);
+    scratch.zoneZone[0] = NULL;
+  }
+  if (scratch.zoneZone[1] != NULL) {
+    tzfree(scratch.zoneZone[1]);
+    scratch.zoneZone[1] = NULL;
+  }
   return code;
 }
 

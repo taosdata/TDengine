@@ -92,9 +92,33 @@ static void destroyParserStreamTimeInfo(SStreamCreateTimeInfo* pInfo) {
   taosMemoryFree(pInfo);
 }
 
+// Pre-scan the token stream for XOR. MySQL-style truthy boolean operands are
+// only enabled for statements containing XOR; every other statement must follow
+// the original strict predicate grammar so legacy syntax errors stay intact.
+// pSql is NUL-terminated at pSql[sqlLen], as guaranteed by the parse() caller.
+static bool sqlContainsXorToken(const char* pSql, size_t sqlLen) {
+  size_t i = 0;
+  while (i < sqlLen && '\0' != pSql[i]) {
+    SToken   t0 = {0};
+    uint32_t n = tGetToken((char*)&pSql[i], &t0.type, NULL);
+    // Match the main parse loop: stop at the statement boundary so a later
+    // statement containing XOR does not relax the grammar for this one.
+    if (TK_NK_SEMI == t0.type) break;
+    if (TK_XOR == t0.type) return true;
+    // tGetToken returns 0 on an illegal token; advance one byte instead of
+    // stalling on the same position.
+    i += (0 == n) ? 1 : n;
+  }
+  return false;
+}
+
 int32_t parse(SParseContext* pParseCxt, SQuery** pQuery) {
   SAstCreateContext cxt;
   initAstCreateContext(pParseCxt, &cxt);
+  cxt.hasXor = sqlContainsXorToken(cxt.pQueryCxt->pSql, pParseCxt->sqlLen);
+  if (cxt.hasXor) {
+    parserDebug("XOR-aware boolean grammar enabled");
+  }
   void* pParser = ParseAlloc((FMalloc)taosMemMalloc);
   if (!pParser) return terrno;
   int32_t i = 0;

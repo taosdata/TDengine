@@ -382,8 +382,10 @@ int32_t filterGetCompFuncIdx(int32_t type, int32_t optr, int8_t *comparFn, bool 
     }
 
     case TSDB_DATA_TYPE_GEOMETRY: {
-      if (optr == OP_TYPE_EQUAL || optr == OP_TYPE_NOT_EQUAL || optr == OP_TYPE_IS_NULL ||
-          optr == OP_TYPE_IS_NOT_NULL) {
+      // NULL-safe equal uses the same geometry equality function as "=";
+      // NULL operands are resolved by the scalar evaluator before this point.
+      if (optr == OP_TYPE_EQUAL || optr == OP_TYPE_NOT_EQUAL || optr == OP_TYPE_NULL_SAFE_EQUAL ||
+          optr == OP_TYPE_IS_NULL || optr == OP_TYPE_IS_NOT_NULL) {
         *comparFn = 30;
       } else if (optr == OP_TYPE_IN) {
         *comparFn = 8;
@@ -2481,6 +2483,13 @@ bool filterDoCompare(__compar_fn_t func, uint8_t optr, void *left, void *right) 
   int32_t ret = func(left, right);
 
   switch (optr) {
+    // NULL-safe equal shares the value comparison with "=". Contract: callers
+    // must handle NULL operands before calling this function; this function
+    // compares values only and never produces a NULL result. The scalar
+    // evaluator (sclvector.c) enforces that contract for <=>.
+    case OP_TYPE_NULL_SAFE_EQUAL: {
+      return ret == 0;
+    }
     case OP_TYPE_EQUAL: {
       return ret == 0;
     }
@@ -5375,7 +5384,9 @@ EDealRes fltReviseRewriter(SNode **pNode, void *pContext) {
 
       cell = cell->pNext;
     }
-    if (node->condType == LOGIC_COND_TYPE_NOT) {
+    // NOT and XOR cannot be expressed by the range-only filter groups:
+    // NOT needs scalar inversion and XOR needs three-valued NULL handling.
+    if (node->condType == LOGIC_COND_TYPE_NOT || node->condType == LOGIC_COND_TYPE_XOR) {
       stat->scalarMode = true;
     }
 
@@ -5457,7 +5468,12 @@ EDealRes fltReviseRewriter(SNode **pNode, void *pContext) {
       return DEAL_RES_CONTINUE;
     }
 
-    if (node->opType == OP_TYPE_NOT_LIKE || node->opType > OP_TYPE_IS_NOT_NULL || node->opType == OP_TYPE_NOT_EQUAL) {
+    // NULL-safe equal has its own NULL semantics and must stay in scalar mode.
+    // OP_TYPE_IS_NOT_NULL is the upper bound of operators with a columnar fast
+    // path; anything after it requires scalar evaluation.
+    const EOperatorType scalarModeBoundary = OP_TYPE_IS_NOT_NULL;
+    if (node->opType == OP_TYPE_NOT_LIKE || node->opType > scalarModeBoundary || node->opType == OP_TYPE_NOT_EQUAL ||
+        node->opType == OP_TYPE_NULL_SAFE_EQUAL) {
       stat->scalarMode = true;
       return DEAL_RES_CONTINUE;
     }
@@ -6442,6 +6458,18 @@ int32_t fltOptimizeNodes(SFilterInfo *pInfo, SNode **pNode) {
   fltSclFreeRangeExpr(pInfo->sclCtx.orRangeExpr);
   pInfo->sclCtx.orRangeExpr = NULL;
   pInfo->sclCtx.hasOrCondition = fltSclHasOrCondition(*pNode, 0);
+  // XOR is not expressible as a range-only CNF/DNF expression. The scalar
+  // evaluator already applies three-valued NULL semantics; skipping range
+  // optimization avoids leaking NULL rows through an incorrect prefilter.
+  // This guard relies on XOR appearing at the top level: the operator
+  // collectors below only recurse into AND, so a nested XOR is never collected.
+  if (QUERY_NODE_LOGIC_CONDITION == nodeType(*pNode) &&
+      LOGIC_COND_TYPE_XOR == ((SLogicConditionNode *)*pNode)->condType) {
+    fltDebug("skip scalar range optimization for XOR condition");
+    colRangeList = pInfo->sclCtx.fltSclRange;
+    pInfo->sclCtx.fltSclRange = NULL;
+    goto _return;
+  }
   if (pInfo->sclCtx.hasOrCondition) {
     int32_t budget = FLT_SCL_RANGE_EXPR_BUDGET;
     FLT_ERR_JRET(fltSclBuildRangeExpr(*pNode, &budget, NULL, false, &pInfo->sclCtx.orRangeExpr));

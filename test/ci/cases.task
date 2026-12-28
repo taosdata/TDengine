@@ -832,11 +832,13 @@
 ,,y,.,./ci/pytest.sh pytest cases/10-Operators/05-Comparison/test_like.py
 ,,y,.,./ci/pytest.sh pytest cases/10-Operators/05-Comparison/test_match.py
 ,,y,.,./ci/pytest.sh pytest cases/10-Operators/05-Comparison/test_null.py
+,,y,.,./ci/pytest.sh pytest cases/10-Operators/05-Comparison/test_null_safe_equal.py
 ## 06-Logical
 ,,y,.,./ci/pytest.sh pytest cases/10-Operators/06-Logical/test_and_or.py
 ,,y,.,./ci/pytest.sh pytest cases/10-Operators/06-Logical/test_and_or_coltag.py
 ,,y,.,./ci/pytest.sh pytest cases/10-Operators/06-Logical/test_logical_bugs.py
 ,,y,.,./ci/pytest.sh pytest cases/10-Operators/06-Logical/test_if_smoking.py
+,,y,.,./ci/pytest.sh pytest cases/10-Operators/06-Logical/test_xor.py
 ,,y,.,./ci/pytest.sh pytest cases/10-Operators/06-Logical/test_not_operator.py
 ,,y,.,./ci/pytest.sh pytest cases/10-Operators/06-Logical/test_unary_not.py
 # 11-Functions
@@ -852,6 +854,7 @@
 ,,y,.,./ci/pytest.sh pytest cases/11-Functions/01-Scalar/test_mysql_datetime_functions_part3.py
 ,,y,.,./ci/pytest.sh pytest cases/11-Functions/01-Scalar/test_fun_sca_time.py
 ,,y,.,./ci/pytest.sh pytest cases/11-Functions/01-Scalar/test_mysql_datetime_functions_part4.py
+,,y,.,./ci/pytest.sh pytest cases/11-Functions/01-Scalar/test_mysql_convert_tz_functions.py
 ,,y,.,./ci/pytest.sh pytest cases/11-Functions/01-Scalar/test_scalar_crypto.py
 ,,y,.,./ci/pytest.sh pytest cases/11-Functions/01-Scalar/test_tz_config_display.py
 ,,y,.,./ci/pytest.sh pytest cases/11-Functions/01-Scalar/test_timezone_dst_refresh.py
@@ -888,6 +891,7 @@
 ,,y,.,./ci/pytest.sh pytest cases/11-Functions/01-Scalar/test_fun_sca_mysql_string.py
 ,,y,.,./ci/pytest.sh pytest cases/11-Functions/01-Scalar/test_fun_sca_mysql_regexp.py
 ,,y,.,./ci/pytest.sh pytest cases/11-Functions/01-Scalar/test_fun_sca_conv.py
+,,y,.,./ci/pytest.sh pytest cases/11-Functions/01-Scalar/test_fun_sca_factorial.py
 ## 02-Aggregate
 ,,y,.,./ci/pytest.sh pytest cases/11-Functions/02-Aggregate/test_agg_all.py
 ,,y,.,./ci/pytest.sh pytest cases/11-Functions/02-Aggregate/test_agg_bugs.py
@@ -1874,4 +1878,3 @@
 ,,y,.,./ci/pytest.sh pytest cases/81-Tools/07-WorkloadReplay/test_workload_replay.py::TestWorkloadReplayCli
 100,,n,.,./ci/pytest.sh pytest cases/81-Tools/07-WorkloadReplay/test_workload_replay.py::TestWorkloadReplay
 100,,n,.,CASE_TIMEOUT=3600 env WLR_REPLAY_SCENARIO=idmp-e2e env WLR_REPLAY_TIMEOUT_SEC=3300 ./ci/pytest.sh pytest cases/81-Tools/07-WorkloadReplay/test_workload_replay.py::TestWorkloadReplay
-

@@ -144,6 +144,19 @@ class TestMysqlDatetimeFunctions:
             ("microsecond('838:59:59.123456')", 0),
             ("extract(HOUR_SECOND from '-839:00:00')", -8385959),
             ("yearweek('2000-01-01')", 199952),
+            # LAST_DAY(date): last calendar day of the month, returned as 'YYYY-MM-DD' text.
+            ("last_day('2003-01-02')", "2003-01-31"),
+            ("last_day('2003-02-03')", "2003-02-28"),
+            ("last_day('2004-02-11')", "2004-02-29"),
+            ("last_day('2004-01-01')", "2004-01-31"),
+            ("last_day('2023-04-01')", "2023-04-30"),
+            ("last_day('2023-06-15')", "2023-06-30"),
+            ("last_day('2023-12-20')", "2023-12-31"),
+            # Input carrying a time portion must still yield the month's last calendar day.
+            ("last_day('2024-02-10 23:59:59')", "2024-02-29"),
+            # Leap-year edge: year 1900 is NOT a leap year, year 2000 IS a leap year.
+            ("last_day('1900-02-10')", "1900-02-28"),
+            ("last_day('2000-02-10')", "2000-02-29"),
         )
         for sql, expected in samples:
             tdSql.query(f"select {sql}")
@@ -735,6 +748,11 @@ class TestMysqlDatetimeFunctions:
             "str_to_date('2060-11-31', '%Y-%m-%d')",
             "str_to_date('2024-02-30', '%Y-%m-%d')",
             "str_to_date('2024-01-01 24:00:00', '%Y-%m-%d %H:%i:%s')",
+            # LAST_DAY on NULL or an impossible calendar date returns NULL for the row.
+            "last_day(NULL)",
+            "last_day('2023-02-30')",
+            "last_day('2003-04-31')",
+            "last_day('2024-13-01')",
         )
         for expression in invalid_results:
             tdSql.query(f"select {expression}")
@@ -975,6 +993,65 @@ class TestMysqlDatetimeFunctions:
                 tdSql.execute("SET TIMEZONE 'UTC'")
         print("prepared query timezone refresh ...... [ passed ]")
 
+    def do_timestamp_function(self):
+        # Single argument: date and datetime text, TIMESTAMP/NCHAR columns, NULL.
+        tdSql.query("select timestamp('2003-12-31'), timestamp('2003-12-31 12:00:00.123456'), timestamp(null)")
+        tdSql.checkData(0, 0, "2003-12-31 00:00:00")
+        tdSql.checkData(0, 1, "2003-12-31 12:00:00.123456")
+        tdSql.checkData(0, 2, None)
+        tdSql.query("select timestamp(ts), timestamp(s) from t order by ts")
+        tdSql.checkRows(3)
+        tdSql.checkData(0, 0, "2024-02-28 23:59:59.123456")
+        tdSql.checkData(0, 1, "2024-02-28 00:00:00")
+        tdSql.query("select timestamp(cast(s as nchar(40))) from t order by ts")
+        tdSql.checkData(0, 0, "2024-02-28 00:00:00")
+
+        # Two arguments: carry/borrow across day, month, leap day, negative and day-prefixed TIME.
+        tdSql.query(
+            "select timestamp('2003-12-31 12:00:00', '12:00:00'), "
+            "timestamp('2003-12-31 12:00:00.123456', '12:00:00.000001'), "
+            "timestamp('2004-01-01 00:00:00', '-00:00:01'), "
+            "timestamp('2024-02-28 23:59:59.999999', '00:00:01'), "
+            "timestamp('2003-12-31 12:00:00', '1 12:00:00'), "
+            "timestamp('2003-12-31', null)"
+        )
+        tdSql.checkData(0, 0, "2004-01-01 00:00:00")
+        tdSql.checkData(0, 1, "2004-01-01 00:00:00.123457")
+        tdSql.checkData(0, 2, "2003-12-31 23:59:59")
+        tdSql.checkData(0, 3, "2024-02-29 00:00:00.999999")
+        tdSql.checkData(0, 4, "2004-01-02 00:00:00")
+        tdSql.checkData(0, 5, None)
+
+        # Column expression and WHERE usage.
+        tdSql.query(
+            "select timestamp(s, '12:34:56.12') from t "
+            "where timestamp(s, '12:00:00') >= '2024-02-28 12:00:00' order by ts"
+        )
+        tdSql.checkRows(3)
+        tdSql.checkData(0, 0, "2024-02-28 12:34:56.12")
+
+        # Invalid or out-of-range temporal values return NULL for that row.
+        for expression in (
+            "timestamp('9999-12-31 23:59:59', '00:00:01')",
+            "timestamp('0999-01-01')",
+            "timestamp('2024-02-30')",
+            "timestamp('12:00:00')",
+            "timestamp('2003-12-31', '12:99:00')",
+            "timestamp('2003-12-31', '2004-01-01')",
+        ):
+            tdSql.query(f"select {expression}")
+            tdSql.checkData(0, 0, None)
+
+        # Invalid type or argument count raises an SQL error.
+        for sql in (
+            "select timestamp()",
+            "select timestamp(123)",
+            "select timestamp('2003-12-31', 123)",
+            "select timestamp('2003-12-31', '12:00:00', 1)",
+        ):
+            tdSql.error(sql)
+        print("timestamp(expr[,expr2]) .............. [ passed ]")
+
     def cleanup(self):
         tdSql.execute("drop database if exists mysql_datetime_functions")
         print("mysql datetime cleanup ................ [ passed ]")
@@ -1043,6 +1120,7 @@ class TestMysqlDatetimeFunctions:
             self.do_invalid_dates()
             self.do_timestamp_boundaries()
             self.do_invalid_arguments()
+            self.do_timestamp_function()
             self.do_prepared_query()
             self.do_prepared_timezone()
             self.do_stream()

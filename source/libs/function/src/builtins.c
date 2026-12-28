@@ -4059,6 +4059,7 @@ static int32_t translateMySqlTime(SFunctionNode* pFunc, char* pErrBuf, int32_t l
     case FUNCTION_TYPE_MYSQL_CURDATE:
     case FUNCTION_TYPE_MYSQL_CURRENT_DATE:
     case FUNCTION_TYPE_MYSQL_FROM_DAYS:
+    case FUNCTION_TYPE_MYSQL_LAST_DAY:
       textBytes = sizeof("YYYY-MM-DD") - 1;
       break;
     case FUNCTION_TYPE_MYSQL_CURTIME:
@@ -4085,7 +4086,12 @@ static int32_t translateMySqlTime(SFunctionNode* pFunc, char* pErrBuf, int32_t l
       textBytes = sizeof("September") - 1;  // Wednesday has the same maximum length.
       break;
     case FUNCTION_TYPE_MYSQL_STR_TO_DATE:
+    case FUNCTION_TYPE_MYSQL_TIMESTAMP:
       textBytes = sizeof("YYYY-MM-DD HH:MM:SS.ffffff") - 1;
+      break;
+    case FUNCTION_TYPE_MYSQL_CONVERT_TZ:
+      // 'YYYY-MM-DD HH:MM:SS.ffffff' is 26 bytes; 32 covers it with margin.
+      textBytes = 32;
       break;
     case FUNCTION_TYPE_MYSQL_TIMESTAMPADD:
     case FUNCTION_TYPE_MYSQL_ADDTIME:
@@ -11885,6 +11891,10 @@ const SBuiltinFuncDefinition funcMgtBuiltins[] = {
   // SEC_TO_TIME: seconds may be numeric (integer/float/DECIMAL) or a VARCHAR/NCHAR numeric prefix, or NULL,
   // which is exactly the existing numeric-or-text interval expression type set.
   MYSQL_TIME_BUILTIN("sec_to_time", FUNCTION_TYPE_MYSQL_SEC_TO_TIME, 1, 1, MYSQL_TIME_INTERVAL_EXPR_TYPES, 0),
+  // CONVERT_TZ(dt, from_tz, to_tz): dt is a date-time text or TIMESTAMP column; from_tz/to_tz are fixed offsets
+  // ('+08:00') or IANA timezone names. Any invalid input yields row-level NULL (MySQL semantics).
+  MYSQL_TIME_BUILTIN3("convert_tz", FUNCTION_TYPE_MYSQL_CONVERT_TZ, 3, 3, MYSQL_TIME_DATE_TYPES,
+                      MYSQL_TIME_STRING_TYPES, MYSQL_TIME_STRING_TYPES),
   // MySQL regular expression functions: appended last so existing function IDs stay unchanged.
   {
     .name = "regexp_like",
@@ -12089,6 +12099,33 @@ const SBuiltinFuncDefinition funcMgtBuiltins[] = {
   // Append-only: persisted plans store the registry index as funcId.
   MYSQL_TIME_BUILTIN("time_to_sec", FUNCTION_TYPE_MYSQL_TIME_TO_SEC, 1, 1,
                      MYSQL_TIME_DATE_TYPES, 0),
+  // Append-only: LAST_DAY(date) returns the last calendar day of the input month as 'YYYY-MM-DD'.
+  MYSQL_TIME_BUILTIN("last_day", FUNCTION_TYPE_MYSQL_LAST_DAY, 1, 1,
+                     MYSQL_TIME_DATE_TYPES, 0),
+  MYSQL_TIME_BUILTIN("timestamp", FUNCTION_TYPE_MYSQL_TIMESTAMP, 1, 2,
+                     MYSQL_TIME_DATE_TYPES, MYSQL_TIME_STRING_TYPES),
+  {
+    .name = "factorial",
+    .type = FUNCTION_TYPE_FACTORIAL,
+    .classification = FUNC_MGT_SCALAR_FUNC,
+    .fqPushCap = FQ_CAP_NONE,
+    .parameters = {.minParamNum = 1,
+                   .maxParamNum = 1,
+                   .paramInfoPattern = 1,
+                   .inputParaInfo[0][0] = {.isLastParam = true,
+                                           .startParam = 1,
+                                           .endParam = 1,
+                                           .validDataType = FUNC_PARAM_SUPPORT_NUMERIC_TYPE | FUNC_PARAM_SUPPORT_DECIMAL_TYPE | FUNC_PARAM_SUPPORT_NULL_TYPE,
+                                           .validNodeType = FUNC_PARAM_SUPPORT_EXPR_NODE,
+                                           .paramAttribute = FUNC_PARAM_NO_SPECIFIC_ATTRIBUTE,
+                                           .valueRangeFlag = FUNC_PARAM_NO_SPECIFIC_VALUE,},
+                   .outputParaInfo = {.validDataType = FUNC_PARAM_SUPPORT_BIGINT_TYPE}},
+    .translateFunc = translateOutBigInt,
+    .getEnvFunc   = NULL,
+    .initFunc     = NULL,
+    .sprocessFunc = factorialFunction,
+    .finalizeFunc = NULL,
+  },
 };
 
 // clang-format on

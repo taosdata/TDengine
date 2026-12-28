@@ -2244,10 +2244,12 @@ int32_t sclExecLogic(SLogicConditionNode *node, SScalarCtx *ctx, SScalarParam *o
   int32_t numOfQualified = 0;
 
   bool value = false;
+  bool xorValue = false;
   bool complete = true;
   for (int32_t i = 0; i < rowNum; ++i) {
     complete = true;
     bool hasNull = false;
+    xorValue = false;
     value = LOGIC_COND_TYPE_AND == node->condType;
     //sclInfo("logic row:%d start", i);
     for (int32_t m = 0; m < paramNum; ++m) {
@@ -2278,7 +2280,13 @@ int32_t sclExecLogic(SLogicConditionNode *node, SScalarCtx *ctx, SScalarParam *o
 
       //sclInfo("logic row:%d param:%d value:%d", i, m, value);
 
-      if (LOGIC_COND_TYPE_AND == node->condType && (false == value)) {
+      if (LOGIC_COND_TYPE_XOR == node->condType) {
+        // Logical XOR is parity-based and has no short circuit: every
+        // non-NULL operand is folded into xorValue. A NULL operand is
+        // remembered in hasNull and forces a NULL result below.
+        bool rowValue = value;
+        xorValue = xorValue ^ rowValue;
+      } else if (LOGIC_COND_TYPE_AND == node->condType && (false == value)) {
         complete = true;
         //sclInfo("logic row:%d param:%d value:%d AND complete", i, m, value);
         break;
@@ -2294,9 +2302,16 @@ int32_t sclExecLogic(SLogicConditionNode *node, SScalarCtx *ctx, SScalarParam *o
 
     if (complete) {
       //sclInfo("logic row:%d complete value:%d", i, value);
-      bool isNull = hasNull &&
-                    !((LOGIC_COND_TYPE_AND == node->condType && !value) ||
-                      (LOGIC_COND_TYPE_OR == node->condType && value));
+      // XOR returns NULL whenever any operand is NULL. AND/OR keep their
+      // existing three-valued logic with short-circuit exceptions.
+      bool isNull = hasNull;
+      if (LOGIC_COND_TYPE_XOR == node->condType) {
+        value = xorValue;
+      } else {
+        isNull = hasNull &&
+                 !((LOGIC_COND_TYPE_AND == node->condType && !value) ||
+                   (LOGIC_COND_TYPE_OR == node->condType && value));
+      }
       SCL_ERR_JRET(colDataSetVal(output->columnData, i, isNull ? NULL : (char *)&value, isNull));
       if (value && !isNull) {
         numOfQualified++;
@@ -3059,8 +3074,11 @@ EDealRes sclRewriteNonConstOperator(SNode **pNode, SScalarCtx *ctx) {
 
   if (node->pLeft && (QUERY_NODE_VALUE == nodeType(node->pLeft))) {
     SValueNode *valueNode = (SValueNode *)node->pLeft;
+    // NULL-safe equal must keep its NULL operands: the evaluator turns them
+    // into 1/0 instead of a typed NULL.
     if (SCL_IS_NULL_VALUE_NODE(valueNode) && 0 == valueNode->placeholderNo &&
         (node->opType != OP_TYPE_IS_NULL && node->opType != OP_TYPE_IS_NOT_NULL) &&
+        node->opType != OP_TYPE_NULL_SAFE_EQUAL &&
         (!sclContainsAggFuncNode(node->pRight)) && !SCL_IS_REMOTE_NODE(node->pRight)) {
       return sclRewriteNullInOptr(pNode, ctx, node->opType);
     }
@@ -3074,6 +3092,7 @@ EDealRes sclRewriteNonConstOperator(SNode **pNode, SScalarCtx *ctx) {
     SValueNode *valueNode = (SValueNode *)node->pRight;
     if (SCL_IS_NULL_VALUE_NODE(valueNode) && 0 == valueNode->placeholderNo &&
         (node->opType != OP_TYPE_IS_NULL && node->opType != OP_TYPE_IS_NOT_NULL) &&
+        node->opType != OP_TYPE_NULL_SAFE_EQUAL &&
         (!sclContainsAggFuncNode(node->pLeft)) && !SCL_IS_REMOTE_NODE(node->pLeft)) {
       return sclRewriteNullInOptr(pNode, ctx, node->opType);
     }
@@ -3240,6 +3259,21 @@ EDealRes sclRewriteFunction(SNode **pNode, SScalarCtx *ctx) {
 
 EDealRes sclRewriteLogic(SNode **pNode, SScalarCtx *ctx) {
   SLogicConditionNode *node = (SLogicConditionNode *)*pNode;
+
+  // XOR has no short circuit: if constant folding erases a constant operand
+  // while another operand is not yet ready, the erased constant is lost from
+  // the AST. Only fold XOR when all operands are constants; AND/OR keep their
+  // existing constant-operand folding (constantTest.column_and_value1..4).
+  if (LOGIC_COND_TYPE_XOR == node->condType && NULL != node->pParameterList) {
+    SNode *pParam = NULL;
+    FOREACH(pParam, node->pParameterList) {
+      if (NULL == pParam || !SCL_IS_CONST_NODE(pParam)) {
+        sclDebug("skip XOR constant folding with non-const operand, operandType:%d",
+                 NULL == pParam ? -1 : (int32_t)nodeType(pParam));
+        return DEAL_RES_CONTINUE;
+      }
+    }
+  }
 
   // NOT(EXISTS/NOT_EXISTS(RAW_SQL_FRAG))  -  cannot be evaluated by scalar engine;
   // it is a remote-side predicate left in the tree for nodesRemotePlanToSQL.
@@ -4944,6 +4978,7 @@ int32_t scalarGetOperatorResultType(SOperatorNode *pOp) {
     case OP_TYPE_GREATER_EQUAL:
     case OP_TYPE_LOWER_THAN:
     case OP_TYPE_LOWER_EQUAL:
+    case OP_TYPE_NULL_SAFE_EQUAL:
     case OP_TYPE_EQUAL:
     case OP_TYPE_NOT_EQUAL:
     case OP_TYPE_IS_NULL:

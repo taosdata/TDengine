@@ -6032,6 +6032,16 @@ static int32_t rewriteExprSubQuery(STranslateContext* pCxt, SOperatorNode* pOp) 
       pCxt->errCode = doRewriteExprSubQuery(pCxt, pOp, &pOp->pRight);
       break;
     }
+    case OP_TYPE_NULL_SAFE_EQUAL: {
+      // NULL-safe equal has its own NULL semantics: "NULL <=> NULL" is true,
+      // whereas the column-subquery rewrite for "=" (ANY/ALL -> IN/MIN/MAX)
+      // relies on three-valued logic. Reject it with a clear syntax error
+      // instead of falling through to the internal-error default branch.
+      // BLOB/MEDIUMBLOB operands are rejected by the same rule as "=".
+      parserError("NULL-safe equal is not supported with column subqueries");
+      pCxt->errCode = TSDB_CODE_PAR_SYNTAX_ERROR;
+      break;
+    }
     case OP_TYPE_EXISTS:
     case OP_TYPE_NOT_EXISTS: {
       if (!isSubQueryNode(pOp->pLeft)) {
@@ -6717,9 +6727,9 @@ static bool isNumericLiteralContextOp(EOperatorType op) {
 }
 
 static bool isNumericComparisonOp(EOperatorType op) {
-  return op == OP_TYPE_EQUAL || op == OP_TYPE_NOT_EQUAL || op == OP_TYPE_GREATER_THAN ||
-         op == OP_TYPE_GREATER_EQUAL || op == OP_TYPE_LOWER_THAN || op == OP_TYPE_LOWER_EQUAL ||
-         op == OP_TYPE_IN || op == OP_TYPE_NOT_IN;
+  return op == OP_TYPE_EQUAL || op == OP_TYPE_NOT_EQUAL || op == OP_TYPE_NULL_SAFE_EQUAL ||
+         op == OP_TYPE_GREATER_THAN || op == OP_TYPE_GREATER_EQUAL || op == OP_TYPE_LOWER_THAN ||
+         op == OP_TYPE_LOWER_EQUAL || op == OP_TYPE_IN || op == OP_TYPE_NOT_IN;
 }
 
 static bool isNumericExpr(const SNode* pNode) {
@@ -6819,6 +6829,8 @@ static int32_t resolveOperatorBinaryLiterals(STranslateContext* pCxt, SOperatorN
 
 static EDealRes translateOperator(STranslateContext* pCxt, SOperatorNode* pOp) {
   int32_t code = TSDB_CODE_SUCCESS;
+  // NULL-safe equal follows the same type deduction as "="; only its NULL
+  // result semantics differ, and those are handled during scalar evaluation.
   if (isMultiResFunc(pOp->pLeft)) {
     generateDealNodeErrMsg(pCxt, TSDB_CODE_PAR_NOT_SUPPORT_MULTI_RESULT, ((SExprNode*)(pOp->pLeft))->userAlias);
     return DEAL_RES_ERROR;
@@ -36707,6 +36719,9 @@ static EDealRes translateExtPreFilterValue(SNode* pNode, void* pContext) {
  * stream that can never process data.  Validate the same rules at CREATE time and
  * normalize the string time literal the provider's timestamp branch rejects. */
 static bool influxV18PfOpSupported(EOperatorType op) {
+  // OP_TYPE_NULL_SAFE_EQUAL is intentionally excluded: InfluxQL has no NULL-safe
+  // equal operator and its NULL semantics differ, so such conditions are not
+  // pushed down as pre-filters.
   switch (op) {
     case OP_TYPE_EQUAL:
     case OP_TYPE_NOT_EQUAL:
