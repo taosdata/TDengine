@@ -1344,6 +1344,54 @@ taos> SELECT TRUNCATE(8888.88, -1);
 Query OK, 1 row(s) in set
 ```
 
+### FACTORIAL
+
+```sql
+FACTORIAL(expr)
+```
+
+**函数分类**：标量函数。
+
+**功能说明**：返回 `expr` 的阶乘。当 `expr` 为非负数且向零截断取整后位于 `[0, 20]` 范围内时返回对应阶乘，其中 `0! = 1`，`20! = 2432902008176640000`；输入为 `NULL`、负数、截断后大于 `20` 或 `NaN`/`±Inf` 时返回 `NULL`。
+
+**版本**：`v3.5.0.0`
+
+**返回结果类型**：`BIGINT`。
+
+**适用数据类型**：有符号和无符号整数类型、`FLOAT`、`DOUBLE`、`DECIMAL` 以及 `NULL`。无符号整数按无符号值本身判定；`FLOAT`、`DOUBLE` 和 `DECIMAL` 的正数带小数部分时向零截断取整后按整数规则判定，负数返回 `NULL`。
+
+**嵌套子查询支持**：适用于内层查询和外层查询。
+
+**适用于**：表、超级表、虚拟表，以及流计算中的标量表达式。
+
+**使用说明**
+
+- 正的带小数部分的输入（如 `1.5`、`5.5`、`20.9`、`20.0000000001`）向零截断取整后计算，例如 `5.5` 返回 `5! = 120`，`20.9` 返回 `20!`，截断后大于 `20`（如 `21.5`）返回 `NULL`；负数（如 `-0.5`、`-1.5`）返回 `NULL`。
+- 无符号整数和 `DECIMAL` 按原始类型的精确值判定，不先转换为有符号整数或浮点数。
+- 非数值类型（如字符串、时间戳、布尔值）视为参数类型错误。
+
+**示例**
+
+```sql
+taos> SELECT FACTORIAL(5);
+ factorial(5) |
+===============
+          120 |
+Query OK, 1 row(s) in set
+
+taos> SELECT FACTORIAL(20);
+     factorial(20)     |
+========================
+ 2432902008176640000 |
+Query OK, 1 row(s) in set
+
+taos> SELECT FACTORIAL(21);
+ factorial(21) |
+===============
+          NULL |
+Query OK, 1 row(s) in set
+```
+
 ## 字符串函数
 
 处理 VARCHAR 字符串时，`CHAR_LENGTH`、`SUBSTRING/SUBSTR`、`SUBSTRING_INDEX`、`POSITION`、`REPLACE` 和指定移除字符串的 `TRIM` 使用当前连接的字符集进行字符计数、截取或匹配。

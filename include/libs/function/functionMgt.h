@@ -454,6 +454,7 @@ typedef enum EFunctionType {
   // TIME(expr): append at the tail of EFunctionType so all pre-existing enum
   // values stay unchanged (check-enum enforces append-only enum evolution).
   FUNCTION_TYPE_TIME,
+  FUNCTION_TYPE_FACTORIAL,
   // user defined funcion
   FUNCTION_TYPE_UDF = 10000
 } EFunctionType;

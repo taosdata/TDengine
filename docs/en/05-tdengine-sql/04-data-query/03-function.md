@@ -722,6 +722,54 @@ taos> SELECT TRUNCATE(8888.88, -1);
 Query OK, 1 row(s) in set
 ```
 
+### FACTORIAL
+
+```sql
+FACTORIAL(expr)
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: Returns the factorial of `expr`. For non-negative inputs whose value truncated toward zero is in `[0, 20]`, it returns the factorial, where `0! = 1` and `20! = 2432902008176640000`. It returns `NULL` for `NULL`, negative values, values greater than `20` after truncation, and `NaN`/`±Inf`.
+
+**Version**: v3.5.0.0
+
+**Return Result Type**: BIGINT.
+
+**Applicable Data Types**: Signed and unsigned integer types, `FLOAT`, `DOUBLE`, `DECIMAL`, and `NULL`. Unsigned integers are evaluated using their unsigned value. Positive fractional `FLOAT`, `DOUBLE`, and `DECIMAL` values are truncated toward zero and evaluated with the integer rules; negative values return `NULL`.
+
+**Nested Subquery Support**: Applicable to both inner and outer queries.
+
+**Applicable to**: Tables, supertables, virtual tables, and scalar expressions in stream calculations.
+
+**Usage Instructions**:
+
+- Positive fractional inputs (such as `1.5`, `5.5`, `20.9`, and `20.0000000001`) are truncated toward zero before evaluation, for example `5.5` returns `5! = 120`, `20.9` returns `20!`, and values greater than `20` after truncation (such as `21.5`) return `NULL`; negative values (such as `-0.5` and `-1.5`) return `NULL`.
+- Unsigned integers and `DECIMAL` are evaluated with their exact original-type values, without converting to signed integers or floating point first.
+- Non-numeric types (such as strings, timestamps, and booleans) cause a parameter type error.
+
+**Example**:
+
+```sql
+taos> SELECT FACTORIAL(5);
+ factorial(5) |
+===============
+          120 |
+Query OK, 1 row(s) in set
+
+taos> SELECT FACTORIAL(20);
+     factorial(20)     |
+========================
+ 2432902008176640000 |
+Query OK, 1 row(s) in set
+
+taos> SELECT FACTORIAL(21);
+ factorial(21) |
+===============
+          NULL |
+Query OK, 1 row(s) in set
+```
+
 ### EXP
 
 ```sql
