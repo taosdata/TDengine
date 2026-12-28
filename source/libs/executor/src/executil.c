@@ -3486,8 +3486,10 @@ static int32_t getTableListImpl(void* pVnode, SScanPhysiNode* pScanNode, SNode* 
     // would keep matching stale TAG values. Until dependency-driven invalidation exists,
     // bypass the tag filter caches on both read and write for such conditions.
     bool bypassTagFilterCache = false;
+    bool isVirtualStable = false;
     if (hasTagCond && pStorageAPI->metaFn.isVirtualSuperTable != NULL) {
-      bypassTagFilterCache = pStorageAPI->metaFn.isVirtualSuperTable(pVnode, pScanNode->suid, txnId);
+      isVirtualStable = pStorageAPI->metaFn.isVirtualSuperTable(pVnode, pScanNode->suid, txnId);
+      bypassTagFilterCache = isVirtualStable;
       if (bypassTagFilterCache) {
         qDebug("suid:%" PRIu64 ", %s virtual stable tag condition bypasses tag filter cache", pScanNode->suid,
                idstr);
@@ -3636,7 +3638,11 @@ static int32_t getTableListImpl(void* pVnode, SScanPhysiNode* pScanNode, SNode* 
     } else {
       bool refTagIndex = false;
       nodesWalkExpr(pTagCond, queryFilterHasRefTag, &refTagIndex);
-      if (pTagCond != NULL && pTagIndexCond && !refTagIndex) {
+      // A virtual super table may bind a ref TAG per child (`TAGS (... from db.tb.tag)`)
+      // while its table-level column nodes carry no hasRef flag, and the local tag index
+      // stores the ref TAG as NULL. Never let the local tag index prune virtual tables;
+      // doFilterByTagCond resolves the ref chains and evaluates the full condition.
+      if (pTagCond != NULL && pTagIndexCond && !refTagIndex && !isVirtualStable) {
         void* pIndex = pStorageAPI->metaFn.getInvertIndex(pVnode);
 
         SIndexMetaArg metaArg = {.metaEx = pVnode,
