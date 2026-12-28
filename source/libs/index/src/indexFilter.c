@@ -178,19 +178,49 @@ static int32_t sifAppendUids(SArray *dst, const SArray *src) {
   return 0;
 }
 
-static int32_t sifIntersectUids(SArray *dst, SArray *src) {
-  sifSortUniqueUids(dst);
-  sifSortUniqueUids(src);
+static bool sifIsSortedUniqueUids(const SArray *uids) {
+  size_t n = taosArrayGetSize(uids);
+  if (n <= 1) {
+    return true;
+  }
+  uint64_t prev = *(const uint64_t *)taosArrayGet(uids, 0);
+  for (size_t i = 1; i < n; i++) {
+    uint64_t cur = *(const uint64_t *)taosArrayGet(uids, i);
+    if (cur <= prev) {
+      return false;
+    }
+    prev = cur;
+  }
+  return true;
+}
+
+static int32_t sifIntersectUids(SArray *dst, const SArray *src) {
+  if (!sifIsSortedUniqueUids(dst)) {
+    sifSortUniqueUids(dst);
+  }
+  // Producers already return sorted unique UIDs; copy src only when it is not
+  // sorted unique so a borrowed child result is never modified in place.
+  const SArray *rhs = src;
+  SArray       *sortedSrc = NULL;
+  if (!sifIsSortedUniqueUids(src)) {
+    sortedSrc = taosArrayDup(src, NULL);
+    if (sortedSrc == NULL) {
+      return terrno;
+    }
+    sifSortUniqueUids(sortedSrc);
+    rhs = sortedSrc;
+  }
   size_t  nDst = taosArrayGetSize(dst);
-  size_t  nSrc = taosArrayGetSize(src);
+  size_t  nSrc = taosArrayGetSize(rhs);
   SArray *res = taosArrayInit(nDst < nSrc ? nDst : nSrc, sizeof(uint64_t));
   if (res == NULL) {
+    taosArrayDestroy(sortedSrc);
     return terrno;
   }
   size_t i = 0, j = 0;
   while (i < nDst && j < nSrc) {
     uint64_t a = *(uint64_t *)taosArrayGet(dst, i);
-    uint64_t b = *(uint64_t *)taosArrayGet(src, j);
+    uint64_t b = *(const uint64_t *)taosArrayGet(rhs, j);
     if (a < b) {
       i++;
     } else if (a > b) {
@@ -198,6 +228,7 @@ static int32_t sifIntersectUids(SArray *dst, SArray *src) {
     } else {
       if (taosArrayPush(res, &a) == NULL) {
         taosArrayDestroy(res);
+        taosArrayDestroy(sortedSrc);
         return terrno;
       }
       i++;
@@ -207,6 +238,7 @@ static int32_t sifIntersectUids(SArray *dst, SArray *src) {
   taosArrayClear(dst);
   int32_t code = sifAppendUids(dst, res);
   taosArrayDestroy(res);
+  taosArrayDestroy(sortedSrc);
   return code;
 }
 
@@ -1466,8 +1498,16 @@ static int32_t sifExecLogic(SLogicConditionNode *node, SIFCtx *ctx, SIFParam *ou
           if (code != 0) goto _return;
           hasIndex = true;
         } else {
+          if (taosArrayGetSize(params[m].result) == 0) {
+            taosArrayClear(output->result);
+            break;
+          }
           code = sifIntersectUids(output->result, params[m].result);
           if (code != 0) goto _return;
+        }
+        if (taosArrayGetSize(output->result) == 0) {
+          // An empty indexed branch makes the whole AND intersection empty.
+          break;
         }
       }
       if (hasIndex) {
