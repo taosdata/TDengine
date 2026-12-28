@@ -208,6 +208,7 @@ class TestClusterKeySync:
         d, nodes = work
         _three_nodes_with_own_keys(d, nodes)
         fp = nodes[0].marker()
+        assert fp and len(fp) == 64
         n2 = nodes[1]
         n2.stop()
         n2.proc.wait()
@@ -216,11 +217,30 @@ class TestClusterKeySync:
             if os.path.exists(p):
                 os.remove(p)
         n2.gen_keys()
+        assert n2.marker() is None
         before = len(n2.backups())
+        # Keep earlier logs for diagnostics without matching a previous startup.
+        shutil.move(n2.log, n2.log + ".before_restart")
+        os.makedirs(n2.log)
         n2.start()
-        assert n2.wait_log("overwriting local encryption keys")
-        time.sleep(3)
-        assert n2.marker() == fp
+        # A marker alone can precede a startup failure or be repaired in the background.
+        started = "The daemon initialized successfully"
+        marker_error = "failed to write key confirmed marker"
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
+            logs = n2.logtext()
+            if not n2.alive() or started in logs or marker_error in logs:
+                break
+            time.sleep(1)
+        logs = n2.logtext()
+        assert started in logs and marker_error not in logs, (
+            f"dnode2 did not complete startup with confirmed keys: "
+            f"returncode={n2.proc.poll()}, logs:\n{logs}"
+        )
+        assert n2.marker() == fp, (
+            f"dnode2 did not confirm the authority's keys after restart: "
+            f"marker={n2.marker()!r}, returncode={n2.proc.poll()}, logs:\n{n2.logtext()}"
+        )
         assert len(n2.backups()) == before + 1
         assert n2.alive()
 
