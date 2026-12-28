@@ -143,7 +143,9 @@ typedef struct {
 } SLastKey;
 
 static int32_t tsdbCacheReallocSLastCol(SLastCol *pCol, size_t *pCharge);
-static void    tsdbLastStoreMarkDirty(STsdb *pTsdb, const SLastKey *pKey, uint8_t op, const SLastCol *pCol);
+static int32_t tsdbLastStoreMarkDirty(STsdb *pTsdb, const SLastKey *pKey, uint8_t op, const SLastCol *pCol);
+static int32_t tsdbLastStoreWriteHeaderFlags(TdFilePtr f, int64_t *pOffset, uint32_t flags);
+static void    tsdbLastStoreClearCompleteLocked(STsdb *pTsdb);
 static int32_t tsdbLastStoreOpen(STsdb *pTsdb);
 static void    tsdbLastStoreCleanupTemp(const char *lastPath);
 static void    tsdbLastStoreClose(STsdb *pTsdb);
@@ -1089,18 +1091,23 @@ static void tsdbLastStoreDirtyFramesFree(SLastStoreDirtyFrame *fr) {
   }
 }
 
-static void tsdbLastStoreMarkDirty(STsdb *pTsdb, const SLastKey *pKey, uint8_t op, const SLastCol *pCol) {
-  if (pTsdb == NULL || !pTsdb->lastStoreReady || pTsdb->lastStoreFile == NULL) return;
+static int32_t tsdbLastStoreMarkDirty(STsdb *pTsdb, const SLastKey *pKey, uint8_t op, const SLastCol *pCol) {
+  if (pTsdb == NULL || !pTsdb->lastStoreReady || pTsdb->lastStoreFile == NULL) return TSDB_CODE_SUCCESS;
   if (op == 0 && pCol == NULL) op = 1;
 
+  int32_t               code = TSDB_CODE_SUCCESS;
   SLastStoreDirtyFrame *fr = (SLastStoreDirtyFrame *)pTsdb->lastStoreDirtyTail;
   if (fr == NULL || fr->payload.len >= LAST_STORE_DIRTY_FLUSH_BYTES || fr->recs >= LAST_STORE_FRAME_RECS) {
     SLastStoreDirtyFrame *nf = taosMemoryCalloc(1, sizeof(SLastStoreDirtyFrame));
-    if (nf == NULL) return;
+    if (nf == NULL) {
+      code = (terrno != 0) ? terrno : TSDB_CODE_OUT_OF_MEMORY;
+      goto _fail;
+    }
     nf->payload.p = taosMemoryMalloc(LAST_STORE_DIRTY_INIT_CAP);
     if (nf->payload.p == NULL) {
       taosMemoryFree(nf);
-      return;
+      code = (terrno != 0) ? terrno : TSDB_CODE_OUT_OF_MEMORY;
+      goto _fail;
     }
     nf->payload.cap = LAST_STORE_DIRTY_INIT_CAP;
     nf->payload.len = sizeof(uint32_t);
@@ -1115,8 +1122,8 @@ static void tsdbLastStoreMarkDirty(STsdb *pTsdb, const SLastKey *pKey, uint8_t o
 
   uint8_t keyBuf[LAST_KEY_LEN];
   tsdbLastStorePackKey(pKey, keyBuf);
-  size_t  saved = fr->payload.len;
-  int32_t code = tsdbLastStoreBufU8(&fr->payload, op);
+  size_t saved = fr->payload.len;
+  code = tsdbLastStoreBufU8(&fr->payload, op);
   if (code == TSDB_CODE_SUCCESS) code = tsdbLastStoreBufAppend(&fr->payload, keyBuf, LAST_KEY_LEN);
   if (code == TSDB_CODE_SUCCESS && op == 0) {
     size_t lenPos = fr->payload.len;
@@ -1132,10 +1139,17 @@ static void tsdbLastStoreMarkDirty(STsdb *pTsdb, const SLastKey *pKey, uint8_t o
   }
   if (code != TSDB_CODE_SUCCESS) {
     fr->payload.len = saved;
-    tsdbError("vgId:%d, last store mark dirty failed since %s", TD_VID(pTsdb->pVnode), tstrerror(code));
-    return;
+    goto _fail;
   }
   fr->recs++;
+  return TSDB_CODE_SUCCESS;
+
+_fail:
+  tsdbError("vgId:%d, last store mark dirty failed since %s", TD_VID(pTsdb->pVnode), tstrerror(code));
+  // The in-memory cache may already hold the new value; a complete last.db must
+  // not hide the lost update on later reads, so fall back to raw data.
+  tsdbLastStoreClearCompleteLocked(pTsdb);
+  return code;
 }
 
 static int32_t tsdbLastStoreWriteFrame(TdFilePtr f, int64_t *pOffset, SLastStoreBuf *payload) {
@@ -1169,6 +1183,22 @@ static int32_t tsdbLastStoreWriteHeaderFlags(TdFilePtr f, int64_t *pOffset, uint
 
 static int32_t tsdbLastStoreWriteHeader(TdFilePtr f, int64_t *pOffset, bool complete) {
   return tsdbLastStoreWriteHeaderFlags(f, pOffset, complete ? LAST_STORE_FLAG_COMPLETE : 0);
+}
+
+// Called with lruMutex held when an update cannot be durably recorded. A complete
+// last.db is trusted for keys without an entry, so drop COMPLETE (memory and disk)
+// to make reads fall back to the raw data for those keys.
+static void tsdbLastStoreClearCompleteLocked(STsdb *pTsdb) {
+  if (!pTsdb->lastStoreComplete) return;
+  pTsdb->lastStoreComplete = false;
+  if (pTsdb->lastStoreFile != NULL) {
+    int32_t code = tsdbLastStoreWriteHeaderFlags((TdFilePtr)pTsdb->lastStoreFile, NULL, 0);
+    if (code == TSDB_CODE_SUCCESS) {
+      TAOS_UNUSED(taosFsyncFile((TdFilePtr)pTsdb->lastStoreFile));
+    } else {
+      tsdbError("vgId:%d, clear last store complete flag failed since %s", TD_VID(pTsdb->pVnode), tstrerror(code));
+    }
+  }
 }
 
 static int32_t tsdbLastStoreLoadFromFileNoLock(STsdb *pTsdb, bool logErrors) {
@@ -1645,6 +1675,7 @@ static int32_t tsdbLastStoreCommit(STsdb *pTsdb) {
   int64_t   off = pTsdb->lastStoreFileSize;
   (void)taosThreadMutexUnlock(&pTsdb->lruMutex);
 
+  SLastStoreDirtyFrame *unpersisted = NULL;
   while (fr != NULL) {
     SLastStoreDirtyFrame *next = fr->next;
     if (fr->recs > 0) {
@@ -1652,9 +1683,7 @@ static int32_t tsdbLastStoreCommit(STsdb *pTsdb) {
       int64_t frameStart = off;
       code = tsdbLastStoreWriteFrame(f, &off, &fr->payload);
       if (code != TSDB_CODE_SUCCESS) {
-        taosMemoryFree(fr->payload.p);
-        taosMemoryFree(fr);
-        tsdbLastStoreDirtyFramesFree(next);
+        unpersisted = fr;  // keep this frame and the rest of the chain for retry
         break;
       }
       tsdbLastStoreIndexFrame(pTsdb, frameStart, fr->payload.p, fr->payload.len);
@@ -1666,7 +1695,16 @@ static int32_t tsdbLastStoreCommit(STsdb *pTsdb) {
 
   (void)taosThreadMutexLock(&pTsdb->lruMutex);
   pTsdb->lastStoreFileSize = off;
-  if (code == TSDB_CODE_SUCCESS && !pTsdb->lastStoreBuilding &&
+  if (code != TSDB_CODE_SUCCESS) {
+    // Prepend the unwritten frames so a later retry replays them before any
+    // newer update appended while we were writing.
+    SLastStoreDirtyFrame *tail = unpersisted;
+    while (tail->next != NULL) tail = tail->next;
+    tail->next = (SLastStoreDirtyFrame *)pTsdb->lastStoreDirty;
+    pTsdb->lastStoreDirty = unpersisted;
+    if (pTsdb->lastStoreDirtyTail == NULL) pTsdb->lastStoreDirtyTail = tail;
+    tsdbLastStoreClearCompleteLocked(pTsdb);
+  } else if (!pTsdb->lastStoreBuilding &&
       off > pTsdb->lastStoreBaseSize * 2 + LAST_STORE_COMPACT_SLACK) {
     doCompact = true;
   }
@@ -2039,7 +2077,7 @@ static int32_t tsdbCacheNewTableColumn(STsdb *pTsdb, int64_t uid, int16_t cid, i
       .rowKey = emptyRowKey, .colVal = COL_VAL_NONE(cid, col_type), .dirty = 1, .cacheStatus = TSDB_LAST_CACHE_VALID};
 
   SLastKey *pLastKey = &(SLastKey){.lflag = lflag, .uid = uid, .cid = cid};
-  tsdbLastStoreMarkDirty(pTsdb, pLastKey, 0, &emptyCol);
+  code = tsdbLastStoreMarkDirty(pTsdb, pLastKey, 0, &emptyCol);
   if (code) {
     tsdbError("vgId:%d, %s failed at line %d since %s", TD_VID(pTsdb->pVnode), __func__, __LINE__, tstrerror(code));
   }
@@ -2052,11 +2090,15 @@ static int32_t tsdbCacheDropTableColumn(STsdb *pTsdb, int64_t uid, int16_t cid, 
   SLastKey keys[2] = {{.lflag = LFLAG_LAST, .uid = uid, .cid = cid},
                       {.lflag = LFLAG_LAST_ROW, .uid = uid, .cid = cid}};
 
+  int32_t code = TSDB_CODE_SUCCESS;
   for (int i = 0; i < 2; i++) {
-    tsdbLastStoreMarkDirty(pTsdb, &keys[i], 1, NULL);
+    code = tsdbLastStoreMarkDirty(pTsdb, &keys[i], 1, NULL);
+    if (code != TSDB_CODE_SUCCESS) {
+      break;
+    }
   }
 
-  TAOS_RETURN(TSDB_CODE_SUCCESS);
+  TAOS_RETURN(code);
 }
 
 int32_t tsdbCacheNewTable(STsdb *pTsdb, tb_uid_t uid, tb_uid_t suid, const SSchemaWrapper *pSchemaRow) {
@@ -2294,7 +2336,10 @@ static int32_t tsdbCacheUpdateNoLock(STsdb *pTsdb, tb_uid_t suid, tb_uid_t uid, 
     SLastKey key = {.lflag = lflag, .uid = uid, .cid = pColVal->cid};
     SLastCol newLastCol = {
          .rowKey = *pRowKey, .colVal = *pColVal, .dirty = 1, .cacheStatus = TSDB_LAST_CACHE_VALID};
-    tsdbLastStoreMarkDirty(pTsdb, &key, 0, &newLastCol);
+    int32_t code = tsdbLastStoreMarkDirty(pTsdb, &key, 0, &newLastCol);
+    if (code != TSDB_CODE_SUCCESS) {
+      TAOS_RETURN(code);
+    }
   }
 
   TAOS_RETURN(TSDB_CODE_SUCCESS);
@@ -3369,6 +3414,7 @@ _exit:
 int32_t tsdbCacheDel(STsdb *pTsdb, tb_uid_t suid, tb_uid_t uid, TSKEY sKey, TSKEY eKey) {
   STSchema *pTSchema = NULL;
   int       sver = -1;
+  int32_t   code = TSDB_CODE_SUCCESS;
   TAOS_CHECK_RETURN(metaGetTbTSchemaEx(pTsdb->pVnode->pMeta, suid, uid, sver, &pTSchema));
   int numCols = pTSchema->numOfCols;
 
@@ -3403,14 +3449,19 @@ int32_t tsdbCacheDel(STsdb *pTsdb, tb_uid_t suid, tb_uid_t uid, TSKEY sKey, TSKE
                              .dirty = 1,
                              .cacheStatus = TSDB_LAST_CACHE_NO_CACHE};
       (void)taosThreadMutexLock(&pTsdb->lruMutex);
-      tsdbLastStoreMarkDirty(pTsdb, &lastKey, 0, &noCacheCol);
+      code = tsdbLastStoreMarkDirty(pTsdb, &lastKey, 0, &noCacheCol);
       (void)taosThreadMutexUnlock(&pTsdb->lruMutex);
+      if (code != TSDB_CODE_SUCCESS) {
+        goto _exit;
+      }
     }
   }
+
+_exit:
   taosArrayDestroyEx(pTmp, tsdbCacheFreeSLastColItem);
   taosMemoryFree(pTSchema);
 
-  TAOS_RETURN(TSDB_CODE_SUCCESS);
+  TAOS_RETURN(code);
 }
 
 
@@ -5735,7 +5786,7 @@ void tsdbLastStoreTestClose(STsdb *pTsdb) {
 }
 
 void tsdbLastStoreTestMarkDirty(STsdb *pTsdb, const void *key, uint8_t op, const SLastCol *col) {
-  tsdbLastStoreMarkDirty(pTsdb, (const SLastKey *)key, op, col);
+  (void)tsdbLastStoreMarkDirty(pTsdb, (const SLastKey *)key, op, col);
 }
 
 int32_t tsdbLastStoreTestCommit(STsdb *pTsdb) { return tsdbLastStoreCommit(pTsdb); }

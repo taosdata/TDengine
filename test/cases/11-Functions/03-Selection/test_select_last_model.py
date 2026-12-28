@@ -89,7 +89,7 @@ class TestLastModel:
 
         explain_res = self.explain_sql(sql)
         self.check_explain_res_no_row("Last Row Scan", explain_res, sql)
-        
+
         sql = f'select last_row(ts), last(ts), last_row(id), last(id) from last_test_none_model.test_t1;'
         tdSql.query(sql)
         tdSql.checkRows(1)
@@ -156,7 +156,7 @@ class TestLastModel:
 
         explain_res = self.explain_sql(sql)
         self.check_explain_res_no_row("Last Row Scan", explain_res, sql)
-        
+
         sql = f'select last_row(ts), last(ts), last_row(id), last(id) from last_test_none_model.st;'
         tdSql.query(sql)
         tdSql.checkRows(1)
@@ -237,7 +237,7 @@ class TestLastModel:
 
         explain_res = self.explain_sql(sql)
         self.check_explain_res_has_row("Last Row Scan", explain_res, sql)
-        self.check_explain_res_has_row("Table Scan", explain_res, sql)
+        self.check_explain_res_no_row("Table Scan", explain_res, sql)
         
         sql = f'select last_row(ts), last(ts), last_row(id), last(id) from last_test_last_value_model.test_t1;'
         tdSql.query(sql)
@@ -249,7 +249,7 @@ class TestLastModel:
 
         explain_res = self.explain_sql(sql)
         self.check_explain_res_has_row("Last Row Scan", explain_res, sql)
-        self.check_explain_res_has_row("Table Scan", explain_res, sql)
+        self.check_explain_res_no_row("Table Scan", explain_res, sql)
 
         sql = f'select last(*), last_row(ts), count(*) from last_test_last_value_model.test_t1;'
         tdSql.query(sql)
@@ -304,7 +304,7 @@ class TestLastModel:
 
         explain_res = self.explain_sql(sql)
         self.check_explain_res_has_row("Last Row Scan", explain_res, sql)
-        self.check_explain_res_has_row("Table Scan", explain_res, sql)
+        self.check_explain_res_no_row("Table Scan", explain_res, sql)
         
         sql = f'select last_row(ts), last(ts), last_row(id), last(id) from last_test_last_value_model.st;'
         tdSql.query(sql)
@@ -316,7 +316,7 @@ class TestLastModel:
 
         explain_res = self.explain_sql(sql)
         self.check_explain_res_has_row("Last Row Scan", explain_res, sql)
-        self.check_explain_res_has_row("Table Scan", explain_res, sql)
+        self.check_explain_res_no_row("Table Scan", explain_res, sql)
 
         sql = f'select last(*), last_row(ts), count(*) from last_test_last_value_model.st;'
         tdSql.query(sql)
@@ -388,7 +388,7 @@ class TestLastModel:
 
         explain_res = self.explain_sql(sql)
         self.check_explain_res_has_row("Last Row Scan", explain_res, sql)
-        self.check_explain_res_has_row("Table Scan", explain_res, sql)
+        self.check_explain_res_no_row("Table Scan", explain_res, sql)
         
         sql = f'select last_row(ts), last(ts), last_row(id), last(id) from last_test_last_row_model.test_t1;'
         tdSql.query(sql)
@@ -400,7 +400,7 @@ class TestLastModel:
 
         explain_res = self.explain_sql(sql)
         self.check_explain_res_has_row("Last Row Scan", explain_res, sql)
-        self.check_explain_res_has_row("Table Scan", explain_res, sql)
+        self.check_explain_res_no_row("Table Scan", explain_res, sql)
 
         sql = f'select last(*), last_row(ts), count(*) from last_test_last_row_model.test_t1;'
         tdSql.query(sql)
@@ -455,7 +455,7 @@ class TestLastModel:
 
         explain_res = self.explain_sql(sql)
         self.check_explain_res_has_row("Last Row Scan", explain_res, sql)
-        self.check_explain_res_has_row("Table Scan", explain_res, sql)
+        self.check_explain_res_no_row("Table Scan", explain_res, sql)
         
         sql = f'select last_row(ts), last(ts), last_row(id), last(id) from last_test_last_row_model.st;'
         tdSql.query(sql)
@@ -467,7 +467,7 @@ class TestLastModel:
 
         explain_res = self.explain_sql(sql)
         self.check_explain_res_has_row("Last Row Scan", explain_res, sql)
-        self.check_explain_res_has_row("Table Scan", explain_res, sql)
+        self.check_explain_res_no_row("Table Scan", explain_res, sql)
 
         sql = f'select last(*), last_row(ts), count(*) from last_test_last_row_model.st;'
         tdSql.query(sql)
@@ -683,35 +683,16 @@ class TestLastModel:
     # 
     def explain_scan_value(self,sql,cachemodel):    
         tdLog.info(cachemodel)  
-        if cachemodel=='none':
+        if cachemodel == 'none':
+            # CACHEMODEL none scans raw data instead of reading last.db.
             tdSql.query(sql)
             self.check_sql_result_include(sql,'Table Scan')
             self.check_sql_result_not_include(sql,'Last Row Scan')
-            
-        elif cachemodel=='last_row':
+        elif cachemodel in ('last_row','last_row_1','last_value','last_value_1','both'):
+            # last.db serves both last() and last_row() when caching is enabled.
             tdSql.query(sql)
             self.check_sql_result_include(sql,'Last Row Scan')
             self.check_sql_result_not_include(sql,'Table Scan')
-        elif cachemodel=='last_row_1':
-            tdSql.query("reset query cache;")  
-            tdSql.query(sql)
-            self.check_sql_result_include(sql,'Last Row')
-            self.check_sql_result_include(sql,'Table')
-            
-        elif cachemodel=='last_value':
-            tdSql.query(sql)
-            self.check_sql_result_not_include(sql,'Last Row Scan')
-            self.check_sql_result_include(sql,'Table Scan')
-        elif cachemodel=='last_value_1':
-            tdSql.query(sql)
-            self.check_sql_result_include(sql,'Last Row Scan')
-            self.check_sql_result_include(sql,'Table Scan')
-            
-        elif cachemodel=='both':
-            tdSql.query(sql)
-            self.check_sql_result_include(sql,'Last Row Scan')
-            self.check_sql_result_not_include(sql,'Table Scan')
-        
         else:
             tdSql.query(sql)
             tdLog.info(sql)  

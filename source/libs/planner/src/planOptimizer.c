@@ -11440,15 +11440,17 @@ static bool lastRowScanOptLastParaIsTag(const SScanLogicNode* pScan, SNode* pExp
 }
 
 static bool hasSuitableCache(int8_t cacheLastMode, bool hasLastRow, bool hasLast) {
+  (void)hasLastRow;
+  (void)hasLast;
+  // last.db stores both the latest row and the latest value of every column,
+  // so every caching model shares the same read path. Databases with caching
+  // disabled (CACHEMODEL none) scan raw data instead of reading last.db.
   switch (cacheLastMode) {
-    case TSDB_CACHE_MODEL_NONE:
-      return false;
     case TSDB_CACHE_MODEL_LAST_ROW:
-      return hasLastRow;
     case TSDB_CACHE_MODEL_LAST_VALUE:
-      return hasLast;
     case TSDB_CACHE_MODEL_BOTH:
       return true;
+    case TSDB_CACHE_MODEL_NONE:
     default:
       break;
   }
@@ -11477,23 +11479,17 @@ static bool lastRowScanOptCheckColNum(int32_t lastColNum, col_id_t lastColId, in
 }
 
 static bool isNeedSplitCacheLastFunc(SFunctionNode* pFunc, SScanLogicNode* pScan, SNodeList* pSplitAggFuncList) {
+  (void)pScan;
   int32_t funcType = pFunc->funcType;
   SNode* pParam = nodesListGetNode(pFunc->pParameterList, 0);
-  if (funcType == FUNCTION_TYPE_LAST_ROW) {
-    if (pScan->cacheLastMode == TSDB_CACHE_MODEL_LAST_VALUE) {
-      return true;
-    }
-  } else if (funcType == FUNCTION_TYPE_LAST) {
-    if (pScan->cacheLastMode == TSDB_CACHE_MODEL_LAST_ROW) {
-      return true;
-    }
+  if (funcType == FUNCTION_TYPE_LAST) {
     if (pParam != NULL) {
       if (nodeType(pParam) != QUERY_NODE_COLUMN || ((SColumnNode*)pParam)->colType != COLUMN_TYPE_COLUMN) {
         return true;
       }
     }
-  } else if (funcType != FUNCTION_TYPE_SELECT_VALUE && funcType != FUNCTION_TYPE_GROUP_KEY &&
-             funcType != FUNCTION_TYPE_GROUP_CONST_VALUE) {
+  } else if (funcType != FUNCTION_TYPE_LAST_ROW && funcType != FUNCTION_TYPE_SELECT_VALUE &&
+             funcType != FUNCTION_TYPE_GROUP_KEY && funcType != FUNCTION_TYPE_GROUP_CONST_VALUE) {
     return true;
   }
 
@@ -11512,6 +11508,7 @@ static bool isNeedSplitCacheLastFunc(SFunctionNode* pFunc, SScanLogicNode* pScan
 }
 
 static bool lastRowScanOptCheckFuncList(SLogicNode* pNode, int8_t cacheLastModel, bool* hasOtherFunc) {
+  (void)cacheLastModel;
   bool            hasNonPKSelectFunc = false;
   bool            canOptimize = true;
   SNode*          pFunc = NULL;
@@ -11536,7 +11533,7 @@ static bool lastRowScanOptCheckFuncList(SLogicNode* pNode, int8_t cacheLastModel
     } else if (FUNCTION_TYPE_LAST == pAggFunc->funcType) {
       if (QUERY_NODE_COLUMN == nodeType(pParam)) {
         SColumnNode* pCol = (SColumnNode*)pParam;
-        if (pCol->colType != COLUMN_TYPE_COLUMN && TSDB_CACHE_MODEL_LAST_ROW != cacheLastModel) {
+        if (pCol->colType != COLUMN_TYPE_COLUMN) {
           curNeedSplit = true;
         }
         if (lastColId != pCol->colId) {
@@ -11549,9 +11546,6 @@ static bool lastRowScanOptCheckFuncList(SLogicNode* pNode, int8_t cacheLastModel
       if (!lastRowScanOptCheckColNum(lastColNum, lastColId, selectNonPKColNum, selectNonPKColId)) {
         canOptimize = false;
         break;
-      }
-      if (TSDB_CACHE_MODEL_LAST_ROW == cacheLastModel) {
-        curNeedSplit = true;
       }
     } else if (FUNCTION_TYPE_SELECT_VALUE == pAggFunc->funcType) {
       if (QUERY_NODE_COLUMN == nodeType(pParam)) {
@@ -11580,8 +11574,6 @@ static bool lastRowScanOptCheckFuncList(SLogicNode* pNode, int8_t cacheLastModel
         break;
       }
     } else if (FUNCTION_TYPE_LAST_ROW != pAggFunc->funcType) {
-      curNeedSplit = true;
-    } else if (FUNCTION_TYPE_LAST_ROW == pAggFunc->funcType && TSDB_CACHE_MODEL_LAST_VALUE == cacheLastModel) {
       curNeedSplit = true;
     }
 
@@ -12027,7 +12019,12 @@ static int32_t splitCacheLastFuncOptUpdateScanNode(SAggLogicNode* pAgg,
   OPTIMIZE_FLAG_CLEAR_MASK(pScan->node.optimizedFlag, OPTIMIZE_FLAG_SCAN_PATH);
 
 _return:
-  nodesFree((void*)list);
+  if (list != NULL) {
+    // The function list is owned by the aggregate node; nodesFree would
+    // destroy it through the NODE_LIST wrapper.
+    list->pNodeList = NULL;
+    nodesFree((void*)list);
+  }
   nodesDestroyList(pOldScanCols);
   if (TSDB_CODE_SUCCESS != code) {
     if (isNewAgg) {
@@ -12276,7 +12273,10 @@ static int32_t splitCacheLastFuncOptAddTbnameCols(SAggLogicNode* pAgg) {
       (SScanLogicNode*)nodesListGetNode(pAgg->node.pChildren, 0);
   SNode* pNode = NULL;
   FOREACH(pNode, pColumns) {
-    if (((SColumnNode*)pNode)->colType != COLUMN_TYPE_TBNAME) continue;
+    SColumnNode* pCol = (SColumnNode*)pNode;
+    if (pCol->colType != COLUMN_TYPE_TBNAME) continue;
+    char tableAlias[TSDB_TABLE_NAME_LEN] = {0};
+    tstrncpy(tableAlias, pCol->tableAlias, sizeof(tableAlias));
     SNode* pCopy = NULL;
     PLAN_ERR_JRET(nodesCloneNode(pNode, &pCopy));
     PLAN_ERR_JRET(nodesListMakeStrictAppend(&pScan->node.pTargets, pCopy));
@@ -12285,8 +12285,36 @@ static int32_t splitCacheLastFuncOptAddTbnameCols(SAggLogicNode* pAgg) {
     nodesRewriteExpr(&pScan->pScanPseudoCols->pTail->pNode, optRebuildTbanme,
                      &code);
     if (code != TSDB_CODE_SUCCESS) goto _return;
-    SExprNode* pExpr = (SExprNode*)pScan->pScanPseudoCols->pTail->pNode;
-    tstrncpy(pExpr->aliasName, "tbname", sizeof(pExpr->aliasName));
+    SFunctionNode* pExpr = (SFunctionNode*)pScan->pScanPseudoCols->pTail->pNode;
+    tstrncpy(pExpr->node.aliasName, "tbname", sizeof(pExpr->node.aliasName));
+    if (tableAlias[0] != '\0') {
+      // A qualified tbname (BI mode b.tbname) is keyed by its table alias, so
+      // keep the alias as the tbname() literal parameter; the pseudo column and
+      // the scan target must resolve to the same output slot.
+      SValueNode* pVal = NULL;
+      code = nodesMakeNode(QUERY_NODE_VALUE, (SNode**)&pVal);
+      if (code != TSDB_CODE_SUCCESS) goto _return;
+      int32_t aliasLen = (int32_t)strlen(tableAlias);
+      pVal->literal = tstrdup(tableAlias);
+      if (pVal->literal == NULL) {
+        nodesDestroyNode((SNode*)pVal);
+        code = TSDB_CODE_OUT_OF_MEMORY;
+        goto _return;
+      }
+      pVal->node.resType.type = TSDB_DATA_TYPE_BINARY;
+      pVal->node.resType.bytes = aliasLen + VARSTR_HEADER_SIZE;
+      pVal->datum.p = taosMemoryCalloc(1, aliasLen + VARSTR_HEADER_SIZE + 1);
+      if (pVal->datum.p == NULL) {
+        nodesDestroyNode((SNode*)pVal);
+        code = terrno;
+        goto _return;
+      }
+      varDataSetLen(pVal->datum.p, aliasLen);
+      tstrncpy(varDataVal(pVal->datum.p), pVal->literal, aliasLen + 1);
+      pVal->translate = true;
+      code = nodesListMakeStrictAppend(&pExpr->pParameterList, (SNode*)pVal);
+      if (code != TSDB_CODE_SUCCESS) goto _return;
+    }
   }
 
 _return:
@@ -12683,10 +12711,19 @@ static int32_t splitCacheLastFuncOptimize(SOptimizeContext* pCxt, SLogicSubplan*
   SAggLogicNode*   pNewAgg = NULL;
   code = splitCacheLastFuncOptCreateAggLogicNode(&pNewAgg, pAgg, pSplitAggFuncList, pTargets);
   if (TSDB_CODE_SUCCESS == code) {
+    // A split function such as last(tbname()) in BI mode needs the scan to
+    // produce the tbname pseudo column, which is neither a normal nor a tag
+    // column and so is not restored by updateScanNode.
+    code = splitCacheLastFuncOptAddTbnameCols(pNewAgg);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
     code = splitCacheLastFuncOptModifyAggLogicNode(pAgg);
   }
   if (TSDB_CODE_SUCCESS == code) {
     code = splitCacheLastFuncOptUpdateScanNode(pAgg, pAgg->pAggFuncs, false);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = splitCacheLastFuncOptAddTbnameCols(pAgg);
   }
   if (TSDB_CODE_SUCCESS == code) {
     code = splitCacheLastFuncOptCreateMergeLogicNode(&pMerge, pNewAgg, pAgg);
