@@ -389,6 +389,13 @@ static int32_t nodesNodeToSQLInternal(SNode *pNode, char *buf, int32_t bufSize, 
       SNode               *node = NULL;
       bool                 first = true;
 
+      // Logical XOR is not portable across external SQL dialects. Keep this
+      // renderer consistent with nodesRemotePlanToSQL.c, which refuses to push
+      // XOR down, so callers fall back instead of emitting invalid remote SQL.
+      if (LOGIC_COND_TYPE_XOR == pLogicNode->condType) {
+        return TSDB_CODE_EXT_SYNTAX_UNSUPPORTED;
+      }
+
       NODES_ERR_RET(nodesSqlAppend(buf, bufSize, len, "("));
 
       if (pLogicNode->condType == LOGIC_COND_TYPE_NOT) {

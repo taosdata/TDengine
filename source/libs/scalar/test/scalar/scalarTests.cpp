@@ -2920,6 +2920,120 @@ TEST(constantTest, null_boolean_three_valued_logic) {
   }
 }
 
+TEST(constantTest, xor_truth_table) {
+  struct TestCase {
+    bool a;
+    bool b;
+    bool expectedValue;
+  } cases[] = {
+      {false, false, false},
+      {false, true, true},
+      {true, false, true},
+      {true, true, false},
+  };
+
+  for (const TestCase &tc : cases) {
+    SNode *a = NULL, *b = NULL, *logicNode = NULL, *res = NULL;
+    bool   va = tc.a, vb = tc.b;
+    ASSERT_EQ(scltMakeValueNode(&a, TSDB_DATA_TYPE_BOOL, &va), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(scltMakeValueNode(&b, TSDB_DATA_TYPE_BOOL, &vb), TSDB_CODE_SUCCESS);
+    SNode *params[] = {a, b};
+    ASSERT_EQ(scltMakeLogicNode(&logicNode, LOGIC_COND_TYPE_XOR, params, 2), TSDB_CODE_SUCCESS);
+
+    ASSERT_EQ(scalarCalculateConstants(logicNode, &res), TSDB_CODE_SUCCESS);
+    ASSERT_NE(res, nullptr);
+    ASSERT_EQ(nodeType(res), QUERY_NODE_VALUE);
+    SValueNode *value = (SValueNode *)res;
+    EXPECT_EQ(value->node.resType.type, TSDB_DATA_TYPE_BOOL);
+    EXPECT_FALSE(value->isNull);
+    EXPECT_EQ(value->datum.b, tc.expectedValue);
+    nodesDestroyNode(res);
+  }
+}
+
+TEST(constantTest, xor_null_operand_propagates) {
+  bool   placeholder = false, one = true;
+  SNode *nullValue = NULL, *boolValue = NULL, *logicNode = NULL, *res = NULL;
+  ASSERT_EQ(scltMakeValueNode(&nullValue, TSDB_DATA_TYPE_BOOL, &placeholder), TSDB_CODE_SUCCESS);
+  ((SValueNode *)nullValue)->isNull = true;
+  ASSERT_EQ(scltMakeValueNode(&boolValue, TSDB_DATA_TYPE_BOOL, &one), TSDB_CODE_SUCCESS);
+  SNode *params[] = {nullValue, boolValue};
+  ASSERT_EQ(scltMakeLogicNode(&logicNode, LOGIC_COND_TYPE_XOR, params, 2), TSDB_CODE_SUCCESS);
+
+  ASSERT_EQ(scalarCalculateConstants(logicNode, &res), TSDB_CODE_SUCCESS);
+  ASSERT_NE(res, nullptr);
+  ASSERT_EQ(nodeType(res), QUERY_NODE_VALUE);
+  EXPECT_TRUE(((SValueNode *)res)->isNull);
+  nodesDestroyNode(res);
+}
+
+TEST(constantTest, xor_chain_parity) {
+  bool   values[] = {true, true, true};
+  SNode *params[3] = {NULL};
+  for (int32_t i = 0; i < 3; ++i) {
+    if (TSDB_CODE_SUCCESS != scltMakeValueNode(&params[i], TSDB_DATA_TYPE_BOOL, &values[i])) {
+      for (int32_t j = 0; j < i; ++j) nodesDestroyNode(params[j]);
+      FAIL() << "scltMakeValueNode failed";
+    }
+  }
+  SNode *logicNode = NULL, *res = NULL;
+  if (TSDB_CODE_SUCCESS != scltMakeLogicNode(&logicNode, LOGIC_COND_TYPE_XOR, params, 3)) {
+    for (int32_t j = 0; j < 3; ++j) nodesDestroyNode(params[j]);
+    FAIL() << "scltMakeLogicNode failed";
+  }
+
+  ASSERT_EQ(scalarCalculateConstants(logicNode, &res), TSDB_CODE_SUCCESS);
+  ASSERT_NE(res, nullptr);
+  ASSERT_EQ(nodeType(res), QUERY_NODE_VALUE);
+  EXPECT_FALSE(((SValueNode *)res)->isNull);
+  EXPECT_TRUE(((SValueNode *)res)->datum.b);
+  nodesDestroyNode(res);
+}
+
+TEST(constantTest, xor_non_bool_scalar_operands) {
+  int64_t values[] = {2, 3};
+  SNode  *params[2] = {NULL};
+  for (int32_t i = 0; i < 2; ++i) {
+    if (TSDB_CODE_SUCCESS != scltMakeValueNode(&params[i], TSDB_DATA_TYPE_BIGINT, &values[i])) {
+      for (int32_t j = 0; j < i; ++j) nodesDestroyNode(params[j]);
+      FAIL() << "scltMakeValueNode failed";
+    }
+  }
+  SNode *logicNode = NULL, *res = NULL;
+  if (TSDB_CODE_SUCCESS != scltMakeLogicNode(&logicNode, LOGIC_COND_TYPE_XOR, params, 2)) {
+    for (int32_t j = 0; j < 2; ++j) nodesDestroyNode(params[j]);
+    FAIL() << "scltMakeLogicNode failed";
+  }
+
+  // Both nonzero BIGINT operands normalize to TRUE, so TRUE XOR TRUE is FALSE.
+  ASSERT_EQ(scalarCalculateConstants(logicNode, &res), TSDB_CODE_SUCCESS);
+  ASSERT_NE(res, nullptr);
+  ASSERT_EQ(nodeType(res), QUERY_NODE_VALUE);
+  EXPECT_FALSE(((SValueNode *)res)->isNull);
+  EXPECT_FALSE(((SValueNode *)res)->datum.b);
+  nodesDestroyNode(res);
+}
+
+TEST(constantTest, xor_const_folding_keeps_operand_with_non_const_column) {
+  int64_t one = 1;
+  SNode  *colNode = NULL, *valNode = NULL;
+  ASSERT_EQ(scltMakeColumnNode(&colNode, NULL, TSDB_DATA_TYPE_BIGINT, sizeof(int64_t), 1, NULL), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(scltMakeValueNode(&valNode, TSDB_DATA_TYPE_BIGINT, &one), TSDB_CODE_SUCCESS);
+  SNode *params[2] = {colNode, valNode};
+  SNode *logicNode = NULL, *res = NULL;
+  ASSERT_EQ(scltMakeLogicNode(&logicNode, LOGIC_COND_TYPE_XOR, params, 2), TSDB_CODE_SUCCESS);
+
+  // Constant folding must not erase the constant operand of a XOR with a
+  // non-constant operand (e.g. HAVING count(*) XOR 1), otherwise the logic
+  // node degenerates into a unary XOR and leaks every group.
+  ASSERT_EQ(scalarCalculateConstants(logicNode, &res), TSDB_CODE_SUCCESS);
+  ASSERT_NE(res, nullptr);
+  ASSERT_EQ(nodeType(res), QUERY_NODE_LOGIC_CONDITION);
+  ASSERT_EQ(((SLogicConditionNode *)res)->condType, LOGIC_COND_TYPE_XOR);
+  ASSERT_EQ(LIST_LENGTH(((SLogicConditionNode *)res)->pParameterList), 2);
+  nodesDestroyNode(res);
+}
+
 TEST(constantTest, null_operator_and_function_propagation) {
   int64_t placeholder = 0;
   int64_t one = 1;

@@ -159,6 +159,7 @@ void initAstCreateContext(SParseContext* pParseCxt, SAstCreateContext* pCxt) {
   pCxt->lookaheadPos = -1;
   pCxt->trailingTriviaPos = -1;
   pCxt->pStreamTimeInfo = NULL;
+  pCxt->hasXor = false;
 }
 
 static void trimEscape(SAstCreateContext* pCxt, SToken* pName, bool trimStar) {
@@ -448,6 +449,23 @@ SNode* setRawExprNodeIsPseudoColumn(SAstCreateContext* pCxt, SNode* pNode, bool 
 _err:
   nodesDestroyNode(pNode);
   return NULL;
+}
+
+// A raw expression wrapper derived from expr_or_subquery acts as a MySQL-style
+// truthy boolean operand (nonzero is TRUE) rather than a strict predicate.
+// These helpers are lightweight accessors invoked directly from sql.y grammar
+// actions on freshly created raw nodes; they never consume parser status and
+// are safe to call with NULL, unlike setRawExprNodeIsPseudoColumn().
+bool isRawExprNodeTruthyBool(const SNode* pNode) {
+  return NULL != pNode && QUERY_NODE_RAW_EXPR == nodeType(pNode) &&
+         ((const SRawExprNode*)pNode)->isTruthyBool;
+}
+
+SNode* setRawExprNodeIsTruthyBool(SNode* pNode, bool isTruthyBool) {
+  if (NULL != pNode && QUERY_NODE_RAW_EXPR == nodeType(pNode)) {
+    ((SRawExprNode*)pNode)->isTruthyBool = isTruthyBool;
+  }
+  return pNode;
 }
 
 SNode* releaseRawExprNode(SAstCreateContext* pCxt, SNode* pNode) {

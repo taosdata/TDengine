@@ -50,6 +50,34 @@
   } while (0)
 
 int32_t taosParseShortWeekday(const char* str);
+
+// Reject a MySQL-style truthy (non-predicate) operand of OR/AND/XOR when the
+// statement contains no XOR token. The original strict predicate grammar only
+// allowed predicates as operands of logic operators, so enforcing this at the
+// logic operator rules keeps non-XOR SQL (and its legacy syntax errors)
+// unchanged. Ordinary expression contexts (SELECT items, CAST/IF/CASE args,
+// function args, search_condition roots) never reach these logic rules, so
+// they must not be gated here.
+static void rejectTruthyLogicOperandWithoutXor(SAstCreateContext* pCxt, const SNode* pLeft,
+                                               const SNode* pRight, const SToken* pOp) {
+  if (NULL == pCxt || pCxt->hasXor || TSDB_CODE_SUCCESS != pCxt->errCode) {
+    return;
+  }
+  if (!isRawExprNodeTruthyBool(pLeft) && !isRawExprNodeTruthyBool(pRight)) {
+    return;
+  }
+  if (NULL != pOp && NULL != pOp->z && '\0' != *pOp->z) {
+    pCxt->errCode = generateSyntaxErrMsg(&pCxt->msgBuf, TSDB_CODE_PAR_SYNTAX_ERROR, pOp->z);
+    return;
+  }
+  const char* pLookahead = pCxt->lookaheadPos >= 0
+                               ? pCxt->pQueryCxt->pSql + pCxt->lookaheadPos : NULL;
+  if (NULL != pLookahead && '\0' != *pLookahead) {
+    pCxt->errCode = generateSyntaxErrMsg(&pCxt->msgBuf, TSDB_CODE_PAR_SYNTAX_ERROR, pLookahead);
+  } else {
+    pCxt->errCode = generateSyntaxErrMsg(&pCxt->msgBuf, TSDB_CODE_PAR_INCOMPLETE_SQL);
+  }
+}
 }
 
 %syntax_error {
@@ -65,7 +93,11 @@ int32_t taosParseShortWeekday(const char* str);
 }
 
 %right LOWPREC.
+// RP/COMMA must rank above LOWPREC so parenthesized expressions close before
+// expr_or_subquery reductions, while staying below OR/XOR/AND for logic parsing.
+%left NK_RP NK_COMMA.
 %left OR.
+%left XOR.
 %left AND.
 %left UNION ALL MINUS EXCEPT INTERSECT.
 %left NK_PH.
@@ -2502,8 +2534,10 @@ tsma_name(A) ::= NK_ID(B).                                                      
 rsma_name(A) ::= NK_ID(B).                                                        { A = B; }
 
 /************************************************ expression **********************************************************/
-expr_or_subquery(A) ::= expression(B).                                            { A = B; }
-expr_or_subquery(A) ::= subquery(B).                                              { A = B; }
+expr_or_subquery(A) ::= expression(B). [LOWPREC]                                       { A = B; }
+// Give this reduction a precedence so it wins over other subquery wrappers
+// when boolean expressions accept expr_or_subquery as an operand.
+expr_or_subquery(A) ::= subquery(B). [LOWPREC]                                         { A = B; }
 
 expression(A) ::= literal(B).                                                     { A = B; }
 expression(A) ::= pseudo_column(B).                                               { A = B; (void)setRawExprNodeIsPseudoColumn(pCxt, A, true); }
@@ -3080,30 +3114,65 @@ in_predicate_value(A) ::= NK_LP(C) query_expression(B) NK_RP(D).                
 in_predicate_value(A) ::= NK_LP(C) subquery(B) NK_RP(D).                          { A = createRawExprNodeExt(pCxt, &C, &D, releaseRawExprNode(pCxt, B)); }
 
 /************************************************ boolean_value_expression ********************************************/
-boolean_value_expression(A) ::= boolean_primary(B).                               { A = B; }
-boolean_value_expression(A) ::= NOT(C) boolean_primary(B).                        {
+// predicate_expression is the original predicate-only boolean tree. Contexts such as
+// state_window keys must keep rejecting bare numeric/string truthy operands.
+predicate_expression(A) ::= boolean_primary(B).                                    { A = B; }
+predicate_expression(A) ::= NOT(C) boolean_primary(B).                             {
                                                                                     SToken e = getTokenFromRawExprNode(pCxt, B);
                                                                                     A = createRawExprNodeExt(pCxt, &C, &e, createLogicConditionNode(pCxt, LOGIC_COND_TYPE_NOT, releaseRawExprNode(pCxt, B), NULL));
                                                                                   }
-boolean_value_expression(A) ::=
-  boolean_value_expression(B) OR boolean_value_expression(C).                     {
+predicate_expression(A) ::=
+  predicate_expression(B) OR predicate_expression(C).                              {
                                                                                     SToken s = getTokenFromRawExprNode(pCxt, B);
                                                                                     SToken e = getTokenFromRawExprNode(pCxt, C);
                                                                                     A = createRawExprNodeExt(pCxt, &s, &e, createLogicConditionNode(pCxt, LOGIC_COND_TYPE_OR, releaseRawExprNode(pCxt, B), releaseRawExprNode(pCxt, C)));
                                                                                   }
-boolean_value_expression(A) ::=
-  boolean_value_expression(B) AND boolean_value_expression(C).                    {
+predicate_expression(A) ::=
+  predicate_expression(B) AND predicate_expression(C).                             {
                                                                                     SToken s = getTokenFromRawExprNode(pCxt, B);
                                                                                     SToken e = getTokenFromRawExprNode(pCxt, C);
                                                                                     A = createRawExprNodeExt(pCxt, &s, &e, createLogicConditionNode(pCxt, LOGIC_COND_TYPE_AND, releaseRawExprNode(pCxt, B), releaseRawExprNode(pCxt, C)));
                                                                                   }
 
-boolean_primary(A) ::= predicate(B).                                              { A = B; }
-boolean_primary(A) ::= NK_LP(C) boolean_value_expression(B) NK_RP(D).             { A = createRawExprNodeExt(pCxt, &C, &D, releaseRawExprNode(pCxt, B)); }
+// boolean_value_expression adds MySQL-style truthy operands (nonzero is true) and XOR.
+// [XOR] on the reductions lets AND continue inside predicate_expression while XOR
+// and OR force a switch to the outer truthy expression tree. Truthy-derived nodes
+// are marked so statements without XOR can be rejected with the legacy syntax error.
+boolean_value_expression(A) ::= predicate_expression(B). [XOR]                     { A = B; }
+boolean_value_expression(A) ::= expr_or_subquery(B). [XOR]                         { A = setRawExprNodeIsTruthyBool(B, true); }
+boolean_value_expression(A) ::= NK_LP(C) boolean_value_expression(B) NK_RP(D).     {
+                                                                                    A = setRawExprNodeIsTruthyBool(createRawExprNodeExt(pCxt, &C, &D, releaseRawExprNode(pCxt, B)), isRawExprNodeTruthyBool(B));
+                                                                                  }
+boolean_value_expression(A) ::=
+  boolean_value_expression(B) OR(O) boolean_value_expression(C).                   {
+                                                                                    rejectTruthyLogicOperandWithoutXor(pCxt, B, C, &O);
+                                                                                    SToken s = getTokenFromRawExprNode(pCxt, B);
+                                                                                    SToken e = getTokenFromRawExprNode(pCxt, C);
+                                                                                    bool truthy = isRawExprNodeTruthyBool(B) || isRawExprNodeTruthyBool(C);
+                                                                                    A = setRawExprNodeIsTruthyBool(createRawExprNodeExt(pCxt, &s, &e, createLogicConditionNode(pCxt, LOGIC_COND_TYPE_OR, releaseRawExprNode(pCxt, B), releaseRawExprNode(pCxt, C))), truthy);
+                                                                                  }
+boolean_value_expression(A) ::=
+  boolean_value_expression(B) XOR(O) boolean_value_expression(C).                  {
+                                                                                    rejectTruthyLogicOperandWithoutXor(pCxt, B, C, &O);
+                                                                                    SToken s = getTokenFromRawExprNode(pCxt, B);
+                                                                                    SToken e = getTokenFromRawExprNode(pCxt, C);
+                                                                                    bool truthy = isRawExprNodeTruthyBool(B) || isRawExprNodeTruthyBool(C);
+                                                                                    A = setRawExprNodeIsTruthyBool(createRawExprNodeExt(pCxt, &s, &e, createLogicConditionNode(pCxt, LOGIC_COND_TYPE_XOR, releaseRawExprNode(pCxt, B), releaseRawExprNode(pCxt, C))), truthy);
+                                                                                  }
+boolean_value_expression(A) ::=
+  boolean_value_expression(B) AND(O) boolean_value_expression(C).                  {
+                                                                                    rejectTruthyLogicOperandWithoutXor(pCxt, B, C, &O);
+                                                                                    SToken s = getTokenFromRawExprNode(pCxt, B);
+                                                                                    SToken e = getTokenFromRawExprNode(pCxt, C);
+                                                                                    bool truthy = isRawExprNodeTruthyBool(B) || isRawExprNodeTruthyBool(C);
+                                                                                    A = setRawExprNodeIsTruthyBool(createRawExprNodeExt(pCxt, &s, &e, createLogicConditionNode(pCxt, LOGIC_COND_TYPE_AND, releaseRawExprNode(pCxt, B), releaseRawExprNode(pCxt, C))), truthy);
+                                                                                  }
+
+boolean_primary(A) ::= predicate(B).                                                { A = B; }
+boolean_primary(A) ::= NK_LP(C) predicate_expression(B) NK_RP(D).                   { A = createRawExprNodeExt(pCxt, &C, &D, releaseRawExprNode(pCxt, B)); }
 
 /************************************************ common_expression ********************************************/
-common_expression(A) ::= expr_or_subquery(B).                                     { A = B; }
-common_expression(A) ::= boolean_value_expression(B).                             { A = B; }
+common_expression(A) ::= boolean_value_expression(B).                              { A = B; }
 
 /************************************************ from_clause_opt *********************************************************/
 from_clause_opt(A) ::= .                                                          { A = NULL; }
@@ -3415,7 +3484,7 @@ state_window_key_expr(A) ::= TBNAME(B).                                         
 state_window_key_expr(A) ::= function_expression(B).                              { A = B; }
 state_window_key_expr(A) ::= case_when_expression(B).                             { A = B; }
 state_window_key_expr(A) ::= if_expression(B).                                    { A = B; }
-state_window_key_expr(A) ::= boolean_value_expression(B).                         { A = B; }
+state_window_key_expr(A) ::= predicate_expression(B).                              { A = B; }
 
 %type state_window_key_list                                                       { SNodeList* }
 %destructor state_window_key_list                                                 { nodesDestroyList($$); }

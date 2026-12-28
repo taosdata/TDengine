@@ -568,6 +568,7 @@ static SKeyword keywordTable[] = {
     {"API_TOKEN",            TK_API_TOKEN},
     {"PARALLEL",             TK_PARALLEL},
     {"DIV",                  TK_DIV},
+    {"XOR",                  TK_XOR},
 };
 // clang-format on
 

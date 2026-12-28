@@ -838,6 +838,7 @@
 ,,y,.,./ci/pytest.sh pytest cases/10-Operators/06-Logical/test_and_or_coltag.py
 ,,y,.,./ci/pytest.sh pytest cases/10-Operators/06-Logical/test_logical_bugs.py
 ,,y,.,./ci/pytest.sh pytest cases/10-Operators/06-Logical/test_if_smoking.py
+,,y,.,./ci/pytest.sh pytest cases/10-Operators/06-Logical/test_xor.py
 ,,y,.,./ci/pytest.sh pytest cases/10-Operators/06-Logical/test_not_operator.py
 ,,y,.,./ci/pytest.sh pytest cases/10-Operators/06-Logical/test_unary_not.py
 # 11-Functions

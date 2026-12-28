@@ -119,9 +119,18 @@ static EDealRes doRewriteCondition(SNode** pNode, void* pContext) {
     if (LOGIC_COND_TYPE_NOT == pLogic->condType) {
       return DEAL_RES_CONTINUE;
     }
+    // XOR uses three-valued NULL semantics in sclExecLogic(): NULL XOR 1 is NULL,
+    // which filters out the row. Wrapping XOR operands with IS_TRUE converts NULL
+    // to FALSE first, turning NULL XOR 1 into TRUE and leaking NULL rows in
+    // WHERE/HAVING. Leave XOR operands unwrapped so NULLs are preserved, matching
+    // the scalar evaluation used for XOR in SELECT projections. Non-boolean
+    // operands are still normalized to bool by GET_TYPED_DATA /
+    // sclLogicVarToBool() in sclExecLogic(), so scalar and nested truthiness
+    // match the IS_TRUE path without collapsing NULL.
+    bool skipIsTrue = (LOGIC_COND_TYPE_XOR == pLogic->condType);
     SNode* pParam = NULL;
     FOREACH(pParam, pLogic->pParameterList) {
-      if (!isCondition(pParam)) {
+      if (!isCondition(pParam) && !skipIsTrue) {
         SNode* pIsTrue = NULL;
         if (TSDB_CODE_SUCCESS != rewriteIsTrue(pParam, &pIsTrue)) {
           ((SCalcConstContext*)pContext)->code = TSDB_CODE_OUT_OF_MEMORY;

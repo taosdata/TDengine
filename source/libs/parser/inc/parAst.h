@@ -40,7 +40,19 @@ typedef struct SAstCreateContext {
   int32_t                lookaheadPos;
   int32_t                trailingTriviaPos;
   SStreamCreateTimeInfo* pStreamTimeInfo;
+  // Set when the SQL contains a TK_XOR token. It only gates whether MySQL-style
+  // truthy boolean operands (SRawExprNode.isTruthyBool, see querynodes.h) are
+  // accepted by the grammar; non-XOR SQL retains the original strict predicate
+  // grammar and its legacy syntax errors. It does not alter the truthy marker
+  // semantics themselves.
+  bool                   hasXor;
 } SAstCreateContext;
+
+// Truthy boolean operand marker helpers used by SQL grammar actions (sql.y)
+// to tag wrappers derived from expr_or_subquery; see SRawExprNode.isTruthyBool
+// in querynodes.h for the underlying field.
+bool   isRawExprNodeTruthyBool(const SNode* pNode);
+SNode* setRawExprNodeIsTruthyBool(SNode* pNode, bool isTruthyBool);
 
 typedef enum EStreamOptionType {
   STREAM_TRIGGER_OPTION_WATERMARK = 1,

@@ -25860,6 +25860,13 @@ static bool fqExprIsPushable(SNode* pExpr, SScanLogicNode* pScan, const SExtSour
 
     case QUERY_NODE_LOGIC_CONDITION: {
       SLogicConditionNode* pLogic = (SLogicConditionNode*)pExpr;
+      // Logical XOR has no portable equivalent in every remote dialect. Keep
+      // it local at plan time: a render-time EXT_SYNTAX_UNSUPPORTED would be
+      // charged as a pushdown failure by the executor.
+      if (LOGIC_COND_TYPE_XOR == pLogic->condType) {
+        planDebug("FQ-push: logical XOR keep local - no portable remote dialect equivalent");
+        return false;
+      }
       SNode* pChild = NULL;
       FOREACH(pChild, pLogic->pParameterList) {
         if (!fqExprIsPushable(pChild, pScan, pCap, pOverlay, pPlanCxt)) return false;

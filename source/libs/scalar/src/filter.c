@@ -5361,7 +5361,9 @@ EDealRes fltReviseRewriter(SNode **pNode, void *pContext) {
 
       cell = cell->pNext;
     }
-    if (node->condType == LOGIC_COND_TYPE_NOT) {
+    // NOT and XOR cannot be expressed by the range-only filter groups:
+    // NOT needs scalar inversion and XOR needs three-valued NULL handling.
+    if (node->condType == LOGIC_COND_TYPE_NOT || node->condType == LOGIC_COND_TYPE_XOR) {
       stat->scalarMode = true;
     }
 
@@ -6433,6 +6435,18 @@ int32_t fltOptimizeNodes(SFilterInfo *pInfo, SNode **pNode) {
   fltSclFreeRangeExpr(pInfo->sclCtx.orRangeExpr);
   pInfo->sclCtx.orRangeExpr = NULL;
   pInfo->sclCtx.hasOrCondition = fltSclHasOrCondition(*pNode, 0);
+  // XOR is not expressible as a range-only CNF/DNF expression. The scalar
+  // evaluator already applies three-valued NULL semantics; skipping range
+  // optimization avoids leaking NULL rows through an incorrect prefilter.
+  // This guard relies on XOR appearing at the top level: the operator
+  // collectors below only recurse into AND, so a nested XOR is never collected.
+  if (QUERY_NODE_LOGIC_CONDITION == nodeType(*pNode) &&
+      LOGIC_COND_TYPE_XOR == ((SLogicConditionNode *)*pNode)->condType) {
+    fltDebug("skip scalar range optimization for XOR condition");
+    colRangeList = pInfo->sclCtx.fltSclRange;
+    pInfo->sclCtx.fltSclRange = NULL;
+    goto _return;
+  }
   if (pInfo->sclCtx.hasOrCondition) {
     int32_t budget = FLT_SCL_RANGE_EXPR_BUDGET;
     FLT_ERR_JRET(fltSclBuildRangeExpr(*pNode, &budget, NULL, false, &pInfo->sclCtx.orRangeExpr));

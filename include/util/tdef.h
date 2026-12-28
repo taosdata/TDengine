@@ -257,6 +257,7 @@ typedef enum ELogicConditionType {
   LOGIC_COND_TYPE_AND = 1,
   LOGIC_COND_TYPE_OR,
   LOGIC_COND_TYPE_NOT,
+  LOGIC_COND_TYPE_XOR,
 } ELogicConditionType;
 
 typedef enum EQuantifyType {

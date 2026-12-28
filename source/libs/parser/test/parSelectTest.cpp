@@ -3536,4 +3536,26 @@ TEST_F(ParserSelectTest, joinDuplicateTableAliasRejected) {
       "CROSS JOIN (SELECT ts FROM st1s1)");
 }
 
+TEST_F(ParserSelectTest, LogicalXorSyntaxAndPrecedence) {
+  useDb("root", "test");
+
+  // Without XOR, bare scalar expressions as AND/OR operands must still be
+  // rejected at the operator, preserving the legacy syntax error.
+  run("SELECT 1 + 1 AND 1 FROM t1", TSDB_CODE_PAR_SYNTAX_ERROR, PARSER_STAGE_PARSE);
+  run("SELECT 1 OR 2 FROM t1", TSDB_CODE_PAR_SYNTAX_ERROR, PARSER_STAGE_PARSE);
+
+  // With XOR, MySQL-style truthy boolean operands are accepted.
+  run("SELECT 1 XOR 0 FROM t1");
+  run("SELECT c1 XOR 1 FROM t1 WHERE c1 XOR 2");
+  run("SELECT c1 FROM t1 WHERE 1 + 1 XOR 1");
+
+  // Parentheses and precedence: AND > XOR > OR.
+  run("SELECT 1 OR 1 XOR 0 AND 1 FROM t1");
+  run("SELECT (1 OR 1) XOR (0 OR 0) FROM t1");
+  run("SELECT 1 XOR (1 OR 0) FROM t1");
+
+  // XOR in a later statement must not relax the grammar for the first one.
+  run("SELECT 1 OR 2 FROM t1; SELECT 1 XOR 0", TSDB_CODE_PAR_SYNTAX_ERROR, PARSER_STAGE_PARSE);
+}
+
 }  // namespace ParserTest
