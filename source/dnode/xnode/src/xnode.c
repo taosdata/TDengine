@@ -55,6 +55,10 @@ void xndClose(SXnode *pXnode) {
 
 int32_t mndOpenXnd(const SXnodeOpt *pOption) {
   int32_t code = 0;
+  if (pOption->upLen < 0 || pOption->upLen >= XNODE_USER_PASS_LEN) {
+    xndError("xnode: invalid user pass length:%d", pOption->upLen);
+    return TSDB_CODE_INVALID_MSG;
+  }
   SXnode *pXnode = xndInstance();
   pXnode->dnodeId = pOption->dnodeId;
   pXnode->clusterId = pOption->clusterId;
