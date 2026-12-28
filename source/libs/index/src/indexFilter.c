@@ -2010,8 +2010,6 @@ int32_t doFilterTag(SNode *pFilterNode, SIndexMetaArg *metaArg, SArray *result, 
     // SFLT_NOT_INDEX must scan all child tables instead.
     sifFreeParam(&param);
     return TSDB_CODE_SUCCESS;
-  } else {
-    *status = param.status;
   }
 
   int32_t appendCode = sifAppendUids(result, param.result);
@@ -2019,6 +2017,9 @@ int32_t doFilterTag(SNode *pFilterNode, SIndexMetaArg *metaArg, SArray *result, 
     sifFreeParam(&param);
     return appendCode;
   }
+  // Only report the index as used after its candidate set reached the caller: a failed
+  // append leaves result empty/partial and must not be read as an authoritative empty set.
+  *status = param.status;
 
   sifFreeParam(&param);
   return TSDB_CODE_SUCCESS;
