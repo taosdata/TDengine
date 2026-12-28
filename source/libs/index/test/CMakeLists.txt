@@ -20,6 +20,7 @@ IF(NOT TD_DARWIN)
   add_executable(idxUtilUT "")
   add_executable(idxJsonUT "")
   add_executable(idxFstUtilUT "")
+  add_executable(idxFilterUT "")
 
   target_sources(idxTest
     PRIVATE
@@ -46,6 +47,10 @@ IF(NOT TD_DARWIN)
   target_sources(idxFstUtilUT
     PRIVATE
     "fstUtilUT.cc"
+  )
+  target_sources(idxFilterUT
+    PRIVATE
+    "indexFilterUT.cc"
   )
 
   target_include_directories(idxTest
@@ -91,6 +96,11 @@ IF(NOT TD_DARWIN)
     "${CMAKE_CURRENT_SOURCE_DIR}/../inc"
   )
   target_include_directories(idxFstUtilUT
+    PUBLIC
+    "${TD_SOURCE_DIR}/include/libs/index"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../inc"
+  )
+  target_include_directories(idxFilterUT
     PUBLIC
     "${TD_SOURCE_DIR}/include/libs/index"
     "${CMAKE_CURRENT_SOURCE_DIR}/../inc"
@@ -147,6 +157,13 @@ IF(NOT TD_DARWIN)
     common
     index
   )
+  DEP_ext_gtest(idxFilterUT)
+  target_link_libraries(idxFilterUT PRIVATE
+    os
+    util
+    common
+    index
+  )
 
   add_test(
     NAME idxJsonUT
@@ -172,5 +189,9 @@ IF(NOT TD_DARWIN)
   add_test(
     NAME idxFstTest
     COMMAND idxFstTest
+  )
+  add_test(
+    NAME idxFilterUT
+    COMMAND idxFilterUT
   )
 ENDIF()
