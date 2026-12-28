@@ -154,18 +154,29 @@ class ParserTestBaseImpl {
   // collectMetaKey() runs before any catalog access, so this covers failures raised while
   // the parser meta cache keys are being built.
   void runCollectMetaKeyOnly(const string& sql, int32_t expect) {
+    ++sqlNo_;
+    if (caseEnv_.numOfSkipSql_ > 0) {
+      --(caseEnv_.numOfSkipSql_);
+      return;
+    }
+    if (caseEnv_.numOfLimitSql_ > 0 && caseEnv_.numOfLimitSql_ == sqlNum_) {
+      return;
+    }
+    ++sqlNum_;
+
     reset(expect, PARSER_STAGE_PARSE, TEST_INTERFACE_ASYNC_INTERNAL);
     stmtEnv_.checkFunc_ = "collectMetaKey";
     try {
       SParseContext cxt = {0};
       setParseContext(sql, &cxt, true);
       unique_ptr<SQuery*, void (*)(SQuery**)> query((SQuery**)taosMemoryCalloc(1, sizeof(SQuery*)), destroyQuery);
-      bool                                    request = true;
-      unique_ptr<SParseMetaCache, function<void(SParseMetaCache*)> > metaCache(
-          new SParseMetaCache(), bind(destoryParseMetaCacheWarpper, _1, cref(request)));
+      // Same teardown as the async interface path: release the cached meta results.
+      unique_ptr<SParseMetaCache, void (*)(SParseMetaCache*)> metaCache(
+          new SParseMetaCache(), [](SParseMetaCache* p) { destoryParseMetaCacheWarpper(p, true); });
       doParse(&cxt, query.get());
       doCollectMetaKey(&cxt, *(query.get()), metaCache.get());
     } catch (const TerminateFlag& e) {
+      // collectMetaKey returned the expected non-zero code: test passed
       return;
     } catch (...) {
       dump();

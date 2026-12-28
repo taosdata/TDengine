@@ -193,7 +193,7 @@ TEST_F(ParserShowToUseTest, showTablesOverlongDbName) {
 
   // The database name is only length-checked after the meta keys are collected, so the
   // "<acct>.<db>" key built for the parser meta cache must be bounds-checked itself.
-  std::string longDb(TSDB_TABLE_FNAME_LEN + 64, 0x64);
+  std::string longDb(TSDB_TABLE_FNAME_LEN + 64, 'd');
 
   runCollectMetaKeyOnly("SHOW " + longDb + ".tables", TSDB_CODE_TSC_INVALID_DB_LENGTH);
 
