@@ -472,6 +472,61 @@ class SourceSyncTest(unittest.TestCase):
             self.assertEqual(mirror.returncode, 0, mirror.stderr)
             self.assertEqual(mirror.stdout.strip(), ci.CARGO_GIT_MIRRORS[0][0])
 
+    def test_require_command_prefers_gcc_from_existing_path(self):
+        environment = {"PATH": "visual-studio-tools"}
+        with patch.object(ci.shutil, "which", return_value=r"C:\existing\gcc.exe") as which:
+            ci.require_command("gcc", environment)
+
+        which.assert_called_once_with("gcc", path="visual-studio-tools")
+        self.assertEqual(environment["PATH"], "visual-studio-tools")
+
+    def test_require_command_adds_legacy_gcc_path_when_not_on_path(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            gcc = Path(temporary) / "mingw64" / "bin" / "gcc.exe"
+            gcc.parent.mkdir(parents=True)
+            gcc.write_bytes(b"")
+            environment = {"PATH": "visual-studio-tools"}
+            output = io.StringIO()
+            with patch.dict(os.environ, {"WIN_GCC": str(gcc)}), \
+                 patch.object(ci.shutil, "which", return_value=None), \
+                 redirect_stdout(output):
+                ci.require_command("gcc", environment)
+
+        self.assertEqual(
+            environment["PATH"],
+            f"{gcc.parent}{os.pathsep}visual-studio-tools",
+        )
+        self.assertIn(f"[windows-ci] using gcc: {gcc}", output.getvalue())
+
+    def test_build_requires_gcc_for_cgo_adapter(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "source"
+            debug_dir = root / "debug"
+            source.mkdir()
+            environment = {"PATH": "visual-studio-tools"}
+            required = []
+
+            def require_command(name, env):
+                required.append(name)
+                if name == "gcc":
+                    raise RuntimeError("gcc required")
+
+            with patch.object(ci, "require_env"), \
+                 patch.object(ci, "sync_source"), \
+                 patch.object(ci, "prepare_external_build"), \
+                 patch.object(ci, "stop_processes"), \
+                 patch.object(ci, "remove_build_directory"), \
+                 patch.object(ci, "visual_studio_environment", return_value=environment), \
+                 patch.object(ci, "require_command", side_effect=require_command), \
+                 patch.object(ci, "install_go_toolchain"), \
+                 patch.object(ci, "ensure_rust_toolchain"), \
+                 patch.object(ci, "prefetch_cargo_dependencies"):
+                with self.assertRaisesRegex(RuntimeError, "gcc required"):
+                    ci.build(source, debug_dir, root / "artifacts")
+
+        self.assertEqual(required, ["cl", "cmake", "jom", "go", "cargo", "gcc"])
+
     def test_changing_shallow_runner_and_broken_workspace(self):
         with tempfile.TemporaryDirectory() as temporary, \
              patch.object(ci, "stop_build_processes"), patch.object(ci, "stop_processes"), \
