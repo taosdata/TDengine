@@ -39,8 +39,6 @@ jobs:
   build:
     runs-on: ubuntu-latest
     name: Build and test enterprise on ubuntu-latest
-    env:
-      TDENGINE_NIGHTLY_PACKAGE: tsdb-nightly-dev-linux-x64
 
     steps:
       - name: Checkout the repository
@@ -55,6 +53,19 @@ jobs:
         run: |
           sudo apt update -y
           sudo apt install -y build-essential cmake libgeos-dev
+
+      - name: Select TDengine nightly package
+        run: |
+          branch="${{ github.base_ref }}"
+          if [ -z "$branch" ]; then
+            branch="${{ github.ref_name }}"
+          fi
+          case "$branch" in
+            main) package="tsdb-nightly-main-linux-x64" ;;
+            dev) package="tsdb-nightly-dev-linux-x64" ;;
+            *) package="tsdb-nightly-3.0" ;;
+          esac
+          echo "TDENGINE_NIGHTLY_PACKAGE=$package" >> "$GITHUB_ENV"
 
       - name: Get TDengine
         env:

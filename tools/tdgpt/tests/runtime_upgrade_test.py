@@ -817,6 +817,7 @@ def test_detached_cli_worker_persists_upgrade_and_rollback(tmp_path, schema_vers
     shutil.copy2(release, metadata_dir / "tsfm-release.json")
     config = root / "config.py"
     config.write_text("\n".join(f"{key} = {str(value)!r}" for key, value in {
+        "log_dir": root / "logs", "data_dir": root / "data",
         "tsfm_model_dir": root / "models", "model_venvs_dir": venv.parent, "tsfm_venv": venv,
         "resource_dir": root / "resources", "python_runtime_dir": sys.base_prefix,
     }.items()) + "\nmodels = {}\n")

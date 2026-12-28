@@ -388,6 +388,8 @@ class Config:
 
     def _load_config(self, config_path: Optional[str] = None):
         """从 taosanode.config.py 加载配置"""
+        self.log_dir = DEFAULT_LOG_DIR
+        self.data_dir = DEFAULT_DATA_DIR
         if config_path is None:
             config_path = os.path.join(self.cfg_dir, "taosanode.config.py")
 
@@ -433,13 +435,24 @@ class Config:
             spec.loader.exec_module(config_module)
 
             # Extract paths from config
+            configured_log_dir = getattr(config_module, 'log_dir', None)
+            app_log = getattr(config_module, 'app_log', None)
+            if configured_log_dir:
+                self.log_dir = configured_log_dir
+            elif app_log:
+                self.log_dir = os.path.dirname(os.path.abspath(app_log))
+
+            configured_data_dir = getattr(config_module, 'data_dir', None)
+            if configured_data_dir:
+                self.data_dir = configured_data_dir
+
             if hasattr(config_module, 'pidfile'):
                 self.pid_file = config_module.pidfile
             else:
                 self.pid_file = PID_FILE
 
-            if hasattr(config_module, 'app_log'):
-                self.app_log = config_module.app_log
+            if app_log:
+                self.app_log = app_log
             else:
                 self.app_log = os.path.join(self.log_dir, "taosanode.app.log")
 
@@ -524,6 +537,8 @@ class Config:
                 f"Failed to load config {config_path}: {e}; falling back to built-in defaults",
                 exc_info=True,
             )
+            self.log_dir = DEFAULT_LOG_DIR
+            self.data_dir = DEFAULT_DATA_DIR
             self.pid_file = PID_FILE
             self.app_log = os.path.join(self.log_dir, "taosanode.app.log")
             self.model_dir = _default_model_dir(self.install_dir, self.data_dir)

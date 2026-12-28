@@ -6,7 +6,7 @@ This project provides a Dockerized version of the TDengine TSDB application. It 
 
 ## Project Structure
 
-```
+```text
 source/taos-community/packaging/docker/v3/tsdb/
                               # Docker build files for TDengine TSDB v3.3.8.8+
 │── Dockerfile.base           # Dockerfile for the base image
@@ -26,7 +26,6 @@ source/taos-community/packaging/docker/v3/tsdb/
 - Download the TDengine TSDB Enterprise or TSDB OSS installation package to the `source/taos-community/packaging/docker/v3/tsdb` directory
   - [TDengine TSDB Enterprise Download](https://www.taosdata.com/download-center?product=TDengine+TSDB-Enterprise&version=3.3.8.8&platform=Docker&architecture=x64)
   - [TDengine TSDB OSS Download](https://www.taosdata.com/download-center?product=TDengine+TSDB-OSS&version=3.3.8.8&platform=Docker&architecture=x64)
-
 
 Enterprise builds for the 3.3.6 release line are supported from 3.3.6.67 onward.
 Installation packages support both `.tar.gz` and `.tar.xz`. Use a Linux package that matches the image architecture: `linux-x64` for `linux/amd64`, or `linux-arm64` for `linux/arm64`. Building the Enterprise base requires access to the Debian package repositories to install `openjdk-17-jre-headless` and its dependencies.

@@ -47,7 +47,7 @@ jobs:
       - name: Install system dependencies
         run: |
           sudo apt update -y
-          sudo apt install -y build-essential cmake libgeos-dev
+          sudo apt install -y build-essential cmake libgeos-dev automake
 
       - name: Get CMake
         uses: lukka/get-cmake@latest

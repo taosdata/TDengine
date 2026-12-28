@@ -791,7 +791,7 @@ TEST_F(StreamTimeAlignWire, HistoryMetadataPresenceUsesTheExistingFlagsByte) {
     ASSERT_EQ(0, tDeserializeSTriggerPullRequest(bytes.data(), size, &decoded));
     EXPECT_TRUE(decoded.base.supportsTaskNotReady);
     EXPECT_TRUE(decoded.tsdbMetaReq.withWindowPresence);
-    bytes.back() = 1;
+    bytes.at(bytes.size() - 1) = 1;
     ASSERT_EQ(0, tDeserializeSTriggerPullRequest(bytes.data(), size, &decoded));
     EXPECT_FALSE(decoded.tsdbMetaReq.withWindowPresence);
   }
