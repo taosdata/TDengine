@@ -916,7 +916,9 @@ static int32_t doGroupResultSlimit(SSDataBlock* pRes, SLimitInfo* pLimitInfo) {
   }
 
   if (pLimitInfo->slimit.limit >= 0 && pRes->info.rows > 0) {
-    int32_t remainRows = pLimitInfo->slimit.limit - pLimitInfo->numOfOutputGroups;
+    // slimit.limit is a 64-bit value from SQL LIMIT; keep the remaining budget
+    // 64-bit so limits at or above 2^31 don't wrap and trim the emitted rows.
+    int64_t remainRows = pLimitInfo->slimit.limit - pLimitInfo->numOfOutputGroups;
     if (pRes->info.rows > remainRows) {
       blockDataKeepFirstNRows(pRes, remainRows);
     }
