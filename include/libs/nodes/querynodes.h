@@ -1394,6 +1394,11 @@ typedef struct SDeleteStmt {
   SNode*      pFirstFunc;  // the start timestamp when the data was actually deleted
   SNode*      pLastFunc;   // the end timestamp when the data was actually deleted
   SNode*      pTagCond;       // pWhere divided into pTagCond, pColumnFilter and timeRange
+  // Index-eligible subset of pTagCond, used to pre-filter the child table list through the tag
+  // index before the exact pTagCond evaluation runs. filterPartitionCond clones a
+  // COND_TYPE_TAG_INDEX condition into both outputs, so this is always a (possibly coarser)
+  // duplicate of part of pTagCond and never the sole filter -- correctness never depends on it.
+  SNode*      pTagIndexCond;
   SNode*      pColumnFilter;  // ordinary(non-pk, non-tag) column filter, NULL if not used
   STimeWindow timeRange;
   uint8_t     precision;

@@ -72,6 +72,107 @@ TEST_F(ParserInitialDTest, deleteColumnFilter) {
   run("DELETE FROM t1 WHERE c1 > 10 OR c1 < 0");
 }
 
+// The index-eligible part of a tag condition has to reach SDeleteStmt::pTagIndexCond, otherwise the
+// vnode has no way to narrow the child table list through the tag index and falls back to reading
+// every child table's tags. pTagCond must keep carrying the exact condition either way, since the
+// index filter is only ever a pre-filter.
+TEST_F(ParserInitialDTest, deleteTagIndexCond) {
+  useDb("root", "test");
+
+  bool expectTagIndexCond = false;
+  bool expectTagCond = false;
+  setCheckDdlFunc([&](const SQuery* pQuery, ParserStage stage) {
+    ASSERT_EQ(nodeType(pQuery->pRoot), QUERY_NODE_DELETE_STMT);
+    SDeleteStmt* pStmt = (SDeleteStmt*)pQuery->pRoot;
+    ASSERT_EQ(nullptr != pStmt->pTagIndexCond, expectTagIndexCond);
+    ASSERT_EQ(nullptr != pStmt->pTagCond, expectTagCond);
+    // The two must stay independent nodes: both are cloned on into the scan, and the statement
+    // destructor frees each of them.
+    if (nullptr != pStmt->pTagIndexCond) {
+      ASSERT_NE(pStmt->pTagIndexCond, pStmt->pTagCond);
+    }
+  });
+
+  // an indexed tag yields both the index pre-filter and the exact condition
+  expectTagIndexCond = true;
+  expectTagCond = true;
+  run("DELETE FROM st3 WHERE idxtag = 10");
+
+  // ... and still does when combined with a time range, which is the shape this change targets
+  expectTagIndexCond = true;
+  expectTagCond = true;
+  run("DELETE FROM st3 WHERE ts > now - 2d AND ts < now - 1d AND idxtag = 10");
+
+  // a tag without an index classifies as COND_TYPE_TAG, so only the exact condition is produced
+  expectTagIndexCond = false;
+  expectTagCond = true;
+  run("DELETE FROM st3 WHERE tag2 = 'foo'");
+
+  // a mixed AND of an indexed and an unindexed tag keeps both outputs: the exact condition
+  // carries both tags while the index pre-filter only carries the index-eligible one
+  expectTagIndexCond = true;
+  expectTagCond = true;
+  run("DELETE FROM st3 WHERE idxtag = 10 AND tag2 = 'foo'");
+
+  // an OR mixing an indexed and an unindexed tag is classified as a whole; the exact condition
+  // must still be present so the index result (NOT_INDEX) falls back to the per-table check
+  expectTagIndexCond = true;
+  expectTagCond = true;
+  run("DELETE FROM st3 WHERE idxtag = 10 OR tag2 = 'foo'");
+
+  expectTagIndexCond = false;
+  expectTagCond = true;
+  run("DELETE FROM st1 WHERE ts > now - 2d AND tag1 = 10");
+
+  // no tag condition at all
+  expectTagIndexCond = false;
+  expectTagCond = false;
+  run("DELETE FROM st3 WHERE ts > now - 2d AND ts < now - 1d");
+
+  expectTagIndexCond = false;
+  expectTagCond = false;
+  run("DELETE FROM t1 WHERE ts > now - 2d");
+}
+
+// An indexed tag combined with an ordinary column filter has to keep all three outputs separate:
+// the column filter switches the plan into deleteRangeMode, and the tag index must still be usable
+// to narrow the scan that feeds it.
+TEST_F(ParserInitialDTest, deleteTagIndexCondWithColumnFilter) {
+  useDb("root", "test");
+
+  bool expectTagIndexCond = true;
+  bool expectTagCond = true;
+  setCheckDdlFunc([&](const SQuery* pQuery, ParserStage stage) {
+    ASSERT_EQ(nodeType(pQuery->pRoot), QUERY_NODE_DELETE_STMT);
+    SDeleteStmt* pStmt = (SDeleteStmt*)pQuery->pRoot;
+    ASSERT_EQ(pStmt->pTagIndexCond != nullptr, expectTagIndexCond);
+    ASSERT_EQ(pStmt->pTagCond != nullptr, expectTagCond);
+    ASSERT_NE(pStmt->pColumnFilter, nullptr);
+    if (pStmt->pTagIndexCond != nullptr) {
+      ASSERT_NE(pStmt->pTagIndexCond, pStmt->pTagCond);
+    }
+  });
+
+  run("DELETE FROM st3 WHERE idxtag = 10 AND c1 > 10");
+
+  // several ordinary column predicates merge into a top-level AND column filter while the tag
+  // conditions remain independent of it
+  run("DELETE FROM st3 WHERE idxtag = 10 AND c1 > 10 AND c1 < 20");
+
+  // the same shape with an explicit time window
+  run("DELETE FROM st3 WHERE ts > now - 2d AND ts < now - 1d AND idxtag = 10 AND c1 > 10 AND c1 < 20");
+
+  run("DELETE FROM st3 WHERE idxtag = 10 AND (c1 > 10 OR c1 < 0)");
+
+  // several tag conditions stay independent of the column filter
+  run("DELETE FROM st3 WHERE idxtag = 10 AND tag2 = 'foo' AND c1 > 10 AND c1 < 20");
+
+  // an unindexed tag yields the exact condition only, still paired with the column filter
+  expectTagIndexCond = false;
+  expectTagCond = true;
+  run("DELETE FROM st3 WHERE tag2 = 'foo' AND c1 > 10 AND c1 < 20");
+}
+
 TEST_F(ParserInitialDTest, deleteSemanticCheck) {
   useDb("root", "test");
 

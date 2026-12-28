@@ -3303,6 +3303,263 @@ TEST(columnTest, match_filter_two_units_same_pattern) {
   DestroyRegexCache();
 }
 
+namespace {
+
+SNode *flttMakeTagColumn(bool hasIndex, const char *colName) {
+  SNode *pNode = NULL;
+  if (nodesMakeNode(QUERY_NODE_COLUMN, &pNode) != TSDB_CODE_SUCCESS || pNode == NULL) {
+    return NULL;
+  }
+  SColumnNode *pCol = (SColumnNode *)pNode;
+  pCol->node.resType.type = TSDB_DATA_TYPE_INT;
+  pCol->node.resType.bytes = sizeof(int32_t);
+  pCol->colType = COLUMN_TYPE_TAG;
+  pCol->hasIndex = hasIndex;
+  pCol->colId = hasIndex ? 101 : 102;
+  snprintf(pCol->dbName, sizeof(pCol->dbName), "db");
+  snprintf(pCol->tableName, sizeof(pCol->tableName), "st");
+  snprintf(pCol->tableAlias, sizeof(pCol->tableAlias), "st");
+  snprintf(pCol->colName, sizeof(pCol->colName), "%s", colName);
+  return pNode;
+}
+
+SNode *flttMakeTsColumn(void) {
+  SNode *pNode = NULL;
+  if (nodesMakeNode(QUERY_NODE_COLUMN, &pNode) != TSDB_CODE_SUCCESS || pNode == NULL) {
+    return NULL;
+  }
+  SColumnNode *pCol = (SColumnNode *)pNode;
+  pCol->node.resType.type = TSDB_DATA_TYPE_TIMESTAMP;
+  pCol->node.resType.bytes = sizeof(int64_t);
+  pCol->colType = COLUMN_TYPE_COLUMN;
+  pCol->colId = PRIMARYKEY_TIMESTAMP_COL_ID;
+  pCol->isPrimTs = true;
+  snprintf(pCol->dbName, sizeof(pCol->dbName), "db");
+  snprintf(pCol->tableName, sizeof(pCol->tableName), "st");
+  snprintf(pCol->tableAlias, sizeof(pCol->tableAlias), "st");
+  snprintf(pCol->colName, sizeof(pCol->colName), "ts");
+  return pNode;
+}
+
+SNode *flttMakeTagEq(const char *colName, bool hasIndex, int32_t value) {
+  SNode *pCol = flttMakeTagColumn(hasIndex, colName);
+  SNode *pVal = NULL;
+  SNode *pOp = NULL;
+  int32_t code = TSDB_CODE_SUCCESS;
+  if (pCol == NULL) {
+    return NULL;
+  }
+  code = flttMakeValueNode(&pVal, TSDB_DATA_TYPE_INT, &value);
+  if (code == TSDB_CODE_SUCCESS) {
+    code = flttMakeOpNode(&pOp, OP_TYPE_EQUAL, TSDB_DATA_TYPE_BOOL, pCol, pVal);
+  }
+  if (code != TSDB_CODE_SUCCESS) {
+    nodesDestroyNode(pCol);
+    nodesDestroyNode(pVal);
+    nodesDestroyNode(pOp);
+    return NULL;
+  }
+  return pOp;
+}
+
+SNode *flttMakeTsGreater(int64_t value) {
+  SNode *pCol = flttMakeTsColumn();
+  SNode *pVal = NULL;
+  SNode *pOp = NULL;
+  int32_t code = TSDB_CODE_SUCCESS;
+  if (pCol == NULL) {
+    return NULL;
+  }
+  code = flttMakeValueNode(&pVal, TSDB_DATA_TYPE_TIMESTAMP, &value);
+  if (code == TSDB_CODE_SUCCESS) {
+    code = flttMakeOpNode(&pOp, OP_TYPE_GREATER_THAN, TSDB_DATA_TYPE_BOOL, pCol, pVal);
+  }
+  if (code != TSDB_CODE_SUCCESS) {
+    nodesDestroyNode(pCol);
+    nodesDestroyNode(pVal);
+    nodesDestroyNode(pOp);
+    return NULL;
+  }
+  return pOp;
+}
+
+struct FlttTagColUse {
+  bool hasIndexed;
+  bool hasUnindexed;
+};
+
+EDealRes flttCollectTagColUse(SNode *pNode, void *pContext) {
+  if (QUERY_NODE_COLUMN == nodeType(pNode)) {
+    const SColumnNode *pCol = (const SColumnNode *)pNode;
+    if (COLUMN_TYPE_TAG == pCol->colType) {
+      FlttTagColUse *pUse = (FlttTagColUse *)pContext;
+      if (pCol->hasIndex) {
+        pUse->hasIndexed = true;
+      } else {
+        pUse->hasUnindexed = true;
+      }
+    }
+  }
+  return DEAL_RES_CONTINUE;
+}
+
+FlttTagColUse flttTagColUseOf(SNode *pNode) {
+  FlttTagColUse use = {false, false};
+  if (pNode != NULL) {
+    nodesWalkExpr(pNode, flttCollectTagColUse, &use);
+  }
+  return use;
+}
+
+}  // namespace
+
+// The DELETE tag pre-filter relies on two invariants of filterPartitionCond:
+//   - pTagIndexCond is only emitted together with the exact pTagCond;
+//   - pTagIndexCond only carries the index-eligible part, so it can be coarser than pTagCond but
+//     never drop a predicate that pTagCond keeps for the same AND conjunct.
+TEST(filterPartitionTest, indexedAndUnindexedTagConjuncts) {
+  SNode *parts[] = {flttMakeTagEq("idxtag", true, 10), flttMakeTagEq("tag2", false, 20)};
+  SNode *pCond = NULL;
+  ASSERT_EQ(flttMakeLogicNode(&pCond, LOGIC_COND_TYPE_AND, parts, 2), TSDB_CODE_SUCCESS);
+
+  SNode *pRemain = pCond;
+  SNode *pPrimary = NULL;
+  SNode *pIndex = NULL;
+  SNode *pTag = NULL;
+  SNode *pOther = NULL;
+  ASSERT_EQ(filterPartitionCond(&pRemain, &pPrimary, &pIndex, &pTag, &pOther), TSDB_CODE_SUCCESS);
+
+  EXPECT_EQ(pRemain, nullptr);
+  EXPECT_EQ(pPrimary, nullptr);
+  EXPECT_EQ(pOther, nullptr);
+  ASSERT_NE(pIndex, nullptr);
+  ASSERT_NE(pTag, nullptr);
+  EXPECT_NE(pIndex, pTag);
+
+  FlttTagColUse indexUse = flttTagColUseOf(pIndex);
+  EXPECT_TRUE(indexUse.hasIndexed);
+  EXPECT_FALSE(indexUse.hasUnindexed);
+  FlttTagColUse tagUse = flttTagColUseOf(pTag);
+  EXPECT_TRUE(tagUse.hasIndexed);
+  EXPECT_TRUE(tagUse.hasUnindexed);
+
+  nodesDestroyNode(pIndex);
+  nodesDestroyNode(pTag);
+  nodesDestroyNode(pPrimary);
+  nodesDestroyNode(pOther);
+  nodesDestroyNode(pRemain);
+}
+
+TEST(filterPartitionTest, unindexedTagConjunctsKeepExactCondOnly) {
+  SNode *parts[] = {flttMakeTagEq("tag2", false, 20), flttMakeTagEq("tag3", false, 30)};
+  SNode *pCond = NULL;
+  ASSERT_EQ(flttMakeLogicNode(&pCond, LOGIC_COND_TYPE_AND, parts, 2), TSDB_CODE_SUCCESS);
+
+  SNode *pRemain = pCond;
+  SNode *pPrimary = NULL;
+  SNode *pIndex = NULL;
+  SNode *pTag = NULL;
+  SNode *pOther = NULL;
+  ASSERT_EQ(filterPartitionCond(&pRemain, &pPrimary, &pIndex, &pTag, &pOther), TSDB_CODE_SUCCESS);
+
+  EXPECT_EQ(pIndex, nullptr);
+  ASSERT_NE(pTag, nullptr);
+  FlttTagColUse tagUse = flttTagColUseOf(pTag);
+  EXPECT_FALSE(tagUse.hasIndexed);
+  EXPECT_TRUE(tagUse.hasUnindexed);
+
+  nodesDestroyNode(pTag);
+  nodesDestroyNode(pPrimary);
+  nodesDestroyNode(pOther);
+  nodesDestroyNode(pRemain);
+}
+
+// An OR mixing an indexed and an unindexed tag is classified as a whole: the index condition is
+// equal to the exact condition, so the index layer reports NOT_INDEX and the exact filter decides.
+TEST(filterPartitionTest, orMixingIndexedAndUnindexedTagsStaysCoarser) {
+  SNode *parts[] = {flttMakeTagEq("idxtag", true, 10), flttMakeTagEq("tag2", false, 20)};
+  SNode *pCond = NULL;
+  ASSERT_EQ(flttMakeLogicNode(&pCond, LOGIC_COND_TYPE_OR, parts, 2), TSDB_CODE_SUCCESS);
+
+  SNode *pRemain = pCond;
+  SNode *pPrimary = NULL;
+  SNode *pIndex = NULL;
+  SNode *pTag = NULL;
+  SNode *pOther = NULL;
+  ASSERT_EQ(filterPartitionCond(&pRemain, &pPrimary, &pIndex, &pTag, &pOther), TSDB_CODE_SUCCESS);
+
+  ASSERT_NE(pIndex, nullptr);
+  ASSERT_NE(pTag, nullptr);
+  EXPECT_NE(pIndex, pTag);
+  FlttTagColUse indexUse = flttTagColUseOf(pIndex);
+  EXPECT_TRUE(indexUse.hasIndexed);
+  EXPECT_TRUE(indexUse.hasUnindexed);
+  FlttTagColUse tagUse = flttTagColUseOf(pTag);
+  EXPECT_TRUE(tagUse.hasIndexed);
+  EXPECT_TRUE(tagUse.hasUnindexed);
+
+  nodesDestroyNode(pIndex);
+  nodesDestroyNode(pTag);
+  nodesDestroyNode(pPrimary);
+  nodesDestroyNode(pOther);
+  nodesDestroyNode(pRemain);
+}
+
+// Asking for pTagIndexCond without pTagCond must not emit an index-only condition: the caller
+// keeps the original condition and no coarser pre-filter is exposed.
+TEST(filterPartitionTest, indexCondRequiresExactCondOutput) {
+  SNode *pCond = flttMakeTagEq("idxtag", true, 10);
+  ASSERT_NE(pCond, nullptr);
+
+  SNode *pRemain = pCond;
+  SNode *pPrimary = NULL;
+  SNode *pIndex = NULL;
+  SNode *pOther = NULL;
+  ASSERT_EQ(filterPartitionCond(&pRemain, &pPrimary, &pIndex, NULL, &pOther), TSDB_CODE_SUCCESS);
+
+  EXPECT_EQ(pIndex, nullptr);
+  EXPECT_EQ(pRemain, pCond);
+  EXPECT_EQ(pPrimary, nullptr);
+  EXPECT_EQ(pOther, nullptr);
+
+  nodesDestroyNode(pRemain);
+}
+
+// DELETE-shaped condition: time range (primary key) AND an indexed tag AND an unindexed tag. The
+// index condition must stay restricted to the indexed conjunct while the exact tag condition keeps
+// both tags.
+TEST(filterPartitionTest, deleteShapedConditionKeepsIndexPreFilterCoarser) {
+  SNode *parts[] = {flttMakeTsGreater(1000), flttMakeTagEq("idxtag", true, 10),
+                    flttMakeTagEq("tag2", false, 20)};
+  SNode *pCond = NULL;
+  ASSERT_EQ(flttMakeLogicNode(&pCond, LOGIC_COND_TYPE_AND, parts, 3), TSDB_CODE_SUCCESS);
+
+  SNode *pRemain = pCond;
+  SNode *pPrimary = NULL;
+  SNode *pIndex = NULL;
+  SNode *pTag = NULL;
+  SNode *pOther = NULL;
+  ASSERT_EQ(filterPartitionCond(&pRemain, &pPrimary, &pIndex, &pTag, &pOther), TSDB_CODE_SUCCESS);
+
+  EXPECT_EQ(pRemain, nullptr);
+  EXPECT_NE(pPrimary, nullptr);
+  EXPECT_EQ(pOther, nullptr);
+  ASSERT_NE(pIndex, nullptr);
+  ASSERT_NE(pTag, nullptr);
+  FlttTagColUse indexUse = flttTagColUseOf(pIndex);
+  EXPECT_TRUE(indexUse.hasIndexed);
+  EXPECT_FALSE(indexUse.hasUnindexed);
+  FlttTagColUse tagUse = flttTagColUseOf(pTag);
+  EXPECT_TRUE(tagUse.hasIndexed);
+  EXPECT_TRUE(tagUse.hasUnindexed);
+
+  nodesDestroyNode(pPrimary);
+  nodesDestroyNode(pIndex);
+  nodesDestroyNode(pTag);
+  nodesDestroyNode(pOther);
+  nodesDestroyNode(pRemain);
+}
+
 TEST(columnTest, match_filter_invalid_pattern_releases_previous_matchers) {
   // Destroy the process-wide regex cache on every exit path, including ASSERT
   // failures that return before the manual cleanup at the end of the test.

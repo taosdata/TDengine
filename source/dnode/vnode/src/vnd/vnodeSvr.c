@@ -669,6 +669,34 @@ static int32_t vnodePreProcessDeleteMsg(SVnode *pVnode, SRpcMsg *pMsg) {
 
   res.ctimeMs = taosGetTimestampMs();
 
+  // Nothing matched in this vgroup, so there is nothing to replicate: vnodeProcessDeleteReq gates
+  // its whole body on affectedRows > 0, making the proposal a Raft round and a WAL entry that
+  // apply would walk straight past. A DELETE on a super table fans out to every vgroup of the
+  // database while typically only one holds the targeted child tables, so without this the empty
+  // vgroups each pay for a full no-op write round.
+  //
+  // Returning TSDB_CODE_MSG_PREPROCESSED makes vnodeProposeWriteMsg skip the propose and hand the
+  // message to vnodeHandleProposeError, which answers the client with a bodyless success. The
+  // transport fills the response type in from info.msgType + 1 (== TDMT_VND_DELETE_RSP) and the
+  // scheduler treats a DELETE response with no body as zero affected rows, which is exactly what
+  // this case means. Note the batched propose path (BATCH_ENABLE) drops preprocess failures
+  // without answering the client, so this must stay in step with whichever path is compiled in.
+  if (0 == res.affectedRows && 0 == taosArrayGetSize(res.pSplitPoints)) {
+    // Only the sync leader may conclude that there is nothing to delete: this runs before
+    // vnodeProposeMsg, whose syncPropose is the only place leadership is validated, and answering
+    // MSG_PREPROCESSED here would skip the redirect that forwards the original request to the
+    // current leader. A follower's local scan can come up empty just because its replication
+    // lags, so on a follower fall through to the normal propose path and let syncPropose
+    // redirect. vnodeIsLeader also rejects a stopping or not-yet-restored vnode, whose scan
+    // cannot be trusted to cover everything committed either.
+    if (vnodeIsLeader(pVnode)) {
+      vDebug("vgId:%d, %s delete matched no rows, skip proposing an empty write", TD_VID(pVnode), __func__);
+      taosArrayDestroy(res.uidList);
+      taosArrayDestroy(res.pSplitPoints);
+      return TSDB_CODE_MSG_PREPROCESSED;
+    }
+  }
+
   // A DELETE with an ordinary column filter arrives here as N matched-row points
   // (res.pSplitPoints), computed once by the scan above. Split it into N independent, old-shape
   // SDeleteRes proposals -- one Raft-committed point-delete per matched row -- instead of bundling

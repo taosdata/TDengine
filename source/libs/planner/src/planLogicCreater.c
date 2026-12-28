@@ -13552,6 +13552,13 @@ static int32_t createDeleteScanLogicNode(SLogicPlanContext* pCxt, SDeleteStmt* p
     code = nodesCloneNode(pDelete->pTagCond, &pScan->pTagCond);
   }
 
+  // Carried to the subplan by createScanPhysiNodeFinalize and consumed by getTableListImpl, which
+  // uses it to narrow the child table candidates through the tag index before applying pTagCond.
+  // Without it that path walks every child table of the super table in the vgroup.
+  if (TSDB_CODE_SUCCESS == code && NULL != pDelete->pTagIndexCond) {
+    code = nodesCloneNode(pDelete->pTagIndexCond, &pScan->pTagIndexCond);
+  }
+
   // The ordinary column filter rides on the generic scan condition, the very field a SELECT uses, so
   // the scan operator applies it through the existing doFilter() path with no executor change.
   if (TSDB_CODE_SUCCESS == code && NULL != pDelete->pColumnFilter) {

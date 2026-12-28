@@ -1636,8 +1636,23 @@ static int32_t pdcDealScan(SOptimizeContext* pCxt, SScanLogicNode* pScan) {
   SNode*  pPrimaryKeyCond = NULL;
   SNode*  pOtherCond = NULL;
   SNodeList*  pDnodeConds = NULL;
-  int32_t code = filterPartitionCond(&pScan->node.pConditions, &pPrimaryKeyCond, &pScan->pTagIndexCond,
-                                     &pScan->pTagCond, &pOtherCond);
+  SNode*  pNewTagIndexCond = NULL;
+  SNode*  pNewTagCond = NULL;
+  int32_t code = filterPartitionCond(&pScan->node.pConditions, &pPrimaryKeyCond, &pNewTagIndexCond,
+                                     &pNewTagCond, &pOtherCond);
+  // The scan can already own tag conditions before this rule runs: a DELETE puts the statement's
+  // TAG conditions on the scan in createDeleteScanLogicNode, while only the ordinary-column filter
+  // sits on pConditions and is what the partitioner sees here. filterPartitionCond overwrites its
+  // tag outputs with whatever it collected from pConditions (a top-level AND with no tag condition
+  // clears them), so merge its result into the existing conditions instead of passing the scan's
+  // fields directly; otherwise the tag index and the exact tag filter would be lost -- and the old
+  // nodes leaked -- whenever the column filter is an AND of two or more predicates.
+  if (TSDB_CODE_SUCCESS == code && NULL != pNewTagIndexCond) {
+    code = nodesMergeNode(&pScan->pTagIndexCond, &pNewTagIndexCond);
+  }
+  if (TSDB_CODE_SUCCESS == code && NULL != pNewTagCond) {
+    code = nodesMergeNode(&pScan->pTagCond, &pNewTagCond);
+  }
   if (TSDB_CODE_SUCCESS == code && NULL != pScan->pTagCond) {
     code = pushDownCondOptRebuildTbanme(&pScan->pTagCond);
   }
@@ -1661,6 +1676,8 @@ static int32_t pdcDealScan(SOptimizeContext* pCxt, SScanLogicNode* pScan) {
     } else {
       nodesDestroyNode(pPrimaryKeyCond);
       nodesDestroyNode(pOtherCond);
+      nodesDestroyNode(pNewTagIndexCond);
+      nodesDestroyNode(pNewTagCond);
     }
     return code;
   }
@@ -1679,6 +1696,8 @@ static int32_t pdcDealScan(SOptimizeContext* pCxt, SScanLogicNode* pScan) {
   } else {
     nodesDestroyNode(pPrimaryKeyCond);
     nodesDestroyNode(pOtherCond);
+    nodesDestroyNode(pNewTagIndexCond);
+    nodesDestroyNode(pNewTagCond);
   }
 
   return code;
