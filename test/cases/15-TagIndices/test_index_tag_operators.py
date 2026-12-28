@@ -174,6 +174,77 @@ class TestTagIndexOperators:
         self._assert_tag_index("select count(*) from st where t2 > 5 or not (t2 = 6)", expected=False)
         self._assert_tag_index("select count(*) from st where not (t2 = 6)", expected=False)
 
+    def test_and_intersection_hardening(self):
+        """Tag index AND intersection edge cases and short-circuit behavior
+
+        1. Verify multi-tag AND conditions intersect candidates instead of unioning them
+        2. Verify an empty indexed branch in any AND position short-circuits to zero rows
+        3. Verify unindexed AND branches before or after an empty indexed branch keep exact rows
+        4. Verify unsorted and duplicated IN candidate lists still intersect correctly
+        5. Verify OR/NOT semantics are unchanged and empty AND combined with tbname stays empty
+
+        Catalog:
+            - Index
+
+        Since: v3.5.0.0
+
+        Labels: common,ci,integration,functional
+
+        Jira: None
+
+        History:
+            - 2026-12-28 Yihao Deng Add AND intersection edge coverage for Feishu defect 7254002953
+
+        """
+        tdSql.execute(f"use {self.DB}")
+        # Multi-index AND must intersect, not union.
+        self._count("select count(*) from st where t2 = 1 and t3 = 'val1'", 1)
+        self._count("select count(*) from st where t2 = 1 and t3 = 'val2'", 0)
+        self._count("select count(*) from st where t2 in (1,3) and t3 in ('val1','val3')", 2)
+
+        # Empty indexed branch in any AND position short-circuits to zero rows.
+        self._count("select count(*) from st where t2 = 99 and t3 = 'val1'", 0)
+        self._count("select count(*) from st where t2 = 99 and t2 <= 4", 0)
+        self._count("select count(*) from st where t2 in (1,3) and t2 = 99", 0)
+        self._count("select count(*) from st where t2 in (1,3) and t3 = 'val3' and t2 = 99", 0)
+        self._count("select count(*) from st where t2 <= 4 and t2 = 99 and t3 = 'val1'", 0)
+        self._count("select count(*) from st where t2 = 99 and t3 like 'val%'", 0)
+
+        # Unindexed AND branch before or after an empty indexed branch keeps exact rows.
+        self._count("select count(*) from st where t7 = 10 and t2 = 99", 0)
+        self._count("select count(*) from st where t2 = 99 and t7 = 10", 0)
+        self._count("select count(*) from st where t7 = 10 and t2 = 1", 1)
+        self._count("select count(*) from st where t7 = 10 and t2 = 3", 0)
+        self._count("select count(*) from st where t7 is not null and t2 = 99", 0)
+
+        # Unsorted and duplicated candidate lists still intersect correctly.
+        self._count("select count(*) from st where t2 in (3,1,1) and t2 <= 5", 2)
+        self._count(
+            "select count(*) from st where t2 in (5,1,3,1) and "
+            "t3 in ('val3','val1','val5','val1')",
+            3,
+        )
+        self._count("select count(*) from st where t3 in ('val5','val1','val1') and t2 in (5,1,1)", 2)
+        self._count("select count(*) from st where t2 in (3,3,3) and t2 in (1,3)", 1)
+
+        # OR/NOT semantics are unchanged.
+        self._count("select count(*) from st where t2 = 1 or t2 = 2", 2)
+        self._count("select count(*) from st where t2 = 1 or t3 = 'val2'", 2)
+        self._count("select count(*) from st where not (t2 = 1)", 7)
+        self._count("select count(*) from st where t2 > 5 and not (t2 = 6)", 1)
+
+        # Empty AND combined with tbname or IS NULL stays empty.
+        self._count("select count(*) from st where t2 = 99 and tbname = 'ct1'", 0)
+        self._count("select count(*) from st where tbname = 'ct1' and t2 = 99", 0)
+        self._count("select count(*) from st where t2 = 99 and t2 in (1,99)", 0)
+        self._count("select count(*) from st where t2 is null and t2 = 1", 0)
+
+        self._assert_tag_index("select count(*) from st where t2 = 1 and t3 = 'val1'")
+        self._assert_tag_index("select count(*) from st where t2 = 99 and t2 <= 4")
+        self._assert_tag_index("select count(*) from st where t2 = 99 and t3 like 'val%'")
+        self._assert_tag_index("select count(*) from st where t2 in (3,1,1) and t2 <= 5")
+        self._assert_tag_index("select count(*) from st where not (t2 = 1)", expected=False)
+
     def test_literal_on_left_comparisons(self):
         """Tag index pushdown for comparisons with the literal on the left
 
