@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" xml:lang="en" width="880" height="371" viewBox="0 0 880 371" role="img" aria-labelledby="title desc">
+  <title id="title">Will a late correction change the report?</title>
+  <desc id="desc">Ten seconds of watermark delay and thirty seconds of expiry. The three corrections leave an old result intact, revise one, or enter normal processing.</desc>
+  <rect width="880" height="371" rx="8" fill="white"/>
+  <g font-family="'Noto Sans CJK SC', 'Microsoft YaHei', Arial, sans-serif">
+    <text x="24" y="40" font-size="25" font-weight="700" text-anchor="start" fill="#203644">Will a late correction change the report?</text>
+    <text x="24" y="74" font-size="16" font-weight="400" text-anchor="start" fill="#203644">Arrival order: first receive 10:01:00, wait for processing to reach 10:00:50, then submit corrections.</text>
+    <rect x="52" y="128" width="256" height="42" rx="0" fill="#e3e9ed"/>
+    <text x="180" y="155" font-size="17" font-weight="600" text-anchor="middle" fill="#203644">Expired</text>
+    <rect x="308" y="128" width="384" height="42" rx="0" fill="#f8dfc5"/>
+    <text x="500" y="155" font-size="17" font-weight="600" text-anchor="middle" fill="#203644">Can recalculate</text>
+    <rect x="692" y="128" width="128" height="42" rx="0" fill="#cceae4"/>
+    <text x="756" y="155" font-size="17" font-weight="600" text-anchor="middle" fill="#203644">Pending</text>
+    <line x1="308" y1="109" x2="308" y2="179" stroke="#718695" stroke-width="2" />
+    <text x="308" y="102" font-size="16" font-weight="600" text-anchor="middle" fill="#203644">10:00:20</text>
+    <line x1="692" y1="109" x2="692" y2="179" stroke="#718695" stroke-width="2" />
+    <text x="692" y="102" font-size="16" font-weight="600" text-anchor="middle" fill="#203644">10:00:50</text>
+    <line x1="820" y1="109" x2="820" y2="179" stroke="#718695" stroke-width="2" />
+    <text x="820" y="102" font-size="16" font-weight="600" text-anchor="middle" fill="#203644">10:01:00</text>
+    <text x="308" y="205" font-size="16" font-weight="500" text-anchor="middle" fill="#203644">Expiration cutoff</text>
+    <text x="692" y="205" font-size="16" font-weight="500" text-anchor="middle" fill="#203644">Processed</text>
+    <text x="820" y="205" font-size="15" font-weight="500" text-anchor="middle" fill="#203644">Latest</text>
+    <text x="34" y="258" font-size="18" font-weight="600" text-anchor="start" fill="#203644">Three readings corrected from 1 A to 8 A</text>
+    <rect x="34" y="277" width="254" height="73" rx="5" fill="#e3e9ed"/>
+    <text x="161" y="306" font-size="18" font-weight="600" text-anchor="middle" fill="#203644">10:00:20</text>
+    <text x="161" y="334" font-size="16" font-weight="500" text-anchor="middle" fill="#203644">Stays at 1 A</text>
+    <rect x="316" y="277" width="254" height="73" rx="5" fill="#f8dfc5"/>
+    <text x="443" y="306" font-size="18" font-weight="600" text-anchor="middle" fill="#203644">10:00:21</text>
+    <text x="443" y="334" font-size="16" font-weight="500" text-anchor="middle" fill="#203644">Revised to 8 A</text>
+    <rect x="598" y="277" width="254" height="73" rx="5" fill="#cceae4"/>
+    <text x="725" y="306" font-size="18" font-weight="600" text-anchor="middle" fill="#203644">10:00:58</text>
+    <text x="725" y="334" font-size="16" font-weight="500" text-anchor="middle" fill="#203644">8 A on normal close</text>
+  </g>
+</svg>

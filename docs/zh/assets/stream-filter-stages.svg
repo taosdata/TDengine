@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" xml:lang="zh-CN" width="880" height="433" viewBox="0 0 880 433" role="img" aria-labelledby="title desc">
+  <title id="title">过滤条件放在哪一层，会改变什么？</title>
+  <desc id="desc">触发筛选会改变窗口，计算筛选会改变均值，通知筛选只决定接收端收到哪次结果。</desc>
+  <rect width="880" height="433" rx="8" fill="white"/>
+  <g font-family="'Noto Sans CJK SC', 'Microsoft YaHei', Arial, sans-serif">
+    <text x="24" y="40" font-size="25" font-weight="700" text-anchor="start" fill="#203644">过滤条件放在哪一层，会改变什么？</text>
+    <text x="24" y="76" font-size="16" font-weight="400" text-anchor="start" fill="#203644">同一电表的五条采样，按列从左到右读；三行分别是独立的配置。</text>
+    <rect x="222" y="101" width="104" height="56" rx="5" fill="#f8dfc5"/>
+    <text x="274" y="125" font-size="17" font-weight="700" text-anchor="middle" fill="#203644">253 V</text>
+    <text x="274" y="145" font-size="14" font-weight="400" text-anchor="middle" fill="#203644">1 A</text>
+    <rect x="348" y="101" width="104" height="56" rx="5" fill="#e3e9ed"/>
+    <text x="400" y="125" font-size="17" font-weight="700" text-anchor="middle" fill="#203644">248 V</text>
+    <text x="400" y="145" font-size="14" font-weight="400" text-anchor="middle" fill="#203644">2 A</text>
+    <rect x="474" y="101" width="104" height="56" rx="5" fill="#f8dfc5"/>
+    <text x="526" y="125" font-size="17" font-weight="700" text-anchor="middle" fill="#203644">252 V</text>
+    <text x="526" y="145" font-size="14" font-weight="400" text-anchor="middle" fill="#203644">3 A</text>
+    <rect x="600" y="101" width="104" height="56" rx="5" fill="#f8dfc5"/>
+    <text x="652" y="125" font-size="17" font-weight="700" text-anchor="middle" fill="#203644">255 V</text>
+    <text x="652" y="145" font-size="14" font-weight="400" text-anchor="middle" fill="#203644">4 A</text>
+    <rect x="726" y="101" width="104" height="56" rx="5" fill="#e3e9ed"/>
+    <text x="778" y="125" font-size="17" font-weight="700" text-anchor="middle" fill="#203644">249 V</text>
+    <text x="778" y="145" font-size="14" font-weight="400" text-anchor="middle" fill="#203644">5 A</text>
+    <text x="26" y="135" font-size="17" font-weight="700" text-anchor="start" fill="#203644">原始输入</text>
+    <text x="26" y="204" font-size="17" font-weight="700" text-anchor="start" fill="#203644">PRE_FILTER</text>
+    <text x="26" y="228" font-size="15" font-weight="400" text-anchor="start" fill="#203644">voltage &gt; 250</text>
+    <circle cx="274" cy="204" r="6" fill="#006b60"/>
+    <line x1="395" y1="199" x2="405" y2="209" stroke="#718695" stroke-width="2" />
+    <line x1="395" y1="209" x2="405" y2="199" stroke="#718695" stroke-width="2" />
+    <circle cx="526" cy="204" r="6" fill="#006b60"/>
+    <circle cx="652" cy="204" r="6" fill="#006b60"/>
+    <line x1="773" y1="199" x2="783" y2="209" stroke="#718695" stroke-width="2" />
+    <line x1="773" y1="209" x2="783" y2="199" stroke="#718695" stroke-width="2" />
+    <text x="224" y="248" font-size="16" font-weight="400" text-anchor="start" fill="#203644">恢复行被移除，无法关窗。</text>
+    <line x1="24" y1="270" x2="856" y2="270" stroke="#dae3e8" stroke-width="2" />
+    <text x="26" y="308" font-size="17" font-weight="700" text-anchor="start" fill="#203644">计算 WHERE</text>
+    <text x="26" y="331" font-size="15" font-weight="400" text-anchor="start" fill="#203644">voltage &gt; 250</text>
+    <rect x="222" y="286" width="230" height="45" rx="5" fill="#d4eae6"/>
+    <rect x="474" y="286" width="356" height="45" rx="5" fill="#d4eae6"/>
+    <text x="337" y="315" font-size="17" font-weight="600" text-anchor="middle" fill="#203644">均值 1 A</text>
+    <text x="652" y="315" font-size="17" font-weight="600" text-anchor="middle" fill="#203644">均值 3.5 A</text>
+    <line x1="24" y1="350" x2="856" y2="350" stroke="#dae3e8" stroke-width="2" />
+    <text x="26" y="389" font-size="17" font-weight="700" text-anchor="start" fill="#203644">NOTIFY … WHERE</text>
+    <text x="26" y="411" font-size="15" font-weight="400" text-anchor="start" fill="#203644">n &gt;= 3</text>
+    <rect x="222" y="366" width="230" height="48" rx="5" fill="#e3e9ed"/>
+    <rect x="474" y="366" width="356" height="48" rx="5" fill="#d4eae6"/>
+    <text x="337" y="396" font-size="17" font-weight="600" text-anchor="middle" fill="#203644">2 条：仅写表</text>
+    <text x="652" y="396" font-size="17" font-weight="600" text-anchor="middle" fill="#203644">3 条：写表并通知</text>
+  </g>
+</svg>

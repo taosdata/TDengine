@@ -1,25 +1,99 @@
 ---
-sidebar_label: Stream Processing
-title: Stream Processing
-description: Overview of TDengine stream processing, trigger-compute decoupling, and capability extensions
+title: "Stream Processing"
+toc_max_heading_level: 4
 ---
 
-In time-series data processing, there are many common stream processing requirements, such as:
+A **stream** is a rule you define once. An ordinary query runs each time you submit it. A stream runs whenever its conditions are met. TDengine can store results, send notifications, or do both.
 
-- **Tiered storage and intelligent downsampling:** Industrial equipment may generate tens of thousands of raw data points per second. Storing everything in full causes storage costs to surge, query efficiency to drop, and historical trend analysis to respond slowly.
-- **Precomputation to accelerate real-time decisions:** When users query full datasets, the system may need to scan tens of billions of records, making it nearly impossible to return results in real time. This leads to lag in dashboards and reports.
-- **Anomaly detection and low-latency alerts:** Monitoring and alerting require retrieving specific data with very low latency based on predefined rules. Traditional batch processing often has delays on the order of minutes.
+<span id="motor-current-report">Each motor in a workshop has its own meter.</span> Operators want a report showing **the average current per motor per minute**. A stream keeps calculating and saving these averages even when no one has the report open.
 
-In traditional time-series solutions, Kafka, Flink, and other stream processing systems are often deployed. However, the complexity of these systems brings high development and operations costs. The stream processing engine in TDengine TSDB provides the capability to process incoming data streams in real time. Using SQL, users can define real-time transformations. Once data is written into the source table of a stream, it is automatically processed as defined, and results are pushed to target tables according to the trigger mode. This offers a lightweight alternative to complex stream processing systems, while still delivering millisecond-level result latency even under high-throughput data ingestion.
+![The 10:01:00 reading for motor 1 triggers the calculation for 10:00. Only 8 A and 12 A go into that average. The 20 A reading counts toward the next minute.](../assets/stream-overview.svg)
 
-Compared with traditional stream processing, TDengine TSDB’s stream processing adopts a trigger–compute decoupling strategy, still operating on continuous unbounded data streams, but with the following enhancements:
+Motor 1 reports three readings in order. The **timestamp** of the third reading, 10:01:00, triggers the calculation for the previous minute. The stream averages the 8 A reading at 10:00:10 and the 12 A reading at 10:00:40 to get **10 A**. The third reading’s **current value** of 20 A counts toward the next minute.
 
-- **Extended processing targets:** In traditional stream processing, the event trigger source and the computation target are usually the same — events and computations are both generated from the same dataset. TDengine TSDB's stream processing allows the trigger source (event driver) and the computation source to be separated. The trigger table and the computation source table can be different, and a trigger table may not be required at all. The processed dataset can vary in terms of columns and time ranges.
-- **Extended triggering mechanisms:** In addition to the standard “data write” trigger, TDengine TSDB's stream processing supports more trigger modes. With window-based triggers, users can flexibly define and use various windowing strategies to generate trigger events, choosing to trigger on window open, window close, or both. Beyond event-time-driven triggers linked to a trigger table, time-independent triggers are also supported, such as scheduled triggers. Before an event is triggered, TDengine can pre-filter trigger data so that only data meeting certain conditions proceeds to trigger evaluation.
-- **Extended computation scope:** Computations can be performed on the trigger table or on other databases and tables. Computation supports common query statements; table functions (`TABLE(...)`) are not supported. The application of computation results is flexible: results can be sent as notifications, written to output tables, or both.
+Suppose the readings stop at 10:00:40. With the default settings in this example, the stream will still be waiting when the server clock reaches 10:01. It needs a reading from that meter with a timestamp of 10:01:00 or later.
 
-TDengine TSDB’s stream processing engine also offers additional usability benefits. For varying requirements on result latency, it allows users to balance between result timeliness and resource load. For different needs in out-of-order write scenarios, it enables users to flexibly choose appropriate handling methods and strategies.
+<details>
+<summary>Show the SQL for the per-motor minute average</summary>
 
-**Note:** The new stream processing feature is supported starting from v3.3.7.0.
+This example uses `test.meters` from the quick start, with one subtable per meter. Assume you create the stream and wait for it to reach `Running` before writing the three readings in the figure.
 
-This chapter next covers [Stream Syntax](./01-syntax.md), [Operations and Limits](./02-instructions.md), [Deployment and Design](./03-best-practices.md), and [Observability and Troubleshooting](./04-observability.md).
+```sql
+USE test;
+
+CREATE STREAM motor_current_1m INTERVAL(1m)
+  FROM meters PARTITION BY tbname
+  INTO motor_current_report
+  AS SELECT _twstart AS minute_start, AVG(current) AS avg_current
+     FROM %%tbname
+     WHERE ts >= _twstart AND ts < _twend;
+```
+
+- `PARTITION BY tbname` groups readings by meter. `INTERVAL(1m)` divides each meter's readings into one-minute intervals.
+- `%%tbname` refers to the current meter's subtable. The `WHERE` clause includes the window start (`_twstart`) and excludes the end (`_twend`), so `AVG(current)` averages only 8 A and 12 A.
+- `INTO motor_current_report` saves the result in the table used by the report. `_twstart` gives the start of the minute, in this case 10:00:00.
+
+If the subtable already contained readings for this minute when you created the stream, the query includes them. To include only new arrivals, see [Historical Data Processing](processing/history.md#history-minute).
+
+</details>
+
+:::note
+
+TDengine introduced this stream processing model in `v3.3.7.0`. See the individual sections for feature-specific version requirements.
+
+:::
+
+## How streams work
+
+### Trigger, calculation, and output
+
+<span id="triggers-and-calculations">In the example above, the stream groups readings by meter and divides each group into one-minute intervals.</span> The minute from 10:00:00 up to but excluding 10:01:00 is one **time window**.
+
+| Concept | Question | Report for motor 1 |
+| --- | --- | --- |
+| Trigger | When does each group trigger? | The 10:01:00 reading closes the 10:00 window. |
+| Calculation | What does the stream calculate? | It averages 8 A at 10:00:10 and 12 A at 10:00:40. |
+| Output | Where does the result go? | The result table stores the start time (10:00:00) and the average (10 A). |
+
+The **trigger table** supplies the data that determines when the stream runs. Here, the meter readings come from the trigger table. You can filter readings before the stream evaluates the trigger.
+
+This stream runs the calculation when a window closes. You can also trigger when a window opens or at both times. To run on the server clock, use a scheduled trigger, which needs no trigger table.
+
+The data you need depends on the result you want. To record when a machine started and stopped, a query can use just the window boundaries. To find the average current while it ran, the query needs readings from that period. If you only want a notification when the machine stops, the stream can send the event without running a calculation query.
+
+### Separate trigger and calculation sources
+
+The report uses the same meter readings to decide when to calculate and to find the average. Now suppose you want **the average current in the five minutes before each motor stops**. The stop signal and the current readings often come from different tables.
+
+A status table records a row each time a motor starts or stops. When motor 1 stops at 14:05:00, that row triggers a query. The query reads the meter data for **the same motor** from 14:00:00 up to but excluding 14:05:00. If the only readings in that period are 6 A and 10 A, the average is 8 A. The 0 A reading at the instant the motor stops does not count.
+
+![The stop record for motor 1 in the status table triggers a query of the previous five minutes of meter readings. The stream can save the 8 A average, send it in a notification, or do both.](../assets/stream-trigger-calculation.svg)
+
+Here, the status table is the **trigger table** and the meter readings are the **input to the calculation**. The query can select its own tables, columns, and time range. It can even read tables in another database. The stream can write results to a table, send them in notifications, or do both. See the [SQL for the five minutes before a stop](triggers/count.md#one-row).
+
+## Use cases
+
+| Goal | How a stream helps |
+| --- | --- |
+| Downsampling and tiered storage | Calculate the minimum, maximum, and average temperature each minute from readings taken every second. Keep raw readings for recent investigations and store minute summaries separately for longer-term analysis. |
+| Reports and dashboards | Total each workshop's production every hour. A dashboard can read the totals without scanning production records on every refresh. |
+| Alerts | Use successive temperature readings to send a notification when a motor has stayed above 80 °C for five minutes. |
+| Equipment runtime | Use pump start and stop records to calculate the start time, end time, and duration of each run. |
+| Time alignment | Align separately sampled DC voltage and current readings by time, then multiply them to calculate power. See [Virtual Tables and Time Alignment](sources/time-align.md). |
+
+You can define these tasks in SQL in TDengine without deploying a separate stream processing system. Reports can often wait for a window to close. If a dashboard needs earlier updates, you can run the calculation several times per window at the cost of additional processing. When devices reconnect and send buffered readings, decide how long to wait and whether late readings should update existing results.
+
+## Reading guide
+
+<span id="in-this-chapter">To create your first stream and check the results</span>, follow the [Stream Processing](../04-quick-start/07-stream-processing.md) quick start. That example also shows how to process existing data and get results before a window closes.
+
+| Question | Where to look |
+| --- | --- |
+| Which readings trigger the stream? Do I need one stream per device? | [Trigger Sources and Pre-filtering](sources/trigger-source.md), [Trigger Groups and Hierarchical Rollups](sources/grouping.md) |
+| Which trigger should I use? | [Compare Trigger Types](triggers/comparison.md), [Trigger Events and Timing](processing/trigger-events.md) |
+| How do I write a stream definition and check which options work together? | [CREATE STREAM Syntax](reference/create-stream.md), [STREAM_OPTIONS Index](reference/stream-options.md), [Trigger and Option Support Matrix](reference/support-matrix.md) |
+| How do I choose the input rows, store results, or send notifications? | [Calculation Queries and Input Rows](results/calculation.md), [Result Tables and Output Subtables](results/output-tables.md), [Event Notifications](results/notifications.md), [Notification Persistence](results/notification-persistence.md) |
+| What about existing data and readings sent after a device reconnects? | [Historical Data Processing](processing/history.md), [Out-of-Order and Late Data](processing/late-data.md) |
+| How do I correct a report or update plans after an upgrade? | [Manual Recalculation](operations/manual-recalculation.md), [Reload a Stream Plan](operations/reload.md) |
+| How do I reduce the cost of a calculation? | [Stream SQL Performance Guide](performance.md) |
+| How do I check a stream and find out why it has no results? | [Runtime Metrics](operations/metrics.md), [Troubleshooting](operations/troubleshooting.md) |

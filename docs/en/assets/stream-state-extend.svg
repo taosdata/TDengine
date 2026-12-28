@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" xml:lang="en" width="900" height="311" viewBox="0 0 900 311" role="img" aria-labelledby="title desc">
+  <title id="title">Which state owns the time between readings?</title>
+  <desc id="desc">One meter last reads normal at second 1 and first reads high at second 4. Millisecond precision.</desc>
+  <style>text { font-family: 'Noto Sans CJK SC', Arial, sans-serif; fill: #203644; } .hint { fill: #455e6d; }</style>
+  <rect width="900" height="311" rx="8" fill="white"/>
+  <text x="24" y="38" font-size="25" text-anchor="start" font-weight="700">Which state owns the time between readings?</text>
+  <text x="24" y="72" font-size="17" text-anchor="start" font-weight="400">One meter last reads normal at second 1 and first reads high at second 4. Millisecond precision.</text>
+  <text x="24" y="146" font-size="18" text-anchor="start" font-weight="700">EXTEND(0)</text>
+  <rect x="180" y="127" width="140" height="26" rx="5" fill="#a3dacf"/>
+  <rect x="650" y="127" width="195" height="26" rx="5" fill="#f7c798"/>
+  <text x="248" y="146" font-size="15" text-anchor="middle" font-weight="400">Normal</text>
+  <text x="757" y="146" font-size="15" text-anchor="middle" font-weight="400">High</text>
+  <text x="480" y="172" font-size="14" text-anchor="middle" font-weight="400">Gap</text>
+  <text x="24" y="208" font-size="18" text-anchor="start" font-weight="700">EXTEND(1)</text>
+  <rect x="180" y="189" width="469" height="26" rx="5" fill="#a3dacf"/>
+  <rect x="650" y="189" width="195" height="26" rx="5" fill="#f7c798"/>
+  <text x="248" y="208" font-size="15" text-anchor="middle" font-weight="400">Normal</text>
+  <text x="757" y="208" font-size="15" text-anchor="middle" font-weight="400">High</text>
+  <text x="480" y="234" font-size="14" text-anchor="middle" font-weight="400">Old ends at 3.999 s</text>
+  <text x="24" y="270" font-size="18" text-anchor="start" font-weight="700">EXTEND(2)</text>
+  <rect x="180" y="251" width="140" height="26" rx="5" fill="#a3dacf"/>
+  <rect x="321" y="251" width="524" height="26" rx="5" fill="#f7c798"/>
+  <text x="248" y="270" font-size="15" text-anchor="middle" font-weight="400">Normal</text>
+  <text x="757" y="270" font-size="15" text-anchor="middle" font-weight="400">High</text>
+  <text x="480" y="296" font-size="14" text-anchor="middle" font-weight="400">New starts at 1.001 s</text>
+  <path d="M320 112V277" fill="none" stroke="#728998" stroke-width="2" stroke-dasharray="4 4"/>
+  <text x="320" y="106" font-size="16" text-anchor="middle" font-weight="400">1.000 s</text>
+  <path d="M650 112V277" fill="none" stroke="#728998" stroke-width="2" stroke-dasharray="4 4"/>
+  <text x="650" y="106" font-size="16" text-anchor="middle" font-weight="400">4.000 s</text>
+</svg>

@@ -1,0 +1,45 @@
+<svg class="stream-trigger-sources" xmlns="http://www.w3.org/2000/svg" xml:lang="en" width="760" height="306" viewBox="0 0 760 306" role="img" aria-labelledby="title desc">
+  <title id="title">Which writes advance the window for vm1?</title>
+  <desc id="desc">The current column maps to d1, whose writes advance the window. The average in report_vm1 is visible in minute_avg without driving the trigger.</desc>
+  <style>
+    .stream-trigger-sources text { font-family: Arial, 'Noto Sans CJK SC', sans-serif; font-size: 18px; fill: #203644; text-anchor: middle; }
+    .stream-trigger-sources .heading { font-size: 21px; font-weight: 700; }
+    .stream-trigger-sources .label { font-weight: 700; }
+    .stream-trigger-sources .source { fill: #116354; }
+    .stream-trigger-sources .report { fill: #205d9c; }
+    .stream-trigger-sources .note { font-size: 16px; }
+  </style>
+  <rect width="760" height="306" fill="white" rx="8"/>
+  <text x="380" y="32" class="heading">Which writes advance the window for vm1?</text>
+  <rect x="17" y="61" width="174" height="118" rx="9" fill="#e0f4ed" stroke="#83bdae"/>
+  <text x="104" y="89" class="label source">d1</text>
+  <text x="104" y="124">current</text>
+  <text x="104" y="157">voltage</text>
+  <path d="M191 118H235" stroke="#117867" stroke-width="3"/>
+  <path d="M230 112L241 118L230 124Z" fill="#117867"/>
+  <path d="M191 151H235" stroke="#83bdae" stroke-width="2"/>
+  <path d="M230 146L240 151L230 156Z" fill="#83bdae"/>
+  <rect x="244" y="58" width="208" height="227" rx="9" fill="#f5f8fa" stroke="#a7b8c3"/>
+  <text x="348" y="87" class="heading">vm1</text>
+  <rect x="255" y="100" width="186" height="36" rx="7" fill="#ceeede"/>
+  <text x="348" y="124" class="label source">current</text>
+  <text x="348" y="157">voltage</text>
+  <path d="M257 188H439" stroke="#bbcbd6"/>
+  <rect x="255" y="230" width="186" height="36" rx="7" fill="#deedff"/>
+  <text x="348" y="254" class="report">minute_avg</text>
+  <path d="M441 118H497" stroke="#117867" stroke-width="3"/>
+  <path d="M492 112L503 118L492 124Z" fill="#117867"/>
+  <rect x="506" y="61" width="238" height="118" rx="9" fill="#e0f4ed" stroke="#83bdae"/>
+  <text x="625" y="89" class="label source">INTERVAL(1m, current)</text>
+  <text x="625" y="124" class="note">Writes to d1 advance time</text>
+  <text x="625" y="156">AVG(current)</text>
+  <path d="M625 179V208" stroke="#205d9c" stroke-width="3"/>
+  <path d="M619 202L625 213L631 202Z" fill="#205d9c"/>
+  <rect x="506" y="216" width="238" height="68" rx="9" fill="#eaf3ff" stroke="#92b6d7"/>
+  <text x="625" y="242" class="label report">report_vm1</text>
+  <text x="625" y="268">avg_current</text>
+  <path d="M506 248H448" stroke="#205d9c" stroke-width="3" stroke-dasharray="6 4"/>
+  <path d="M454 242L443 248L454 254Z" fill="#205d9c"/>
+  <text x="119" y="241" class="note report">The average is visible</text>
+  <text x="119" y="267" class="note report">without a new trigger</text>
+</svg>

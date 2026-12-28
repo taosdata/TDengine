@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" xml:lang="en" width="760" height="282" viewBox="0 0 760 282" role="img" aria-labelledby="title desc">
+  <title id="title">Which reading triggers the calculation and which values count?</title>
+  <desc id="desc">Motor 1 draws 8 A at 10:00:10 and 12 A at 10:00:40. The 10:01:00 timestamp triggers the calculation of the 10 A average. The new value of 20 A counts toward the next minute.</desc>
+  <style>
+    text { font-family: 'Noto Sans CJK SC', Arial, sans-serif; font-size: 22px; fill: #203644; text-anchor: middle; }
+    .heading { font-weight: 700; }
+    .value { font-size: 30px; font-weight: 700; fill: #116354; }
+    .input { font-size: 20px; font-weight: 700; fill: #116354; }
+    .time { font-weight: 700; fill: #205d9c; }
+    .next { fill: #884708; }
+    path { fill: none; stroke-width: 3; stroke-linejoin: round; stroke-linecap: round; }
+  </style>
+  <rect width="760" height="282" rx="8" fill="white"/>
+  <text class="heading" x="160" y="33">Motor 1 readings</text>
+  <text class="heading" x="590" y="33">Average current for 10:00</text>
+
+  <rect x="16" y="50" width="288" height="100" rx="9" fill="#d2ece6"/>
+  <g>
+    <text x="98" y="86">10:00:10</text>
+    <text x="244" y="86">8 A</text>
+    <text x="98" y="129">10:00:40</text>
+    <text x="244" y="129">12 A</text>
+  </g>
+  <text class="input" x="370" y="94">Average</text>
+  <path d="M317 110 H423 M412 102 L423 110 412 118" stroke="#117867"/>
+  <rect x="436" y="50" width="308" height="100" rx="9" fill="#d2ece6"/>
+  <text x="590" y="86">(8 + 12) ÷ 2</text>
+  <text class="value" x="590" y="132">10 A</text>
+
+  <rect x="16" y="167" width="164" height="55" rx="9" fill="#d9e9f9"/>
+  <text class="time" x="98" y="203">10:01:00</text>
+  <rect x="190" y="167" width="338" height="55" rx="9" fill="#f9e3c5"/>
+  <text class="next heading" x="244" y="203">20 A</text>
+  <path d="M287 195 H320 M311 189 L320 195 311 201" stroke="#9c5108"/>
+  <text class="next" x="419" y="203">Next minute</text>
+
+  <path d="M98 230 V251 H151 M537 251 H590 V161 M582 172 L590 161 598 172" stroke="#205d9c"/>
+  <text class="time" x="344" y="259">Timestamp triggers calculation</text>
+</svg>

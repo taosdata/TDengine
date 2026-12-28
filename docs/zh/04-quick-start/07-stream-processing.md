@@ -18,19 +18,19 @@ toc_max_heading_level: 4
 与传统流计算相比，TDengine 采用 **触发与计算分离** 的策略：触发决定何时计算，计算决定使用哪些数据以及结果写到哪里；两者可以来自同一张表，也可以按业务需要分离。新的流式计算功能从 `v3.3.7.0` 开始支持。
 
 - **触发方式**  
-  支持定时（`PERIOD`）、滑动（`SLIDING`）、时间窗口（`INTERVAL`）、会话 / 状态 / 事件 / 计数窗口等多种触发；可分组触发，并可对触发数据做预过滤。详见 [建流语法](../07-stream-processing/01-syntax.md)。
+  支持定时（`PERIOD`）、滑动（`SLIDING`）、时间窗口（`INTERVAL`）、会话 / 状态 / 事件 / 计数窗口等多种触发；可分组触发，并可对触发数据做预过滤。详见 [触发方式对照](../07-stream-processing/triggers/comparison.md)。
 
 - **计算与结果输出**  
-  计算支持常用查询语句，不支持表函数（`TABLE(...)`）；结果可写入输出表（`INTO`）、发送通知（`NOTIFY`），或两者同时使用。详见 [建流语法](../07-stream-processing/01-syntax.md)。
+  计算支持常用查询语句，可按需对齐虚拟表的列；结果可写入输出表（`INTO`）、发送通知（`NOTIFY`），或两者同时使用。详见 [计算查询与数据范围](../07-stream-processing/results/calculation.md)。
 
 - **控制选项**  
-  通过 `STREAM_OPTIONS` 配置历史回放、乱序水位、最大延迟、低延迟计算等，在结果时效性与资源负载之间做平衡。详见 [建流语法](../07-stream-processing/01-syntax.md)。
+  通过 `STREAM_OPTIONS` 配置历史回放、乱序水位、最大延迟、低延迟计算等，在结果时效性与资源负载之间做平衡。详见 [选项索引](../07-stream-processing/reference/stream-options.md)。
 
 - **运维与限制**  
-  流任务运行在 snode 上；涵盖高可用、权限、手动重算，以及乱序 / 更新 / 删除等非典型写入场景说明。详见 [运维与限制](../07-stream-processing/02-instructions.md)。
+  流任务运行在 snode 上；涵盖高可用、权限、手动重算，以及乱序 / 更新 / 删除等非典型写入场景说明。详见 [运维与限制](../07-stream-processing/operations/deployment.md)。
 
 - **部署与设计**  
-  部署、配置、建流前设计与典型示例。详见 [部署与设计](../07-stream-processing/03-best-practices.md)。
+  编写流 SQL 时，按结果、触发频率和数据范围选择写法。见[流计算 SQL 性能指南](../07-stream-processing/performance.md)。
 
 下文从创建一个 `INTERVAL` 窗口流任务开始上手。
 
@@ -56,7 +56,7 @@ SHOW DNODES;
 CREATE SNODE ON DNODE 1;
 ```
 
-更多 snode 部署建议，请参见 [运维与限制](../07-stream-processing/02-instructions.md#部署-snode)。
+更多 snode 部署建议，请参见 [运维与限制](../07-stream-processing/operations/deployment.md#部署-snode)。
 
 ## 准备示例数据
 
@@ -260,7 +260,7 @@ DROP STABLE IF EXISTS avg_current_stb;
 本章只覆盖一个最小可运行的流式计算示例。更完整的流式计算能力，请继续阅读以下文档：
 
 - [流式计算](../07-stream-processing/index.md)：流式计算概述、场景、触发与计算分离及能力扩展
-- [建流语法](../07-stream-processing/01-syntax.md)：`CREATE STREAM`、触发方式、结果输出、控制选项和通知语法
-- [运维与限制](../07-stream-processing/02-instructions.md)：snode、权限、重算、乱序写入和配置参数
-- [部署与设计](../07-stream-processing/03-best-practices.md)：部署、配置、建流前设计和典型示例
+- [建流语法](../07-stream-processing/reference/create-stream.md)：`CREATE STREAM`、触发方式、结果输出、控制选项和通知语法
+- [运维与限制](../07-stream-processing/operations/deployment.md)：snode、权限、重算、乱序写入和配置参数
+- [流计算 SQL 性能指南](../07-stream-processing/performance.md)：按窗口结果、读取范围和延迟要求比较写法
 - [数据查询](./05-query-and-aggregate.md)：窗口查询、聚合查询和查询结果解释

@@ -8171,7 +8171,7 @@ Limitations:
 - System tables, streams, and topics cannot be used as input.
 - For table input, tag columns and the primary timestamp column cannot be used as aligned columns. For view input and an external table without a primary key, every output column can be used as an aligned column.
 - A virtual table cannot reference a composite-primary-key source, so such a source can use time alignment only through a basic table or supertable.
-- For stream triggers, local virtual tables support `PREV` and `PREV(duration)`. A calculation query can specify `TIME_ALIGN` independently, but `TIME_ALIGN` in stream computation does not currently support `LINEAR` (using `LINEAR` in a stream statement reports an unsupported-method error); `LINEAR` is supported at query time. See [stream syntax](../../07-stream-processing/01-syntax.md).
+- For stream triggers, local virtual tables support `PREV` and `PREV(duration)`. A calculation query can specify `TIME_ALIGN` independently, but `TIME_ALIGN` in stream computation does not currently support `LINEAR` (using `LINEAR` in a stream statement reports an unsupported-method error); `LINEAR` is supported at query time. See [stream syntax](../../07-stream-processing/reference/create-stream.md).
 - The following positions are not supported: `INSERT INTO ... SELECT`, `CREATE TOPIC`, column references in `CREATE VTABLE` or `ALTER VTABLE`, `DELETE`, and `CREATE TABLE ... AS`.
 - The default column definition `*:PREV:` (as well as `*` rules such as `*:LINEAR:`) references many columns. To reduce scanned columns, explicitly provide column definitions containing only the required columns.
 

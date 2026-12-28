@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" xml:lang="en" width="880" height="340" viewBox="0 0 880 340" role="img" aria-labelledby="title desc">
+  <title id="title">When does one excursion trigger calculations?</title>
+  <desc id="desc">The open window refreshes on a processing-time timer. The excursion lasts four seconds in sample time.</desc>
+  <rect width="880" height="340" rx="8" fill="white"/>
+  <g font-family="'Noto Sans CJK SC', 'Microsoft YaHei', Arial, sans-serif">
+    <text x="24" y="40" font-size="25" font-weight="700" text-anchor="start" fill="#203644">When does one excursion trigger calculations?</text>
+    <text x="24" y="74" font-size="16" font-weight="400" text-anchor="start" fill="#203644">MAX_DELAY(5s), with the window open and each calculation finishing before the next tick.</text>
+    <rect x="90" y="157" width="682" height="24" rx="2" fill="#cceae4"/>
+    <line x1="90" y1="132" x2="90" y2="229" stroke="#81939e" stroke-width="2" stroke-dasharray="4 5" />
+    <line x1="374" y1="132" x2="374" y2="229" stroke="#81939e" stroke-width="2" stroke-dasharray="4 5" />
+    <line x1="658" y1="132" x2="658" y2="229" stroke="#81939e" stroke-width="2" stroke-dasharray="4 5" />
+    <line x1="772" y1="132" x2="772" y2="229" stroke="#81939e" stroke-width="2" stroke-dasharray="4 5" />
+    <text x="90" y="124" font-size="18" font-weight="600" text-anchor="middle" fill="#203644">+0 s</text>
+    <text x="374" y="124" font-size="18" font-weight="600" text-anchor="middle" fill="#203644">+5 s</text>
+    <text x="658" y="124" font-size="18" font-weight="600" text-anchor="middle" fill="#203644">+10 s</text>
+    <text x="772" y="124" font-size="18" font-weight="600" text-anchor="middle" fill="#203644">+12 s</text>
+    <circle cx="90" cy="169" r="7" fill="#006b60"/>
+    <circle cx="374" cy="169" r="7" fill="#b05c1a"/>
+    <circle cx="658" cy="169" r="7" fill="#b05c1a"/>
+    <circle cx="772" cy="169" r="7" fill="#006b60"/>
+    <text x="90" y="258" font-size="16" font-weight="600" text-anchor="middle" fill="#203644">High read</text>
+    <text x="374" y="258" font-size="16" font-weight="600" text-anchor="middle" fill="#203644">Refresh</text>
+    <text x="658" y="258" font-size="16" font-weight="600" text-anchor="middle" fill="#203644">Refresh</text>
+    <text x="772" y="258" font-size="16" font-weight="600" text-anchor="middle" fill="#203644">Recovery</text>
+    <text x="25" y="311" font-size="17" font-weight="700" text-anchor="start" fill="#203644">Sample times</text>
+    <text x="220" y="311" font-size="16" font-weight="400" text-anchor="start" fill="#203644">High at 10:00:00, recovered at 10:00:04. The recovery arrives at +12 s.</text>
+  </g>
+</svg>

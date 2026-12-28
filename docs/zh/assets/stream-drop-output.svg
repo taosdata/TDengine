@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" xml:lang="zh" width="760" height="304" viewBox="0 0 760 304" role="img" aria-labelledby="title desc">
+  <title id="title">启用 DELETE_OUTPUT_TABLE 后，删除源子表 d1</title>
+  <desc id="desc">单独写表时，report_d1 被删除，report_d2 保留。共用子表时，plant_1_report 整张表被删除。</desc>
+  <style>
+    text { font-family: Arial, 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif; fill: #203644; font-size: 17px; }
+    .head { font-weight: bold; font-size: 20px; }
+    .label { font-weight: bold; font-size: 16px; }
+    .lost { fill: #9b411d; font-weight: bold; }
+    .kept { fill: #117867; font-weight: bold; }
+  </style>
+  <rect width="760" height="304" rx="8" fill="white"/>
+  <text x="24" y="33" class="head">启用 DELETE_OUTPUT_TABLE 后，删除源子表 d1</text>
+  <path d="M24 47H736 M24 172H736" fill="none" stroke="#ccdbe2"/>
+  <g text-anchor="middle">
+    <text x="115" y="116" class="label">每块电表单独写表</text>
+    <text x="115" y="241" class="label">两块电表共用子表</text>
+    <rect x="220" y="60" width="135" height="42" rx="6" fill="#edf3f6"/>
+    <rect x="220" y="115" width="135" height="42" rx="6" fill="#edf3f6"/>
+    <text x="287" y="87">d1 · 10 A</text>
+    <text x="287" y="142">d2 · 40 A</text>
+    <rect x="220" y="185" width="135" height="42" rx="6" fill="#edf3f6"/>
+    <rect x="220" y="240" width="135" height="42" rx="6" fill="#edf3f6"/>
+    <text x="287" y="212">d1 · 10 A</text>
+    <text x="287" y="267">d2 · 40 A</text>
+    <path d="M355 81H437 M355 136H437 M355 206H396V234H437 M355 261H396V234" stroke="#698391" stroke-width="2" fill="none"/>
+    <path d="M433 76l9 5-9 5z M433 131l9 5-9 5z M433 229l9 5-9 5z" fill="#698391"/>
+    <rect x="445" y="60" width="284" height="42" rx="6" fill="#fbeade" stroke="#cc713c" stroke-dasharray="5 3"/>
+    <text x="522" y="87">report_d1</text>
+    <text x="653" y="87" class="lost">删除</text>
+    <rect x="445" y="115" width="284" height="42" rx="6" fill="#d2ece6" stroke="#117867"/>
+    <text x="522" y="142">report_d2</text>
+    <text x="653" y="142" class="kept">保留</text>
+    <rect x="445" y="185" width="284" height="97" rx="6" fill="#fbeade" stroke="#cc713c" stroke-dasharray="5 3"/>
+    <text x="587" y="221">plant_1_report</text>
+    <text x="587" y="255" class="lost">整张表删除，d2 的结果也丢失</text>
+  </g>
+</svg>

@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" xml:lang="en" width="760" height="300" viewBox="0 0 760 300" role="img" aria-labelledby="title desc">
+  <title id="title">Which readings belong to closed windows?</title>
+  <desc id="desc">Each change in the test voltage &gt; 250 starts a new window. Both closed windows have two rows each. The sample at 8 s starts an open window.</desc>
+  <style>
+    text { font-family: Arial, 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif; }
+  </style>
+  <rect width="760" height="300" rx="8" fill="white"/>
+  <text x="22" y="33" text-anchor="start" font-size="20" fill="#203644" font-weight="bold">The reading that changes the state starts a new window</text>
+  <rect x="194" y="52" width="208" height="99" rx="7" fill="#d2ece6"/>
+  <text x="298" y="78" text-anchor="middle" font-size="17" fill="#117867" font-weight="bold">Normal</text>
+  <rect x="413" y="52" width="208" height="99" rx="7" fill="#f9e3c5"/>
+  <text x="517" y="78" text-anchor="middle" font-size="17" fill="#9c5108" font-weight="bold">High</text>
+  <rect x="632" y="52" width="108" height="99" rx="7" fill="#d9e9f9"/>
+  <text x="686" y="78" text-anchor="middle" font-size="17" fill="#205d9c" font-weight="bold">Normal</text>
+  <text x="22" y="106" text-anchor="start" font-size="16" fill="#455f6e">Sample time</text>
+  <text x="22" y="135" text-anchor="start" font-size="16" fill="#455f6e">Voltage</text>
+  <text x="248" y="106" text-anchor="middle" font-size="15" fill="#455f6e">0 s</text>
+  <text x="248" y="135" text-anchor="middle" font-size="18" fill="#203644" font-weight="bold">248 V</text>
+  <text x="348" y="106" text-anchor="middle" font-size="15" fill="#455f6e">1 s</text>
+  <text x="348" y="135" text-anchor="middle" font-size="18" fill="#203644" font-weight="bold">249 V</text>
+  <text x="467" y="106" text-anchor="middle" font-size="15" fill="#455f6e">4 s</text>
+  <text x="467" y="135" text-anchor="middle" font-size="18" fill="#203644" font-weight="bold">253 V</text>
+  <text x="567" y="106" text-anchor="middle" font-size="15" fill="#455f6e">5 s</text>
+  <text x="567" y="135" text-anchor="middle" font-size="18" fill="#203644" font-weight="bold">254 V</text>
+  <text x="686" y="106" text-anchor="middle" font-size="15" fill="#455f6e">8 s</text>
+  <text x="686" y="135" text-anchor="middle" font-size="18" fill="#203644" font-weight="bold">247 V</text>
+  <path d="M298 156L298 176m4.9 -7L298 176l-4.9 -7" fill="none" stroke="#69818c" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M517 156L517 176m4.9 -7L517 176l-4.9 -7" fill="none" stroke="#69818c" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="194" y="183" width="208" height="97" rx="7" fill="#edf3f6"/>
+  <rect x="413" y="183" width="208" height="97" rx="7" fill="#edf3f6"/>
+  <rect x="632" y="183" width="108" height="97" rx="7" fill="#d9e9f9"/>
+  <text x="22" y="207" text-anchor="start" font-size="17" fill="#455f6e">Window start</text>
+  <text x="22" y="238" text-anchor="start" font-size="17" fill="#203644" font-weight="bold">_twrownum</text>
+  <text x="22" y="268" text-anchor="start" font-size="17" fill="#203644" font-weight="bold">COUNT(*)</text>
+  <text x="298" y="207" text-anchor="middle" font-size="16" fill="#455f6e">0 s</text>
+  <path d="M215 215L381 215" fill="none" stroke="#c1d3db" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="298" y="238" text-anchor="middle" font-size="20" fill="#117867" font-weight="bold">2</text>
+  <text x="298" y="268" text-anchor="middle" font-size="20" fill="#117867" font-weight="bold">2</text>
+  <text x="517" y="207" text-anchor="middle" font-size="16" fill="#455f6e">4 s</text>
+  <path d="M434 215L600 215" fill="none" stroke="#c1d3db" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="517" y="238" text-anchor="middle" font-size="20" fill="#117867" font-weight="bold">2</text>
+  <text x="517" y="268" text-anchor="middle" font-size="20" fill="#117867" font-weight="bold">2</text>
+  <text x="686" y="220" text-anchor="middle" font-size="16" fill="#205d9c" font-weight="bold">Still open</text>
+  <text x="686" y="249" text-anchor="middle" font-size="16" fill="#455f6e">No result</text>
+</svg>

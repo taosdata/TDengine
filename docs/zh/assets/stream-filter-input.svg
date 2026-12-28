@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" xml:lang="zh" width="760" height="264" viewBox="0 0 760 264" role="img" aria-labelledby="title desc">
+  <title id="title">计算读取哪些行？</title>
+  <desc id="desc">触发前去掉电压为 0 的自检行。计算可以直接使用有效行，或者重新读取同一设备和时段内的原始记录。</desc>
+  <style>
+    text { font-family: Arial, 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif; }
+  </style>
+  <rect width="760" height="264" rx="8" fill="white"/>
+  <text x="22" y="33" text-anchor="start" font-size="20" fill="#203644" font-weight="bold">同一块电表在 10:00 这一分钟的三条记录</text>
+  <text x="256" y="65" text-anchor="middle" font-size="16" fill="#455f6e">10:00:10</text>
+  <text x="256" y="93" text-anchor="middle" font-size="17" fill="#203644" font-weight="bold">230 V</text>
+  <text x="396" y="65" text-anchor="middle" font-size="16" fill="#455f6e">10:00:20</text>
+  <text x="396" y="93" text-anchor="middle" font-size="17" fill="#9c5108" font-weight="bold">0 V</text>
+  <text x="536" y="65" text-anchor="middle" font-size="16" fill="#455f6e">10:00:40</text>
+  <text x="536" y="93" text-anchor="middle" font-size="17" fill="#203644" font-weight="bold">235 V</text>
+  <text x="22" y="93" text-anchor="start" font-size="17" fill="#203644" font-weight="bold">原表电压</text>
+  <text x="684" y="93" text-anchor="middle" font-size="17" fill="#455f6e" font-weight="bold">均值</text>
+  <text x="22" y="136" text-anchor="start" font-size="17" fill="#203644" font-weight="bold">FROM %%trows</text>
+  <rect x="193" y="108" width="126" height="42" rx="6" fill="#d2ece6"/>
+  <text x="256" y="135" text-anchor="middle" font-size="18" fill="#117867" font-weight="bold">8 A</text>
+  <rect x="333" y="108" width="126" height="42" rx="6" fill="#edf3f6"/>
+  <text x="396" y="135" text-anchor="middle" font-size="16" fill="#455f6e">已过滤</text>
+  <rect x="473" y="108" width="126" height="42" rx="6" fill="#d2ece6"/>
+  <text x="536" y="135" text-anchor="middle" font-size="18" fill="#117867" font-weight="bold">12 A</text>
+  <path d="M607 129L630 129m-7 -4.9L630 129l-7 4.9" fill="none" stroke="#69818c" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="684" y="136" text-anchor="middle" font-size="20" fill="#117867" font-weight="bold">10 A</text>
+  <text x="22" y="191" text-anchor="start" font-size="17" fill="#203644" font-weight="bold">FROM %%tbname</text>
+  <rect x="193" y="163" width="126" height="42" rx="6" fill="#d9e9f9"/>
+  <text x="256" y="190" text-anchor="middle" font-size="18" fill="#205d9c" font-weight="bold">8 A</text>
+  <rect x="333" y="163" width="126" height="42" rx="6" fill="#d9e9f9"/>
+  <text x="396" y="190" text-anchor="middle" font-size="18" fill="#205d9c" font-weight="bold">40 A</text>
+  <rect x="473" y="163" width="126" height="42" rx="6" fill="#d9e9f9"/>
+  <text x="536" y="190" text-anchor="middle" font-size="18" fill="#205d9c" font-weight="bold">12 A</text>
+  <path d="M607 184L630 184m-7 -4.9L630 184l-7 4.9" fill="none" stroke="#69818c" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="684" y="191" text-anchor="middle" font-size="20" fill="#205d9c" font-weight="bold">20 A</text>
+  <text x="380" y="241" text-anchor="middle" font-size="17" fill="#455f6e">PRE_FILTER(voltage &gt; 0) 只筛选触发输入，原表仍保留 40 A。</text>
+</svg>

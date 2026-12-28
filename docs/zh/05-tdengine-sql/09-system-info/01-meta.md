@@ -704,7 +704,7 @@ WHERE name = 'test';
 | 14  | `runner_result_latency_avg_1m_ms` | DOUBLE | 最近一个完整 60 秒窗口内，Runner 形成结果的平均延迟，单位为毫秒 |
 | 15  | `history_progress_pct` | INT      | 历史数据计算进度，取值为 0 到 100 |
 
-一分钟指标在任务尚未形成首个完整 60 秒窗口时为 `NULL`。引用外部数据源的流没有 WAL 实时进度，因此 `realtime_lag_ms` 为 `NULL`。未启用历史数据计算时，`history_progress_pct` 为 `NULL`。详细解释和诊断方法见[可观测性与故障诊断](../../07-stream-processing/04-observability.md)。
+一分钟指标在任务尚未形成首个完整 60 秒窗口时为 `NULL`。引用外部数据源的流没有 WAL 实时进度，因此 `realtime_lag_ms` 为 `NULL`。未启用历史数据计算时，`history_progress_pct` 为 `NULL`。详细解释和诊断方法见[可观测性与故障诊断](../../07-stream-processing/operations/metrics.md)。
 
 ## INS_STREAM_RECALCULATES
 

@@ -8982,7 +8982,7 @@ column_def:
 - 系统表、流、主题不能作为输入。
 - 表输入中，标签列和主键时间戳列不能作为插值列；视图输入和没有主键的外部表中，所有输出列都可以作为插值列。
 - 虚拟表不能引用复合主键源，因此该类源只能通过普通表或超级表使用时间对齐。
-- 流触发源支持本地虚拟表上的 `PREV` 和 `PREV(duration)`；计算查询可独立指定 `TIME_ALIGN`，但流计算中的 `TIME_ALIGN` 暂不支持 `LINEAR`（在流语句中使用 `LINEAR` 会报方法不支持错误），查询期支持 `LINEAR`。详见[建流语法](../../07-stream-processing/01-syntax.md)。
+- 流触发源支持本地虚拟表上的 `PREV` 和 `PREV(duration)`；计算查询可独立指定 `TIME_ALIGN`，但流计算中的 `TIME_ALIGN` 暂不支持 `LINEAR`（在流语句中使用 `LINEAR` 会报方法不支持错误），查询期支持 `LINEAR`。详见[建流语法](../../07-stream-processing/reference/create-stream.md)。
 - 不支持在 `INSERT INTO ... SELECT`、`CREATE TOPIC`、`CREATE VTABLE`、`ALTER VTABLE` 的列引用、`DELETE`、`CREATE TABLE ... AS` 等位置使用。
 - 默认列定义 `*:PREV:`（以及 `*:LINEAR:` 等 `*` 规则）引用的列较多；需要减少扫描列时，应显式给出只包含所需列的列定义。
 

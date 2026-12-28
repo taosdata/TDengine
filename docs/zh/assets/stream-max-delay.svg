@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" xml:lang="zh-CN" width="880" height="340" viewBox="0 0 880 340" role="img" aria-labelledby="title desc">
+  <title id="title">同一段越限，哪几个时刻会计算？</title>
+  <desc id="desc">从窗口开启起按处理时间约五秒一次刷新。同一段越限在电表的采样时间上只持续四秒。</desc>
+  <rect width="880" height="340" rx="8" fill="white"/>
+  <g font-family="'Noto Sans CJK SC', 'Microsoft YaHei', Arial, sans-serif">
+    <text x="24" y="40" font-size="25" font-weight="700" text-anchor="start" fill="#203644">同一段越限，哪几个时刻会计算？</text>
+    <text x="24" y="74" font-size="16" font-weight="400" text-anchor="start" fill="#203644">MAX_DELAY(5s)；窗口已开启，前次计算已完成。横轴从处理到越限读数起计。</text>
+    <rect x="90" y="157" width="682" height="24" rx="2" fill="#cceae4"/>
+    <line x1="90" y1="132" x2="90" y2="229" stroke="#81939e" stroke-width="2" stroke-dasharray="4 5" />
+    <line x1="374" y1="132" x2="374" y2="229" stroke="#81939e" stroke-width="2" stroke-dasharray="4 5" />
+    <line x1="658" y1="132" x2="658" y2="229" stroke="#81939e" stroke-width="2" stroke-dasharray="4 5" />
+    <line x1="772" y1="132" x2="772" y2="229" stroke="#81939e" stroke-width="2" stroke-dasharray="4 5" />
+    <text x="90" y="124" font-size="18" font-weight="600" text-anchor="middle" fill="#203644">+0 s</text>
+    <text x="374" y="124" font-size="18" font-weight="600" text-anchor="middle" fill="#203644">+5 s</text>
+    <text x="658" y="124" font-size="18" font-weight="600" text-anchor="middle" fill="#203644">+10 s</text>
+    <text x="772" y="124" font-size="18" font-weight="600" text-anchor="middle" fill="#203644">+12 s</text>
+    <circle cx="90" cy="169" r="7" fill="#006b60"/>
+    <circle cx="374" cy="169" r="7" fill="#b05c1a"/>
+    <circle cx="658" cy="169" r="7" fill="#b05c1a"/>
+    <circle cx="772" cy="169" r="7" fill="#006b60"/>
+    <text x="90" y="258" font-size="16" font-weight="600" text-anchor="middle" fill="#203644">处理越限</text>
+    <text x="374" y="258" font-size="16" font-weight="600" text-anchor="middle" fill="#203644">中间计算</text>
+    <text x="658" y="258" font-size="16" font-weight="600" text-anchor="middle" fill="#203644">中间计算</text>
+    <text x="772" y="258" font-size="16" font-weight="600" text-anchor="middle" fill="#203644">处理恢复</text>
+    <text x="25" y="311" font-size="17" font-weight="700" text-anchor="start" fill="#203644">电表采样时间</text>
+    <text x="220" y="311" font-size="16" font-weight="400" text-anchor="start" fill="#203644">越限 10:00:00，恢复 10:00:04。恢复读数在处理时间 +12 s 才到达。</text>
+  </g>
+</svg>

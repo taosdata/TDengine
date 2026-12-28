@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" xml:lang="zh" width="760" height="257" viewBox="0 0 760 257" role="img" aria-labelledby="title desc">
+  <title id="title">计数窗口先跳过缺少电流的读数</title>
+  <desc id="desc">从六行里取出五条电流。每窗三条，步长两条，第 3 秒的 6 A 参与两次计算。</desc>
+  <style>
+    text { font-family: Arial, 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif; }
+  </style>
+  <rect width="760" height="257" rx="8" fill="white"/>
+  <text x="22" y="33" text-anchor="start" font-size="20" fill="#203644" font-weight="bold">COUNT_WINDOW(3, 2, current) 只数有电流的行</text>
+  <rect x="190" y="46" width="78" height="160" rx="7" fill="#edf3f6"/>
+  <rect x="364" y="46" width="78" height="160" rx="7" fill="#fff3e2"/>
+  <text x="142" y="66" text-anchor="middle" font-size="16" fill="#455f6e">0 s</text>
+  <text x="142" y="94" text-anchor="middle" font-size="18" fill="#203644" font-weight="bold">2 A</text>
+  <text x="229" y="66" text-anchor="middle" font-size="16" fill="#455f6e">1 s</text>
+  <text x="229" y="94" text-anchor="middle" font-size="18" fill="#455f6e" font-weight="bold">NULL</text>
+  <text x="316" y="66" text-anchor="middle" font-size="16" fill="#455f6e">2 s</text>
+  <text x="316" y="94" text-anchor="middle" font-size="18" fill="#203644" font-weight="bold">4 A</text>
+  <text x="403" y="66" text-anchor="middle" font-size="16" fill="#455f6e">3 s</text>
+  <text x="403" y="94" text-anchor="middle" font-size="18" fill="#203644" font-weight="bold">6 A</text>
+  <text x="490" y="66" text-anchor="middle" font-size="16" fill="#455f6e">4 s</text>
+  <text x="490" y="94" text-anchor="middle" font-size="18" fill="#203644" font-weight="bold">8 A</text>
+  <text x="577" y="66" text-anchor="middle" font-size="16" fill="#455f6e">5 s</text>
+  <text x="577" y="94" text-anchor="middle" font-size="18" fill="#203644" font-weight="bold">10 A</text>
+  <text x="20" y="94" text-anchor="start" font-size="16" fill="#455f6e">电流</text>
+  <text x="690" y="94" text-anchor="middle" font-size="16" fill="#455f6e">均值</text>
+  <text x="20" y="135" text-anchor="start" font-size="16" fill="#203644" font-weight="bold">窗口 1</text>
+  <rect x="108" y="110" width="68" height="38" rx="6" fill="#d2ece6"/>
+  <text x="142" y="135" text-anchor="middle" font-size="17" fill="#117867" font-weight="bold">2 A</text>
+  <rect x="282" y="110" width="68" height="38" rx="6" fill="#d2ece6"/>
+  <text x="316" y="135" text-anchor="middle" font-size="17" fill="#117867" font-weight="bold">4 A</text>
+  <rect x="369" y="110" width="68" height="38" rx="6" fill="#d2ece6"/>
+  <text x="403" y="135" text-anchor="middle" font-size="17" fill="#117867" font-weight="bold">6 A</text>
+  <text x="690" y="136" text-anchor="middle" font-size="19" fill="#117867" font-weight="bold">4 A</text>
+  <text x="20" y="184" text-anchor="start" font-size="16" fill="#203644" font-weight="bold">窗口 2</text>
+  <rect x="369" y="159" width="68" height="38" rx="6" fill="#d9e9f9"/>
+  <text x="403" y="184" text-anchor="middle" font-size="17" fill="#205d9c" font-weight="bold">6 A</text>
+  <rect x="456" y="159" width="68" height="38" rx="6" fill="#d9e9f9"/>
+  <text x="490" y="184" text-anchor="middle" font-size="17" fill="#205d9c" font-weight="bold">8 A</text>
+  <rect x="543" y="159" width="68" height="38" rx="6" fill="#d9e9f9"/>
+  <text x="577" y="184" text-anchor="middle" font-size="17" fill="#205d9c" font-weight="bold">10 A</text>
+  <text x="690" y="185" text-anchor="middle" font-size="19" fill="#205d9c" font-weight="bold">8 A</text>
+  <text x="229" y="232" text-anchor="middle" font-size="16" fill="#455f6e" font-weight="bold">跳过</text>
+  <text x="403" y="232" text-anchor="middle" font-size="16" fill="#9c5108" font-weight="bold">两窗共用</text>
+</svg>

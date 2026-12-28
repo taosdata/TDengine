@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" xml:lang="zh" width="760" height="230" viewBox="0 0 760 230" role="img" aria-labelledby="title desc">
+  <title id="title">间隔与会话时长</title>
+  <desc id="desc">相邻采样相隔两秒仍在同一会话。三秒的间隔使第七秒的采样单独开始下一会话。</desc>
+  <style>
+    text { font-family: Arial, 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif; }
+  </style>
+  <rect width="760" height="230" rx="8" fill="white"/>
+  <text x="22" y="33" text-anchor="start" font-size="20" fill="#203644" font-weight="bold">SESSION(ts, 2s) 比较相邻读数的时间</text>
+  <rect x="30" y="123" width="447" height="56" rx="7" fill="#d2ece6"/>
+  <rect x="599" y="123" width="135" height="56" rx="7" fill="#d9e9f9"/>
+  <text x="64" y="73" text-anchor="middle" font-size="18" fill="#203644" font-weight="bold">0 s</text>
+  <path d="M64 95L64 123" fill="none" stroke="#c1d3db" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="3 3"/>
+  <text x="236" y="73" text-anchor="middle" font-size="18" fill="#203644" font-weight="bold">2 s</text>
+  <path d="M236 95L236 123" fill="none" stroke="#c1d3db" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="3 3"/>
+  <text x="408" y="73" text-anchor="middle" font-size="18" fill="#203644" font-weight="bold">4 s</text>
+  <path d="M408 95L408 123" fill="none" stroke="#c1d3db" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="3 3"/>
+  <text x="666" y="73" text-anchor="middle" font-size="18" fill="#203644" font-weight="bold">7 s</text>
+  <path d="M666 95L666 123" fill="none" stroke="#c1d3db" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="3 3"/>
+  <path d="M64 95L236 95" fill="none" stroke="#117867" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="150" y="87" text-anchor="middle" font-size="17" fill="#117867" font-weight="bold">2 s</text>
+  <path d="M236 95L408 95" fill="none" stroke="#117867" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="322" y="87" text-anchor="middle" font-size="17" fill="#117867" font-weight="bold">2 s</text>
+  <path d="M408 95L666 95" fill="none" stroke="#9c5108" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="6 5"/>
+  <text x="537" y="87" text-anchor="middle" font-size="17" fill="#9c5108" font-weight="bold">3 s &gt; 2 s</text>
+  <circle cx="64" cy="95" r="6" fill="#117867" stroke="#117867" stroke-width="2.5"/>
+  <circle cx="236" cy="95" r="6" fill="#117867" stroke="#117867" stroke-width="2.5"/>
+  <circle cx="408" cy="95" r="6" fill="#117867" stroke="#117867" stroke-width="2.5"/>
+  <circle cx="666" cy="95" r="6" fill="#205d9c" stroke="#205d9c" stroke-width="2.5"/>
+  <text x="254" y="157" text-anchor="middle" font-size="18" fill="#203644" font-weight="bold">会话 1 · 从第 0 秒到第 4 秒</text>
+  <text x="666" y="157" text-anchor="middle" font-size="18" fill="#203644" font-weight="bold">会话 2</text>
+  <text x="254" y="209" text-anchor="middle" font-size="16" fill="#455f6e">3 条读数，首尾相差 4 秒</text>
+  <text x="630" y="209" text-anchor="middle" font-size="16" fill="#455f6e">第 7 秒开启新会话</text>
+</svg>

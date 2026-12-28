@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" xml:lang="zh" width="760" height="266" viewBox="0 0 760 266" role="img" aria-labelledby="title desc">
+  <title id="title">恢复的读数属于哪个窗口？</title>
+  <desc id="desc">高压状态包含 253 和 255 V，事件还包含恢复时的 249 V。</desc>
+  <style>
+    text { font-family: Arial, 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif; }
+  </style>
+  <rect width="760" height="266" rx="8" fill="white"/>
+  <text x="22" y="33" text-anchor="start" font-size="20" fill="#203644" font-weight="bold">同一块电表，每秒上报一次</text>
+  <rect x="622" y="46" width="112" height="202" rx="7" fill="#edf3f6"/>
+  <text x="206" y="68" text-anchor="middle" font-size="16" fill="#455f6e">0 s</text>
+  <text x="206" y="96" text-anchor="middle" font-size="19" fill="#203644" font-weight="bold">248 V</text>
+  <path d="M206 107L206 231" fill="none" stroke="#c1d3db" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="4 5"/>
+  <text x="324" y="68" text-anchor="middle" font-size="16" fill="#455f6e">1 s</text>
+  <text x="324" y="96" text-anchor="middle" font-size="19" fill="#203644" font-weight="bold">249 V</text>
+  <path d="M324 107L324 231" fill="none" stroke="#c1d3db" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="4 5"/>
+  <text x="442" y="68" text-anchor="middle" font-size="16" fill="#455f6e">2 s</text>
+  <text x="442" y="96" text-anchor="middle" font-size="19" fill="#9c5108" font-weight="bold">253 V</text>
+  <path d="M442 107L442 231" fill="none" stroke="#c1d3db" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="4 5"/>
+  <text x="560" y="68" text-anchor="middle" font-size="16" fill="#455f6e">3 s</text>
+  <text x="560" y="96" text-anchor="middle" font-size="19" fill="#9c5108" font-weight="bold">255 V</text>
+  <path d="M560 107L560 231" fill="none" stroke="#c1d3db" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="4 5"/>
+  <text x="678" y="68" text-anchor="middle" font-size="16" fill="#455f6e">4 s</text>
+  <text x="678" y="96" text-anchor="middle" font-size="19" fill="#203644" font-weight="bold">249 V</text>
+  <path d="M678 107L678 231" fill="none" stroke="#c1d3db" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="4 5"/>
+  <text x="22" y="145" text-anchor="start" font-size="18" fill="#203644" font-weight="bold">状态窗口</text>
+  <rect x="151" y="116" width="228" height="45" rx="6" fill="#d2ece6"/>
+  <text x="265" y="144" text-anchor="middle" font-size="17" fill="#203644" font-weight="bold">正常 · 2 条</text>
+  <rect x="387" y="116" width="228" height="45" rx="6" fill="#f9e3c5"/>
+  <text x="501" y="144" text-anchor="middle" font-size="17" fill="#203644" font-weight="bold">高压 · 2 条</text>
+  <rect x="623" y="116" width="110" height="45" rx="6" fill="#d2ece6"/>
+  <text x="678" y="144" text-anchor="middle" font-size="17" fill="#203644" font-weight="bold">正常</text>
+  <text x="22" y="200" text-anchor="start" font-size="18" fill="#203644" font-weight="bold">事件窗口</text>
+  <rect x="387" y="172" width="346" height="45" rx="6" fill="#d9e9f9"/>
+  <text x="560" y="200" text-anchor="middle" font-size="17" fill="#203644" font-weight="bold">从高压到恢复 · 3 条</text>
+  <text x="263" y="201" text-anchor="middle" font-size="16" fill="#455f6e">等待电压升高</text>
+  <text x="678" y="242" text-anchor="middle" font-size="16" fill="#205d9c" font-weight="bold">恢复</text>
+</svg>

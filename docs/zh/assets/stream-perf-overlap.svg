@@ -1,0 +1,59 @@
+<svg xmlns="http://www.w3.org/2000/svg" xml:lang="zh" width="760" height="347" viewBox="0 0 760 347" role="img" aria-labelledby="title desc">
+  <title id="title">一条读数参与几个窗口？</title>
+  <desc id="desc">10:04:30 的读数在一个固定的 5 分钟窗口内。若步长缩短为 1 分钟，这条读数会参与 5 个分别从 10:00、10:01、10:02、10:03、10:04 开始的窗口。</desc>
+  <style>
+    text { font-family: Arial, 'Noto Sans CJK SC', 'Microsoft YaHei', sans-serif; }
+  </style>
+  <rect width="760" height="347" rx="8" fill="white"/>
+  <text x="22" y="33" text-anchor="start" font-size="20" fill="#203644" font-weight="bold">窗口宽度都是 5 分钟，更新频率不同</text>
+  <path d="M163 96L163 325" fill="none" stroke="#c1d3db" stroke-width="1" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="3 4"/>
+  <text x="163" y="87" text-anchor="middle" font-size="14" fill="#455f6e">10:00</text>
+  <path d="M217 96L217 325" fill="none" stroke="#c1d3db" stroke-width="1" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="3 4"/>
+  <text x="217" y="87" text-anchor="middle" font-size="14" fill="#455f6e">10:01</text>
+  <path d="M271 96L271 325" fill="none" stroke="#c1d3db" stroke-width="1" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="3 4"/>
+  <text x="271" y="87" text-anchor="middle" font-size="14" fill="#455f6e">10:02</text>
+  <path d="M325 96L325 325" fill="none" stroke="#c1d3db" stroke-width="1" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="3 4"/>
+  <text x="325" y="87" text-anchor="middle" font-size="14" fill="#455f6e">10:03</text>
+  <path d="M379 96L379 325" fill="none" stroke="#c1d3db" stroke-width="1" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="3 4"/>
+  <text x="379" y="87" text-anchor="middle" font-size="14" fill="#455f6e">10:04</text>
+  <path d="M433 96L433 325" fill="none" stroke="#c1d3db" stroke-width="1" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="3 4"/>
+  <text x="433" y="87" text-anchor="middle" font-size="14" fill="#455f6e">10:05</text>
+  <path d="M487 96L487 325" fill="none" stroke="#c1d3db" stroke-width="1" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="3 4"/>
+  <text x="487" y="87" text-anchor="middle" font-size="14" fill="#455f6e">10:06</text>
+  <path d="M541 96L541 325" fill="none" stroke="#c1d3db" stroke-width="1" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="3 4"/>
+  <text x="541" y="87" text-anchor="middle" font-size="14" fill="#455f6e">10:07</text>
+  <path d="M595 96L595 325" fill="none" stroke="#c1d3db" stroke-width="1" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="3 4"/>
+  <text x="595" y="87" text-anchor="middle" font-size="14" fill="#455f6e">10:08</text>
+  <path d="M649 96L649 325" fill="none" stroke="#c1d3db" stroke-width="1" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="3 4"/>
+  <text x="649" y="87" text-anchor="middle" font-size="14" fill="#455f6e">10:09</text>
+  <path d="M703 96L703 325" fill="none" stroke="#c1d3db" stroke-width="1" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="3 4"/>
+  <text x="703" y="87" text-anchor="middle" font-size="14" fill="#455f6e">10:10</text>
+  <rect x="343" y="41" width="126" height="28" rx="5" fill="#f9e3c5"/>
+  <text x="406" y="60" text-anchor="middle" font-size="15" fill="#9c5108" font-weight="bold">10:04:30 采样</text>
+  <text x="22" y="126" text-anchor="start" font-size="17" fill="#117867" font-weight="bold">每 5 分钟一次</text>
+  <text x="22" y="150" text-anchor="start" font-size="16" fill="#455f6e">参与 1 次</text>
+  <rect x="164" y="111" width="268" height="32" rx="5" fill="#d2ece6"/>
+  <text x="276" y="133" text-anchor="middle" font-size="16" fill="#117867" font-weight="bold">10:00 – 10:05</text>
+  <rect x="434" y="111" width="268" height="32" rx="5" fill="#edf3f6"/>
+  <text x="567" y="133" text-anchor="middle" font-size="16" fill="#455f6e" font-weight="bold">10:05 – 10:10</text>
+  <path d="M22 164L737 164" fill="none" stroke="#c1d3db" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="22" y="223" text-anchor="start" font-size="17" fill="#205d9c" font-weight="bold">每分钟一次</text>
+  <text x="22" y="248" text-anchor="start" font-size="16" fill="#455f6e">参与 5 次</text>
+  <rect x="163" y="179" width="270" height="26" rx="4" fill="#d9e9f9"/>
+  <text x="257" y="198" text-anchor="middle" font-size="15" fill="#205d9c" font-weight="bold">10:00 – 10:05</text>
+  <rect x="217" y="209" width="270" height="26" rx="4" fill="#d9e9f9"/>
+  <text x="311" y="228" text-anchor="middle" font-size="15" fill="#205d9c" font-weight="bold">10:01 – 10:06</text>
+  <rect x="271" y="239" width="270" height="26" rx="4" fill="#d9e9f9"/>
+  <text x="474" y="258" text-anchor="middle" font-size="15" fill="#205d9c" font-weight="bold">10:02 – 10:07</text>
+  <rect x="325" y="269" width="270" height="26" rx="4" fill="#d9e9f9"/>
+  <text x="528" y="288" text-anchor="middle" font-size="15" fill="#205d9c" font-weight="bold">10:03 – 10:08</text>
+  <rect x="379" y="299" width="270" height="26" rx="4" fill="#d9e9f9"/>
+  <text x="582" y="318" text-anchor="middle" font-size="15" fill="#205d9c" font-weight="bold">10:04 – 10:09</text>
+  <path d="M406 70L406 330" fill="none" stroke="#9c5108" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="4 4"/>
+  <circle cx="406" cy="127" r="4" fill="#9c5108" stroke="#9c5108" stroke-width="2.5"/>
+  <circle cx="406" cy="192" r="4" fill="#9c5108" stroke="#9c5108" stroke-width="2.5"/>
+  <circle cx="406" cy="222" r="4" fill="#9c5108" stroke="#9c5108" stroke-width="2.5"/>
+  <circle cx="406" cy="252" r="4" fill="#9c5108" stroke="#9c5108" stroke-width="2.5"/>
+  <circle cx="406" cy="282" r="4" fill="#9c5108" stroke="#9c5108" stroke-width="2.5"/>
+  <circle cx="406" cy="312" r="4" fill="#9c5108" stroke="#9c5108" stroke-width="2.5"/>
+</svg>
