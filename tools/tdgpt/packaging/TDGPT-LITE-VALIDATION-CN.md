@@ -89,6 +89,8 @@ time /usr/bin/taosanodectl resource apply moment \
   --resource-base-url https://release.tdengine.net
 ```
 
+离线时查询 `GET /api/v1/foundation-models?catalog=bundled`，确认同时返回已安装条目和随包候选。联网验收使用 `taosanodectl resource updates --release 1.0.1 --format json` 和 `GET /api/v1/foundation-models/updates?release=1.0.1`，核对两者返回同一发布版的 runtime 与模型比较结果。latest 指针发布后，再用 `release=latest` 验证线上入口。
+
 重复执行 Moirai 导入，预期 runtime 和模型均返回 `unchanged`：
 
 ```bash

@@ -36,6 +36,7 @@ COMMANDS = {
     ("model", "status"): "model-status",
     ("resource", "import"): "resource-import",
     ("resource", "check"): "resource-check",
+    ("resource", "updates"): "resource-updates",
     ("resource", "apply"): "resource-apply",
     ("resource", "list"): "resource-list",
     ("resource", "verify"): "resource-verify",
@@ -142,16 +143,16 @@ def translate_args(args: argparse.Namespace) -> list[str]:
         _add_optional_arg(translated, "--expected-sha256", args.expected_sha256)
         _add_optional_arg(translated, "--replace", args.replace)
         _add_optional_arg(translated, "--python-runtime-dir", args.python_runtime_dir)
-    if args.scope == "resource" and args.action in {"check", "apply", "runtime-status", "upgrade"}:
+    if args.scope == "resource" and args.action in {"check", "updates", "apply", "runtime-status", "upgrade"}:
         _add_optional_arg(translated, "--release", args.release)
         _add_optional_arg(translated, "--resource-base-url", args.resource_base_url)
         _add_optional_arg(translated, "--replace", args.replace)
         _add_optional_arg(translated, "--python-runtime-dir", args.python_runtime_dir)
-    if args.scope == "resource" and args.action == "upgrade":
+    if args.scope == "resource" and args.action in {"upgrade", "apply"}:
         _add_optional_arg(translated, "--expected-sha256", args.expected_sha256)
     if args.scope == "resource" and args.action == "snapshots-cleanup":
         _add_optional_arg(translated, "--apply", args.apply)
-    if args.scope == "resource" and args.action in {"list", "check", "apply", "import", "verify"} and args.format == "json":
+    if args.scope == "resource" and args.action in {"list", "check", "updates", "apply", "import", "verify"} and args.format == "json":
         translated.extend(["--format", "json"])
     # `model status` is the machine-readable liveness source the RESTful service
     # reads before deleting the shared runtime, so it must be able to answer in

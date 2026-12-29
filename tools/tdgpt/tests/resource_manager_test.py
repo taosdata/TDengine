@@ -763,3 +763,78 @@ def test_shared_model_path_is_validated_when_loading_release(tmp_path, mock_conf
     }))
     with pytest.raises(ResourceImportError, match="model path"):
         DynamicResourceManager(mock_config).load_release(str(manifest_path), "")
+
+
+def test_updates_resolves_latest_once_and_preserves_local_state(mock_config, mocker):
+    manager = DynamicResourceManager(mock_config)
+    digest = "b" * 64
+    manifest = {"release": "1.0.1", "runtimes": [], "models": [
+        {"name": "chronos", "version": "1.0.0", "sha256": digest},
+        {"name": "moment", "version": "1.0.1", "sha256": digest},
+        {"name": "moirai", "version": "1.0.1", "sha256": digest},
+    ]}
+    load = mocker.patch.object(manager, "load_release", side_effect=[{"release": "1.0.1"}, manifest])
+    mocker.patch.object(manager, "list_resources", return_value={"runtime": None, "runtime_invalid": True, "models": [
+        {"name": "chronos", "install_status": "installed", "version": "1.0.0", "digest": f"sha256:{digest}"},
+        {"name": "moment", "install_status": "installed", "version": "1.0.0", "digest": "a" * 64},
+        {"name": "local-only", "install_status": "installed", "version": "1.0.0", "digest": digest},
+    ]})
+    result = manager.check_updates("latest", "https://example.test")
+    assert [call.args[0] for call in load.call_args_list] == ["latest", "1.0.1"]
+    assert result["release"] == "1.0.1"
+    assert {r["name"]: (r["installed"]["state"], r["comparison"]) for r in result["resources"]} == {
+        "chronos": ("installed", "same"), "moment": ("installed", "different"),
+        "moirai": ("missing", "unknown"), "tsfm_runtime": ("invalid", "unknown"), "local-only": ("installed", "unknown"),
+    }
+    assert next(row for row in result["resources"] if row["name"] == "local-only")["target"] is None
+
+
+def test_pinned_replace_rejects_changed_target_before_download(mock_config, mocker):
+    manager = DynamicResourceManager(mock_config)
+    mocker.patch.object(manager, "load_release", return_value={"release": "1.0.1", "_source_url": "https://example.test",
+                                                              "models": [{"name": "chronos", "sha256": "b" * 64}]})
+    download = mocker.patch.object(manager, "_download")
+    with pytest.raises(ResourceImportError, match="target package changed"):
+        manager.apply_release("1.0.1", "https://example.test", "chronos", True, expected_sha256="a" * 64)
+    download.assert_not_called()
+
+
+def test_model_activation_restores_previous_weights_on_metadata_error(tmp_path, mock_config):
+    manager = DynamicResourceManager(mock_config)
+    target, staging = tmp_path / "model", tmp_path / "staging"
+    target.mkdir()
+    staging.mkdir()
+    (target / "weights").write_text("old")
+    (staging / "weights").write_text("new")
+
+    def fail_record():
+        raise OSError("metadata write failed")
+
+    with pytest.raises(OSError, match="metadata write failed"):
+        manager._activate(staging, target, fail_record)
+    assert (target / "weights").read_text() == "old"
+
+
+@pytest.mark.parametrize("runtime_id, required, allowed", [
+    ("tsfm-runtime-1.0.1", "1.0.1", True), ("tsfm-runtime-1.10.0", "1.9.0", True),
+    ("tsfm-runtime-1.9.0", "1.10.0", False), ("tsfm-runtime-1.0.1-rc1", "1.0.1-rc1", True),
+    ("tsfm-runtime-1.0.1-rc1", "1.0.1", False), ("custom-runtime", "custom-runtime", False),
+])
+def test_pinned_replace_checks_minimum_runtime_before_apply(mock_config, mocker, runtime_id, required, allowed):
+    manager = DynamicResourceManager(mock_config)
+    digest = "a" * 64
+    model = {"name": "chronos", "sha256": digest, "required_runtime": required}
+    mocker.patch.object(manager, "load_release", return_value={"release": "1.0.1", "_source_url": "catalog", "models": [model]})
+    readiness = mocker.patch.object(manager, "runtime_readiness", return_value=None)
+    manager._write_json(manager.runtime_root / "manifest.json", {"runtime_id": runtime_id})
+    apply = mocker.patch.object(manager, "_apply_item", return_value={"status": "imported"})
+    if allowed:
+        assert manager.apply_release("1.0.1", "", "chronos", True, expected_sha256=digest.upper()) == [{"status": "imported"}]
+        apply.assert_called_once_with({**model, "_release_schema_version": 1}, "catalog", True)
+    else:
+        with pytest.raises(ResourceImportError, match="model requires TSFM runtime") as exc:
+            manager.apply_release("1.0.1", "", "chronos", True, expected_sha256=digest.upper())
+        if runtime_id == "custom-runtime":
+            assert str(exc.value).endswith("installed version is unknown")
+        apply.assert_not_called()
+    readiness.assert_called_once_with()

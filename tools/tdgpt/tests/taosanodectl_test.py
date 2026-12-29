@@ -281,3 +281,8 @@ def test_packaged_cli_starts_without_application_imports(tmp_path, flag):
     )
     assert result.returncode == 0, result.stderr
     assert "usage:" in result.stdout if flag == "--help" else "9.8.7" in result.stdout
+
+
+def test_resource_updates_translation():
+    args = build_parser().parse_args(["resource", "updates", "--release", "latest", "--format", "json"])
+    assert translate_args(args) == ["resource-updates", "--release", "latest", "--format", "json"]

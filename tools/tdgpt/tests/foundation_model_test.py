@@ -552,6 +552,8 @@ class TestRuntimeModelState:
             ("verifying", "idle"),
             ("importing", "idle"),
             ("failed", "missing"),
+            ("invalid", "missing"),
+            ("unknown", "missing"),
             # Not a value this version knows: read as present, so a client that
             # acts on the entry is not left with an empty action set.
             ("upgrading", "idle"),
@@ -2941,3 +2943,104 @@ class TestValidateModelInRepository:
             assert model_info is None
             assert "not found" in error.lower()
             mock_run.assert_not_called()
+
+
+def test_bundled_list_keeps_local_state_and_never_requests_remote():
+    inventory = {"runtime": {"runtime_id": "tsfm-runtime-1.0.0"}, "models": [], "tasks": []}
+    catalog = {"release": "1.0.1", "resources": [
+        {"kind": "runtime", "name": "tsfm_runtime", "version": "1.0.1", "state": "outdated"},
+        {"kind": "model", "name": "chronos", "version": "1.0.0", "state": "missing"},
+    ]}
+    with patch.object(subprocess, "run", side_effect=[
+        Mock(returncode=0, stdout=json.dumps(inventory)), Mock(returncode=0, stdout=json.dumps(catalog)),
+    ]) as run:
+        body, code = foundation_model.list_all_tsfm(Mock(args={"catalog": "bundled"}, remote_addr="127.0.0.1"))
+    assert code == 200
+    assert all("--release" not in call.args[0] and "--resource-base-url" not in call.args[0] for call in run.call_args_list)
+    runtime, model = body["data"]["resources"]
+    assert (runtime["state"], runtime["version"], runtime["bundled_version"]) == ("installed", "1.0.0", "1.0.1")
+    assert (model["state"], model["version"], model["bundled_version"]) == ("missing", None, "1.0.0")
+
+
+def test_pinned_download_conflicts_when_digest_changed():
+    request = Mock(remote_addr="127.0.0.1")
+    request.get_json.return_value = {"model_name": "chronos", "release": "1.0.1", "replace": True, "expected_sha256": "a" * 64}
+    with patch.object(foundation_model, "_extract_model_status_in_repository", return_value=(True, {"digest": "sha256:"+"b"*64}, None)):
+        assert foundation_model.download_foundation_model(request)[1] == 409
+
+
+@pytest.mark.parametrize("exit_code, status", [(0, 200), (3, 502)])
+def test_updates_routes_to_shared_cli(exit_code, status):
+    response = {"release": "1.0.1", "resources": []}
+    request = Mock(args={"release": "latest"})
+    with patch.object(subprocess, "run", return_value=Mock(returncode=exit_code, stdout=json.dumps(response), stderr="")) as run:
+        body, code = foundation_model.get_foundation_updates(request)
+    assert code == status
+    assert ["resource", "updates"] == run.call_args.args[0][run.call_args.args[0].index("resource"):][:2]
+    if not exit_code:
+        assert body["data"] == response
+
+
+def test_queued_model_replacement_restores_pinned_digest_from_task(reset_foundation_models):
+    dao = reset_foundation_models
+    task_id = "download-moirai-pinned"
+    digest = "a" * 64
+    dao.create_async_operation(AsyncOperation(
+        task_id=task_id, operation="download", model_name="moirai", status="queued",
+        data={"release": "1.0.1", "resource_base_url": "https://example.test", "replace": True, "expected_sha256": digest},
+    ))
+    child = Mock(returncode=0)
+    child.communicate.return_value = (b"[]", b"")
+    with (
+        patch.object(subprocess, "Popen", return_value=child) as popen,
+        patch.object(foundation_model, "_runtime_model_download_blocker", return_value=None),
+    ):
+        result = foundation_model._run_download_task(task_id, "moirai", "1.0.1", "https://example.test", True)
+    assert result["status"] == "completed"
+    command = popen.call_args.args[0]
+    assert command[command.index("--expected-sha256") + 1] == digest
+
+
+@pytest.mark.parametrize("override", [
+    {"expected_sha256": "abc"}, {"replace": False}, {"release": "latest"},
+    {"release": None}, {"model_name": "all"}, {"model_name": "tsfm_runtime"},
+])
+def test_pinned_download_rejects_invalid_parameters(override):
+    payload = {"model_name": "chronos", "release": "1.0.1", "replace": True, "expected_sha256": "a" * 64, **override}
+    request = Mock(remote_addr="127.0.0.1")
+    request.get_json.return_value = payload
+    with patch.object(foundation_model, "_extract_model_status_in_repository") as lookup:
+        assert foundation_model.download_foundation_model(request)[1] == 400
+    lookup.assert_not_called()
+
+
+def test_download_start_rejects_expected_sha256():
+    request = Mock(remote_addr="127.0.0.1")
+    request.get_json.return_value = {"model_name": "chronos", "replace": True, "expected_sha256": "a" * 64}
+    body, status = foundation_model.download_and_start_foundation_model(request)
+    assert status == 400
+    assert "/foundation-models/download" in body["message"]
+
+
+@pytest.mark.parametrize("params, message", [
+    ({"catalog": "foo"}, "catalog must be bundled"),
+    ({"catalog": "bundled", "release": "1.0.1"}, "cannot be combined"),
+])
+def test_bundled_list_rejects_invalid_query(params, message):
+    with patch.object(subprocess, "run") as run:
+        body, status = foundation_model.list_all_tsfm(Mock(args=params, remote_addr="127.0.0.1"))
+    assert status == 400 and message in body["message"]
+    run.assert_not_called()
+
+
+def test_bundled_list_reports_local_only_model_failure():
+    inventory = {"runtime": None, "models": [
+        {"name": "moirai", "install_status": "installed", "operation_status": "failed", "error": "Download failed"},
+    ]}
+    with patch.object(foundation_model, "_local_inventory", return_value=inventory), patch.object(
+        foundation_model, "_check_resource_catalog", return_value=({"release": "1.0.1", "resources": []}, None),
+    ):
+        body, status = foundation_model.list_all_tsfm(Mock(args={"catalog": "bundled"}, remote_addr="127.0.0.1"))
+    assert status == 200
+    entry, = body["data"]["resources"]
+    assert (entry["bundled_version"], entry["state"], entry["error"]) == (None, "installed", "Download failed")

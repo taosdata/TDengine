@@ -71,6 +71,7 @@ from lib.tsfm.mgmt.foundation_model import (
     download_foundation_runtime,
     ensure_pending_deletes_resumed,
     get_foundation_runtime,
+    get_foundation_updates,
     get_model_info,
     get_runtime_snapshots,
     get_runtime_upgrade,
@@ -422,6 +423,11 @@ def handle_association_req():
 def handle_list_foundation_models_req():
     """Get list of foundation models with their status"""
     return list_all_tsfm(request)
+
+
+@app.route("/api/v1/foundation-models/updates", methods=["GET"])
+def handle_foundation_updates_req():
+    return get_foundation_updates(request)
 
 
 @app.route("/api/v1/foundation-models/<model_name>", methods=["GET"])
