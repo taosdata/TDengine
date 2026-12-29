@@ -212,7 +212,10 @@ class TestClusterKeySync:
         n2 = nodes[1]
         n2.stop()
         n2.proc.wait()
-        for f in ("master.bin", "derived.bin", MARKER):
+        # The config snapshot written by the previous run is encrypted with the cluster keys;
+        # the freshly generated keys are loaded before startup key sync runs, so the old
+        # global/local/stype files would fail to decrypt during dmMain's config load.
+        for f in ("master.bin", "derived.bin", MARKER, "global.json", "local.json", "stype.json"):
             p = os.path.join(n2.keydir, f)
             if os.path.exists(p):
                 os.remove(p)

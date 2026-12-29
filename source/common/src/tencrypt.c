@@ -25,6 +25,15 @@
 #include "tsha.h"
 
 /**
+ * Process-wide lock for config file writes. Serializes taosWriteCfgFile() with the
+ * read-modify-write in taosEncryptSingleCfgFile(), so that the key-sync thread cannot
+ * overwrite a concurrent update (e.g. mnode.json "encrypted" flag) with stale content.
+ */
+static TdThreadMutex sCfgWriteLock;
+static TdThreadOnce  sCfgWriteOnce = PTHREAD_ONCE_INIT;
+static void          taosCfgWriteLockInit(void) { (void)taosThreadMutexInit(&sCfgWriteLock, NULL); }
+
+/**
  * Build a per-call temporary file path next to the target file.
  *
  * Two threads may write the same config file (and different files in the same
@@ -285,7 +294,7 @@ bool taosIsEncryptedFile(const char *filepath, int32_t *algorithm) {
  * @param dataLen Length of data to write
  * @return 0 on success, error code on failure
  */
-int32_t taosWriteCfgFile(const char *filepath, const void *data, int32_t dataLen) {
+static int32_t taosWriteCfgFileImpl(const char *filepath, const void *data, int32_t dataLen) {
   int32_t   code = 0;
   int32_t   lino = 0;
   TdFilePtr pFile = NULL;
@@ -567,6 +576,17 @@ _exit:
 }
 
 /**
+ * Wrapper that serializes all config file writes in this process.
+ */
+int32_t taosWriteCfgFile(const char *filepath, const void *data, int32_t dataLen) {
+  (void)taosThreadOnce(&sCfgWriteOnce, taosCfgWriteLockInit);
+  (void)taosThreadMutexLock(&sCfgWriteLock);
+  int32_t code = taosWriteCfgFileImpl(filepath, data, dataLen);
+  (void)taosThreadMutexUnlock(&sCfgWriteLock);
+  return code;
+}
+
+/**
  * Encrypt a single configuration file if it's not already encrypted.
  *
  * This function checks if a file exists and is not encrypted, then encrypts it in place.
@@ -580,22 +600,28 @@ static int32_t taosEncryptSingleCfgFile(const char *filepath) {
   int32_t   lino = 0;
   TdFilePtr pFile = NULL;
   char     *plainData = NULL;
+  bool      locked = false;
 
   if (filepath == NULL) {
     code = TSDB_CODE_INVALID_PARA;
     TSDB_CHECK_CODE(code, lino, _exit);
   }
 
+  // Hold the write lock across read + check + write so concurrent writers are never lost.
+  (void)taosThreadOnce(&sCfgWriteOnce, taosCfgWriteLockInit);
+  (void)taosThreadMutexLock(&sCfgWriteLock);
+  locked = true;
+
   // Check if file exists
   if (!taosCheckExistFile(filepath)) {
-    // File doesn't exist, nothing to do
-    return 0;
+    code = 0;
+    goto _exit;
   }
 
-  // Check if file is already encrypted
+  // Re-check under lock: a concurrent writer may already have written it encrypted
   if (taosIsEncryptedFile(filepath, NULL)) {
-    // Already encrypted, nothing to do
-    return 0;
+    code = 0;
+    goto _exit;
   }
 
   // Read plaintext file
@@ -613,7 +639,8 @@ static int32_t taosEncryptSingleCfgFile(const char *filepath) {
     (void)taosCloseFile(&pFile);
     pFile = NULL;
     // Empty file, just skip it
-    return 0;
+    code = 0;
+    goto _exit;
   }
 
   plainData = taosMemoryMalloc(fileSize);
@@ -632,10 +659,13 @@ static int32_t taosEncryptSingleCfgFile(const char *filepath) {
   pFile = NULL;
 
   // Encrypt the file using taosWriteCfgFile (which handles encryption and atomic write)
-  code = taosWriteCfgFile(filepath, plainData, fileSize);
+  code = taosWriteCfgFileImpl(filepath, plainData, fileSize);
   TSDB_CHECK_CODE(code, lino, _exit);
 
 _exit:
+  if (locked) {
+    (void)taosThreadMutexUnlock(&sCfgWriteLock);
+  }
   if (pFile != NULL) {
     (void)taosCloseFile(&pFile);
   }
