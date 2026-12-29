@@ -4917,7 +4917,8 @@ int32_t initDelSkylineIterator(STableBlockScanInfo* pBlockScanInfo, int32_t orde
 
   newDelDataInFile = taosArrayGetSize(pBlockScanInfo->pFileDelData);
   if (newDelDataInFile == 0 &&
-      ((pBlockScanInfo->delSkyline != NULL) || (TARRAY_SIZE(pBlockScanInfo->pMemDelData) == 0))) {
+      ((pBlockScanInfo->delSkyline != NULL) || (pBlockScanInfo->pMemDelData == NULL) ||
+       (TARRAY_SIZE(pBlockScanInfo->pMemDelData) == 0))) {
     goto _end;
   }
 
