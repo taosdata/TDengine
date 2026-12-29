@@ -910,6 +910,9 @@ TEST_F(SdbFileVersionFixture, ValidatesCompleteCandidateBeforeRestoreInstall) {
 
 TEST(SdbFileVersion, DumpHeaderRecordsSnapshotFileVersionSeparately) {
   SSdb sdb{};
+  // dumpHeader() reads the file version through sdbGetRequiredFileVersion(), which takes formatLock.
+  // The lock has to be initialised like sdbInit() does: an all-zero CRITICAL_SECTION faults on Windows.
+  ASSERT_EQ(taosThreadMutexInit(&sdb.formatLock, nullptr), 0);
   sdb.requiredFileVersion = SDB_FILE_VERSION_CURRENT;
   SJson *json = tjsonCreateObject();
   ASSERT_NE(json, nullptr);
@@ -921,4 +924,5 @@ TEST(SdbFileVersion, DumpHeaderRecordsSnapshotFileVersionSeparately) {
   EXPECT_EQ(tjsonGetStringValue1(json, "sver", sver, sizeof(sver)), 0);
   EXPECT_STREQ(sver, "1");
   tjsonDelete(json);
+  (void)taosThreadMutexDestroy(&sdb.formatLock);
 }

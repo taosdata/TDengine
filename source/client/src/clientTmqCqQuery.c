@@ -68,15 +68,24 @@ struct SCqWindowExec {
   void*              fetchResult;
 };
 
+// The CQ operation lock is only initialised once an opened consumer finishes subscription setup. Synthetic
+// consumers in the test seam and handles that failed early carry a zeroed lock, which must never be entered:
+// on Windows an uninitialised CRITICAL_SECTION faults instead of degrading to the unlocked read pthread
+// happens to tolerate.
+static bool tmqCqOpLockUsable(const tmq_t* tmq, bool lockHeld) {
+  return !lockHeld && tmq->cqOpLockReady != 0;
+}
+
 static int32_t tmqCqSnapshotTopic(tmq_t* tmq, const SCqClientTopic* topic, bool lockHeld,
                                   SCqClientTopic* snapshot) {
   if (tmq == NULL || topic == NULL || snapshot == NULL) {
     return TSDB_CODE_INVALID_PARA;
   }
   const char* topicName = topic->topic;
-  if (!lockHeld) (void)taosThreadMutexLock(&tmq->cqOpLock);
+  bool        locked = tmqCqOpLockUsable(tmq, lockHeld);
+  if (locked) (void)taosThreadMutexLock(&tmq->cqOpLock);
   if (tmq->status == TMQ_CONSUMER_STATUS__CLOSED) {
-    if (!lockHeld) (void)taosThreadMutexUnlock(&tmq->cqOpLock);
+    if (locked) (void)taosThreadMutexUnlock(&tmq->cqOpLock);
     return TSDB_CODE_TMQ_CONSUMER_CLOSED;
   }
   int32_t code = TSDB_CODE_TMQ_CQ_STALE_STATE;
@@ -96,7 +105,7 @@ static int32_t tmqCqSnapshotTopic(tmq_t* tmq, const SCqClientTopic* topic, bool 
     code = TSDB_CODE_SUCCESS;
   }
 #endif
-  if (!lockHeld) (void)taosThreadMutexUnlock(&tmq->cqOpLock);
+  if (locked) (void)taosThreadMutexUnlock(&tmq->cqOpLock);
   return code;
 }
 
@@ -105,7 +114,8 @@ static int32_t tmqCqValidateTopicGeneration(tmq_t* tmq, const SCqClientTopic* sn
   if (tmq == NULL || snapshot == NULL) {
     return TSDB_CODE_INVALID_PARA;
   }
-  if (!lockHeld) (void)taosThreadMutexLock(&tmq->cqOpLock);
+  bool    locked = tmqCqOpLockUsable(tmq, lockHeld);
+  if (locked) (void)taosThreadMutexLock(&tmq->cqOpLock);
   int32_t code = TSDB_CODE_TMQ_CQ_STALE_STATE;
   if (tmq->status == TMQ_CONSUMER_STATUS__CLOSED) {
     code = TSDB_CODE_TMQ_CONSUMER_CLOSED;
@@ -126,7 +136,7 @@ static int32_t tmqCqValidateTopicGeneration(tmq_t* tmq, const SCqClientTopic* sn
     code = TSDB_CODE_SUCCESS;
   }
 #endif
-  if (!lockHeld) (void)taosThreadMutexUnlock(&tmq->cqOpLock);
+  if (locked) (void)taosThreadMutexUnlock(&tmq->cqOpLock);
   return code;
 }
 
@@ -1198,7 +1208,8 @@ TAOS_RES* tmqCqTestExecuteWindow(tmq_t* tmq, const char* topicName, int64_t wind
     return NULL;
   }
   TAOS_RES* result = NULL;
-  (void)taosThreadMutexLock(&tmq->cqOpLock);
+  bool      locked = tmqCqOpLockUsable(tmq, false);
+  if (locked) (void)taosThreadMutexLock(&tmq->cqOpLock);
   for (int32_t i = 0; i < taosArrayGetSize(tmq->cqState->topics); ++i) {
     SCqClientTopic* topic = taosArrayGet(tmq->cqState->topics, i);
     if (topic != NULL && strcasecmp(topic->topic, topicName) == 0) {
@@ -1206,7 +1217,7 @@ TAOS_RES* tmqCqTestExecuteWindow(tmq_t* tmq, const char* topicName, int64_t wind
       break;
     }
   }
-  (void)taosThreadMutexUnlock(&tmq->cqOpLock);
+  if (locked) (void)taosThreadMutexUnlock(&tmq->cqOpLock);
   if (result == NULL && terrno == TSDB_CODE_SUCCESS) terrno = TSDB_CODE_MND_TOPIC_NOT_EXIST;
   return result;
 }
@@ -1218,7 +1229,8 @@ int32_t tmqCqTestExecuteWindowOutcome(tmq_t* tmq, const char* topicName, int64_t
       outcome == NULL) {
     return TSDB_CODE_INVALID_PARA;
   }
-  (void)taosThreadMutexLock(&tmq->cqOpLock);
+  bool    locked = tmqCqOpLockUsable(tmq, false);
+  if (locked) (void)taosThreadMutexLock(&tmq->cqOpLock);
   int32_t code = TSDB_CODE_MND_TOPIC_NOT_EXIST;
   for (int32_t i = 0; i < taosArrayGetSize(tmq->cqState->topics); ++i) {
     SCqClientTopic* topic = taosArrayGet(tmq->cqState->topics, i);
@@ -1228,7 +1240,7 @@ int32_t tmqCqTestExecuteWindowOutcome(tmq_t* tmq, const char* topicName, int64_t
       break;
     }
   }
-  (void)taosThreadMutexUnlock(&tmq->cqOpLock);
+  if (locked) (void)taosThreadMutexUnlock(&tmq->cqOpLock);
   return code;
 }
 #endif

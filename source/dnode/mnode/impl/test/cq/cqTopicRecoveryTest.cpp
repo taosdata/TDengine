@@ -24,7 +24,17 @@ namespace {
 
 class CqTopicRecoveryTest : public ::testing::Test {
  protected:
+  void SetUp() override {
+#ifdef WINDOWS
+    // This suite re-reads the sdb files produced by the forked server of cqTopicClientTest, which is
+    // skipped on Windows because it requires fork(). Skip each test instead of asserting on the missing
+    // fixture file.
+    GTEST_SKIP() << "This fixture depends on the fork based cqTopicClientTest server";
+#endif
+  }
+
   static void SetUpTestSuite() {
+#ifndef WINDOWS
     osDefaultInit();
     tsServerPort = 9138;
     tstrncpy(tsLocalFqdn, "localhost", TSDB_FQDN_LEN);
@@ -38,13 +48,16 @@ class CqTopicRecoveryTest : public ::testing::Test {
     ASSERT_TRUE(server.Start());
     ASSERT_TRUE(client.Init("root", "taosdata"));
     clientReady = true;
+#endif
   }
   static void TearDownTestSuite() {
+#ifndef WINDOWS
     if (clientReady) {
       client.Cleanup();
       clientReady = false;
     }
     server.Stop();
+#endif
   }
   static TestServer server;
   static TestClient client;

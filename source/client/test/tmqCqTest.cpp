@@ -1398,6 +1398,13 @@ struct CqFakeResult {
 TAOS_RES* makeCqFakeResult(int32_t value) {
   auto* fake = static_cast<CqFakeResult*>(taosMemoryCalloc(1, sizeof(CqFakeResult)));
   if (fake == nullptr) return nullptr;
+  // The client entries reached through a delegated CQ result (taos_stop_query, taos_free_result) take
+  // prefetchLock. Real requests initialise it in doCreateRequest, so the synthetic request created here has
+  // to do the same: a zeroed lock faults on Windows instead of behaving like a fresh pthread mutex.
+  if (taosThreadMutexInit(&fake->request.prefetchLock, nullptr) != 0) {
+    taosMemoryFree(fake);
+    return nullptr;
+  }
   fake->request.resType = RES_TYPE__QUERY;
   fake->request.code = TSDB_CODE_SUCCESS;
   fake->request.body.resInfo.fields = &fake->fieldExt;
@@ -1486,6 +1493,8 @@ int32_t cqOutcomeScenario(tmq_t* tmq, const SCqClientTopic* topic, int64_t windo
 void clearCqPollOutcome(CqOutcomeScenario* scenario) {
   tmqCqTestClearOutcomeHook();
   for (int32_t i = 0; i < scenario->resultCount; ++i) {
+    auto* fake = reinterpret_cast<CqFakeResult*>(scenario->results[i]);
+    (void)taosThreadMutexDestroy(&fake->request.prefetchLock);
     taosMemoryFree(scenario->results[i]);
   }
 }

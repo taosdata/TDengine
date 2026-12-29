@@ -41,10 +41,16 @@ struct DefinitionOwner {
 
 class CqTopicClientTest : public ::testing::Test {
  protected:
-  static void SetUpTestSuite() {
+  void SetUp() override {
 #ifdef WINDOWS
+    // GTEST_SKIP() in SetUpTestSuite() only records a suite level skip on googletest 1.12, every test body
+    // still runs. Without the forked server the connection is never created, so skip each test here.
     GTEST_SKIP() << "This fixture requires process isolation with fork";
-#else
+#endif
+  }
+
+  static void SetUpTestSuite() {
+#ifndef WINDOWS
     int ready[2];
     int stop[2];
     ASSERT_EQ(pipe(ready), 0);
@@ -94,9 +100,9 @@ class CqTopicClientTest : public ::testing::Test {
 #endif
   }
   static void TearDownTestSuite() {
+#ifndef WINDOWS
     taos_close(connection);
     if (rpcClientInitialized) rpcClient.Cleanup();
-#ifndef WINDOWS
     if (stopFd >= 0) {
       char signal = 1;
       EXPECT_EQ(write(stopFd, &signal, sizeof(signal)), sizeof(signal));
