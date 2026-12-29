@@ -424,6 +424,9 @@ priv_type: {
     -- Security policy permissions
   | SHOW SECURITY POLICIES | ALTER SECURITY POLICY
 
+   -- Components permissions
+  | READ ADAPTER METRICS
+
 }
 ```
 

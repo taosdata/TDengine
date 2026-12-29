@@ -11,7 +11,7 @@ SELECT last_row(val) FROM (SELECT event_time, val, st FROM t_event);
 ## HA1d - tail 退化正序
 SELECT tail(val, 2) FROM (SELECT event_time, val, st FROM t_event);
 ## HA1e - unique 退化正序
-SELECT unique(val) FROM (SELECT event_time, val, st FROM t_event);
+SELECT unique(val) FROM (SELECT event_time, val, st FROM t_event) ORDER BY 1;
 
 ## HA2a - last 退化倒序
 SELECT last(val) FROM (SELECT event_time, val, st FROM t_event_desc);
@@ -22,7 +22,8 @@ SELECT last_row(val) FROM (SELECT event_time, val, st FROM t_event_desc);
 ## HA2d - tail 退化倒序
 SELECT tail(val, 2) FROM (SELECT event_time, val, st FROM t_event_desc);
 ## HA2e - unique 退化倒序
-SELECT unique(val) FROM (SELECT event_time, val, st FROM t_event_desc);
+SELECT unique(val) FROM (SELECT event_time, val, st FROM t_event_desc)\
+ORDER BY 1;
 
 ## HA3a - last 退化乱序
 SELECT last(val) FROM (SELECT event_time, val, st FROM t_event_rand);
@@ -33,7 +34,8 @@ SELECT last_row(val) FROM (SELECT event_time, val, st FROM t_event_rand);
 ## HA3d - tail 退化乱序
 SELECT tail(val, 2) FROM (SELECT event_time, val, st FROM t_event_rand);
 ## HA3e - unique 退化乱序
-SELECT unique(val) FROM (SELECT event_time, val, st FROM t_event_rand);
+SELECT unique(val) FROM (SELECT event_time, val, st FROM t_event_rand)\
+ORDER BY 1;
 
 ## HA4a - last 退化重复ts
 SELECT last(val) FROM (SELECT event_time, val, st FROM t_event_dup);
@@ -44,7 +46,8 @@ SELECT last_row(val) FROM (SELECT event_time, val, st FROM t_event_dup);
 ## HA4d - tail 退化重复ts
 SELECT tail(val, 2) FROM (SELECT event_time, val, st FROM t_event_dup);
 ## HA4e - unique 退化重复ts
-SELECT unique(val) FROM (SELECT event_time, val, st FROM t_event_dup);
+SELECT unique(val) FROM (SELECT event_time, val, st FROM t_event_dup)\
+ORDER BY 1;
 
 ## HA5a - last 退化NULL(1)
 SELECT last(val) FROM (SELECT event_time, val, st FROM t_event_null);
@@ -55,7 +58,8 @@ SELECT last_row(val) FROM (SELECT event_time, val, st FROM t_event_null);
 ## HA5d - tail 退化NULL(1)
 SELECT tail(val, 2) FROM (SELECT event_time, val, st FROM t_event_null);
 ## HA5e - unique 退化NULL(1)
-SELECT unique(val) FROM (SELECT event_time, val, st FROM t_event_null);
+SELECT unique(val) FROM (SELECT event_time, val, st FROM t_event_null)\
+ORDER BY 1;
 
 ## HA6a - last 退化NULL(2+)
 SELECT last(val) FROM (SELECT event_time, val, st FROM t_event_nulls);
@@ -66,7 +70,8 @@ SELECT last_row(val) FROM (SELECT event_time, val, st FROM t_event_nulls);
 ## HA6d - tail 退化NULL(2+)
 SELECT tail(val, 2) FROM (SELECT event_time, val, st FROM t_event_nulls);
 ## HA6e - unique 退化NULL(2+)
-SELECT unique(val) FROM (SELECT event_time, val, st FROM t_event_nulls);
+SELECT unique(val) FROM (SELECT event_time, val, st FROM t_event_nulls)\
+ORDER BY 1;
 ## HA7 - unique 退化NULL同值行选择
 SELECT * FROM (SELECT ts, event_time, unique(val) FROM (SELECT event_time, ts, val, st FROM t_event_unique_null_dup)) ORDER BY 3;
 

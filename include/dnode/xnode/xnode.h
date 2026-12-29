@@ -61,6 +61,7 @@ typedef struct {
   char    token[TSDB_TOKEN_LEN + 1];
   SEp     ep;
   char    machineId[TSDB_MACHINE_ID_LEN + 1];
+  int64_t leaderTerm;
 } SXnodeOpt;
 
 struct SXnode {
@@ -73,6 +74,7 @@ struct SXnode {
   char    userPass[XNODE_USER_PASS_LEN];
   char    token[TSDB_TOKEN_LEN + 1];
   SEp     ep;
+  int64_t leaderTerm;
 };
 
 /* ------------------------ SXnode ------------------------ */

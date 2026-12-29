@@ -2303,6 +2303,10 @@ void filterFreeInfo(SFilterInfo *info) {
   }
 }
 
+bool filterIsScalarMode(const SFilterInfo *info) {
+  return info != NULL && info->scalarMode;
+}
+
 int32_t filterHandleValueExtInfo(SFilterUnit *unit, char extInfo) {
   if (extInfo == 0) {
     fltError("filterHandleValueExtInfo get invalid extInfo : %d", extInfo);
@@ -5418,6 +5422,13 @@ EDealRes fltReviseRewriter(SNode **pNode, void *pContext) {
 
   if (QUERY_NODE_OPERATOR == nodeType(*pNode)) {
     SOperatorNode *node = (SOperatorNode *)*pNode;
+    if (node->flag & (OPERATOR_FLAG_TIMESTAMP_COMPARE | OPERATOR_FLAG_BINARY_LITERAL_COMPARE)) {
+      stat->scalarMode = true;
+      if (QUERY_NODE_VALUE == nodeType(node->pLeft) && QUERY_NODE_COLUMN == nodeType(node->pRight)) {
+        fltSwapComparisonOperands(node);
+      }
+      return DEAL_RES_CONTINUE;
+    }
     if (!FLT_IS_COMPARISON_OPERATOR(node->opType)) {
       stat->scalarMode = true;
       return DEAL_RES_CONTINUE;
@@ -5624,6 +5635,30 @@ static int32_t fltSclBuildRangePointsForInOper(SFltSclOperator *oper, SArray *po
 }
 
 int32_t fltSclBuildRangePoints(SFltSclOperator *oper, SArray *points) {
+  if (NULL != oper->valNode && QUERY_NODE_VALUE == nodeType(oper->valNode) && !oper->valNode->isNull &&
+      TSDB_DATA_TYPE_TIMESTAMP == oper->colNode->node.resType.type &&
+      TSDB_DATA_TYPE_TIMESTAMP == oper->valNode->node.resType.type &&
+      oper->colNode->node.resType.precision != oper->valNode->node.resType.precision) {
+    int8_t columnPrecision = oper->colNode->node.resType.precision;
+    int8_t valuePrecision = oper->valNode->node.resType.precision;
+    SSclTimestampBound bound = {.op = oper->type,
+                                .value = oper->valNode->datum.i};
+    FLT_ERR_RET(sclNormalizeTimestampBound(columnPrecision, valuePrecision,
+                                           &bound));
+    if (bound.kind == SCL_BOUND_EMPTY) return TSDB_CODE_SUCCESS;
+    SFltSclOperator normalized = *oper;
+    if (bound.kind == SCL_BOUND_FULL) {
+      normalized.type = OP_TYPE_IS_NOT_NULL;
+      normalized.valNode = NULL;
+      return fltSclBuildRangePoints(&normalized, points);
+    }
+    SValueNode normalizedValue = *oper->valNode;
+    normalized.type = bound.op;
+    normalized.valNode = &normalizedValue;
+    normalizedValue.datum.i = bound.value;
+    normalizedValue.node.resType.precision = columnPrecision;
+    return fltSclBuildRangePoints(&normalized, points);
+  }
   switch (oper->type) {
     case OP_TYPE_GREATER_THAN: {
       SFltSclDatum start;
@@ -5779,6 +5814,11 @@ static int32_t fltSclProcessCNF(SFilterInfo *pInfo, SArray *sclOpListCNF, SArray
       taosArrayDestroy(points);
       FLT_ERR_RET(code);
     }
+    if (0 == taosArrayGetSize(points)) {
+      taosArrayDestroy(colRange->points);
+      colRange->points = points;
+      return TSDB_CODE_SUCCESS;
+    }
     if (taosArrayGetSize(colRange->points) != 0) {
       SArray *merged = taosArrayInit(4, sizeof(SFltSclPoint));
       if (NULL == merged) {
@@ -5808,6 +5848,10 @@ static bool fltSclIsCollectableNode(SNode *pNode) {
   }
 
   SOperatorNode *pOper = (SOperatorNode *)pNode;
+  if (pOper->flag & OPERATOR_FLAG_BINARY_LITERAL_COMPARE) return false;
+  if ((pOper->flag & OPERATOR_FLAG_TIMESTAMP_COMPARE) &&
+      (QUERY_NODE_COLUMN != nodeType(pOper->pLeft) || QUERY_NODE_VALUE != nodeType(pOper->pRight) ||
+       pOper->opType == OP_TYPE_IN || pOper->opType == OP_TYPE_NOT_IN)) return false;
   if (pOper->pLeft == NULL || pOper->pRight == NULL) {
     return false;
   }
@@ -6046,6 +6090,7 @@ done:
 }
 
 static int32_t fltRemoteLeafPoints(SOperatorNode *op, bool negate, SFltRemoteBuild *build, SFltSclRangeExpr *expr) {
+  if (op->flag & (OPERATOR_FLAG_TIMESTAMP_COMPARE | OPERATOR_FLAG_BINARY_LITERAL_COMPARE)) return TSDB_CODE_SUCCESS;
   SColumnNode *col = (SColumnNode *)op->pLeft;
   SFltSclOperator range = {.colNode = col, .type = negate ? fltNegateCompare(op->opType) : op->opType};
   if (range.type == OP_TYPE_IS_NULL || range.type == OP_TYPE_IS_NOT_NULL) {

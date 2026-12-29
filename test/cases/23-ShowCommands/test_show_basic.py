@@ -894,8 +894,8 @@ class TestShowBasic:
         try:
             tdSql.execute("drop database if exists ss_db1")
             tdSql.execute("drop database if exists ss_db2")
-            tdSql.execute("create database ss_db1")
-            tdSql.execute("create database ss_db2")
+            tdSql.execute("create database ss_db1 precision 'ns'")
+            tdSql.execute("create database ss_db2 precision 'ns'")
 
             # Create source tables in each db
             tdSql.execute("create table ss_db1.src1 (ts timestamp, v int)")

@@ -79,51 +79,21 @@ def check_sibling_dependency(driver_path):
     assert kernel32.FreeLibrary(handle)
 
 
-def build_dependent_driver(wrapper_dir):
-    # The random numeric suffix keeps these test DLL names unique, so a stray
-    # same-named DLL on the host can never satisfy the loads below.
-    dependency_name = "tdengine_colocated_dependency_6765327128.dll"
-    dependency_source = wrapper_dir / "dependency.c"
-    dependency_source.write_text(
-        "__declspec(dllexport) int td_colocated_dependency(void) { return 1; }\n",
-        encoding="utf-8",
-    )
-    driver_source = wrapper_dir / "driver.c"
-    driver_source.write_text(
-        "__declspec(dllimport) int td_colocated_dependency(void);\n"
-        "__declspec(dllexport) int td_colocated_driver_marker(void) "
-        "{ return td_colocated_dependency(); }\n",
-        encoding="utf-8",
-    )
-    # Compile with the same VS2022 toolchain used by Windows CI. The MinGW
-    # compiler can be present while its runtime DLLs are absent from PATH.
-    vcvars = os.environ.get("WIN_VCVARS")
-    if not vcvars:
-        for edition in ("BuildTools", "Community", "Professional", "Enterprise"):
-            for root in ("C:/Program Files", "C:/Program Files (x86)"):
-                candidate = Path(root) / "Microsoft Visual Studio/2022" / edition / "VC/Auxiliary/Build/vcvarsall.bat"
-                if candidate.is_file():
-                    vcvars = str(candidate)
-                    break
-            if vcvars:
-                break
-    assert vcvars and Path(vcvars).is_file(), "VS2022 vcvarsall.bat is required to build the test DLLs"
-    commands = (
-        ["cl.exe", "/nologo", "/LD", dependency_source.name, "/link",
-         f"/OUT:{dependency_name}", "/IMPLIB:dependency.lib"],
-        ["cl.exe", "/nologo", "/LD", driver_source.name, "dependency.lib", "/link", "/OUT:taosnative.dll"],
-    )
-    script = wrapper_dir / "build-dependent-driver.cmd"
-    script.write_text(
-        f'@call "{vcvars}" x64 >nul\n@if errorlevel 1 exit /b %errorlevel%\n'
-        + "\n".join(subprocess.list2cmdline(command) + "\n@if errorlevel 1 exit /b %errorlevel%" for command in commands)
-        + "\n", encoding="utf-8",
-    )
-    process = subprocess.run(
-        ["cmd.exe", "/d", "/c", str(script)], cwd=wrapper_dir,
-        capture_output=True, text=True, timeout=120, check=False,
-    )
-    assert process.returncode == 0, process.stdout + process.stderr
+DEPENDENT_DRIVER_FIXTURE_DIR = "windows-colocated-fixtures"
+DEPENDENT_DRIVER_NAME = "taosnative.dll"
+DEPENDENT_DRIVER_DEPENDENCY_NAME = "tdengine_colocated_dependency_6765327128.dll"
+
+
+def stage_dependent_driver_fixture(wrapper_dir, fixture_dir):
+    # Both DLLs are ordinary BUILD_TEST build outputs. Copying them into a
+    # private directory keeps their numeric suffix and sibling relationship
+    # isolated from DLLs already present on the host.
+    for name in (DEPENDENT_DRIVER_NAME, DEPENDENT_DRIVER_DEPENDENCY_NAME):
+        source = fixture_dir / name
+        assert source.is_file(), (
+            f"missing Windows fixture {source}; rebuild with BUILD_TEST=ON"
+        )
+        shutil.copy2(source, wrapper_dir / name)
 
 
 
@@ -133,10 +103,14 @@ class TestWrapperColocatedWindows:
         if bin_dir.is_file():
             bin_dir = bin_dir.parent
         build_dir = Path(os.environ.get("WIN_DEBUG_DIR", bin_dir.parent.parent))
+        rust_profile = os.environ.get("WIN_WS_PROFILE", "release")
         driver_name = "taosnative.dll" if driver == "native" else "taosws.dll"
         driver_source = bin_dir / driver_name
         if driver == "websocket":
-            driver_source = build_dir / "build" / "taos-connector-rust" / "target" / "release" / driver_name
+            driver_source = (
+                build_dir / "build" / "taos-connector-rust" / "target"
+                / rust_profile / driver_name
+            )
         if not driver_source.is_file():
             pytest.skip(f"driver not built: {driver_source}")
 
@@ -252,7 +226,9 @@ class TestWrapperColocatedWindows:
         wrapper_path = wrapper_dir / "taos.dll"
         shutil.copy2(bin_dir / "taos.dll", wrapper_path)
         shutil.copy2(bin_dir / "pthreadVC3.dll", wrapper_dir / "pthreadVC3.dll")
-        build_dependent_driver(wrapper_dir)
+        stage_dependent_driver_fixture(
+            wrapper_dir, bin_dir / DEPENDENT_DRIVER_FIXTURE_DIR,
+        )
 
         current_dir = tmp_path / "current"
         current_dir.mkdir()

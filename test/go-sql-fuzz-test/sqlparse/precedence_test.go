@@ -74,3 +74,83 @@ func TestPrecedence_ArrowVsCompare(t *testing.T) {
 	cmp := requireRawExpr(t, e, "cmp")
 	_ = requireRawExpr(t, cmp.Left, "json")
 }
+
+func TestPrecedence_BitNotBindsTighterThanShift(t *testing.T) {
+	// ~ must bind tighter than <<: (~1) << 1
+	e := parseSelectExpr(t, "select ~1 << 1;")
+	shift := requireRawExpr(t, e, "binary")
+	if string(shift.Op.Bytes) != "bit_lshift" {
+		t.Fatalf("expected bit_lshift op, got %q", string(shift.Op.Bytes))
+	}
+	not := requireRawExpr(t, shift.Left, "unary")
+	if string(not.Op.Bytes) != "bit_not" {
+		t.Fatalf("expected bit_not op, got %q", string(not.Op.Bytes))
+	}
+}
+
+func TestPrecedence_XorBindsTighterThanMultiply(t *testing.T) {
+	// ^ must bind tighter than *: (2 ^ 3) * 2, consistent with MySQL 8.0.
+	e := parseSelectExpr(t, "select 2 ^ 3 * 2;")
+	mul := requireRawExpr(t, e, "binary")
+	if string(mul.Op.Bytes) != "mul" {
+		t.Fatalf("expected mul op, got %q", string(mul.Op.Bytes))
+	}
+	xor := requireRawExpr(t, mul.Left, "binary")
+	if string(xor.Op.Bytes) != "bit_xor" {
+		t.Fatalf("expected bit_xor op, got %q", string(xor.Op.Bytes))
+	}
+}
+
+func TestPrecedence_BitwiseBindsTighterThanComparison(t *testing.T) {
+	// &, |, << and >> bind tighter than comparison: (5 & 2) = 2.
+	e := parseSelectExpr(t, "select 5 & 2 = 2;")
+	cmp := requireRawExpr(t, e, "cmp")
+	and := requireRawExpr(t, cmp.Left, "binary")
+	if string(and.Op.Bytes) != "bit_and" {
+		t.Fatalf("expected bit_and op, got %q", string(and.Op.Bytes))
+	}
+}
+
+func TestPrecedence_UnaryMinusBindsTighterThanXor(t *testing.T) {
+	// unary - must bind tighter than ^: (-1) ^ 1
+	e := parseSelectExpr(t, "select -1 ^ 1;")
+	xor := requireRawExpr(t, e, "binary")
+	if string(xor.Op.Bytes) != "bit_xor" {
+		t.Fatalf("expected bit_xor op, got %q", string(xor.Op.Bytes))
+	}
+	neg := requireRawExpr(t, xor.Left, "unary")
+	if string(neg.Op.Bytes) != "minus" {
+		t.Fatalf("expected unary minus op, got %q", string(neg.Op.Bytes))
+	}
+}
+
+func TestPrecedence_AndBindsTighterThanOr(t *testing.T) {
+	// & binds tighter than |: 1 | (2 & 4)
+	e := parseSelectExpr(t, "select 1 | 2 & 4;")
+	or := requireRawExpr(t, e, "binary")
+	if string(or.Op.Bytes) != "bit_or" {
+		t.Fatalf("expected bit_or op, got %q", string(or.Op.Bytes))
+	}
+	and := requireRawExpr(t, or.Right, "binary")
+	if string(and.Op.Bytes) != "bit_and" {
+		t.Fatalf("expected bit_and op, got %q", string(and.Op.Bytes))
+	}
+}
+
+func TestPrecedence_ComparisonLeftOfBitwise(t *testing.T) {
+	// & binds tighter than comparison on the right side too: 1 = (1 & 1)
+	e := parseSelectExpr(t, "select 1 = 1 & 1;")
+	cmp := requireRawExpr(t, e, "cmp")
+	and := requireRawExpr(t, cmp.Right, "binary")
+	if string(and.Op.Bytes) != "bit_and" {
+		t.Fatalf("expected bit_and op, got %q", string(and.Op.Bytes))
+	}
+
+	// | binds tighter than comparison: (1 | 2) = 3
+	e = parseSelectExpr(t, "select 1 | 2 = 3;")
+	cmp = requireRawExpr(t, e, "cmp")
+	or := requireRawExpr(t, cmp.Left, "binary")
+	if string(or.Op.Bytes) != "bit_or" {
+		t.Fatalf("expected bit_or op, got %q", string(or.Op.Bytes))
+	}
+}

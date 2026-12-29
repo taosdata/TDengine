@@ -23,6 +23,7 @@
 #include "querynodes.h"
 #include "tarray.h"
 #include "tlog.h"
+#include "ttime.h"
 
 #define USER_AUTH_KEY_MAX_LEN TSDB_USER_LEN + TSDB_TABLE_FNAME_LEN + 2
 
@@ -208,6 +209,8 @@ static char* getSyntaxErrFormat(int32_t errCode) {
       return "%s function is not supported in time window query";
     case TSDB_CODE_PAR_INVALID_WINDOW_FUNC:
       return "Window function is not allowed in this clause";
+    case TSDB_CODE_PAR_WINDOW_NOT_DEFINED:
+      return "Referenced window name is not defined";
     case TSDB_CODE_PAR_STREAM_NOT_ALLOWED_FUNC:
       return "%s function is not supported in stream query";
     case TSDB_CODE_PAR_GROUP_BY_NOT_ALLOWED_FUNC:
@@ -337,12 +340,17 @@ static char* getSyntaxErrFormat(int32_t errCode) {
       return "Operation not supported in community edition: %s";
     case TSDB_CODE_PAR_INVALID_TIMEZONE:
       return "Invalid or unsupported timezone: '%s'";
+    case TSDB_CODE_VTABLE_PRIMTS_HAS_REF:
+      return "Virtual table primary timestamp column should not have a ref column";
+    case TSDB_CODE_PAR_ARCHIVE_INSERT_TARGET:
+      return "ARCHIVE only supports INSERT INTO SELECT into a single existing child table";
     default:
       return "Unknown error";
   }
 }
 
 int32_t generateSyntaxErrMsg(SMsgBuf* pBuf, int32_t errCode, ...) {
+  if (pBuf->buf == NULL) return errCode;
   va_list vArgList;
   va_start(vArgList, errCode);
   (void)vsnprintf(pBuf->buf, pBuf->len, getSyntaxErrFormat(errCode), vArgList);
@@ -356,6 +364,101 @@ int32_t generateSyntaxErrMsgExt(SMsgBuf* pBuf, int32_t errCode, const char* pFor
   (void)vsnprintf(pBuf->buf, pBuf->len, pFormat, vArgList);
   va_end(vArgList);
   return errCode;
+}
+
+static int32_t convertWindowJoinOffset(const char* pLiteral, uint8_t precision,
+                                       bool precisionResolved, int64_t* pValue,
+                                       char* pUnit, SMsgBuf* pMsgBuf) {
+  bool negative = pLiteral[0] == '-';
+  const char* pDigits = pLiteral;
+  if (negative) {
+    ++pDigits;
+    uint32_t type = 0;
+    uint32_t len = tGetToken(pDigits, &type, NULL);
+    while (TK_NK_SPACE == type || TK_NK_COMMENT == type) {
+      pDigits += len;
+      len = tGetToken(pDigits, &type, NULL);
+    }
+  }
+
+  char* pEnd = NULL;
+  SET_ERRNO(0);
+  uint64_t magnitude = taosStr2UInt64(pDigits, &pEnd, 10);
+  if (ERRNO != 0 || pEnd == pDigits || *pEnd == '\0' || pEnd[1] != '\0' ||
+      magnitude > (uint64_t)INT64_MAX + negative) {
+    return generateSyntaxErrMsg(pMsgBuf, TSDB_CODE_PAR_WRONG_VALUE_TYPE,
+                                pLiteral);
+  }
+  *pUnit = *pEnd;
+  if (IS_CALENDAR_TIME_DURATION(*pUnit)) {
+    return generateSyntaxErrMsg(pMsgBuf, TSDB_CODE_PAR_INVALID_WIN_OFFSET_UNIT,
+                                *pUnit);
+  }
+  uint8_t unitPrecision = TSDB_TIME_PRECISION_MILLI;
+  if (TIME_UNIT_NANOSECOND == *pUnit) {
+    unitPrecision = TSDB_TIME_PRECISION_NANO;
+  } else if (TIME_UNIT_MICROSECOND == *pUnit) {
+    unitPrecision = TSDB_TIME_PRECISION_MICRO;
+  }
+  if (precisionResolved && precision < unitPrecision) {
+    return generateSyntaxErrMsg(pMsgBuf, TSDB_CODE_PAR_INVALID_WIN_OFFSET_UNIT,
+                                *pUnit);
+  }
+  precision = TMAX(precision, unitPrecision);
+  int64_t value = magnitude > INT64_MAX ? INT64_MIN :
+      negative ? -(int64_t)magnitude : (int64_t)magnitude;
+  int64_t factor = 0;
+  int32_t code = getDuration(1, *pUnit, &factor, precision);
+  if (TSDB_CODE_SUCCESS != code || factor <= 0 ||
+      value < INT64_MIN / factor || value > INT64_MAX / factor) {
+    return generateSyntaxErrMsg(pMsgBuf, TSDB_CODE_PAR_WRONG_VALUE_TYPE,
+                                pLiteral);
+  }
+  *pValue = value * factor;
+  return TSDB_CODE_SUCCESS;
+}
+
+int32_t validateWindowJoinOffset(const SWindowOffsetNode* pOffset,
+                                 uint8_t precision, bool precisionResolved,
+                                 SMsgBuf* pMsgBuf) {
+  const SValueNode* pStart = (const SValueNode*)pOffset->pStartOffset;
+  const SValueNode* pEnd = (const SValueNode*)pOffset->pEndOffset;
+  int64_t value = 0;
+  char unit = 0;
+  int32_t code = convertWindowJoinOffset(pStart->literal, precision,
+                                         precisionResolved, &value, &unit,
+                                         pMsgBuf);
+  if (TSDB_CODE_SUCCESS != code) {
+    return code;
+  }
+  return convertWindowJoinOffset(pEnd->literal, precision, precisionResolved,
+                                 &value, &unit, pMsgBuf);
+}
+
+int32_t translateWindowJoinOffset(SWindowOffsetNode* pOffset, uint8_t precision,
+                                  SMsgBuf* pMsgBuf) {
+  SValueNode* pValues[] = {(SValueNode*)pOffset->pStartOffset,
+                           (SValueNode*)pOffset->pEndOffset};
+  for (int32_t i = 0; i < 2; ++i) {
+    SValueNode* pValue = pValues[i];
+    int64_t duration = 0;
+    char unit = 0;
+    int32_t code = convertWindowJoinOffset(pValue->literal, precision, true,
+                                           &duration, &unit, pMsgBuf);
+    if (TSDB_CODE_SUCCESS != code) {
+      return code;
+    }
+    code = nodesSetValueNodeValue(pValue, &duration);
+    if (TSDB_CODE_SUCCESS != code) return code;
+    pValue->unit = unit;
+    pValue->node.resType.precision = precision;
+    pValue->node.resType.scale = unit;
+    pValue->translate = true;
+  }
+  if (pValues[0]->datum.i > pValues[1]->datum.i) {
+    TSWAP(pOffset->pStartOffset, pOffset->pEndOffset);
+  }
+  return TSDB_CODE_SUCCESS;
 }
 
 int32_t buildInvalidOperationMsg(SMsgBuf* pBuf, const char* msg) {
@@ -535,6 +638,78 @@ STableMeta* tableMetaDup(const STableMeta* pTableMeta) {
 _return:
   queryFreeTableMeta(p);
   return NULL;
+}
+
+static int32_t binaryLiteralDigit(char c) {
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+  return -1;
+}
+
+int32_t decodeBinaryLiteral(const char* pLiteral, uint32_t literalLen, uint8_t** ppBytes, uint32_t* pByteLen) {
+  if (NULL == ppBytes || NULL == pByteLen) return TSDB_CODE_INVALID_PARA;
+  *ppBytes = NULL;
+  *pByteLen = 0;
+  if (NULL == pLiteral) return TSDB_CODE_INVALID_PARA;
+  if (literalLen < 3) return TSDB_CODE_PAR_SYNTAX_ERROR;
+
+  bool quoted = pLiteral[1] == '\'';
+  if (!quoted && pLiteral[0] != '0') return TSDB_CODE_PAR_SYNTAX_ERROR;
+  char prefix = quoted ? pLiteral[0] : pLiteral[1];
+  bool binary = prefix == 'b' || prefix == 'B';
+  if (!binary && prefix != 'x' && prefix != 'X') return TSDB_CODE_PAR_SYNTAX_ERROR;
+  if (quoted && pLiteral[literalLen - 1] != '\'') return TSDB_CODE_PAR_SYNTAX_ERROR;
+
+  uint32_t digits = literalLen - (quoted ? 3 : 2);
+  if (!binary && quoted && digits % 2 != 0) return TSDB_CODE_PAR_SYNTAX_ERROR;
+  uint32_t digitsPerByte = binary ? 8 : 2;
+  uint32_t bitsPerDigit = binary ? 1 : 4;
+  uint32_t byteLen = digits / digitsPerByte + (digits % digitsPerByte != 0);
+  uint8_t* pBytes = taosMemoryCalloc(byteLen > 0 ? byteLen : 1, sizeof(*pBytes));
+  if (NULL == pBytes) return terrno;
+
+  uint32_t byteIndex = 0;
+  uint32_t remaining = digits % digitsPerByte;
+  if (remaining == 0) remaining = digitsPerByte;
+  for (uint32_t i = 0; i < digits; ++i) {
+    int32_t digit = binaryLiteralDigit(pLiteral[i + 2]);
+    if (digit < 0 || (binary && digit > 1)) {
+      taosMemoryFree(pBytes);
+      return TSDB_CODE_PAR_SYNTAX_ERROR;
+    }
+    pBytes[byteIndex] = (uint8_t)((pBytes[byteIndex] << bitsPerDigit) | digit);
+    if (--remaining == 0) {
+      ++byteIndex;
+      remaining = digitsPerByte;
+    }
+  }
+
+  *ppBytes = pBytes;
+  *pByteLen = byteLen;
+  return TSDB_CODE_SUCCESS;
+}
+
+int32_t binaryLiteralToUInt64(const char* pLiteral, uint32_t literalLen, uint64_t* pValue) {
+  if (NULL == pValue) return TSDB_CODE_INVALID_PARA;
+  *pValue = 0;
+
+  uint8_t* pBytes = NULL;
+  uint32_t byteLen = 0;
+  int32_t code = decodeBinaryLiteral(pLiteral, literalLen, &pBytes, &byteLen);
+  if (TSDB_CODE_SUCCESS != code) return code;
+
+  uint32_t first = 0;
+  while (first < byteLen && pBytes[first] == 0) ++first;
+  if (byteLen - first > sizeof(*pValue)) {
+    taosMemoryFree(pBytes);
+    return TSDB_CODE_TSC_VALUE_OUT_OF_RANGE;
+  }
+  for (uint32_t i = first; i < byteLen; ++i) {
+    *pValue = (*pValue << 8) | pBytes[i];
+  }
+  taosMemoryFree(pBytes);
+  return TSDB_CODE_SUCCESS;
 }
 
 int32_t trimString(const char* src, int32_t len, char* dst, int32_t dlen) {
@@ -1110,6 +1285,7 @@ static int32_t buildUdfReq(SHashObj* pUdfHash, SArray** pUdf) {
 }
 
 int32_t buildCatalogReq(SParseMetaCache* pMetaCache, SCatalogReq* pCatalogReq) {
+  pCatalogReq->deferMissingVtableSources = pMetaCache->deferMissingVtableSources;
   int32_t code = buildTableReqFromDb(pMetaCache->pTableMeta, &pCatalogReq->pTableMeta);
   if (TSDB_CODE_SUCCESS == code) {
     code = buildDbReq(pMetaCache->pDbVgroup, &pCatalogReq->pDbVgroup);
@@ -1422,12 +1598,25 @@ static int32_t reserveTableReqInCacheImpl(const char* pTbFName, int32_t len, SHa
 static int32_t reserveTableReqInCache(int32_t acctId, const char* pDb, const char* pTable, SHashObj** pTables) {
   char    fullName[TSDB_TABLE_FNAME_LEN];
   int32_t len = snprintf(fullName, sizeof(fullName), "%d.%s.%s", acctId, pDb, pTable);
+  if (len < 0 || len >= (int32_t)sizeof(fullName)) {
+    // The key holds both names; report the database when its part alone overflows
+    // so an overlong database name is not reported as an overlong table name.
+    char    dbFName[TSDB_DB_FNAME_LEN];
+    int32_t dbLen = snprintf(dbFName, sizeof(dbFName), "%d.%s", acctId, pDb);
+    if (dbLen < 0 || dbLen >= (int32_t)sizeof(dbFName)) {
+      return TSDB_CODE_TSC_INVALID_DB_LENGTH;
+    }
+    return TSDB_CODE_TSC_INVALID_TABLE_ID_LENGTH;
+  }
   return reserveTableReqInCacheImpl(fullName, len, pTables);
 }
 
 static int32_t reserveTableReqInDbCacheImpl(int32_t acctId, const char* pDb, const char* pTable, SHashObj* pDbs) {
   SParseTablesMetaReq req = {0};
   int32_t             len = snprintf(req.dbFName, sizeof(req.dbFName), "%d.%s", acctId, pDb);
+  if (len < 0 || len >= (int32_t)sizeof(req.dbFName)) {
+    return TSDB_CODE_TSC_INVALID_DB_LENGTH;
+  }
   int32_t             code = reserveTableReqInCache(acctId, pDb, pTable, &req.pTables);
   if (TSDB_CODE_SUCCESS == code) {
     code = taosHashPut(pDbs, req.dbFName, len, &req, sizeof(SParseTablesMetaReq));
@@ -1444,6 +1633,9 @@ static int32_t reserveTableReqInDbCache(int32_t acctId, const char* pDb, const c
   }
   char                 fullName[TSDB_DB_FNAME_LEN];
   int32_t              len = snprintf(fullName, sizeof(fullName), "%d.%s", acctId, pDb);
+  if (len < 0 || len >= (int32_t)sizeof(fullName)) {
+    return TSDB_CODE_TSC_INVALID_DB_LENGTH;
+  }
   SParseTablesMetaReq* pReq = taosHashGet(*pDbs, fullName, len);
   if (NULL == pReq) {
     return reserveTableReqInDbCacheImpl(acctId, pDb, pTable, *pDbs);
@@ -1594,8 +1786,12 @@ int32_t reserveExtTableMetaInCache(const char* sourceName,
 
 int32_t getExtTableMetaFromCache(SParseMetaCache* pMetaCache, const char* sourceName,
                                   const char* mid0, const char* mid1,
-                                  const char* tableName, SExtTableMeta** ppMeta) {
+                                  const char* tableName, SExtTableMeta** ppMeta,
+                                  const char** ppErrMsg) {
   *ppMeta = NULL;
+  if (NULL != ppErrMsg) {
+    *ppErrMsg = NULL;
+  }
   if (NULL == pMetaCache) {
     return TSDB_CODE_EXT_TABLE_NOT_EXIST;
   }
@@ -1609,15 +1805,26 @@ int32_t getExtTableMetaFromCache(SParseMetaCache* pMetaCache, const char* source
                                         key, (int32_t)sizeof(key));
   parserDebug("getExtTableMetaFromCache: looking up key='%s' (hashSize=%d)", key,
               taosHashGetSize(pMetaCache->pExtTableMeta));
-  SExtTableMeta* pCachedMeta = NULL;
-  int32_t code = getMetaDataFromHash(key, keyLen, pMetaCache->pExtTableMeta, (void**)&pCachedMeta);
-  if (TSDB_CODE_SUCCESS == code && NULL != pCachedMeta) {
-    *ppMeta = extConnectorCloneTableSchema(pCachedMeta);
+  SMetaRes** ppCachedRes = taosHashGet(pMetaCache->pExtTableMeta, key, keyLen);
+  if (NULL == ppCachedRes || NULL == *ppCachedRes) {
+    parserDebug("getExtTableMetaFromCache: key not found, src='%s' tbl='%s'", sourceName, tableName);
+    return TSDB_CODE_PAR_INTERNAL_ERROR;
+  }
+
+  SMetaRes* pCachedRes = *ppCachedRes;
+  int32_t   code = pCachedRes->code;
+  if (TSDB_CODE_SUCCESS == code && NULL != pCachedRes->pRes) {
+    *ppMeta = extConnectorCloneTableSchema((SExtTableMeta*)pCachedRes->pRes);
     if (NULL == *ppMeta) {
       code = terrno ? terrno : TSDB_CODE_OUT_OF_MEMORY;
     }
+  } else if (TSDB_CODE_SUCCESS != code && NULL != ppErrMsg && NULL != pCachedRes->errMsg) {
+    // Remote-side detail captured by catalog Phase B; the caller records it so
+    // parFlushExtErrMsg() can append it to the client-visible error text.
+    *ppErrMsg = pCachedRes->errMsg;
   }
-  parserDebug("getExtTableMetaFromCache: result code=%d ppMeta=%p", code, (void*)*ppMeta);
+  parserDebug("getExtTableMetaFromCache: result code=%d ppMeta=%p errMsg=%s", code, (void*)*ppMeta,
+              (NULL != ppErrMsg && NULL != *ppErrMsg) ? *ppErrMsg : "(none)");
   return code;
 }
 
@@ -1628,8 +1835,11 @@ static int32_t reserveDbReqInCache(int32_t acctId, const char* pDb, SHashObj** p
       return terrno;
     }
   }
-  char    fullName[TSDB_TABLE_FNAME_LEN];
+  char    fullName[TSDB_DB_FNAME_LEN];
   int32_t len = snprintf(fullName, sizeof(fullName), "%d.%s", acctId, pDb);
+  if (len < 0 || len >= (int32_t)sizeof(fullName)) {
+    return TSDB_CODE_TSC_INVALID_DB_LENGTH;
+  }
   return taosHashPut(*pDbs, fullName, len, &nullPointer, POINTER_BYTES);
 }
 
@@ -2052,17 +2262,6 @@ int64_t int64SafeSub(int64_t a, int64_t b) {
   }
   return res;
 }
-
-STypeMod calcTypeMod(const SDataType* pType) {
-  if (IS_DECIMAL_TYPE(pType->type)) {
-    return decimalCalcTypeMod(pType->precision, pType->scale);
-  }
-  if (pType->type == TSDB_DATA_TYPE_TIMESTAMP) {
-    return (STypeMod)pType->precision;
-  }
-  return 0;
-}
-
 
 int32_t validateExprSubQuery(SNode* pNode) {
   int32_t code = TSDB_CODE_SUCCESS;

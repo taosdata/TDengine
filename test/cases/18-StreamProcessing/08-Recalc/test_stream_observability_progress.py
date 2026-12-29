@@ -122,7 +122,7 @@ class TestStreamObservabilityProgress:
                 _, progress_text, status = matching[0]
                 if not progress_text.endswith("%"):
                     raise AssertionError(f"progress lost percent format: {matching[0]!r}")
-                progress = int(progress_text[:-1])
+                progress = float(progress_text[:-1])
                 if progress < last_progress:
                     raise AssertionError(f"recalc progress regressed: {observed!r}")
                 allowed = {

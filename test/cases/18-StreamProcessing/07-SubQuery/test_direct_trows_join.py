@@ -29,17 +29,18 @@ class TestDirectTrowsJoin:
             tdStream.createSnode(1)
         tdSql.execute("create table trig (ts timestamp, v int)")
         tdSql.execute("create table rhs (ts timestamp, v int)")
+        # Keep the temporal JOIN distances while letting the last trigger row close the history window.
         tdSql.execute(
             "insert into rhs values "
-            "('2026-01-01 00:00:01', 1) "
-            "('2026-01-01 00:00:02', 2) "
-            "('2026-01-01 00:00:03', 3)"
+            "('2026-01-01 00:00:06.999', 1) "
+            "('2026-01-01 00:00:07.999', 2) "
+            "('2026-01-01 00:00:08.999', 3)"
         )
         tdSql.execute(
             "insert into trig values "
-            "('2026-01-01 00:00:01', 1) "
-            "('2026-01-01 00:00:02', 2) "
-            "('2026-01-01 00:00:04', 4)"
+            "('2026-01-01 00:00:06.999', 1) "
+            "('2026-01-01 00:00:07.999', 2) "
+            "('2026-01-01 00:00:09.999', 4)"
         )
 
     def cases(self):
@@ -170,7 +171,7 @@ class TestDirectTrowsJoin:
         tdSql.execute("create table filter_rhs (ts timestamp, v int)")
         tdSql.execute(
             "insert into filter_trig values ('2026-07-01 00:00:01',1,0) "
-            "('2026-07-01 00:00:02',2,1) ('2026-07-01 00:00:03',3,NULL)"
+            "('2026-07-01 00:00:02',2,1) ('2026-07-01 00:00:09.999',3,NULL)"
         )
         tdSql.execute(
             "insert into filter_rhs values ('2026-07-01 00:00:01',1) "
@@ -232,7 +233,7 @@ class TestDirectTrowsJoin:
         tdSql.execute(
             "insert into dynamic_trig values ('2026-09-01 00:00:01',1) "
             "('2026-09-01 00:00:05',2) ('2026-09-01 00:00:06',3) "
-            "('2026-09-01 00:00:08',5) ('2026-09-01 00:00:09',4)"
+            "('2026-09-01 00:00:08',5) ('2026-09-01 00:00:09.999',4)"
         )
         # Some matching RHS timestamps lie outside the trigger window; cache bounds must not prune them.
         tdSql.execute(
@@ -319,7 +320,7 @@ class TestDirectTrowsJoin:
         for table in ("order_trig", "order_rhs"):
             tdSql.execute(
                 f"insert into {table} values ('2026-10-01 00:00:01',1) "
-                "('2026-10-01 00:00:04',4) ('2026-10-01 00:00:07',7) ('2026-10-01 00:00:09',9)"
+                "('2026-10-01 00:00:04',4) ('2026-10-01 00:00:07',7) ('2026-10-01 00:00:09.999',9)"
             )
         # Keep DESC/LIMIT inside the derived input; only its final three rows may join.
         derived = ("(select ts,v from order_rhs where ts>=_twstart and ts<_twend "
@@ -368,7 +369,7 @@ class TestDirectTrowsJoin:
         tdSql.execute(
             "insert into row_trig values ('2026-10-02 00:00:01',1,2000) "
             "('2026-10-02 00:00:02',2,5000) ('2026-10-02 00:00:03',3,NULL) "
-            "('2026-10-02 00:00:04',4,-1000)"
+            "('2026-10-02 00:00:09.999',4,-1000)"
         )
         tdSql.execute(
             "insert into row_rhs values ('2026-10-02 00:00:01',1,2000) "
@@ -427,11 +428,11 @@ class TestDirectTrowsJoin:
     def do_timestamp_join_order(self):
         tdSql.execute("create table sort_trig (ts timestamp, v int)")
         tdSql.execute("create table sort_rhs (ts timestamp, v int)")
-        for table, last in (("sort_trig", 4), ("sort_rhs", 5)):
+        for table, last, second in (("sort_trig", 4, "09.999"), ("sort_rhs", 5, "05")):
             tdSql.execute(
                 f"insert into {table} values ('2026-10-03 00:00:01',1) "
                 "('2026-10-03 00:00:02',2) ('2026-10-03 00:00:03',3) "
-                f"('2026-10-03 00:00:0{last}',{last})"
+                f"('2026-10-03 00:00:{second}',{last})"
             )
         variants = []
         for side in ("left", "right"):
@@ -551,7 +552,7 @@ class TestDirectTrowsJoin:
         tdSql.execute(
             "insert into time_trig values ('2026-08-01 00:00:01',1,'2026-08-01 00:01:01') "
             "('2026-08-01 00:00:02',2,'2026-08-01 00:01:04') "
-            "('2026-08-01 00:00:03',3,'2026-08-01 00:01:07')"
+            "('2026-08-01 00:00:09.999',3,'2026-08-01 00:01:07')"
         )
         tdSql.execute(
             "insert into time_rhs values ('2026-08-01 00:01:01',101) "

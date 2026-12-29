@@ -1090,6 +1090,6 @@ class TestTaosBackupChinese:
             "路径备份测试",
         ) + tuple(_WIN_BCK_DBS):
             tdSql.execute(f"drop database if exists `{db}`")
-        os.system("rm -rf ./taosbackuptest/")
+        shutil.rmtree("./taosbackuptest", ignore_errors=True)
 
         tdLog.info("test_taosbackup_chinese ...................... [passed]")

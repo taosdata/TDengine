@@ -117,7 +117,7 @@ taos> explain select count(*) from (select ts, val from st order by ts limit 20)
 *************************** 1.row ***************************
 QUERY_PLAN: -> Aggregate (functions=1 width=8 input_order=asc)
 *************************** 2.row ***************************
-QUERY_PLAN:    -> Projection (columns=1 width=8 input_order=asc)
+QUERY_PLAN:    -> Projection (columns=1 width=4 input_order=asc)
 *************************** 3.row ***************************
 QUERY_PLAN:       -> Merge (columns=1 width=8 input_order=asc output_order=asc mode=sort)
 *************************** 4.row ***************************
@@ -140,7 +140,7 @@ QUERY_PLAN: -> Sort input_order=unknown output_order=asc  (columns=2 width=16)
 *************************** 2.row ***************************
 QUERY_PLAN:    -> Aggregate (functions=2 width=16 input_order=asc)
 *************************** 3.row ***************************
-QUERY_PLAN:       -> Sort input_order=unknown output_order=unknown  (columns=2 width=12)
+QUERY_PLAN:       -> Sort input_order=unknown output_order=unknown  (columns=1 width=8)
 *************************** 4.row ***************************
 QUERY_PLAN:          -> Projection (columns=1 width=8 input_order=asc)
 *************************** 5.row ***************************
@@ -184,7 +184,7 @@ QUERY_PLAN: -> Sort input_order=unknown output_order=asc  (columns=2 width=16)
 *************************** 2.row ***************************
 QUERY_PLAN:    -> Aggregate (functions=2 width=16 input_order=unknown)
 *************************** 3.row ***************************
-QUERY_PLAN:       -> Sort input_order=unknown output_order=unknown  (columns=3 width=20)
+QUERY_PLAN:       -> Sort input_order=unknown output_order=unknown  (columns=2 width=16)
 *************************** 4.row ***************************
 QUERY_PLAN:          -> Projection (columns=1 width=16 input_order=asc)
 *************************** 5.row ***************************
@@ -210,7 +210,7 @@ QUERY_PLAN: -> Sort input_order=unknown output_order=asc  (columns=2 width=16)
 *************************** 2.row ***************************
 QUERY_PLAN:    -> Aggregate (functions=2 width=16 input_order=unknown)
 *************************** 3.row ***************************
-QUERY_PLAN:       -> Sort input_order=unknown output_order=unknown  (columns=3 width=20)
+QUERY_PLAN:       -> Sort input_order=unknown output_order=unknown  (columns=2 width=16)
 *************************** 4.row ***************************
 QUERY_PLAN:          -> Projection (columns=1 width=16 input_order=asc)
 *************************** 5.row ***************************

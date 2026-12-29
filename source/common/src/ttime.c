@@ -728,6 +728,98 @@ char getPrecisionUnit(int32_t precision) {
   }
 }
 
+int64_t convertTimeAlignBound(int64_t ts, int8_t from, int8_t to, bool upper) {
+  if (from == to || ts == TSKEY_MIN || ts == TSKEY_MAX) return ts;
+  const int64_t factor = (from - to == 2 || to - from == 2) ? 1000000 : 1000;
+  if (from > to) {
+    int64_t rem = ts % factor;
+    return ts / factor + (upper && rem > 0) - (!upper && rem < 0);
+  }
+  if (ts > INT64_MAX / factor) return TSKEY_MAX;
+  if (ts < INT64_MIN / factor) return TSKEY_MIN;
+  int64_t base = ts * factor;
+  // Truncation toward zero maps ticks on both sides of zero to zero.
+  if (upper && ts >= 0) return base > INT64_MAX - (factor - 1) ? TSKEY_MAX : base + factor - 1;
+  if (!upper && ts <= 0) return base < INT64_MIN + (factor - 1) ? TSKEY_MIN : base - (factor - 1);
+  return base;
+}
+
+int64_t convertVtableScanBound(int64_t ts, uint8_t vtablePrecision, uint8_t sourcePrecision, bool upper) {
+  if (ts == TSKEY_MIN || ts == TSKEY_MAX || vtablePrecision > TSDB_TIME_PRECISION_NANO ||
+      sourcePrecision > TSDB_TIME_PRECISION_NANO || vtablePrecision == sourcePrecision) {
+    return ts;
+  }
+  if (vtablePrecision < sourcePrecision) {
+    // A finer source truncates into the virtual-table tick. Cover the complete
+    // source interval that maps to this inclusive virtual bound.
+    return convertTimeAlignBound(ts, (int8_t)vtablePrecision, (int8_t)sourcePrecision, upper);
+  }
+  // On a coarser source, only ticks inside the closed range are valid.
+  // Reverse TIME_ALIGN's outward rounding to ceil the lower bound and
+  // floor the upper bound, including for pre-epoch timestamps.
+  return convertTimeAlignBound(ts, (int8_t)vtablePrecision,
+                               (int8_t)sourcePrecision, !upper);
+}
+
+int32_t makeTimestampKey(int64_t ts, int32_t precision, STimestampKey* key) {
+  if (NULL == key || precision < TSDB_TIME_PRECISION_MILLI || precision > TSDB_TIME_PRECISION_NANO) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  int64_t ticksPerSecond = TSDB_TICK_PER_SECOND(precision);
+  int64_t remainder = ts % ticksPerSecond;
+  key->seconds = ts / ticksPerSecond;
+  if (remainder < 0) {
+    --key->seconds;
+    remainder += ticksPerSecond;
+  }
+  key->nanoseconds = remainder * (1000000000 / ticksPerSecond);
+  return TSDB_CODE_SUCCESS;
+}
+
+int32_t compareTimestampPrecision(int64_t left, int32_t leftPrecision, int64_t right, int32_t rightPrecision,
+                                  int32_t* result) {
+  if (NULL == result) return TSDB_CODE_INVALID_PARA;
+  if (leftPrecision < TSDB_TIME_PRECISION_MILLI || leftPrecision > TSDB_TIME_PRECISION_NANO ||
+      rightPrecision < TSDB_TIME_PRECISION_MILLI || rightPrecision > TSDB_TIME_PRECISION_NANO) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  if (leftPrecision == rightPrecision) {
+    *result = (left > right) - (left < right);
+    return TSDB_CODE_SUCCESS;
+  }
+  STimestampKey leftKey = {0};
+  STimestampKey rightKey = {0};
+  TAOS_CHECK_RETURN(makeTimestampKey(left, leftPrecision, &leftKey));
+  TAOS_CHECK_RETURN(makeTimestampKey(right, rightPrecision, &rightKey));
+  *result = (leftKey.seconds > rightKey.seconds) - (leftKey.seconds < rightKey.seconds);
+  if (*result == 0) {
+    *result = (leftKey.nanoseconds > rightKey.nanoseconds) - (leftKey.nanoseconds < rightKey.nanoseconds);
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+int32_t convertTimePrecisionChecked(int64_t ts, int32_t fromPrecision, int32_t toPrecision, int64_t* result) {
+  if (result == NULL || fromPrecision < TSDB_TIME_PRECISION_MILLI || fromPrecision > TSDB_TIME_PRECISION_NANO ||
+      toPrecision < TSDB_TIME_PRECISION_MILLI || toPrecision > TSDB_TIME_PRECISION_NANO) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  int32_t difference = toPrecision - fromPrecision;
+  int64_t factor = (difference == 2 || difference == -2) ? 1000000 : 1000;
+  if (difference > 0) {
+    if (ts > INT64_MAX / factor || ts < INT64_MIN / factor) {
+      uError("timestamp precision conversion out of range, value:%" PRId64 " precision:%d->%d", ts,
+             fromPrecision, toPrecision);
+      return TSDB_CODE_OUT_OF_RANGE;
+    }
+    *result = ts * factor;
+  } else if (difference < 0) {
+    *result = ts / factor;
+  } else {
+    *result = ts;
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
 int64_t convertTimePrecision(int64_t utime, int32_t fromPrecision, int32_t toPrecision) {
   switch (fromPrecision) {
     case TSDB_TIME_PRECISION_MILLI: {
@@ -738,10 +830,16 @@ int64_t convertTimePrecision(int64_t utime, int32_t fromPrecision, int32_t toPre
           if (utime > INT64_MAX / 1000) {
             return INT64_MAX;
           }
+          if (utime < INT64_MIN / 1000) {
+            return INT64_MIN;
+          }
           return utime * 1000;
         case TSDB_TIME_PRECISION_NANO:
           if (utime > INT64_MAX / 1000000) {
             return INT64_MAX;
+          }
+          if (utime < INT64_MIN / 1000000) {
+            return INT64_MIN;
           }
           return utime * 1000000;
         default:
@@ -757,6 +855,9 @@ int64_t convertTimePrecision(int64_t utime, int32_t fromPrecision, int32_t toPre
         case TSDB_TIME_PRECISION_NANO:
           if (utime > INT64_MAX / 1000) {
             return INT64_MAX;
+          }
+          if (utime < INT64_MIN / 1000) {
+            return INT64_MIN;
           }
           return utime * 1000;
         default:
@@ -790,79 +891,24 @@ int64_t convertTimePrecision(int64_t utime, int32_t fromPrecision, int32_t toPre
 //  ((double)time * factors[fromPrecision][toPrecision]);
 //}
 
-// !!!!notice: double lose precison if time is too large, for example: 1626006833631000000*1.0 = double =
-// 1626006833631000064
 int32_t convertTimeFromPrecisionToUnit(int64_t time, int32_t fromPrecision, char toUnit, int64_t* pRes) {
-  if (fromPrecision != TSDB_TIME_PRECISION_MILLI && fromPrecision != TSDB_TIME_PRECISION_MICRO &&
-      fromPrecision != TSDB_TIME_PRECISION_NANO) {
-    TAOS_RETURN(TSDB_CODE_INVALID_PARA);
+  if (NULL == pRes || fromPrecision < TSDB_TIME_PRECISION_MILLI || fromPrecision > TSDB_TIME_PRECISION_NANO) {
+    return TSDB_CODE_INVALID_PARA;
   }
-
-  int64_t factors[3] = {NANOSECOND_PER_MSEC, NANOSECOND_PER_USEC, 1};
-  double  tmp = time;
+  int64_t seconds = 0;
   switch (toUnit) {
-    case 's': {
-      time /= (NANOSECOND_PER_SEC / factors[fromPrecision]);
-      tmp = (double)time;
-      break;
-    }
-    case 'm':
-      time /= (NANOSECOND_PER_MINUTE / factors[fromPrecision]);
-      tmp = (double)time;
-      break;
-    case 'h':
-      time /= (NANOSECOND_PER_HOUR / factors[fromPrecision]);
-      tmp = (double)time;
-      break;
-    case 'd':
-      time /= (NANOSECOND_PER_DAY / factors[fromPrecision]);
-      tmp = (double)time;
-      break;
-    case 'w':
-      time /= (NANOSECOND_PER_WEEK / factors[fromPrecision]);
-      tmp = (double)time;
-      break;
-    case 'a':
-      time /= (NANOSECOND_PER_MSEC / factors[fromPrecision]);
-      tmp = (double)time;
-      break;
-    case 'u':
-      // the result of (NANOSECOND_PER_USEC/(double)factors[fromPrecision]) maybe a double
-      switch (fromPrecision) {
-        case TSDB_TIME_PRECISION_MILLI: {
-          tmp *= 1000;
-          time *= 1000;
-          break;
-        }
-        case TSDB_TIME_PRECISION_MICRO: {
-          time /= 1;
-          tmp = (double)time;
-          break;
-        }
-        case TSDB_TIME_PRECISION_NANO: {
-          time /= 1000;
-          tmp = (double)time;
-          break;
-        }
-      }
-      break;
-    case 'b':
-      tmp *= factors[fromPrecision];
-      time *= factors[fromPrecision];
-      break;
-    default: {
-      TAOS_RETURN(TSDB_CODE_INVALID_PARA);
-    }
+    case 'a': return convertTimePrecisionChecked(time, fromPrecision, TSDB_TIME_PRECISION_MILLI, pRes);
+    case 'u': return convertTimePrecisionChecked(time, fromPrecision, TSDB_TIME_PRECISION_MICRO, pRes);
+    case 'b': return convertTimePrecisionChecked(time, fromPrecision, TSDB_TIME_PRECISION_NANO, pRes);
+    case 's': seconds = 1; break;
+    case 'm': seconds = 60; break;
+    case 'h': seconds = 3600; break;
+    case 'd': seconds = 86400; break;
+    case 'w': seconds = 604800; break;
+    default: return TSDB_CODE_INVALID_PARA;
   }
-  if (tmp >= (double)INT64_MAX) {
-    *pRes = INT64_MAX;
-  } else if (tmp <= (double)INT64_MIN) {
-    *pRes = INT64_MIN;
-  } else {
-    *pRes = time;
-  }
-
-  TAOS_RETURN(TSDB_CODE_SUCCESS);
+  *pRes = time / (seconds * TSDB_TICK_PER_SECOND(fromPrecision));
+  return TSDB_CODE_SUCCESS;
 }
 
 // Minimum days in N consecutive months (N = 0..12).
@@ -1046,51 +1092,22 @@ int32_t convertStringToTimestamp(int16_t type, char* inputData, int64_t timePrec
 }
 
 int32_t getDuration(int64_t val, char unit, int64_t* result, int32_t timePrecision) {
+  int64_t milliseconds = 0;
   switch (unit) {
-    case 's':
-      if (val > INT64_MAX / MILLISECOND_PER_SECOND) {
-        TAOS_RETURN(TSDB_CODE_OUT_OF_RANGE);
-      }
-      (*result) = convertTimePrecision(val * MILLISECOND_PER_SECOND, TSDB_TIME_PRECISION_MILLI, timePrecision);
-      break;
-    case 'm':
-      if (val > INT64_MAX / MILLISECOND_PER_MINUTE) {
-        TAOS_RETURN(TSDB_CODE_OUT_OF_RANGE);
-      }
-      (*result) = convertTimePrecision(val * MILLISECOND_PER_MINUTE, TSDB_TIME_PRECISION_MILLI, timePrecision);
-      break;
-    case 'h':
-      if (val > INT64_MAX / MILLISECOND_PER_HOUR || val < INT64_MIN / MILLISECOND_PER_HOUR) {
-        TAOS_RETURN(TSDB_CODE_OUT_OF_RANGE);
-      }
-      (*result) = convertTimePrecision(val * MILLISECOND_PER_HOUR, TSDB_TIME_PRECISION_MILLI, timePrecision);
-      break;
-    case 'd':
-      if (val > INT64_MAX / MILLISECOND_PER_DAY) {
-        TAOS_RETURN(TSDB_CODE_OUT_OF_RANGE);
-      }
-      (*result) = convertTimePrecision(val * MILLISECOND_PER_DAY, TSDB_TIME_PRECISION_MILLI, timePrecision);
-      break;
-    case 'w':
-      if (val > INT64_MAX / MILLISECOND_PER_WEEK) {
-        TAOS_RETURN(TSDB_CODE_OUT_OF_RANGE);
-      }
-      (*result) = convertTimePrecision(val * MILLISECOND_PER_WEEK, TSDB_TIME_PRECISION_MILLI, timePrecision);
-      break;
-    case 'a':
-      (*result) = convertTimePrecision(val, TSDB_TIME_PRECISION_MILLI, timePrecision);
-      break;
-    case 'u':
-      (*result) = convertTimePrecision(val, TSDB_TIME_PRECISION_MICRO, timePrecision);
-      break;
-    case 'b':
-      (*result) = convertTimePrecision(val, TSDB_TIME_PRECISION_NANO, timePrecision);
-      break;
-    default: {
-      TAOS_RETURN(TSDB_CODE_OUT_OF_RANGE);
-    }
+    case 'a': return convertTimePrecisionChecked(val, TSDB_TIME_PRECISION_MILLI, timePrecision, result);
+    case 'u': return convertTimePrecisionChecked(val, TSDB_TIME_PRECISION_MICRO, timePrecision, result);
+    case 'b': return convertTimePrecisionChecked(val, TSDB_TIME_PRECISION_NANO, timePrecision, result);
+    case 's': milliseconds = MILLISECOND_PER_SECOND; break;
+    case 'm': milliseconds = MILLISECOND_PER_MINUTE; break;
+    case 'h': milliseconds = MILLISECOND_PER_HOUR; break;
+    case 'd': milliseconds = MILLISECOND_PER_DAY; break;
+    case 'w': milliseconds = MILLISECOND_PER_WEEK; break;
+    default: return TSDB_CODE_OUT_OF_RANGE;
   }
-  TAOS_RETURN(TSDB_CODE_SUCCESS);
+  if (val > INT64_MAX / milliseconds || val < INT64_MIN / milliseconds) {
+    return TSDB_CODE_OUT_OF_RANGE;
+  }
+  return convertTimePrecisionChecked(val * milliseconds, TSDB_TIME_PRECISION_MILLI, timePrecision, result);
 }
 
 /**
@@ -1325,6 +1342,44 @@ static int64_t taosDaysFromCivil(int64_t y, int32_t m, int32_t d) {
   return era * 146097 + doe - 719468;
 }
 
+/* Inverse of taosDaysFromCivil. */
+static void taosCivilFromDays(int64_t z, int64_t* y, int32_t* m, int32_t* d) {
+  z += 719468;
+  int64_t era = (z >= 0 ? z : z - 146096) / 146097;
+  int64_t doe = z - era * 146097;                                   // [0, 146096]
+  int64_t yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;  // [0, 399]
+  int64_t year = yoe + era * 400;
+  int64_t doy = doe - (365 * yoe + yoe / 4 - yoe / 100);            // [0, 365]
+  int64_t mp = (5 * doy + 2) / 153;                                 // [0, 11]
+
+  *d = (int32_t)(doy - (153 * mp + 2) / 5 + 1);
+  *m = (int32_t)(mp + (mp < 10 ? 3 : -9));
+  *y = year + (*m <= 2);
+}
+
+/*
+ * Move pTm forward/backward by numOfDays whole calendar days.
+ *
+ * No range check is needed: numOfDays comes from taosIsCalendarDayDuration(),
+ * so |numOfDays| <= INT64_MAX / (86400 * 1000) ~ 1.1e11, and the civil day of
+ * a time_t is bounded by the same order, hence currentDay + numOfDays cannot
+ * leave int64 and the resulting year stays inside the int32 range of tm_year.
+ * Results that do not fit time_t/ticks are rejected further down by
+ * taosMktime() and convertSecondsToTicks().
+ */
+static void taosAddDaysToTm(struct tm* pTm, int64_t numOfDays) {
+  int64_t currentDay = taosDaysFromCivil(1900LL + pTm->tm_year, pTm->tm_mon + 1, pTm->tm_mday);
+
+  int64_t targetYear = 0;
+  int32_t targetMonth = 0;
+  int32_t targetDay = 0;
+  taosCivilFromDays(currentDay + numOfDays, &targetYear, &targetMonth, &targetDay);
+
+  pTm->tm_year = (int32_t)(targetYear - 1900);
+  pTm->tm_mon = targetMonth - 1;
+  pTm->tm_mday = targetDay;
+}
+
 static bool taosIsCalendarDayDuration(int64_t duration, char unit,
                                       int32_t precision, int64_t* pDays) {
   int64_t factor = TSDB_TICK_PER_SECOND(precision);
@@ -1376,7 +1431,7 @@ int64_t taosTimeAdd(int64_t t, int64_t duration, char unit, int32_t precision, t
       return t;
     }
 
-    tm.tm_mday += (int32_t)numOfDays;
+    taosAddDaysToTm(&tm, numOfDays);
     tm.tm_isdst = -1;
 
     tt = taosMktime(&tm, tz);
@@ -1580,17 +1635,177 @@ int32_t taosTimeCountIntervalForFill(int64_t skey, int64_t ekey,
   return ret + 1;
 }
 
-TSKEY getNextTimeWindowStart(const SInterval* pInterval, TSKEY start, int32_t order) {
+bool taosTimeCanReuseWindowEnd(const SInterval* pInterval, TSKEY start,
+                               TSKEY end, int32_t order) {
+#ifdef TD_ASTRA
+  // The conversion uses the mutable process timezone even with a handle.
+  return false;
+#else
+  if (order != TSDB_ORDER_ASC || pInterval->timezone == NULL ||
+      pInterval->intervalUnit != pInterval->slidingUnit ||
+      pInterval->interval <= 0 || pInterval->interval != pInterval->sliding ||
+      pInterval->precision < TSDB_MIN_PRECISION ||
+      pInterval->precision > TSDB_MAX_PRECISION ||
+      start == TSKEY_MIN || end <= start || end == TSKEY_MAX) {
+    return false;
+  }
+
+  char unit = pInterval->intervalUnit;
+  return IS_CALENDAR_TIME_DURATION(unit) ||
+         (IS_CALENDAR_DAY_DURATION(unit) &&
+          taosIsCalendarDayDuration(pInterval->interval, unit,
+                                    pInterval->precision, NULL));
+#endif
+}
+
+static int64_t floorMod(int64_t value, int64_t divisor) {
+  int64_t remainder = value % divisor;
+  return (remainder < 0) ? remainder + divisor : remainder;
+}
+
+static bool calendarDayWindow(const SInterval* iv, int64_t* width,
+                              int64_t* step) {
+  return iv->intervalUnit == 'd' && iv->slidingUnit == 'd' &&
+         iv->offset == 0 && iv->sliding > 0 && iv->interval >= iv->sliding &&
+         iv->precision >= TSDB_MIN_PRECISION &&
+         iv->precision <= TSDB_MAX_PRECISION &&
+         taosIsCalendarDayDuration(iv->interval, 'd', iv->precision, width) &&
+         taosIsCalendarDayDuration(iv->sliding, 'd', iv->precision, step);
+}
+
+static bool localDay(const SInterval* iv, TSKEY ts, int64_t* day) {
+  int64_t seconds, fraction;
+  taosTsSplit(ts, iv->precision, &seconds, &fraction);
+  time_t    t = (time_t)seconds;
+  struct tm tm;
+  if ((int64_t)t != seconds ||
+      taosLocalTime(&t, &tm, NULL, 0, iv->timezone) == NULL) {
+    return false;
+  }
+  *day = taosDaysFromCivil(1900LL + tm.tm_year, tm.tm_mon + 1, tm.tm_mday);
+  return true;
+}
+
+static bool dayOffset(timezone_t tz, int64_t sec, int64_t* offset) {
+  time_t    t = (time_t)sec;
+  struct tm tm;
+  if ((int64_t)t != sec || taosLocalTime(&t, &tm, NULL, 0, tz) == NULL) {
+    return false;
+  }
+  // The local fields already describe the wall clock. Avoid a second
+  // conversion through timegm on every offset probe.
+  int64_t day = taosDaysFromCivil(1900LL + tm.tm_year, tm.tm_mon + 1,
+                                  tm.tm_mday);
+  *offset = day * 86400 + tm.tm_hour * 3600 + tm.tm_min * 60 + tm.tm_sec - sec;
+  return true;
+}
+
+// Resolve each boundary from its nominal date. Carrying a normalized 01:00
+// into the next day would shift every subsequent window.
+static bool dayBoundary(const SInterval* iv, int64_t day, TSKEY* result) {
+  // Day numbers come from millisecond or finer ticks, including the step.
+  int64_t    wall = day * 86400;
+  timezone_t tz = iv->timezone;
+  int64_t    before, after;
+  if (!dayOffset(tz, wall - 86400, &before) ||
+      !dayOffset(tz, wall + 86400, &after)) {
+    return false;
+  }
+
+  int64_t start = wall - before;
+  if (before != after) {
+    int64_t other = wall - after;
+    int64_t left, right;
+    if (!dayOffset(tz, start, &left) || !dayOffset(tz, other, &right)) {
+      return false;
+    }
+    if (left == before && right == after) {
+      // A fold normally starts at the first midnight. If the clock goes
+      // back into yesterday, keep that brief first visit with yesterday.
+      int64_t prev;
+      if (!dayOffset(tz, other - 1, &prev)) return false;
+      if (other - 1 + prev < wall) start = other;
+    } else if (right == after) {
+      start = other;
+    } else if (left != before) {
+      // Missing midnight. Find the transition itself, even for a partial
+      // hour gap or a date skipped in its entirety.
+      if (other >= start || left != after || right != before) return false;
+      while (start - other > 1) {
+        int64_t mid = other + (start - other) / 2;
+        int64_t offset;
+        if (!dayOffset(tz, mid, &offset)) return false;
+        if (mid + offset < wall) {
+          other = mid;
+        } else {
+          start = mid;
+        }
+      }
+    }
+  }
+  return convertSecondsToTicks(start, 0, TSDB_TICK_PER_SECOND(iv->precision),
+                               result);
+}
+
+static TSKEY truncateDayWindow(TSKEY ts, const SInterval* iv, int64_t width,
+                               int64_t step) {
+  int64_t day;
+  TSKEY   midnight;
+  if (!localDay(iv, ts, &day) || !dayBoundary(iv, day, &midnight)) return ts;
+  if (ts < midnight) {
+    --day;
+  } else if (width == 1) {
+    return midnight;
+  }
+
+  // Round the earliest covering date up to the epoch-based slide grid.
+  int64_t first = day - width + 1;
+  first += floorMod(-first, step);
+  TSKEY start;
+  if (!dayBoundary(iv, first, &start) || start > ts) return ts;
+  return start;
+}
+
+static bool shiftDayWindow(const SInterval* iv, TSKEY start, int32_t direction,
+                           TSKEY* result) {
+  int64_t width, step, day;
+  if (!calendarDayWindow(iv, &width, &step) || !localDay(iv, start, &day)) {
+    return false;
+  }
+
+  // A skipped date can share its instant with the next date. Recover the
+  // latest aligned date so multi-day steps keep their original phase.
+  day -= floorMod(day, step);
+  TSKEY aligned;
+  if (!dayBoundary(iv, day, &aligned) || aligned != start) return false;
+
+  int64_t target = day + (direction == 0 ? width : direction * step);
+  if (!dayBoundary(iv, target, result)) return false;
+  if (*result == start && direction != 0 &&
+      !dayBoundary(iv, target + direction * step, result)) {
+    return false;
+  }
+  return direction < 0 ? *result < start : *result > start;
+}
+
+TSKEY getNextTimeWindowStart(const SInterval* pInterval, TSKEY start,
+                             int32_t order) {
   int32_t factor = GET_FORWARD_DIRECTION_FACTOR(order);
-  return taosTimeAdd(start, factor * pInterval->sliding, pInterval->slidingUnit, pInterval->precision,
-                     pInterval->timezone);
+  TSKEY   next;
+  if (shiftDayWindow(pInterval, start, factor, &next)) return next;
+  return taosTimeAdd(start, factor * pInterval->sliding, pInterval->slidingUnit,
+                     pInterval->precision, pInterval->timezone);
 }
 
 // used together with taosTimeTruncate. when offset is great than zero, slide-start/slide-end is the anchor point
 int64_t taosTimeGetIntervalEnd(int64_t intervalStart, const SInterval* pInterval) {
-  return taosTimeAdd(intervalStart, pInterval->interval, pInterval->intervalUnit, pInterval->precision,
-                     pInterval->timezone) -
-         1;
+  TSKEY end;
+  if (!shiftDayWindow(pInterval, intervalStart, 0, &end)) {
+    end = taosTimeAdd(intervalStart, pInterval->interval,
+                      pInterval->intervalUnit, pInterval->precision,
+                      pInterval->timezone);
+  }
+  return end == INT64_MIN ? end : end - 1;
 }
 
 /*
@@ -1674,11 +1889,6 @@ static int64_t getTZOffsetAtTicks(int64_t ticks, int32_t precision, timezone_t t
   }
 
   return offsetSec * factor;
-}
-
-static int64_t floorMod(int64_t value, int64_t divisor) {
-  int64_t remainder = value % divisor;
-  return (remainder < 0) ? remainder + divisor : remainder;
 }
 
 static int64_t floorModDiff(int64_t value, int64_t anchor, int64_t divisor) {
@@ -1866,11 +2076,31 @@ int64_t taosTimeTruncate(int64_t ts, const SInterval* pInterval) {
       if (pInterval->intervalUnit == 'w') {
         return truncateWeekSliding(ts, pInterval);
       } else {
+        int64_t width, step;
+        if (calendarDayWindow(pInterval, &width, &step)) {
+          return truncateDayWindow(ts, pInterval, width, step);
+        }
+        if (pInterval->intervalUnit == 'd' && pInterval->interval > 0 &&
+            ts < INT64_MIN + pInterval->interval) {
+          return ts;
+        }
         int64_t delta = ts - pInterval->interval;
         start = (delta / pInterval->sliding) * pInterval->sliding;
 
         if (pInterval->intervalUnit == 'd') {
-          start -= getTZOffsetAtTicks(start, precision, pInterval->timezone);
+          int64_t offset =
+              getTZOffsetAtTicks(start, precision, pInterval->timezone);
+          if ((offset > 0 && start < INT64_MIN + offset) ||
+              (offset < 0 && start > INT64_MAX + offset)) {
+            return ts;
+          }
+          start -= offset;
+          // Truncation toward zero can put local midnight after ts.
+          // Shifted windows already step back after applying the offset.
+          if (start > ts && pInterval->offset == 0) {
+            start = getNextTimeWindowStart(pInterval, start, TSDB_ORDER_DESC);
+            if (start > ts) return ts;
+          }
         }
 
         int64_t end = 0;
@@ -1880,7 +2110,7 @@ int64_t taosTimeTruncate(int64_t ts, const SInterval* pInterval) {
           end = taosTimeGetIntervalEnd(start, pInterval);
           while (end < ts) {  // move forward to the correct time window
             int64_t prevStart = start;
-            start = taosTimeAdd(start, pInterval->sliding, pInterval->slidingUnit, precision, pInterval->timezone);
+            start = taosTimeNextFromEnd(pInterval, start, end, TSDB_ORDER_ASC);
             if (start == prevStart) break;  // taosTimeAdd made no progress (tz/mktime error); avoid infinite loop
 
             if (start < 0 || INT64_MAX - start > pInterval->interval - 1) {
@@ -1940,16 +2170,9 @@ void calcIntervalAutoOffset(SInterval* interval) {
   TSKEY news = start;
   while (news <= skey) {
     start = news;
-    news = taosTimeAdd(start, interval->sliding, interval->slidingUnit,
-                       interval->precision, interval->timezone);
+    news = getNextTimeWindowStart(interval, start, TSDB_ORDER_ASC);
     if (news <= start) {
-      // sliding is strictly positive, so a successful taosTimeAdd always
-      // advances: even a DST spring-forward/fall-back only shifts a calendar
-      // day by +-1h, so a +1d step is still 23~25h (> 0) and never maps back
-      // to the same instant. Hence news <= start can only happen when
-      // taosTimeAdd returns its input unchanged on its own overflow/tz/mktime
-      // error guards (each already logged). It cannot misfire on a valid DST
-      // boundary; break here to avoid an infinite loop.
+      // Stop if conversion or overflow prevents the next step.
       uError("%s failed and skip, skey [%" PRId64 "], inter[%" PRId64 "(%c)], "
              "slid[%" PRId64 "(%c)], precision[%d]", __func__, skey,
              interval->interval, interval->intervalUnit, interval->sliding,

@@ -45,6 +45,7 @@ class TestStreamWindowQuery:
         Since: v3.3.8.9
 
         Labels: common,ci,integration,functional
+
         Jira: None
 
         History:

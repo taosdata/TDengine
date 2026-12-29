@@ -30,7 +30,8 @@ int32_t extDialectGetDefaultFuncDemotions(int32_t dialect, const char* const** p
 int32_t extDialectGetCommonFuncDemotions(const char* const** pppFuncs, int32_t* pNum);
 int32_t extDialectGetDefaultOpDemotions(int32_t dialect, const EOperatorType** ppOps, int32_t* pNum);
 
-int32_t extConnectorValidateInfluxOptions(const char *options, const char *schema, EExtSQLDialect *pDialect) {
+int32_t extConnectorParseInfluxOptions(const char *options, const char *schema, EExtSQLDialect *pDialect,
+                                       char retentionPolicy[TSDB_EXT_INFLUX_RP_LEN]) {
   EExtSQLDialect dialect = EXT_SQL_DIALECT_INFLUXQL;
   bool http = false;
 
@@ -104,11 +105,16 @@ int32_t extConnectorValidateInfluxOptions(const char *options, const char *schem
   }
 
 _OVER:
-  cJSON_Delete(root);
-  if (code == TSDB_CODE_SUCCESS && pDialect != NULL) {
-    *pDialect = dialect;
+  if (code == TSDB_CODE_SUCCESS) {
+    if (pDialect != NULL) *pDialect = dialect;
+    if (retentionPolicy != NULL) tstrncpy(retentionPolicy, rp != NULL ? rp->valuestring : "", TSDB_EXT_INFLUX_RP_LEN);
   }
+  cJSON_Delete(root);
   return code;
+}
+
+int32_t extConnectorValidateInfluxOptions(const char *options, const char *schema, EExtSQLDialect *pDialect) {
+  return extConnectorParseInfluxOptions(options, schema, pDialect, NULL);
 }
 
 int32_t extResolveDialectBySource(int8_t sourceType, int32_t* pDialect) {

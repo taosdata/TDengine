@@ -177,7 +177,7 @@ Hints 用于控制单条语句的查询优化。当 Hint 不适用于当前查�
 | `BATCH_SCAN`          | 无 | 采用批量读表方式 | 超级表 `JOIN` 语句 |
 | `NO_BATCH_SCAN`       | 无 | 采用顺序读表方式 | 超级表 `JOIN` 语句 |
 | `SORT_FOR_GROUP`      | 无 | 采用 sort 方式分组，与 `PARTITION_FIRST` 冲突 | `PARTITION BY` 列表含普通列时 |
-| [`PARTITION_FIRST`](#partition_first) | 无 | 优先保留独立的 `Partition` 算子完成分区，与 `SORT_FOR_GROUP` 冲突 | `PARTITION BY` 列表含普通列时；从 `v3.4.3.0` 起，也适用于超级表按标签列或 `tbname` 分区的 `STATE_WINDOW` 查询 |
+| [`PARTITION_FIRST`](#partition_first) | 无 | 先将同一组的记录集中，再计算结果，与 `SORT_FOR_GROUP` 冲突 | 含普通列的 `PARTITION BY`；自 v3.4.3.0 起支持按标签或 `tbname` 分区的状态窗口，自 v3.4.5 起也支持分组键含普通列的简单 `GROUP BY` 和 `PARTITION BY` 聚合。少量组的数据频繁交错时可尝试 |
 | `PARA_TABLES_SORT`    | 无 | 超级表按时间戳排序时不使用临时磁盘空间，仅使用内存；子表多、行长大时可能 OOM | 超级表按时间戳排序时 |
 | `SMALLDATA_TS_SORT`   | 无 | 超级表按时间戳排序时，查询列长度大于等于 256 但行数不多，可提升性能 | 超级表按时间戳排序时 |
 | `SMALLDATA_SCAN_SORT` | 无 | 超级表需要按时间戳有序扫描输出时，用普通表扫描加排序代替表合并扫描；每 vnode 数据量较小时更优。适用于引擎会用表合并扫描产生时间戳有序输出的场景，包括 `ORDER BY ts`，以及会话窗口 `SESSION`、状态窗口 `STATE_WINDOW`（无需显式 `ORDER BY`）；对时间窗口 `INTERVAL`（本身不使用表合并扫描）以及按非时间戳列的 `ORDER BY` 无效 | 小数据量超级表需要时间戳有序时 |
@@ -209,7 +209,7 @@ SELECT
   /*+ PARTITION_FIRST() */ COUNT(*),
   c1
 FROM stable1
-PARTITION BY c1;
+GROUP BY c1;
 
 SELECT
   /*+ PARTITION_FIRST() */ gid,
@@ -268,11 +268,46 @@ LIMIT 5;
 
 ### PARTITION_FIRST
 
-从 `v3.4.3.0` 起，`PARTITION_FIRST` 也适用于超级表按标签列或 `tbname` 分区的状态窗口查询。在该执行路径中，Table Merge Scan 先扫描相关子表，独立的 `Partition` 算子再按标签列或 `tbname` 组织分区，之后由 `STATE_WINDOW` 在每个分区内计算状态窗口。多 vnode 查询会保持分区内的主时间戳顺序；表具有第二主键时，也会使用第二主键确定相同时间戳记录的顺序。
+#### 无窗口分组聚合
 
-当 `PARTITION BY` 包含普通数据列，或者同时包含标签和普通数据列时，系统在有无 `PARTITION_FIRST` 时都会保留独立的 `Partition`。这是因为普通列的值可能逐行变化，不能按子表标签在扫描阶段预先分组。多 vnode 查询同样会保持分区内的主时间戳和可选第二主键顺序。此类查询使用 Hint 通常不会改变算子结构，也不应预期获得额外的扫描性能收益。
+自 v3.4.5 起，对单张普通表、子表或超级表执行简单的 `GROUP BY` 或 `PARTITION BY` 聚合时，如果分组键包含普通列，可以使用 `PARTITION_FIRST()` 先集中同组记录，再逐组聚合。普通列可以与标签或 `tbname` 组合。仅按标签、`tbname` 或两者组合分组时，加 Hint 对这类聚合没有影响。
 
-该 Hint 不改变查询结果语义。对纯标签或 `tbname` 分区，它主要用于减少大量小分区带来的扫描分组切换和小数据块调度开销；少量大分区可能因额外的分区重组而无法获得性能收益。建议使用 `EXPLAIN` 确认计划中存在独立的 `Partition`，并使用 `EXPLAIN ANALYZE` 对比启用 Hint 前后的耗时和资源使用。不使用该 Hint 时，系统继续采用默认计划。
+查询可以带 `WHERE`，选择列表只能包含分组键和受支持的聚合结果。带 `DISTINCT`、`HAVING`、`ORDER BY`、`LIMIT`、`SLIMIT` 或子查询时，以及同时返回极值所在行的其他列时，这项优化不生效。
+
+:::tip
+
+不同组的记录频繁交错（如 A、B、A、B）、每组行数较多且分组数据能放入内存时，可以尝试 `PARTITION_FIRST()`。同组记录连续出现、每组行数很少或分组数据需要落盘时，通常使用默认设置即可。可用 `EXPLAIN ANALYZE` 比较同一查询加 Hint 和不加 Hint 的耗时。
+
+:::
+
+#### 超级表状态窗口
+
+`PARTITION BY … STATE_WINDOW(…)` 始终在每个分区内按时间顺序计算状态窗口。
+
+- **分区键包含普通列**（可同时包含标签或 `tbname`）：同一子表的记录可能属于不同分区。无论是否使用 `PARTITION_FIRST()`，都会先按键值将记录分区。
+- **分区键仅含标签、`tbname` 或两者**：同一子表的所有记录都属于同一分区。默认可按子表所属分区直接计算窗口。自 v3.4.3.0 起，使用 `PARTITION_FIRST()` 可要求先集中同一分区的记录，再计算窗口。分区多且每个分区行数少时，可以尝试该 Hint。
+
+以下两条语句用于比较按电表分区的状态窗口计划；第二条指定 Hint，但不改变窗口的计算结果：
+
+```sql
+EXPLAIN
+SELECT
+  _wstart,
+  tbname,
+  COUNT(*)
+FROM meters
+PARTITION BY tbname
+STATE_WINDOW(voltage);
+
+EXPLAIN
+SELECT
+  /*+ PARTITION_FIRST() */ _wstart,
+  tbname,
+  COUNT(*)
+FROM meters
+PARTITION BY tbname
+STATE_WINDOW(voltage);
+```
 
 ### FAST_INTERVAL
 
@@ -435,6 +470,17 @@ LIMIT 2;
 
 别名的命名规则与列相同，支持直接指定 UTF-8 编码格式的中文别名。
 
+例如，为采样时间和电流与电压的乘积指定别名，并按采样时间返回前三行：
+
+```sql
+SELECT
+  ts AS sample_time,
+  current * voltage AS power
+FROM d1001
+ORDER BY sample_time
+LIMIT 3;
+```
+
 ### 结果去重
 
 `DISTINCT` 关键字可以对结果集中的一列或多列进行去重，去除的列既可以是标签列也可以是数据列。
@@ -457,6 +503,16 @@ SELECT DISTINCT col_name [, col_name ...] FROM tb_name;
 2. 由于浮点数天然的精度机制原因，在特定情况下，对 FLOAT 和 DOUBLE 列使用 DISTINCT 并不能保证输出值的完全唯一性。
 
 :::
+
+以下查询返回不重复的地点和分组编号组合，而不是分别对两列去重：
+
+```sql
+SELECT
+  DISTINCT location,
+  groupId
+FROM meters
+ORDER BY location, groupId;
+```
 
 ### 标签查询
 
@@ -544,6 +600,27 @@ SELECT
 FROM meters;
 ```
 
+**`_RECV_TIME`**
+
+`_recv_time` 表示数据到达服务端的时间，类型为 `TIMESTAMP`。只有开启了表选项 [`RECORD_RECV_TIME`](../02-ddl/02-table.md#记录接收时间) 的表才有该伪列，未开启时引用会报错，而不是返回 `NULL`。
+
+```sql
+-- 查看每行数据的接收时间
+SELECT ts, current, _recv_time FROM meters;
+
+-- 查询某个时间段内到达服务端的数据
+SELECT COUNT(*) FROM meters
+  WHERE _recv_time >= '2026-11-20 00:00:00'
+    AND _recv_time < '2026-11-20 01:00:00';
+```
+
+- 接收时间与数据自身的时间戳 `ts` 无关：`ts` 由写入端决定，实时写入时二者接近，历史数据补录时可能相差很大；判断链路延迟时应同时限定 `ts` 与 `_recv_time` 的范围。
+- 同一写入请求内所有行的取值相同；相同主键覆盖写入时，更新为新请求的接收时间。
+- 开启之前写入的历史行读出 `NULL`。
+- `SELECT *`、`DESCRIBE` 不显示该列；隐藏列由服务端生成，用户不能写入。
+- 取值为 leader 节点的本地时钟，精度与数据库一致（微秒、纳秒精度库中实际为毫秒分辨率）；不包含 Raft 同步与写入存储的耗时，不代表数据已经可以查询。
+- 可用于 `SELECT` 列表、`WHERE`、`ORDER BY`；超级表、子表、普通表均可使用。
+
 **`_IROWTS`**
 
 `_irowts` 伪列只能与 `INTERP` 函数一起使用，用于返回插值结果对应的时间戳列。
@@ -577,14 +654,7 @@ FILL(NEXT);
 `FROM` 关键字后可以是一个或多个表（含超级表）引用、子查询结果、`TABLE` 表函数结果，或 `TEXT` / `FILE` 内联数据源（见下文）。
 如果未指定当前数据库，可以在表名前加数据库名做跨库引用，例如 `power.d1001`。
 
-TDengine 支持基于时间戳主键的 `INNER JOIN`，规则如下：
-
-1. 支持 `FROM` 表列表和显式 `JOIN` 子句两种语法。
-2. 对于普通表和子表，`ON` 条件必须有且只有时间戳主键的等值条件。
-3. 对于超级表，`ON` 条件在时间戳主键等值条件之外，还要求有可以一一对应的标签列等值条件，不支持 `OR` 条件。
-4. 参与 `JOIN` 的表只能是同一种类型，即只能都是超级表，或都是子表，或都是普通表。
-5. `JOIN` 两侧均支持子查询。
-6. 不支持与 `FILL` 子句混合使用。
+内连接支持 `FROM` 表列表与 `WHERE` 条件组合，也支持显式 `JOIN ... ON ...`。自 `v3.4.3.0` 起，普通 JOIN 可以按业务列、表达式、范围或组合布尔条件关联，不要求额外添加主时间戳等值条件。JOIN 两侧均可使用子查询；ASOF JOIN 和 Window JOIN 仍遵循各自的时间匹配与时间线规则。不支持与 `FILL` 子句混合使用。
 
 更多连接类型与用法参见 [关联查询](05-join.md)。
 
@@ -806,6 +876,21 @@ TABLE (table_function_call)
 - 表函数返回的行集可以继续参与 `WHERE`、`GROUP BY`、聚合函数、窗口、`ORDER BY`、`LIMIT` 等查询操作。
 - 表函数结果不是持久化表，不支持写入、`ALTER`、删除、订阅、流式计算，也不能直接作为 `CREATE VTABLE` 的列引用或 `CREATE TABLE ... AS` 的数据源。
 
+### 示例
+
+以下查询将插值后的电压列作为普通表源继续过滤、排序和取行。`voltage_p` 由 `TIME_ALIGN` 按前值填充生成，外层 `WHERE` 只过滤其输出，不改变参与插值的输入：
+
+```sql
+SELECT
+  t.ts,
+  t.voltage_p
+FROM TABLE (TIME_ALIGN(d1001, 'voltage:PREV:_p')) t
+WHERE t.ts >= '2026-01-01 00:00:00'
+  AND t.ts < '2026-01-01 00:01:00'
+ORDER BY t.ts
+LIMIT 3;
+```
+
 ## INTERP 子句
 
 `interp` 子句是 [INTERP 函数](03-function.md#interp) 的专用语法。当 SQL 语句中存在 `interp` 子句时，只能查询 `INTERP` 函数，不能与其他函数一起使用；同时 `interp` 子句也不能与窗口子句（`window_clause`）、分组子句（`group_by_clause`）同时使用。`INTERP` 需要与 `RANGE`、`EVERY` 和 `FILL` 子句一起使用。
@@ -816,6 +901,29 @@ TABLE (table_function_call)
 - INTERP 与 PARTITION BY 联用时，如果分组键包含普通列或普通列表达式，只有经过 WHERE 过滤后、在 RANGE 范围内至少存在一条源数据的组才参与输出；仅在 RANGE 两侧存在数据的组不会输出。如果分组键仅由标签、TBNAME 等静态键组成，候选组由满足 WHERE 条件的数据确定，因此 RANGE 内没有数据的组也可能输出。该组最终能否产生结果仍取决于 FILL 模式及可用的相邻参照数据。（v3.4.3.0 及以后支持）
 - INTERP 可以在 RANGE 字段中只指定唯一的时间戳对单个时间点进行插值，在这种情况下，EVERY 字段可以省略。例如 `SELECT INTERP(col) FROM tb RANGE('2023-01-01 00:00:00') FILL(linear)`。
 - INTERP 查询支持 NEAR FILL 模式，即当需要 FILL 时，使用距离当前时间点最近的有效数据进行插值，当前后时间戳与当前时间断面一样近时，FILL 前一行的值。此模式在窗口查询中不支持。例如 `SELECT INTERP(col) FROM tb RANGE('2023-01-01 00:00:00', '2023-01-01 00:10:00') FILL(NEAR)` (`v3.3.4.9` 及以后支持)。
+
+以下查询从指定起点每秒输出一个线性插值结果，包含满足插值条件的结束时刻：
+
+```sql
+SELECT
+  _irowts,
+  INTERP(current) AS interpolated_current
+FROM d1001
+RANGE ('2026-01-01 00:00:00', '2026-01-01 00:00:04')
+EVERY(1s)
+FILL(LINEAR);
+```
+
+只查询一个时刻的最近采样值时，可以省略 `EVERY`。前后采样与目标时刻距离相等时取前值：
+
+```sql
+SELECT
+  _irowts,
+  INTERP(current) AS nearest_current
+FROM d1001
+RANGE ('2026-01-01 00:00:06')
+FILL(NEAR);
+```
 
 ## FILL 子句
 
@@ -978,6 +1086,17 @@ GROUP BY 子句中在使用位置语法和结果集列名进行分组时，其�
 
 该子句对行进行分组，但不保证结果集的顺序。若要对分组进行排序，请使用 ORDER BY 子句
 
+以下查询使用选择列表位置分组，按地点计算平均电压；结果排序单独由 `ORDER BY` 指定：
+
+```sql
+SELECT
+  location,
+  AVG(voltage) AS avg_voltage
+FROM meters
+GROUP BY 1
+ORDER BY avg_voltage DESC;
+```
+
 ## PARTITION BY
 
 `PARTITION BY` 是 TDengine 3.0 引入的特色语法，用于按指定表达式列表对数据切分，并在每个分片中独立计算。
@@ -993,6 +1112,8 @@ GROUP BY 子句中在使用位置语法和结果集列名进行分组时，其�
 `HAVING` 子句用于在分组、分区或窗口计算后筛选结果。它可以和 `GROUP BY`、`PARTITION BY` 或窗口子句一起使用。当本查询层没有这些子句和窗口关联时，也可以使用 `HAVING`；此时 TDengine 将全部输入视为一个隐式分区，其语义等价于按照取值恒定的列执行 `PARTITION BY`。
 
 `WHERE` 在分组、分区或窗口计算前筛选输入行，而 `HAVING` 筛选这些计算产生的结果。`HAVING` 后的条件表达式可以使用普通列或聚合函数：普通列表达式按列值筛选，聚合表达式按聚合结果筛选。
+
+`HAVING` 的过滤单位取决于本查询层的计算单位。以分组为计算单位时（`GROUP BY`，以及 `PARTITION BY` 与 `GROUP BY` 组合），每个分组只输出一行结果，`HAVING` 的判断作用于整个分组：满足条件时整组保留，不满足时整组丢弃。以分区或窗口为计算单位时（`PARTITION BY`、窗口、`PARTITION BY` 与窗口组合，以及无分组时的隐式分区），`HAVING` 作用于分区或窗口输出的每一行：满足条件的行保留，不满足的行丢弃；输出多行时逐行判断，某一行不满足不会导致整个分区或窗口被丢弃。
 
 使用 `HAVING` 时需注意以下限制：
 
@@ -1043,7 +1164,23 @@ ORDER BY 后可以使用位置语法，位置标识为正整数，从 1 开始�
 
 ASC 表示升序，DESC 表示降序。
 
-NULLS 语法用来指定 NULL 值在排序中输出的位置。NULLS LAST 是升序的默认值，NULLS FIRST 是降序的默认值。
+NULLS 语法用来指定 NULL 值在排序中输出的位置。默认情况下，升序使用 NULLS FIRST，降序使用 NULLS LAST。
+
+下面第一条按电压降序排列，默认将 NULL 放在末尾；第二条显式将 NULL 放在开头。电压相同时再按时间升序排列：
+
+```sql
+SELECT
+  ts,
+  voltage
+FROM d1001
+ORDER BY voltage DESC, ts;
+
+SELECT
+  ts,
+  voltage
+FROM d1001
+ORDER BY voltage DESC NULLS FIRST, ts;
+```
 
 ## 窗口函数
 
@@ -1061,6 +1198,31 @@ function_name ( [ arguments ] ) OVER (
 
 窗口函数既支持已有聚合 / 选择函数（如 `avg`、`sum`、`first`）配合 `OVER` 子句使用，也支持专用窗口函数，例如 `row_number`、`rank`、`dense_rank`、`percent_rank`、`cume_dist`、`lag`、`lead`、`first_value`、`last_value`、`nth_value`。窗口函数只能出现在 `SELECT` 列表和 `ORDER BY` 中。完整语法、框架规则、命名窗口与函数列表见 [窗口函数](./07-window-function.md)。
 
+以下查询保留每条采样记录，同时计算全表合计、截至当前行的累计值，以及当前行与前一行的合计。`ROWS` 表示行数范围，而不是固定时间长度：
+
+```sql
+SELECT
+  ts,
+  current,
+  SUM(current) OVER() AS total_current,
+  SUM(current) OVER(ORDER BY ts ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS cumulative_current,
+  SUM(current) OVER(ORDER BY ts ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) AS rolling_current
+FROM d1001
+ORDER BY ts;
+```
+
+以下查询分别对每块电表按电压降序编号，不把各电表的记录合并成一行。`OVER` 内的排序用于计算编号，外层 `ORDER BY` 决定最终显示顺序：
+
+```sql
+SELECT
+  tbname,
+  ts,
+  voltage,
+  ROW_NUMBER() OVER(PARTITION BY tbname ORDER BY voltage DESC, ts) AS rn
+FROM meters
+ORDER BY tbname, rn;
+```
+
 ## LIMIT
 
 LIMIT 控制输出条数，OFFSET 指定从第几条之后开始输出。LIMIT/OFFSET 对结果集的执行顺序在 ORDER BY 之后。`LIMIT 5 OFFSET 2` 可以简写为 `LIMIT 2, 5`，都输出第 3 行到第 7 行数据。
@@ -1069,11 +1231,59 @@ LIMIT 控制输出条数，OFFSET 指定从第几条之后开始输出。LIMIT/O
 
 从 `v3.4.2.0` 起，`OFFSET N` 可以单独使用、不必搭配 `LIMIT`，便于跳过 [窗口函数](./07-window-function.md) 计算后的预热行。
 
+以下查询按时间排序后跳过一行，再返回两行：
+
+```sql
+SELECT
+  ts,
+  current
+FROM d1001
+ORDER BY ts
+LIMIT 2
+OFFSET 1;
+```
+
+带 `PARTITION BY` 时，以下查询每块电表最多返回两行，而不是所有电表合计两行：
+
+```sql
+SELECT
+  tbname,
+  ts,
+  current
+FROM meters
+PARTITION BY tbname
+LIMIT 2;
+```
+
+单独使用 `OFFSET` 可以跳过移动平均结果的前两行；这两行仍参与后续行的窗口计算：
+
+```sql
+SELECT
+  ts,
+  AVG(current) OVER(ORDER BY ts ROWS BETWEEN 2 PRECEDING AND CURRENT ROW) AS moving_avg
+FROM d1001
+ORDER BY ts
+OFFSET 2;
+```
+
 ## SLIMIT
 
 SLIMIT 和 `PARTITION BY`、`GROUP BY` 子句一起使用，用于控制输出分片的数量。由 `HAVING` 产生的隐式分区也支持 SLIMIT。`SLIMIT 5 SOFFSET 2` 可以简写为 `SLIMIT 2, 5`，均表示输出第 3 个到第 7 个分片。
 
 需要注意，如果有 ORDER BY 子句，则输出只有一个分片。
+
+下面最多输出两个电表分片，每个分片最多两行。未指定 `ORDER BY`，不应依赖具体选中了哪些分片或其全局输出顺序：
+
+```sql
+SELECT
+  tbname,
+  ts,
+  current
+FROM meters
+PARTITION BY tbname
+SLIMIT 2
+LIMIT 2;
+```
 
 ## 常用时间范围表达式
 
@@ -1190,6 +1400,19 @@ WHERE (column|tbname) match/MATCH/nmatch/NMATCH _regex_
 
 正则匹配使用连接字符集。Linux 和 macOS 服务端需要安装与连接字符集对应的 locale，否则查询会报错。Windows 按连接字符集解码，遇到无效编码时查询会报错。
 
+### 示例
+
+匹配表名为 d1001 或 d1002 的子表，并查询不以 California 开头的地点：
+
+```sql
+SELECT DISTINCT tbname FROM meters WHERE tbname MATCH '^d100[12]$' ORDER BY tbname;
+
+SELECT DISTINCT location
+FROM meters
+WHERE location NMATCH '^California'
+ORDER BY location;
+```
+
 ## CASE 表达式
 
 ### 语法
@@ -1248,16 +1471,16 @@ FROM meters;
 
 自 `v3.4.3.0` 起，普通 JOIN 不强制要求主键时间戳列作为连接条件，优化器会根据条件与输入顺序自动选择适用算法。这个放宽仅涉及 JOIN 的执行，不取消后续时间线函数和窗口算子的时间线要求，详见 [JOIN 的主键时间线](./05-join.md#主键时间线)。
 
-依赖时间值或时间差的函数（如 `DERIVATIVE`、`TWA`、`ELAPSED`）和窗口算子（如 `INTERVAL`、`SESSION`、`STATE_WINDOW`）需要一条有效时间线才能执行。只依赖行序的函数可以在无时间列模式下计算，见下文。
+依赖时间值或时间差的函数（如 `DERIVATIVE`、`TWA`、`ELAPSED`）和窗口算子（如 `INTERVAL`、`SESSION`、`STATE_WINDOW`）需要一条有效时间线才能执行。只依赖行序的函数可以在无时间线模式下计算，见下文。
 
 直接查询物理表或虚拟表时，系统时间列（主键列 `ts`/`_rowts`，以及窗口伪列 `_wstart` 等派生列）自动作为有效时间线，用户无需额外操作。
 
-当外层查询的输入来自子查询，且子查询结果中不存在系统时间列、或系统时间列不有序时，系统会自动选择输出列中第一个 `TIMESTAMP` 类型列作为退化时间线。
+当外层查询的输入来自子查询，且子查询结果中不存在系统时间列、或系统时间列不有序时，系统会自动选择输出列中第一个 `TIMESTAMP` 类型列作为 **自选时间线**。
 
-如果不存在任何 `TIMESTAMP` 列，查询进入无时间列模式。`FIRST`、`LAST`、`LAST_ROW`、`DIFF`、`CSUM`、`MAVG`、`STATECOUNT`、`LAG`、`LEAD`、`FILL_FORWARD` 和 `UNIQUE` 按输入行顺序计算。需要时间值、时间差、时间加权或窗口边界的函数和窗口算子仍然报错，例如 `DERIVATIVE`、`TWA`、`ELAPSED`、`STATEDURATION`、`INTERP` 和 `INTERVAL`。需要稳定行序时，在子查询中显式使用 `ORDER BY`。各函数的具体行为见 [序列分析函数](./03-function.md#序列分析函数)，`UNIQUE` 见 [UNIQUE](./03-function.md#unique)。
+如果不存在任何 `TIMESTAMP` 列，查询进入 **无时间线** 模式，按输入行序计算。`FIRST`、`LAST`、`LAST_ROW`、`DIFF`、`CSUM`、`MAVG`、`STATECOUNT`、`LAG`、`LEAD`、`FILL_FORWARD` 和 `UNIQUE` 按输入行顺序计算。需要时间值、时间差、时间加权或窗口边界的函数和窗口算子仍然报错，例如 `DERIVATIVE`、`TWA`、`ELAPSED`、`STATEDURATION`、`INTERP` 和 `INTERVAL`。需要稳定行序时，在子查询中显式使用 `ORDER BY`。各函数的具体行为见 [序列分析函数](./03-function.md#序列分析函数)，`UNIQUE` 见 [UNIQUE](./03-function.md#unique)。
 
 ```sql
--- 子查询未输出系统时间列 ts，event_time 成为退化时间线
+-- 子查询未输出系统时间列 ts，event_time 成为自选时间线
 SELECT DIFF(val)
 FROM (
   SELECT
@@ -1281,7 +1504,7 @@ FROM (
 );
 ```
 
-**注意**：退化时间线的数据质量由用户负责。如果退化时间线乱序，依赖时间差的函数（`DERIVATIVE`、`TWA`、`ELAPSED`、`STATEDURATION`、`INTERP`）结果可能无物理意义。用户应在子查询中通过 `ORDER BY` 保证退化时间线有序。无时间列模式下，不写 `ORDER BY` 时输入行顺序不保证每次相同。
+**注意**：自选时间线的数据质量由用户负责。如果自选时间线乱序，依赖时间差的函数（`DERIVATIVE`、`TWA`、`ELAPSED`、`STATEDURATION`、`INTERP`）结果可能无物理意义。用户应在子查询中通过 `ORDER BY` 保证自选时间线有序。无时间线模式下，不写 `ORDER BY` 时输入行顺序不保证每次相同。
 
 ## 子查询
 
@@ -1680,6 +1903,22 @@ TDengine 支持 `UNION [ALL]` 操作符，用于合并多个 `SELECT` 子句的�
 2. 对应位置的列顺序相同，且数据类型相同或兼容。
 
 合并后，结果集的列名由第一个 `SELECT` 子句定义。
+
+以下第一条保留两块电表每行读数对应的地点，包括重复值；第二条合并后去重，每个地点只返回一行：
+
+```sql
+SELECT location
+FROM d1001
+UNION ALL
+SELECT location
+FROM d1002;
+
+SELECT location
+FROM d1001
+UNION
+SELECT location
+FROM d1002;
+```
 
 ## 示例
 

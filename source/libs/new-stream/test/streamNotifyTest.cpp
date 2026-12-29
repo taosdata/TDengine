@@ -28,6 +28,7 @@
 #include <openssl/ssl.h>
 #include <openssl/x509v3.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <sys/resource.h>
 #include <sys/select.h>
@@ -50,10 +51,13 @@
 #include "cJSON.h"
 #include "cmdnodes.h"
 #include "streamInt.h"
+#include "streamNotifyPersist.h"
+#include "streamTaskStats.h"
 #include "stub.h"
 #include "tconv.h"
 #include "tdatablock.h"
 #include "tglobal.h"
+#include "tstrbuild.h"
 
 extern "C" {
 #include "tcurl.h"
@@ -81,6 +85,19 @@ struct TcurlSendCall {
   size_t       sent = 0;
   curl_off_t   fragsize = 0;
   unsigned int flags = 0;
+};
+
+struct NestedPersistSink {
+  std::vector<std::string> rows;
+
+  static int32_t send(void* param, const SStreamNotifyUnit* pUnit, int8_t* pResult) {
+    auto* self = static_cast<NestedPersistSink*>(param);
+    for (int32_t i = 0; i < pUnit->numOfRows; ++i) {
+      self->rows.emplace_back(pUnit->pRows[i].data, pUnit->pRows[i].len);
+    }
+    *pResult = STREAM_NOTIFY_SUBMIT_OK;
+    return TSDB_CODE_SUCCESS;
+  }
 };
 
 struct TcurlSendState {
@@ -604,12 +621,15 @@ struct JsonDeleter {
 class StreamNotifyContentTest : public ::testing::Test {
  protected:
   void SetUp() override {
-    originalCharset_ = tsCharsetCxt;
-    tsCharsetCxt = taosConvInit("GBK");
-    ASSERT_NE(tsCharsetCxt, nullptr);
+    originalCharset_ = atomic_load_ptr(&tsCharsetCxt);
+    void *charset = taosConvInit("GBK");
+    ASSERT_NE(nullptr, charset);
+    atomic_store_ptr(&tsCharsetCxt, charset);
   }
 
-  void TearDown() override { tsCharsetCxt = originalCharset_; }
+  void TearDown() override {
+    atomic_store_ptr(&tsCharsetCxt, originalCharset_);
+  }
 
  private:
   void* originalCharset_ = nullptr;
@@ -672,6 +692,58 @@ TEST_F(StreamNotifyContentTest, ResultStringsPreserveNcharAsUtf8) {
       }
     }
   }
+}
+
+TEST_F(StreamNotifyContentTest, PersistResultDoesNotCountTrailingFieldSeparators) {
+  const int32_t rows = 1000;
+  SSDataBlock* rawBlock = nullptr;
+  ASSERT_EQ(createDataBlock(&rawBlock), TSDB_CODE_SUCCESS);
+  std::unique_ptr<SSDataBlock, decltype(&blockDataDestroy)> block(rawBlock, blockDataDestroy);
+  std::unique_ptr<SArray, ArrayDeleter> fields(taosArrayInit(1, sizeof(SFieldWithOptions)));
+  ASSERT_NE(fields, nullptr);
+  SFieldWithOptions field = {};
+  tstrncpy(field.name, "v", sizeof(field.name));
+  ASSERT_NE(taosArrayPush(fields.get(), &field), nullptr);
+  SColumnInfoData column = createColumnInfoData(TSDB_DATA_TYPE_VARCHAR, 32, 0);
+  ASSERT_EQ(blockDataAppendColInfo(block.get(), &column), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(blockDataEnsureCapacity(block.get(), rows), TSDB_CODE_SUCCESS);
+  block->info.rows = rows;
+
+  char cell[VARSTR_HEADER_SIZE + 23];
+  varDataSetLen(cell, 23);
+  memset(varDataVal(cell), 'x', 23);
+  auto* pColumn = static_cast<SColumnInfoData*>(taosArrayGet(block->pDataBlock, 0));
+  for (int32_t row = 0; row < rows; ++row) {
+    ASSERT_EQ(colDataSetVal(pColumn, row, cell, false), TSDB_CODE_SUCCESS);
+  }
+
+  NestedPersistSink sink;
+  SStreamNotifyPersistOpenParam openParam = {};
+  tstrncpy(openParam.streamName, "d.s", sizeof(openParam.streamName));
+  tstrncpy(openParam.target.notifyDbFName, "1.notify", sizeof(openParam.target.notifyDbFName));
+  tstrncpy(openParam.target.ctbName, "stream_notifications_result", sizeof(openParam.target.ctbName));
+  openParam.submitFp = NestedPersistSink::send;
+  openParam.submitParam = &sink;
+  SStreamRunnerTask task = {};
+  ASSERT_EQ(streamNotifyPersistOpen(&openParam, &task.task.persistNotify), TSDB_CODE_SUCCESS);
+  char* content = nullptr;
+  const int32_t code = streamBuildBlockResultNotifyContent(&task, block.get(), &content, fields.get(), 0, rows - 1,
+                                                           nullptr);
+  std::unique_ptr<char, decltype(&cJSON_free)> ownedContent(content, cJSON_free);
+  EXPECT_EQ(code, TSDB_CODE_SUCCESS);
+  if (code == TSDB_CODE_SUCCESS) {
+    ASSERT_NE(content, nullptr);
+    EXPECT_EQ(strlen(content), 32064u);
+    SSTriggerCalcParam param = {};
+    param.notifyType = STRIGGER_EVENT_WINDOW_CLOSE;
+    param.resultNotifyContent = content;
+    SStreamNotifyPersistStats stats = {};
+    EXPECT_EQ(streamNotifyPersistCollectRound(&task.task, nullptr, "t", STREAM_TRIGGER_COUNT, 1,
+                                              TSDB_TIME_PRECISION_MILLI, &param, 1, &stats),
+              TSDB_CODE_SUCCESS);
+    EXPECT_EQ(sink.rows.size(), 1u);
+  }
+  EXPECT_EQ(streamNotifyPersistClose(&task.task.persistNotify, false), TSDB_CODE_SUCCESS);
 }
 
 class StreamNotifyTest : public ::testing::Test {
@@ -769,6 +841,103 @@ class StreamNotifyBlockedWorkerTest : public StreamNotifyTest {
   int32_t               originalParamPoolSizeKb_ = 0;
   bool                  poolInited_ = false;
 };
+
+class StreamNotifyDestroyLockTest : public StreamNotifyTest {
+ protected:
+  void SetUp() override {
+    StreamNotifyTest::SetUp();
+    originalParamPoolSizeKb_ = tsStreamNotifyParamPoolSize;
+    tsStreamNotifyParamPoolSize = 10 * 1024;
+    {
+      std::lock_guard<std::mutex> lock(gBlockingTcurlState.mutex);
+      gBlockingTcurlState.workerEntered = false;
+      gBlockingTcurlState.workerReleased = false;
+    }
+    stub_.set(tcurlGetConnection, BlockTcurlGetConnection);
+    ASSERT_EQ(streamNotifyWorkerPoolInit(&gStreamMgmt.notifyWorkerPool, 1),
+              TSDB_CODE_SUCCESS);
+  }
+
+  void TearDown() override {
+    ReleaseAndDestroyPool();
+    tsStreamNotifyParamPoolSize = originalParamPoolSizeKb_;
+    StreamNotifyTest::TearDown();
+  }
+
+  int32_t Enqueue(int64_t streamId) {
+    const char*                           url = "ws://unused/destroy-lock";
+    std::unique_ptr<SArray, ArrayDeleter> urls(taosArrayInit(1, sizeof(char*)));
+    if (urls == nullptr) {
+      return terrno;
+    }
+    char* urlPtr = const_cast<char*>(url);
+    if (taosArrayPush(urls.get(), &urlPtr) == nullptr) {
+      return terrno;
+    }
+
+    SStreamTask task = {};
+    task.type = STREAM_TRIGGER_TASK;
+    task.streamId = streamId;
+    task.taskId = streamId + 1;
+    SSTriggerCalcParam param = {};
+    param.notifyType = STRIGGER_EVENT_WINDOW_OPEN;
+    return streamSendNotifyContent(&task, "1.notify_destroy_lock_test",
+                                   "result_table", "queued_source",
+                                   STREAM_TRIGGER_SESSION, 42,
+                                   TSDB_TIME_PRECISION_MILLI, urls.get(), 0,
+                                   &param, 1);
+  }
+
+  bool WaitForBlockedWorker() {
+    std::unique_lock<std::mutex> lock(gBlockingTcurlState.mutex);
+    return gBlockingTcurlState.entered.wait_for(
+        lock, std::chrono::seconds(5),
+        [] { return gBlockingTcurlState.workerEntered; });
+  }
+
+  void ReleaseAndDestroyPool() {
+    {
+      std::lock_guard<std::mutex> lock(gBlockingTcurlState.mutex);
+      gBlockingTcurlState.workerReleased = true;
+    }
+    gBlockingTcurlState.released.notify_all();
+    streamNotifyWorkerPoolDestroy(&gStreamMgmt.notifyWorkerPool);
+  }
+
+ private:
+  Stub   stub_;
+  int32_t originalParamPoolSizeKb_ = 0;
+};
+
+struct PoolLockAttemptProbe {
+  std::mutex              mutex;
+  std::condition_variable changed;
+  TdThreadMutex*          target = nullptr;
+  std::thread::id         unregisterThread;
+  std::thread::id         appendThread;
+  bool                    unregisterAttempted = false;
+  bool                    appendAttempted = false;
+};
+
+std::atomic<PoolLockAttemptProbe*> gPoolLockAttemptProbe{nullptr};
+
+int32_t RecordPoolLockAttempt(TdThreadMutex* mutex) {
+  PoolLockAttemptProbe* probe = gPoolLockAttemptProbe.load();
+  if (probe != nullptr) {
+    std::lock_guard<std::mutex> lock(probe->mutex);
+    if (mutex == probe->target) {
+      const std::thread::id threadId = std::this_thread::get_id();
+      if (threadId == probe->unregisterThread) probe->unregisterAttempted = true;
+      if (threadId == probe->appendThread) probe->appendAttempted = true;
+      probe->changed.notify_all();
+    }
+  }
+  int32_t code = pthread_mutex_lock(mutex);
+  if (code != 0) {
+    return (terrno = TAOS_SYSTEM_ERROR(code));
+  }
+  return code;
+}
 
 struct NotifyRetryState {
   std::mutex              mutex;
@@ -1519,6 +1688,48 @@ TEST_F(StreamNotifyAsyncTest, DestroyingQueueWithZeroStreamIdDoesNotCrash) {
             TSDB_CODE_SUCCESS);
 }
 
+TEST_F(StreamNotifyBlockedWorkerTest, DroppedPushKeepsRowsEligibleForPersistenceAccounting) {
+  constexpr int64_t streamId = 0x1235;
+  ASSERT_EQ(Enqueue(streamId), TSDB_CODE_SUCCESS);
+  ASSERT_TRUE(WaitForBlockedWorker());
+  const int64_t capacity = gStreamMgmt.notifyWorkerPool.paramPool.capacity;
+  for (int64_t index = 1; index < capacity; ++index) {
+    ASSERT_EQ(Enqueue(streamId), TSDB_CODE_SUCCESS);
+  }
+
+  NestedPersistSink sink;
+  SStreamNotifyPersistOpenParam openParam = {};
+  tstrncpy(openParam.streamName, "d.s", sizeof(openParam.streamName));
+  tstrncpy(openParam.target.notifyDbFName, "1.notify", sizeof(openParam.target.notifyDbFName));
+  tstrncpy(openParam.target.ctbName, "stream_notifications_result", sizeof(openParam.target.ctbName));
+  openParam.submitFp = NestedPersistSink::send;
+  openParam.submitParam = &sink;
+  std::unique_ptr<SArray, ArrayDeleter> urls(taosArrayInit(1, sizeof(char*)));
+  ASSERT_NE(urls, nullptr);
+  const char* url = "ws://unused/block-worker";
+  ASSERT_NE(taosArrayPush(urls.get(), &url), nullptr);
+
+  SStreamRunnerTask runner = {};
+  runner.task.type = STREAM_RUNNER_TASK;
+  runner.task.streamId = streamId;
+  runner.notification.calcNotifyOnly = true;
+  ASSERT_EQ(streamNotifyPersistOpen(&openParam, &runner.task.persistNotify), TSDB_CODE_SUCCESS);
+  SSTriggerCalcParam param = {};
+  param.notifyType = STRIGGER_EVENT_WINDOW_CLOSE;
+  param.notifyResultRows = 3;
+  SStreamNotifyPersistRound* round = nullptr;
+  bool accepted = false;
+  EXPECT_EQ(streamSendNotifyContentInRound(&runner.task, &round, "1.d.s", "", "", STREAM_TRIGGER_SESSION, 42,
+                                            TSDB_TIME_PRECISION_MILLI, urls.get(), 0, &param, 1, nullptr, &accepted),
+            TSDB_CODE_SUCCESS);
+  EXPECT_FALSE(accepted);
+  EXPECT_EQ(streamFinishNotifyRound(&runner.task, &round), 3u);
+  EXPECT_EQ(sink.rows.size(), 1u);
+  EXPECT_EQ(streamNotifyPersistClose(&runner.task.persistNotify, false), TSDB_CODE_SUCCESS);
+  streamNotifyQueueUnregister(streamId);
+  DestroyPool();
+}
+
 TEST_F(StreamNotifyBlockedWorkerTest, BorrowedHashNodeDoesNotAccessUnregisteredQueueDuringShutdown) {
   constexpr int64_t streamId = 0x1234;
   ASSERT_EQ(Enqueue(streamId), TSDB_CODE_SUCCESS);
@@ -1584,6 +1795,125 @@ TEST_F(StreamNotifyBlockedWorkerTest, ReplacingOldestItemTransfersItsTriggerName
   DestroyPool();
 }
 
+TEST_F(StreamNotifyDestroyLockTest,
+       QueueDestroyAndCapacityGrowthSerializeOnPoolLock) {
+  constexpr int64_t blockedStreamId = 0x4000;
+  constexpr int64_t unregisterStreamId = 0x4001;
+  SStreamNotifyWorkerPool* pPool = &gStreamMgmt.notifyWorkerPool;
+
+  const int64_t poolCapacity = pPool->paramPool.capacity;
+  ASSERT_EQ(poolCapacity, 256);
+  ASSERT_GT(pPool->paramPool.dataCapacity, poolCapacity);
+  void* originalData = pPool->paramPool.pData;
+
+  ASSERT_EQ(Enqueue(blockedStreamId), TSDB_CODE_SUCCESS);
+  ASSERT_TRUE(WaitForBlockedWorker());
+  // Keep the blocked stream as the retained queue with 255 pending items, then
+  // occupy the final slot with a queue that will be unregistered.
+  for (int64_t i = 1; i < poolCapacity - 1; ++i) {
+    ASSERT_EQ(Enqueue(blockedStreamId), TSDB_CODE_SUCCESS);
+  }
+  ASSERT_EQ(Enqueue(unregisterStreamId), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(pPool->paramPool.size, poolCapacity);
+  ASSERT_EQ(pPool->paramPool.freeHeadIdx, TOBJPOOL_INVALID_IDX);
+
+  PoolLockAttemptProbe probe;
+  probe.target = &pPool->poolLock;
+  gPoolLockAttemptProbe.store(&probe);
+  std::atomic<bool>    unregisterDone{false};
+  std::atomic<int32_t> firstAppendCode{-1};
+  std::atomic<int32_t> secondAppendCode{-1};
+
+  taosThreadMutexLock(&pPool->poolLock);
+  {
+    Stub lockStub;
+    lockStub.set(taosThreadMutexLock, RecordPoolLockAttempt);
+    std::thread unregisterThread([&] {
+      {
+        std::lock_guard<std::mutex> lock(probe.mutex);
+        probe.unregisterThread = std::this_thread::get_id();
+      }
+      streamNotifyQueueUnregister(unregisterStreamId);
+      unregisterDone.store(true);
+    });
+    std::thread appendThread([&] {
+      {
+        std::lock_guard<std::mutex> lock(probe.mutex);
+        probe.appendThread = std::this_thread::get_id();
+      }
+      firstAppendCode.store(Enqueue(blockedStreamId));
+      secondAppendCode.store(Enqueue(blockedStreamId));
+    });
+
+    bool bothAttempted = false;
+    {
+      std::unique_lock<std::mutex> lock(probe.mutex);
+      bothAttempted = probe.changed.wait_for(
+          lock, std::chrono::seconds(5),
+          [&] { return probe.unregisterAttempted && probe.appendAttempted; });
+    }
+    if (bothAttempted) {
+      EXPECT_FALSE(unregisterDone.load());
+      EXPECT_EQ(firstAppendCode.load(), -1);
+    }
+    taosThreadMutexUnlock(&pPool->poolLock);
+    unregisterThread.join();
+    appendThread.join();
+    gPoolLockAttemptProbe.store(nullptr);
+    if (!bothAttempted) {
+      ADD_FAILURE() << "threads did not both contend on poolLock";
+    }
+  }
+
+  EXPECT_TRUE(unregisterDone.load());
+  EXPECT_EQ(firstAppendCode.load(), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(secondAppendCode.load(), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(pPool->paramPool.pData, originalData);
+  EXPECT_GT(pPool->paramPool.capacity, poolCapacity);
+  EXPECT_EQ(pPool->paramPool.size, poolCapacity + 1);
+  EXPECT_EQ(taosHashGetSize(pPool->queueMap), 1);
+  EXPECT_EQ(taosHashGet(pPool->queueMap, &unregisterStreamId,
+                        sizeof(unregisterStreamId)),
+            nullptr);
+  auto** retained = static_cast<SStreamNotifyQueue**>(
+      taosHashGet(pPool->queueMap, &blockedStreamId, sizeof(blockedStreamId)));
+  ASSERT_NE(retained, nullptr);
+  EXPECT_EQ((*retained)->paramList.neles, poolCapacity + 1);
+
+  streamNotifyQueueUnregister(blockedStreamId);
+}
+
+TEST_F(StreamNotifyDestroyLockTest, ParamPoolGrowthLinksBoundedSlotBatch) {
+  constexpr int64_t blockedStreamId = 0x5000;
+  constexpr int64_t totalEnqueues = 513;
+  constexpr int64_t growStep = 256;
+  SStreamNotifyWorkerPool* pPool = &gStreamMgmt.notifyWorkerPool;
+  const int64_t initialCapacity = pPool->paramPool.capacity;
+  void* originalData = pPool->paramPool.pData;
+  ASSERT_EQ(initialCapacity, 256);
+
+  ASSERT_EQ(Enqueue(blockedStreamId), TSDB_CODE_SUCCESS);
+  ASSERT_TRUE(WaitForBlockedWorker());
+  ASSERT_EQ(pPool->paramPool.size, 1);
+  for (int64_t i = 1; i < totalEnqueues; ++i) {
+    const int64_t beforeSize = pPool->paramPool.size;
+    const int64_t beforeCapacity = pPool->paramPool.capacity;
+    ASSERT_EQ(Enqueue(blockedStreamId), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(pPool->paramPool.size, beforeSize + 1) << "enqueue " << i + 1;
+    EXPECT_LE(pPool->paramPool.capacity - beforeCapacity, growStep);
+    if (i == growStep) {
+      EXPECT_EQ(pPool->paramPool.capacity, initialCapacity + growStep);
+    } else if (i == 2 * growStep) {
+      EXPECT_EQ(pPool->paramPool.capacity, initialCapacity + 2 * growStep);
+    }
+  }
+
+  EXPECT_EQ(pPool->paramPool.pData, originalData);
+  EXPECT_EQ(pPool->paramPool.capacity, initialCapacity + 2 * growStep);
+  ASSERT_EQ(pPool->paramPool.size, totalEnqueues);
+  streamNotifyQueueUnregister(blockedStreamId);
+}
+
 TEST(StreamNotifyNameTest, CopiesCountedNameAndClearsIneligibleOrMissingNames) {
   std::unique_ptr<SArray, ArrayDeleter> values(taosArrayInit(1, sizeof(SStreamGroupValue)));
   ASSERT_NE(values, nullptr);
@@ -1611,6 +1941,13 @@ TEST(StreamNotifyNameTest, CopiesCountedNameAndClearsIneligibleOrMissingNames) {
   stored->isNull = true;
   EXPECT_EQ(streamGetNotifyTriggerTableName(true, values.get(), name, sizeof(name)), TSDB_CODE_SUCCESS);
   EXPECT_STREQ(name, "");
+}
+
+TEST(StreamNotifyNameTest, DisplayNameRemovesOnlyTheAccountPrefix) {
+  EXPECT_STREQ(streamNotifyNameWithoutAccount("1.db.stream"), "db.stream");
+  EXPECT_STREQ(streamNotifyNameWithoutAccount("db.stream"), "stream");
+  EXPECT_STREQ(streamNotifyNameWithoutAccount("stream"), "stream");
+  EXPECT_EQ(streamNotifyNameWithoutAccount(nullptr), nullptr);
 }
 
 TEST_F(StreamNotifyTest, GroupedNotificationsKeepGidTbnameWindowAndLineage) {
@@ -1660,7 +1997,8 @@ TEST_F(StreamNotifyTest, GroupedNotificationsKeepGidTbnameWindowAndLineage) {
     gTcurlSendState = {};
 
     ASSERT_EQ(streamSendNestedResultNotifyContent(&task, "1.grouped_notify", tableName.c_str(), triggerNames[i],
-                                                  STREAM_TRIGGER_COUNT, gids[i], urls.get(), 0, &param, triggerIds, 1),
+                                                  STREAM_TRIGGER_COUNT, gids[i], urls.get(), 0, &param, triggerIds, 1,
+                                                  nullptr, nullptr),
               TSDB_CODE_SUCCESS);
 
     std::unique_ptr<cJSON, JsonDeleter> root(
@@ -1695,6 +2033,274 @@ TEST_F(StreamNotifyTest, GroupedNotificationsKeepGidTbnameWindowAndLineage) {
 
     taosArrayDestroy(lineage.pScopes);
   }
+}
+
+TEST_F(StreamNotifyTest, NestedDualNotificationFlushesBeforePushAndCountsDeliveryOnce) {
+  struct SubmitState {
+    int32_t attempts = 0;
+    int32_t attemptsBeforePush = 0;
+  };
+  for (bool pushSucceeds : {true, false}) {
+    SCOPED_TRACE(pushSucceeds);
+    SubmitState state;
+    gTcurlSendState = {};
+    Stub stub;
+    stub.set(tcurlConnect, pushSucceeds ? MockTcurlConnect : +[](CURL** pConn, const char* url) {
+      MockTcurlConnect(pConn, url);
+      return TSDB_CODE_FAILED;
+    });
+    stub.set(tcurlSend, MockTcurlSend);
+
+    SStreamNotifyPersistOpenParam openParam = {};
+    tstrncpy(openParam.streamName, "d.s", sizeof(openParam.streamName));
+    tstrncpy(openParam.target.notifyDbFName, "1.notify", sizeof(openParam.target.notifyDbFName));
+    tstrncpy(openParam.target.ctbName, "stream_notifications_result", sizeof(openParam.target.ctbName));
+    openParam.budgetBytes = 1200;
+    openParam.submitParam = &state;
+    openParam.submitFp = +[](void* param, const SStreamNotifyUnit*, int8_t* pResult) -> int32_t {
+      auto* state = static_cast<SubmitState*>(param);
+      if (gTcurlSendState.connectCalls == 0) ++state->attemptsBeforePush;
+      *pResult = STREAM_NOTIFY_SUBMIT_OK;
+      return ++state->attempts == 1 ? TSDB_CODE_FAILED : TSDB_CODE_SUCCESS;
+    };
+
+    const char* url = "ws://unused/nested-dual";
+    std::unique_ptr<SArray, ArrayDeleter> urls(taosArrayInit(1, sizeof(char*)));
+    ASSERT_NE(urls, nullptr);
+    ASSERT_NE(taosArrayPush(urls.get(), &url), nullptr);
+    SStreamRunnerTask runner = {};
+    runner.task.type = STREAM_RUNNER_TASK;
+    runner.notification.calcNotifyOnly = true;
+    const int64_t now = taosGetMonoTimestampNs() / 1000;
+    ASSERT_EQ(stTaskStatsCreate(STREAM_RUNNER_TASK, STREAM_METRIC_DELIVERED_OUTPUT, now, 1000, &runner.pStats),
+              TSDB_CODE_SUCCESS);
+    openParam.confirmRowsFp = streamRecordNotifyRunnerOutput;
+    openParam.confirmRowsParam = &runner;
+    ASSERT_EQ(streamNotifyPersistOpen(&openParam, &runner.task.persistNotify), TSDB_CODE_SUCCESS);
+
+    const std::string content = "{\"payload\":\"" + std::string(800, 'x') + "\"}";
+    SSTriggerCalcParam params[3] = {};
+    for (auto& param : params) {
+      param.notifyType = STRIGGER_EVENT_IDLE;
+      param.resultNotifyContent = const_cast<char*>(content.c_str());
+      param.notifyResultRows = 3;
+    }
+    const char* triggerIds[3] = {};
+    SStreamNotifyPersistRound* round = nullptr;
+    bool accepted = false;
+    EXPECT_EQ(streamSendNestedResultNotifyInRound(&runner.task, &round, "1.d.s", "t", "", STREAM_TRIGGER_COUNT, 1,
+                                                  urls.get(), 0, params, triggerIds, 3, nullptr, &accepted),
+              TSDB_CODE_SUCCESS);
+    EXPECT_EQ(accepted, pushSucceeds);
+    EXPECT_EQ(state.attemptsBeforePush, 2);
+    EXPECT_EQ(streamFinishNotifyRound(&runner.task, &round), pushSucceeds ? 0u : 6u);
+    EXPECT_EQ(state.attempts, 3);
+
+    SStreamTaskPeriodSnapshot snapshot = {};
+    bool rotated = false;
+    EXPECT_EQ(stTaskStatsRotatePeriod(runner.pStats, now + STREAM_STATS_PERIOD_US + 1, &snapshot, &rotated),
+              TSDB_CODE_SUCCESS);
+    EXPECT_TRUE(rotated);
+    EXPECT_EQ(snapshot.period.runner.outputRows, pushSucceeds ? 9u : 6u);
+    EXPECT_EQ(streamNotifyPersistClose(&runner.task.persistNotify, false), TSDB_CODE_SUCCESS);
+    stTaskStatsDestroy(&runner.pStats);
+  }
+}
+
+TEST_F(StreamNotifyTest, NestedResultPersistsWithoutWebSocketDestination) {
+  NestedPersistSink sink;
+  SStreamNotifyPersistOpenParam openParam = {};
+  tstrncpy(openParam.target.notifyDbFName, "1.notify", sizeof(openParam.target.notifyDbFName));
+  openParam.target.notifyDbUid = 700;
+  openParam.target.ctbUid = 0x1234;
+  tstrncpy(openParam.target.ctbName, "stream_notifications_1234", sizeof(openParam.target.ctbName));
+  openParam.target.schemaVer = 1;
+  openParam.target.vgId = 3;
+  openParam.streamId = 0x1234;
+  openParam.taskId = 0x5678;
+  tstrncpy(openParam.streamName, "1.db.stream", sizeof(openParam.streamName));
+  openParam.submitFp = NestedPersistSink::send;
+  openParam.submitParam = &sink;
+
+  SStreamNotifyPersistContext* pContext = nullptr;
+  ASSERT_EQ(streamNotifyPersistOpen(&openParam, &pContext), TSDB_CODE_SUCCESS);
+  ASSERT_NE(pContext, nullptr);
+
+  SStreamTask task = {};
+  task.type = STREAM_TRIGGER_TASK;
+  task.streamId = openParam.streamId;
+  task.taskId = openParam.taskId;
+  task.persistNotify = pContext;
+
+  SWindowLineage lineage = {};
+  lineage.pScopes = taosArrayInit(1, sizeof(SScopeInstanceId));
+  ASSERT_NE(lineage.pScopes, nullptr);
+  SScopeInstanceId scope = {};
+  scope.layerIndex = 0;
+  scope.triggerType = WINDOW_TYPE_INTERVAL;
+  scope.openingTs = 1000;
+  scope.nativeDiscriminator = 700;
+  ASSERT_NE(taosArrayPush(lineage.pScopes, &scope), nullptr);
+
+  char triggerId[STREAM_NESTED_TRIGGER_ID_LEN] = {0};
+  ASSERT_EQ(stBuildNestedTriggerId(202, &lineage, 2000, 11, triggerId), TSDB_CODE_SUCCESS);
+  taosArrayDestroy(lineage.pScopes);
+
+  SSTriggerCalcParam params[3] = {};
+  for (int32_t i = 0; i < 3; ++i) {
+    params[i].wstart = 2000 + i * 100;
+    params[i].wend = params[i].wstart + 99;
+    params[i].notifyType = STRIGGER_EVENT_WINDOW_CLOSE;
+  }
+  params[1].resultNotifyContent = const_cast<char*>("{malformed");
+  const char* triggerIds[] = {triggerId, triggerId, triggerId};
+
+  Stub builder;
+  builder.set(taosStringBuilderEnsureCapacity, +[](SStringBuilder* sb, size_t size) {
+    if (size == 1024) {
+      ADD_FAILURE() << "A result without a push destination tried to allocate a WebSocket payload";
+      longjmp(sb->jb, 1);
+    }
+    ASSERT_LE(sb->pos + size, sb->size);
+  });
+
+  bool attempted = false;
+  bool accepted = false;
+  ASSERT_EQ(streamSendNestedResultNotifyContent(&task, "1.db.stream", "result_table", "", STREAM_TRIGGER_COUNT, 202,
+                                                nullptr, 0, params, triggerIds, 3, &attempted, &accepted),
+            TSDB_CODE_SUCCESS);
+  EXPECT_TRUE(attempted);
+  EXPECT_FALSE(accepted);
+  ASSERT_EQ(sink.rows.size(), 1u);
+  EXPECT_NE(sink.rows[0].find("\"windowStart\":2000"), std::string::npos);
+  EXPECT_EQ(sink.rows[0].find("\"windowStart\":2100"), std::string::npos);
+  EXPECT_NE(sink.rows[0].find("\"windowStart\":2200"), std::string::npos);
+  EXPECT_NE(sink.rows[0].find("\"groupId\":\"202\""), std::string::npos);
+
+  ASSERT_EQ(streamNotifyPersistClose(&pContext, false), TSDB_CODE_SUCCESS);
+  task.persistNotify = nullptr;
+}
+
+TEST_F(StreamNotifyTest, PersistStatsCountEventSerializationFailures) {
+  NestedPersistSink sink;
+  SStreamNotifyPersistOpenParam openParam = {};
+  tstrncpy(openParam.target.notifyDbFName, "1.notify", sizeof(openParam.target.notifyDbFName));
+  openParam.target.notifyDbUid = 700;
+  openParam.target.ctbUid = 0x1234;
+  tstrncpy(openParam.target.ctbName, "stream_notifications_1234", sizeof(openParam.target.ctbName));
+  openParam.target.schemaVer = 1;
+  openParam.target.vgId = 3;
+  openParam.streamId = 0x1234;
+  openParam.taskId = 0x5678;
+  tstrncpy(openParam.streamName, "1.db.stream", sizeof(openParam.streamName));
+  openParam.submitFp = NestedPersistSink::send;
+  openParam.submitParam = &sink;
+
+  SStreamNotifyPersistContext *pContext = nullptr;
+  ASSERT_EQ(streamNotifyPersistOpen(&openParam, &pContext), TSDB_CODE_SUCCESS);
+
+  SStreamTask task = {};
+  task.persistNotify = pContext;
+  SSTriggerCalcParam param = {};
+  param.notifyType = STRIGGER_EVENT_WINDOW_CLOSE;
+  SStreamNotifyPersistStats stats = {};
+
+  Stub failBuild;
+  failBuild.set(streamBuildNotifyEventJson,
+                +[](int32_t, int64_t, const SSTriggerCalcParam *, const char *, const char *, int8_t, int32_t, char **ppJson,
+                    int32_t *pBytes) -> int32_t {
+                  *ppJson = nullptr;
+                  *pBytes = 0;
+                  return TSDB_CODE_STREAM_INVALID_NOTIFY;
+                });
+  EXPECT_EQ(TSDB_CODE_STREAM_INVALID_NOTIFY,
+            streamNotifyPersistCollectRound(&task, "result_table", "", STREAM_TRIGGER_COUNT, 202,
+                                            TSDB_TIME_PRECISION_MILLI, &param, 1, &stats));
+  EXPECT_EQ(0, stats.numOfEvents);
+  EXPECT_EQ(1, stats.numOfRejected);
+
+  ASSERT_EQ(streamNotifyPersistClose(&pContext, false), TSDB_CODE_SUCCESS);
+}
+
+TEST_F(StreamNotifyTest, PersistCombinesGroupsUntilRoundEnds) {
+  NestedPersistSink sink;
+  SStreamNotifyPersistOpenParam openParam = {};
+  openParam.submitFp = NestedPersistSink::send;
+  openParam.submitParam = &sink;
+  tstrncpy(openParam.streamName, "1.db.stream", sizeof(openParam.streamName));
+  openParam.target.ctbUid = 0x1234;
+  openParam.target.schemaVer = 1;
+  openParam.target.vgId = 3;
+  tstrncpy(openParam.target.notifyDbFName, "1.notify", sizeof(openParam.target.notifyDbFName));
+  tstrncpy(openParam.target.ctbName, "stream_notifications_1234", sizeof(openParam.target.ctbName));
+
+  SStreamTask task = {};
+  ASSERT_EQ(streamNotifyPersistOpen(&openParam, &task.persistNotify), TSDB_CODE_SUCCESS);
+  SSTriggerCalcParam param = {};
+  param.notifyType = STRIGGER_EVENT_WINDOW_CLOSE;
+  SStreamNotifyPersistRound* pRound = nullptr;
+  for (int64_t groupId : {101, 202}) {
+    ASSERT_EQ(streamSendNotifyContentInRound(&task, &pRound, openParam.streamName, "result_table", "",
+                                             STREAM_TRIGGER_COUNT, groupId, TSDB_TIME_PRECISION_MILLI, nullptr, 0,
+                                             &param, 1, nullptr, nullptr),
+              TSDB_CODE_SUCCESS);
+  }
+  EXPECT_TRUE(sink.rows.empty());
+  streamFinishNotifyRound(&task, &pRound);
+  ASSERT_EQ(sink.rows.size(), 1u);
+  EXPECT_NE(sink.rows[0].find("\"groupId\":\"101\""), std::string::npos);
+  EXPECT_NE(sink.rows[0].find("\"groupId\":\"202\""), std::string::npos);
+  ASSERT_EQ(streamNotifyPersistClose(&task.persistNotify, false), TSDB_CODE_SUCCESS);
+}
+
+TEST_F(StreamNotifyTest, DualNotificationCountsPersistedRowsWhenPushCannotEnqueue) {
+  ASSERT_FALSE(gStreamMgmt.notifyWorkerPool.inited);
+  NestedPersistSink sink;
+  SStreamNotifyPersistOpenParam openParam = {};
+  tstrncpy(openParam.streamName, "d.s", sizeof(openParam.streamName));
+  tstrncpy(openParam.target.notifyDbFName, "1.notify", sizeof(openParam.target.notifyDbFName));
+  tstrncpy(openParam.target.ctbName, "stream_notifications_result", sizeof(openParam.target.ctbName));
+  openParam.submitFp = NestedPersistSink::send;
+  openParam.submitParam = &sink;
+  std::unique_ptr<SArray, ArrayDeleter> urls(taosArrayInit(1, sizeof(char*)));
+  ASSERT_NE(urls, nullptr);
+  const char* url = "ws://localhost";
+  ASSERT_NE(taosArrayPush(urls.get(), &url), nullptr);
+
+  SStreamRunnerTask runner = {};
+  runner.task.type = STREAM_RUNNER_TASK;
+  runner.notification.calcNotifyOnly = true;
+  ASSERT_EQ(streamNotifyPersistOpen(&openParam, &runner.task.persistNotify), TSDB_CODE_SUCCESS);
+  SSTriggerCalcParam param = {};
+  param.notifyType = STRIGGER_EVENT_WINDOW_CLOSE;
+  param.notifyResultRows = 3;
+  SStreamNotifyPersistRound* round = nullptr;
+  bool accepted = false;
+  EXPECT_EQ(streamSendNotifyContentInRound(&runner.task, &round, "1.d.s", "", "", STREAM_TRIGGER_COUNT, 1,
+                                            TSDB_TIME_PRECISION_MILLI, urls.get(), 0, &param, 1, nullptr, &accepted),
+            TSDB_CODE_MND_STREAM_INTERNAL_ERROR);
+  EXPECT_FALSE(accepted);
+  EXPECT_EQ(streamFinishNotifyRound(&runner.task, &round), 3u);
+  EXPECT_EQ(sink.rows.size(), 1u);
+  EXPECT_EQ(streamNotifyPersistClose(&runner.task.persistNotify, false), TSDB_CODE_SUCCESS);
+}
+
+TEST_F(StreamNotifyTest, PersistEncoderChecksCombinedEventSize) {
+  SSTriggerCalcParam param = {};
+  param.notifyType = STRIGGER_EVENT_WINDOW_CLOSE;
+  char* pJson = nullptr;
+  int32_t bytes = 0;
+  ASSERT_EQ(streamBuildNotifyEventJson(STREAM_TRIGGER_COUNT, 42, &param, "result_table", "",
+                                      TSDB_TIME_PRECISION_MILLI, STREAM_NOTIFY_PERSIST_ROW_MAX_BYTES, &pJson, &bytes),
+            TSDB_CODE_SUCCESS);
+  taosMemoryFree(pJson);
+  std::string result = "{\"result\":\"" + std::string(100000, 'x') + "\"}";
+  param.resultNotifyContent = const_cast<char*>(result.c_str());
+  EXPECT_EQ(streamBuildNotifyEventJson(STREAM_TRIGGER_COUNT, 42, &param, "result_table", "",
+                                      TSDB_TIME_PRECISION_MILLI, bytes + 5, &pJson, &bytes),
+            TSDB_CODE_STREAM_INVALID_NOTIFY);
+  EXPECT_EQ(pJson, nullptr);
+  EXPECT_EQ(bytes, 0);
 }
 
 }  // namespace

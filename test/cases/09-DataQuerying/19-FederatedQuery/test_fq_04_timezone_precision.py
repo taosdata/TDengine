@@ -73,6 +73,80 @@ from federated_time_types import (
     mixed_types as _ttp_mixed_types,
 )
 
+
+def _enable_per_column_timestamp_precision():
+    """Let the published taospy decode mixed-precision TIMESTAMP result columns.
+
+    Published taospy 2.8.10 uses the query-level precision for every timestamp
+    column, while the engine returns each column at its own precision. When the
+    installed connector has the extended field API, use it in the block decoder.
+    """
+    try:
+        import ctypes as _ctypes
+        import taos.cinterface as _ci
+        import taos.cursor as _cursor_mod
+    except Exception:
+        return
+    if hasattr(_ci, "taos_get_field_precision") or not hasattr(_ci, "taos_fetch_fields_e"):
+        return
+
+    def _fetch_fields(result):
+        return _ci.taos_fetch_fields_e(result)
+
+    def _fetch_block(result, fields=None, field_count=None, decode_binary=True):
+        if fields is None:
+            fields = _ci.taos_fetch_fields_e(result)
+        if field_count is None:
+            field_count = _ci.taos_field_count(result)
+        pblock = _ctypes.c_void_p(0)
+        num_of_rows = _ci._libtaos.taos_fetch_block(result, _ctypes.byref(pblock))
+        if num_of_rows == 0:
+            return None, 0
+        result_precision = _ci.taos_result_precision(result)
+        blocks = [None] * field_count
+        for i in range(len(fields)):
+            field = fields[i]
+            field_type = field["type"]
+            if field_type not in _ci.CONVERT_FUNC_BLOCK_v3 and field_type not in _ci.CONVERT_FUNC_BLOCK:
+                raise _ci.DatabaseError("Invalid data type returned from database")
+            data = _ctypes.cast(pblock, _ctypes.POINTER(_ctypes.c_void_p))[i]
+            precision = result_precision
+            if field_type == _ci.FieldType.C_TIMESTAMP:
+                field_precision = getattr(field, "precision", None)
+                if field_precision in (0, 1, 2):
+                    precision = field_precision
+            is_null = []
+            if field_type in (
+                _ci.FieldType.C_VARCHAR,
+                _ci.FieldType.C_NCHAR,
+                _ci.FieldType.C_JSON,
+                _ci.FieldType.C_VARBINARY,
+                _ci.FieldType.C_GEOMETRY,
+                _ci.FieldType.C_BLOB,
+            ):
+                offsets = _ci.taos_get_column_data_offset(result, i, num_of_rows)
+                f = _ci.convert_block_func_v3(field_type, decode_binary=decode_binary)
+                blocks[i] = f(data, is_null, num_of_rows, offsets, precision)
+            else:
+                if getattr(_ci, "_can_get_is_null_by_column", False):
+                    is_null = _ci.taos_is_null_by_column(result, num_of_rows, i)
+                else:
+                    is_null = [_ci.taos_is_null(result, j, i) for j in range(num_of_rows)]
+                f = _ci.convert_block_func(field_type, decode_binary=decode_binary)
+                blocks[i] = f(data, is_null, num_of_rows, [], precision)
+        return blocks, abs(num_of_rows)
+
+    _ci.taos_fetch_fields = _fetch_fields
+    _ci.taos_fetch_block = _fetch_block
+    _ci.taos_fetch_block_v3 = _fetch_block
+    if hasattr(_cursor_mod, "taos_fetch_fields"):
+        _cursor_mod.taos_fetch_fields = _fetch_fields
+    if hasattr(_cursor_mod, "taos_fetch_block"):
+        _cursor_mod.taos_fetch_block = _fetch_block
+
+
+_enable_per_column_timestamp_precision()
+
 # ── Error codes for negative cases ──
 TSDB_CODE_PAR_WRONG_VALUE_TYPE = _code('TSDB_CODE_PAR_WRONG_VALUE_TYPE')
 TSDB_CODE_INVALID_TIMESTAMP = _code('TSDB_CODE_INVALID_TIMESTAMP')
@@ -140,13 +214,15 @@ def _timestamp_rows(epochs):
 _E_INS_MS = _timestamp_rows([row[0] for row in _ROWS])
 _E_INS_US = _timestamp_rows([row[1] for row in _ROWS])
 _E_INS_NS = _timestamp_rows([row[2] for row in _ROWS])
-_E_INS_MYSQL_MS_CST = _timestamp_rows([row[0] - 8 * 60 * 60 * 1_000 for row in _ROWS])
-_E_INS_MYSQL_NS_CST = _timestamp_rows([(row[0] - 8 * 60 * 60 * 1_000) * 1_000_000 for row in _ROWS])
-_E_INS_MYSQL_NS_UTC = _timestamp_rows([row[0] * 1_000_000 for row in _ROWS])
-_E_INS_PG_MS_CST = _timestamp_rows([(row[1] - 8 * 60 * 60 * 1_000_000) // 1_000 for row in _ROWS])
-_E_INS_US_FROM_MS = _timestamp_rows([row[0] * 1_000 for row in _ROWS])
-_E_INS_NS_FROM_MS = _timestamp_rows([row[0] * 1_000_000 for row in _ROWS])
-_E_INS_NS_FROM_US = _timestamp_rows([row[1] * 1_000 for row in _ROWS])
+# The external connectors expose both DATETIME(3) and TIMESTAMP(6) in us.
+_INS_DATETIME = {
+    "utc": _timestamp_rows([r[0] * 1000 for r in _ROWS]),
+    "cst": _timestamp_rows([(r[0] - 8 * 3600 * 1000) * 1000 for r in _ROWS]),
+}
+_INS_TIMESTAMP = {
+    "utc": _E_INS_US,
+    "cst": _timestamp_rows([r[1] - 8 * 3600 * 1_000_000 for r in _ROWS]),
+}
 _E_LOCAL_UNION_MS_US = sorted(
     [[row[0] * 1_000, row[3]] for row in _ROWS] +
     [[row[1], row[3]] for row in _ROWS]
@@ -458,7 +534,10 @@ for _prec, _db in [("ms", _LOCAL_DB_MS), ("us", _LOCAL_DB_US), ("ns", _LOCAL_DB_
 
 # Insert target tables for ins group
 for _prec, _db in [("ms", _LOCAL_DB_MS), ("us", _LOCAL_DB_US), ("ns", _LOCAL_DB_NS)]:
-    _LOCAL_SETUP.append(f"CREATE TABLE {_db}.ins_target (ts TIMESTAMP, val INT)")
+    _LOCAL_SETUP.append(
+        f"CREATE TABLE {_db}.ins_target "
+        "(ts TIMESTAMP, source_ts TIMESTAMP, val INT)"
+    )
 
 
 # =====================================================================
@@ -1346,12 +1425,16 @@ _TPC_PARITY_CASES = [
      {"ordered": False}),
     ("tpc-13", "SELECT CAST(_wstart AS BIGINT), COUNT(*) FROM {tbl} INTERVAL(1m) ORDER BY _wstart"),
     ("tpc-14", "SELECT _wstart, _wend, COUNT(*) FROM {tbl} EXTERNAL_WINDOW ((SELECT _wstart, _wend FROM {tbl} INTERVAL(1m)) w) ORDER BY _wstart"),
-    ("tpc-15", "SELECT _wstart, val, COUNT(*) FROM {tbl} PARTITION BY val SESSION(ts, 30s)"),
-    ("tpc-16", "SELECT _wstart, val, COUNT(*) FROM {tbl} PARTITION BY val EVENT_WINDOW START WITH val > 1 END WITH val >= 3"),
+    ("tpc-15", "SELECT _wstart, val, COUNT(*) FROM {tbl} PARTITION BY val SESSION(ts, 30s)",
+     {"ordered": False}),
+    ("tpc-16", "SELECT _wstart, val, COUNT(*) FROM {tbl} PARTITION BY val EVENT_WINDOW START WITH val > 1 END WITH val >= 3",
+     {"ordered": False}),
     ("tpc-17", "SELECT _wstart, COUNT(*), FIRST(val) FROM {tbl} WHERE ts >= '2024-01-01 00:00:00' AND ts < '2024-01-01 00:05:00' INTERVAL(1m) FILL(PREV) ORDER BY _wstart"),
     ("tpc-18", "SELECT _wstart, AVG(val) FROM {tbl} WHERE ts >= '2024-01-01 00:00:00' AND ts < '2024-01-01 00:05:00' INTERVAL(1m) FILL(LINEAR) ORDER BY _wstart"),
-    ("tpc-19", "SELECT _wstart, val, COUNT(*) FROM {tbl} PARTITION BY val COUNT_WINDOW(2)"),
-    ("tpc-20", "SELECT _wstart, val, COUNT(*) FROM {tbl} PARTITION BY val STATE_WINDOW(val)"),
+    ("tpc-19", "SELECT _wstart, val, COUNT(*) FROM {tbl} PARTITION BY val COUNT_WINDOW(2)",
+     {"ordered": False}),
+    ("tpc-20", "SELECT _wstart, val, COUNT(*) FROM {tbl} PARTITION BY val STATE_WINDOW(val)",
+     {"ordered": False}),
 ]
 
 # ── TMULTI-TZ group (TZ-sensitive multi-timestamp cases; tested in test_timezone) ──
@@ -1434,47 +1517,21 @@ _TMULTI_CASES = [
 ]
 
 # ── INS group (INSERT SELECT cross-precision) ──
+_INS_LOCAL_MS_US = ("ins-05", "{L_ms}.t", "ts", "ms", "us", _E_INS_MS)
 _INS_CASES = [
-    # (case_id, insert_sql, verify_sql, description, expected rows by client timezone)
-    ("ins-01", "INSERT INTO {L_ms}.ins_target SELECT ts, val FROM {M}.pk_dt",
-     "SELECT CAST(ts AS BIGINT), val FROM {L_ms}.ins_target ORDER BY ts",
-     "MySQL(µs) → Local(ms) truncate", {"cst": _E_INS_MYSQL_MS_CST, "utc": _E_INS_MS}),
-    ("ins-02", "INSERT INTO {L_ns}.ins_target SELECT ts, val FROM {M}.pk_dt",
-     "SELECT CAST(ts AS BIGINT), val FROM {L_ns}.ins_target ORDER BY ts",
-     "MySQL(µs) → Local(ns) expand", {"cst": _E_INS_MYSQL_NS_CST, "utc": _E_INS_MYSQL_NS_UTC}),
-    ("ins-03", "INSERT INTO {L_ms}.ins_target SELECT time, val FROM {I}.sensor",
-     "SELECT CAST(ts AS BIGINT), val FROM {L_ms}.ins_target ORDER BY ts",
-     "InfluxDB(ns) → Local(ms) truncate", {"cst": _E_INS_MS, "utc": _E_INS_MS}),
-    ("ins-04", "INSERT INTO {L_us}.ins_target SELECT time, val FROM {I}.sensor",
-     "SELECT CAST(ts AS BIGINT), val FROM {L_us}.ins_target ORDER BY ts",
-     "InfluxDB(ns) → Local(µs) truncate", {"cst": _E_INS_US, "utc": _E_INS_US}),
-    ("ins-05", "INSERT INTO {L_us}.ins_target SELECT ts, val FROM {L_ms}.t",
-     "SELECT CAST(ts AS BIGINT), val FROM {L_us}.ins_target ORDER BY ts",
-     "Local(ms) → Local(µs) expand", {"cst": _E_INS_US_FROM_MS, "utc": _E_INS_US_FROM_MS}),
-    ("ins-06", "INSERT INTO {L_ns}.ins_target SELECT ts, val FROM {L_ms}.t",
-     "SELECT CAST(ts AS BIGINT), val FROM {L_ns}.ins_target ORDER BY ts",
-     "Local(ms) → Local(ns) expand", {"cst": _E_INS_NS_FROM_MS, "utc": _E_INS_NS_FROM_MS}),
-    ("ins-07", "INSERT INTO {L_ms}.ins_target SELECT ts, val FROM {L_ns}.t",
-     "SELECT CAST(ts AS BIGINT), val FROM {L_ms}.ins_target ORDER BY ts",
-     "Local(ns) → Local(ms) truncate", {"cst": _E_INS_MS, "utc": _E_INS_MS}),
-    ("ins-08", "INSERT INTO {L_ns}.ins_target SELECT ts, val FROM {L_us}.t",
-     "SELECT CAST(ts AS BIGINT), val FROM {L_ns}.ins_target ORDER BY ts",
-     "Local(µs) → Local(ns) expand", {"cst": _E_INS_NS_FROM_US, "utc": _E_INS_NS_FROM_US}),
-    ("ins-09", "INSERT INTO {L_ms}.ins_target SELECT ts, val FROM {P}.pk_ts",
-     "SELECT CAST(ts AS BIGINT), val FROM {L_ms}.ins_target ORDER BY ts",
-     "PG(µs) → Local(ms) truncate", {"cst": _E_INS_PG_MS_CST, "utc": _E_INS_MS}),
-    # ── SQL Server counterparts ──
-    # {S}.pk_dt mirrors MySQL pk_dt and {S}.pk_ts mirrors PG pk_ts, so the
-    # expected instants are the same as the ins-01/02/09 expectations.
-    ("ins-s01", "INSERT INTO {L_ms}.ins_target SELECT ts, val FROM {S}.pk_dt",
-     "SELECT CAST(ts AS BIGINT), val FROM {L_ms}.ins_target ORDER BY ts",
-     "SQLServer(µs) → Local(ms) truncate", {"cst": _E_INS_MYSQL_MS_CST, "utc": _E_INS_MS}),
-    ("ins-s02", "INSERT INTO {L_ns}.ins_target SELECT ts, val FROM {S}.pk_dt",
-     "SELECT CAST(ts AS BIGINT), val FROM {L_ns}.ins_target ORDER BY ts",
-     "SQLServer(µs) → Local(ns) expand", {"cst": _E_INS_MYSQL_NS_CST, "utc": _E_INS_MYSQL_NS_UTC}),
-    ("ins-s09", "INSERT INTO {L_ms}.ins_target SELECT ts, val FROM {S}.pk_ts",
-     "SELECT CAST(ts AS BIGINT), val FROM {L_ms}.ins_target ORDER BY ts",
-     "SQLServer(µs) → Local(ms) truncate", {"cst": _E_INS_PG_MS_CST, "utc": _E_INS_MS}),
+    # Case, source, time column, SELECT unit, target unit, raw source epochs.
+    ("ins-01", "{M}.pk_dt", "ts", "us", "ms", _INS_DATETIME),
+    ("ins-02", "{M}.pk_dt", "ts", "us", "ns", _INS_DATETIME),
+    ("ins-03", "{I}.sensor", "time", "ns", "ms", _E_INS_NS),
+    ("ins-04", "{I}.sensor", "time", "ns", "us", _E_INS_NS),
+    _INS_LOCAL_MS_US,
+    ("ins-06", "{L_ms}.t", "ts", "ms", "ns", _E_INS_MS),
+    ("ins-07", "{L_ns}.t", "ts", "ns", "ms", _E_INS_NS),
+    ("ins-08", "{L_us}.t", "ts", "us", "ns", _E_INS_US),
+    ("ins-09", "{P}.pk_ts", "ts", "us", "ms", _INS_TIMESTAMP),
+    ("ins-s01", "{S}.pk_dt", "ts", "us", "ms", _INS_DATETIME),
+    ("ins-s02", "{S}.pk_dt", "ts", "us", "ns", _INS_DATETIME),
+    ("ins-s09", "{S}.pk_ts", "ts", "us", "ms", _INS_TIMESTAMP),
 ]
 
 # ── NEG group (time-parsing negative cases) ──
@@ -2108,14 +2165,48 @@ class TestFq04TimezonePrecision(FederatedQueryVersionedMixin):
         finally:
             tdSql.execute('ALTER LOCAL "federatedQueryEnable" "1"')
 
+    def _verify_insert(self, case, tz_label):
+        case_id, table, axis, src, dst, expected = case
+        if isinstance(expected, dict):
+            expected = expected[tz_label]
+        label = f"{tz_label}-{case_id}"
+        source = self._fmt(table)
+        databases = {"ms": _LOCAL_DB_MS, "us": _LOCAL_DB_US, "ns": _LOCAL_DB_NS}
+        matched = f"{databases[src]}.ins_target"
+        target = f"{databases[dst]}.ins_target"
+
+        tdSql.execute(f"DELETE FROM {matched}")
+        tdSql.execute(
+            f"INSERT INTO {matched} (ts, val) SELECT {axis}, val FROM {source}"
+        )
+        tdSql.query(
+            f"SELECT CAST(ts AS BIGINT), val FROM {matched} ORDER BY ts"
+        )
+        self._check_expect(label, tdSql.queryResult or [], expected)
+
+        tdSql.execute(f"DELETE FROM {target}")
+        tdSql.error(
+            f"INSERT INTO {target} (ts, val) SELECT {axis}, val FROM {source}",
+            expectedErrno=0x0200,
+        )
+        tdSql.query(f"SELECT ts FROM {target}")
+        tdSql.checkRows(0)
+
+        # Each fixture has one row per val. Use the local target-unit key
+        # to avoid pushing timestamp arithmetic down to the remote source.
+        tdSql.execute(
+            f"INSERT INTO {target} SELECT k.ts, s.{axis}, s.val "
+            f"FROM {databases[dst]}.t k JOIN {source} s ON k.val = s.val"
+        )
+        tdSql.query(
+            f"SELECT CAST(source_ts AS BIGINT), val FROM {target} ORDER BY ts"
+        )
+        self._check_expect(f"{label}-side", tdSql.queryResult or [], expected)
+
     def _verify_local_insert_without_fq(self):
-        """Verify local INSERT SELECT scales TIMESTAMP without the FQ client switch."""
         tdSql.execute('ALTER LOCAL "federatedQueryEnable" "0"')
         try:
-            tdSql.execute(f"DELETE FROM {_LOCAL_DB_US}.ins_target")
-            tdSql.execute(self._fmt("INSERT INTO {L_us}.ins_target SELECT ts, val FROM {L_ms}.t"))
-            tdSql.query(self._fmt("SELECT CAST(ts AS BIGINT), val FROM {L_us}.ins_target ORDER BY ts"))
-            self._check_expect("local-fq-off-insert", tdSql.queryResult or [], _E_INS_US_FROM_MS)
+            self._verify_insert(_INS_LOCAL_MS_US, "local-fq-off")
         finally:
             tdSql.execute('ALTER LOCAL "federatedQueryEnable" "1"')
 
@@ -2299,9 +2390,11 @@ class TestFq04TimezonePrecision(FederatedQueryVersionedMixin):
             )
 
     def test_insert_select(self):
-        """INSERT SELECT cross-precision: verify truncation and expansion.
+        """INSERT SELECT checks primary timestamp precision.
 
-        INSERT SELECT cross-precision: verify truncation and expansion.
+        1. Insert matching primary timestamps and reject mismatched units.
+        2. Verify raw side-column epochs in Shanghai and UTC.
+        3. Repeat the local ms-to-us case with federated queries disabled.
 
         Catalog: - Query:FederatedTimezonePrecision
 
@@ -2310,48 +2403,12 @@ class TestFq04TimezonePrecision(FederatedQueryVersionedMixin):
         Labels: common,ci
 
         """
-        failed = []
-
         for tz_label, tz_value in [("cst", "Asia/Shanghai"), ("utc", "UTC")]:
             self._reset_td_session(tz_value)
-            tdLog.info(f"[ins] timezone → {tz_value}")
-            _time.sleep(0.5)
-
-            for case_id, insert_sql, verify_sql, desc, expect_by_tz in _INS_CASES:
-                tagged_id = f"{tz_label}-{case_id}"
-                t0 = _time.monotonic()
-                ins = self._fmt(insert_sql)
-                ver = self._fmt(verify_sql)
-
-                # Determine target table for cleanup
-                target_match = re.match(r'INSERT INTO\s+(\S+)\.ins_target', ins)
-                if target_match:
-                    target_db = target_match.group(1)
-                    tdSql.execute(f"DELETE FROM {target_db}.ins_target")
-
-                try:
-                    tdSql.execute(ins)
-                    tdSql.query(ver)
-                    rows = tdSql.queryResult or []
-                    if len(rows) != len(_ROWS):
-                        raise AssertionError(
-                            f"Expected {len(_ROWS)} rows, got {len(rows)}"
-                        )
-                    self._check_expect(tagged_id, rows, expect_by_tz[tz_label])
-                    elapsed = _time.monotonic() - t0
-                    tdLog.info(f"[{tagged_id:<12s} POS] PASS  {desc}  ({len(rows)} rows)  [{elapsed:.2f}s]")
-                except Exception as e:
-                    elapsed = _time.monotonic() - t0
-                    tdLog.info(f"[{tagged_id:<12s} POS] FAIL  {desc}  [{elapsed:.2f}s]  {e}")
-                    failed.append((tagged_id, insert_sql, str(e)))
-
+            for case in _INS_CASES:
+                tdLog.info(f"[ins] {tz_value} {case[0]}")
+                self._verify_insert(case, tz_label)
         self._verify_local_insert_without_fq()
-
-        if failed:
-            raise AssertionError(
-                f"{len(failed)} ins case(s) failed:\n" +
-                "\n".join(f"  [{cid}] {det}" for cid, _, det in failed)
-            )
 
     def test_negative(self):
         """Negative cases: time-parsing errors return expected error codes.
@@ -2578,6 +2635,24 @@ class TestFq04TimezonePrecision(FederatedQueryVersionedMixin):
             " (TIMESTAMP '2024-01-01 08:00:00.000000', 1)",
             "INSERT INTO PK_DT VALUES "
             " (TIMESTAMP '2024-01-02 08:00:00.000000', 2)",
+            "BEGIN EXECUTE IMMEDIATE 'DROP TABLE PRECISION_US'; EXCEPTION WHEN OTHERS THEN NULL; END;",
+            "BEGIN EXECUTE IMMEDIATE 'DROP TABLE PRECISION_NS'; EXCEPTION WHEN OTHERS THEN NULL; END;",
+            "CREATE TABLE PRECISION_US (ID NUMBER(10,0), TS TIMESTAMP(6), TZ TIMESTAMP(6) WITH TIME ZONE)",
+            "CREATE TABLE PRECISION_NS (ID NUMBER(10,0), TS TIMESTAMP(9), TZ TIMESTAMP(9) WITH TIME ZONE)",
+            "INSERT INTO PRECISION_US VALUES (1, TIMESTAMP '1600-01-01 00:00:00.123456',"
+            " TIMESTAMP '1600-01-01 00:00:00.123456 +00:00')",
+            "INSERT INTO PRECISION_US VALUES (2, TIMESTAMP '2300-01-01 00:00:00.654321',"
+            " TIMESTAMP '2300-01-01 00:00:00.654321 +00:00')",
+            "INSERT INTO PRECISION_US VALUES (3, TIMESTAMP '9999-01-01 00:00:00.999999',"
+            " TIMESTAMP '9999-01-01 00:00:00.999999 +00:00')",
+            "INSERT INTO PRECISION_NS VALUES (1, TIMESTAMP '1677-09-21 00:12:43.145224192',"
+            " TIMESTAMP '1677-09-21 00:12:43.145224192 +00:00')",
+            "INSERT INTO PRECISION_NS VALUES (2, TIMESTAMP '2262-04-11 23:47:16.854775807',"
+            " TIMESTAMP '2262-04-11 23:47:16.854775807 +00:00')",
+            "INSERT INTO PRECISION_NS VALUES (3, TIMESTAMP '1677-09-21 00:12:43.145224191',"
+            " TIMESTAMP '1677-09-21 00:12:43.145224191 +00:00')",
+            "INSERT INTO PRECISION_NS VALUES (4, TIMESTAMP '2262-04-11 23:47:16.854775808',"
+            " TIMESTAMP '2262-04-11 23:47:16.854775808 +00:00')",
             "COMMIT",
         ])
         self._cleanup_src(self._O_SRC)
@@ -2678,11 +2753,35 @@ class TestFq04TimezonePrecision(FederatedQueryVersionedMixin):
                 f"ORDER BY `TS`")
             tdSql.checkRows(1)
             tdSql.checkData(0, 0, 1)
+            self._reset_td_session("UTC")
+            epoch = _dt_mod.datetime(1970, 1, 1)
+            for row_id, wallclock in enumerate(("1600-01-01 00:00:00.123456",
+                                                "2300-01-01 00:00:00.654321",
+                                                "9999-01-01 00:00:00.999999"), 1):
+                delta = _dt_mod.datetime.fromisoformat(wallclock) - epoch
+                expected = (delta.days * 86400 + delta.seconds) * 1000000 + delta.microseconds
+                tdSql.query(f"SELECT CAST(`TS` AS BIGINT), CAST(`TZ` AS BIGINT) "
+                            f"FROM {self._O_SRC}.`PRECISION_US` WHERE `ID`={row_id}")
+                tdSql.checkRows(1)
+                tdSql.checkData(0, 0, expected)
+                tdSql.checkData(0, 1, expected)
+            for row_id, expected in ((1, -(1 << 63)), (2, (1 << 63) - 1)):
+                tdSql.query(f"SELECT CAST(`TS` AS BIGINT), CAST(`TZ` AS BIGINT) "
+                            f"FROM {self._O_SRC}.`PRECISION_NS` WHERE `ID`={row_id}")
+                tdSql.checkRows(1)
+                tdSql.checkData(0, 0, expected)
+                tdSql.checkData(0, 1, expected)
+            for row_id in (3, 4):
+                for column in ("TS", "TZ"):
+                    tdSql.error(f"SELECT CAST(`{column}` AS BIGINT) FROM {self._O_SRC}.`PRECISION_NS` "
+                                f"WHERE `ID`={row_id}", expectedErrno=0x0112)
         finally:
             self._cleanup_src(self._O_SRC)
             try:
                 ExtSrcEnv.oracle_drop_table_cfg(self._oracle_cfg(), "TS_TYPES")
                 ExtSrcEnv.oracle_drop_table_cfg(self._oracle_cfg(), "PK_DT")
+                ExtSrcEnv.oracle_drop_table_cfg(self._oracle_cfg(), "PRECISION_US")
+                ExtSrcEnv.oracle_drop_table_cfg(self._oracle_cfg(), "PRECISION_NS")
             except Exception:
                 pass
             tdSql.execute(f"DROP DATABASE IF EXISTS {self._O_REF_DB}")

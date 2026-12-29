@@ -226,6 +226,158 @@ int metaReaderGetTableEntryByUid(SMetaReader *pReader, tb_uid_t uid) {
   return metaApplyTxnVisibility(pReader, uid);
 }
 
+static int32_t metaScanTableVersions(SMeta *pMeta, int64_t version, SHashObj *pVersions, int32_t remaining) {
+  const int32_t scanBatchSize = 128;
+  STbDbKey resume = {.version = version, .uid = INT64_MAX};
+  bool resumed = false;
+  int32_t code = 0;
+  while (remaining > 0) {
+    TBC *pCur = NULL;
+    metaRLock(pMeta);
+    code = tdbTbcOpen(pMeta->pTbDb, &pCur, NULL);
+    int32_t comparison = 0;
+    if (code == 0) code = tdbTbcMoveTo(pCur, &resume, sizeof(resume), &comparison);
+    for (int32_t step = 0; code == 0 && step < scanBatchSize && remaining > 0; ++step) {
+      const void *pKey = NULL;
+      int32_t keyLen = 0;
+      code = tdbTbcGet(pCur, &pKey, &keyLen, NULL, NULL);
+      if (code == TSDB_CODE_FAILED) code = TSDB_CODE_PAR_TABLE_NOT_EXIST;
+      if (code != 0) break;
+      if (keyLen != sizeof(STbDbKey)) {
+        code = TSDB_CODE_FILE_CORRUPTED;
+        break;
+      }
+      STbDbKey key = {0};
+      memcpy(&key, pKey, sizeof(key));
+      if (key.version <= version &&
+          (!resumed || key.version < resume.version || (key.version == resume.version && key.uid < resume.uid))) {
+        int64_t *pVersion = taosHashGet(pVersions, &key.uid, sizeof(key.uid));
+        if (pVersion != NULL && *pVersion == -1) {
+          *pVersion = key.version;
+          --remaining;
+        }
+      }
+      resume = key;
+      resumed = true;
+      if (remaining > 0) code = tdbTbcMoveToPrev(pCur);
+    }
+    tdbTbcClose(pCur);
+    metaULock(pMeta);
+    if (code != 0) break;
+  }
+  return code;
+}
+
+static int32_t metaGetTableVersionsImpl(SMeta *pMeta, int64_t version, SHashObj *pVersions, bool allowMissing) {
+  if (version < 0 || pVersions == NULL) return TSDB_CODE_INVALID_PARA;
+  const int32_t lookupBatchSize = 128;
+  int32_t remaining = 0;
+  int32_t count = 0;
+  int32_t code = 0;
+  void *pLatest = NULL;
+  int32_t latestLen = 0;
+  if (taosHashGetSize(pVersions) == 0) return TSDB_CODE_SUCCESS;
+  metaRLock(pMeta);
+  int64_t *pVersion = taosHashIterate(pVersions, NULL);
+  while (pVersion != NULL) {
+    tb_uid_t uid = 0;
+    memcpy(&uid, taosHashGetKey(pVersion, NULL), sizeof(uid));
+    code = tdbTbGet(pMeta->pUidIdx, &uid, sizeof(uid), &pLatest, &latestLen);
+    if (code == TSDB_CODE_NOT_FOUND && allowMissing) {
+      *pVersion = -2;
+      code = 0;
+      goto next;
+    }
+    if (code != 0) break;
+    if (latestLen != sizeof(SUidIdxVal)) {
+      code = TSDB_CODE_FILE_CORRUPTED;
+      break;
+    }
+    *pVersion = TMIN(((SUidIdxVal *)pLatest)->version, version);
+    tdbFree(pLatest);
+    pLatest = NULL;
+    STbDbKey key = {.version = *pVersion, .uid = uid};
+    code = tdbTbGet(pMeta->pTbDb, &key, sizeof(key), NULL, NULL);
+    if (code == TSDB_CODE_NOT_FOUND) {
+      *pVersion = -1;
+      ++remaining;
+      code = 0;
+    }
+    if (code != 0) break;
+next:
+    pVersion = taosHashIterate(pVersions, pVersion);
+    if (++count % lookupBatchSize == 0) {
+      metaULock(pMeta);
+      metaRLock(pMeta);
+    }
+  }
+  if (pVersion != NULL) taosHashCancelIterate(pVersions, pVersion);
+  metaULock(pMeta);
+  tdbFree(pLatest);
+  if (code == TSDB_CODE_NOT_FOUND) code = TSDB_CODE_PAR_TABLE_NOT_EXIST;
+  if (code == 0 && remaining > 0) code = metaScanTableVersions(pMeta, version, pVersions, remaining);
+  if (allowMissing && code == TSDB_CODE_PAR_TABLE_NOT_EXIST) code = TSDB_CODE_SUCCESS;
+  return code;
+}
+
+int32_t metaGetTableVersions(SMeta *pMeta, int64_t version, SHashObj *pVersions) {
+  return metaGetTableVersionsImpl(pMeta, version, pVersions, false);
+}
+
+int32_t metaGetTableVersionsAllowMissing(SMeta *pMeta, int64_t version, SHashObj *pVersions) {
+  return metaGetTableVersionsImpl(pMeta, version, pVersions, true);
+}
+
+int32_t metaGetTableVersionHistory(SMeta *pMeta, int64_t minVersion, int64_t maxVersion, SHashObj *pVersions) {
+  if (minVersion < 0 || maxVersion < minVersion || pVersions == NULL) return TSDB_CODE_INVALID_PARA;
+  const int32_t scanBatchSize = 128;
+  STbDbKey resume = {.version = maxVersion, .uid = INT64_MAX};
+  int32_t remaining = taosHashGetSize(pVersions);
+  bool resumed = false;
+  int32_t code = 0;
+  while (remaining > 0) {
+    TBC *pCur = NULL;
+    metaRLock(pMeta);
+    code = tdbTbcOpen(pMeta->pTbDb, &pCur, NULL);
+    int32_t comparison = 0;
+    if (code == 0) code = tdbTbcMoveTo(pCur, &resume, sizeof(resume), &comparison);
+    for (int32_t step = 0; code == 0 && step < scanBatchSize && remaining > 0; ++step) {
+      const void *pKey = NULL;
+      int32_t keyLen = 0;
+      code = tdbTbcGet(pCur, &pKey, &keyLen, NULL, NULL);
+      if (code == TSDB_CODE_FAILED) code = TSDB_CODE_PAR_TABLE_NOT_EXIST;
+      if (code != 0) break;
+      if (keyLen != sizeof(STbDbKey)) {
+        code = TSDB_CODE_FILE_CORRUPTED;
+        break;
+      }
+      STbDbKey key = {0};
+      memcpy(&key, pKey, sizeof(key));
+      if (key.version <= maxVersion &&
+          (!resumed || key.version < resume.version || (key.version == resume.version && key.uid < resume.uid))) {
+        SArray **ppHistory = taosHashGet(pVersions, &key.uid, sizeof(key.uid));
+        if (ppHistory != NULL) {
+          const int64_t *pOldest = taosArrayGetLast(*ppHistory);
+          if (pOldest == NULL || *pOldest > minVersion) {
+            if (taosArrayPush(*ppHistory, &key.version) == NULL) {
+              code = terrno;
+              break;
+            }
+            if (key.version <= minVersion) --remaining;
+          }
+        }
+      }
+      resume = key;
+      resumed = true;
+      if (remaining > 0) code = tdbTbcMoveToPrev(pCur);
+    }
+    tdbTbcClose(pCur);
+    metaULock(pMeta);
+    if (code != 0) break;
+  }
+  return code == TSDB_CODE_PAR_TABLE_NOT_EXIST ? TSDB_CODE_SUCCESS : code;
+}
+
 static int32_t getUidVersion(SMetaReader *pReader, int64_t *version, tb_uid_t uid) {
   int32_t code = 0;
   SMeta *pMeta = pReader->pMeta;
@@ -254,7 +406,7 @@ static int32_t getUidVersion(SMetaReader *pReader, int64_t *version, tb_uid_t ui
     *version = tmp->version;
     goto END;
   }
-  
+
   while (1) {
     int32_t ret = tdbTbcPrev(pCur, &pKey, &kLen, NULL, NULL);
     if (ret < 0) break;
@@ -271,7 +423,7 @@ END:
   tdbFree(pKey);
   tdbTbcClose(pCur);
   return code;
-} 
+}
 
 // get table entry according to the latest version number that is less than or equal to version and uid, if version < 0, get latest version
 int metaReaderGetTableEntryByVersionUid(SMetaReader *pReader, int64_t version, tb_uid_t uid) {
@@ -321,9 +473,12 @@ int metaGetTableEntryByVersionName(SMetaReader *pReader, int64_t version, const 
   SMeta   *pMeta = pReader->pMeta;
   tb_uid_t uid;
 
-  // query name.idx
-  if (tdbTbGet(pMeta->pNameIdx, name, strlen(name) + 1, &pReader->pBuf, &pReader->szBuf) < 0) {
-    return terrno = TSDB_CODE_PAR_TABLE_NOT_EXIST;
+  // query name.idx. Only "no such name" is the not-found verdict, the same rule
+  // the uid readers apply; an IO, corruption or OOM error keeps its own code so a
+  // caller can tell a transient read failure from a missing table.
+  int32_t code = tdbTbGet(pMeta->pNameIdx, name, strlen(name) + 1, &pReader->pBuf, &pReader->szBuf);
+  if (code < 0) {
+    return terrno = (TSDB_CODE_NOT_FOUND == code) ? TSDB_CODE_PAR_TABLE_NOT_EXIST : code;
   }
 
   uid = *(tb_uid_t *)pReader->pBuf;
@@ -748,10 +903,11 @@ void metaCloseTbCursor(SMTbCursor *pTbCur) {
     tdbFree(pTbCur->pKey);
     tdbFree(pTbCur->pVal);
     if (!pTbCur->paused) {
-      metaReaderClear(&pTbCur->mr);
+      // close the tdb cursor while the reader still holds the meta lock (see metaCloseStorage())
       if (pTbCur->pDbc) {
         tdbTbcClose((TBC *)pTbCur->pDbc);
       }
+      metaReaderClear(&pTbCur->mr);
     }
     taosMemoryFree(pTbCur);
   }
@@ -759,8 +915,9 @@ void metaCloseTbCursor(SMTbCursor *pTbCur) {
 
 void metaPauseTbCursor(SMTbCursor *pTbCur) {
   if (!pTbCur->paused) {
-    metaReaderClear(&pTbCur->mr);
+    // close the tdb cursor while the reader still holds the meta lock (see metaCloseStorage())
     tdbTbcClose((TBC *)pTbCur->pDbc);
+    metaReaderClear(&pTbCur->mr);
     pTbCur->paused = 1;
   }
 }
@@ -834,16 +991,53 @@ int32_t metaTbCursorNext(SMTbCursor *pTbCur, ETableType jumpTableType) {
 
     tDecoderClear(&pTbCur->mr.coder);
 
-    // Cheap header-only pre-filter: skip tables whose type the caller does not
-    // want before paying the full decode. Only the vc_cols scan
-    // (sysTableScanUserVcCols) sets typeMask; it stays 0 elsewhere. The peek
-    // loads the record into the reusable reader buffer, so a wanted type is
-    // then full-decoded in place without a second B-tree lookup.
+    // Classify the entry from uid.idx alone, before touching table.db. The rule
+    // matches the startup accounting in metaOpen.c: a nonzero suid equal to the
+    // uid is a super table, suid == 0 is a normal table, and any other suid is a
+    // child (TSMA entries store uid == suid == indexUid, so they land in the
+    // super class and are excluded there or by the exact typeMask after the peek).
+    // A whole excluded class can be skipped without paying the table.db read.
+    SUidIdxVal *pUidIdx = (SUidIdxVal *)pTbCur->pVal;
+    tb_uid_t    uid = *(tb_uid_t *)pTbCur->pKey;
+    if (pTbCur->hasSuidFilter) {
+      bool isChild = (pUidIdx->suid != 0 && pUidIdx->suid != uid);
+      if (!isChild || pUidIdx->suid != pTbCur->suidFilter) {
+        continue;
+      }
+    } else if (pTbCur->typeMask != 0) {
+      int32_t classMask;
+      if (pUidIdx->suid != 0 && pUidIdx->suid == uid) {
+        classMask = (1 << TSDB_SUPER_TABLE);
+      } else if (pUidIdx->suid == 0) {
+        // Types without an explicit suid rule in metaBuildEntryInfo default to
+        // suid == 0, so they share the normal class and must stay in this mask
+        // or an early skip could drop a wanted type.
+        classMask = (1 << TSDB_NORMAL_TABLE) | (1 << TSDB_VIRTUAL_NORMAL_TABLE) | (1 << TSDB_TEMP_TABLE) |
+                    (1 << TSDB_SYSTEM_TABLE) | (1 << TSDB_VIEW_TABLE);
+      } else {
+        classMask = (1 << TSDB_CHILD_TABLE) | (1 << TSDB_VIRTUAL_CHILD_TABLE) | (1 << TSDB_TSMA_TABLE);
+      }
+      if ((pTbCur->typeMask & classMask) == 0) {
+        continue;
+      }
+    }
+
+    // Caller veto for child tables, decided from uid.idx alone. Avoids reading
+    // table.db for children whose parent schema cannot satisfy the query (e.g.
+    // a column/tag name that the super table does not define).
+    if (pTbCur->entryFilter != NULL && pUidIdx->suid != 0 && pUidIdx->suid != uid &&
+        pTbCur->entryFilter(pTbCur->entryFilterArg, uid, pUidIdx->suid)) {
+      continue;
+    }
+
+    // Cheap header-only pre-filter: reject unwanted exact types and
+    // jumpTableType before paying the full decode. The peek loads the record
+    // into the reusable reader buffer, so a wanted type is then full-decoded in
+    // place without a second B-tree lookup.
+    ETableType peekType = TSDB_TABLE_MAX;
+    ret = metaPeekTableEntryType(&pTbCur->mr, pUidIdx->version, uid, &peekType);
+    if (ret) return ret;
     if (pTbCur->typeMask != 0) {
-      ETableType peekType = TSDB_TABLE_MAX;
-      ret = metaPeekTableEntryType(&pTbCur->mr, ((SUidIdxVal *)pTbCur->pVal)[0].version, *(tb_uid_t *)pTbCur->pKey,
-                                   &peekType);
-      if (ret) return ret;
       if (peekType <= 0 || peekType >= TSDB_TABLE_MAX) {
         metaError("vgId:%d, invalid table type:%d while applying cursor type mask", TD_VID(pMeta->pVnode),
                   peekType);
@@ -856,17 +1050,17 @@ int32_t metaTbCursorNext(SMTbCursor *pTbCur, ETableType jumpTableType) {
         pTbCur->mr.szBuf = 0;
         continue;
       }
-      // Wanted type: full-decode the record already loaded by the peek.
-      ret = metaDecodeLoadedTableEntry(&pTbCur->mr);
-      if (ret) return ret;
-    } else {
-      ret = metaGetTableEntryByVersion(&pTbCur->mr, ((SUidIdxVal *)pTbCur->pVal)[0].version, *(tb_uid_t *)pTbCur->pKey);
-      if (ret) return ret;
     }
-
-    if (pTbCur->mr.me.type == jumpTableType) {
+    if (jumpTableType != TSDB_TABLE_MAX && peekType == jumpTableType) {
+      tdbFree(pTbCur->mr.pBuf);
+      pTbCur->mr.pBuf = NULL;
+      pTbCur->mr.szBuf = 0;
       continue;
     }
+
+    // Wanted type: full-decode the record already loaded by the peek.
+    ret = metaDecodeLoadedTableEntry(&pTbCur->mr);
+    if (ret) return ret;
 
     // batch meta txn: all visibility filtering is gated on a single fast-path check.
     // metaHasPendingTxnEntries() returns false in the common case (no active txns),
@@ -1461,10 +1655,11 @@ SMCtbCursor *metaOpenCtbCursor(void *pVnode, tb_uid_t uid, int lock, int64_t txn
 void metaCloseCtbCursor(SMCtbCursor *pCtbCur) {
   if (pCtbCur) {
     if (!pCtbCur->paused) {
-      if (pCtbCur->pMeta && pCtbCur->lock) metaULock(pCtbCur->pMeta);
+      // close the tdb cursor before the meta lock is released (see metaCloseStorage())
       if (pCtbCur->pCur) {
         tdbTbcClose(pCtbCur->pCur);
       }
+      if (pCtbCur->pMeta && pCtbCur->lock) metaULock(pCtbCur->pMeta);
     }
     tdbFree(pCtbCur->pKey);
     tdbFree(pCtbCur->pVal);
@@ -1659,13 +1854,14 @@ SMStbCursor *metaOpenStbCursor(SMeta *pMeta, tb_uid_t suid) {
 
 void metaCloseStbCursor(SMStbCursor *pStbCur) {
   if (pStbCur) {
-    if (pStbCur->pMeta) metaULock(pStbCur->pMeta);
+    // close the tdb cursor before the meta lock is released (see metaCloseStorage())
     if (pStbCur->pCur) {
       tdbTbcClose(pStbCur->pCur);
 
       tdbFree(pStbCur->pKey);
       tdbFree(pStbCur->pVal);
     }
+    if (pStbCur->pMeta) metaULock(pStbCur->pMeta);
 
     taosMemoryFree(pStbCur);
   }
@@ -1827,23 +2023,28 @@ int32_t metaGetTbTSchemaEx(SMeta *pMeta, tb_uid_t suid, tb_uid_t uid, int32_t sv
       skmDbKey.uid = suid ? suid : uid;
       skmDbKey.sver = INT32_MAX;
 
+      // Take the lock before the cursor is opened on pMeta->pSkmDb: a meta compact replaces the tables under the
+      // write lock, a cursor opened before the lock could point into the replaced storage.
       stage = "schema-cursor-open";
-      code = tdbTbcOpen(pMeta->pSkmDb, &pSkmDbC, NULL);
-      TSDB_CHECK_CODE(code, lino, _exit);
       metaRLock(pMeta);
+      code = tdbTbcOpen(pMeta->pSkmDb, &pSkmDbC, NULL);
+      if (code) {
+        metaULock(pMeta);
+        TSDB_CHECK_CODE(code, lino, _exit);
+      }
 
       stage = "schema-cursor-seek";
       storageCode = tdbTbcMoveTo(pSkmDbC, &skmDbKey, sizeof(skmDbKey), &c);
       if (storageCode < 0) {
-        metaULock(pMeta);
         tdbTbcClose(pSkmDbC);
+        metaULock(pMeta);
         code = TSDB_CODE_NOT_FOUND;
         goto _exit;
       }
 
       if (c == 0) {
-        metaULock(pMeta);
         tdbTbcClose(pSkmDbC);
+        metaULock(pMeta);
         code = TSDB_CODE_FAILED;
         metaError("meta/query: incorrect c: %" PRId32 ".", c);
         goto _exit;
@@ -1860,16 +2061,16 @@ int32_t metaGetTbTSchemaEx(SMeta *pMeta, tb_uid_t suid, tb_uid_t uid, int32_t sv
       stage = "schema-cursor-entry";
       storageCode = ret;
       if (ret != 0 || ((SSkmDbKey *)pKey)->uid != skmDbKey.uid) {
-        metaULock(pMeta);
         tdbTbcClose(pSkmDbC);
+        metaULock(pMeta);
         code = TSDB_CODE_NOT_FOUND;
         goto _exit;
       }
 
       sver = ((SSkmDbKey *)pKey)->sver;
 
+      tdbTbcClose(pSkmDbC);  // before the unlock, see metaCloseStorage()
       metaULock(pMeta);
-      tdbTbcClose(pSkmDbC);
     }
   }
 
@@ -2023,7 +2224,7 @@ SMSmaCursor *metaOpenSmaCursor(SMeta *pMeta, tb_uid_t uid) {
 
 void metaCloseSmaCursor(SMSmaCursor *pSmaCur) {
   if (pSmaCur) {
-    if (pSmaCur->pMeta) metaULock(pSmaCur->pMeta);
+    // close the tdb cursor before the meta lock is released (see metaCloseStorage())
     if (pSmaCur->pCur) {
       tdbTbcClose(pSmaCur->pCur);
       pSmaCur->pCur = NULL;
@@ -2031,6 +2232,7 @@ void metaCloseSmaCursor(SMSmaCursor *pSmaCur) {
       tdbFree(pSmaCur->pKey);
       tdbFree(pSmaCur->pVal);
     }
+    if (pSmaCur->pMeta) metaULock(pSmaCur->pMeta);
 
     taosMemoryFree(pSmaCur);
   }
@@ -2324,8 +2526,9 @@ int32_t metaFilterCreateTime(void *pVnode, SMetaFltParam *arg, SArray *pUids) {
   } while (1);
 
 END:
-  if (pCursor->pMeta) metaULock(pCursor->pMeta);
+  // close the tdb cursor before the meta lock is released (see metaCloseStorage())
   if (pCursor->pCur) tdbTbcClose(pCursor->pCur);
+  if (pCursor->pMeta) metaULock(pCursor->pMeta);
   taosMemoryFree(pCursor);
   return ret;
 }
@@ -2399,8 +2602,9 @@ int32_t metaFilterTableName(void *pVnode, SMetaFltParam *arg, SArray *pUids) {
   } while (1);
 
 END:
-  if (pCursor->pMeta) metaULock(pCursor->pMeta);
+  // close the tdb cursor before the meta lock is released (see metaCloseStorage())
   if (pCursor->pCur) tdbTbcClose(pCursor->pCur);
+  if (pCursor->pMeta) metaULock(pCursor->pMeta);
   taosMemoryFree(buf);
   taosMemoryFree(pKey);
 
@@ -2431,8 +2635,9 @@ int32_t metaFilterTtl(void *pVnode, SMetaFltParam *arg, SArray *pUids) {
   // ret = tdbTbcOpen(pMeta->pTtlIdx, &pCursor->pCur, NULL);
 
 END:
-  if (pCursor->pMeta) metaULock(pCursor->pMeta);
+  // close the tdb cursor before the meta lock is released (see metaCloseStorage())
   if (pCursor->pCur) tdbTbcClose(pCursor->pCur);
+  if (pCursor->pMeta) metaULock(pCursor->pMeta);
   taosMemoryFree(buf);
   taosMemoryFree(pKey);
 
@@ -2508,11 +2713,16 @@ int32_t metaFilterTableIds(void *pVnode, SMetaFltParam *arg, SArray *pUids) {
 
   int32_t nTagData = 0;
   void   *tagData = NULL;
+  bool    nullMatch = (param->matchType == SMETA_FLT_MATCH_IS_NULL ||
+                       param->matchType == SMETA_FLT_MATCH_IS_NOT_NULL);
+  int     expectedNull = (param->matchType == SMETA_FLT_MATCH_IS_NULL) ? 1 : 0;
 
-  if (param->val == NULL) {
-    metaError("vgId:%d, failed to filter NULL data", TD_VID(pMeta->pVnode));
-    goto END;
-  } else {
+  if (!nullMatch) {
+    if (param->val == NULL) {
+      metaError("vgId:%d, failed to filter NULL data", TD_VID(pMeta->pVnode));
+      code = TSDB_CODE_INVALID_PARA;
+      goto END;
+    }
     if (IS_VAR_DATA_TYPE(param->type)) {
       // NCHAR probe constants are converted to UCS-4 by index execution before
       // parameter initialization; the tag-index key uses the same encoding.
@@ -2522,11 +2732,17 @@ int32_t metaFilterTableIds(void *pVnode, SMetaFltParam *arg, SArray *pUids) {
       tagData = param->val;
       nTagData = tDataTypes[param->type].bytes;
     }
+    TAOS_CHECK_GOTO(metaCreateTagIdxKey(pCursor->suid, pCursor->cid, tagData, nTagData, pCursor->type,
+                                        param->reverse ? INT64_MAX : INT64_MIN, &pKey, &nKey),
+                    NULL, END);
+  } else {
+    // NULL entries carry isNull=1 and sort before non-NULL entries of the same tag. Seek to the start of that range
+    // and walk forward: IS NULL stops at the first non-NULL entry, IS NOT NULL skips the NULL entries.
+    int32_t probeLen = IS_VAR_DATA_TYPE(param->type) ? 0 : tDataTypes[param->type].bytes;
+    TAOS_CHECK_GOTO(metaCreateTagIdxKey(pCursor->suid, pCursor->cid, NULL, probeLen, pCursor->type, INT64_MIN,
+                                        &pKey, &nKey),
+                    NULL, END);
   }
-
-  TAOS_CHECK_GOTO(metaCreateTagIdxKey(pCursor->suid, pCursor->cid, tagData, nTagData, pCursor->type,
-                                      param->reverse ? INT64_MAX : INT64_MIN, &pKey, &nKey),
-                  NULL, END);
 
   int cmp = 0;
   TAOS_CHECK_GOTO(tdbTbcMoveTo(pCursor->pCur, pKey, nKey, &cmp), 0, END);
@@ -2556,6 +2772,20 @@ int32_t metaFilterTableIds(void *pVnode, SMetaFltParam *arg, SArray *pUids) {
     if (p == NULL) break;
 
     if (p->type != pCursor->type || p->suid != pCursor->suid || p->cid != pCursor->cid) {
+      if (nullMatch) {
+        // tdbTbcMoveTo() may leave the cursor at the key immediately before the lower bound. Walk forward
+        // while the current key still sorts before the target tag group; stop once it is past that group.
+        bool before = (p->suid < pCursor->suid) ||
+                      (p->suid == pCursor->suid && p->cid < pCursor->cid) ||
+                      (p->suid == pCursor->suid && p->cid == pCursor->cid && p->type < pCursor->type);
+        if (!before) break;
+        valid = tdbTbcMoveToNext(pCursor->pCur);
+        if (valid < 0) {
+          code = valid;
+          break;
+        }
+        continue;
+      }
       if (found == true) break;  //
       if (diffCidCount > TRY_ERROR_LIMIT) break;
       diffCidCount++;
@@ -2567,6 +2797,41 @@ int32_t metaFilterTableIds(void *pVnode, SMetaFltParam *arg, SArray *pUids) {
       } else {
         continue;
       }
+    }
+
+    if (nullMatch) {
+      if (p->isNull != expectedNull) {
+        // NULL keys sort before non-NULL keys: for IS NULL this ends the NULL range; for IS NOT NULL skip them.
+        if (param->matchType == SMETA_FLT_MATCH_IS_NULL) break;
+      } else {
+        tb_uid_t tuid = 0;
+        if (IS_VAR_DATA_TYPE(p->type)) {
+          tuid = *(tb_uid_t *)(p->data + varDataTLen(p->data));
+        } else {
+          tuid = *(tb_uid_t *)(p->data + tDataTypes[p->type].bytes);
+        }
+        if (taosArrayPush(pUids, &tuid) == NULL) {
+          TAOS_CHECK_GOTO(terrno, NULL, END);
+        }
+      }
+      valid = tdbTbcMoveToNext(pCursor->pCur);
+      if (valid < 0) {
+        code = valid;
+        break;
+      }
+      continue;
+    }
+
+    if (p->isNull) {
+      // NULL values never satisfy a comparison. In a reverse scan they are the last keys of the tag group
+      // (NULL sorts before every non-NULL value), so the scan is done; in a forward scan just skip them.
+      if (param->reverse) break;
+      valid = tdbTbcMoveToNext(pCursor->pCur);
+      if (valid < 0) {
+        code = valid;
+        break;
+      }
+      continue;
     }
 
     terrno = TSDB_CODE_SUCCESS;
@@ -2601,8 +2866,9 @@ int32_t metaFilterTableIds(void *pVnode, SMetaFltParam *arg, SArray *pUids) {
   } while (1);
 
 END:
-  if (pCursor->pMeta) metaULock(pCursor->pMeta);
+  // close the tdb cursor before the meta lock is released (see metaCloseStorage())
   if (pCursor->pCur) tdbTbcClose(pCursor->pCur);
+  if (pCursor->pMeta) metaULock(pCursor->pMeta);
   if (oStbEntry.pBuf) taosMemoryFree(oStbEntry.pBuf);
   tDecoderClear(&dc);
   tdbFree(pData);
@@ -2962,13 +3228,20 @@ int32_t metaGetInfo(SMeta *pMeta, int64_t uid, SMetaInfo *pInfo, SMetaReader *pR
     metaULock(pReader->pMeta);
     // metaReaderReleaseLock(pReader);
   }
-  // upsert the cache
-  metaWLock(pMeta);
-  int32_t ret = metaCacheUpsert(pMeta, pInfo);
-  if (ret != 0) {
-    metaError("vgId:%d, failed to upsert cache, uid:%" PRId64, TD_VID(pMeta->pVnode), uid);
+  // Refill the cache opportunistically: never block the read path on the write
+  // lock. If another writer holds it, skip this refill; the write path or a
+  // later reader that misses the cache will fill it in.
+  int32_t savedTerrno = terrno;
+  if (taosThreadRwlockTryWrlock(&pMeta->lock) == 0) {
+    int32_t ret = metaCacheUpsert(pMeta, pInfo);
+    if (ret != 0) {
+      metaError("vgId:%d, failed to upsert cache, uid:%" PRId64, TD_VID(pMeta->pVnode), uid);
+    }
+    metaULock(pMeta);
+  } else {
+    // A contended try-lock is a normal skip, not an error for this read.
+    terrno = savedTerrno;
   }
-  metaULock(pMeta);
 
   if (lock) {
     metaRLock(pReader->pMeta);
@@ -2996,36 +3269,52 @@ int32_t metaGetStbStats(void *pVnode, int64_t uid, int64_t *numOfTables, int32_t
     if (flags) *flags = state.flags;
     goto _exit;
   }
+  metaULock(pVnodeObj->pMeta);
 
-  // slow path: search TDB
+  // slow path: search TDB and fill the cache under ONE write lock. Releasing the lock between the TDB
+  // read and the cache upsert lets a concurrent child table create / alter stb run while the cache has
+  // no entry (metaUpdateStbStats is a no-op on a miss), after which a stale ctbNum/colNum would be
+  // upserted and every later incremental update (ctbNum * deltaCol) would be computed from it.
+  // The helpers below do not take the meta lock themselves (lock=0 / NOLOCK).
+  metaWLock(pVnodeObj->pMeta);
+
+  // re-check: another thread may have filled or updated the entry while the lock was released
+  if (metaStatsCacheGet(pVnodeObj->pMeta, uid, &state) == TSDB_CODE_SUCCESS) {
+    metaULock(pVnodeObj->pMeta);
+    if (numOfTables) *numOfTables = state.ctbNum;
+    if (numOfCols) *numOfCols = state.colNum;
+    if (flags) *flags = state.flags;
+    goto _exit;
+  }
+
   int64_t ctbNum = 0;
-  int32_t colNum = 0;
+  int32_t colNum = 2;
   int64_t keep = 0;
   int8_t  flag = 0;
 
   code = vnodeGetCtbNum(pVnode, uid, &ctbNum);
   if (TSDB_CODE_SUCCESS == code) {
-    code = vnodeGetStbColumnNum(pVnode, uid, &colNum);
+    // One decode of the super table entry covers column count, keep and flags.
+    // Defaults on a failed read match the old per-helper fallbacks.
+    SMetaReader mr = {0};
+    metaReaderDoInit(&mr, pVnodeObj->pMeta, META_READER_NOLOCK, 0);
+    if (metaReaderGetTableEntryByUid(&mr, uid) == TSDB_CODE_SUCCESS) {
+      colNum = mr.me.stbEntry.schemaRow.nCols;
+      keep = mr.me.stbEntry.keep;
+      flag = mr.me.flags;
+    }
+    metaReaderClear(&mr);
   }
-  if (TSDB_CODE_SUCCESS == code) {
-    code = vnodeGetStbInfo(pVnode, uid, &keep, &flag);
-  }
-  metaULock(pVnodeObj->pMeta);
   if (TSDB_CODE_SUCCESS != code) {
+    metaULock(pVnodeObj->pMeta);
     goto _exit;
   }
-
-  if (numOfTables) *numOfTables = ctbNum;
-  if (numOfCols) *numOfCols = colNum;
-  if (flags) *flags = flag;
 
   state.uid = uid;
   state.ctbNum = ctbNum;
   state.colNum = colNum;
   state.flags = flag;
   state.keep = keep;
-  // upsert the cache
-  metaWLock(pVnodeObj->pMeta);
 
   int32_t ret = metaStatsCacheUpsert(pVnodeObj->pMeta, &state);
   if (ret) {
@@ -3035,6 +3324,10 @@ int32_t metaGetStbStats(void *pVnode, int64_t uid, int64_t *numOfTables, int32_t
 
   metaULock(pVnodeObj->pMeta);
 
+  if (numOfTables) *numOfTables = ctbNum;
+  if (numOfCols) *numOfCols = colNum;
+  if (flags) *flags = flag;
+
 _exit:
   return code;
 }
@@ -3042,6 +3335,60 @@ _exit:
 int64_t metaGetVtableGenFromVnode(void* pVnode) {
   SVnode* pVnodeObj = pVnode;
   return metaGetVtableGen(pVnodeObj->pMeta);
+}
+
+static int64_t metaLookupVtableSuidGen(SMeta *pMeta, int64_t suid) {
+  int64_t gen = 0;
+  if (taosHashGetDup(pMeta->vtableSuidGen, &suid, sizeof(suid), &gen) != TSDB_CODE_SUCCESS || gen == 0) {
+    return 0;
+  }
+  int64_t floor = atomic_load_64(&pMeta->vtableGenForAll);
+  return TMAX(gen, floor);
+}
+
+int64_t metaGetVtableSuidGen(SMeta *pMeta, int64_t suid) {
+  int64_t gen = metaLookupVtableSuidGen(pMeta, suid);
+  if (gen == 0) {
+    metaRLock(pMeta);
+    int32_t code = taosThreadMutexLock(&pMeta->vtableGenLock);
+    if (code == TSDB_CODE_SUCCESS) {
+      gen = metaLookupVtableSuidGen(pMeta, suid);
+      if (gen == 0) {
+        code = tdbTbGet(pMeta->pUidIdx, &suid, sizeof(suid), NULL, NULL);
+        if (code == TSDB_CODE_SUCCESS) {
+          gen = atomic_load_64(&pMeta->vtableGen);
+          code = taosHashPut(pMeta->vtableSuidGen, &suid, sizeof(suid), &gen, sizeof(gen));
+          if (code == TSDB_CODE_SUCCESS) {
+            metaDebug("vgId:%d, registered vc_cols generation:%" PRId64 " for suid:%" PRId64,
+                      TD_VID(pMeta->pVnode), gen, suid);
+          }
+        }
+      }
+      (void)taosThreadMutexUnlock(&pMeta->vtableGenLock);
+    }
+    metaULock(pMeta);
+    if (code != TSDB_CODE_SUCCESS) {
+      metaDebug("vgId:%d, vc_cols generation unavailable for suid:%" PRId64 ", code:%d",
+                TD_VID(pMeta->pVnode), suid, code);
+      return 0;
+    }
+  }
+  return gen;
+}
+
+int64_t metaGetVtableSuidGenFromVnode(void *pVnode, int64_t suid) {
+  SVnode *pVnodeObj = pVnode;
+  return metaGetVtableSuidGen(pVnodeObj->pMeta, suid);
+}
+
+int64_t metaGetRegisteredVtableSuidGenFromVnode(void *pVnode, int64_t suid) {
+  SVnode *pVnodeObj = pVnode;
+  return metaLookupVtableSuidGen(pVnodeObj->pMeta, suid);
+}
+
+int64_t metaGetVtableGenForAllFromVnode(void *pVnode) {
+  SVnode *pVnodeObj = pVnode;
+  return atomic_load_64(&pVnodeObj->pMeta->vtableGenForAll);
 }
 
 void metaUpdateStbStats(SMeta *pMeta, int64_t uid, int64_t deltaCtb, int32_t deltaCol, int64_t deltaKeep) {

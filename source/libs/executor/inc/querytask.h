@@ -83,6 +83,18 @@ struct SExecTaskInfo {
   STimeWindow           window;
   STaskCostInfo         cost;
   int64_t               owner;  // if it is in execution
+  // Diagnostic timing (env TSDB_TRACE_TASK_TIME): wall and thread-CPU spent in exec rounds,
+  // and the part of it spent handing blocks over / refilling the result block.
+  int64_t               dbgRounds;
+  int64_t               dbgWallUs;
+  int64_t               dbgCpuUs;
+  int64_t               dbgPutWallUs;
+  int64_t               dbgPutCpuUs;
+  int64_t               dbgRefillWallUs;
+  int64_t               dbgRefillCpuUs;
+  int64_t               dbgBlocks;
+  int64_t               dbgFirstUs;
+  int64_t               dbgLastUs;
   int32_t               code;
   int32_t               qbufQuota;  // total available buffer (in KB) during execution query
   int64_t               version;    // used for stream to record wal version, why not move to sschemainfo
@@ -99,6 +111,15 @@ struct SExecTaskInfo {
   STaskStopInfo         stopInfo;
   SRWLatch              lock;  // secure the access of STableListInfo
   SStorageAPI           storageAPI;
+  int32_t               paraId;
+  int32_t               inputShardId;
+  void*                 pGrowHandle;  // borrowed qworker context for dynamic shard growth
+  uint64_t              paraGeneration;
+  SParaRange            paraRange;
+  SHashObj*             pScanSlices;
+  void*                 localMergeHeader;  // borrowed node/task local-merge state
+  SLocalMergeMemberIdentity localMergeMember;
+  bool                  localMergeProducer;
   int8_t                dynamicTask;
   // vtable two-pass: phase-1 EOF keeps task/sink/reader alive for phase-2 rescan.
   // Mutability contract (same as dynamicTask): written ONLY during plan/operator
@@ -111,9 +132,22 @@ struct SExecTaskInfo {
   SQueryAutoQWorkerPoolCB* pWorkerCb;
   SMsgCb*                  pMsgCb;            // RPC callback (from client or qnode), safe for pure computation operators
   SStreamRuntimeInfo*      pStreamRuntimeInfo;
+  // Blocks this task's operators have reclaimed from their consumers. Task-scoped because a
+  // consumer always gives a block back to the task that produced it, and a task only knows its
+  // root. Homogeneous in practice: only a root operator is ever planned for TRANSFER, so every
+  // block that enters the pool was built from the same output descriptor and the pool needs no
+  // layout matching.
+  SOptrBlockPool           blockPool;
   SArray*                       pReaderTableRanges;  // Owned STableScanRange array in final table order.
   bool                     reuseReaderOnReset;
   bool                          dimensionScanReset;  // scoped to the owned dimension reset callback
+  bool                          timeAlignBatchChecked;
+  bool                          timeAlignBatchSafe;
+  bool                          timeAlignBatchSuperTable;
+  bool                          timeAlignBatchActive;
+  struct SOperatorInfo*         timeAlignBatchHost;
+  STimeWindow                   timeAlignBatchWindow;
+  STimeWindow                   timeAlignBatchEnvelope;
   bool                     ownStreamRtInfo;
   STaskSubJobCtx*          pSubJobCtx;
   bool                     enableExplain;     // enable explain flag
@@ -121,7 +155,7 @@ struct SExecTaskInfo {
   const SCorrelationRuntimeOps* pCorrelationOps;
   SCorrelationTaskSession*      pCorrelationSession;
   SArray*                       pCorrelationStats;  // SExplainCorrelationStat entries for this task.
-  char                     extErrMsg[512];    // federated query: remote-side error message (empty string = none)
+  char                     extErrMsg[TSDB_EXT_ERR_MSG_LEN];  // federated query: remote-side error message (empty string = none)
   bool                     hasExtPushdownDiag;
   SExtPushdownDiagnostic   extPushdownDiag;
   void *charsetCxt;  // Cached connection converter; not owned by the task.
@@ -134,9 +168,11 @@ void    doDestroyTask(SExecTaskInfo* pTaskInfo);
 void    setTaskKilled(SExecTaskInfo* pTaskInfo, int32_t rspCode);
 void    setTaskStatus(SExecTaskInfo* pTaskInfo, int8_t status);
 int32_t createExecTaskInfo(SSubplan* pPlan, SExecTaskInfo** pTaskInfo, SReadHandle* pHandle, uint64_t taskId,
-                           int32_t vgId, char* sql, EOPTR_EXEC_MODEL model, SArray** subEndPoints, bool enableExplain);
+                           int32_t vgId, char* sql, EOPTR_EXEC_MODEL model, SArray** subEndPoints, bool enableExplain,
+                           const SExecTaskPara* pPara);
 int32_t qAppendTaskStopInfo(SExecTaskInfo* pTaskInfo, SExchangeOpStopInfo* pInfo);
 int32_t getTableListInfo(const SExecTaskInfo* pTaskInfo, SArray** pList);
+void resetStreamScanScalarCache(STaskSubJobCtx* ctx, const SReadHandle* handle);
 void destroySubJobCtx(STaskSubJobCtx* pCtx);
 
 #ifdef __cplusplus

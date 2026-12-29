@@ -83,7 +83,13 @@ class XnodedMockHandler(http.server.BaseHTTPRequestHandler):
             self.close_connection = True
             return
         if self.path == "/xnode" and b"mock-owner-conflict" in body:
-            self._send_json(b"Xnode is already owned by another cluster", 409, False)
+            self._send_json(b'{"error_id":"XNODE_OWNED_BY_OTHER_CLUSTER","params":{}}', 409, False)
+        elif self.path == "/xnode" and b"mock-unknown-conflict" in body:
+            self._send_json(
+                b'{"error_id":"UNKNOWN_CONFLICT","params":{},"message":"Xnode is already owned by another cluster"}',
+                409,
+                False,
+            )
         elif self.path.startswith("/task/drop/"):
             self._send_json(b'{"cleanup_required":true}', read_body=False)
         else:
@@ -405,12 +411,28 @@ class TestXnodePriv:
     # Section 1: System-level Privileges - XNode Management
     # =============================================================================
 
+    def _assert_xnode_metadata_restored(self, before):
+        stable_since = None
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            after = {(row[0], row[1]) for row in tdSql.query("SHOW XNODES", row_tag=True)}
+            if after == before:
+                if stable_since is None:
+                    stable_since = time.monotonic()
+                elif time.monotonic() - stable_since >= 1:
+                    return
+            else:
+                stable_since = None
+            time.sleep(0.1)
+        raise AssertionError(f"Xnode metadata did not stabilize: expected {before}, got {after}")
+
     def test_create_xnode_owner_conflict_rolls_back(self):
         """Reject a conflicting registration without leaving xnode metadata.
 
         1. Register an initial xnode and record its metadata
         2. Make the mock reject a second xnode with HTTP 409
         3. Check the conflict code and unchanged xnode metadata
+        4. Confirm that an unknown conflict still requires forced cancellation
 
         Since: v3.4.3.0
 
@@ -425,20 +447,13 @@ class TestXnodePriv:
             f"CREATE XNODE '{conflict_url}'",
             expectedErrno=TSDB_CODE_MND_XNODE_OWNED_BY_OTHER_CLUSTER,
         )
-        stable_since = None
-        deadline = time.monotonic() + 5
-        while time.monotonic() < deadline:
-            after = {(row[0], row[1]) for row in tdSql.query("SHOW XNODES", row_tag=True)}
-            if after == before:
-                if stable_since is None:
-                    stable_since = time.monotonic()
-                elif time.monotonic() - stable_since >= 1:
-                    break
-            else:
-                stable_since = None
-            time.sleep(0.1)
-        assert after == before, f"Conflicting xnode left metadata: {after}"
+        self._assert_xnode_metadata_restored(before)
         assert self._mock_xnoded_state()["force_delete_count"] == force_deletes
+
+        unknown_url = f"mock-unknown-conflict-{self.suffix}:6055"
+        tdSql.error(f"CREATE XNODE '{unknown_url}'", expectedErrno=0x8000800C)
+        self._assert_xnode_metadata_restored(before)
+        assert self._mock_xnoded_state()["force_delete_count"] == force_deletes + 1
 
     def test_create_xnode_lost_response_cancels_connection(self):
         """Cancel an accepted registration when its HTTP response is lost.
@@ -461,13 +476,7 @@ class TestXnodePriv:
         assert state["delete_count"] == previous_deletes + 1, state
         assert not state["active"], state
 
-        deadline = time.monotonic() + 5
-        while time.monotonic() < deadline:
-            after = {(row[0], row[1]) for row in tdSql.query("SHOW XNODES", row_tag=True)}
-            if after == before:
-                break
-            time.sleep(0.1)
-        assert after == before, f"Failed xnode left metadata: {after}"
+        self._assert_xnode_metadata_restored(before)
 
     def test_create_xnode_unconfirmed_cancel_keeps_metadata(self):
         """Keep the xnode row if both the create response and cancel reply are lost.
@@ -692,10 +701,50 @@ class TestXnodePriv:
             passwd=self.test_pass
         )
 
+        # UNDRAIN reuses the same ALTER NODE privilege.
+        result = self._expect_success(
+            f"UNDRAIN XNODE {xnode_id}",
+            user=self.test_user,
+            passwd=self.test_pass
+        )
+
         self._cleanup_xnode_resources()
         tdSql.execute(f"REVOKE ALTER NODE FROM {self.test_user}", queryTimes=1)
 
-        tdLog.success("Test 1.6 passed: GRANT ALTER NODE allows drain")
+        tdLog.success("Test 1.6 passed: GRANT ALTER NODE allows drain and undrain")
+
+    def test_undrain_xnode_no_privilege(self):
+        """Test case 1.6b: Non-superuser cannot undrain xnode without privilege
+
+        1. Create xnode as superuser
+        2. Try to undrain xnode as test user without privilege
+        3. Verify privilege error is returned
+
+        Since: v3.4.4.6
+
+        Labels: common,ci,integration,functional
+
+        Jira: None
+
+        History:
+            - 2026-12-10 Created
+        """
+        self._create_test_user()
+        self._cleanup_xnode_resources()
+
+        tdSql.execute("CREATE XNODE 'localhost:6055'", queryTimes=1)
+        rs = tdSql.query("SHOW XNODES", row_tag=True)
+        xnode_id = rs[0][0] if rs else 1
+
+        result = self._expect_privilege_error(
+            f"UNDRAIN XNODE {xnode_id}",
+            user=self.test_user,
+            passwd=self.test_pass,
+        )
+        assert result, "Expected privilege error for UNDRAIN XNODE"
+
+        self._cleanup_xnode_resources()
+        tdLog.success("Test 1.6b passed: Non-privileged user cannot undrain xnode")
 
     def test_restart_xnode_no_privilege(self):
         """Test case 1.7: Non-superuser cannot restart xnode without privilege
@@ -824,6 +873,7 @@ class TestXnodePriv:
         tdSql.execute("ALTER XNODE SET USER root PASS 'taosdata'", queryTimes=1)
         self._restart_xnoded_mock()
         tdSql.execute(f"DRAIN XNODE {xnode_id}", queryTimes=1)
+        tdSql.execute(f"UNDRAIN XNODE {xnode_id}", queryTimes=1)
         tdSql.execute("DROP XNODE 'localhost:6055'", queryTimes=1)
 
         tdLog.success("Test 1.10 passed: Superuser can execute all xnode operations")
@@ -2412,8 +2462,11 @@ class TestXnodePriv:
         try:
             self._assert_xnode_job_denied(job_id, xnode_id)
             tdSql.execute(f"DROP XNODE JOB WHERE id = {job_id}", queryTimes=1)
-            tdSql.execute(
-                f"REBALANCE XNODE JOB WHERE id = {job_id}", queryTimes=1
+            # The job is gone, so the filter matches nothing and rebalance must
+            # report it instead of succeeding silently.
+            tdSql.error(
+                f"REBALANCE XNODE JOB WHERE id = {job_id}",
+                expectErrInfo="No xnode job matches the condition",
             )
         finally:
             tdSql.connect(
@@ -3142,8 +3195,11 @@ class TestXnodePriv:
         try:
             self._assert_xnode_job_denied(job_id, xnode_id)
             tdSql.execute(f"DROP XNODE JOB WHERE id = {job_id}", queryTimes=1)
-            tdSql.execute(
-                f"REBALANCE XNODE JOB WHERE id = {job_id}", queryTimes=1
+            # The task and its job are gone; the filter matches nothing, so the
+            # command must report it instead of succeeding silently.
+            tdSql.error(
+                f"REBALANCE XNODE JOB WHERE id = {job_id}",
+                expectErrInfo="No xnode job matches the condition",
             )
         finally:
             tdSql.connect(user=self.super_user, password=self.super_pass)

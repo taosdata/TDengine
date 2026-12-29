@@ -129,7 +129,20 @@ _OVER:
 
 int32_t raftStoreOpen(SSyncNode *pNode) {
   (void)taosThreadMutexInit(&pNode->raftStore.mutex, NULL);
-  return raftStoreReadFile(pNode);
+  int32_t code = raftStoreReadFile(pNode);
+  if (code != 0) {
+    // The store file may be missing or corrupt; log it, but still publish the in-memory
+    // term so lock-free readers never see an uninitialized cached value.
+    sError("vgId:%d, failed to read raft store since %s, currentTerm:%" PRId64, pNode->vgId, tstrerror(code),
+           pNode->raftStore.currentTerm);
+  }
+
+  // Initialize the lock-free snapshot after loading on-disk state and before any sync
+  // timer (in particular the peer heartbeat timer) can start reading it.
+  atomic_store_64(&pNode->raftStore.cachedTerm, pNode->raftStore.currentTerm);
+  sInfo("vgId:%d, raft store opened, currentTerm:%" PRId64 ", cachedTerm initialized", pNode->vgId,
+        pNode->raftStore.currentTerm);
+  return code;
 }
 
 void raftStoreClose(SSyncNode *pNode) { (void)taosThreadMutexDestroy(&pNode->raftStore.mutex); }
@@ -177,7 +190,13 @@ void raftStoreClearVote(SSyncNode *pNode) {
 
 void raftStoreNextTerm(SSyncNode *pNode) {
   (void)taosThreadMutexLock(&pNode->raftStore.mutex);
+  SyncTerm oldTerm = pNode->raftStore.currentTerm;
   pNode->raftStore.currentTerm++;
+  // Refresh the snapshot inside the store mutex. Readers of the heartbeat term can then
+  // never observe a value older than the authoritative in-memory term.
+  atomic_store_64(&pNode->raftStore.cachedTerm, pNode->raftStore.currentTerm);
+  sDebug("vgId:%d, raft store term advanced, oldTerm:%" PRId64 ", newTerm:%" PRId64, pNode->vgId, oldTerm,
+         pNode->raftStore.currentTerm);
   int32_t code = 0;
   if ((code = raftStoreWriteFile(pNode)) != 0) {
     sError("vgId:%d, failed to write raft store file since %s", pNode->vgId, tstrerror(code));
@@ -188,7 +207,11 @@ void raftStoreNextTerm(SSyncNode *pNode) {
 void raftStoreSetTerm(SSyncNode *pNode, SyncTerm term) {
   (void)taosThreadMutexLock(&pNode->raftStore.mutex);
   if (pNode->raftStore.currentTerm < term) {
+    SyncTerm oldTerm = pNode->raftStore.currentTerm;
     pNode->raftStore.currentTerm = term;
+    // Keep the lock-free snapshot in step with currentTerm under the same mutex.
+    atomic_store_64(&pNode->raftStore.cachedTerm, pNode->raftStore.currentTerm);
+    sDebug("vgId:%d, raft store term updated, oldTerm:%" PRId64 ", newTerm:%" PRId64, pNode->vgId, oldTerm, term);
     int32_t code = 0;
     if ((code = raftStoreWriteFile(pNode)) != 0) {
       sError("vgId:%d, failed to write raft store file since %s", pNode->vgId, tstrerror(code));
@@ -211,5 +234,18 @@ SyncTerm raftStoreTryGetTerm(SSyncNode *pNode) {
     (void)taosThreadMutexUnlock(&pNode->raftStore.mutex);
   }
 
+  return term;
+}
+
+SyncTerm raftStoreGetTermFast(SSyncNode *pNode) {
+  // Lock-free read for hot paths such as peer heartbeat construction. The cached term is
+  // written only under the raftStore mutex, so this never blocks on a slow raft-store
+  // file write. Unlike raftStoreTryGetTerm, lock contention can never yield a bogus 0.
+  SyncTerm term = atomic_load_64(&pNode->raftStore.cachedTerm);
+  if (term <= 0) {
+    // A non-positive value means no valid term has been published yet; make it visible
+    // instead of silently putting term 0 on the wire.
+    sDebug("vgId:%d, raft store lock-free term read returned non-positive value:%" PRId64, pNode->vgId, term);
+  }
   return term;
 }

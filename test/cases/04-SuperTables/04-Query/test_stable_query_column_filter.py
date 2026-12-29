@@ -38,6 +38,7 @@ class TestStableQueryColumnFilter:
         Since: v3.0.0.0
 
         Labels: common,ci,integration,functional
+
         Jira: None
 
         History:
@@ -301,7 +302,7 @@ class TestStableQueryColumnFilter:
 
         tdLog.info(f"=============== step10")
         tdSql.query(
-            f"select count(tbcol), avg(tbcol), sum(tbcol), min(tbcol), max(tbcol), first(tbcol), last(tbcol) from {mt} where tbcol = 1 group by tgcol"
+            f"select count(tbcol), avg(tbcol), sum(tbcol), min(tbcol), max(tbcol), first(tbcol), last(tbcol) from {mt} where tbcol = 1 group by tgcol order by count(tbcol) desc"
         )
         tdLog.info(
             f"{tdSql.getData(0,0)} {tdSql.getData(0,1)} {tdSql.getData(0,2)} {tdSql.getData(0,3)} {tdSql.getData(0,4)} {tdSql.getData(0,5)} {tdSql.getData(0,6)}"
@@ -309,7 +310,7 @@ class TestStableQueryColumnFilter:
         tdSql.checkData(0, 0, 100)
 
         tdSql.query(
-            f"select count(tbcol), avg(tbcol), sum(tbcol), min(tbcol), max(tbcol), first(tbcol), last(tbcol) from {mt} where tbcol2 = 1 group by tgcol"
+            f"select count(tbcol), avg(tbcol), sum(tbcol), min(tbcol), max(tbcol), first(tbcol), last(tbcol) from {mt} where tbcol2 = 1 group by tgcol order by count(tbcol) desc"
         )
         tdLog.info(
             f"{tdSql.getData(0,0)} {tdSql.getData(0,1)} {tdSql.getData(0,2)} {tdSql.getData(0,3)} {tdSql.getData(0,4)} {tdSql.getData(0,5)} {tdSql.getData(0,6)}"
@@ -317,7 +318,7 @@ class TestStableQueryColumnFilter:
         tdSql.checkData(0, 0, 100)
 
         tdSql.query(
-            f"select count(tbcol), avg(tbcol), sum(tbcol), min(tbcol), max(tbcol), first(tbcol), last(tbcol) from {mt} where tbcol = 1 and tbcol2 = 1 group by tgcol"
+            f"select count(tbcol), avg(tbcol), sum(tbcol), min(tbcol), max(tbcol), first(tbcol), last(tbcol) from {mt} where tbcol = 1 and tbcol2 = 1 group by tgcol order by count(tbcol) desc"
         )
         tdLog.info(
             f"{tdSql.getData(0,0)} {tdSql.getData(0,1)} {tdSql.getData(0,2)} {tdSql.getData(0,3)} {tdSql.getData(0,4)} {tdSql.getData(0,5)} {tdSql.getData(0,6)}"
@@ -326,7 +327,7 @@ class TestStableQueryColumnFilter:
 
         tdLog.info(f"=============== step11")
         tdSql.query(
-            f"select count(tbcol), avg(tbcol), sum(tbcol), min(tbcol), max(tbcol), first(tbcol), last(tbcol) from {mt} where ts <= 1626739440001 and tbcol = 1 group by tgcol"
+            f"select count(tbcol), avg(tbcol), sum(tbcol), min(tbcol), max(tbcol), first(tbcol), last(tbcol) from {mt} where ts <= 1626739440001 and tbcol = 1 group by tgcol order by count(tbcol) desc"
         )
         tdLog.info(
             f"{tdSql.getData(0,0)} {tdSql.getData(0,1)} {tdSql.getData(0,2)} {tdSql.getData(0,3)} {tdSql.getData(0,4)} {tdSql.getData(0,5)} {tdSql.getData(0,6)}"
@@ -2412,7 +2413,7 @@ class TestStableQueryColumnFilter:
 
         tdLog.info(f"=============== step25")
         tdSql.query(
-            f"select count(tbcol1), avg(tbcol1), sum(tbcol1), min(tbcol1), max(tbcol1), first(tbcol1), last(tbcol1) from {mt} where tbcol1 = 1 group by tgcol1"
+            f"select count(tbcol1), avg(tbcol1), sum(tbcol1), min(tbcol1), max(tbcol1), first(tbcol1), last(tbcol1) from {mt} where tbcol1 = 1 group by tgcol1 order by count(tbcol1) desc"
         )
         tdLog.info(
             f"{tdSql.getData(0,0)} {tdSql.getData(0,1)} {tdSql.getData(0,2)} {tdSql.getData(0,3)} {tdSql.getData(0,4)} {tdSql.getData(0,5)} {tdSql.getData(0,6)}"
@@ -2420,7 +2421,7 @@ class TestStableQueryColumnFilter:
         tdSql.checkData(0, 0, 100)
 
         tdSql.query(
-            f"select count(tbcol1), avg(tbcol1), sum(tbcol1), min(tbcol1), max(tbcol1), first(tbcol1), last(tbcol1) from {mt} where tbcol1 = 1 and tbcol2 = 1  group by tgcol1"
+            f"select count(tbcol1), avg(tbcol1), sum(tbcol1), min(tbcol1), max(tbcol1), first(tbcol1), last(tbcol1) from {mt} where tbcol1 = 1 and tbcol2 = 1  group by tgcol1 order by count(tbcol1) desc"
         )
         tdLog.info(
             f"{tdSql.getData(0,0)} {tdSql.getData(0,1)} {tdSql.getData(0,2)} {tdSql.getData(0,3)} {tdSql.getData(0,4)} {tdSql.getData(0,5)} {tdSql.getData(0,6)}"
@@ -2428,7 +2429,7 @@ class TestStableQueryColumnFilter:
         tdSql.checkData(0, 0, 100)
 
         tdSql.query(
-            f"select count(tbcol1), avg(tbcol1), sum(tbcol1), min(tbcol1), max(tbcol1), first(tbcol1), last(tbcol1) from {mt} where tbcol1 = 1 and tbcol2 = 1 and tbcol3 = 1 group by tgcol1"
+            f"select count(tbcol1), avg(tbcol1), sum(tbcol1), min(tbcol1), max(tbcol1), first(tbcol1), last(tbcol1) from {mt} where tbcol1 = 1 and tbcol2 = 1 and tbcol3 = 1 group by tgcol1 order by count(tbcol1) desc"
         )
         tdLog.info(
             f"{tdSql.getData(0,0)} {tdSql.getData(0,1)} {tdSql.getData(0,2)} {tdSql.getData(0,3)} {tdSql.getData(0,4)} {tdSql.getData(0,5)} {tdSql.getData(0,6)}"
@@ -2436,7 +2437,7 @@ class TestStableQueryColumnFilter:
         tdSql.checkData(0, 0, 100)
 
         tdSql.query(
-            f"select count(tbcol1), avg(tbcol1), sum(tbcol1), min(tbcol1), max(tbcol1), first(tbcol1), last(tbcol1) from {mt} where tbcol1 = 1 and tbcol2 = 1 and tbcol3 = 1 and tbcol4 = 1 group by tgcol1"
+            f"select count(tbcol1), avg(tbcol1), sum(tbcol1), min(tbcol1), max(tbcol1), first(tbcol1), last(tbcol1) from {mt} where tbcol1 = 1 and tbcol2 = 1 and tbcol3 = 1 and tbcol4 = 1 group by tgcol1 order by count(tbcol1) desc"
         )
         tdLog.info(
             f"{tdSql.getData(0,0)} {tdSql.getData(0,1)} {tdSql.getData(0,2)} {tdSql.getData(0,3)} {tdSql.getData(0,4)} {tdSql.getData(0,5)} {tdSql.getData(0,6)}"
@@ -2444,7 +2445,7 @@ class TestStableQueryColumnFilter:
         tdSql.checkData(0, 0, 100)
 
         tdSql.query(
-            f"select count(tbcol1), avg(tbcol1), sum(tbcol1), min(tbcol1), max(tbcol1), first(tbcol1), last(tbcol1) from {mt} where tbcol1 = 1 and tbcol2 = 1 and tbcol3 = 1 and tbcol4 = 1 and tbcol5 = 1 group by tgcol1"
+            f"select count(tbcol1), avg(tbcol1), sum(tbcol1), min(tbcol1), max(tbcol1), first(tbcol1), last(tbcol1) from {mt} where tbcol1 = 1 and tbcol2 = 1 and tbcol3 = 1 and tbcol4 = 1 and tbcol5 = 1 group by tgcol1 order by count(tbcol1) desc"
         )
         tdLog.info(
             f"{tdSql.getData(0,0)} {tdSql.getData(0,1)} {tdSql.getData(0,2)} {tdSql.getData(0,3)} {tdSql.getData(0,4)} {tdSql.getData(0,5)} {tdSql.getData(0,6)}"
@@ -2453,7 +2454,7 @@ class TestStableQueryColumnFilter:
 
         tdLog.info(f"=============== step26")
         tdSql.query(
-            f"select count(tbcol1), avg(tbcol1), sum(tbcol1), min(tbcol1), max(tbcol1), first(tbcol1), last(tbcol1) from {mt} where ts < 1626739440001 group by tgcol2"
+            f"select count(tbcol1), avg(tbcol1), sum(tbcol1), min(tbcol1), max(tbcol1), first(tbcol1), last(tbcol1) from {mt} where ts < 1626739440001 group by tgcol2 order by count(tbcol1) desc"
         )
         tdLog.info(
             f"{tdSql.getData(0,0)} {tdSql.getData(0,1)} {tdSql.getData(0,2)} {tdSql.getData(0,3)} {tdSql.getData(0,4)} {tdSql.getData(0,5)} {tdSql.getData(0,6)}"
@@ -2461,7 +2462,7 @@ class TestStableQueryColumnFilter:
         tdSql.checkData(0, 0, 25)
 
         tdSql.query(
-            f"select count(tbcol1), avg(tbcol1), sum(tbcol1), min(tbcol1), max(tbcol1), first(tbcol1), last(tbcol1) from {mt} where ts < 1626739440001 and tbcol1 = 1 group by tgcol2"
+            f"select count(tbcol1), avg(tbcol1), sum(tbcol1), min(tbcol1), max(tbcol1), first(tbcol1), last(tbcol1) from {mt} where ts < 1626739440001 and tbcol1 = 1 group by tgcol2 order by count(tbcol1) desc"
         )
         tdLog.info(
             f"{tdSql.getData(0,0)} {tdSql.getData(0,1)} {tdSql.getData(0,2)} {tdSql.getData(0,3)} {tdSql.getData(0,4)} {tdSql.getData(0,5)} {tdSql.getData(0,6)}"
@@ -2469,7 +2470,7 @@ class TestStableQueryColumnFilter:
         tdSql.checkData(0, 0, 25)
 
         tdSql.query(
-            f"select count(tbcol1), avg(tbcol1), sum(tbcol1), min(tbcol1), max(tbcol1), first(tbcol1), last(tbcol1) from {mt} where ts < 1626739440001 and tbcol1 = 1 and tbcol2 = 1  group by tgcol2"
+            f"select count(tbcol1), avg(tbcol1), sum(tbcol1), min(tbcol1), max(tbcol1), first(tbcol1), last(tbcol1) from {mt} where ts < 1626739440001 and tbcol1 = 1 and tbcol2 = 1  group by tgcol2 order by count(tbcol1) desc"
         )
         tdLog.info(
             f"{tdSql.getData(0,0)} {tdSql.getData(0,1)} {tdSql.getData(0,2)} {tdSql.getData(0,3)} {tdSql.getData(0,4)} {tdSql.getData(0,5)} {tdSql.getData(0,6)}"
@@ -2477,7 +2478,7 @@ class TestStableQueryColumnFilter:
         tdSql.checkData(0, 0, 25)
 
         tdSql.query(
-            f"select count(tbcol1), avg(tbcol1), sum(tbcol1), min(tbcol1), max(tbcol1), first(tbcol1), last(tbcol1) from {mt} where ts < 1626739440001 and tbcol1 = 1 and tbcol2 = 1 and tbcol3 = 1 group by tgcol2"
+            f"select count(tbcol1), avg(tbcol1), sum(tbcol1), min(tbcol1), max(tbcol1), first(tbcol1), last(tbcol1) from {mt} where ts < 1626739440001 and tbcol1 = 1 and tbcol2 = 1 and tbcol3 = 1 group by tgcol2 order by count(tbcol1) desc"
         )
         tdLog.info(
             f"{tdSql.getData(0,0)} {tdSql.getData(0,1)} {tdSql.getData(0,2)} {tdSql.getData(0,3)} {tdSql.getData(0,4)} {tdSql.getData(0,5)} {tdSql.getData(0,6)}"
@@ -2485,7 +2486,7 @@ class TestStableQueryColumnFilter:
         tdSql.checkData(0, 0, 25)
 
         tdSql.query(
-            f"select count(tbcol1), avg(tbcol1), sum(tbcol1), min(tbcol1), max(tbcol1), first(tbcol1), last(tbcol1) from {mt} where ts < 1626739440001 and tbcol1 = 1 and tbcol2 = 1 and tbcol3 = 1 and tbcol4 = 1 group by tgcol2"
+            f"select count(tbcol1), avg(tbcol1), sum(tbcol1), min(tbcol1), max(tbcol1), first(tbcol1), last(tbcol1) from {mt} where ts < 1626739440001 and tbcol1 = 1 and tbcol2 = 1 and tbcol3 = 1 and tbcol4 = 1 group by tgcol2 order by count(tbcol1) desc"
         )
         tdLog.info(
             f"{tdSql.getData(0,0)} {tdSql.getData(0,1)} {tdSql.getData(0,2)} {tdSql.getData(0,3)} {tdSql.getData(0,4)} {tdSql.getData(0,5)} {tdSql.getData(0,6)}"
@@ -2493,7 +2494,7 @@ class TestStableQueryColumnFilter:
         tdSql.checkData(0, 0, 25)
 
         tdSql.query(
-            f"select count(tbcol1), avg(tbcol1), sum(tbcol1), min(tbcol1), max(tbcol1), first(tbcol1), last(tbcol1) from {mt} where ts < 1626739440001 and tbcol1 = 1 and tbcol2 = 1 and tbcol3 = 1 and tbcol4 = 1  and tbcol5 = 1 group by tgcol2"
+            f"select count(tbcol1), avg(tbcol1), sum(tbcol1), min(tbcol1), max(tbcol1), first(tbcol1), last(tbcol1) from {mt} where ts < 1626739440001 and tbcol1 = 1 and tbcol2 = 1 and tbcol3 = 1 and tbcol4 = 1  and tbcol5 = 1 group by tgcol2 order by count(tbcol1) desc"
         )
         tdLog.info(
             f"{tdSql.getData(0,0)} {tdSql.getData(0,1)} {tdSql.getData(0,2)} {tdSql.getData(0,3)} {tdSql.getData(0,4)} {tdSql.getData(0,5)} {tdSql.getData(0,6)}"

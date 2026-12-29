@@ -35,6 +35,7 @@ config parameters take effect correctly:
 """
 
 import os
+import re
 import shutil
 import threading
 import time
@@ -349,11 +350,29 @@ class TestFq05ConfigEffectiveness(FederatedQueryVersionedMixin):
         err_info = getattr(tdSql, 'error_info', '')
         self._rec_add(sql, error_errno=errno, error_info=err_info)
 
+    @staticmethod
+    def _normalize_baseline_text(text):
+        """Drop error detail suffixes and repr-artifact quotes for comparison.
+
+        Error detail suffixes ([source=..., type=..., remote_code=...,
+        remote_message=..., diag_kind=...]) carry provider-version-specific
+        text that the checked-in baseline cannot pin; FQ-25 asserts the detail
+        itself.  tdSql.error_info also leaves outer double quotes around a
+        message that contains an apostrophe (repr picks double quotes, then
+        only single quotes are stripped).  Normalise BOTH sides so a line whose
+        baseline already carries a suffix still compares on its stable text.
+        Allow a truncated tail: recorded messages are cut at the buffer end.
+        """
+        text = re.sub(r'^(ERROR -?0x[0-9a-fA-F]+: )"(.*)"$', r"\1\2",
+                      text, flags=re.MULTILINE)
+        return re.sub(r" \[source=[^\n]*$", "", text, flags=re.MULTILINE)
+
     def _check_baseline(self, name):
         """Write recorded blocks to tmp file and compare with baseline."""
         baseline_file = os.path.join(self._BASELINE_DIR, f"{name}.txt")
         tmp_file = baseline_file + ".tmp"
-        tmp_content = ExtSrcEnv.baseline_environment("\n".join(self._rec_blocks) + "\n")
+        tmp_content = self._normalize_baseline_text(
+            ExtSrcEnv.baseline_environment("\n".join(self._rec_blocks) + "\n"))
         os.makedirs(self._BASELINE_DIR, exist_ok=True)
         with open(tmp_file, "w") as f:
             f.write(tmp_content)
@@ -361,7 +380,7 @@ class TestFq05ConfigEffectiveness(FederatedQueryVersionedMixin):
 
         if os.path.isfile(baseline_file):
             with open(baseline_file, "r") as f:
-                baseline_content = f.read()
+                baseline_content = self._normalize_baseline_text(f.read())
             if tmp_content != baseline_content:
                 tmp_lines = tmp_content.splitlines()
                 base_lines = baseline_content.splitlines()

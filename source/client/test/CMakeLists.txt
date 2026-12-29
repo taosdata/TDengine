@@ -34,6 +34,11 @@ add_test(
         NAME clientResultBlockTest
         COMMAND clientTest --gtest_filter=ResultBlockValidationTest.*:ClientDeleteReplayTest.*
 )
+add_test(NAME clientIpWhitelistTest COMMAND clientTest --gtest_filter=IpWhitelistTest.*)
+add_test(
+        NAME clientSessionMetricTest
+        COMMAND clientTest --gtest_filter=SessionMetricLifecycleTest.*:SessionMetricPreflightTest.*:SessionMetricNullTest.*:SessionMetricReservationTest.*:SessionVnodeModifyTest.*:TmqConnRefTest.*
+)
 ADD_EXECUTABLE(connectOptionsTest connectOptionsTest.cpp)
 DEP_ext_gtest(connectOptionsTest)
 TARGET_LINK_LIBRARIES(
@@ -73,8 +78,12 @@ add_test(
         COMMAND tmqTest --gtest_filter=tmqStartTimestamp.*
 )
 add_test(
+        NAME tmqColumnPrecisionTest
+        COMMAND tmqTest --gtest_filter=tmqColumnPrecision.*
+)
+add_test(
         NAME tmqPollResponseTest
-        COMMAND tmqTest --gtest_filter=testCase.metadata_only_response_updates_begin_offset_Test:testCase.response_union_aliases_do_not_report_data_Test
+        COMMAND tmqTest --gtest_filter=testCase.metadata_only_response_updates_begin_offset_Test:testCase.response_union_aliases_do_not_report_data_Test:testCase.fetch_row_distinguishes_block_failure_from_eof_Test
 )
 
 ADD_EXECUTABLE(smlTest smlTest.cpp)
@@ -121,10 +130,14 @@ DEP_ext_gtest(stmt2Test)
 IF(NOT TD_DARWIN)
         DEP_ext_cppstub(stmt2Test)
 ENDIF()
-add_test(
-        NAME stmt2ErrorTest
-        COMMAND stmt2Test --gtest_filter=stmt2Case.bind_number_error_overrides_exec_result:stmt2Case.column_bind_error_overrides_exec_result:stmt2Case.query_refresh_error_matches_retained_result
-)
+set(STMT2_ERROR_TEST_FILTER "stmt2Case.bind_number_error_overrides_exec_result:stmt2Case.column_bind_error_overrides_exec_result:stmt2Case.query_refresh_error_matches_retained_result:stmt2Case.slow_log_conversion_*")
+IF(NOT TD_DARWIN)
+        string(APPEND STMT2_ERROR_TEST_FILTER ":Stmt2MonitorTest.close_preserves_semaphore_error:Stmt2MonitorTest.legacy_interlace_reprepare_waits_for_packing:Stmt2MonitorTest.interlace_reprepare_waits_for_schema_cleanup:Stmt2MonitorTest.insert_target_databases_are_unique:Stmt2MonitorTest.prepared_slow_log_retains_sql_charset:Stmt2MonitorTest.union_slow_log_converts_request_charset")
+        string(APPEND STMT2_ERROR_TEST_FILTER ":Stmt2MonitorTest.interlace_readers_wait_for_schema_cleanup:Stmt2MonitorTest.interlace_fields_wait_for_schema_cleanup:Stmt2MonitorTest.interlace_recorded_bind_waits_for_schema_cleanup:Stmt2MonitorTest.interlace_recorded_async_bind_waits_for_schema_cleanup:Stmt2MonitorTest.legacy_reprepare_preserves_thread_create_error:Stmt2MonitorTest.legacy_interlace_packing_failure_counts_once:Stmt2MonitorTest.prepared_update_preserves_original_across_batches")
+        string(APPEND STMT2_ERROR_TEST_FILTER ":Stmt2MonitorTest.interlace_async_bind_dispatches_during_schema_cleanup:Stmt2MonitorTest.interlace_async_column_bind_dispatches_during_schema_cleanup:Stmt2MonitorTest.interlace_schema_retry_preserves_thread_create_error:Stmt2MonitorTest.null_bind_reports_current_error:Stmt2MonitorTest.legacy_union_errstr_preserves_execution_result")
+        string(APPEND STMT2_ERROR_TEST_FILTER ":Stmt2MonitorTest.legacy_interlace_preserves_newer_packing_error:Stmt2MonitorTest.legacy_interlace_bind_error_retains_detail")
+ENDIF()
+add_test(NAME stmt2ErrorTest COMMAND stmt2Test --gtest_filter=${STMT2_ERROR_TEST_FILTER})
 TARGET_LINK_LIBRARIES(
         stmt2Test PRIVATE
         os util common transport parser catalog scheduler ${TAOS_NATIVE_LIB_STATIC} qcom executor function
@@ -228,6 +241,7 @@ IF(TD_LINUX)
                 COMMAND stmt2Test
         )
         set_tests_properties(stmt2Test stmt2ErrorTest PROPERTIES
+                RESOURCE_LOCK stmt2_database
                 ENVIRONMENT "ASAN_OPTIONS=detect_odr_violation=0:detect_leaks=1:halt_on_error=1:exitcode=1;LSAN_OPTIONS=exitcode=1"
                 FAIL_REGULAR_EXPRESSION "ERROR: AddressSanitizer;ERROR: LeakSanitizer;AddressSanitizer:DEADLYSIGNAL;SUMMARY: AddressSanitizer"
         )
@@ -549,3 +563,32 @@ add_test(
 )
 set_tests_properties(driverIsolationTest.concurrent PROPERTIES
         ENVIRONMENT "TDENGINE_DRIVER=native")
+
+# The Windows wrapper integration tests need a loadable driver with a sibling
+# dependency. Produce those fixtures during the normal BUILD_TEST build instead
+# of invoking a compiler from pytest. The numeric dependency suffix keeps the
+# fixture distinct from any DLL already installed on the runner.
+if(TD_WINDOWS)
+    set(TD_COLOCATED_FIXTURE_DIR
+        "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/windows-colocated-fixtures")
+    set(TD_COLOCATED_FIXTURE_LIB_DIR
+        "${CMAKE_CURRENT_BINARY_DIR}/windows-colocated-fixtures")
+
+    add_library(tdColocatedDependencyFixture SHARED
+        fixtures/windows_colocated_dependency.c)
+    set_target_properties(tdColocatedDependencyFixture PROPERTIES
+        PREFIX ""
+        OUTPUT_NAME "tdengine_colocated_dependency_6765327128"
+        RUNTIME_OUTPUT_DIRECTORY "${TD_COLOCATED_FIXTURE_DIR}"
+        ARCHIVE_OUTPUT_DIRECTORY "${TD_COLOCATED_FIXTURE_LIB_DIR}")
+
+    add_library(tdColocatedDriverFixture SHARED
+        fixtures/windows_colocated_driver.c)
+    target_link_libraries(tdColocatedDriverFixture
+        PRIVATE tdColocatedDependencyFixture)
+    set_target_properties(tdColocatedDriverFixture PROPERTIES
+        PREFIX ""
+        OUTPUT_NAME "taosnative"
+        RUNTIME_OUTPUT_DIRECTORY "${TD_COLOCATED_FIXTURE_DIR}"
+        ARCHIVE_OUTPUT_DIRECTORY "${TD_COLOCATED_FIXTURE_LIB_DIR}")
+endif()

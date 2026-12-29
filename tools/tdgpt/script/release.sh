@@ -93,6 +93,12 @@ if [ -d "${top_dir}/skills" ]; then
   find "${install_dir}/skills" -type f \( -name "*.pyc" -o -name "*.pyo" \) -delete 2>/dev/null || :
 fi
 
+# Documentation files
+if [ -d "${top_dir}/doc" ]; then
+  mkdir -p "${install_dir}/doc"
+  cp -R "${top_dir}/doc/." "${install_dir}/doc/"
+fi
+
 if [ -f "${cfg_dir}/${serverName}.service" ]; then
   cp ${cfg_dir}/${serverName}.service ${install_dir}/cfg || :
 fi
@@ -149,6 +155,12 @@ else
   rm -f "${version_file}.bak"
   echo "Version updated to ${version} in ${version_file}"
 fi
+
+source_commit=$(git -C "${top_dir}" rev-parse --verify HEAD 2>/dev/null) || source_commit=unknown
+if [ "${source_commit}" = unknown ]; then
+  echo "Warning: source Git commit unavailable; version output will show unknown" >&2
+fi
+printf '{"commit":"%s"}\n' "${source_commit}" > "${lib_install_dir}/taosanalytics/build-info.json"
 
 # copy model files
 model_dir=${model_dir:-""}

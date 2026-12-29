@@ -42,7 +42,11 @@ int32_t qwDbgValidateStatus(QW_FPARAMS_DEF, int8_t oriStatus, int8_t newStatus, 
   int32_t code = 0;
 
   if (oriStatus == newStatus) {
-    if (dynamicTask || newStatus == JOB_TASK_STATUS_EXEC || newStatus == JOB_TASK_STATUS_FAIL) {
+    /* EXEC/FAIL are re-reported routinely. SUCC is too: concurrent fetch handlers draining the
+     * same ended task can each report completion, and the second must be a no-op rather than
+     * turning a successful end-of-stream fetch into an error response. */
+    if (dynamicTask || newStatus == JOB_TASK_STATUS_EXEC || newStatus == JOB_TASK_STATUS_FAIL ||
+        newStatus == JOB_TASK_STATUS_SUCC) {
       *ignore = true;
       return TSDB_CODE_SUCCESS;
     }

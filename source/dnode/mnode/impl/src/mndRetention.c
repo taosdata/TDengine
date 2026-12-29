@@ -724,10 +724,11 @@ static int32_t mndSaveRetentionProgress(SMnode *pMnode, int32_t id) {
     if (terrno != 0) code = terrno;
     TAOS_RETURN(code);
   }
-  mInfo("retention:%d, trans:%d, used to update retention progress.", id, pTrans->id);
+  mDebug("retention:%d, trans:%d, used to update retention progress.", id, pTrans->id);
 
   mndTransSetDbName(pTrans, dbname, NULL);
 
+  bool allFinished = true;
   pIter = NULL;
   while (1) {
     SRetentionDetailObj *pDetail = NULL;
@@ -741,10 +742,12 @@ static int32_t mndSaveRetentionProgress(SMnode *pMnode, int32_t id) {
           pDetail->id, pTrans->id, pDetail->vgId, pDetail->dnodeId, pDetail->numberFileset, pDetail->finished,
           pDetail->newNumberFileset, pDetail->newFinished);
 
-      pDetail->numberFileset = pDetail->newNumberFileset;
-      pDetail->finished = pDetail->newFinished;
+      // Keep the SDB row unchanged until the transaction commits.
+      SRetentionDetailObj detail = *pDetail;
+      detail.numberFileset = detail.newNumberFileset;
+      detail.finished = detail.newFinished;
 
-      SSdbRaw *pCommitRaw = mndRetentionDetailActionEncode(pDetail);
+      SSdbRaw *pCommitRaw = mndRetentionDetailActionEncode(&detail);
       if (pCommitRaw == NULL) {
         sdbCancelFetch(pMnode->pSdb, pIter);
         sdbRelease(pMnode->pSdb, pDetail);
@@ -766,33 +769,11 @@ static int32_t mndSaveRetentionProgress(SMnode *pMnode, int32_t id) {
         mndTransDrop(pTrans);
         TAOS_RETURN(code);
       }
-    }
-
-    sdbRelease(pMnode->pSdb, pDetail);
-  }
-
-  bool allFinished = true;
-  pIter = NULL;
-  while (1) {
-    SRetentionDetailObj *pDetail = NULL;
-    pIter = sdbFetch(pMnode->pSdb, SDB_RETENTION_DETAIL, pIter, (void **)&pDetail);
-    if (pIter == NULL) break;
-
-    if (pDetail->id == id) {
       mInfo("retention:%d, trans:%d, check retention finished, vgId:%d, dnodeId:%d, numberFileset:%d, finished:%d",
-            pDetail->id, pTrans->id, pDetail->vgId, pDetail->dnodeId, pDetail->numberFileset, pDetail->finished);
-
-      if (pDetail->numberFileset == -1 && pDetail->finished == -1) {
+            detail.id, pTrans->id, detail.vgId, detail.dnodeId, detail.numberFileset, detail.finished);
+      if ((detail.numberFileset == -1 && detail.finished == -1) ||
+          (detail.numberFileset != -1 && detail.finished != -1 && detail.numberFileset != detail.finished)) {
         allFinished = false;
-        sdbCancelFetch(pMnode->pSdb, pIter);
-        sdbRelease(pMnode->pSdb, pDetail);
-        break;
-      }
-      if (pDetail->numberFileset != -1 && pDetail->finished != -1 && pDetail->numberFileset != pDetail->finished) {
-        allFinished = false;
-        sdbCancelFetch(pMnode->pSdb, pIter);
-        sdbRelease(pMnode->pSdb, pDetail);
-        break;
       }
     }
 
@@ -834,7 +815,7 @@ static int32_t mndSaveRetentionProgress(SMnode *pMnode, int32_t id) {
           mndTransDrop(pTrans);
           TAOS_RETURN(code);
         }
-        mInfo("retention:%d, add drop retentionDetail action", pDetail->detailId);
+        mDebug("retention:%d, add drop retentionDetail action", pDetail->detailId);
       }
 
       sdbRelease(pMnode->pSdb, pDetail);
@@ -897,10 +878,10 @@ static void mndRetentionPullup(SMnode *pMnode) {
 
   for (int32_t i = 0; i < taosArrayGetSize(pArray); ++i) {
     int32_t *pId = taosArrayGet(pArray, i);
-    mInfo("begin to pull up retention:%d", *pId);
+    mDebug("begin to pull up retention:%d", *pId);
     SRetentionObj *pObj = mndAcquireRetention(pMnode, *pId);
     if (pObj != NULL) {
-      mInfo("retention:%d, begin to pull up", pObj->id);
+      mDebug("retention:%d, begin to pull up", pObj->id);
       mndRetentionSendProgressReq(pMnode, pObj);
       if ((code = mndSaveRetentionProgress(pMnode, pObj->id)) != 0) {
         mError("retention:%d, failed to save retention progress since %s", pObj->id, tstrerror(code));

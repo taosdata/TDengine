@@ -445,6 +445,7 @@ func TestBuildRESTfulDSNToken(t *testing.T) {
 	// a valid token is sent verbatim: the driver does not unescape the DSN
 	// bearerToken parameter, so escaping it here would send the escaped form
 	dsn := buildRESTfulDSN("root", "taosdata", "http", "127.0.0.1", 6041, "audit", "abc.def_123-xyz")
+	assert.True(t, strings.HasPrefix(dsn, "@http(127.0.0.1:6041)/audit?"))
 	assert.Contains(t, dsn, "&bearerToken=abc.def_123-xyz")
 	// only the two intended query parameters survive
 	assert.Equal(t, 1, strings.Count(dsn, "&"))
@@ -455,20 +456,20 @@ func TestBuildRESTfulDSNToken(t *testing.T) {
 }
 
 func TestValidateBearerToken(t *testing.T) {
-	assert.NoError(t, validateBearerToken(""))
-	assert.NoError(t, validateBearerToken("ABmTXHdQAN9au7w4JcXcp4gpXgrDxLxhjaIOiumuA8f1"))
+	assert.NoError(t, ValidateBearerToken(""))
+	assert.NoError(t, ValidateBearerToken("ABmTXHdQAN9au7w4JcXcp4gpXgrDxLxhjaIOiumuA8f1"))
 	// the driver splits a parameter on the first '=' only, so a padded token
 	// keeps its full value and must not be rejected
-	assert.NoError(t, validateBearerToken("AbC12xY="))
+	assert.NoError(t, ValidateBearerToken("AbC12xY="))
 
 	// '&' appends driver parameters (e.g. skipVerify), '/' moves the boundary
 	// the driver uses to find the database name, and whitespace would be
 	// written into the Authorization header
-	assert.Error(t, validateBearerToken("x&skipVerify=true"))
-	assert.Error(t, validateBearerToken("a/b"))
-	assert.Error(t, validateBearerToken("a b"))
-	assert.Error(t, validateBearerToken("a\tb"))
-	assert.Error(t, validateBearerToken("a\nb"))
+	assert.Error(t, ValidateBearerToken("x&skipVerify=true"))
+	assert.Error(t, ValidateBearerToken("a/b"))
+	assert.Error(t, ValidateBearerToken("a b"))
+	assert.Error(t, ValidateBearerToken("a\tb"))
+	assert.Error(t, ValidateBearerToken("a\nb"))
 }
 
 // skipVerify comes from configuration — the only place an operator can turn

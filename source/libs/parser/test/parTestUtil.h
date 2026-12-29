@@ -49,10 +49,14 @@ class ParserTestBase : public testing::Test {
   // Exec mode produced by the last successful internal parse/translate/
   // calculateConstant pipeline.  Used to assert the empty-result shortcut.
   int32_t getLastExecMode() const;
+  // Error message written to SParseContext::pMsg by the last run/runAsyncOnly call.
+  std::string getLastMsg() const;
   // Parse-only check (no translate/catalog). For grammar that cannot be
   // exercise through the full translate path in the unit-test mock catalog
   // (e.g. virtual tables), or when only the parse tree is of interest.
   void runParseOnly(const std::string& sql, int32_t expect = TSDB_CODE_SUCCESS);
+  // Parse + collectMetaKey only; expects collectMetaKey() to return `expect`.
+  void runCollectMetaKeyOnly(const std::string& sql, int32_t expect);
   // EXT tests need async-only mode because the sync translate path never consults
   // the SParseMetaCache (which is where mock EXT source/table meta lives).
   void runAsyncOnly(const std::string& sql, int32_t expect = TSDB_CODE_SUCCESS,

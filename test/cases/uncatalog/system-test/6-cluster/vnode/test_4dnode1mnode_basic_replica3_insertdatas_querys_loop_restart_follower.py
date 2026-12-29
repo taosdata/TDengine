@@ -290,6 +290,7 @@ class Test4dnode1mnodeBasicReplica3InsertdatasQuerysLoopRestartFollower:
         Since: xxx
 
         Labels: common,ci,integration,functional
+
         Jira: xxx
 
         Catalog:

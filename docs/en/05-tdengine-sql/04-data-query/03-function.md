@@ -15,6 +15,10 @@ Expression functions are divided into three categories based on the **input-to-o
 
 3. **Set Functions**: Multiple input rows produce one or more result rows (N → M, where M ≥ 1). The number of output rows is determined by the function semantics, parameters, or data. M=1 is a degenerate case (e.g., `TOP(col,1)`); the difference from aggregate functions is that aggregate functions always output exactly 1 row while set functions may output more than 1. The difference from scalar functions is that each output row of a set function may depend on multiple input rows (e.g., neighboring row context), whereas scalar functions depend only on the current row.
 
+### Window Function Description
+
+Window functions with an `OVER` clause preserve one output row for each input row (N → N) and can compute within partitions and window frames. Some existing aggregate, selection, and cumulative functions support this usage; dedicated window functions require `OVER`. The ordinary function classification, nesting rules, and co-location rules on this page apply to calls without `OVER`. For the syntax, execution order, and restrictions of calls with `OVER`, see [Window Functions](./07-window-function.md). Dedicated functions are described under [Window Functions](#window-functions) below.
+
 ### Table Function Classification
 
 In addition to the three expression function types above, functions also include **table functions**. A table function returns a row set and is used as a query table source; its parameters (including whether it accepts a table) are defined by the specific function. It is independent of the scalar, aggregate, and set classification based on the input-to-output row relationship.
@@ -40,7 +44,7 @@ Beyond the three primary categories, some functions also have an **orthogonal at
 The pipeline attribute can appear in both aggregate and set function categories:
 
 - **Pipeline Aggregate Functions** (N→1): FIRST, LAST, LAST_ROW, MAX, MIN, MODE
-- **Pipeline Set Functions** (N→M): LAG, LEAD, FILL_FORWARD, CSUM, MAVG, STATECOUNT, STATEDURATION, DIFF, DERIVATIVE, TOP, BOTTOM, SAMPLE, TAIL, UNIQUE, COLS
+- **Pipeline Set Functions** (N→M): LAG, LEAD, FILL_FORWARD, CSUM, MAVG, STATECOUNT, STATEDURATION, DIFF, DERIVATIVE, TOP, BOTTOM, SAMPLE, SAMPLE_M4, TAIL, UNIQUE, COLS
 
 #### Core Characteristics
 
@@ -51,7 +55,7 @@ Pipeline functions are divided into two types based on their computation mode:
 | Mode | Description | Representative Functions |
 |------|-------------|--------------------------|
 | **Row-by-Row Transformation** | Scans input row by row in order; each row is processed by the function to produce a corresponding output row; computation may depend on context (neighboring rows, cumulative state, sliding window, etc.), but output rows maintain positional correspondence with input rows | LAG, LEAD, FILL_FORWARD, CSUM, MAVG, STATECOUNT, STATEDURATION, DIFF, DERIVATIVE |
-| **Subset Selection** | Selects a subset of original rows from the full input based on sorting, random sampling, or positional criteria; each selected row is still a complete original row with unchanged timestamp and column values | FIRST, LAST, LAST_ROW, MAX, MIN, MODE, TOP, BOTTOM, SAMPLE, TAIL, UNIQUE |
+| **Subset Selection** | Selects a subset of original rows from the full input based on sorting, random sampling, or positional criteria; each selected row is still a complete original row with unchanged timestamp and column values | FIRST, LAST, LAST_ROW, MAX, MIN, MODE, TOP, BOTTOM, SAMPLE, SAMPLE_M4, TAIL, UNIQUE |
 
 #### Execution Order When Coexisting with Other Functions
 
@@ -128,7 +132,7 @@ The nesting and co-location rules below apply to scalar, aggregate, and set func
 
 ### Uniqueness Constraint When Scalar and Pipeline Functions Coexist
 
-When pipeline functions are present and the SELECT clause also contains scalar expressions, pipeline functions that **select a specific subset** from the input (FIRST, LAST, LAST_ROW, MAX, MIN, MODE, TOP, BOTTOM, SAMPLE, TAIL, UNIQUE) may have at most **one** such function; pipeline set functions that perform **row-by-row transformation** on input rows (LAG, LEAD, FILL_FORWARD, CSUM, MAVG, STATECOUNT, STATEDURATION, DIFF, DERIVATIVE) are not subject to this constraint, but multiple set functions coexisting must still satisfy the equal output row count requirement.
+When pipeline functions are present and the SELECT clause also contains scalar expressions, pipeline functions that **select a specific subset** from the input (FIRST, LAST, LAST_ROW, MAX, MIN, MODE, TOP, BOTTOM, SAMPLE, SAMPLE_M4, TAIL, UNIQUE) may have at most **one** such function; as an exception, multiple `SAMPLE_M4` calls share a single selected row set and can coexist with scalar expressions from those rows. Pipeline set functions that perform **row-by-row transformation** on input rows (LAG, LEAD, FILL_FORWARD, CSUM, MAVG, STATECOUNT, STATEDURATION, DIFF, DERIVATIVE) are not subject to this constraint, but multiple set functions coexisting must still satisfy the equal output row count requirement.
 
 > - Valid: `SELECT abs(voltage), MAX(voltage) FROM meters` — only one subset-selection pipeline function, row context is unambiguous
 > - Invalid: `SELECT abs(voltage), MAX(voltage), MIN(current) FROM meters` — two subset-selection pipeline functions, each anchoring a different row, scalar row context is ambiguous
@@ -201,11 +205,13 @@ ASIN(expr)
 
 ```sql
 ATAN(expr)
+ATAN(y, x)
+ATAN2(y, x)
 ```
 
 **Function Classification**: Scalar function.
 
-**Function Description**: Gets the arctangent of the specified field.
+**Function Description**: The single-argument form returns the arctangent of `expr`. The two-argument forms return the arctangent of `y/x`, using the signs of `y` and `x` to determine the quadrant. Results are in radians. If either argument is NULL, the result is NULL. If `x` is 0 and `y` is nonzero, the result is positive or negative π/2. If both arguments are 0, the result is 0.
 
 **Return Type**: DOUBLE.
 
@@ -227,14 +233,11 @@ BIT_COUNT(expr)
 
 **Function Description**: Returns the number of bits set to 1 in the binary representation of `expr` (population count). Numeric, temporal and textual arguments are counted as 64-bit integers; binary arguments are counted byte by byte.
 
-**Version**: v3.5.0.0
+**Version**: v3.4.5.0
 
-**Return Type**: BIGINT. Numeric, temporal and textual arguments return 0 to 64; `VARBINARY`, `BLOB` and `MEDIUMBLOB` arguments return 0 to 8 × byte length, which may exceed 64.
+**Return Type**: BIGINT. Numeric, temporal and textual arguments return 0 to 64; `VARBINARY`, `BLOB` and `MEDIUMBLOB` arguments return 0 to 8 × byte length.
 
-**Applicable Data Types**
-
-- `expr`: TINYINT, SMALLINT, INT, BIGINT and their unsigned variants, BOOL, FLOAT, DOUBLE, DECIMAL, VARCHAR, NCHAR, VARBINARY, BLOB, MEDIUMBLOB, TIMESTAMP.
-- JSON and GEOMETRY are not supported.
+**Applicable Data Types**: TINYINT, SMALLINT, INT, BIGINT and their unsigned variants, BOOL, FLOAT, DOUBLE, DECIMAL, VARCHAR, NCHAR, VARBINARY, BLOB, MEDIUMBLOB, TIMESTAMP.
 
 **Nested Subquery Support**: Applicable to both inner and outer queries.
 
@@ -243,77 +246,59 @@ BIT_COUNT(expr)
 **Usage Notes**
 
 - Returns NULL when `expr` is NULL.
-- Signed integers are counted in 64-bit two's complement, so `BIT_COUNT(-1)` returns 64 and `BIT_COUNT(-2)` returns 63.
+- Signed integers are counted in 64-bit two's complement.
 - Unsigned integers are zero-extended to 64 bits before counting.
 - BOOL TRUE is treated as 1 and FALSE as 0.
-- FLOAT, DOUBLE and DECIMAL are rounded to the nearest integer (half away from zero) first. NaN, positive or negative infinity, and values outside the BIGINT range after rounding return NULL. For example, `BIT_COUNT(2.9)` returns 2 (2.9 rounds to 3, which has two bits set) and `BIT_COUNT(-2.9)` returns 63 (rounded to -3).
+- FLOAT, DOUBLE and DECIMAL are rounded to the nearest integer (half away from zero) first, then counted in 64-bit two's complement; NaN, positive or negative infinity, and values outside the BIGINT range after rounding return NULL.
 - VARCHAR and NCHAR are parsed as a decimal integer prefix: leading blanks are skipped, an optional sign is accepted, and parsing stops at the first non-digit character. Text that cannot be parsed returns 0; an integer prefix beyond the BIGINT range saturates at the BIGINT boundary without a warning.
-- VARBINARY, BLOB and MEDIUMBLOB are counted bit by bit over the raw bytes without numeric parsing or charset conversion. An empty value returns 0, and the result may exceed 64.
-- TIMESTAMP is formatted in the connection time zone as the decimal value `YYYYMMDDHHMMSS` (the MySQL `+0` numeric context), with the fractional second rounded to the nearest second and `.5` or above carrying into the next second. The resulting value is counted in 64-bit two's complement. The same timestamp text produces the same result in any session time zone; the same epoch value may produce different results in different session time zones.
+- VARBINARY, BLOB and MEDIUMBLOB are counted bit by bit over the raw bytes without numeric parsing or charset conversion; an empty value returns 0.
+- TIMESTAMP is formatted in the connection time zone as the decimal value `YYYYMMDDHHMMSS`, with the fractional second rounded to the nearest second; the resulting value is then counted in 64-bit two's complement.
 
-**Compatibility Differences from MySQL 8.0**
-
-- Return type: the MySQL documentation describes an unsigned 64-bit integer; TDengine returns `BIGINT`. The numeric semantics are the same.
-- Floating point and fixed point arguments: both round to the nearest integer (half away from zero) and produce the same result.
-- TIMESTAMP: both use the `+0` `YYYYMMDDHHMMSS` numeric context. MySQL `DATETIME` covers years 1000 to 9999, while the TDengine `TIMESTAMP` range is engine-defined; text outside that range fails at the `CAST` stage.
-- Floating point special and out-of-range values: NaN, +/-Infinity and values outside the 64-bit integer range after rounding return NULL in TDengine, whereas MySQL results vary by version and conversion rule.
-- Text arguments: TDengine emits no per-row warning and saturates an overflowing integer prefix to the signed 64-bit boundary; MySQL follows its unsigned 64-bit and warning rules.
-- Binary arguments: both count bits in the binary value and the result may exceed 64. TDengine does not support the `b'...'` bit literal; use `CAST(... AS VARBINARY)` instead.
-- Other types: TDengine rejects JSON and GEOMETRY arguments at translation time.
-
-**Example**
+### BIN
 
 ```sql
-taos> select bit_count(29);
- bit_count(29) |
-================
-             4 |
+BIN(expr)
+```
 
-taos> select bit_count(0), bit_count(-1), bit_count(-2);
- bit_count(0) | bit_count(-1) | bit_count(-2) |
-==============================================
-            0 |            64 |            63 |
+**Function Classification**: Scalar function.
 
-taos> select bit_count(2.9), bit_count(2.5), bit_count(-2.9);
- bit_count(2.9) | bit_count(2.5) | bit_count(-2.9) |
-===================================================
-              2 |              2 |               63 |
+**Function Description**: Returns the binary string representation of `expr` interpreted as a 64-bit integer. This is equivalent to MySQL `CONV(expr,10,2)`.
 
-taos> select bit_count(cast(2.9 as decimal(5,1)));
- bit_count(cast(2.9 as decimal(5,1))) |
-=======================================
-                                     2 |
+**Version**: v3.4.5.0
 
-taos> select bit_count(cast('ABCD' as varbinary));
- bit_count(cast('ABCD' as varbinary)) |
-=======================================
-                                     9 |
+**Return Type**: VARCHAR, at most 64 characters without leading zeros.
 
-taos> select bit_count(cast('2026-11-23 15:45:22' as timestamp));
- bit_count(cast('2026-11-23 15:45:22' as timestamp)) |
-======================================================
-                                                   20 |
+**Applicable Data Types**: TINYINT, SMALLINT, INT, BIGINT and their unsigned variants, BOOL, FLOAT, DOUBLE, DECIMAL, VARCHAR, NCHAR, TIMESTAMP.
 
-taos> select bit_count(cast(2.9 as double)), bit_count('12abc'), bit_count('abc');
- bit_count(cast(2.9 as double)) | bit_count('12abc') | bit_count('abc') |
-=========================================================================
-                              2 |                  2 |                0 |
+**Nested Subquery Support**: Applicable to both inner and outer queries.
 
-taos> select bit_count(null);
- bit_count(null) |
-==================
- NULL            |
+**Applicable to**: Tables and supertables.
 
-taos> select bit_count(1e308);
- bit_count(1e308) |
-===================
- NULL             |
+**Usage Notes**
+
+- Returns NULL when `expr` is NULL.
+- Signed integers are printed in 64-bit two's complement, so negative values produce exactly 64 characters; unsigned integers are zero-extended and leading zeros are omitted.
+- BOOL TRUE is treated as 1 and FALSE as 0.
+- FLOAT, DOUBLE and DECIMAL are rounded to the nearest integer (half away from zero) first; NaN, infinities and values outside the BIGINT range return NULL.
+- VARCHAR and NCHAR are parsed as a decimal integer prefix: leading blanks are skipped, an optional sign is accepted, parsing stops at the first non-digit, and text that cannot be parsed returns 0. Overflow saturates at the BIGINT boundary without a warning.
+- TIMESTAMP is formatted in the connection time zone as `YYYYMMDDHHMMSS` before printing.
+- `VARBINARY`, `BLOB`, `MEDIUMBLOB`, `JSON` and `GEOMETRY` are not supported.
+
+**Examples**
+
+```sql
+SELECT BIN(12);                                  -- '1100'
+SELECT BIN(0);                                   -- '0'
+SELECT BIN(-1);                                  -- 64 '1' characters
+SELECT BIN('12abc');                             -- '1100'
+SELECT BIN(CAST(18446744073709551615 AS BIGINT UNSIGNED)); -- 64 '1' characters
 ```
 
 ### CEIL
 
 ```sql
 CEIL(expr)
+CEILING(expr)
 ```
 
 **Function Classification**: Scalar function.
@@ -328,7 +313,7 @@ CEIL(expr)
 
 **Nested Subquery Support**: Applicable to both inner and outer queries.
 
-**Usage Notes**: Can only be used with normal columns, selection, and projection functions, not with aggregation functions.
+**Usage Notes**: Can only be used with normal columns, selection, and projection functions, not with aggregation functions. `CEILING` is a synonym for `CEIL`; it returns identical values and types for all inputs, including `NULL`, negative numbers, and exact-value numeric types.
 
 ### CORR
 
@@ -474,15 +459,46 @@ LOG(expr1[, expr2])
 
 **Usage Notes**: Can only be used with normal columns, selection, and projection functions, not with aggregation functions.
 
+### LOG2
+
+```sql
+LOG2(expr)
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: Returns the base-2 logarithm of a numeric expression. Exact powers of two return the exact integer exponent, matching MySQL; for example, `LOG2(1024)` returns 10 and `LOG2(536870912)` returns 29. Results can differ in the last bit from `LOG(expr, 2)`. NULL, zero, and negative inputs return NULL.
+
+**Return Type**: DOUBLE.
+
+**Applicable Data Types**: Numeric types and NULL.
+
+**Applicable to**: Tables and supertables.
+
+### LOG10
+
+```sql
+LOG10(expr)
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: Returns the base-10 logarithm of a numeric expression, equivalent to `LOG(expr, 10)`. Returns NULL if the input is NULL or not greater than zero.
+
+**Return Type**: DOUBLE.
+
 ### POW
 
 ```sql
 POW(expr1, expr2)
+POWER(expr1, expr2)
 ```
 
 **Function Classification**: Scalar function.
 
 **Function Description**: Gets the power of expr1 raised to the exponent expr2.
+
+**Synonym**: `POWER` is a synonym of `POW`; both have identical semantics and return values.
 
 **Return Type**: DOUBLE.
 
@@ -504,7 +520,7 @@ ROUND(expr[, digits])
 
 **Function Description**: Obtains the rounded result of the specified field.
 
-**Return Result Type**: Consistent with the original data type of the specified field.
+**Return Result Type**: For `DECIMAL64`/`DECIMAL` inputs the result is DECIMAL; integer inputs return BIGINT; `FLOAT`/`DOUBLE` inputs return DOUBLE. For DECIMAL inputs, the result precision and scale depend on `digits` as described below.
 
 **Applicable Data Types**:
 
@@ -522,7 +538,9 @@ ROUND(expr[, digits])
 - If the input value is of INTEGER type, regardless of the value of `digits`, it will only return INTEGER type, without retaining decimals.
 - `digits` greater than zero means operating on the decimal places, rounding to `digits` decimal places. If the number of decimal places is less than `digits`, no rounding operation is performed, and it is returned directly.
 - `digits` less than zero means discarding the decimal places and rounding the number to the left of the decimal point by `digits` places. If the number of places to the left of the decimal point is less than `digits`, returns 0.
-- Since the DECIMAL type is not yet supported, this function will use DOUBLE and FLOAT to represent results containing decimals, but DOUBLE and FLOAT have precision limits, and using this function may be meaningless when there are too many digits.
+- `DECIMAL64` and `DECIMAL` inputs are supported. Exact values are rounded half away from zero (for example, 2.5 becomes 3 and -2.5 becomes -3), while `FLOAT` and `DOUBLE` inputs keep the C library `round()` behavior.
+- For DECIMAL inputs with input precision `p` and scale `s`, a constant `digits` that requires fewer decimal places sets the result scale to `digits` (or 0 when `digits` is negative) and the precision to `(p-s)+1+digits` for non-negative `digits`, or `(p-s)+|digits|` for negative `digits`. A DECIMAL64 result is promoted to DECIMAL128 when its precision exceeds 18. A non-constant `digits` copies the input type attributes. If the rounded value does not fit the result precision, NULL is returned.
+- Any `|digits|` greater than 30 is truncated to 30.
 - Can only be used with regular columns, selection (Selection), projection (Projection) functions, and cannot be used with aggregation (Aggregation) functions.
 - `digits` is supported from version 3.3.3.0.
 
@@ -603,6 +621,24 @@ TAN(expr)
 **Applicable to**: Tables and supertables.
 
 **Usage Instructions**: Can only be used with regular columns, selection (Selection), projection (Projection) functions, and cannot be used with aggregation (Aggregation) functions.
+
+### COT
+
+```sql
+COT(expr)
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: Returns the cotangent of `expr`, expressed in radians. Returns `NULL` for a `NULL` input. A zero input causes the query to return an out-of-range error.
+
+**Return Result Type**: DOUBLE.
+
+**Applicable Data Types**: Numeric types, including `DECIMAL`.
+
+**Nested Subquery Support**: Applicable to both inner and outer queries.
+
+**Applicable to**: Tables and supertables.
 
 ### PI
 
@@ -769,7 +805,7 @@ MOD(expr1, expr2)
 
 **Version**: ver-3.3.3.0
 
-**Return Type**: DOUBLE.
+**Return Type**: `DECIMAL` when one argument is `DECIMAL` and the other is an integer or `DECIMAL`, with precision and scale following the remainder operator rules. Mixing `DECIMAL` and floating-point arguments returns `DOUBLE`. Mixing `DECIMAL` and `NULL` yields the `NULL` type; otherwise, the return type is `DOUBLE`.
 
 **Applicable Data Types**: Numeric type.
 
@@ -796,6 +832,181 @@ taos> SELECT MOD(1, 0);
          mod(1,0)          |
 ============================
  NULL                      |
+Query OK, 1 row(s) in set
+```
+
+### OCT
+
+```sql
+OCT(N)
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: Returns the octal string representation of `N`, equivalent to MySQL's `CONV(N,10,8)`. `N` is treated as an unsigned 64-bit integer.
+
+**Version**: `v3.4.5.0`
+
+**Return Type**: `VARCHAR`, up to 22 characters long.
+
+**Applicable Data Types**:
+
+- `N`: TINYINT, SMALLINT, INT, BIGINT and their unsigned variants, BOOL, FLOAT, DOUBLE, DECIMAL, VARCHAR, NCHAR, TIMESTAMP.
+- VARBINARY, BLOB, MEDIUMBLOB, JSON and GEOMETRY are not supported.
+
+**Nested Subquery Support**: Applicable to both inner and outer queries.
+
+**Applicable to**: Tables and supertables.
+
+**Usage Notes**:
+
+- Returns NULL if `N` is NULL.
+- The result contains no leading zeros, and `OCT(0)` returns `0`.
+- Signed negative numbers wrap in 64-bit two's complement, and the result carries no minus sign. The `from_base` of `CONV(N,10,8)` is positive, so `N` is treated as unsigned. For example, `OCT(-1)` returns `1777777777777777777777`, and `OCT(-2)` returns `1777777777777777777776`.
+- Unsigned integers are zero-extended to 64 bits. `OCT(18446744073709551615)` returns `1777777777777777777777`, which is the upper bound of 22 characters.
+- BOOL TRUE returns `1` and FALSE returns `0`.
+- FLOAT, DOUBLE and DECIMAL are first rounded to the nearest integer (half values away from zero), then converted to octal in 64-bit two's complement; NaN, positive or negative infinity, and values outside the BIGINT range after rounding return NULL. For example, `OCT(16.5)` returns `21` (16.5 rounds to 17), and `OCT(-2.5)` returns `1777777777777777777775` (rounds to -3).
+- VARCHAR and NCHAR are parsed as a decimal integer prefix: leading blanks are skipped, an optional sign is accepted, and parsing stops at the first non-digit character. Text that cannot be parsed returns 0; an integer part beyond the BIGINT range saturates at the BIGINT boundary without a warning. For example, `OCT('20')` returns `24`.
+- TIMESTAMP is formatted in the connection time zone as the decimal value `YYYYMMDDHHMMSS`, with the fractional second rounded to the nearest second, and the resulting value is then converted to octal. For the same timestamp text parsed in each session's own time zone, `OCT` returns the same result (the value is built from the local date-time components only); conversely, one instant (the same tick value) renders as different digits in different session time zones. Values that cannot be converted to a local date-time within years 0 to 9999 return NULL.
+- The rounding, two's complement and text parsing rules are identical to those of [BIT_COUNT](#bit_count).
+
+**Differences from MySQL 8.0**:
+
+- Return type: MySQL returns a string in the current character set, while TDengine returns `VARCHAR`. The content always consists of ASCII octal digits, so there is no character set ambiguity.
+- Binary arguments: MySQL parses `VARBINARY` and `BLOB` with the string-to-number rules before converting them to octal, while TDengine rejects them at translation time. If you need that behavior, `BLOB` and `MEDIUMBLOB` can first go through an explicit `CAST(... AS VARCHAR)`. `VARBINARY` columns and bound parameters are not accepted as `CAST` input; binary and hexadecimal literals are an exception.
+- Floating-point special values and out-of-range values: NaN, positive or negative infinity, and values outside the 64-bit integer range after rounding return NULL in TDengine, while the MySQL result varies with the version and the conversion rules.
+- Text arguments: TDengine raises no per-row warning and saturates the integer part at the signed 64-bit boundary on overflow, while MySQL uses the unsigned 64-bit range and its own warning rules.
+- TIMESTAMP: both sides use the `+0` `YYYYMMDDHHMMSS` numeric context; MySQL `DATETIME` supports years 1000 to 9999, while the range of the TDengine `TIMESTAMP` type is defined by the engine. A time text that cannot be parsed reports an error at the `CAST` stage when it is a literal, but converts to 0 (the epoch) without an error when a column value fails at run time, in which case `OCT` returns the octal form of that 0 value.
+- Result length limit: MySQL returns NULL when the result of a string function exceeds `max_allowed_packet`; TDengine has no such variable, and the result of `OCT` is always at most 22 bytes, so this path is never triggered.
+- Other types: TDengine rejects JSON and GEOMETRY arguments at translation time.
+
+**Example**:
+
+```sql
+taos> SELECT OCT(12);
+ oct(12) |
+==========
+ 14      |
+Query OK, 1 row(s) in set
+
+taos> SELECT OCT(0), OCT(8), OCT(20), OCT(1024);
+ oct(0) | oct(8) | oct(20) | oct(1024) |
+========================================
+ 0      | 10     | 24      | 2000      |
+Query OK, 1 row(s) in set
+
+taos> SELECT OCT(-1), OCT(-2);
+ oct(-1)                | oct(-2)                |
+==================================================
+ 1777777777777777777777 | 1777777777777777777776 |
+Query OK, 1 row(s) in set
+
+taos> SELECT OCT(16.5), OCT(16.4), OCT(2.5), OCT(-2.5);
+ oct(16.5) | oct(16.4) | oct(2.5) | oct(-2.5)              |
+============================================================
+ 21        | 20        | 3        | 1777777777777777777775 |
+Query OK, 1 row(s) in set
+
+taos> SELECT OCT('20'), OCT('12abc'), OCT('abc');
+ oct('20') | oct('12abc') | oct('abc') |
+========================================
+ 24        | 14           | 0          |
+Query OK, 1 row(s) in set
+
+taos> SELECT OCT(CAST('2026-11-23 15:45:22' AS TIMESTAMP));
+ oct(cast('2026-11-23 15:45:22' as timestamp)) |
+================================================
+ 446655103061132                               |
+Query OK, 1 row(s) in set
+
+taos> SELECT OCT(NULL), OCT(1e308);
+ oct(null) | oct(1e308) |
+=========================
+ NULL      | NULL       |
+Query OK, 1 row(s) in set
+```
+
+### CONV
+
+```sql
+CONV(N, from_base, to_base)
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: Converts `N` from base `from_base` to base `to_base` and returns the result as a string. `N` is interpreted with 64-bit precision. Compatible with MySQL 8.0 `CONV()`.
+
+**Version**: `v3.4.5.0`
+
+**Return Type**: `VARCHAR`, up to 65 characters long (at most 64 binary digits plus a leading minus sign for signed output; the NUL terminator is not counted).
+
+**Applicable Data Types**:
+
+- `N`: TINYINT, SMALLINT, INT, BIGINT and their unsigned variants, BOOL, FLOAT, DOUBLE, DECIMAL, VARCHAR, NCHAR, TIMESTAMP.
+- `from_base`, `to_base`: numeric types, BOOL, VARCHAR, NCHAR, DECIMAL.
+- VARBINARY, BLOB, MEDIUMBLOB, JSON and GEOMETRY are not supported.
+
+**Nested Subquery Support**: Applicable to both inner and outer queries.
+
+**Applicable to**: Tables and supertables.
+
+**Usage Notes**:
+
+- Returns NULL if any argument (`N`, `from_base`, or `to_base`) is NULL.
+- Valid base ranges are `[-36, -2]` and `[2, 36]`. If `from_base` or `to_base` is out of range, returns NULL.
+- Non-integer base arguments are truncated toward zero before validation. For example, `16.9` becomes `16` and `-2.9` becomes `-2`.
+- If `from_base < 0`, `N` is interpreted as signed; if `from_base > 0`, `N` is interpreted as unsigned. Negative signed integers wrap in 64-bit two's complement.
+- If `to_base < 0`, the result is interpreted as signed 64-bit and a minus sign is emitted for negative values (including `INT64_MIN`, which is handled safely; for example, `CONV(-17,10,-18)` returns `-H`); if `to_base > 0`, the result is formatted as unsigned (for example, `CONV(-17,10,16)` returns `FFFFFFFFFFFFFFEF`).
+- VARCHAR and NCHAR values of `N` are parsed as follows: leading blanks are skipped, an optional `+` or `-` is accepted, only characters in `[0-9a-zA-Z]` whose digit value is less than `abs(from_base)` are accepted, and parsing stops at the first invalid character. If no valid digit is found, the value is 0. For example, `CONV('11Z1',16,10)` returns `17`, and `CONV('Z11',16,10)` returns `0`.
+- FLOAT, DOUBLE and DECIMAL are first rounded to the nearest integer (half values away from zero), then converted in 64-bit two's complement; NaN, positive or negative infinity, and values outside the BIGINT range after rounding return NULL.
+- TIMESTAMP is formatted in the connection time zone as the decimal value `YYYYMMDDHHMMSS`, with the fractional second rounded to the nearest second, and the resulting value is then converted. Values that cannot be converted to a local date-time within years 0 to 9999 return NULL.
+- Arithmetic wraps modulo 2^64. The output alphabet uses uppercase `0-9A-Z`, and the result contains no leading zeros (except `0`).
+- The rounding, two's complement and TIMESTAMP conversion rules are identical to those of [BIT_COUNT](#bit_count).
+
+**Differences from MySQL 8.0**:
+
+- Return type: MySQL returns a string in the current character set, while TDengine returns `VARCHAR`. The content always consists of ASCII characters (`0-9A-Z` and an optional `-`), so there is no character set ambiguity.
+- 64-bit precision: Both sides process values with 64-bit precision and wrap modulo 2^64, matching MySQL 8.0 semantics.
+- String arguments: Both sides truncate parsing at the first character invalid for `from_base` and treat input without valid digits as 0, matching MySQL 8.0. TDengine emits no per-row warning.
+- NULL behavior: Both sides return NULL when any argument is NULL or a base is invalid.
+- Binary arguments: MySQL parses `VARBINARY` and `BLOB` with the string-to-number rules before converting them, while TDengine rejects them at translation time. If you need that behavior, `BLOB` and `MEDIUMBLOB` can first go through an explicit `CAST(... AS VARCHAR)`. `VARBINARY` columns and bound parameters are not accepted as `CAST` input; binary and hexadecimal literals are an exception.
+- Floating-point special values and out-of-range values: NaN, positive or negative infinity, and values outside the 64-bit integer range after rounding return NULL in TDengine, while the MySQL result varies with the version and the conversion rules.
+- Numeric `N` (including FLOAT, DOUBLE, DECIMAL and TIMESTAMP): MySQL 8.0 first converts `N` to a string and then parses that text in `from_base` (for example, `CONV(10.5,10,16)` returns `A`, and a TIMESTAMP string stops at the date separator); TDengine reuses the numeric normalization rules of `OCT/BIT_COUNT` (round half away from zero, and convert TIMESTAMP to `YYYYMMDDHHMMSS` in numeric context), so `CONV(10.5,10,16)` returns `B`. This difference is intentional. MySQL `DATETIME` supports years 1000 to 9999, while the range of the TDengine `TIMESTAMP` type is defined by the engine.
+- String base arguments: TDengine parses them with `taosStr2Double` (strtod-style, accepting fractional and exponent forms) and then truncates toward zero; MySQL parses an integer prefix with `val_int()`, so extreme forms such as `'1e2'` may produce different results.
+- Result length limit: MySQL returns NULL when the result of a string function exceeds `max_allowed_packet`; TDengine has no such variable, and the result of `CONV` is always at most 65 bytes, so this path is never triggered.
+- Other types: TDengine rejects JSON and GEOMETRY arguments at translation time.
+
+**Example**:
+
+```sql
+taos> SELECT CONV('a',16,2);
+ conv('a',16,2) |
+================
+ 1010           |
+Query OK, 1 row(s) in set
+
+taos> SELECT CONV('6E',18,8);
+ conv('6E',18,8) |
+=================
+ 172            |
+Query OK, 1 row(s) in set
+
+taos> SELECT CONV(-17,10,-18);
+ conv(-17,10,-18) |
+==================
+ -H               |
+Query OK, 1 row(s) in set
+
+taos> SELECT CONV('11Z1',16,10);
+ conv('11Z1',16,10) |
+====================
+ 17                 |
+Query OK, 1 row(s) in set
+
+taos> SELECT CONV('10',37,10);
+ conv('10',37,10) |
+==================
+ NULL             |
 Query OK, 1 row(s) in set
 ```
 
@@ -1016,6 +1227,41 @@ taos> select strcmp('abc', 'abe');
                    -1 |
 ```
 
+### BIT_LENGTH
+
+```sql
+BIT_LENGTH(expr)
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: String length counted in bits, which is the byte length multiplied by 8.
+
+**Return Type**: BIGINT.
+
+**Applicable Data Types**: VARCHAR, NCHAR, VARBINARY, BLOB, MEDIUMBLOB.
+
+**Nested Subquery Support**: Applicable to both inner and outer queries.
+
+**Applicable to**: Tables and supertables.
+
+**Usage**:
+
+- `BIT_LENGTH()` returns the byte length multiplied by 8, that is, `BIT_LENGTH(expr) = LENGTH(expr) * 8`.
+- For VARCHAR it counts the stored bytes, which depend on the connection character set. For NCHAR it uses the internal UCS-4 encoding, so every character occupies 4 bytes (32 bits). For VARBINARY, BLOB, and MEDIUMBLOB it counts the raw bytes without any character set decoding.
+- If `expr` is NULL, it returns NULL; an empty string returns 0.
+- A UDF named `BIT_LENGTH` is shadowed by the built-in function after upgrade; rename it beforehand.
+
+**Example**:
+
+```sql
+taos> SELECT BIT_LENGTH('Hello world');
+ bit_length('Hello world') |
+============================
+                        88 |
+Query OK, 1 row(s) in set
+```
+
 ### CHAR_LENGTH
 
 ```sql
@@ -1024,11 +1270,11 @@ CHAR_LENGTH(expr)
 
 **Function Classification**: Scalar function.
 
-**Function Description**: String length counted in characters.
+**Function Description**: String length counted in characters; returns the byte count for binary types.
 
 **Return Type**: BIGINT.
 
-**Applicable Data Types**: VARCHAR, NCHAR.
+**Applicable Data Types**: VARCHAR, NCHAR, VARBINARY, BLOB, MEDIUMBLOB.
 
 **Nested Subquery Support**: Applicable to both inner and outer queries.
 
@@ -1040,7 +1286,9 @@ CHAR_LENGTH(expr)
 
 **Usage**:
 
-- `CHAR_LENGTH()` returns the character count, while `LENGTH()` returns the byte count. For the VARCHAR string `'你好'`, `CHAR_LENGTH()` returns 2; `LENGTH()` returns 6 in UTF-8 and 4 in GBK.
+- For VARCHAR and NCHAR, `CHAR_LENGTH()` returns the character count, while `LENGTH()` returns the byte count. For the VARCHAR string `'你好'`, `CHAR_LENGTH()` returns 2; `LENGTH()` returns 6 in UTF-8 and 4 in GBK.
+- For VARBINARY, BLOB, and MEDIUMBLOB, `CHAR_LENGTH()` applies binary-string semantics where one byte counts as one character, so it returns the byte count, the same as `OCTET_LENGTH()`, without character-set decoding.
+- `CHARACTER_LENGTH()` is an exact synonym of `CHAR_LENGTH()`; their accepted parameter types and results are identical.
 - If `expr` is NULL, it returns NULL.
 
 **Example**:
@@ -1056,6 +1304,53 @@ taos> SELECT CHAR_LENGTH('你好 世界');
       char_length('你好 世界') |
 ===============================
                             5 |
+Query OK, 1 row(s) in set
+
+taos> SELECT CHAR_LENGTH(CAST('ABCD' AS VARBINARY));
+ char_length(cast('ABCD' as varbinary)) |
+==========================================
+                                       4 |
+Query OK, 1 row(s) in set
+```
+
+### CHARACTER_LENGTH
+
+```sql
+CHARACTER_LENGTH(expr)
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: String length counted in characters; an exact synonym of `CHAR_LENGTH()`.
+
+**Return Type**: BIGINT.
+
+**Applicable Data Types**: VARCHAR, NCHAR, VARBINARY, BLOB, MEDIUMBLOB.
+
+**Nested Subquery Support**: Applicable to both inner and outer queries.
+
+**Applicable to**: Tables and supertables.
+
+**Usage**:
+
+- `CHARACTER_LENGTH()` and `CHAR_LENGTH()` have identical accepted parameter types and results. For VARCHAR and NCHAR, they return the character count. For example, the VARCHAR string `'你好 世界'` returns 5 in UTF-8, and NCHAR uses the internal UCS-4 encoding with 4 bytes per character.
+- For VARBINARY, BLOB, and MEDIUMBLOB, both functions apply binary-string semantics where one byte counts as one character, so they return the byte count, the same as `OCTET_LENGTH()`, without character-set decoding.
+- If `expr` is NULL, it returns NULL; an empty string returns 0.
+- A UDF named `CHARACTER_LENGTH` is shadowed by the built-in function after upgrade; rename it beforehand.
+
+**Example**:
+
+```sql
+taos> SELECT CHARACTER_LENGTH('你好 世界');
+ character_length('你好 世界') |
+================================
+                              5 |
+Query OK, 1 row(s) in set
+
+taos> SELECT CHARACTER_LENGTH(CAST('ABCD' AS VARBINARY));
+ character_length(cast('ABCD' as varbinary)) |
+==============================================
+                                           4 |
 Query OK, 1 row(s) in set
 ```
 
@@ -1095,6 +1390,96 @@ CONCAT_WS(separator_expr, expr1, expr2 [, expr] ... )
 
 **Applicable to**: Tables and supertables.
 
+### FORMAT
+
+```sql
+FORMAT(X, D [, locale])
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: Rounds the number `X` to `D` decimal places and formats it as a string with thousands grouping, in the form `#,###,###.##`. The semantics follow [MySQL FORMAT](https://mysql.net.cn/doc/refman/8.0/en/string-functions.html#function_format).
+
+**Version**: `v3.4.5.0`
+
+**Return Type**: `VARCHAR`.
+
+**Applicable Data Types**: `X` is a numeric type (integer or floating point) or `DECIMAL`; `D` is a numeric type; `locale` is a string constant.
+
+**Nested Subquery Support**: Applicable to both inner and outer queries.
+
+**Applicable to**: Tables and supertables.
+
+**Usage Notes**
+
+- Returns NULL when `X` or `D` is NULL.
+- A negative `D` is treated as 0, so the result has no decimal point or fractional part; a non-integer `D` is rounded to an integer first; a `D` greater than 30 is treated as 30.
+- When `locale` is omitted or NULL, the default `en_US` is used.
+- The supported locales are `en_US` (thousands separator `,`, decimal point `.`) and `de_DE` (thousands separator `.`, decimal point `,`). Both group digits in threes.
+- Specifying an unsupported `locale` raises an error.
+- For a negative number the minus sign comes first, and thousands grouping applies only to its absolute value.
+- `DECIMAL` values are rounded in exact decimal arithmetic without a floating-point conversion.
+
+**Examples**
+
+```sql
+taos> SELECT FORMAT(12332.123456, 4);
+ format(12332.123456,4) |
+==========================
+            12,332.1235 |
+Query OK, 1 row(s) in set
+
+taos> SELECT FORMAT(12332.2, 0);
+ format(12332.2,0) |
+====================
+            12,332 |
+Query OK, 1 row(s) in set
+
+taos> SELECT FORMAT(12332.2, 2, 'de_DE');
+ format(12332.2,2,'de_DE') |
+============================
+                   12.332,20 |
+Query OK, 1 row(s) in set
+
+taos> SELECT FORMAT(NULL, 2);
+ format(null,2) |
+=================
+ NULL           |
+Query OK, 1 row(s) in set
+```
+
+### EXPORT_SET
+
+```sql
+EXPORT_SET(bits, on, off[, separator[, number_of_bits]])
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: Expands each bit of `bits` into a readable string. Bit i (starting from 0, where 0 is the least significant bit) emits `on` when it is 1 and `off` when it is 0, with adjacent items joined by `separator`. The result is ordered from the least significant to the most significant bit and only the low `number_of_bits` bits are checked, up to 64.
+
+**Version**: `v3.4.5.0`
+
+**Return Type**: `NCHAR` if any of `on`, `off`, or `separator` is NCHAR; otherwise, `VARCHAR`.
+
+**Applicable Data Types**:
+
+- `bits`: integer types (including unsigned), BOOL, FLOAT, DOUBLE, DECIMAL, VARCHAR, NCHAR, NULL.
+- `on`, `off`: VARCHAR, NCHAR, NULL. Empty strings are allowed.
+- `separator`: VARCHAR, NCHAR, NULL. May be empty or multi-character; defaults to `,`.
+- `number_of_bits`: integer types (including unsigned), BOOL, FLOAT, DOUBLE, DECIMAL, VARCHAR, NCHAR, NULL; defaults to 64.
+
+**Nested Subquery Support**: Applicable to both inner and outer queries.
+
+**Applicable to**: Tables and supertables.
+
+**Usage**:
+
+- `bits` is converted to a 64-bit integer and reinterpreted as an unsigned bit pattern; negative values use the 64-bit two's complement form, for example all low 64 bits of `-1` are 1. Strings use the decimal integer prefix, so `'5'`, `'5.9'`, and `'5abc'` all yield 5 and unparsable strings yield 0; FLOAT, DOUBLE, and DECIMAL are first rounded half away from zero.
+- `number_of_bits` is converted to a 64-bit integer, interpreted as an unsigned 64-bit value, and clipped to 64: 0 returns an empty string, 1 to 64 expand that many bits, and values above 64 together with negative integers (such as `-1` or `-4.9`) are treated as 64; `number_of_bits` may be a column or expression and applies per row.
+- `on`, `off`, and `separator` may be empty strings. Empty `on`/`off` still emit the separators, and an empty `separator` concatenates the items directly.
+- If any parameter is NULL, the result is NULL.
+
 ### FIND_IN_SET
 
 ```sql
@@ -1125,11 +1510,58 @@ LENGTH(expr)
 
 **Return Result Type**: BIGINT.
 
-**Applicable Data Types**: VARCHAR, NCHAR, VARBINARY.
+**Applicable Data Types**: VARCHAR, NCHAR, VARBINARY, BLOB, MEDIUMBLOB.
 
 **Nested Subquery Support**: Applicable to both inner and outer queries.
 
 **Applicable to**: Tables and supertables.
+
+**Usage**:
+
+- `OCTET_LENGTH()` is a synonym of `LENGTH()` with identical parameter constraints and return value, see [OCTET_LENGTH](#octet_length).
+- For VARCHAR it returns the stored byte count, which depends on the connection character set. For NCHAR it returns the byte count of the internal UCS-4 encoding, equal to the character count multiplied by 4. For VARBINARY, BLOB, and MEDIUMBLOB it returns the raw byte count.
+- If `expr` is NULL, it returns NULL; an empty string returns 0.
+
+### OCTET_LENGTH
+
+```sql
+OCTET_LENGTH(expr)
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: String length counted in bytes, a synonym of `LENGTH()`.
+
+**Return Result Type**: BIGINT.
+
+**Applicable Data Types**: VARCHAR, NCHAR, VARBINARY, BLOB, MEDIUMBLOB.
+
+**Nested Subquery Support**: Applicable to both inner and outer queries.
+
+**Applicable to**: Tables and supertables.
+
+**Usage**:
+
+- `OCTET_LENGTH()` has exactly the same parameter constraints and return value as `LENGTH()`, and returns the byte count for every supported type.
+- For VARCHAR it returns the stored byte count, so the same text has different byte counts under different character sets. For NCHAR it returns the byte count of the internal UCS-4 encoding, 4 bytes per character, independent of the connection character set. For VARBINARY, BLOB, and MEDIUMBLOB it returns the raw byte count without any character set decoding.
+- If `expr` is NULL, it returns NULL; an empty string returns 0.
+- A UDF named `OCTET_LENGTH` is shadowed by the built-in function after upgrade; rename it beforehand.
+
+**Example**:
+
+```sql
+taos> SELECT OCTET_LENGTH('Hello world');
+ octet_length('Hello world') |
+==============================
+                           11 |
+Query OK, 1 row(s) in set
+
+taos> SELECT OCTET_LENGTH('你好 世界');
+ octet_length('你好 世界') |
+============================
+                         13 |
+Query OK, 1 row(s) in set
+```
 
 ### LIKE_IN_SET
 
@@ -1251,6 +1683,226 @@ REGEXP_IN_SET(expr1, expr2[, expr3])
 
 **Applicable to**: Tables and supertables.
 
+### REGEXP_LIKE
+
+```sql
+REGEXP_LIKE(expr, pattern [, match_type])
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: Returns `TRUE` if `expr` contains a substring matching `pattern`, otherwise `FALSE`. Equivalent to the operator `expr RLIKE pattern`.
+
+**Version**: `v3.4.5.0`
+
+**Return Type**: BOOL.
+
+**Applicable Data Types**: `expr`, `pattern`, `match_type`: VARCHAR, NCHAR. Minimum 2 parameters, maximum 3.
+
+**Nested Subquery Support**: Applicable to both inner and outer queries.
+
+**Applicable to**: Tables and supertables.
+
+**Usage**:
+
+- `pattern` is not required to match the whole string; add `^` and `$` yourself when a full match is needed.
+- `pattern` may be a constant, a column or an expression. A column is compiled row by row, and a value that is not a valid regular expression fails the statement with `TSDB_CODE_PAR_REGULAR_EXPRESSION_ERROR`.
+- `match_type` must be a constant; see [match_type](#match_type). An empty string is the same as omitting it.
+- Returns `NULL` if any argument is `NULL`, including a `NULL` `match_type`.
+- An empty pattern `''` keeps the `MATCH` behavior and does not match, so the result is `FALSE`.
+- Matching is case-sensitive by default, as with `MATCH`. Pass `'i'` for case-insensitive matching.
+
+**Example**:
+
+```sql
+taos> SELECT 'abc123' RLIKE '[0-9]+';
+ 'abc123' rlike '[0-9]+' |
+==========================
+ true                     |
+Query OK, 1 row(s) in set
+
+taos> SELECT REGEXP_LIKE('Hello', 'hello');
+ regexp_like('Hello', 'hello') |
+================================
+ false                         |
+Query OK, 1 row(s) in set
+
+taos> SELECT REGEXP_LIKE('Hello', 'hello', 'i');
+ regexp_like('Hello', 'hello', 'i') |
+=====================================
+ true                                |
+Query OK, 1 row(s) in set
+```
+
+### REGEXP_SUBSTR
+
+```sql
+REGEXP_SUBSTR(expr, pattern [, pos [, occurrence [, match_type]]])
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: Searches `expr` from character position `pos` and returns the substring matched by the `occurrence`-th match of `pattern`. Returns `NULL` when there is no such match.
+
+**Version**: `v3.4.5.0`
+
+**Return Type**: Same as `expr` (VARCHAR or NCHAR).
+
+**Applicable Data Types**: `expr`, `pattern`, `match_type`: VARCHAR, NCHAR. `pos`, `occurrence`: integer types. Minimum 2 parameters, maximum 5.
+
+**Nested Subquery Support**: Applicable to both inner and outer queries.
+
+**Applicable to**: Tables and supertables.
+
+**Usage**:
+
+- `pos` starts at `1`, defaults to `1`, and counts characters rather than bytes. The searchable range is `1` to "number of characters + 1": at characters + 1 only a trailing zero-width match is possible, and beyond that the result is `NULL`.
+- `occurrence` defaults to `1` and must be at least `1`.
+- `pattern` and `match_type` must be constants (a literal or a prepared-statement placeholder). `pos` and `occurrence` may be columns or expressions.
+- A zero-width match returns an empty string, not `NULL`.
+- Returns `NULL` if any argument is `NULL`, including an optional argument passed explicitly as `NULL`. Omitting an optional argument uses its default.
+- `pos` and `occurrence` accept integer types only. A floating-point value, `DECIMAL` or string fails with `Invalid function para type`; an out-of-range value fails with an invalid parameter value error.
+- An empty pattern `''` is treated as a zero-width match and returns an empty string.
+- Positions count characters, and `.` and `[^...]` always match a complete character, never part of a multi-byte character.
+
+**Example**:
+
+```sql
+taos> SELECT REGEXP_SUBSTR('abc123def456', '[0-9]+');
+ regexp_substr('abc123def456', '[0-9]+') |
+==========================================
+ 123                                     |
+Query OK, 1 row(s) in set
+
+taos> SELECT REGEXP_SUBSTR('abc123def456', '[0-9]+', 1, 2);
+ regexp_substr('abc123def456', '[0-9]+', 1, 2) |
+===============================================
+ 456                                           |
+Query OK, 1 row(s) in set
+
+taos> SELECT REGEXP_SUBSTR('abc', '[0-9]+');
+ regexp_substr('abc', '[0-9]+') |
+=================================
+ NULL                           |
+Query OK, 1 row(s) in set
+```
+
+### REGEXP_INSTR
+
+```sql
+REGEXP_INSTR(expr, pattern [, pos [, occurrence [, return_option [, match_type]]]])
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: Returns the character position of the `occurrence`-th match of `pattern` in `expr`, or `0` when there is no match.
+
+**Version**: `v3.4.5.0`
+
+**Return Type**: BIGINT.
+
+**Applicable Data Types**: `expr`, `pattern`, `match_type`: VARCHAR, NCHAR. `pos`, `occurrence`, `return_option`: integer types. Minimum 2 parameters, maximum 6.
+
+**Nested Subquery Support**: Applicable to both inner and outer queries.
+
+**Applicable to**: Tables and supertables.
+
+**Usage**:
+
+- The returned position is relative to the whole `expr`, starts at `1`, and counts characters rather than bytes, independent of `pos`.
+- `return_option` `0` (the default) returns the start of the match, `1` returns the position right after the match; any other value fails with an invalid parameter value error.
+- `pos`, `occurrence`, `return_option`, `NULL` handling and the constant requirements follow [REGEXP_SUBSTR](#regexp_substr).
+- `pos` equal to the number of characters + 1 is accepted (as in PostgreSQL) and can only produce a trailing zero-width match; a larger `pos` returns `0`. MySQL raises an error here, which matters when migrating.
+- For a zero-width match, `return_option` `0` and `1` return the same position.
+
+**Example**:
+
+```sql
+taos> SELECT REGEXP_INSTR('abc123def456', '[0-9]+');
+ regexp_instr('abc123def456', '[0-9]+') |
+=========================================
+ 4                                      |
+Query OK, 1 row(s) in set
+
+taos> SELECT REGEXP_INSTR('abc123def456', '[0-9]+', 1, 2, 1);
+ regexp_instr('abc123def456', '[0-9]+', 1, 2, 1) |
+==================================================
+ 13                                              |
+Query OK, 1 row(s) in set
+
+taos> SELECT REGEXP_INSTR('你好 abc', 'abc');
+ regexp_instr('你好 abc', 'abc') |
+==================================
+ 4                               |
+Query OK, 1 row(s) in set
+```
+
+### REGEXP_REPLACE
+
+```sql
+REGEXP_REPLACE(expr, pattern, repl [, pos [, occurrence [, match_type]]])
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: Replaces the substrings of `expr` that match `pattern` with `repl` and returns the result. When nothing matches, `expr` is returned unchanged.
+
+**Version**: `v3.4.5.0` (the three-argument Hive form is supported as well)
+
+**Return Type**: VARCHAR when both `expr` and `repl` are VARCHAR, NCHAR when either of them is NCHAR.
+
+**Applicable Data Types**: `expr`, `pattern`, `repl`, `match_type`: VARCHAR, NCHAR. `pos`, `occurrence`: integer types. Minimum 3 parameters, maximum 6.
+
+**Nested Subquery Support**: Applicable to both inner and outer queries.
+
+**Applicable to**: Tables and supertables.
+
+**Usage**:
+
+- The three-argument form `REGEXP_REPLACE(str, pattern, repl)` replaces every match and has the same meaning as Hive's `regexp_replace`.
+- `occurrence` defaults to `0`, which replaces all matches from `pos`; a value greater than `0` replaces only that occurrence. Content before `pos` is kept as is.
+- `repl` may be a column or an expression and may be empty. `$0` is the whole match and `$1`-`$9` are the capture groups. `\` takes the following character literally, so a literal `$` is written `\$` and a literal `\` is written `\\` (with the SQL string escaping applied on top).
+- A `$` not followed by a digit, including a trailing `$`, is output literally. Only one digit is consumed, so `$10` is `$1` followed by a literal `0`. A lone trailing `\` is output literally. A capture group that did not take part in the match is replaced with an empty string. A reference to a capture group that does not exist fails with an invalid parameter value error.
+- The replacement can be longer than the declared length of `expr`; the result column reserves the maximum length of the result type. A result longer than that maximum fails with `Query buffer limit has reached` (`0x8000070B`) instead of being truncated.
+- The pattern may match zero width: `REGEXP_REPLACE('abc', 'x*', '-')` returns `-a-b-c-`.
+- An empty pattern `''` is a zero-width match. `REGEXP_REPLACE('abc', '', '-')` returns `-a-b-c-`, unlike PostgreSQL which replaces only the first position.
+
+**Example**:
+
+```sql
+taos> SELECT REGEXP_REPLACE('abc123def456', '[0-9]+', '#');
+ regexp_replace('abc123def456', '[0-9]+', '#') |
+================================================
+ abc#def#                                       |
+Query OK, 1 row(s) in set
+
+taos> SELECT REGEXP_REPLACE('2026-12-18', '([0-9]+)-([0-9]+)-([0-9]+)', '$3/$2/$1');
+ regexp_replace('2026-12-18', '([0-9]+)-([0-9]+)-([0-9]+)', '$3/$2/$1') |
+=========================================================================
+ 18/12/2026                                                              |
+Query OK, 1 row(s) in set
+
+taos> SELECT REGEXP_REPLACE('abc', 'x*', '-');
+ regexp_replace('abc', 'x*', '-') |
+===================================
+ -a-b-c-                          |
+Query OK, 1 row(s) in set
+```
+
+### match_type
+
+The `match_type` argument of `REGEXP_LIKE`, `REGEXP_SUBSTR`, `REGEXP_INSTR` and `REGEXP_REPLACE` is a constant string made of the characters below, which may be combined and repeated in any order. When `c` and `i` conflict, the rightmost one wins. Only the lower case `c`, `i`, `m`, `n` and `u` are accepted; upper case letters such as `I` and `C`, and any other character, fail with an invalid parameter value error.
+
+| Character | Meaning | Notes |
+| --- | --- | --- |
+| `c` | Case sensitive | The default. |
+| `i` | Case insensitive | Applies to ASCII letters and to the case pairs of the current character set. |
+| `m` | Multi-line mode | `^` and `$` match the start and end of every line, not only of the whole string. |
+| `n` | `.` matches a newline | Windows only, see the platform note below. |
+| `u` | Only `\n` ends a line | The engine already treats only `\n` as a line terminator; the option is accepted and changes nothing. |
+
+**Platform note**: Linux and macOS use POSIX extended regular expressions, where `.` matches a newline by default. With `m`, both `.` and negated bracket expressions `[^...]` stop matching a newline, and `n` cannot undo this, so `n` has no effect when combined with `m`. Windows uses PCRE2, where `.` does not match a newline by default, `n` makes it match, and `m` only affects `^` and `$`. For behavior that is consistent across platforms, do not let `.` or `[^...]` cross a newline, or keep `expr` free of newlines. Do not use constructs such as `[\s\S]` or `(.|\n)`: inside a POSIX bracket expression `\` is an ordinary character.
+
 ### RTRIM
 
 ```sql
@@ -1349,8 +2001,8 @@ SUBSTRING/SUBSTR(expr FROM pos [FOR len])
 **Applicable Data Types**:
 
 - `expr`: VARCHAR, NCHAR.
-- `pos`: Integer type.
-- `len`: Integer type.
+- `pos`: Integer type; non-integer values are truncated.
+- `len`: Integer type; non-integer values are truncated.
 
 **Nested Subquery Support**: Applicable to both inner and outer queries.
 
@@ -1695,6 +2347,558 @@ taos> SELECT REPEAT('abc', -1);
 Query OK, 1 row(s) in set
 ```
 
+### SPACE
+
+```sql
+SPACE(N)
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: Returns a string consisting of `N` spaces.
+
+**Return Type**: VARCHAR.
+
+**Applicable Data Types**: `N` must be an integer type: TINYINT, SMALLINT, INT, BIGINT, or their unsigned variants.
+
+**Nested Subquery Support**: Applicable to both inner and outer queries.
+
+**Applicable to**: Tables and supertables.
+
+**Usage Notes**:
+
+- Returns an empty string when `N` is 0 or negative.
+- Returns NULL when `N` is NULL.
+- Returns an error when the result exceeds the maximum column length (65517 bytes); it is not silently truncated.
+- A UDF named `SPACE` is shadowed by the built-in function after upgrade; rename it beforehand.
+
+**Example**:
+
+```sql
+taos> SELECT LENGTH(SPACE(3));
+ length(space(3)) |
+===================
+                3 |
+Query OK, 1 row(s) in set
+```
+
+### REVERSE
+
+```sql
+REVERSE(str)
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: Reverses a string by character and returns the reversed string.
+
+**Return Type**: Same as the type of `str` (VARCHAR or NCHAR).
+
+**Applicable Data Types**: `str` must be VARCHAR or NCHAR.
+
+**Nested Subquery Support**: Applicable to both inner and outer queries.
+
+**Applicable to**: Tables and supertables.
+
+**Usage Notes**:
+
+- Returns NULL when `str` is NULL; returns an empty string for an empty input.
+- Reversal is by character, not by byte, so multibyte characters stay intact.
+- VARCHAR character boundaries follow the connection character set, consistent with `LEFT`, `RIGHT`, and `LOCATE`. An invalid encoded sequence returns an encoding conversion error.
+- A UDF named `REVERSE` is shadowed by the built-in function after upgrade; rename it beforehand.
+
+**Example**:
+
+```sql
+taos> SELECT REVERSE('abc');
+ reverse('abc') |
+=================
+ cba            |
+Query OK, 1 row(s) in set
+
+taos> SELECT REVERSE('太平洋');
+ reverse('太平洋') |
+====================
+ 洋平太             |
+Query OK, 1 row(s) in set
+```
+
+### QUOTE
+
+```sql
+QUOTE(str)
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: Wraps a string in single quotes and escapes special characters so the result can be used directly as an SQL string literal.
+
+**Return Type**: Same as the type of `str` (VARCHAR or NCHAR).
+
+**Applicable Data Types**: `str` must be VARCHAR or NCHAR.
+
+**Nested Subquery Support**: Applicable to both inner and outer queries.
+
+**Applicable to**: Tables and supertables.
+
+**Usage Notes**:
+
+- Returns the four unquoted characters `NULL` when `str` is NULL. This is the only NULL input for which `QUOTE` does not return NULL, matching MySQL.
+- Returns two single quotes `''` for an empty string.
+- Escaping rules: backslash `\` becomes `\\`, single quote `'` becomes `\'`, ASCII NUL (0x00) becomes `\0`, and Control+Z (0x1A) becomes `\Z`. Other characters, including multibyte characters, are copied unchanged.
+- Escaping is per character: VARCHAR is split by the connection character set, so a multibyte character's trail byte is not mistaken for `\` or `'` even when the byte value matches.
+- The worst-case result is `2 × byte count + 2` bytes for VARCHAR and `2 × character count + 2` characters for NCHAR; an error is returned when it exceeds the maximum column length.
+- A UDF named `QUOTE` is shadowed by the built-in function after upgrade; rename it beforehand.
+
+**Example**:
+
+```sql
+taos> SELECT QUOTE('it''s');
+ quote('it''s') |
+=================
+ 'it\'s'        |
+Query OK, 1 row(s) in set
+```
+
+### MID
+
+```sql
+MID(str, pos)
+MID(str, pos, len)
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: A synonym of `SUBSTRING(str, pos, len)` that returns the substring starting at `pos` with length `len`. Behaves the same as `SUBSTRING`, and `str` can also be a BLOB.
+
+**Return Type**: Same as the type of `str` (VARCHAR, NCHAR, or BLOB).
+
+**Applicable Data Types**: `str` must be VARCHAR, NCHAR, or BLOB; `pos` and `len` must be integer types.
+
+**Nested Subquery Support**: Applicable to both inner and outer queries.
+
+**Applicable to**: Tables and supertables.
+
+**Usage Notes**:
+
+- Behaves like `SUBSTRING`: `pos` starts at 1 and counts from the end when negative; omitting `len` returns the rest of the value.
+- Returns NULL when any argument is NULL.
+- For VARCHAR and NCHAR input, positions and lengths are counted in characters; multibyte characters are never split.
+- For BLOB input, positions and lengths are counted in bytes and the result is a BLOB. A NULL BLOB returns NULL and an empty BLOB returns an empty value.
+- A `MID` expression on a BLOB column cannot be used in `GROUP BY`, the same as `SUBSTRING` and `SUBSTR`.
+- A UDF named `MID` is shadowed by the built-in function after upgrade; rename it beforehand.
+
+**Example**:
+
+```sql
+taos> SELECT MID('Quadratically', 5, 6);
+ mid('Quadratically',5,6) |
+===========================
+ ratica                   |
+Query OK, 1 row(s) in set
+```
+
+### RPAD
+
+```sql
+RPAD(str, len, padstr)
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: Pads `str` on the right with `padstr` until the result is `len` characters long.
+
+**Return Type**: VARCHAR if both `str` and `padstr` are VARCHAR; otherwise NCHAR (the VARCHAR side is converted to NCHAR).
+
+**Applicable Data Types**: `str` and `padstr` must be VARCHAR or NCHAR; `len` must be an integer type.
+
+**Nested Subquery Support**: Applicable to both inner and outer queries.
+
+**Applicable to**: Tables and supertables.
+
+**Usage Notes**:
+
+- Truncates `str` to `len` characters when it is longer; multibyte characters are never split.
+- Returns an empty string when `len` is 0, and NULL when `len` is negative.
+- Returns `str` unchanged when `padstr` is empty and padding is required (same as MySQL 9.7; MySQL 8.0.46 returns an empty string); when no padding is required (`str` is at least `len` characters), `str` is only truncated to `len`.
+- Returns NULL when any argument is NULL.
+- Returns an error when the result exceeds the maximum column length; it is not silently truncated.
+- A UDF named `RPAD` is shadowed by the built-in function after upgrade; rename it beforehand.
+
+**Example**:
+
+```sql
+taos> SELECT RPAD('hi', 5, '?');
+ rpad('hi',5,'?') |
+===================
+ hi???            |
+Query OK, 1 row(s) in set
+```
+
+### LPAD
+
+```sql
+LPAD(str, len, padstr)
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: Pads `str` on the left with `padstr` until the result is `len` characters long.
+
+**Return Type**: VARCHAR if both `str` and `padstr` are VARCHAR; otherwise NCHAR (the VARCHAR side is converted to NCHAR).
+
+**Applicable Data Types**: `str` and `padstr` must be VARCHAR or NCHAR; `len` must be an integer type.
+
+**Nested Subquery Support**: Applicable to both inner and outer queries.
+
+**Applicable to**: Tables and supertables.
+
+**Usage Notes**:
+
+- Truncates `str` to `len` characters when it is longer; multibyte characters are never split.
+- Returns an empty string when `len` is 0, and NULL when `len` is negative.
+- Returns `str` unchanged when `padstr` is empty and padding is required (same as MySQL 9.7; MySQL 8.0.46 returns an empty string); when no padding is required (`str` is at least `len` characters), `str` is only truncated to `len`.
+- Returns NULL when any argument is NULL.
+- Returns an error when the result exceeds the maximum column length; it is not silently truncated.
+- A UDF named `LPAD` is shadowed by the built-in function after upgrade; rename it beforehand.
+
+**Example**:
+
+```sql
+taos> SELECT LPAD('hi', 5, '?');
+ lpad('hi',5,'?') |
+===================
+ ???hi            |
+Query OK, 1 row(s) in set
+```
+
+### LOCATE
+
+```sql
+LOCATE(substr, str)
+LOCATE(substr, str, pos)
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: Returns the 1-based position of the first occurrence of `substr` in `str`, starting the search at `pos`; returns 0 when not found.
+
+**Return Type**: BIGINT.
+
+**Applicable Data Types**: `substr` and `str` must be VARCHAR or NCHAR; `pos` must be an integer type.
+
+**Nested Subquery Support**: Applicable to both inner and outer queries.
+
+**Applicable to**: Tables and supertables.
+
+**Usage Notes**:
+
+- Returns NULL when any argument is NULL.
+- Returns 0 when `pos` is less than 1; omitting `pos` is equivalent to 1.
+- For an empty `substr`, returns `pos` when `1 ≤ pos ≤ character count + 1`, and 0 otherwise.
+- Positions are counted in characters and the comparison is case-sensitive.
+- When `substr` and `str` have different types, `substr` is converted to the type of `str` before comparison, as `POSITION` does. Converting NCHAR to VARCHAR returns a conversion error if `substr` contains characters the connection character set cannot represent.
+- Without `pos`, the result matches `POSITION(substr IN str)`.
+- A UDF named `LOCATE` is shadowed by the built-in function after upgrade; rename it beforehand.
+
+**Example**:
+
+```sql
+taos> SELECT LOCATE('bar', 'foobarbar');
+ locate('bar','foobarbar') |
+============================
+                         4 |
+Query OK, 1 row(s) in set
+```
+
+### RIGHT
+
+```sql
+RIGHT(str, len)
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: Returns the rightmost `len` characters of `str`.
+
+**Return Type**: Same as the type of `str` (VARCHAR or NCHAR).
+
+**Applicable Data Types**: `str` must be VARCHAR or NCHAR; `len` must be an integer type.
+
+**Nested Subquery Support**: Applicable to both inner and outer queries.
+
+**Applicable to**: Tables and supertables.
+
+**Usage Notes**:
+
+- Returns an empty string when `len` is 0 or negative.
+- Returns the whole string when `len` exceeds the character count.
+- Returns NULL when `str` is NULL.
+- Counts by character; multibyte characters are never split.
+- `RIGHT` is a JOIN keyword. As a function it must be written as `RIGHT(str, len)` and cannot be used as an unescaped column or table name.
+- A UDF named `RIGHT` is shadowed by the built-in function after upgrade; rename it beforehand.
+
+**Example**:
+
+```sql
+taos> SELECT RIGHT('foobarbar', 4);
+ right('foobarbar',4) |
+=======================
+ rbar                 |
+Query OK, 1 row(s) in set
+```
+
+### LEFT
+
+```sql
+LEFT(str, len)
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: Returns the leftmost `len` characters of `str`.
+
+**Return Type**: Same as the type of `str` (VARCHAR or NCHAR).
+
+**Applicable Data Types**: `str` must be VARCHAR or NCHAR; `len` must be an integer type.
+
+**Nested Subquery Support**: Applicable to both inner and outer queries.
+
+**Applicable to**: Tables and supertables.
+
+**Usage Notes**:
+
+- Returns an empty string when `len` is 0 or negative.
+- Returns the whole string when `len` exceeds the character count.
+- Returns NULL when `str` is NULL.
+- Counts by character; multibyte characters are never split.
+- `LEFT` is a JOIN keyword. As a function it must be written as `LEFT(str, len)` and cannot be used as an unescaped column or table name.
+- A UDF named `LEFT` is shadowed by the built-in function after upgrade; rename it beforehand.
+
+**Example**:
+
+```sql
+taos> SELECT LEFT('foobarbar', 5);
+ left('foobarbar',5) |
+======================
+ fooba               |
+Query OK, 1 row(s) in set
+```
+
+### UCASE
+
+```sql
+UCASE(str)
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: A synonym of `UPPER(str)` that converts the string to uppercase.
+
+**Return Type**: Same as the type of `str` (VARCHAR or NCHAR).
+
+**Applicable Data Types**: `str` must be VARCHAR or NCHAR.
+
+**Nested Subquery Support**: Applicable to both inner and outer queries.
+
+**Applicable to**: Tables and supertables.
+
+**Usage Notes**:
+
+- Returns NULL when `str` is NULL.
+- The result is identical to `UPPER(str)`.
+- A UDF named `UCASE` is shadowed by the built-in function after upgrade; rename it beforehand.
+
+**Example**:
+
+```sql
+taos> SELECT UCASE('Hello');
+ ucase('Hello') |
+=================
+ HELLO          |
+Query OK, 1 row(s) in set
+```
+
+### LCASE
+
+```sql
+LCASE(str)
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: A synonym of `LOWER(str)` that converts the string to lowercase.
+
+**Return Type**: Same as the type of `str` (VARCHAR or NCHAR).
+
+**Applicable Data Types**: `str` must be VARCHAR or NCHAR.
+
+**Nested Subquery Support**: Applicable to both inner and outer queries.
+
+**Applicable to**: Tables and supertables.
+
+**Usage Notes**:
+
+- Returns NULL when `str` is NULL.
+- The result is identical to `LOWER(str)`.
+- A UDF named `LCASE` is shadowed by the built-in function after upgrade; rename it beforehand.
+
+**Example**:
+
+```sql
+taos> SELECT LCASE('Hello');
+ lcase('Hello') |
+=================
+ hello          |
+Query OK, 1 row(s) in set
+```
+
+### INSTR
+
+```sql
+INSTR(str, substr)
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: Returns the 1-based position of the first occurrence of `substr` in `str`; returns 0 when not found.
+
+**Return Type**: BIGINT.
+
+**Applicable Data Types**: `str` and `substr` must be VARCHAR or NCHAR.
+
+**Nested Subquery Support**: Applicable to both inner and outer queries.
+
+**Applicable to**: Tables and supertables.
+
+**Usage Notes**:
+
+- Returns NULL when any argument is NULL.
+- Returns 1 when `substr` is empty.
+- Positions are counted in characters and the comparison is case-sensitive.
+- When `substr` and `str` have different types, `substr` is converted to the type of `str` before comparison, as `POSITION` does. Converting NCHAR to VARCHAR returns a conversion error if `substr` contains characters the connection character set cannot represent.
+- The result matches `POSITION(substr IN str)`.
+- A UDF named `INSTR` is shadowed by the built-in function after upgrade; rename it beforehand.
+
+**Example**:
+
+```sql
+taos> SELECT INSTR('foobarbar', 'bar');
+ instr('foobarbar','bar') |
+===========================
+                        4 |
+Query OK, 1 row(s) in set
+```
+
+### INSERT
+
+```sql
+INSERT(str, pos, len, newstr)
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: Replaces the substring of `str` that starts at `pos` and is `len` characters long with `newstr`.
+
+**Return Type**: VARCHAR if both `str` and `newstr` are VARCHAR; otherwise NCHAR (the VARCHAR side is converted to NCHAR).
+
+**Applicable Data Types**: `str` and `newstr` must be VARCHAR or NCHAR; `pos` and `len` must be integer types.
+
+**Nested Subquery Support**: Applicable to both inner and outer queries.
+
+**Applicable to**: Tables and supertables.
+
+**Usage Notes**:
+
+- `pos` starts at 1. Returns `str` unchanged when `pos` is less than 1 or greater than the string length.
+- Replaces through the end of the string when `len` exceeds the remaining characters. When `len` is 0, inserts `newstr` at `pos`.
+- Returns NULL when any argument is NULL.
+- Positions and lengths are counted in characters; multibyte characters are never split.
+- Returns an error when the result exceeds the maximum column length.
+- `INSERT` is a keyword. As a function it must be written as `INSERT(...)`; `INSERT INTO` statements are unaffected.
+- A UDF named `INSERT` is shadowed by the built-in function after upgrade; rename it beforehand.
+
+**Example**:
+
+```sql
+taos> SELECT INSERT('Quadratic', 3, 4, 'What');
+ insert('Quadratic',3,4,'What') |
+=================================
+ QuWhattic                      |
+Query OK, 1 row(s) in set
+```
+
+### FIELD
+
+```sql
+FIELD(str, str1, str2, ...)
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: Returns the 1-based position of the first argument in the following argument list; returns 0 when not found or when `str` is NULL.
+
+**Return Type**: BIGINT.
+
+**Applicable Data Types**: All arguments accept numeric, DECIMAL, VARCHAR, NCHAR, and NULL types; the number of arguments must be between 2 and 64.
+
+**Nested Subquery Support**: Applicable to both inner and outer queries.
+
+**Applicable to**: Tables and supertables.
+
+**Usage Notes**:
+
+- Returns 0 when `str` is NULL; NULL values in the following arguments never match.
+- Numeric arguments (including unsigned integers and DECIMAL) are compared exactly without losing precision; when strings and numbers are mixed, the comparison is done as DOUBLE (consistent with MySQL), so integers above 2^53 may compare equal after rounding.
+- Strings are compared byte by byte, so the comparison is case- and accent-sensitive, like a MySQL `_bin` collation; a mix of VARCHAR and NCHAR is compared after converting to NCHAR.
+- Returns a parameter-count error when more than 64 arguments are given.
+- A UDF named `FIELD` is shadowed by the built-in function after upgrade; rename it beforehand.
+
+**Example**:
+
+```sql
+taos> SELECT FIELD('Bb', 'Aa', 'Bb', 'Cc');
+ field('Bb','Aa','Bb','Cc') |
+=============================
+                          2 |
+Query OK, 1 row(s) in set
+```
+
+### ELT
+
+```sql
+ELT(N, str1, str2, ...)
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: Returns the `N`th string; returns NULL when `N` is less than 1 or greater than the number of strings.
+
+**Return Type**: VARCHAR or NCHAR. When VARCHAR and NCHAR are mixed, the result is NCHAR.
+
+**Applicable Data Types**: `N` must be an integer type; `str1`, `str2`, and so on must be VARCHAR or NCHAR; the number of arguments must be between 2 and 64.
+
+**Nested Subquery Support**: Applicable to both inner and outer queries.
+
+**Applicable to**: Tables and supertables.
+
+**Usage Notes**:
+
+- Returns NULL when `N` is NULL, less than 1, or greater than the number of strings.
+- `N` is evaluated per row and may come from a column or an expression.
+- Returns a parameter-count error when more than 64 arguments are given.
+- A UDF named `ELT` is shadowed by the built-in function after upgrade; rename it beforehand.
+
+**Example**:
+
+```sql
+taos> SELECT ELT(2, 'Aa', 'Bb', 'Cc');
+ elt(2,'Aa','Bb','Cc') |
+========================
+ Bb                    |
+Query OK, 1 row(s) in set
+```
+
 ## Data Security and Codec Functions
 
 ### Encoding Functions
@@ -1797,6 +3001,81 @@ taos> SELECT FROM_BASE64("SGVsbG8sIHdvcmxkIQ==");
  from_base64("SGVsbG8sIHdvcmxkIQ==") |
 ======================================
  Hello, world!                       |
+Query OK, 1 row(s) in set
+```
+
+#### HEX
+
+```sql
+HEX(N_or_S)
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: Returns the hexadecimal representation of a numeric or string argument. Numeric arguments are interpreted as `BIGINT` values, producing the same result as MySQL's `CONV(N,10,16)`; negative values are rendered as 64-bit two's-complement digits. For string arguments, each byte is converted to two uppercase hexadecimal digits. NCHAR values are converted to UTF-8 before encoding.
+
+**Return Type**: VARCHAR.
+
+**Applicable Data Types**:
+
+- `N`: numeric types and DECIMAL.
+- `S`: VARCHAR, VARBINARY, NCHAR.
+
+**Nested Subquery Support**: Applicable to both inner and outer queries.
+
+**Applicable to**: Tables and supertables.
+
+**Usage Notes**:
+
+- If the argument is NULL, returns NULL.
+- An empty string returns an empty string.
+- FLOAT, DOUBLE, and DECIMAL arguments are rounded to `BIGINT`, with halves rounded away from zero. Values outside the `BIGINT` range, including positive and negative infinity, are clamped to the `BIGINT` maximum or minimum. NaN returns NULL.
+- If the encoded result of a string argument exceeds the maximum VARCHAR length, that row returns NULL.
+
+**Example**:
+
+```sql
+taos> SELECT HEX(255), HEX(-1), HEX('abc'), HEX('汉'), HEX('');
+ hex(255) | hex(-1)           | hex('abc') | hex('汉') | hex('') |
+==========+====================+============+===========+=========
+ FF       | FFFFFFFFFFFFFFFF | 616263     | E6B189    |         |
+Query OK, 1 row(s) in set
+```
+
+#### UNHEX
+
+```sql
+UNHEX(str)
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: The inverse of `HEX(str)`. Each pair of hexadecimal digits is interpreted as one byte and the result is a VARBINARY string. Both uppercase and lowercase hexadecimal digits are accepted.
+
+**Return Type**: VARBINARY.
+
+**Applicable Data Types**:
+
+- `str`: VARCHAR, VARBINARY, NCHAR.
+
+**Nested Subquery Support**: Applicable to both inner and outer queries.
+
+**Applicable to**: Tables and supertables.
+
+**Usage Notes**:
+
+- If `str` is NULL, returns NULL.
+- Returns NULL when `str` has an odd number of digits or contains any non-hexadecimal character.
+- An empty string returns an empty VARBINARY value.
+- `UNHEX()` is not the numeric inverse of `HEX(N)`. It decodes hexadecimal digits into bytes and does not restore the original number.
+
+**Example**:
+
+```sql
+taos> SELECT UNHEX('4D7953514C'), UNHEX('GG'), UNHEX('4D7953514'), UNHEX(HEX('abc'));
+ unhex('4D7953514C') | unhex('GG') | unhex('4D7953514') | unhex(hex('abc')) |
+=====================+=============+====================+====================
+ MySQL               | NULL        | NULL               | abc                |
 Query OK, 1 row(s) in set
 ```
 
@@ -1906,41 +3185,6 @@ sha2('mytext', 224): 576e8f2cf59ebc59dd7659c48916f162ae0cf35937563999d5a7800e
 Query OK, 1 row(s) in set
 ```
 
-#### SM3
-
-```sql
-SM3(expr)
-```
-
-**Function Classification**: Scalar function.
-
-**Function Description**: Calculates a digest of `expr` with the SM3 hash algorithm (GB/T 32905-2016) and returns the 256-bit digest as a 64-character lowercase hexadecimal string.
-
-**Return Type**: VARCHAR.
-
-**Applicable Data Types**:
-
-- `expr`: VARCHAR, NCHAR, VARBINARY.
-
-**Nested Subquery Support**: Applicable to both inner and outer queries.
-
-**Applicable to**: Tables and supertables.
-
-**Usage Notes**:
-
-- If `expr` is NULL, returns NULL.
-- An `NCHAR` value is encoded as UTF-8 before the digest is calculated.
-- Use it to compare data or check integrity, for example by calculating the digest of the same field in the source database and in TDengine.
-
-**Example**:
-
-```sql
-taos> SELECT sm3('abc') \G;
-*************************** 1.row ***************************
-sm3('abc'): 66c7f0f462eeedd9d1f2d46bdc10e4e24167c4875cf2f7a2297da02b8f4ba8e0
-Query OK, 1 row(s) in set
-```
-
 #### CRC32
 
 ```sql
@@ -1964,7 +3208,7 @@ CRC32(expr)
 - If `expr` is NULL, it returns NULL.
 - If `expr` is the empty string, it returns 0.
 - If `expr` is a non string, it is interpreted as a string.
-- This function is multibyte safe.
+- The function hashes the original bytes of strings. For `NCHAR`, these are the internal UCS-4LE bytes.
 
 **Example**:
 
@@ -2309,7 +3553,7 @@ CAST(expr AS type_name)
 
 **Return Type**: The type specified in CAST (`type_name`).
 
-**Applicable Data Types**: The type of input parameter `expr` can be any type except JSON and VARBINARY. If `type_name` is VARBINARY, then `expr` must be of VARCHAR type.
+**Applicable Data Types**: The input `expr` can be any type except JSON and VARBINARY, with an exception for binary and hexadecimal literals. When `type_name` is VARBINARY, `expr` can be VARCHAR or one of these literals. VARBINARY columns and bound parameters remain unsupported as inputs.
 
 **Nested Subquery Support**: Applicable to both inner and outer queries.
 
@@ -2318,6 +3562,7 @@ CAST(expr AS type_name)
 **Usage Notes**:
 
 - Unsupported type conversions will result in an error.
+- Binary or hexadecimal literals cast to numeric types are interpreted as big-endian unsigned integers; more than 64 significant bits returns `0x0224`. Casting to `VARCHAR(n)` validates the connection charset and returns `0x014B` for invalid bytes; casting to `NCHAR(n)` decodes using that charset and returns `0x3251` for invalid bytes. Casting to `VARBINARY(n)` or `BLOB` copies raw bytes and reports an error if they exceed the target length.
 - For supported types, if some values cannot be correctly converted, the output of the conversion function will prevail. Current possible scenarios include:
         1) Invalid character situations when converting string types to numeric types, e.g., "a" might convert to 0, but will not throw an error.
         2) When converting to numeric types, if the value exceeds the range that `type_name` can represent, it will overflow, but will not throw an error.
@@ -2503,7 +3748,56 @@ TO_TIMESTAMP(ts_str_literal, format_str_literal)
 
 Time and date functions operate on timestamp types and are all **scalar functions**.
 
-All functions that return the current time, such as NOW, TODAY, TIMEZONE, CURDATE, CURTIME, CURRENT_TIMESTAMP, and UNIX_TIMESTAMP without arguments, are calculated only once in a SQL statement, no matter how many times they appear.
+All functions that return the current time, such as NOW, LOCALTIME, LOCALTIMESTAMP, TODAY, TIMEZONE, CURDATE, CURTIME, CURRENT_TIMESTAMP, and UNIX_TIMESTAMP without arguments, share one statement time (the translation time) in a SQL statement, no matter how many times they appear. SYSDATE is the exception: it reads the clock on every evaluation during execution, so multiple calls in one statement may return different values.
+
+### ADDTIME
+
+```sql
+ADDTIME(expr1, expr2)
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: Adds the time interval `expr2` to the date-time or time value `expr1`.
+
+**Version**: `v3.4.5.0`
+
+**Return Type**: `VARCHAR`. A date-time result is `YYYY-MM-DD HH:MM:SS[.ffffff]`, and a time-only result is `[-]HH:MM:SS[.ffffff]`.
+
+**Applicable Data Types**
+
+- `expr1`: TIMESTAMP, VARCHAR and NCHAR in a date-time, date, or time format, or a numeric type (see Usage).
+- `expr2`: VARCHAR and NCHAR in a time format, or a numeric type (see Usage).
+
+**Nested Subquery Support**: Applicable to both inner and outer queries.
+
+**Applicable to**: Tables and supertables.
+
+**Usage**:
+
+- If `expr1` is a date or a date-time, the result is a date-time. If `expr1` is a time, the result is a time that is clipped to `-838:59:59` through `838:59:59`.
+- If either argument is NULL, cannot be parsed, or is an invalid date, the function returns NULL. A result whose year is outside `0` through `9999` also returns NULL.
+- A numeric `expr2` is read as `[-]HHMMSS[.ffffff]`, not as a number of seconds. `10000` is `01:00:00`, `3600` is `00:36:00`, and `130` is `00:01:30`. To add 3600 seconds, write `'01:00:00'`. A number whose minutes or seconds part is `60` or greater, such as `90`, returns NULL.
+- A numeric `expr1` up to `8385959` is read as a time in `HHMMSS`. `YYYYMMDD`, such as `20240101`, is read as a date, and `YYYYMMDDhhmmss`, such as `20240101120000`, is read as a date-time.
+- A text `expr2` accepts abbreviated forms: `'1234'` is `00:12:34`, and `'12:34'` is `12:34:00`.
+- Text must follow the formats above. Text in any other format, such as one with extra characters or the space-separated `'12 34 56'`, returns NULL.
+- A DOUBLE value has about 15 to 16 significant digits. A numeric literal with more than 16 significant digits loses precision before the function receives it. When you need the exact value, write it as a string, such as `'20240101125959.9999995'`.
+- The calculation uses the date and time fields in the current connection timezone. A `TIMESTAMP` input is converted to local fields first, and the result is local text that is not converted back to an instant. Therefore a result inside a daylight saving gap, such as `2024-03-10 02:30:00` in `America/New_York`, is returned as is, and two instants in a fall-back overlap can give the same text.
+- Text with `Z` is read as UTC, and text with an offset is resolved to an instant before the local fields are taken.
+
+**Example**:
+
+```sql
+taos> SELECT ADDTIME('2024-01-01 23:00:00', '02:30:00');
+ addtime('2024-01-01 23:00:00', '02:30:00') |
+=============================================
+ 2024-01-02 01:30:00                        |
+
+taos> SELECT ADDTIME('10:00:00', 3600);
+   addtime('10:00:00', 3600)    |
+=================================
+ 10:36:00                       |
+```
 
 ### CURDATE
 
@@ -2527,7 +3821,7 @@ CURDATE()
 
 **Usage**:
 
-- No matter how many times it appears in one SQL statement, it uses the time when the statement starts.
+- No matter how many times it appears in one SQL statement, it uses the same statement time (the translation time).
 - The current date is determined in the current connection timezone. See [TIMEZONE](#timezone) for the timezone setting.
 - TDengine has no separate date or time data type, so the result is returned as `VARCHAR` text. It cannot be used directly as a `TIMESTAMP`, but it can be passed to other functions as date and time text.
 
@@ -2573,7 +3867,7 @@ CURRENT_TIMESTAMP
 
 **Function Classification**: Scalar function.
 
-**Function Description**: Returns the timestamp at the start of the statement, keeping `fsp` fractional-second digits.
+**Function Description**: Returns the statement time (the translation time) as a timestamp, keeping `fsp` fractional-second digits.
 
 **Version**: `v3.4.3.12`
 
@@ -2592,7 +3886,7 @@ CURRENT_TIMESTAMP
 - The parentheses may be omitted. `CURRENT_TIMESTAMP` is equivalent to `CURRENT_TIMESTAMP(0)`.
 - Digits beyond `fsp` are truncated. For example, when `fsp` is `0`, the result is precise to the second. This differs from [NOW](#now), which keeps the full precision.
 - The available fractional digits are limited by the database time precision. A millisecond-precision database keeps at most 3 digits. When no table is specified, the precision is milliseconds.
-- No matter how many times it appears in one SQL statement, it uses the time when the statement starts.
+- No matter how many times it appears in one SQL statement, it uses the same statement time (the translation time).
 - An `fsp` outside the range, or an `fsp` that is not a constant, raises an error.
 
 **Example**:
@@ -2633,7 +3927,7 @@ CURTIME([fsp])
 **Usage**:
 
 - When `fsp` is `0`, the decimal point and the fractional part are omitted.
-- No matter how many times it appears in one SQL statement, it uses the time when the statement starts.
+- No matter how many times it appears in one SQL statement, it uses the same statement time (the translation time).
 - The current time is determined in the current connection timezone.
 - An `fsp` outside the range, or an `fsp` that is not a constant, raises an error.
 - TDengine has no separate date or time data type, so the result is returned as `VARCHAR` text. It cannot be used directly as a `TIMESTAMP`, but it can be passed to other functions as date and time text.
@@ -2694,6 +3988,59 @@ taos> SELECT DATE('2000-01-01 12:00:00.000');
  date('2000-01-01 12:00:00.000') |
 ==================================
  2000-01-01                      |
+Query OK, 1 row(s) in set
+```
+
+### TIME
+
+```sql
+TIME(expr)
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: Extracts the time part from a time or datetime expression.
+
+**Version**: ver-3.4.5.0
+
+**Return Type**: VARCHAR.
+
+**Applicable Data Types**: TINYINT, SMALLINT, INT, BIGINT and their unsigned variants, TIMESTAMP types representing timestamps, or VARCHAR, NCHAR types in datetime/time string format.
+
+**Nested Subquery Support**: Applicable to both inner and outer queries.
+
+**Applicable to**: Tables and supertables.
+
+**Usage**:
+
+- The return format is `HH:MM:SS`. When the fractional-second part is non-zero, the return format is `HH:MM:SS.fraction`.
+- At most 6 fractional digits (microseconds) are kept, and trailing zeros are omitted. Nanosecond-precision timestamps are truncated to 6 digits for display.
+- If `expr` is NULL, returns NULL.
+- If `expr` is a VARCHAR or NCHAR value that cannot be parsed as a valid datetime/time string, returns NULL.
+- When the input string carries a timezone, that timezone is used to determine the absolute instant. When it does not, the connection timezone is used. The time part is calculated and returned in the connection timezone.
+- Unsupported argument types raise an error at planning/compilation time.
+
+**Example**:
+
+(note: the following statements are executed in the UTC+0800 timezone, and the precision is milliseconds)
+
+```sql
+taos> SELECT TIME('2020-01-01 12:34:56');
+ time('2020-01-01 12:34:56') |
+==============================
+ 12:34:56                    |
+Query OK, 1 row(s) in set
+
+taos> SELECT TIME('2020-01-01 12:34:56.123456');
+ time('2020-01-01 12:34:56.123456') |
+=====================================
+ 12:34:56.123456                     |
+Query OK, 1 row(s) in set
+
+taos> SELECT TIME(NULL);
+ time(null) |
+=============
+ NULL       |
 Query OK, 1 row(s) in set
 ```
 
@@ -2829,6 +4176,279 @@ taos> SELECT datediff('2010-11-30 23:59:59', '2010-12-31');
  datediff('2010-11-30 23:59:59', '2010-12-31') |
 ================================================
                                            -31 |
+```
+
+### DATE_ADD
+
+```sql
+DATE_ADD(date, INTERVAL expr unit)
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: Adds a time interval to a date or date-time value. Supported single units are `MICROSECOND`, `SECOND`, `MINUTE`, `HOUR`, `DAY`, `WEEK`, `MONTH`, `QUARTER`, and `YEAR`; supported compound units are `SECOND_MICROSECOND`, `MINUTE_MICROSECOND`, `MINUTE_SECOND`, `HOUR_MICROSECOND`, `HOUR_SECOND`, `HOUR_MINUTE`, `DAY_MICROSECOND`, `DAY_SECOND`, `DAY_MINUTE`, `DAY_HOUR`, and `YEAR_MONTH`.
+
+**Version**: `v3.4.5.0`
+
+**Return Type**: TIMESTAMP with the same precision when `date` is TIMESTAMP; `VARCHAR(26)` for date text or NULL.
+
+**Applicable Data Types**
+
+- `date`: TIMESTAMP, VARCHAR or NCHAR in date/date-time format, or NULL.
+- `expr`: integer, unsigned integer, FLOAT, DOUBLE, DECIMAL, VARCHAR, NCHAR, or NULL.
+
+**Usage**:
+
+- Only `INTERVAL expr unit` is accepted; `unit` must be a bare keyword (unquoted and case-insensitive).
+- Month overflow clamps to the last day of the target month; negative intervals reverse the direction; `TIMESTAMP` uses wall-clock time in the connection timezone.
+- Date-only text plus `YEAR`, `QUARTER`, `MONTH`, `WEEK`, `DAY`, or `YEAR_MONTH` returns `YYYY-MM-DD`; otherwise returns `YYYY-MM-DD HH:MM:SS[.ffffff]`.
+- Returns NULL when an argument is NULL, a date or interval is invalid, or the result is out of range.
+
+**Example**:
+
+```sql
+SELECT DATE_ADD('2024-01-31', INTERVAL 1 MONTH);  -- 2024-02-29
+SELECT DATE_ADD('2024-01-01', INTERVAL '1 2' DAY_HOUR);  -- 2024-01-02 02:00:00
+```
+
+### DATE_SUB
+
+```sql
+DATE_SUB(date, INTERVAL expr unit)
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: Subtracts a time interval from a date or date-time value. It shares the `INTERVAL` syntax and return type rules with [DATE_ADD](#date_add).
+
+**Version**: `v3.4.5.0`
+
+**Applicable Data Types**: Same as [DATE_ADD](#date_add).
+
+**Usage**:
+
+- Month-end overflow, leap years, negative intervals, and range boundaries follow [DATE_ADD](#date_add).
+- Returns NULL when an argument is NULL, a date or interval is invalid, or the result is out of range.
+
+**Example**:
+
+```sql
+SELECT DATE_SUB('2024-03-31', INTERVAL 1 MONTH);  -- 2024-02-29
+SELECT DATE_SUB('2024-01-01', INTERVAL -1 DAY);   -- 2024-01-02
+```
+
+### GET_FORMAT
+
+```sql
+GET_FORMAT(DATE|TIME|DATETIME|TIMESTAMP, format_name)
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: Returns the format string for a date type and region combination. It can be combined with [DATE_FORMAT](#date_format), [STR_TO_DATE](#str_to_date), and [TIME_FORMAT](#time_format).
+
+**Version**: `v3.4.5.0`
+
+**Return Type**: `VARCHAR(17)`.
+
+**Applicable Data Types**
+
+- The first argument must be the bare keyword `DATE`, `TIME`, `DATETIME`, or `TIMESTAMP` (`TIMESTAMP` is equivalent to `DATETIME`).
+- The second argument is VARCHAR, NCHAR, or NULL, with the case-insensitive value `USA`, `JIS`, `ISO`, `EUR`, or `INTERNAL`.
+
+**Usage**:
+
+- Returns NULL when the region is NULL or unsupported. Writing the first argument as a string, column, or expression raises a syntax error.
+- `DATE` with `ISO` and `JIS` both returns `%Y-%m-%d`; `DATETIME` with `USA` and `EUR` both returns `%Y-%m-%d %H.%i.%s`.
+
+**Example**:
+
+```sql
+SELECT GET_FORMAT(DATE, 'USA');  -- %m.%d.%Y
+SELECT DATE_FORMAT('2003-10-03', GET_FORMAT(DATE, 'EUR'));  -- 03.10.2003
+```
+
+### MAKEDATE
+
+```sql
+MAKEDATE(year, dayofyear)
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: Constructs a date from a year and the day of that year and returns the timestamp for midnight of that date in the connection timezone.
+
+**Version**: `v3.4.5.0`
+
+**Return Type**: `TIMESTAMP`.
+
+**Applicable Data Types**
+
+- `year`, `dayofyear`: integer, unsigned integer, FLOAT, DOUBLE, DECIMAL, or NULL.
+
+**Usage**:
+
+- Valid `year` input is `0` through `9999`; years below 100 are mapped as two-digit years (`00` through `69` map to 2000 through 2069, `70` through `99` map to 1970 through 1999).
+- Returns NULL when `dayofyear` is not greater than 0. Values beyond the current year carry into the next year; results after year 9999 return NULL.
+- The result is the timestamp for `00:00:00` of that date in the connection timezone; its precision matches the current statement (the database precision when `FROM` is present, or millisecond precision by default without `FROM`).
+- When midnight of that date falls into a nonexistent interval created by a DST transition, the first valid instant after the transition is used; for example, in the `America/Sao_Paulo` timezone, `MAKEDATE(2018, 308)` corresponds to `2018-11-04 01:00:00`.
+- Returns NULL when the result is outside the representable `TIMESTAMP` range, for example `MAKEDATE(9999, 365)` in a nanosecond-precision database.
+
+**Differences from MySQL 8.0**
+
+- Return type: MySQL returns `DATE`; TDengine has no separate `DATE` type and returns `TIMESTAMP` (midnight in the connection timezone). The client type identifier and numeric context (such as `+0`) do not match MySQL. To get date-only text, use `DATE_FORMAT(MAKEDATE(...), '%Y-%m-%d')`.
+- Timezone and precision: MySQL `DATE` carries no timezone and is not limited by timestamp precision; the TDengine `TIMESTAMP` is interpreted and displayed in the connection timezone, and its precision and representable range depend on the database precision.
+- Argument types: TDengine accepts numeric types only; text arguments fail with an argument type error at translation time, whereas MySQL performs implicit string/numeric conversion.
+- Invalid input and out-of-range results: TDengine returns NULL without per-row warnings; MySQL warning behavior is not emulated.
+
+**Example**:
+
+```sql
+SELECT MAKEDATE(2011, 31);   -- 2011-01-31 00:00:00
+SELECT MAKEDATE(2011, 366);  -- 2012-01-01 00:00:00
+SELECT MAKEDATE(2024, 0);    -- NULL
+```
+
+### MAKETIME
+
+```sql
+MAKETIME(hour, minute, second)
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: Constructs a time from hours, minutes, and seconds and returns the timestamp for that time on the base date `1970-01-01` in the connection timezone. `second` may have a fractional part.
+
+**Version**: `v3.4.5.0`
+
+**Return Type**: `TIMESTAMP`.
+
+**Applicable Data Types**
+
+- `hour`, `minute`, `second`: integer, unsigned integer, FLOAT, DOUBLE, DECIMAL, or NULL.
+
+**Usage**:
+
+- Valid `hour` input is `0` through `23`; negative values or values greater than 23 are not accepted. Valid `minute` input is `0` through `59`, and the integer part of `second` must be in `0` through `59` (`60` or greater is out of range); out-of-range input returns NULL.
+- The result is the timestamp for `1970-01-01 hour:minute:second` in the connection timezone; its precision matches the current statement (the database precision when `FROM` is present, or millisecond precision by default without `FROM`).
+- Fractional seconds are rounded to microseconds: the first six decimal digits are kept, and a seventh digit of 5 or greater rounds up. When the rounded second reaches `60`, it carries into minutes; when minutes reach `60`, they carry into hours. `23:59:59.9999995` carries into the next day and returns `1970-01-02 00:00:00`. For example, `MAKETIME(12, 15, 59.9999995)` returns `1970-01-01 12:16:00`.
+- When the midnight of the base date or the resulting time falls into a nonexistent interval created by a DST transition, the first valid instant after the transition is used. Displayed results depend on the connection timezone.
+
+**Differences from MySQL 8.0**
+
+- Return type and value range: MySQL returns `TIME`, which supports negative values and durations up to `838:59:59`; TDengine has no separate `TIME` type and returns `TIMESTAMP` based on `1970-01-01` in the connection timezone, so only `00:00:00` through `23:59:59.999999` are accepted and negative hours or hours greater than 23 return NULL. To obtain `HH:MM:SS` text, use `TIME_FORMAT(MAKETIME(...), '%H:%i:%s.%f')` or `DATE_FORMAT(MAKETIME(...), '%H:%i:%s')`.
+- Fractional second display: `TIMESTAMP` is displayed according to the database precision and client display rules; MySQL may display a different number of digits depending on the input scale or the `TIME` precision.
+- Argument types: TDengine accepts numeric types only; text arguments fail with an argument type error at translation time, whereas MySQL performs implicit string/numeric conversion.
+- Out-of-range and rounding: TDengine returns NULL without per-row warnings; MySQL produces a warning.
+
+**Example**:
+
+```sql
+SELECT MAKETIME(12, 15, 30.5);  -- 1970-01-01 12:15:30.500000
+SELECT MAKETIME(1, 2, 3);       -- 1970-01-01 01:02:03
+SELECT MAKETIME(24, 0, 0);      -- NULL
+```
+
+### SUBDATE
+
+```sql
+SUBDATE(date, INTERVAL expr unit)
+SUBDATE(date, days)
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: The `INTERVAL` form is equivalent to [DATE_SUB](#date_sub); the `days` form subtracts a number of days and supports negative values.
+
+**Version**: `v3.4.5.0`
+
+**Return Type**: Same as [DATE_ADD](#date_add).
+
+**Applicable Data Types**: `date`, `days`, and `expr` follow [DATE_ADD](#date_add).
+
+**Usage**:
+
+- `SUBDATE(date, days)` is equivalent to `SUBDATE(date, INTERVAL days DAY)`; negative `days` adds days.
+- NULL handling, date validity, interval units, and output format follow [DATE_ADD](#date_add).
+
+**Example**:
+
+```sql
+SELECT SUBDATE('2024-03-01', 1);                  -- 2024-02-29
+SELECT SUBDATE('2024-03-01', -1);                 -- 2024-03-02
+SELECT SUBDATE('2024-03-31', INTERVAL 1 MONTH);   -- 2024-02-29
+```
+
+### TIME_FORMAT
+
+```sql
+TIME_FORMAT(time, format)
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: Formats a time value using `%` specifiers, similar to [DATE_FORMAT](#date_format), but supporting only hour, minute, second, and microsecond specifiers.
+
+**Version**: `v3.4.5.0`
+
+**Return Type**: `VARCHAR`, with width estimated from the format string.
+
+**Applicable Data Types**
+
+- `time`: TIMESTAMP, VARCHAR or NCHAR in time, date, or date-time format, or NULL.
+- `format`: VARCHAR, NCHAR, or NULL.
+
+**Usage**:
+
+- Supported specifiers: `%f`, `%H`, `%k`, `%h`, `%I`, `%l`, `%i`, `%p`, `%r`, `%S`, `%s`, `%T`, and `%%`.
+- Hours may exceed 23; `%h`, `%I`, `%l`, `%p`, and `%r` use `hour % 24`; negative times are prefixed with `-`.
+- Date specifiers follow MySQL's zero date-field behavior for time values: `%Y` outputs `0000`, `%y`, `%m`, and `%d` output `00`, `%c` and `%e` output `0`; `%M`, `%b`, `%W`, `%a`, `%D`, `%j`, `%U`, `%u`, `%V`, `%v`, `%X`, `%x`, and `%w` make the result NULL.
+- Unknown specifiers output the character itself; an empty format string or any NULL argument returns NULL.
+
+**Example**:
+
+```sql
+SELECT TIME_FORMAT('12:34:56', '%H:%i:%s');  -- 12:34:56
+SELECT TIME_FORMAT('100:00:00', '%H %h %p'); -- 100 04 AM
+```
+
+### SEC_TO_TIME
+
+```sql
+SEC_TO_TIME(seconds)
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: Converts `seconds` to a `[-]HH:MM:SS[.ffffff]` time value, following [MySQL 8.0 SEC_TO_TIME](https://dev.mysql.com/doc/refman/8.0/en/date-and-time-functions.html#function_sec-to-time).
+
+**Version**: `v3.4.5.0`
+
+**Return Type**: `VARCHAR`, with a maximum content width of 17 bytes (`-838:59:59.ffffff`).
+
+**Applicable Data Types**
+
+- `seconds`: numeric types (integer, FLOAT, DOUBLE, DECIMAL), VARCHAR, NCHAR, or NULL.
+
+**Usage**:
+
+- Numeric values are read in decimal; text values follow MySQL's string-to-number prefix rules (leading whitespace and an optional sign are accepted, trailing characters are ignored). Text without any digit returns NULL.
+- Fractional seconds are rounded half away from zero to 6-digit microseconds; a carry may advance seconds or minutes. A zero result is always `00:00:00`, never `-00:00:00`.
+- Hours may exceed 23; the result range is `-838:59:59` to `838:59:59`. Values outside the range after rounding clip to the same-sign boundary with microseconds cleared, without per-row warnings.
+- TDengine has no separate `TIME` type and returns a string; numeric context (such as `SEC_TO_TIME(2378) + 0`) and client type metadata are not guaranteed to match MySQL.
+- The result is independent of the connection time zone and database precision. NULL or unparsable input returns NULL.
+
+**Example**:
+
+```sql
+SELECT SEC_TO_TIME(2378);                    -- 00:39:38
+SELECT SEC_TO_TIME(-2378);                   -- -00:39:38
+SELECT SEC_TO_TIME(86400);                   -- 24:00:00
+SELECT SEC_TO_TIME(2378.5);                  -- 00:39:38.500000
+SELECT SEC_TO_TIME(3020400);                 -- 838:59:59
+SELECT SEC_TO_TIME(NULL);                    -- NULL
+SELECT SEC_TO_TIME(' 2378abc');              -- 00:39:38
+SELECT TIME_FORMAT(SEC_TO_TIME(2378.5), '%H:%i:%s.%f');  -- 00:39:38.500000
 ```
 
 ### DAY
@@ -3082,7 +4702,7 @@ FROM_DAYS(N)
 - The day number is counted from year 0.
 - A fractional `N` is rounded to an integer.
 - TDengine has no separate date or time data type, so the result is returned as `VARCHAR` text. It cannot be used directly as a `TIMESTAMP`, but it can be passed to other functions as date and time text.
-- When `N` is less than `366`, the function returns `0000-00-00`. `366` corresponds to `0001-01-01`. The largest supported value is `3652424` (`9999-12-31`); a larger value returns NULL.
+- For `N` from `1` to `365`, the function returns `0000-01-01` to `0000-12-31` (year 0 is not a leap year, consistent with MySQL 9.7.4). `366` corresponds to `0001-01-01`. When the rounded `N` is less than `1`, it returns NULL (for example, `FROM_DAYS(0)`, `FROM_DAYS(-1)` and `FROM_DAYS(0.4)` return NULL, while `FROM_DAYS(0.5)` rounds away from zero and returns `0000-01-01`). The largest supported value is `3652424` (`9999-12-31`); a larger value returns NULL.
 - If `N` is NULL, the function returns NULL.
 
 **Example**:
@@ -3096,7 +4716,7 @@ taos> SELECT from_days(730669);
 taos> SELECT from_days(365);
  from_days(365) |
 =================
- 0000-00-00     |
+ 0000-12-31     |
 ```
 
 ### FROM_UNIXTIME
@@ -3201,6 +4821,59 @@ taos> SELECT hour('839:00:00');
 ========================
                    838 |
 ```
+
+### LOCALTIME
+
+```sql
+LOCALTIME([fsp])
+LOCALTIME
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: Synonym of [NOW](#now). Returns the current timestamp in the current connection timezone, truncated to `fsp` fractional-second digits when given.
+
+**Version**: `v3.4.5.0`
+
+**Return Type**: `TIMESTAMP`.
+
+**Applicable Data Types**
+
+- `fsp`: optional number of fractional-second digits. It must be an integer constant from `0` through `6`. When omitted, the value is not truncated and every digit allowed by the statement precision is kept.
+
+**Nested Subquery Support**: Applicable to both inner and outer queries.
+
+**Applicable to**: Tables and supertables.
+
+**Usage**:
+
+- Behave the same as `NOW([fsp])` and share the same statement time: no matter how many times it appears in one statement, or how it is mixed with `NOW`, the no-argument forms return exactly the same value.
+- The parentheses may be omitted, as in `LOCALTIME`.
+- When `fsp` is given the value is truncated, never rounded. The displayed precision of the result column always equals the statement precision (the database precision when `FROM` is present, the default millisecond precision when no `FROM` is used). `fsp` never raises the column precision, so in a millisecond-precision database `LOCALTIME(4)` through `LOCALTIME(6)` return the same value as `LOCALTIME(3)`.
+- An `fsp` outside `0` through `6`, an `fsp` that is not an integer constant, or more than one argument raises an error.
+- The displayed value follows the current connection timezone.
+
+**Example**:
+
+(note: the output depends on the execution time and the connection timezone, and the precision is microseconds)
+
+```sql
+taos> SELECT LOCALTIME(), LOCALTIME(3), NOW();
+      localtime()       |   localtime(3)    |       now()       |
+==================================================================
+ 2026-11-26 18:12:53.123456 | 2026-11-26 18:12:53.123000 | 2026-11-26 18:12:53.123456 |
+```
+
+### LOCALTIMESTAMP
+
+```sql
+LOCALTIMESTAMP([fsp])
+LOCALTIMESTAMP
+```
+
+**Function Classification**: Scalar function.
+
+Behaves exactly the same as [LOCALTIME](#localtime) and is another synonym of [NOW](#now); the parentheses may be omitted.
 
 ### MICROSECOND
 
@@ -3366,14 +5039,22 @@ taos> SELECT monthname('2008-02-03');
 ### NOW
 
 ```sql
+NOW([fsp])
 NOW()
+NOW
 ```
 
 **Function Classification**: Scalar function.
 
-**Function Description**: Returns the current system time of the client.
+**Function Description**: Returns the statement time (the translation time) as a timestamp, truncated to `fsp` fractional-second digits when given.
+
+**Version**: The no-argument forms have been supported since early versions; the `fsp` argument is supported since `v3.4.5.0`.
 
 **Return Result Data Type**: TIMESTAMP.
+
+**Applicable Data Types**
+
+- `fsp`: optional number of fractional-second digits. It must be an integer constant from `0` through `6`. When omitted, the value is not truncated and every digit allowed by the statement precision is kept.
 
 **Applicable Fields**: When used in WHERE or INSERT statements, it can only be applied to fields of TIMESTAMP type.
 
@@ -3385,9 +5066,114 @@ NOW()
 
 - Supports time addition and subtraction operations, such as NOW() + 1s. Supported time units are listed in [Time Units](../01-datatype.md#time-units) (milliseconds through weeks only).
 - The precision of the returned timestamp is consistent with the time precision set in the current DATABASE.
+- The no-argument forms (`NOW()`, `NOW`) are equivalent to `LOCALTIME` and `LOCALTIMESTAMP` and keep every fractional digit allowed by the statement precision. When `fsp` is given, the value is truncated to `fsp` fractional digits and the following digits become `0`.
+- The displayed precision of the result column always equals the statement precision (the database precision when `FROM` is present, the default millisecond precision when no `FROM` is used). `fsp` only truncates and never raises the column precision, so in a millisecond-precision database (or a query without `FROM`) `NOW(4)` through `NOW(6)` return the same value as `NOW(3)`.
+- `NOW()` and `NOW(0)` differ whenever fractional seconds exist: `NOW(0)` is `NOW()` truncated to whole seconds. Truncation never rounds up.
+- An `fsp` outside `0` through `6`, an `fsp` that is not an integer constant, or more than one argument raises an error.
 - `NOW()` and `NOW` both follow the current connection timezone set by `SET TIMEZONE`.
 - When using fixed-offset values with `SET TIMEZONE`, the sign is counterintuitive: `SET TIMEZONE '+08:00'` displays time 8 hours **behind** UTC, not ahead. Use `SET TIMEZONE 'Asia/Shanghai'` to get Beijing time reliably.
 - To verify which timezone a connection is using, run `SELECT TIMEZONE()`. To see the current time with timezone offset, run `SELECT TO_ISO8601(NOW())`.
+
+**Example**:
+
+(note: the output depends on the execution time and the connection timezone, and the precision is microseconds)
+
+```sql
+taos> SELECT NOW(), NOW(3), NOW(0);
+             now()              |          now(3)          |          now(0)          |
+=========================================================================================
+ 2026-11-26 18:12:53.123456 | 2026-11-26 18:12:53.123000 | 2026-11-26 18:12:53.000000 |
+```
+
+### PERIOD_ADD
+
+```sql
+PERIOD_ADD(P, N)
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: Adds `N` months to the period `P` and returns the new period in `YYYYMM` format.
+
+**Version**: `v3.4.5.0`
+
+**Return Type**: `BIGINT`.
+
+**Applicable Data Types**
+
+- `P`: A numeric type in `YYMM` or `YYYYMM` format.
+- `N`: A numeric type. `N` may be negative.
+
+**Nested Subquery Support**: Applicable to both inner and outer queries.
+
+**Applicable to**: Tables and supertables.
+
+**Usage**:
+
+- A two-digit year `00` through `69` maps to 2000 through 2069, and `70` through `99` maps to 1970 through 1999.
+- A non-integer `N` is rounded half away from zero.
+- If either argument is NULL, the function returns NULL.
+- If the month part of `P` is not `01` through `12`, the statement fails with the error `Invalid function para value`.
+- If `P` is valid but the result cannot be represented, the row returns NULL and the statement does not fail. This happens when the result year is greater than 9999 (for example `PERIOD_ADD(999912, 1)`), when the result month ordinal is negative, or when `N` is outside the INT32 range after rounding. MySQL returns a value such as `1000001` for a year above 9999.
+- `P` is a period, not a date. It is not affected by the timezone.
+
+**Example**:
+
+```sql
+taos> SELECT PERIOD_ADD(202401, 3);
+ period_add(202401, 3) |
+========================
+                202404 |
+
+taos> SELECT PERIOD_ADD(2412, 2);
+  period_add(2412, 2)  |
+========================
+                202502 |
+```
+
+### PERIOD_DIFF
+
+```sql
+PERIOD_DIFF(P1, P2)
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: Returns the number of months between the periods `P1` and `P2` (`P1` - `P2`). The result may be negative.
+
+**Version**: `v3.4.5.0`
+
+**Return Type**: `BIGINT`.
+
+**Applicable Data Types**
+
+- `P1`: A numeric type in `YYMM` or `YYYYMM` format.
+- `P2`: A numeric type in `YYMM` or `YYYYMM` format.
+
+**Nested Subquery Support**: Applicable to both inner and outer queries.
+
+**Applicable to**: Tables and supertables.
+
+**Usage**:
+
+- A two-digit year `00` through `69` maps to 2000 through 2069, and `70` through `99` maps to 1970 through 1999.
+- If either argument is NULL, the function returns NULL.
+- If the month part of either period is not `01` through `12`, the statement fails with the error `Invalid function para value`.
+- The periods are not dates and are not affected by the timezone.
+
+**Example**:
+
+```sql
+taos> SELECT PERIOD_DIFF(202403, 202401);
+ period_diff(202403, 202401) |
+==============================
+                           2 |
+
+taos> SELECT PERIOD_DIFF(7001, 6912);
+ period_diff(7001, 6912) |
+==========================
+                   -1199 |
+```
 
 ### QUARTER
 
@@ -3522,6 +5308,84 @@ taos> SELECT str_to_date('2021-11-31', '%Y-%m-%d');
  NULL                                  |
 ```
 
+### SUBTIME
+
+```sql
+SUBTIME(expr1, expr2)
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: Subtracts the time interval `expr2` from the date-time or time value `expr1`.
+
+**Version**: `v3.4.5.0`
+
+**Return Type**: `VARCHAR`.
+
+**Applicable Data Types**: The same as [ADDTIME](#addtime).
+
+**Nested Subquery Support**: Applicable to both inner and outer queries.
+
+**Applicable to**: Tables and supertables.
+
+**Usage**:
+
+- `SUBTIME(expr1, expr2)` is the same as `ADDTIME(expr1, -expr2)`. All rules for NULL, numeric `expr2` (`HHMMSS`, not seconds), abbreviated text, clipping, timezone, and daylight saving time are the same as [ADDTIME](#addtime).
+
+**Example**:
+
+```sql
+taos> SELECT SUBTIME('2024-01-01 01:00:00', '02:30:00');
+ subtime('2024-01-01 01:00:00', '02:30:00') |
+=============================================
+ 2023-12-31 22:30:00                        |
+```
+
+### SYSDATE
+
+```sql
+SYSDATE([fsp])
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: Returns the timestamp of the moment the function actually executes, truncated to `fsp` fractional-second digits when given. Unlike [NOW](#now), it reads the clock on every evaluation, so multiple calls in one statement may return different values.
+
+**Version**: `v3.4.5.0`
+
+**Return Type**: `TIMESTAMP`.
+
+**Applicable Data Types**
+
+- `fsp`: optional number of fractional-second digits. It must be an integer constant from `0` through `6`, and the default is `0` (whole seconds).
+
+**Nested Subquery Support**: Applicable to both inner and outer queries.
+
+**Applicable to**: Tables and supertables.
+
+**Usage**:
+
+- It does not use the statement time. It reads the current time on every evaluation during execution, so several `SYSDATE` calls in one statement may differ, and may also differ from `NOW()` in the same statement.
+- Several `SYSDATE` calls in the same row are evaluated independently. Neither the evaluation order nor equality or monotonicity is guaranteed.
+- It is marked as a volatile function: it is not constant-folded, not pushed down, and not cached as a deterministic expression.
+- The displayed precision of the result column always equals the statement precision (the database precision when `FROM` is present, the default millisecond precision when no `FROM` is used). `fsp` only truncates and never raises the column precision.
+- `SYSDATE` is not a keyword and must be called with parentheses. A bare `SYSDATE` is resolved as an identifier (column reference) and fails with an unknown column error.
+- An `fsp` outside `0` through `6`, an `fsp` that is not an integer constant, or more than one argument raises an error.
+- Reading the clock per row costs in proportion to the number of rows. Prefer `NOW([fsp])` for large result sets.
+- The statement time is read on the translation side (the client library machine for regular client queries), while `SYSDATE` is evaluated on the execution side (the server). When the client and the server run on different machines, the two clocks may differ, so the "`SYSDATE` is not earlier than `NOW()`" relation only holds when both clocks share the same source (same host or NTP-synchronized).
+
+**Example**:
+
+(note: the output depends on the execution time and the connection timezone)
+
+```sql
+taos> SELECT ts, NOW(6), SYSDATE(6) FROM meters LIMIT 2;
+           ts            |           now(6)           |         sysdate(6)         |
+=====================================================================================
+ 2018-10-03 14:38:05.000 | 2026-11-26 18:12:53.123456 | 2026-11-26 18:12:53.124013 |
+ 2018-10-03 14:38:15.000 | 2026-11-26 18:12:53.123456 | 2026-11-26 18:12:53.124021 |
+```
+
 ### TIMEDIFF
 
 ```sql
@@ -3569,6 +5433,99 @@ taos> SELECT TIMEDIFF('2022-01-01 08:00:01', '2022-01-01 08:00:00', 1s);
 Query OK, 1 row(s) in set
 ```
 
+### TIMESTAMPADD
+
+```sql
+TIMESTAMPADD(unit, interval, expr)
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: Adds `interval` units of `unit` to the date or date-time `expr`.
+
+**Version**: `v3.4.5.0`
+
+**Return Type**: `VARCHAR`. The result is `YYYY-MM-DD` when `expr` is a date and `unit` is `DAY`, `WEEK`, `MONTH`, `QUARTER`, or `YEAR`. Otherwise it is `YYYY-MM-DD HH:MM:SS[.ffffff]`.
+
+**Applicable Data Types**
+
+- `unit`: A keyword written without quotes: `MICROSECOND`, `SECOND`, `MINUTE`, `HOUR`, `DAY`, `WEEK`, `MONTH`, `QUARTER`, or `YEAR`. The `SQL_TSI_` prefix is also accepted, for example `SQL_TSI_DAY`, except for `SQL_TSI_MICROSECOND`, which is not supported. A quoted unit such as `'day'` is rejected.
+- `interval`: A numeric type. A text type is rejected.
+- `expr`: TIMESTAMP, or VARCHAR and NCHAR in a date-time or date format.
+
+**Nested Subquery Support**: Applicable to both inner and outer queries.
+
+**Applicable to**: Tables and supertables.
+
+**Usage**:
+
+- A non-integer `interval` is rounded half away from zero, so `1.5` becomes `2` and `-1.5` becomes `-2`.
+- If the day of the result does not exist in the target month, it is moved to the last day of that month. For example, adding 1 month to `2024-01-31` gives `2024-02-29`.
+- If any argument is NULL, `expr` cannot be parsed or is an invalid date, or the result year is outside `0` through `9999`, the function returns NULL.
+- The calculation uses the date and time fields in the current connection timezone. A `TIMESTAMP` input is converted to local fields first, and the result is local text that is not converted back to an instant. A result inside a daylight saving gap, such as `2024-03-10 02:30:00` in `America/New_York`, is returned as is.
+- Text with `Z` is read as UTC, and text with an offset is resolved to an instant before the local fields are taken.
+
+**Example**:
+
+```sql
+taos> SELECT TIMESTAMPADD(month, 1, '2024-01-31');
+ timestampadd(month, 1, '2024-01-31') |
+=======================================
+ 2024-02-29                           |
+
+taos> SELECT TIMESTAMPADD(hour, 36, '2024-01-01');
+ timestampadd(hour, 36, '2024-01-01') |
+=======================================
+ 2024-01-02 12:00:00                  |
+```
+
+### TIMESTAMPDIFF
+
+```sql
+TIMESTAMPDIFF(unit, expr1, expr2)
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: Returns `expr2` - `expr1` as a whole number of `unit`. The result may be negative.
+
+**Version**: `v3.4.5.0`
+
+**Return Type**: `BIGINT`.
+
+**Applicable Data Types**
+
+- `unit`: A keyword written without quotes: `MICROSECOND`, `SECOND`, `MINUTE`, `HOUR`, `DAY`, `WEEK`, `MONTH`, `QUARTER`, or `YEAR`. The `SQL_TSI_` prefix is also accepted, for example `SQL_TSI_HOUR`, except for `SQL_TSI_MICROSECOND`, which is not supported. A quoted unit such as `'day'` is rejected.
+- `expr1`: TIMESTAMP, or VARCHAR and NCHAR in a date-time or date format.
+- `expr2`: TIMESTAMP, or VARCHAR and NCHAR in a date-time or date format.
+
+**Nested Subquery Support**: Applicable to both inner and outer queries.
+
+**Applicable to**: Tables and supertables.
+
+**Usage**:
+
+- Only complete units are counted, and the remainder is truncated toward zero. For example, `2024-01-01 12:00:00` to `2024-01-02 11:59:59` is 0 days.
+- For `MONTH`, `QUARTER`, and `YEAR`, the count is based on calendar fields. `2024-01-31` to `2024-03-30` is 1 month, because the second month is not complete.
+- A date without a time is treated as `00:00:00`.
+- If either argument is NULL, cannot be parsed, or is an invalid date (for example, `2024-02-30`), the function returns NULL.
+- The difference is measured on the date and time fields in the current connection timezone, not on elapsed time. Across a daylight saving change, the wall-clock difference is returned. For example, in `America/New_York` the instants `2024-03-10T06:59:59Z` and `2024-03-10T07:00:00Z` are 1 second apart, but their local times are `01:59:59` and `03:00:00`, so the difference in `SECOND` is `3601`.
+- Text with `Z` is read as UTC, and text with an offset is resolved to an instant before the local fields are taken.
+
+**Example**:
+
+```sql
+taos> SELECT TIMESTAMPDIFF(month, '2024-01-31', '2024-03-30');
+ timestampdiff(month, '2024-01-31', '2024-03-30') |
+===================================================
+                                                1 |
+
+taos> SELECT TIMESTAMPDIFF(day, '2024-01-01 12:00:00', '2024-01-02 11:59:59');
+ timestampdiff(day, '2024-01-01 12:00:00', '2024-01-02 11:59:59') |
+===================================================================
+                                                                0 |
+```
+
 ### TIMETRUNCATE
 
 ```sql
@@ -3588,8 +5545,8 @@ TIMETRUNCATE(expr, time_unit [, timezone_or_flag])
 **Usage Instructions**:
 
 - Supported time units are listed in [Time Units](../01-datatype.md#time-units). For natural calendar truncation, `1n`, `1q`, and `1y` are supported.
-- The precision of the returned timestamp is consistent with the time precision set in the current DATABASE.
-- The precision of the input timestamp is determined by the precision of the table being queried; if no table is specified, the precision is milliseconds.
+- With a time-unit literal, TIMETRUNCATE uses the precision of its TIMESTAMP input for the calculation and preserves that precision in the returned timestamp.
+- String and integer inputs use the query precision. With no table specified, they use millisecond precision.
 - Returns NULL if the input contains strings that do not conform to the date-time format.
 - The third parameter supports both integer flags and timezone strings.
   - Integer `0`: truncates on fixed boundaries on the UTC timeline. For example, `1d` aligns to UTC `00:00`, and `1w` aligns to UTC week boundaries. The returned timestamp is still displayed in the current connection timezone.
@@ -3700,6 +5657,50 @@ taos> SELECT to_seconds('0000-01-01');
                     86400 |
 ```
 
+### TIME_TO_SEC
+
+```sql
+TIME_TO_SEC(time)
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: Returns the time argument converted to seconds.
+
+**Version**: `v3.4.5.0`
+
+**Return Type**: `BIGINT`.
+
+**Applicable Data Types**: TIMESTAMP, or VARCHAR and NCHAR in a date and time format. Time text in the `[-]HH:MM:SS[.ffffff]` and `[-]D HH:MM:SS[.ffffff]` formats is also accepted.
+
+**Nested Subquery Support**: Applicable to both inner and outer queries.
+
+**Applicable to**: Tables and supertables.
+
+**Usage**:
+
+- For a date and time input, the date portion is ignored. For example, `TIME_TO_SEC('2024-01-02 03:04:05')` returns `11045`.
+- The hour part of time text may be greater than 23. For example, `TIME_TO_SEC('272:59:59')` returns `982799`.
+- Negative time text returns a negative number of seconds. For example, `TIME_TO_SEC('-22:23:00')` returns `-80580`.
+- Legal time text outside `-838:59:59` through `838:59:59` is clipped to the boundary with the same sign, and the microseconds are set to `0`.
+- Fractional seconds are discarded because the return type is `BIGINT` (MySQL 8 returns a `DECIMAL` value that retains the fractional part). For example, `TIME_TO_SEC('01:00:00.999999')` returns `3600`, whereas MySQL 8 returns `3600.999999`.
+- A minute or second greater than `59` is invalid and returns NULL. It is not clipped.
+- If `time` is NULL or invalid, the function returns NULL.
+
+**Example**:
+
+```sql
+taos> SELECT time_to_sec('22:23:00');
+ time_to_sec('22:23:00') |
+==========================
+                   80580 |
+
+taos> SELECT time_to_sec('2024-01-02 03:04:05');
+ time_to_sec('2024-01-02 03:04:05') |
+=====================================
+                              11045 |
+```
+
 ### TODAY
 
 ```sql
@@ -3744,7 +5745,7 @@ UNIX_TIMESTAMP([date])
 
 **Usage**:
 
-- With no argument, no matter how many times it appears in one SQL statement, it uses the time when the statement starts.
+- With no argument, no matter how many times it appears in one SQL statement, it uses the same statement time (the translation time).
 - When `date` is specified, the result keeps six decimal places, that is, microseconds. A TIMESTAMP value or a text column also returns `DECIMAL(17,6)`.
 - When the text falls in a local time that does not exist because daylight saving time springs forward, the function returns the Unix timestamp of the first valid instant after the gap and keeps the input microseconds.
 - A date and time earlier than `1970-01-01 00:00:00 UTC` returns NULL.
@@ -4074,9 +6075,12 @@ GROUP BY location;
 
 ```sql
 AVG(expr)
+AVG(expr) OVER(window_spec)
 ```
 
 **Function Classification**: Aggregate function.
+
+**Window Usage**: With `OVER(window_spec)`, `AVG` evaluates the current window frame and returns a result for each input row. For the syntax, default frame, and restrictions of `window_spec`, see [Window Functions](./07-window-function.md). The following descriptions apply to calls without `OVER`.
 
 **Function Description**: Calculates the average value of the specified field.
 
@@ -4092,9 +6096,12 @@ AVG(expr)
 
 ```sql
 COUNT({* | expr})
+COUNT({* | expr}) OVER(window_spec)
 ```
 
 **Function Classification**: Aggregate function.
+
+**Window Usage**: With `OVER(window_spec)`, `COUNT` evaluates the current window frame and returns a result for each input row. For the syntax, default frame, and restrictions of `window_spec`, see [Window Functions](./07-window-function.md). The following descriptions apply to calls without `OVER`.
 
 **Function Description**: Counts the number of record rows for the specified field.
 
@@ -4109,13 +6116,88 @@ COUNT({* | expr})
 - An asterisk (*) can be used to replace a specific field, using an asterisk (*) returns the total number of records.
 - If the counting field is a specific column, it returns the number of non-NULL value records in that column.
 
+#### BIT_AND
+
+```sql
+BIT_AND(expr)
+```
+
+**Function Classification**: Aggregate function.
+
+**Function Description**: Returns the bitwise AND of all values in the group.
+
+**Return Data Type**: `UBIGINT` (8-byte unsigned integer) for integer, `BOOL`, and `NULL` input; the same type as the input for `VARBINARY`, `BLOB`, and `MEDIUMBLOB` input, with the result length equal to the input length.
+
+**Applicable Data Types**: `TINYINT`, `SMALLINT`, `INT`, `BIGINT`, `UTINYINT`, `USMALLINT`, `UINT`, `UBIGINT`, `BOOL`, `NULL`, and `VARBINARY`, `BLOB`, `MEDIUMBLOB`.
+
+**Applicable to**: Tables and supertables.
+
+**Usage Notes**:
+
+- Integer and `BOOL` values are evaluated as 64-bit unsigned integers: signed values are sign-extended, `true` becomes `1` and `false` becomes `0`, and the result ranges from `0` to `18446744073709551615`.
+- `VARBINARY`, `BLOB`, and `MEDIUMBLOB` values are evaluated byte by byte and the result length equals the input length. All non-NULL values in the same group must have the same length; otherwise an error is returned.
+- NULL rows are skipped. When a group contains no non-NULL value, integer input returns all 64 bits set, that is `18446744073709551615`, while binary input returns `NULL`.
+- Whether an empty input returns a result row is controlled by the configuration parameter `countAlwaysReturnValue`. The default value `1` returns one row, consistent with `COUNT`; `0` returns no row.
+- Implicit conversion of `FLOAT`, `DOUBLE`, `DECIMAL`, and character types is not supported; use an explicit `CAST`.
+
+#### BIT_OR
+
+```sql
+BIT_OR(expr)
+```
+
+**Function Classification**: Aggregate function.
+
+**Function Description**: Returns the bitwise OR of all values in the group.
+
+**Return Data Type**: `UBIGINT` (8-byte unsigned integer) for integer, `BOOL`, and `NULL` input; the same type as the input for `VARBINARY`, `BLOB`, and `MEDIUMBLOB` input, with the result length equal to the input length.
+
+**Applicable Data Types**: `TINYINT`, `SMALLINT`, `INT`, `BIGINT`, `UTINYINT`, `USMALLINT`, `UINT`, `UBIGINT`, `BOOL`, `NULL`, and `VARBINARY`, `BLOB`, `MEDIUMBLOB`.
+
+**Applicable to**: Tables and supertables.
+
+**Usage Notes**:
+
+- Integer and `BOOL` values are evaluated as 64-bit unsigned integers: signed values are sign-extended, `true` becomes `1` and `false` becomes `0`, and the result ranges from `0` to `18446744073709551615`.
+- `VARBINARY`, `BLOB`, and `MEDIUMBLOB` values are evaluated byte by byte and the result length equals the input length; all non-NULL values in the same group must have the same length, otherwise an error is returned.
+- NULL rows are skipped. When a group contains no non-NULL value, integer input returns `0` and binary input returns `NULL`.
+- Whether an empty input returns a result row is controlled by the configuration parameter `countAlwaysReturnValue`. The default value `1` returns one row, consistent with `COUNT`; `0` returns no row.
+- Implicit conversion of `FLOAT`, `DOUBLE`, `DECIMAL`, and character types is not supported; use an explicit `CAST`.
+
+#### BIT_XOR
+
+```sql
+BIT_XOR(expr)
+```
+
+**Function Classification**: Aggregate function.
+
+**Function Description**: Returns the bitwise XOR of all values in the group.
+
+**Return Data Type**: `UBIGINT` (8-byte unsigned integer) for integer, `BOOL`, and `NULL` input; the same type as the input for `VARBINARY`, `BLOB`, and `MEDIUMBLOB` input, with the result length equal to the input length.
+
+**Applicable Data Types**: `TINYINT`, `SMALLINT`, `INT`, `BIGINT`, `UTINYINT`, `USMALLINT`, `UINT`, `UBIGINT`, `BOOL`, `NULL`, and `VARBINARY`, `BLOB`, `MEDIUMBLOB`.
+
+**Applicable to**: Tables and supertables.
+
+**Usage Notes**:
+
+- Integer and `BOOL` values are evaluated as 64-bit unsigned integers: signed values are sign-extended, `true` becomes `1` and `false` becomes `0`, and the result ranges from `0` to `18446744073709551615`.
+- `VARBINARY`, `BLOB`, and `MEDIUMBLOB` values are evaluated byte by byte and the result length equals the input length; all non-NULL values in the same group must have the same length, otherwise an error is returned.
+- NULL rows are skipped. When a group contains no non-NULL value, integer input returns `0` and binary input returns `NULL`.
+- Whether an empty input returns a result row is controlled by the configuration parameter `countAlwaysReturnValue`. The default value `1` returns one row, consistent with `COUNT`; `0` returns no row.
+- Implicit conversion of `FLOAT`, `DOUBLE`, `DECIMAL`, and character types is not supported; use an explicit `CAST`.
+
 #### SUM
 
 ```sql
 SUM(expr)
+SUM(expr) OVER(window_spec)
 ```
 
 **Function Classification**: Aggregate function.
+
+**Window Usage**: With `OVER(window_spec)`, `SUM` evaluates the current window frame and returns a result for each input row. For the syntax, default frame, and restrictions of `window_spec`, see [Window Functions](./07-window-function.md). The following descriptions apply to calls without `OVER`.
 
 **Function Description**: Calculates the sum of a column in a table/supertable.
 
@@ -4380,9 +6462,12 @@ HYPERLOGLOG(expr)
 
 ```sql
 PERCENTILE(expr, p [, p1] ... )
+PERCENTILE(expr, p) OVER(window_spec)
 ```
 
 **Function Classification**: Aggregate function.
+
+**Window Usage**: With `OVER(window_spec)`, `PERCENTILE` evaluates the current window frame and returns a result for each input row. For the syntax, default frame, and restrictions of `window_spec`, see [Window Functions](./07-window-function.md). The following descriptions apply to calls without `OVER`.
 
 **Function Description**: Calculates the percentile values for a column in a table.
 
@@ -4586,6 +6671,14 @@ Query OK, 1 row(s) in set
 
 Selection functions choose one or more rows from the query result set based on semantics. Users can specify the output of the ts column or other columns (including tbname and tag columns), making it easy to know which data row the selected values originate from.
 
+| Function | Classification | Rows returned |
+|----------|----------------|---------------|
+| FIRST, LAST, LAST_ROW, MAX, MIN, MODE | Aggregate function | One selected row |
+| TOP, BOTTOM, SAMPLE, TAIL | Set function | The target is K rows. |
+| SAMPLE_M4 | Set function | Returns the rows selected by the specified criteria and retention condition. |
+| UNIQUE | Set function | One row per distinct value |
+| COLS | Set function | Additional columns from the rows selected by its first argument |
+
 ### BOTTOM
 
 ```sql
@@ -4612,9 +6705,12 @@ BOTTOM(expr, k)
 
 ```sql
 FIRST(expr)
+FIRST(expr) OVER(window_spec)
 ```
 
 **Function Classification**: Pipeline aggregate function.
+
+**Window Usage**: With `OVER(window_spec)`, `FIRST` returns the first non-`NULL` value in the current frame, with a result for each input row. The window `ORDER BY` determines the selection order. For the syntax, default frame, and restrictions of `window_spec`, see [Window Functions](./07-window-function.md). The following descriptions apply to calls without `OVER`.
 
 **Function Description**: Returns the non-NULL value of the column on the earliest row of the effective timeline. The comparison uses the effective timeline, not the argument column. An argument that is a non-primary-key `TIMESTAMP` is not sorted by that column's value.
 
@@ -4631,7 +6727,7 @@ FIRST(expr)
 - If all values in a column in the result set are NULL, the return for that column is also NULL;
 - If all columns in the result set are NULL, no results are returned.
 - For tables with composite primary keys, if there are multiple entries with the smallest timestamp, only the data with the smallest composite primary key is returned.
-- With a degraded timeline, NULL time rows are skipped during time-value comparison; the row with the smallest non-NULL time is returned. If all time values are NULL, an empty result is returned. When no TIMESTAMP column exists, the first row in input order is returned.
+- With a self-selected timeline, NULL time rows are skipped during time-value comparison; the row with the smallest non-NULL time is returned. If all time values are NULL, an empty result is returned. When no TIMESTAMP column exists, the first row in input order is returned.
 
 **Example**
 
@@ -4681,9 +6777,12 @@ This statement returns the row whose `pub_ts` is `2026-01-01 00:00:00.000` and w
 
 ```sql
 LAST(expr)
+LAST(expr) OVER(window_spec)
 ```
 
 **Function Classification**: Pipeline aggregate function.
+
+**Window Usage**: With `OVER(window_spec)`, `LAST` returns the last non-`NULL` value in the current frame, with a result for each input row. The window `ORDER BY` determines the selection order. For the syntax, default frame, and restrictions of `window_spec`, see [Window Functions](./07-window-function.md). The following descriptions apply to calls without `OVER`.
 
 **Function Description**: Same as [FIRST](#first), but returns the non-NULL value of the column on the latest row of the effective timeline. The argument column is not used for ordering, and this is not equivalent to `ORDER BY expr DESC LIMIT 1`.
 
@@ -4699,15 +6798,18 @@ LAST(expr)
 - If all values in a column in the result set are NULL, the return result for that column is also NULL; if all columns in the result set are NULL, no result is returned.
 - When used with supertables, if there are multiple rows with the same timestamp and it is the largest, one will be randomly returned, and it is not guaranteed that the same row will be selected in multiple runs.
 - For tables with composite primary keys, if there are multiple records with the maximum timestamp, only the data with the largest corresponding composite primary key is returned.
-- With a degraded timeline, NULL time rows are skipped; the row with the largest non-NULL time is returned. If all time values are NULL, an empty result is returned. When no TIMESTAMP column exists, the last row in input order is returned.
+- With a self-selected timeline, NULL time rows are skipped; the row with the largest non-NULL time is returned. If all time values are NULL, an empty result is returned. When no TIMESTAMP column exists, the last row in input order is returned.
 
 ### LAST_ROW
 
 ```sql
 LAST_ROW(expr)
+LAST_ROW(expr) OVER(window_spec)
 ```
 
 **Function Classification**: Pipeline aggregate function.
+
+**Window Usage**: With `OVER(window_spec)`, `LAST_ROW` returns the value from the last row in the current frame, including `NULL`, with a result for each input row. The window `ORDER BY` determines the selection order. For the syntax, default frame, and restrictions of `window_spec`, see [Window Functions](./07-window-function.md). The following descriptions apply to calls without `OVER`.
 
 **Function Description**: Returns the last record of a table/supertable.
 
@@ -4722,15 +6824,18 @@ LAST_ROW(expr)
 - To return the last record (timestamp largest) of each column, you can use LAST_ROW(\*); when querying a supertable, and if multiResultFunctionStarReturnTags is set to 0 (default), LAST_ROW(\*) only returns the normal columns of the supertable; if set to 1, it returns both the normal and tag columns of the supertable.
 - When used with supertables, if there are multiple rows with the same timestamp and it is the largest, one will be randomly returned, and it is not guaranteed that the same row will be selected in multiple runs.
 - Similar to the LAST function, for tables with composite primary keys, if there are multiple records with the maximum timestamp, only the data with the largest corresponding composite primary key is returned.
-- With a degraded timeline, NULL time rows are skipped; the row with the largest non-NULL time is returned. Behavior is consistent with LAST. When no TIMESTAMP column exists, the last row in input order is returned.
+- With a self-selected timeline, NULL time rows are skipped; the row with the largest non-NULL time is returned. Behavior is consistent with LAST. When no TIMESTAMP column exists, the last row in input order is returned.
 
 ### MAX
 
 ```sql
 MAX(expr)
+MAX(expr) OVER(window_spec)
 ```
 
 **Function Classification**: Pipeline aggregate function.
+
+**Window Usage**: With `OVER(window_spec)`, `MAX` evaluates the current window frame and returns a result for each input row. For the syntax, default frame, and restrictions of `window_spec`, see [Window Functions](./07-window-function.md). The following descriptions apply to calls without `OVER`.
 
 **Function Description**: Calculates the maximum value of a column in a table/supertable.
 
@@ -4748,9 +6853,12 @@ MAX(expr)
 
 ```sql
 MIN(expr)
+MIN(expr) OVER(window_spec)
 ```
 
 **Function Classification**: Pipeline aggregate function.
+
+**Window Usage**: With `OVER(window_spec)`, `MIN` evaluates the current window frame and returns a result for each input row. For the syntax, default frame, and restrictions of `window_spec`, see [Window Functions](./07-window-function.md). The following descriptions apply to calls without `OVER`.
 
 **Function Description**: Calculates the minimum value of a column in a table/supertable.
 
@@ -4788,15 +6896,145 @@ SAMPLE(expr, k)
 
 **Function Classification**: Pipeline set function.
 
-**Function Description**: Gets k sample values of the data. The valid input range for parameter k is 1 ≤ k ≤ 1000.
+**Function Description**: `SAMPLE` uses reservoir sampling to randomly select up to `k` non-NULL values per group or window. To keep the first, last, minimum, and maximum values, use [SAMPLE_M4](#sample_m4).
+
+**Parameters**
+
+- `expr` is the column or expression to sample.
+- `k` is an integer from 1 to 1000. If fewer than `k` non-NULL values are available, the function returns all of them. If the input contains rows but all values are NULL, it returns one NULL row.
 
 **Return Result Type**: Same as the original data type.
 
-**Applicable Data Types**: All field types.
+**Applicable Data Types**: All types except BLOB.
 
 **Nested Subquery Support**: Applicable to both inner and outer queries.
 
-**Applicable to**: Tables and supertables.
+**Applicable to**: Regular tables, child tables, supertables, virtual tables, views, and external tables in federated queries.
+
+**Example**
+
+To draw three random non-NULL readings from the `motor_temperature` table and display them in time order, use the query below. If only one or two such readings exist, it returns those readings.
+
+```sql
+taos> SELECT
+        ts,
+        SAMPLE(temperature, 3) AS temp
+      FROM motor_temperature
+      ORDER BY ts;
+           ts            |    temp     |
+========================================
+ 2026-12-01 10:02:00.000 |          24 |
+ 2026-12-01 10:03:00.000 |          15 |
+ 2026-12-01 10:04:00.000 |          22 |
+Query OK, 3 row(s) in set
+```
+
+The sampled rows may differ each time you run the query.
+
+### SAMPLE_M4
+
+```sql
+SAMPLE_M4(expr [, selectors [, preserve_when]])
+```
+
+**Function Classification**: Pipeline set function.
+
+**Function Description**: `SAMPLE_M4` downsamples a time series. By default, it selects the original rows with the first, last, minimum, and maximum non-NULL values in each group or window. For example, `SAMPLE_M4(temperature)` keeps the first, last, lowest, and highest temperatures. **A row that matches several selectors appears only once.**
+
+**Parameters**
+
+- `expr` is the column or expression to sample.
+- `selectors` is optional and defaults to `'m4'`, which is equivalent to `'first,last,min,max'`. You can also choose one or more of `first` (earliest), `last` (latest), `min` (lowest), and `max` (highest). Separate the names with commas inside a single quoted string. You cannot combine `'m4'` with individual selectors. Names are case-insensitive. The function ignores surrounding spaces, order, and duplicates. Empty or unknown names cause an error. For example, `SAMPLE_M4(temperature, 'min,max')` keeps only the rows with the lowest and highest temperatures. For tied extrema, the earliest reading wins.
+- `preserve_when` accepts a single Boolean expression to retain one additional row that meets a condition, such as an abnormal reading. A row matches when the expression evaluates to `TRUE`. In each group or window, if any row chosen by `selectors` matches, no extra row is added. Otherwise, `SAMPLE_M4` adds the matching row with the smallest primary timestamp (`ts`), even if its `expr` is NULL. This parameter is optional. If you use it, you must specify `selectors`. Use `'m4'` for the default selectors.
+
+**Return Result Type**: Same as the original data type.
+
+**Applicable Data Types**: All field types except BLOB types. With the default selectors, `min`, or `max`, the data type must be orderable (GEOMETRY and JSON are not supported).
+
+**Applicable to**: Regular tables, child tables, supertables, virtual tables, views, and external tables in federated queries.
+
+**Nested Subquery Support**: Applicable to both inner and outer queries.
+
+#### Usage Instructions
+
+The table shows five temperature readings from one motor. Temperature is in °C, and `quality = 0` marks a bad reading.
+
+| ts    | temperature | quality |
+| ----- | ----------- | ------- |
+| 10:00 | 20          | 1       |
+| 10:01 | 35          | 1       |
+| 10:02 | 24          | 0       |
+| 10:03 | 15          | 1       |
+| 10:04 | 22          | 1       |
+
+Without `ORDER BY`, `SAMPLE_M4` does not guarantee the order of the results. The following examples use `ORDER BY ts` to list readings in chronological order.
+
+##### Use M4 to keep the first, last, minimum, and maximum values
+
+```sql
+taos> SELECT
+        ts,
+        SAMPLE_M4(temperature) AS temp
+      FROM motor_temperature
+      ORDER BY ts;
+           ts            |    temp     |
+========================================
+ 2026-12-01 10:00:00.000 |          20 |
+ 2026-12-01 10:01:00.000 |          35 |
+ 2026-12-01 10:03:00.000 |          15 |
+ 2026-12-01 10:04:00.000 |          22 |
+Query OK, 4 row(s) in set
+```
+
+The first and last readings are at 10:00 and 10:04. The temperature peaks at 35 °C at 10:01 and reaches its minimum of 15 °C at 10:03. The result alone cannot tell you whether the time window contains any bad readings.
+
+##### Keep a bad reading when downsampling
+
+```sql
+taos> SELECT
+        ts,
+        SAMPLE_M4(temperature, 'm4', quality = 0) AS temp,
+        quality
+      FROM motor_temperature
+      ORDER BY ts;
+           ts            |    temp     |   quality   |
+======================================================
+ 2026-12-01 10:00:00.000 |          20 |           1 |
+ 2026-12-01 10:01:00.000 |          35 |           1 |
+ 2026-12-01 10:02:00.000 |          24 |           0 |
+ 2026-12-01 10:03:00.000 |          15 |           1 |
+ 2026-12-01 10:04:00.000 |          22 |           1 |
+Query OK, 5 row(s) in set
+```
+
+None of the four rows selected by M4 contains a bad reading. The expression `quality = 0` evaluates to `TRUE` for the 10:02 reading (24 °C), so `SAMPLE_M4` adds that row, bringing the total to five.
+
+##### Downsample each hour separately
+
+```sql
+taos> SELECT
+        _wstart,
+        ts,
+        SAMPLE_M4(temperature) AS temp
+      FROM motor_temperature
+      INTERVAL(1h)
+      ORDER BY ts;
+         _wstart         |           ts            |    temp     |
+==================================================================
+ 2026-12-01 10:00:00.000 | 2026-12-01 10:00:00.000 |          20 |
+ 2026-12-01 10:00:00.000 | 2026-12-01 10:01:00.000 |          35 |
+ 2026-12-01 10:00:00.000 | 2026-12-01 10:03:00.000 |          15 |
+ 2026-12-01 10:00:00.000 | 2026-12-01 10:04:00.000 |          22 |
+Query OK, 4 row(s) in set
+```
+
+All five readings fall in the hour starting at 10:00. The four selected rows share the same window start (`_wstart`), while `ts` shows when each reading was taken. `SAMPLE_M4` selects a new set of points for the next hour.
+
+##### Primary timestamp
+
+`SAMPLE_M4` requires a valid primary timestamp to select rows by time or resolve ties. If the input lacks a valid primary timestamp, the query fails before execution with `Valid primary timestamp required`. This requirement also applies to views, [external tables](06-federated-query.md#timestamp-primary-key-requirements), subqueries, and join results. A windowed subquery can use `_wstart` as its timeline.
+
+When timestamps tie, the other column of the composite primary key determines the order. `last` takes the larger key. `first`, tied extrema, and rows added by `preserve_when` use the smaller key. If the key cannot break the tie, the result may depend on input order.
 
 ### TAIL
 
@@ -4884,6 +7122,208 @@ COLS (func(expr), output_expr1, [, output_expr2] ... )
 - When there is only one column in the output, you can set an alias for the function. For example, you can do it like this: "select cols(first (ts), c1) as c11 from ...".
 - Output one or more columns, and you can set an alias for each output column of the function. For example, you can do it like this: "select (first (ts), c1 as c11, c2 as c22) from ...".
 
+## Window Functions
+
+The following eight dedicated window functions require an `OVER` clause with a window `ORDER BY`. `window_spec` denotes a window specification with optional `PARTITION BY`, required `ORDER BY`, and an optional frame. To reference a named window, use `OVER window_name`. For the full syntax and restrictions, see [Window Functions](./07-window-function.md).
+
+Ranking and distribution functions ignore the window frame and compute over the entire partition. Value functions compute over the current frame. For value functions, the current implementation defaults to `ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW` when no frame is specified. This does not automatically include subsequent peer rows, so `LAST_VALUE` returns the value from the current row by default. To select values from the first or last row of the entire partition, explicitly use `ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING`.
+
+### ROW_NUMBER
+
+```sql
+ROW_NUMBER() OVER(window_spec)
+```
+
+**Function Classification**: Window function.
+
+**Function Description**: Returns the row number of the current row within its partition, starting at `1` and increasing consecutively. Rows with equal ordering values receive different row numbers. For stable numbering, add ordering columns that uniquely determine the row order to the window `ORDER BY`.
+
+**Return Result Type**: `BIGINT`.
+
+**Example**
+
+```sql
+SELECT
+  ts,
+  groupid,
+  voltage,
+  ROW_NUMBER() OVER(PARTITION BY groupid ORDER BY voltage, ts) AS row_number_result
+FROM meters
+ORDER BY groupid, voltage, ts;
+```
+
+### RANK
+
+```sql
+RANK() OVER(window_spec)
+```
+
+**Function Classification**: Window function.
+
+**Function Description**: Returns the rank of the current row within its partition, starting at `1`. Rows with equal values for all window `ORDER BY` expressions (peer rows) receive the same rank; subsequent ranks skip the positions occupied by tied rows. For ordering values `10, 10, 20`, the ranks are `1, 1, 3`.
+
+**Return Result Type**: `BIGINT`.
+
+**Example**
+
+```sql
+SELECT
+  ts,
+  groupid,
+  voltage,
+  RANK() OVER(PARTITION BY groupid ORDER BY voltage) AS rank_result
+FROM meters
+ORDER BY groupid, voltage, ts;
+```
+
+### DENSE_RANK
+
+```sql
+DENSE_RANK() OVER(window_spec)
+```
+
+**Function Classification**: Window function.
+
+**Function Description**: Returns the consecutive rank of the current row within its partition, starting at `1`. Rows with equal values for all window `ORDER BY` expressions receive the same rank; subsequent ranks have no gaps. For ordering values `10, 10, 20`, the ranks are `1, 1, 2`.
+
+**Return Result Type**: `BIGINT`.
+
+**Example**
+
+```sql
+SELECT
+  ts,
+  groupid,
+  voltage,
+  DENSE_RANK() OVER(PARTITION BY groupid ORDER BY voltage) AS dense_rank_result
+FROM meters
+ORDER BY groupid, voltage, ts;
+```
+
+### PERCENT_RANK
+
+```sql
+PERCENT_RANK() OVER(window_spec)
+```
+
+**Function Classification**: Window function.
+
+**Function Description**: Returns the relative rank of the current row within its partition, calculated as `(RANK() - 1) / (partition row count - 1)`. Returns `0` for a partition containing one row. Peer rows receive the same result. For ordering values `10, 10, 20`, the results are `0, 0, 1`.
+
+**Return Result Type**: `DOUBLE`.
+
+**Example**
+
+```sql
+SELECT
+  ts,
+  groupid,
+  voltage,
+  PERCENT_RANK() OVER(PARTITION BY groupid ORDER BY voltage) AS percent_rank_result
+FROM meters
+ORDER BY groupid, voltage, ts;
+```
+
+### CUME_DIST
+
+```sql
+CUME_DIST() OVER(window_spec)
+```
+
+**Function Classification**: Window function.
+
+**Function Description**: Returns the cumulative distribution of the current row within its partition: the number of rows preceding or tied with the current row in the window ordering, divided by the total partition row count. Peer rows receive the same result. Returns `1` for a partition containing one row. For ordering values `10, 10, 20`, the results are `2/3, 2/3, 1`.
+
+**Return Result Type**: `DOUBLE`.
+
+**Example**
+
+```sql
+SELECT
+  ts,
+  groupid,
+  voltage,
+  CUME_DIST() OVER(PARTITION BY groupid ORDER BY voltage) AS cume_dist_result
+FROM meters
+ORDER BY groupid, voltage, ts;
+```
+
+### FIRST_VALUE
+
+```sql
+FIRST_VALUE(expr) OVER(window_spec)
+```
+
+**Function Classification**: Window function.
+
+**Function Description**: Returns the value of `expr` from the first row in the current window frame. Returns `NULL` if the target value is `NULL`, without skipping nulls, or if the frame is empty. The window `ORDER BY` determines the row order.
+
+**Return Result Type**: Same as `expr`.
+
+Unlike `FIRST`, `FIRST_VALUE` does not skip a `NULL` value in the first row of the frame.
+
+**Example**
+
+```sql
+SELECT
+  ts,
+  groupid,
+  current,
+  FIRST_VALUE(current) OVER(PARTITION BY groupid ORDER BY ts ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS first_value_result
+FROM meters
+ORDER BY groupid, ts;
+```
+
+### LAST_VALUE
+
+```sql
+LAST_VALUE(expr) OVER(window_spec)
+```
+
+**Function Classification**: Window function.
+
+**Function Description**: Returns the value of `expr` from the last row in the current window frame. Returns `NULL` if the target value is `NULL`, without skipping nulls, or if the frame is empty. The window `ORDER BY` determines the row order.
+
+**Return Result Type**: Same as `expr`.
+
+Unlike `LAST`, `LAST_VALUE` does not skip a `NULL` value in the last row of the frame.
+
+**Example**
+
+```sql
+SELECT
+  ts,
+  groupid,
+  current,
+  LAST_VALUE(current) OVER(PARTITION BY groupid ORDER BY ts ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS last_value_result
+FROM meters
+ORDER BY groupid, ts;
+```
+
+### NTH_VALUE
+
+```sql
+NTH_VALUE(expr, n) OVER(window_spec)
+```
+
+**Function Classification**: Window function.
+
+**Function Description**: Returns the value of `expr` from row `n` in the current window frame, counting from the start of the frame in window order. `n` must be an integer constant greater than or equal to `1`. Returns `NULL` if the target value is `NULL` or the frame contains fewer than `n` rows. Rows with null values also occupy a position.
+
+**Return Result Type**: Same as `expr`.
+
+**Example**
+
+```sql
+SELECT
+  ts,
+  groupid,
+  current,
+  NTH_VALUE(current, 2) OVER(PARTITION BY groupid ORDER BY ts ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS nth_value_result
+FROM meters
+ORDER BY groupid, ts;
+```
+
 ## Sequential Analysis Functions
 
 Sequential analysis functions are tailor-made by TDengine to meet the query scenarios of time-series data. In general databases, implementing similar functionalities usually requires complex query syntax and is inefficient. TDengine has built these functionalities into functions, greatly reducing the user's cost of use.
@@ -4894,9 +7334,12 @@ When the input result set contains no `TIMESTAMP` column, `DIFF`, `CSUM`, `MAVG`
 
 ```sql
 CSUM(expr)
+CSUM(expr) OVER(window_spec)
 ```
 
 **Function Classification**: Pipeline set function.
+
+**Window Usage**: `CSUM(expr) OVER(window_spec)` requires a window `ORDER BY` and accumulates independently within each window partition. Only the `ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW` frame is supported; this frame is used automatically when omitted. For the full syntax and restrictions of `window_spec`, see [Window Functions](./07-window-function.md). The following descriptions apply to calls without `OVER`.
 
 **Function Description**: Cumulative sum, ignoring NULL values.
 
@@ -4926,7 +7369,7 @@ ORDER BY tbname, ts;
 
 - Does not support +, -, *, / operations, such as csum(col1) + csum(col2).
 - Cannot be used together with aggregation functions. This function can be applied to both basic tables and supertables.
-- With a degraded timeline, csum does not depend on time values and computes by row order. Still reports errors for real (non-NULL) duplicate timestamps; NULL time rows do not trigger duplicate timestamp checks.
+- With a self-selected timeline, csum does not depend on time values and computes by row order. Still reports errors for real (non-NULL) duplicate timestamps; NULL time rows do not trigger duplicate timestamp checks.
 - When the input result set contains no `TIMESTAMP` column, `CSUM` accumulates values in input row order.
 
 ### DERIVATIVE
@@ -4953,8 +7396,8 @@ ignore_negative: {
 **Usage Instructions**:
 
 - Can be used with the columns associated with the selection. For example: select _rowts, DERIVATIVE(col1, 1s, 1) from tb1.
-- With a degraded timeline, duplicate timestamp rows output NULL (avoiding division by zero) without updating the previous value; NULL time rows also output NULL. Output row count is always N-1.
-- With a disordered degraded timeline, derivative can still execute but time differences alternate between positive and negative, producing physically meaningless slope values. Use `ORDER BY` in the subquery to ensure ordering.
+- With a self-selected timeline, duplicate timestamp rows output NULL (avoiding division by zero) without updating the previous value; NULL time rows also output NULL. Output row count is always N-1.
+- With a disordered self-selected timeline, derivative can still execute but time differences alternate between positive and negative, producing physically meaningless slope values. Use `ORDER BY` in the subquery to ensure ordering.
 - In `CREATE STREAM ... AS SELECT`, `time_interval` can directly reference a native point's tag, for example `DERIVATIVE(current, rate_interval, 0)`. A supertable trigger requires `PARTITION BY tbname`; a fixed child table can omit partitioning. Supported inputs are `%%tbname`, `%%trows`, and single-source subqueries that project the tag unchanged. Ordinary `SELECT` does not support tag arguments. Ordinary columns and expressions over tags are not accepted as the second argument; `ignore_negative` remains a literal `0` or `1`.
 - String tags (`VARCHAR`, `BINARY`, `NCHAR`) contain a positive integer duration with a fixed unit: `b`, `u`, `a`, `s`, `m`, `h`, `d`, or `w`. Integer tags contain ticks at the source database precision. The duration must be at least one second, exactly representable at that precision, and no greater than `INT64_MAX` ticks. This unit does not change the window width: the same input produces twice the numerical rate with `'2s'` as with `'1s'`.
 - Tag arguments support single-level `INTERVAL`, `SESSION`, `COUNT_WINDOW`, `STATE_WINDOW`, and `EVENT_WINDOW` triggers. Nested windows, multiple START conditions, `PERIOD`, and standalone `SLIDING` are excluded. An invalid tag value produces NULL rates for that call while other valid result columns and points continue computing. A unit tag that is not an explicit partition key can be changed with `SET TAG`; subsequent calculations use the effective value. The update alone does not recalculate historical results. A unit tag referenced by an active stream cannot be dropped.
@@ -4999,7 +7442,7 @@ ignore_option: {
 - Can be used with associated columns. For example: select _rowts, DIFF() from.
 - When there is no composite primary key, if different subtables have data with the same timestamp, a "Duplicate timestamps not allowed" message will be displayed
 - When using composite primary keys, the timestamp and composite primary key combinations of different subtables may be the same, which row is used depends on which one is found first, meaning that the results of running diff() multiple times in this situation may vary.
-- With a degraded timeline, duplicate timestamp rows output NULL without updating the previous value (the next non-duplicate row uses the last valid row for calculation); NULL time rows also output NULL. Output row count is always N-1.
+- With a self-selected timeline, duplicate timestamp rows output NULL without updating the previous value (the next non-duplicate row uses the last valid row for calculation); NULL time rows also output NULL. Output row count is always N-1.
 - When the input result set contains no `TIMESTAMP` column, `DIFF` computes adjacent-row differences in input row order. The output row count is still N-1.
 
 ### FILL_FORWARD
@@ -5123,8 +7566,8 @@ STATEDURATION(expr, oper, val, unit)
 **Usage Notes**:
 
 - When used with a window clause, `STATEDURATION` measures continuous duration only inside the current window and does not accumulate across windows.
-- With a degraded timeline, NULL time rows output -1 (do not participate in time difference calculation).
-- With a disordered degraded timeline, stateduration can still execute but time differences may be negative, causing negative or jumping duration values. Use `ORDER BY` in the subquery to ensure ordering.
+- With a self-selected timeline, NULL time rows output -1 (do not participate in time difference calculation).
+- With a disordered self-selected timeline, stateduration can still execute but time differences may be negative, causing negative or jumping duration values. Use `ORDER BY` in the subquery to ensure ordering.
 
 ### LAG
 
@@ -5144,14 +7587,13 @@ LAG(expr, offset[, default_val])
 
 **Usage Instructions**:
 
-- `offset` must be an integer greater than 0.
+- `offset` must be an integer greater than 0. When used as a SQL standard window function with an `OVER` clause, `offset` may be 0, which refers to the current row. See [Window Functions](./07-window-function.md#value-window-functions).
 - `default_val` is optional. It is returned when the target row does not exist; if omitted, `NULL` is returned.
 - `default_val` must be type-compatible with `expr`.
 - `LAG` is evaluated on the row order of the input result set; you can use `ORDER BY` to change the evaluation order.
 - When the input result set contains no `TIMESTAMP` column, `LAG` still returns the value from the row that is `offset` rows before the current row in input row order.
 - It can be used together with `_rowts`, `tbname`, tag columns, and also in subqueries and `PARTITION BY` scenarios.
 - When used with a window clause, `LAG` is evaluated only within the current window in window-local row order and does not carry state across windows.
-- `LAG` can also be used as a SQL standard window function together with an `OVER` clause, in which case the parameter rules differ slightly (`offset` may be 0). See [Window Functions](./07-window-function.md#value-window-functions).
 
 ### LEAD
 
@@ -5171,14 +7613,13 @@ LEAD(expr, offset[, default_val])
 
 **Usage Instructions**:
 
-- `offset` must be an integer greater than 0.
+- `offset` must be an integer greater than 0. When used as a SQL standard window function with an `OVER` clause, `offset` may be 0, which refers to the current row. See [Window Functions](./07-window-function.md#value-window-functions).
 - `default_val` is optional. It is returned when the target row does not exist; if omitted, `NULL` is returned.
 - `default_val` must be type-compatible with `expr`.
 - `LEAD` is evaluated on the row order of the input result set; you can use `ORDER BY` to change the evaluation order.
 - When the input result set contains no `TIMESTAMP` column, `LEAD` still returns the value from the row that is `offset` rows after the current row in input row order.
 - It can be used together with `_rowts`, `tbname`, tag columns, and also in subqueries and `PARTITION BY` scenarios.
 - When used with a window clause, `LEAD` is evaluated only within the current window in window-local row order and does not read rows from the next window.
-- `LEAD` can also be used as a SQL standard window function together with an `OVER` clause, in which case the parameter rules differ slightly (`offset` may be 0). See [Window Functions](./07-window-function.md#value-window-functions).
 
 ## Time-Series Special Aggregate Functions
 
@@ -5202,7 +7643,7 @@ ELAPSED(ts_primary_key [, time_unit])
 
 **Notes**:
 
-- The `ts_primary_key` parameter can be the primary key column or a regular TIMESTAMP column from a subquery output. When the subquery does not output a primary key column, elapsed can use the degraded timeline column (the first TIMESTAMP column in the output schema).
+- The `ts_primary_key` parameter can be the primary key column or a regular TIMESTAMP column from a subquery output. When the subquery does not output a primary key column, elapsed can use the self-selected timeline column (the first TIMESTAMP column in the output schema).
 - elapsed can specify a TIMESTAMP column different from the current effective timeline. In this case, elapsed computes the time span using the specified column without affecting other functions' timeline selection in the same query.
 - The time unit of the returned value is specified by the `time_unit` parameter, with the minimum being the time resolution of the database. If the `time_unit` parameter is not specified, the time resolution of the database is used as the time unit. Supported time units `time_unit` include: 1b (nanosecond), 1u (microsecond), 1a (millisecond), 1s (second), 1m (minute), 1h (hour), 1d (day), 1w (week).
 - Can be used in combination with interval, returning the timestamp difference for each time window. It is important to note that, except for the first and last time windows, the timestamp differences for the middle windows are all the length of the window.
@@ -5210,7 +7651,7 @@ ELAPSED(ts_primary_key [, time_unit])
 - For supertables, it needs to be used in combination with the group by tbname clause, and cannot be used directly.
 - For regular tables, it is not supported in combination with the group by clause.
 - For nested queries, elapsed can use any TIMESTAMP column output by the inner query. If no TIMESTAMP column is output, elapsed cannot be used.
-- With a disordered degraded timeline, elapsed results depend on the time difference between the first and last input rows, which may not equal the actual time span. Use `ORDER BY` in the subquery to ensure ordering.
+- With a disordered self-selected timeline, elapsed results depend on the time difference between the first and last input rows, which may not equal the actual time span. Use `ORDER BY` in the subquery to ensure ordering.
 - Not supported in combination with leastsquares, diff, derivative, top, bottom, last_row, interp, and other functions.
 
 ### IRATE
@@ -5231,7 +7672,7 @@ IRATE(expr)
 
 **Usage Instructions**:
 
-- With a degraded timeline, duplicate timestamp points are skipped; if all timestamps are identical, returns 0. NULL time rows are skipped.
+- With a self-selected timeline, duplicate timestamp points are skipped; if all timestamps are identical, returns 0. NULL time rows are skipped.
 - irate internally selects the two points with the largest time values, so results remain meaningful even with disordered input.
 
 ### TWA
@@ -5252,8 +7693,8 @@ TWA(expr)
 
 **Usage Instructions**:
 
-- With a degraded timeline, duplicate timestamp points are skipped (zero area contribution); NULL time rows are skipped for weighting calculation.
-- With a disordered degraded timeline, twa can still execute but negative time differences produce negative weights, causing the weighted average to deviate from the true mean. Use `ORDER BY` in the subquery to ensure ordering.
+- With a self-selected timeline, duplicate timestamp points are skipped (zero area contribution); NULL time rows are skipped for weighting calculation.
+- With a disordered self-selected timeline, twa can still execute but negative time differences produce negative weights, causing the weighted average to deviate from the true mean. Use `ORDER BY` in the subquery to ensure ordering.
 
 ### TWAVG_LINEAR/TWAVG_LOCF
 
@@ -5519,7 +7960,7 @@ Usage Instructions:
 - INTERP can be used with the pseudocolumn _isfilled to display whether the return result is from the original record or generated by the interpolation algorithm (supported from version 3.0.3.0).
 - INTERP can only use the pseudocolumn `_irowts_origin` when using FILL PREV/NEXT/NEAR modes. `_irowts_origin` is supported from version 3.3.4.9.
 - For queries on tables with composite primary keys, if there are data with the same timestamp, only the data with the smallest composite primary key participates in the calculation.
-- With a degraded timeline, NULL time rows are skipped; interpolation uses non-NULL time rows only. With a disordered degraded timeline, interp can still execute but adjacent points have non-contiguous time values, making linear interpolation results physically meaningless. Use `ORDER BY` in the subquery to ensure ordering.
+- With a self-selected timeline, NULL time rows are skipped; interpolation uses non-NULL time rows only. With a disordered self-selected timeline, interp can still execute but adjacent points have non-contiguous time values, making linear interpolation results physically meaningless. Use `ORDER BY` in the subquery to ensure ordering.
 
 ## Table Functions
 
@@ -5546,7 +7987,7 @@ column_def:
   column_name [':' [method]] [':' suffix]
 
 method:
-  (PREV | NEXT) ['(' duration ')']
+  (PREV | NEXT | LINEAR) ['(' duration ')']
 
 duration:
   non_negative_integer time_unit
@@ -5557,22 +7998,22 @@ time_unit:
 
 **Function Classification**: Table function.
 
-**Function Description**: `TIME_ALIGN` is a table function that fills NULL values for one, several, or all columns of an input table (virtual tables, non-virtual tables, and views). It currently supports forward and backward filling, optionally outputs the original columns, optionally adds a suffix to the filled column names, and optionally limits the time distance to the source value used for interpolation.
+**Function Description**: `TIME_ALIGN` is a table function that fills NULL values for one, several, or all columns of an input table (virtual tables, non-virtual tables, and views). It supports forward (`PREV`), backward (`NEXT`), and linear (`LINEAR`) interpolation, optionally outputs the original columns, optionally adds a suffix to the filled column names, and optionally limits the time distance to the source value used for interpolation.
 
-**Version**: `v3.4.3.12`.
+**Version**: `v3.4.3.12`; the `LINEAR` method is supported starting from `v3.4.4.8`.
 
 **Return Data Type**: Row set.
 
 **Nested Subquery Support**: Can be used as the `FROM` table source of a subquery.
 
-**Applicable to**: Basic tables, subtables, supertables, virtual tables, virtual subtables, virtual supertables, external tables, and views.
+**Applicable to**: Basic tables, subtables, supertables, virtual tables, virtual subtables, virtual supertables, external tables, and views (`LINEAR` is not available for views or external tables without a primary key).
 
 #### Parameters
 
 | Parameter | Required | Type | Default | Description |
 | --- | --- | --- | --- | --- |
 | `table_name` | Yes | `[db_name.]table_name` | None | Input table. Write the table name directly, optionally qualified by a database name or an external table reference path. |
-| `output_raw` | No | `TRUE` / `FALSE` | `FALSE` | Whether to output the original data columns. |
+| `output_raw` | No | `TRUE` / `FALSE` | `FALSE` | Whether to output the original data columns referenced by the column definitions. |
 | `column_list` | No | String | `*:PREV:` | Column definition list. Multiple definitions are separated by `;`. |
 
 - Parameter order is fixed: `output_raw`, then `column_list`.
@@ -5610,7 +8051,7 @@ column_def:
 | `col:PREV(duration)` | `PREV`, with time range | Empty | `col:PREV(duration):` |
 | `col:METHOD(duration):suffix` | `METHOD`, with time range | `suffix` | Same as left |
 
-- `METHOD` can be only `PREV` or `NEXT`, case-insensitive.
+- `METHOD` can be `PREV`, `NEXT`, or `LINEAR`, case-insensitive. `LINEAR` applies only to table input and is not supported for view input or external tables without a primary key.
 - An omitted method defaults to `PREV`; an omitted suffix is empty.
 - To specify only a suffix, use `::`, for example `*::_a`. Writing `*:_a` treats `_a` as the method name and reports an error.
 - `col` can be a column name or `*`. For table input, `*` expands to all data columns and excludes the primary timestamp column and tag columns. For view input, `*` expands to all view output columns, including timestamp and tag columns. An external table without a primary key is treated as view input, so `*` expands to all of its output columns. `*` can appear multiple times and can coexist with other column definitions.
@@ -5619,18 +8060,18 @@ column_def:
 - A column definition has at most three segments; a fourth segment or later reports an error.
 - The same source column can be defined multiple times, but every output column name must be unique.
 - For table input, the primary timestamp column and tag columns cannot be used as aligned columns. For view input, every output column can be used as an aligned column. An external table without a primary key is treated as view input, so every output column can be used.
-- For table input, output column names cannot conflict with original columns (when `output_raw=TRUE`), tag columns, or the primary timestamp column. For view input and an external table without a primary key, output column names cannot conflict with the original output columns (when `output_raw=TRUE`).
+- For table input, output column names cannot conflict with original columns included in the output (when `output_raw=TRUE`), tag columns, or the primary timestamp column. For view input and an external table without a primary key, output column names cannot conflict with original columns included in the output (when `output_raw=TRUE`).
 
 #### Output Columns
 
 For table input, the output columns are ordered as follows:
 
 1. Primary timestamp column: always output exactly once, as the first column. Its name and type match the input table. It is not aligned or suffixed.
-2. Original columns: when `output_raw=TRUE`, all data columns of the input table are output in input-table order. Columns not named in the column definitions are also output, without renaming or suffixing.
+2. Original columns: when `output_raw=TRUE`, only original data columns referenced by `column_list` are output, in input-table order, without renaming or suffixing. Each source column is output once even if referenced by multiple definitions. Unreferenced original data columns are not output.
 3. Aligned columns: output in column-definition order. `*` expands in input-table column order. The same source column can produce multiple aligned columns.
 4. Tag columns: when `output_raw=TRUE` and the input is a supertable, tag columns are output at the end. When the input is a subtable, tag columns are not output.
 
-An external table without a primary key is treated as view input: no timestamp column is forced; `output_raw=TRUE` outputs all external columns followed by the aligned columns, and `output_raw=FALSE` outputs only the aligned columns. See "View Input" below.
+An external table without a primary key is treated as view input: no timestamp column is forced; `output_raw=TRUE` outputs the referenced original columns once in external-table order, followed by the aligned columns, and `output_raw=FALSE` outputs only the aligned columns. See "View Input" below.
 
 Tag columns in table input are not aligned and cannot be referenced by column definitions. Regardless of `output_raw`, table-input tag columns can be queried, filtered, and grouped by name on the table function result. When `output_raw=FALSE`, `SELECT *` does not include table-input tag columns. The `tbname` pseudocolumn of a supertable can be used for grouping (for example, `PARTITION BY tbname`).
 
@@ -5640,6 +8081,8 @@ For table input, for each output row (let its timestamp be t) and each aligned c
 
 - `PREV`: returns the non-`NULL` value with the largest timestamp less than or equal to t in the same series. If there is no candidate, returns `NULL`.
 - `NEXT`: returns the non-`NULL` value with the smallest timestamp greater than or equal to t in the same series. If there is no candidate, returns `NULL`.
+- `LINEAR`: uses the nearest non-`NULL` value before the current row `(t1, v1)` and the nearest non-`NULL` value after it `(t2, v2)` in the same series. When both endpoints exist, `t1 != t2`, and the current row timestamp `t` lies strictly between `t1` and `t2`, returns `v = v1 + (v2 - v1) * (t - t1) / (t2 - t1)`; if either endpoint is missing (for example, only predecessor data or only successor data exists, or the series has no non-`NULL` values), the current row lies outside the endpoints, or the interval is degenerate, returns `NULL`.
+- `LINEAR` interpolates only numeric columns (integer, unsigned integer, floating-point, `DECIMAL`/`DECIMAL64`) and `TIMESTAMP` data columns. `BOOL`, variable-length, binary, string, geometry, and `BLOB` types are not linearly interpolated: non-`NULL` values are returned unchanged and `NULL` remains `NULL`. The output column type matches the source column.
 - If the current row has a non-`NULL` value for the column, that value is returned directly without alignment.
 - A source `NULL` is treated as no value and skipped. The row itself remains in the output row set.
 - Alignment is performed independently per series and never propagates values across series. A supertable is divided into series by subtable, a virtual supertable by virtual subtable, and a tagged basic table by tag combination.
@@ -5647,18 +8090,20 @@ For table input, for each output row (let its timestamp be t) and each aligned c
 
 #### Time Range Parameter
 
-The method can carry an optional time range parameter, written as `PREV(duration)` or `NEXT(duration)`. It takes effect for table input as described below; it does not take effect for view input or an external table without a primary key, as described in "View Input".
+The method can carry an optional time range parameter, written as `PREV(duration)`, `NEXT(duration)`, or `LINEAR(duration)`. It takes effect for table input as described below; it does not take effect for view input or an external table without a primary key, as described in "View Input" (these inputs also do not support `LINEAR`).
 
 - `duration` is a non-negative integer followed by a time unit. Supported units are `b` (nanosecond), `u` (microsecond), `a` (millisecond), `s` (second), `m` (minute), `h` (hour), `d` (day), `w` (week), `n` (month), `q` (quarter), and `y` (year), case-insensitive.
 - Negative values, fractions, compound durations, and omitted units are not supported. For example, `PREV(8)`, `PREV(-8s)`, `PREV(1.5s)`, `PREV(8x)`, `PREV()`, and `PREV(8s,1h)` all report errors.
-- `PREV(0s)` and `NEXT(0s)` are valid and accept only candidates at the same timestamp.
+- `PREV(0s)`, `NEXT(0s)`, and `LINEAR(0s)` are valid. With `LINEAR(0s)`, the target timestamp must lie strictly between two endpoints, so no `NULL` row is interpolated; non-`NULL` values on the current row are still returned unchanged.
+- `LINEAR(duration)` requires both the predecessor distance `t - t1` and the successor distance `t2 - t` to be no greater than `duration` (closed interval; equality is accepted). If either side exceeds the range, `NULL` is returned and farther candidates are not used. For calendar units `n`, `q`, and `y`, the predecessor side uses endpoint timestamp `t1` as the base and the successor side uses current row timestamp `t` as the base.
 - Omitting the parentheses means the time distance is unlimited.
 - The time range applies only to `NULL` rows that need alignment. A row with a non-`NULL` value returns that value directly.
 - The distance is checked as a closed interval: a candidate whose distance equals `duration` is still used.
 - Only the nearest candidate is considered. If the nearest candidate is outside the range, `NULL` is returned and farther candidates are not used.
 - Fixed units `b`, `u`, `a`, `s`, `m`, `h`, `d`, and `w` are converted using the precision of the input timeline. If a unit is smaller than the timeline precision, the converted value is rounded at that precision and may become 0.
 - Calendar units `n`, `q`, and `y` advance by calendar rules, with `q` treated as 3 months. `PREV` uses the candidate value's timestamp as the base, and `NEXT` uses the current row's timestamp as the base.
-- Each column definition carries its own time range. The same source column can define different directions and ranges at the same time.
+- The query result time range is independent of the interpolation range: an outer `WHERE` or query time range does not change endpoint selection or `duration` checks.
+- Each column definition carries its own time range and interpolation method. The same source column can define different directions, methods, and ranges at the same time.
 
 #### Row Set
 
@@ -5668,30 +8113,29 @@ Table input:
 
 | Configuration | Columns That Contribute to the Row Set |
 | --- | --- |
-| `output_raw=TRUE` | All data columns; for a virtual table, the union of the source timestamps of all original data columns |
-| `output_raw=FALSE` | Source columns referenced by column definitions; repeated definitions of the same source column count once |
-| `output_raw=FALSE` with `*` in the column definitions | All data columns, that is, the complete input row set |
+| `output_raw=TRUE` or `FALSE` | Source columns referenced by column definitions, counted once per source; for a virtual table, the union of their source timestamps |
+| Column definitions containing `*` | All data columns, that is, the complete input row set |
 
 - For a basic table, all data columns share the same timeline, so `output_raw` does not change the row set.
-- For a virtual table, the timeline is the union of referenced columns, so different `output_raw` values or column definitions may produce different row counts.
+- For a virtual table, the timeline is the union of timestamps from sources referenced by the column definitions. Changing the definitions may change the row count; changing only `output_raw` does not change the row set or alignment results.
 - If a column referenced by a column definition has no data in the input table, the output is an empty set.
 - With the default arguments, `*` covers all data columns, so the complete input row set is output.
 - Output row order is not guaranteed to follow timestamp order. Use `ORDER BY` when a stable order is required.
 
 #### View Input
 
-A view does not distinguish column types. Every output column can be used as an aligned column, including `TIMESTAMP` and tag columns. `TIME_ALIGN` interpolates in the view output row order and does not reorder by timestamp or primary-key columns.
+A view does not distinguish column types. Every output column can be used as an aligned column, including `TIMESTAMP` and tag columns. `TIME_ALIGN` interpolates in the view output row order and does not reorder by timestamp or primary-key columns. View input does not support the `LINEAR` method; using `LINEAR` reports an error.
 
-An external table without a primary key follows the same rules as view input: a `TIMESTAMP` column is not required, interpolation follows the external scan output row order, and the time range parameter is ignored.
+An external table without a primary key follows the same rules as view input: a `TIMESTAMP` column is not required, interpolation follows the external scan output row order, and the time range parameter is ignored. Such input also does not support the `LINEAR` method; using `LINEAR` reports an error.
 
 - `PREV` uses the previous output row (skipping `NULL`), and `NEXT` uses the next output row (skipping `NULL`). A timestamp-descending view output is also processed in that descending row order, with no direction compensation.
-- When `output_raw=TRUE`, all view output columns (including tag columns) are output first in view output order, followed by the aligned columns.
+- When `output_raw=TRUE`, referenced original columns are output once in view output order, followed by the aligned columns. Unreferenced original columns are not output.
 - When `output_raw=FALSE`, only the aligned columns produced by the column definitions are output. `*` expands to all view output columns (including timestamp and tag columns); explicit definitions expose only the referenced columns.
 - The view's own filtering, `LIMIT`, `ORDER BY`, aggregation, and windows execute first. `TIME_ALIGN` runs on the view output rows, and a view `LIMIT` limits the rows that participate in alignment.
 - If the view declares `PARTITION BY` or `GROUP BY` and the view itself has no `ORDER BY` or `DISTINCT`, each group is an independent series, and `PREV` and `NEXT` do not take values across groups.
 - If the view itself has `ORDER BY` or `DISTINCT`, the entire view output is treated as one series.
 - If the view has no grouping, the entire output is treated as one series.
-- The time range parameter has no effect for view input (ignored).
+- View input supports only `PREV` and `NEXT`; the time range parameter has no effect for `PREV`/`NEXT` with view input (ignored).
 
 #### Interaction with Query Clauses
 
@@ -5705,8 +8149,8 @@ An external table without a primary key follows the same rules as view input: a 
 
 #### Descending Order and Composite Primary Keys
 
-- For table input, when a query outputs rows in descending timestamp order (for example, `ORDER BY ts DESC`), the `PREV` and `NEXT` values are the same as in the ascending query; only the output row order differs.
-- For table input with a composite primary key, ascending scans are ordered by timestamp and then by the composite primary key. For multiple rows at the same timestamp, `PREV` uses the row earlier in primary-key order and `NEXT` uses the row later in primary-key order. In descending scans this order is reversed together with the timestamp, while the timestamp semantics above are preserved.
+- For table input, when a query outputs rows in descending timestamp order (for example, `ORDER BY ts DESC`), the `PREV`, `NEXT`, and `LINEAR` values are the same as in the ascending query; only the output row order differs.
+- For table input with a composite primary key, ascending scans are ordered by timestamp and then by the composite primary key. For multiple rows at the same timestamp, `PREV` uses the row earlier in primary-key order and `NEXT` uses the row later in primary-key order. In descending scans this order is reversed together with the timestamp, while the timestamp semantics above are preserved. `LINEAR` also requires the target row timestamp to lie strictly between the two endpoint timestamps; rows sharing the same timestamp do not interpolate each other.
 - A virtual table reference to a composite-primary-key source is restricted by the engine and cannot reference such a source.
 
 #### Supported Inputs and Limitations
@@ -5717,18 +8161,19 @@ Supported inputs:
 - Virtual tables, virtual subtables, and virtual supertables.
 - External tables.
 - Views.
+- `LINEAR` supports basic tables, subtables, supertables, virtual tables, virtual subtables, virtual supertables, and external tables with a primary key; it does not support views or external tables without a primary key.
 
 Limitations:
 
 - Except for an external table without a primary key, table input must have exactly one primary timestamp column (when a composite primary key is used, only one primary-key column can be a timestamp).
-- An external table without a primary key follows view input: a `TIMESTAMP` column is not required, interpolation follows output row order, and the time range parameter is ignored. An external table with a primary key follows table input.
-- View input does not distinguish column types and does not require a `TIMESTAMP` column. The time range parameter is ignored.
+- An external table without a primary key follows view input: a `TIMESTAMP` column is not required, interpolation follows output row order, the time range parameter is ignored, and `LINEAR` is not supported. An external table with a primary key follows table input and supports `PREV`, `NEXT`, and `LINEAR`.
+- View input does not distinguish column types and does not require a `TIMESTAMP` column. The time range parameter is ignored, and the `LINEAR` method is not supported.
 - System tables, streams, and topics cannot be used as input.
 - For table input, tag columns and the primary timestamp column cannot be used as aligned columns. For view input and an external table without a primary key, every output column can be used as an aligned column.
 - A virtual table cannot reference a composite-primary-key source, so such a source can use time alignment only through a basic table or supertable.
-- For stream triggers, local virtual tables support `PREV` and `PREV(duration)`. A calculation query can specify TIME_ALIGN independently. See [stream syntax](../../07-stream-processing/01-syntax.md).
+- For stream triggers, local virtual tables support `PREV` and `PREV(duration)`. A calculation query can specify `TIME_ALIGN` independently, but `TIME_ALIGN` in stream computation does not currently support `LINEAR` (using `LINEAR` in a stream statement reports an unsupported-method error); `LINEAR` is supported at query time. See [stream syntax](../../07-stream-processing/01-syntax.md).
 - The following positions are not supported: `INSERT INTO ... SELECT`, `CREATE TOPIC`, column references in `CREATE VTABLE` or `ALTER VTABLE`, `DELETE`, and `CREATE TABLE ... AS`.
-- The default column definition `*:PREV:` references many columns. To reduce scanned columns, explicitly provide column definitions containing only the required columns.
+- The default column definition `*:PREV:` (as well as `*` rules such as `*:LINEAR:`) references many columns. To reduce scanned columns, explicitly provide column definitions containing only the required columns.
 
 #### Privileges
 
@@ -5808,6 +8253,33 @@ SELECT
   voltage_p
 FROM TABLE (TIME_ALIGN(meters, 'voltage:PREV:_p')) t
 ORDER BY ts DESC;
+
+-- Linear interpolation: uses the nearest non-NULL values before and after the row;
+-- can be mixed with PREV/NEXT; leading/trailing gaps or one-sided data return NULL
+SELECT
+  ts,
+  current_l,
+  voltage_p
+FROM TABLE (TIME_ALIGN(meters, 'current:LINEAR:_l;voltage:PREV:_p')) t
+ORDER BY ts;
+
+-- LINEAR(duration): interpolates only when both endpoint distances are within 10 seconds;
+-- the outer WHERE only filters output and does not change the interpolation input or endpoints
+SELECT
+  ts,
+  current_l
+FROM TABLE (TIME_ALIGN(meters, 'current:LINEAR(10s):_l')) t
+WHERE ts >= '2026-01-01 10:05:00'
+  AND ts <= '2026-01-01 10:08:00'
+ORDER BY ts;
+
+-- Output both original columns and linear-interpolated columns
+SELECT
+  ts,
+  current,
+  current_l
+FROM TABLE (TIME_ALIGN(meters, TRUE, 'current:LINEAR:_l')) t
+ORDER BY ts;
 ```
 
 ## System and Metadata Functions

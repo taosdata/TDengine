@@ -62,6 +62,7 @@ Usage of taoskeeper:
       --tdengine.password string                     TDengine server's password. Env "TAOS_KEEPER_TDENGINE_PASSWORD" (default "taosdata")
       --tdengine.port int                            TDengine REST server(taosAdapter)'s port. Env "TAOS_KEEPER_TDENGINE_PORT" (default 6041)
       --tdengine.skipVerify                          Skip TDengine server TLS certificate verification, default true for compatibility. Set false to verify the server certificate. Env "TAOS_KEEPER_TDENGINE_SKIPVERIFY" (default true)
+      --tdengine.token string                        TDengine token. Env "TAOS_KEEPER_TDENGINE_TOKEN"
       --tdengine.username string                     TDengine server's username. Env "TAOS_KEEPER_TDENGINE_USERNAME" (default "root")
       --tdengine.usessl                              TDengine server use ssl or not. Env "TAOS_KEEPER_TDENGINE_USESSL"
       --transfer string                              run taoskeeper in command mode, only support old_taosd_metric. transfer old metrics data to new tables and exit
@@ -73,6 +74,10 @@ Usage of taoskeeper:
 taosKeeper 支持用 `taoskeeper -c <keeper config file>` 命令来指定配置文件。
 若不指定配置文件，taosKeeper 会使用默认配置文件，其路径为：`/etc/taos/taoskeeper.toml` 。
 若既不指定 taosKeeper 配置文件，且 `/etc/taos/taoskeeper.toml` 也不存在，将使用默认配置。
+
+:::note
+如果 taosKeeper 使用用户名和密码连接数据库，修改该用户的密码后，请更新 taosKeeper 实际读取的凭证配置并重启服务。继续使用旧密码会导致监控数据写入失败，Explorer 监控页会出现数据缺失。完整的检查清单见 [修改密码的影响与操作](../../05-tdengine-sql/07-user-and-privilege/03-password-change-impact.md)。
+:::
 
 **下面是配置文件的示例**：
 
@@ -96,6 +101,8 @@ host = "127.0.0.1"
 port = 6041
 username = "root"
 password = "taosdata"
+# TDengine Enterprise token. Leave empty to use username and password.
+token = ""
 usessl = false
 
 # 当 usessl 为 true 时，是否跳过对 TDengine 服务端 TLS 证书的校验。
@@ -166,6 +173,8 @@ monitorFqdn localhost # taoskeeper 服务的 FQDN
 TDengine 监控配置相关，具体请参考：[TDengine 监控配置](../02-operations/05-monitor.md)。
 
 企业版 taosKeeper 还可接收 `taosd` 上报的审计日志（与写入 `log` 库的监控指标分离），配置段为 `[audit]` / `[audit.database]`（库名默认 `audit`；旧文档中的 `auditDB` 对应 `audit.database.name`）。完整落库路径、`auditSaveInSelf`、操作级别与表结构见 [审计与合规](../../11-security-guide/07-audit-and-compliance.md)。
+
+写入审计日志时，taosKeeper 优先使用请求中的 `token`。请求未提供 `token` 或 `token` 为空时，使用 `[tdengine]` 中配置的 `token`。两个 `token` 都为空时，使用配置的用户名和密码。
 
 <Tabs>
 <TabItem label="Linux" value="linux">

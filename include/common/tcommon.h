@@ -37,6 +37,7 @@ extern "C" {
   || x == TDMT_VND_DELETE         \
   || x == TDMT_VND_TXN_COMMIT     \
   || x == TDMT_VND_TXN_ROLLBACK   \
+  || x == TDMT_VND_STREAM_NOTIFY_OBJECT \
 )
 // clang-format on
 
@@ -272,10 +273,10 @@ typedef struct SSDataBlock {
   SArray*         pDataBlock;  // SArray<SColumnInfoData>
   SArray*         pConstTagCols;  // owned values for a local scan and its immediate aggregate/window consumer.
   SDataBlockInfo  info;
-  uint64_t        recycleKey;
-  int64_t         recycleTime;
-  struct SSDataBlock* recycleNext;
-  bool            recycleEnabled;
+  // Free-list link of the block pool (SOptrBlockPool) that currently holds this block, or NULL when
+  // the block is owned by an operator or a consumer. A block is never on two lists at once, and the
+  // pool is its only retainer: there is no process-wide recycle stack any more.
+  struct SSDataBlock* poolNext;
 } SSDataBlock;
 
 typedef struct SVarColAttr {
@@ -294,7 +295,7 @@ typedef struct SColumnInfoData {
   };
   SColumnInfo info;        // column info
   bool        hasNull;     // if current column data has null value.
-  bool        reassigned;  // if current column data is reassigned.
+  bool        reassigned;  // Offsets may be shared, reordered or have gaps.
 } SColumnInfoData;
 
 typedef struct SConstTagColumn {
@@ -319,6 +320,7 @@ typedef struct SQueryTableDataCond {
   int64_t      endVersion;
   bool         notLoadData;  // response the actual data, not only the rows in the attribute of info.row of ssdatablock
   bool         cacheSttStatis;
+  bool         cacheLogicalScan;
   bool         mainFirst;  // scan external windows in MAIN/NEXT/PREV order
   ELastScanType lastScanType;
   bool          allowLastScanTail;
@@ -398,6 +400,13 @@ typedef struct SFunctParam {
   int32_t  type;
   SColumn* pCol;
   SVariant param;
+  // Copied from SValueNode. A fixed parameter (e.g. top's K, percentile's pct) is not a
+  // data column and must not be materialized for row-based processing.
+  bool notReserved;
+  // Type modifiers of a literal parameter; a materialized constant column needs them
+  // (e.g. decimal scale, timestamp precision).
+  int8_t scale;
+  int8_t precision;
 } SFunctParam;
 
 // the structure for sql function in select clause
@@ -481,6 +490,16 @@ typedef struct SNonSortExecInfo {
   int32_t blkNums;
 } SNonSortExecInfo;
 
+/*
+ * Dynamic virtual-stable DQC explain payload. The DQC runs as one task while it dispatches its
+ * virtual children as table-granularity shards at run time, so the producer fragments around it
+ * have no per-executor input range to report; this is where EXPLAIN learns the final dimension.
+ */
+typedef struct SDynQueryCtrlExplainInfo {
+  int8_t  inputDim;    // 0 = none, 1 = table
+  int32_t shardCount;  // runtime table shard/child count backing that dimension
+} SDynQueryCtrlExplainInfo;
+
 typedef struct SFederatedScanExplainInfo {
   int64_t fetchedRows;
   int64_t fetchBlockCount;
@@ -530,6 +549,14 @@ int32_t taosGenCrashJsonMsg(int signum, char** pMsg, int64_t clusterId, int64_t 
 #define SHOW_VAR_PRIV_ALL (SHOW_VAR_PRIV_SYSTEM | SHOW_VAR_PRIV_SECURITY | SHOW_VAR_PRIV_AUDIT | SHOW_VAR_PRIV_DEBUG)
 
 int32_t dumpConfToDataBlock(SSDataBlock* pBlock, int32_t startCol, char* likePattern, uint8_t showPrivMask);
+
+// colMaskSet is 0 when the caller needs every column; otherwise bit (colId - 1) of colMask
+// marks a column that must be built. The helper compares the block column index `col`
+// against the mask bit directly, so callers must pass startCol = firstColId - 1 (the only
+// current masked caller, ins_dnode_variables, satisfies this with startCol = 1). Unrequested
+// columns are emitted as NULL, keeping the row count and the remaining columns unchanged.
+int32_t dumpConfToDataBlockEx(SSDataBlock* pBlock, int32_t startCol, char* likePattern, uint8_t showPrivMask,
+                              bool colMaskSet, const uint8_t* colMask);
 
 #define TSMA_RES_STB_POSTFIX          "_tsma_res_stb_"
 #define MD5_OUTPUT_LEN                32

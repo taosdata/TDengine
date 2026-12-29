@@ -52,6 +52,8 @@ typedef struct SDataBlk         SDataBlk;
 typedef struct SSttBlk          SSttBlk;
 typedef struct SDiskDataHdr     SDiskDataHdr;
 typedef struct SBlockData       SBlockData;
+void tsdbReaderAttachHistoryBlock(void *reader, void **block);
+void tsdbReaderDestroyHistoryBlock(void **block);
 typedef struct SDelFile         SDelFile;
 typedef struct SHeadFile        SHeadFile;
 typedef struct SDataFile        SDataFile;
@@ -347,27 +349,12 @@ struct STsdbFS {
 };
 
 typedef struct {
-#ifdef USE_ROCKSDB
-  rocksdb_t                           *db;
-  rocksdb_comparator_t                *my_comparator;
-  rocksdb_block_based_table_options_t *tableoptions;
-  rocksdb_cache_t                     *blockcache;  // per-vnode, sized from half of pVnode->config.cacheLastSize
-                                                     // (remaining half goes to the LRU last-cache)
-  rocksdb_env_t                       *pEnv;        // per-vnode background thread pool env
-  rocksdb_filterpolicy_t              *filterpolicy;
-  rocksdb_options_t                   *options;
-  rocksdb_flushoptions_t              *flushoptions;
-  rocksdb_writeoptions_t              *writeoptions;
-  rocksdb_readoptions_t               *readoptions;
-  rocksdb_writebatch_t                *writebatch;
-  TdThreadMutex                        writeBatchMutex;
-#endif
-  int32_t                              sver;
-  tb_uid_t                             suid;
-  tb_uid_t                             uid;
-  STSchema                            *pTSchema;
-  SArray                              *ctxArray;
-} SRocksCache;
+  int32_t   sver;
+  tb_uid_t  suid;
+  tb_uid_t  uid;
+  STSchema *pTSchema;
+  SArray   *ctxArray;
+} SLastCacheCtx;
 
 typedef struct {
   STsdb *pTsdb;
@@ -416,6 +403,12 @@ typedef struct {
   int64_t transferred;  // sum of readSize across all filesets for this target
 } STsdbSnapSendGroup;
 
+typedef struct {
+  tb_uid_t  uid;
+  int32_t   sver;
+  STSchema *pSchema;
+} STSchemaCacheEntry;
+
 struct STsdb {
   char                *path;
   SVnode              *pVnode;
@@ -426,16 +419,38 @@ struct STsdb {
   SMemTable           *mem;
   SMemTable           *imem;
   STsdbFS              fs;  // old
-  SLRUCache           *lruCache;
   TdThreadMutex        lruMutex;
+  void                *lastStoreFile;  // TdFilePtr of <path>/last.db, NULL when cache disabled
+  void                *lastStoreDirty;  // SLastStoreDirtyFrame* head, protected by lruMutex
+  void                *lastStoreDirtyTail;  // SLastStoreDirtyFrame* tail, protected by lruMutex
+  void                *lastStoreIndex;  // SLastStoreIdx*: SLastKey -> SLastStoreLoc, protected by lruMutex
+  char                 lastStorePath[TD_PATH_MAX];
+  int64_t              lastStoreFileSize;
+  int64_t              lastStoreBaseSize;
+  bool                 lastStoreReady;
+  bool                 lastStoreComplete;  // true when last.db covers all historical data
+  bool                 lastStoreBuilding;  // true while an explicit last.db rebuild is running
+  void                *lastStoreBuild;     // SLastStoreBuild* rebuild state/progress
+  void                *lastStoreMap;      // SLastStoreMap* (mmap view of last.db)
+  int64_t              lastStoreMapGen;
+  TdThreadRwlock       lastStoreMapLock;
+  TdThreadRwlock       lastStoreIdxLock;
+  TdThreadMutex        lastStoreCommitMutex;
   SLRUCache           *biCache;
   TdThreadMutex        biMutex;
   SLRUCache           *bCache;
   TdThreadMutex        bMutex;
   SLRUCache           *pgCache;
+  SLRUCache           *scanBlockCache;
+  int8_t               scanBlockCacheDisabled;
+  int64_t              pendingScanCacheBytes;
+  uint64_t             scanSnapshotGeneration;
   TdThreadMutex        pgMutex;
   struct STFileSystem *pFS;  // new
-  SRocksCache          rCache;
+  SLastCacheCtx        lastCacheCtx;
+  TdThreadRwlock       schemaCacheLock;
+  STSchemaCacheEntry   schemaCache[32];
+  int32_t              schemaCacheNext;
   SCompMonitor        *pCompMonitor;
   SRetentionMonitor   *pRetentionMonitor;
   SSsMigrateMonitor   *pSsMigrateMonitor;
@@ -865,6 +880,7 @@ int32_t tsdbBuildMediumSnapFileList(STsdb *tsdb, SMediumSnapFileList *pList);
 
 // snap read
 struct STsdbReadSnap {
+  uint64_t       scanGeneration;
   SMemTable     *pMem;
   SQueryNode    *pNode;
   SMemTable     *pIMem;
@@ -914,14 +930,17 @@ typedef struct SSttBlockLoadCostInfo {
 } SSttBlockLoadCostInfo;
 
 typedef struct SBlockDataInfo {
-  SBlockData data;
-  bool       pin;
-  int32_t    sttBlockIndex;
+  SBlockData        data;
+  SBlockData       *pSharedData;
+  STsdb            *pSharedTsdb;
+  struct LRUHandle *pSharedHandle;
+  bool              pin;
+  int32_t           sttBlockIndex;
 } SBlockDataInfo;
 
 // todo: move away
 typedef struct {
-  int32_t memSize;
+  size_t  keyPayloadBytes;
   SArray *pUid;
   SArray *pFirstTs;
   SArray *pLastTs;
@@ -937,11 +956,19 @@ typedef struct SSttBlockLoadInfo {
   STSchema             *pSchema;
   int16_t              *colIds;
   int32_t               numOfCols;
+  bool                  shareDataBlocks;
   bool                  checkRemainingRow;  // todo: no assign value?
   bool                  isLast;
+  struct STsdb         *pTsdb;            /* telemetry target, may be NULL */
   bool                  sttBlockLoaded;
   bool                  statisLoaded;  // complete table statistics, including a valid empty result
   bool                  tombLoaded;  // deletion records installed for the current group
+  // Private copy of the column ids the buffered blocks were loaded with. The
+  // caller's colIds array can change (and be freed) between merge-tree opens
+  // that reuse this load info, so buffered blocks are only reusable while the
+  // requested column list stays the same.
+  int16_t              *loadedColIds;
+  int32_t               loadedNumOfCols;
   SSttTableRowsInfo     info;
   SSttBlockLoadCostInfo cost;
 } SSttBlockLoadInfo;
@@ -1065,10 +1092,6 @@ typedef enum {
   READER_EXEC_ROWS = 0x2,
 } EExecMode;
 
-#define LAST_COL_VERSION_1 (0x1)  // add primary key, version
-#define LAST_COL_VERSION_2 (0x2)  // add cache status
-#define LAST_COL_VERSION   LAST_COL_VERSION_2
-
 typedef enum {
   TSDB_LAST_CACHE_VALID = 0,  // last_cache has valid data
   TSDB_LAST_CACHE_NO_CACHE,   // last_cache has no data, but tsdb may have data
@@ -1087,9 +1110,30 @@ typedef struct {
   SColVal     colVal;
 } SLastUpdateCtx;
 
+void          tsdbCacheFreeSLastColItem(void *pItem);
+
+typedef struct {
+  int32_t jobId;
+  int8_t  source;
+  int8_t  status;
+  int8_t  pad[2];
+  int32_t progress;
+  int32_t errorCode;
+  int64_t totalTables;
+  int64_t doneTables;
+  int64_t bytesWritten;
+  int64_t startTime;
+  int64_t remainTime;
+  char    error[128];
+} SLastCacheRebuildProgress;
+
+int32_t tsdbLastCacheRebuildStart(STsdb *pTsdb, int32_t jobId, int8_t source);
+int32_t tsdbLastCacheRebuildCancel(STsdb *pTsdb, int32_t jobId);
+int32_t tsdbLastCacheRebuildGetProgress(STsdb *pTsdb, int32_t jobId, SLastCacheRebuildProgress *pProgress);
 int32_t tsdbOpenCache(STsdb *pTsdb);
 void    tsdbCloseCache(STsdb *pTsdb);
 int32_t tsdbRebuildLastCache(STsdb *pTsdb, int32_t numShardBits);
+void    tsdbCacheInvalidateAll(STsdb *pTsdb);
 int32_t tsdbCacheRowFormatUpdate(STsdb *pTsdb, tb_uid_t suid, tb_uid_t uid, int64_t version, int32_t nRow, SRow **aRow);
 int32_t tsdbCacheColFormatUpdate(STsdb *pTsdb, tb_uid_t suid, tb_uid_t uid, SBlockData *pBlockData);
 int32_t tsdbCacheDel(STsdb *pTsdb, tb_uid_t suid, tb_uid_t uid, TSKEY sKey, TSKEY eKey);
@@ -1109,9 +1153,39 @@ int32_t tsdbCacheDeleteLastrow(SLRUCache *pCache, tb_uid_t uid, TSKEY eKey);
 int32_t tsdbCacheDeleteLast(SLRUCache *pCache, tb_uid_t uid, TSKEY eKey);
 int32_t tsdbCacheDelete(SLRUCache *pCache, tb_uid_t uid, TSKEY eKey);
 
-int32_t tsdbCacheDeserialize(char const *value, size_t size, SLastCol **pLastCol);
+#ifdef BUILD_TEST
+typedef struct {
+  tb_uid_t uid;
+  int16_t  cid;
+  int8_t   lflag;
+} SLastStoreTestKey;
+int32_t  tsdbLastStoreTestSerializeCol(const SLastCol *c, void **ppBuf, int32_t *pLen, bool fast);
+int32_t  tsdbLastStoreTestDeserializeCol(const void *buf, int32_t len, SLastCol **ppCol);
+uint32_t tsdbLastStoreTestCrc(const void *buf, int32_t len);
+void     tsdbLastStoreTestPackKey(const void *key, uint8_t out[11]);
+void     tsdbLastStoreTestUnpackKey(const uint8_t in[11], void *key);
+int32_t  tsdbLastStoreTestDecodeRocksCol(const void *buf, int32_t len, SLastCol *pCol);
+void    *tsdbLastStoreTestIdxCreate(int32_t cap);
+void     tsdbLastStoreTestIdxDestroy(void *pIdx);
+void     tsdbLastStoreTestIdxPut(void *pIdx, const void *key, int64_t off, uint32_t len);
+int32_t  tsdbLastStoreTestIdxGet(void *pIdx, const void *key, int64_t *off, uint32_t *len);
+void     tsdbLastStoreTestIdxDel(void *pIdx, const void *key);
+int32_t  tsdbLastStoreTestIdxCap(void *pIdx);
+int32_t  tsdbLastStoreTestIdxUsed(void *pIdx);
+int32_t  tsdbLastStoreTestOpen(STsdb *pTsdb);
+void     tsdbLastStoreTestClose(STsdb *pTsdb);
+void     tsdbLastStoreTestMarkDirty(STsdb *pTsdb, const void *key, uint8_t op, const SLastCol *col);
+int32_t  tsdbLastStoreTestCommit(STsdb *pTsdb);
+int32_t  tsdbLastStoreTestGet(STsdb *pTsdb, const void *key, SLastCol **ppCol);
+int32_t  tsdbLastStoreTestSetComplete(STsdb *pTsdb, bool complete);
+#endif
+
 int32_t tsdbGetFsSize(STsdb *tsdb, SDbSizeStatisInfo *pInfo);
 int32_t tsdbGetLastCacheStats(STsdb *tsdb, SLastCacheStats *pStats);
+// True when this tsdb has an open persistent last store.
+static FORCE_INLINE bool tsdbHasLastCache(STsdb *pTsdb) {
+  return pTsdb != NULL && pTsdb->lastStoreReady;
+}
 
 // ========== inline functions ==========
 static FORCE_INLINE int32_t tsdbKeyCmprFn(const void *p1, const void *p2) {

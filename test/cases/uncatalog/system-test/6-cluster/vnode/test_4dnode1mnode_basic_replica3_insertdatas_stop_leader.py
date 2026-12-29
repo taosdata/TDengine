@@ -352,6 +352,7 @@ class Test4dnode1mnodeBasicReplica3InsertdatasStopLeader:
         Since: xxx
 
         Labels: common,ci,integration,functional
+
         Jira: xxx
 
         Catalog:

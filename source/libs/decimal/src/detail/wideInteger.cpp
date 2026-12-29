@@ -18,6 +18,73 @@
 #include "wideInteger.h"
 #include "intx/int128.hpp"
 #include "intx/intx.hpp"
+#include <cmath>
+#include <limits>
+
+int32_t wideIntegerDivideFloat(double left, double right, int64_t* result) {
+  if (right == 0) return -2;
+  if (!std::isfinite(left) || !std::isfinite(right)) return -1;
+  // intx normalization requires a nonzero numerator.
+  if (left == 0) {
+    *result = 0;
+    return 0;
+  }
+  int leftExponent = 0, rightExponent = 0;
+  double leftFraction = std::frexp(std::fabs(left), &leftExponent);
+  double rightFraction = std::frexp(std::fabs(right), &rightExponent);
+  // Align exact binary significands before division, avoiding a rounded double quotient.
+  // The full range of double exponent differences requires more than 2048 bits.
+  using Wide = intx::uint<4096>;
+  Wide numerator(static_cast<uint64_t>(std::ldexp(leftFraction, 53)));
+  Wide denominator(static_cast<uint64_t>(std::ldexp(rightFraction, 53)));
+  int shift = leftExponent - rightExponent;
+  if (shift >= 0) numerator = numerator << shift;
+  else denominator = denominator << -shift;
+  Wide quotient = numerator / denominator;
+  bool negative = std::signbit(left) != std::signbit(right);
+  Wide limit = Wide(uint64_t{1} << 63);
+  if (quotient > limit || (!negative && quotient == limit)) return -1;
+  uint64_t magnitude = static_cast<uint64_t>(quotient);
+  if (negative && magnitude == (uint64_t{1} << 63)) *result = std::numeric_limits<int64_t>::min();
+  else *result = negative ? -static_cast<int64_t>(magnitude) : static_cast<int64_t>(magnitude);
+  return 0;
+}
+
+int32_t wideIntegerDivideMixed(uint64_t decimalLow, int64_t decimalHigh, int32_t scale, double floating,
+                               bool decimalIsLeft, int64_t* result) {
+  bool decimalNegative = decimalHigh < 0;
+  intx::uint128 decimalBits(static_cast<uint64_t>(decimalHigh), decimalLow);
+  if (decimalNegative) decimalBits = -decimalBits;
+  if ((!decimalIsLeft && decimalBits == 0) || (decimalIsLeft && floating == 0)) return -2;
+  if (!std::isfinite(floating)) return -1;
+  // Check the divisor first so zero divided by zero remains an error.
+  if ((decimalIsLeft && decimalBits == 0) || (!decimalIsLeft && floating == 0)) {
+    *result = 0;
+    return 0;
+  }
+  int exponent = 0;
+  // A binary floating-point value is exactly mantissa * 2^(exponent - 53).
+  double fraction = std::frexp(std::fabs(floating), &exponent);
+  uint64_t mantissa = static_cast<uint64_t>(std::ldexp(fraction, 53));
+  using Wide = intx::uint<2048>;
+  Wide decimalValue(decimalBits), floatValue(mantissa);
+  // Align the decimal scale and binary exponent before the integer division.
+  // 2048 bits cover the full double exponent range and decimal(38) precision.
+  for (int32_t index = 0; index < scale; ++index) floatValue *= Wide(10);
+  exponent -= 53;
+  if (exponent >= 0) floatValue = floatValue << exponent;
+  else decimalValue = decimalValue << -exponent;
+  Wide numerator = decimalIsLeft ? decimalValue : floatValue;
+  Wide denominator = decimalIsLeft ? floatValue : decimalValue;
+  Wide quotient = numerator / denominator;
+  bool negative = decimalNegative != std::signbit(floating);
+  Wide limit = Wide(uint64_t{1} << 63);
+  if (quotient > limit || (!negative && quotient == limit)) return -1;
+  uint64_t magnitude = static_cast<uint64_t>(quotient);
+  if (negative && magnitude == (uint64_t{1} << 63)) *result = std::numeric_limits<int64_t>::min();
+  else *result = negative ? -static_cast<int64_t>(magnitude) : static_cast<int64_t>(magnitude);
+  return 0;
+}
 
 
 const UInt128  uInt128Zero = {0, 0};

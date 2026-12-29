@@ -215,18 +215,18 @@ schema:
 
 Total: 10k tables × 100 rows = 1 million rows, good for quick tests.
 
-### CACHEMODEL Cache Settings
+### Read Cache Settings
 
-TDengine caches `last_row` results, which **must be set at database creation** and strongly affects test results.
+The read cache maintains the latest row of each subtable and the latest non-`NULL` value of each column on the write path, regardless of `CACHEMODEL`. Whether queries use the read cache is still controlled by `CACHEMODEL`. The default `none` scans raw data. This strongly affects test results, so **configure it before generating data**. `CACHESIZE` is retained only for compatibility with existing scripts.
 
 **CACHEMODEL Parameter**:
 
-| Value       | Description                              | Use Case                                  |
-|-------------|------------------------------------------|-------------------------------------------|
-| `none`      | No cache (default)                       | Test real disk I/O for `last_row`         |
-| `last_row`  | Cache last row per child table           | Speed up `LAST_ROW` queries               |
-| `last_value`| Cache last non-NULL value per column     | Speed up `LAST` function                  |
-| `both`      | Both caches enabled                      | Max cache effect                          |
+| Value       | Description                                           | Use Case                                  |
+|-------------|-------------------------------------------------------|-------------------------------------------|
+| `none`      | Do not use the read cache (default)                   | Test real disk I/O for `last_row`         |
+| `last_row`  | Allow `LAST_ROW` queries to use the read cache        | Speed up `LAST_ROW` queries               |
+| `last_value`| Allow eligible `LAST` queries to use the read cache   | Speed up `LAST` function                  |
+| `both`      | Allow both query types to use the read cache          | Max cache effect                          |
 
 **How to Configure**:
 
@@ -244,13 +244,11 @@ SHOW CREATE DATABASE test;
 
 **Notes**:
 
-1. Default = `none` (cache off)
-2. Frequent `CACHEMODEL` changes may break `last`/`last_row` accuracy
-3. Production: use `last_row` or `both`
-4. Test behavior:
-   - Cache on: `last_row` tests connection & scheduling
-   - Cache off: `last_row` tests random disk I/O
-   - Disk I/O test: use range / full-scan queries
+1. **Default is `none`**: The read-cache query path is off by default and must be enabled explicitly.
+2. **Regular last queries**: After the read cache is enabled, results come from merging memtable data with the read cache. The test then measures connection, scheduling, and read capacity on the cache path.
+3. **Data after an upgrade**: Historical data from older versions is not loaded into the current read cache automatically, and missing keys fall back to raw data. Before the first test, run `REBUILD DATABASE test LAST CACHE` to avoid counting fallback overhead as cache performance.
+4. **Disk I/O tests**: Use range queries or full table scans. Do not use `last_row`.
+5. **During a rebuild**: Rebuild tasks run asynchronously. Monitor progress with `SHOW REBUILDS`, and do not compare last-query latency across environments before the rebuild finishes.
 
 **taosgen Example**:
 
@@ -262,8 +260,6 @@ tdengine:
 ```
 
 > **Docs**: [TDengine Database Configuration](https://docs.tdengine.com/tdengine-sql/ddl/database/)
-
----
 
 ## Minimal Query Test & Result Analysis
 

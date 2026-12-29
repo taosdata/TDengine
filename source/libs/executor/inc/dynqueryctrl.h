@@ -75,6 +75,7 @@ typedef struct SStbJoinDynCtrlInfo {
   SStbJoinDynCtrlBasic  basic;
   SStbJoinDynCtrlCtx    ctx;
   SDataBlockDescNode*   pOutputDataBlockDesc;
+  SSDataBlock*          pEmptyCountBlock;
 } SStbJoinDynCtrlInfo;
 
 typedef struct {
@@ -90,7 +91,7 @@ typedef struct {
   char     timeColumn[TSDB_COL_NAME_LEN];
   uint64_t referenceUid;
   int32_t  expectedRversion;
-  int8_t   extRefType;    // 0: internal reference, 1: external reference
+  int8_t   extRefType;    // EVctbSourceType
   char*    tagCondJson;   // heap, owned; external ref series filter (may be NULL)
   int32_t  tagCondLen;
   int32_t  filterCondLen;
@@ -122,18 +123,20 @@ typedef struct SVtbScanDynCtrlInfo {
   void*                pAggGroupIter;
   char*            dbName;
   char*            tbName;
-  tsem_t           ready;
   SEpSet           epSet;
-  SUseDbRsp*       pRsp;
-  SVTagCondRsp*    pTagCondRsp;  // scratch: decoded VTB column conditions, freed after fetch
   uint64_t         suid;
   uint64_t         uid;
   uint64_t         dynTbUid;
+  SSDataBlock*     pStreamRootVcCols;
   int32_t          rversion;
   int32_t          acctId;
   int8_t           dstPrecision;
   int32_t          curTableIdx;
   int32_t          lastTableIdx;
+  /* Runtime shard decision for a dynamic virtual-stable scan: the modulus every child hash is
+   * taken against, and this execution shard's index (-1 = the task owns every child). */
+  int32_t          paraShardCount;
+  int32_t          paraShardId;
   uint64_t         clientId; // current DynQueryCtrl task id, used as clientId when wiring a runtime-added org-vg agg reader into the merge exchange
   STimeWindow      window;
   SArray*          readColList;
@@ -188,6 +191,9 @@ typedef struct SVtbWindowDynCtrlInfo {
 
 typedef struct SDynQueryCtrlOperatorInfo {
   EDynQueryType         qType;
+  /* The parallel consumer shard this DQC executor owns, -1 when the DQC runs as a single task.
+   * The stable join's scan fetches name it so concurrent consumers read their own scan shards. */
+  int32_t               paraShardId;
   SStbJoinDynCtrlInfo   stbJoin;
   SVtbScanDynCtrlInfo   vtbScan;
   SVtbWindowDynCtrlInfo vtbWindow;

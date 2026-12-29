@@ -307,68 +307,6 @@ TEST(FSetPartListTest, ValidListAccepted) {
 }
 
 // ---------------------------------------------------------------------------
-// tsdbCacheDeserialize
-// ---------------------------------------------------------------------------
-typedef struct {
-  TSKEY  ts;
-  int8_t dirty;
-  struct {
-    int16_t cid;
-    int8_t  type;
-    int8_t  flag;
-    union {
-      int64_t val;
-      struct {
-        uint32_t nData;
-        uint8_t *pData;
-      };
-    } value;
-  } colVal;
-} SLastColV0Sec;
-
-TEST(CacheDeserializeTest, ShortV0ValueRejected) {
-  uint8_t   buf[sizeof(SLastColV0Sec)] = {0};
-  SLastCol *p = NULL;
-  for (size_t sz : {(size_t)0, (size_t)1, sizeof(SLastColV0Sec) / 2, sizeof(SLastColV0Sec) - 1}) {
-    EXPECT_EQ(tsdbCacheDeserialize((const char *)buf, sz, &p), TSDB_CODE_INVALID_DATA_FMT) << "size=" << sz;
-  }
-}
-
-TEST(CacheDeserializeTest, ExactV0Accepted) {
-  SLastColV0Sec v0 = {};
-  v0.ts = 123;
-  v0.colVal.cid = 1;
-  v0.colVal.type = TSDB_DATA_TYPE_BIGINT;
-  v0.colVal.value.val = 42;
-  SLastCol *p = NULL;
-  ASSERT_EQ(tsdbCacheDeserialize((const char *)&v0, sizeof(v0), &p), 0);
-  ASSERT_NE(p, nullptr);
-  EXPECT_EQ(p->rowKey.ts, 123);
-  taosMemoryFree(p);
-}
-
-TEST(CacheDeserializeTest, VarLenBeyondValueRejected) {
-  SLastColV0Sec v0 = {};
-  v0.colVal.type = TSDB_DATA_TYPE_VARCHAR;
-  v0.colVal.value.nData = 0xFFFFFFF0u;  // would wrap a 32-bit offset
-  SLastCol *p = NULL;
-  EXPECT_EQ(tsdbCacheDeserialize((const char *)&v0, sizeof(v0), &p), TSDB_CODE_INVALID_DATA_FMT);
-  v0.colVal.value.nData = 8;  // claims 8 bytes of payload that are not there
-  EXPECT_EQ(tsdbCacheDeserialize((const char *)&v0, sizeof(v0), &p), TSDB_CODE_INVALID_DATA_FMT);
-}
-
-TEST(CacheDeserializeTest, NumOfPKsAboveMaxRejected) {
-  std::vector<uint8_t> buf(sizeof(SLastColV0Sec) + 2 + 300, 0);
-  SLastColV0Sec        v0 = {};
-  v0.colVal.type = TSDB_DATA_TYPE_BIGINT;
-  memcpy(buf.data(), &v0, sizeof(v0));
-  buf[sizeof(v0)] = 1;     // version
-  buf[sizeof(v0) + 1] = 255;  // numOfPKs
-  SLastCol *p = NULL;
-  EXPECT_EQ(tsdbCacheDeserialize((const char *)buf.data(), buf.size(), &p), TSDB_CODE_INVALID_DATA_FMT);
-}
-
-// ---------------------------------------------------------------------------
 // snapshot-info TLV walker
 // ---------------------------------------------------------------------------
 static std::vector<uint8_t> MakeTlv(int32_t headLen, const std::vector<std::pair<int32_t, int32_t>> &fields,

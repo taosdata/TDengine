@@ -1146,14 +1146,14 @@ class TestLimit:
         tdSql.checkData(2, 9, 3)
 
         tdSql.query(
-            f"select _wstart, max(c1), min(c2), avg(c3), sum(c5), spread(c6), first(c7), last(c8), first(c9), t1 from {stb} where ts >= {ts0} and ts <= {tsu} and t1 > 1 and t1 < 5 and c1 > 0 and c2 < 9 and c3 > 1 and c4 < 7 and c5 > 4  partition by t1 interval(5m) order by t1 desc limit 3 offset 1"
+            f"select _wstart, max(c1), min(c2), avg(c3), sum(c5), spread(c6), first(c7), last(c8), first(c9), t1 from {stb} where ts >= {ts0} and ts <= {tsu} and t1 > 1 and t1 < 5 and c1 > 0 and c2 < 9 and c3 > 1 and c4 < 7 and c5 > 4  partition by t1 interval(5m) order by t1 desc, max(c1) asc limit 3 offset 1"
         )
         tdSql.checkRows(3)
         tdSql.checkData(0, 1, 6)
         tdSql.checkData(0, 9, 4)
 
         tdSql.query(
-            f"select _wstart, max(c1), min(c2), avg(c3), sum(c5), spread(c6), first(c7), last(c8), first(c9), t1 from {stb} where ts >= {ts0} and ts <= {tsu} and t1 > 1 and t1 < 5 and c1 > 0 and c2 < 9 and c3 > 1 and c4 < 7 and c5 > 4  partition by t1 interval(5m) order by t1 desc limit 1 offset 0"
+            f"select _wstart, max(c1), min(c2), avg(c3), sum(c5), spread(c6), first(c7), last(c8), first(c9), t1 from {stb} where ts >= {ts0} and ts <= {tsu} and t1 > 1 and t1 < 5 and c1 > 0 and c2 < 9 and c3 > 1 and c4 < 7 and c5 > 4  partition by t1 interval(5m) order by t1 desc, max(c1) asc limit 1 offset 0"
         )
         tdSql.checkRows(1)
         tdSql.checkData(0, 1, 5)

@@ -1321,9 +1321,6 @@ int32_t ctgEnqueue(SCatalog *pCtg, SCtgCacheOperation *operation, bool *enqueued
   gCtgMgmt.queue.tail->next = node;
   gCtgMgmt.queue.tail = node;
 
-  gCtgMgmt.queue.stopQueue = operation->stopQueue;
-
-  CTG_UNLOCK(CTG_WRITE, &gCtgMgmt.queue.qlock);
   if (enqueued) {
     *enqueued = true;  // the ownership of operation is transferred to queue
   }
@@ -1333,7 +1330,9 @@ int32_t ctgEnqueue(SCatalog *pCtg, SCtgCacheOperation *operation, bool *enqueued
   CTG_QUEUE_INC();
   CTG_STAT_RT_INC(numOfOpEnqueue, 1);
 
+  // Shutdown may drain the queue and destroy reqSem as soon as this lock is released.
   code = tsem_post(&gCtgMgmt.queue.reqSem);
+  CTG_UNLOCK(CTG_WRITE, &gCtgMgmt.queue.qlock);
   if (TSDB_CODE_SUCCESS != code) {
     qError("tsem_post failed, code:%x", code);
     CTG_ERR_JRET(code);
@@ -1603,7 +1602,132 @@ _return:
 }
 
 
-int32_t ctgUpdateTbMetaEnqueue(SCatalog *pCtg, STableMetaOutput *output, bool syncOp) {
+static int32_t ctgPutColumnRangeToTable(SCtgDBCache* dbCache, const char* tbName, const SCtgColumnRange* pRange) {
+  if (NULL == dbCache || NULL == dbCache->tbCache || NULL == tbName || NULL == pRange) {
+    return TSDB_CODE_CTG_INVALID_INPUT;
+  }
+  SCtgTbCache* pCache = taosHashGet(dbCache->tbCache, tbName, strlen(tbName));
+  if (NULL == pCache) {
+    SCtgTbCache bare = {0};
+    int32_t    putCode = taosHashPut(dbCache->tbCache, tbName, strlen(tbName), &bare, sizeof(bare));
+    if (putCode != 0 && !HASH_NODE_EXIST(putCode)) {
+      return putCode;
+    }
+    pCache = taosHashGet(dbCache->tbCache, tbName, strlen(tbName));
+    if (NULL == pCache) {
+      return TSDB_CODE_CTG_INTERNAL_ERROR;
+    }
+  }
+
+  int32_t code = TSDB_CODE_SUCCESS;
+  CTG_LOCK(CTG_WRITE, &pCache->metaLock);
+  if (NULL == pCache->pColumnRanges) {
+    pCache->pColumnRanges = taosArrayInit(4, sizeof(SCtgColumnRange));
+  }
+  if (NULL == pCache->pColumnRanges) {
+    code = terrno;
+  } else {
+    bool updated = false;
+    int32_t num = (int32_t)taosArrayGetSize(pCache->pColumnRanges);
+    for (int32_t i = 0; i < num; ++i) {
+      SCtgColumnRange* pEntry = taosArrayGet(pCache->pColumnRanges, i);
+      if (NULL != pEntry && 0 == taosStrcasecmp(pEntry->colName, pRange->colName)) {
+        *pEntry = *pRange;
+        updated = true;
+        break;
+      }
+    }
+    if (!updated && NULL == taosArrayPush(pCache->pColumnRanges, pRange)) {
+      code = terrno;
+    }
+  }
+  CTG_UNLOCK(CTG_WRITE, &pCache->metaLock);
+  return code;
+}
+
+int32_t catalogGetCachedColumnRange(SCatalog* pCtg, const SName* pName, const char* colName,
+                                    SCatalogColumnRange* pRange) {
+  if (NULL == pCtg || NULL == pName || NULL == colName || NULL == pRange) {
+    return TSDB_CODE_CTG_INVALID_INPUT;
+  }
+  memset(pRange, 0, sizeof(*pRange));
+
+  char dbFName[TSDB_DB_FNAME_LEN] = {0};
+  (void)tNameGetFullDbName(pName, dbFName);
+  const char* tbName = tNameGetTableName(pName);
+
+  SCtgDBCache* dbCache = NULL;
+  CTG_ERR_RET(ctgAcquireDBCache(pCtg, dbFName, &dbCache));
+  if (NULL == dbCache) {
+    return TSDB_CODE_NOT_FOUND;
+  }
+
+  SCtgTbCache* pCache = taosHashAcquire(dbCache->tbCache, tbName, strlen(tbName));
+  if (NULL == pCache) {
+    ctgReleaseDBCache(pCtg, dbCache);
+    return TSDB_CODE_NOT_FOUND;
+  }
+
+  int32_t code = TSDB_CODE_NOT_FOUND;
+  CTG_LOCK(CTG_READ, &pCache->metaLock);
+  if (NULL != pCache->pColumnRanges) {
+    int32_t num = (int32_t)taosArrayGetSize(pCache->pColumnRanges);
+    for (int32_t i = 0; i < num; ++i) {
+      SCtgColumnRange* pEntry = taosArrayGet(pCache->pColumnRanges, i);
+      if (NULL == pEntry || 0 != taosStrcasecmp(pEntry->colName, colName)) {
+        continue;
+      }
+      pRange->have = pEntry->have;
+      pRange->type = pEntry->type;
+      pRange->colId = pEntry->colId;
+      pRange->lo = pEntry->lo;
+      pRange->hi = pEntry->hi;
+      pRange->rows = pEntry->rows;
+      pRange->distinct = pEntry->distinct;
+      pRange->sampledAtMs = pEntry->sampledAtMs;
+      pRange->expired = (taosGetTimestampMs() - pEntry->sampledAtMs) > CTG_COLUMN_RANGE_TTL_MS;
+      code = TSDB_CODE_SUCCESS;
+      break;
+    }
+  }
+  CTG_UNLOCK(CTG_READ, &pCache->metaLock);
+
+  taosHashRelease(dbCache->tbCache, pCache);
+  ctgReleaseDBCache(pCtg, dbCache);
+  return code;
+}
+
+int32_t catalogPutCachedColumnRange(SCatalog* pCtg, const SName* pName, const char* colName,
+                                    const STableColumnRangeRsp* pRsp) {
+  if (NULL == pCtg || NULL == pName || NULL == colName || NULL == pRsp) {
+    return TSDB_CODE_CTG_INVALID_INPUT;
+  }
+  SCtgColumnRange entry = {
+      .colId = pRsp->colId,
+      .type = pRsp->type,
+      .have = pRsp->have != 0,
+      .lo = pRsp->lo,
+      .hi = pRsp->hi,
+      .rows = pRsp->rows,
+      .distinct = pRsp->distinct,
+      .sampledAtMs = taosGetTimestampMs(),
+  };
+  tstrncpy(entry.colName, colName, sizeof(entry.colName));
+
+  char dbFName[TSDB_DB_FNAME_LEN] = {0};
+  (void)tNameGetFullDbName(pName, dbFName);
+  SCtgDBCache* dbCache = NULL;
+  CTG_ERR_RET(ctgAcquireDBCache(pCtg, dbFName, &dbCache));
+  if (NULL == dbCache) {
+    return TSDB_CODE_NOT_FOUND;
+  }
+  int32_t code = ctgPutColumnRangeToTable(dbCache, tNameGetTableName(pName), &entry);
+  ctgReleaseDBCache(pCtg, dbCache);
+  return code;
+}
+
+static int32_t ctgUpdateTbMetaEnqueueImpl(SCatalog *pCtg, STableMetaOutput *output, bool syncOp, bool hasRange,
+                                               const SCtgColumnRange *pRange) {
   int32_t             code = 0;
   SCtgCacheOperation *op = taosMemoryCalloc(1, sizeof(SCtgCacheOperation));
   if (NULL == op) {
@@ -1629,6 +1753,10 @@ int32_t ctgUpdateTbMetaEnqueue(SCatalog *pCtg, STableMetaOutput *output, bool sy
 
   msg->pCtg = pCtg;
   msg->pMeta = output;
+  msg->hasRange = hasRange;
+  if (hasRange && NULL != pRange) {
+    msg->range = *pRange;
+  }
 
   op->data = msg;
 
@@ -1645,6 +1773,10 @@ _return:
   }
 
   CTG_RET(code);
+}
+
+int32_t ctgUpdateTbMetaEnqueue(SCatalog *pCtg, STableMetaOutput *output, bool syncOp) {
+  return ctgUpdateTbMetaEnqueueImpl(pCtg, output, syncOp, false, NULL);
 }
 
 int32_t ctgUpdateVgEpsetEnqueue(SCatalog *pCtg, char *dbFName, int32_t vgId, SEpSet *pEpSet) {
@@ -1792,7 +1924,7 @@ _return:
   CTG_RET(code);
 }
 
-int32_t ctgClearCacheEnqueue(SCatalog *pCtg, bool clearMeta, bool freeCtg, bool stopQueue, bool syncOp) {
+int32_t ctgClearCacheEnqueue(SCatalog *pCtg, bool clearMeta, bool syncOp) {
   int32_t             code = 0;
   SCtgCacheOperation *op = taosMemoryCalloc(1, sizeof(SCtgCacheOperation));
   if (NULL == op) {
@@ -1802,7 +1934,6 @@ int32_t ctgClearCacheEnqueue(SCatalog *pCtg, bool clearMeta, bool freeCtg, bool 
   
   op->opId = CTG_OP_CLEAR_CACHE;
   op->syncOp = syncOp;
-  op->stopQueue = stopQueue;
   op->unLocked = true;
 
   SCtgClearCacheMsg *msg = taosMemoryMalloc(sizeof(SCtgClearCacheMsg));
@@ -1814,7 +1945,6 @@ int32_t ctgClearCacheEnqueue(SCatalog *pCtg, bool clearMeta, bool freeCtg, bool 
 
   msg->pCtg = pCtg;
   msg->clearMeta = clearMeta;
-  msg->freeCtg = freeCtg;
   op->data = msg;
 
   CTG_ERR_JRET(ctgEnqueue(pCtg, op, NULL));
@@ -2589,7 +2719,7 @@ void ctgClearAllHandles(void) {
     pCtg = *(SCatalog **)pIter;
 
     if (pCtg) {
-      ctgClearHandle(pCtg);
+      ctgClearHandle(pCtg, true);
     }
 
     pIter = taosHashIterate(gCtgMgmt.pCluster, pIter);
@@ -3017,6 +3147,10 @@ int32_t ctgOpUpdateTbMeta(SCtgCacheOperation *operation) {
     CTG_ERR_JRET(code);
   }
 
+  if (msg->hasRange) {
+    (void)ctgPutColumnRangeToTable(dbCache, pMeta->tbName, &msg->range);
+  }
+
 _return:
 
   queryFreeTableMeta(pMeta->tbMeta);
@@ -3436,20 +3570,14 @@ _return:
 }
 
 
-void ctgClearFreeCache(SCtgCacheOperation *operation) {
+static void ctgClearCacheHandles(SCtgCacheOperation *operation) {
   SCtgClearCacheMsg *msg = operation->data;
   SCatalog          *pCtg = msg->pCtg;
 
   CTG_LOCK(CTG_WRITE, &gCtgMgmt.lock);
   
   if (pCtg) {
-    if (msg->freeCtg) {
-      ctgFreeHandle(pCtg);
-    } else {
-      ctgClearHandle(pCtg);
-    }
-  } else if (msg->freeCtg) {
-    ctgFreeAllHandles();
+    ctgClearHandle(pCtg, false);
   } else {
     ctgClearAllHandles();
   }
@@ -3484,12 +3612,12 @@ void ctgClearMetaCache(SCtgCacheOperation *operation) {
 
   if (!roundDone) {
     qDebug("catalog all meta cleared, remainSize:%" PRId64 ", cacheMaxSize:%dMB, to clear handle", remainSize, cacheMaxSize);
-    ctgClearFreeCache(operation);
+    ctgClearCacheHandles(operation);
     ctgResetCacheTimer();
     return;
   }
   
-  int32_t code = ctgClearCacheEnqueue(NULL, true, false, false, false);
+  int32_t code = ctgClearCacheEnqueue(NULL, true, false);
   if (code) {
     qError("clear cache enqueue failed, error:%s", tstrerror(code));
     ctgResetCacheTimer();
@@ -3503,7 +3631,7 @@ int32_t ctgOpClearCache(SCtgCacheOperation *operation) {
   if (msg->clearMeta) {
     ctgClearMetaCache(operation);
   } else {
-    ctgClearFreeCache(operation);
+    ctgClearCacheHandles(operation);
   }
 
 _return:
@@ -3683,118 +3811,92 @@ _return:
 }
 
 
-void ctgFreeCacheOperationData(SCtgCacheOperation *op) {
-  if (NULL == op || NULL == op->data) {
-    return;
-  }
+static void ctgFreeCacheOperationData(SCtgCacheOperation *op) {
+  if (NULL == op->data) return;
 
   switch (op->opId) {
     case CTG_OP_UPDATE_VGROUP: {
       SCtgUpdateVgMsg *msg = op->data;
       freeVgInfo(msg->dbInfo);
-      taosMemoryFreeClear(op->data);
+      break;
+    }
+    case CTG_OP_UPDATE_DB_CFG: {
+      SCtgUpdateDbCfgMsg *msg = op->data;
+      freeDbCfgInfo(msg->cfgInfo);
       break;
     }
     case CTG_OP_UPDATE_TB_META: {
       SCtgUpdateTbMetaMsg *msg = op->data;
-      queryFreeTableMeta(msg->pMeta->tbMeta);
-      msg->pMeta->tbMeta = NULL;
-      queryFreeTableMeta((STableMeta *)msg->pMeta->vctbMeta);
-      msg->pMeta->vctbMeta = NULL;
-      taosMemoryFreeClear(msg->pMeta);
-      taosMemoryFreeClear(op->data);
-      break;
-    }
-    case CTG_OP_DROP_DB_CACHE:
-    case CTG_OP_DROP_DB_VGROUP:
-    case CTG_OP_DROP_STB_META:
-    case CTG_OP_DROP_TB_META:
-    case CTG_OP_UPDATE_VG_EPSET:
-    case CTG_OP_DROP_TB_INDEX:
-    case CTG_OP_DROP_VIEW_META:
-    case CTG_OP_DROP_TB_TSMA:
-    case CTG_OP_CLEAR_CACHE: {
-      taosMemoryFreeClear(op->data);
+      ctgFreeSTableMetaOutput(msg->pMeta);
       break;
     }
     case CTG_OP_UPDATE_USER: {
       SCtgUpdateUserMsg *msg = op->data;
       tFreeSGetUserAuthRsp(&msg->userAuth);
-      taosMemoryFreeClear(op->data);
       break;
     }
     case CTG_OP_UPDATE_TB_INDEX: {
       SCtgUpdateTbIndexMsg *msg = op->data;
-      if (msg->pIndex) {
-        taosArrayDestroyEx(msg->pIndex->pIndex, tFreeSTableIndexInfo);
-        taosMemoryFreeClear(msg->pIndex);
-      }
-      taosMemoryFreeClear(op->data);
+      ctgFreeSTableIndex(msg->pIndex);
+      taosMemoryFree(msg->pIndex);
+      break;
+    }
+    case CTG_OP_UPDATE_VIEW_META: {
+      SCtgUpdateViewMetaMsg *msg = op->data;
+      tFreeSViewMetaRsp(msg->pRsp);
+      taosMemoryFree(msg->pRsp);
       break;
     }
     case CTG_OP_UPDATE_TB_TSMA: {
       SCtgUpdateTbTSMAMsg *msg = op->data;
       if (msg->pTsma) {
         tFreeTableTSMAInfo(msg->pTsma);
-        taosMemoryFreeClear(msg->pTsma);
+        taosMemoryFree(msg->pTsma);
       }
       break;
     }
-    default: {
-      qError("invalid cache op id:%d", op->opId);
+    case CTG_OP_UPDATE_EXT_TABLE_META: {
+      SCtgUpdateExtTableMetaMsg *msg = op->data;
+      extConnectorFreeTableSchema(msg->pMeta);
       break;
     }
+    case CTG_OP_UPDATE_EXT_CAPABILITY: {
+      SCtgUpdateExtCapMsg *msg = op->data;
+      extCapDestroy(&msg->capability);
+      break;
+    }
+    case CTG_OP_REPLACE_EXT_SOURCE_CACHE: {
+      SCtgReplaceExtSourceCacheMsg *msg = op->data;
+      taosHashCleanup(msg->pNewHash);
+      break;
+    }
+    default:
+      // Other operations carry the entire message inline.
+      break;
   }
+  taosMemoryFreeClear(op->data);
 }
 
-void ctgCleanupCacheQueue(void) {
-  SCtgQNode          *node = NULL;
-  SCtgQNode          *nodeNext = NULL;
-  SCtgCacheOperation *op = NULL;
-  bool                stopQueue = false;
-  int32_t             code = 0;
-
-  while (true) {
-    node = gCtgMgmt.queue.head->next;
-    while (node) {
-      if (node->op) {
-        op = node->op;
-        if (op->stopQueue) {
-          SCatalog *pCtg = ((SCtgUpdateMsgHeader *)op->data)->pCtg;
-          ctgDebug("process [%s] operation", gCtgCacheOperation[op->opId].name);
-          (void)(*gCtgCacheOperation[op->opId].func)(op); // ignore any error
-          stopQueue = true;
-          CTG_STAT_RT_INC(numOfOpDequeue, 1);
-        } else {
-          ctgFreeCacheOperationData(op);
-          CTG_STAT_RT_INC(numOfOpAbort, 1);
-        }
-
-        if (op->syncOp) {
-          code = tsem_post(&op->rspSem);
-          if (code) {
-            qError("tsem_post failed when cleanup cache queue, error:%s", tstrerror(code));
-          }
-        } else {
-          taosMemoryFree(op);
-        }
-      }
-
-      nodeNext = node->next;
-      taosMemoryFree(node);
-
-      node = nodeNext;
-    }
-
-    if (!stopQueue) {
-      taosUsleep(1);
+static void ctgCleanupCacheQueue(void) {
+  // The producer lock and stopQueue fence exclude new nodes.
+  while (gCtgMgmt.queue.head->next) {
+    SCtgCacheOperation *op = NULL;
+    ctgDequeue(&op);
+    ctgFreeCacheOperationData(op);
+    CTG_STAT_RT_INC(numOfOpAbort, 1);
+    if (op->syncOp) {
+      int32_t code = tsem_post(&op->rspSem);
+      if (code) qError("tsem_post failed when cleanup cache queue, error:%s", tstrerror(code));
     } else {
-      break;
+      taosMemoryFree(op);
     }
   }
-
   taosMemoryFreeClear(gCtgMgmt.queue.head);
   gCtgMgmt.queue.tail = NULL;
+
+  CTG_LOCK(CTG_WRITE, &gCtgMgmt.lock);
+  ctgFreeAllHandles();
+  CTG_UNLOCK(CTG_WRITE, &gCtgMgmt.lock);
 }
 
 void *ctgUpdateThreadFunc(void *param) {
@@ -3843,29 +3945,15 @@ void *ctgUpdateThreadFunc(void *param) {
 }
 
 int32_t ctgStartUpdateThread() {
-  int32_t code = TSDB_CODE_SUCCESS;
   TdThreadAttr thAttr;
-  CTG_ERR_JRET(taosThreadAttrInit(&thAttr));
-  CTG_ERR_JRET(taosThreadAttrSetDetachState(&thAttr, PTHREAD_CREATE_JOINABLE));
+  CTG_ERR_RET(taosThreadAttrInit(&thAttr));
+  int32_t code = taosThreadAttrSetDetachState(&thAttr, PTHREAD_CREATE_JOINABLE);
 #ifdef TD_COMPACT_OS
-  CTG_ERR_JRET(taosThreadAttrSetStackSize(&thAttr, STACK_SIZE_SMALL));
+  if (!code) code = taosThreadAttrSetStackSize(&thAttr, STACK_SIZE_SMALL);
 #endif
-
-  if (taosThreadCreate(&gCtgMgmt.updateThread, &thAttr, ctgUpdateThreadFunc, NULL) != 0) {
-    terrno = TAOS_SYSTEM_ERROR(ERRNO);
-    CTG_ERR_RET(terrno);
-  }
-
+  if (!code) code = taosThreadCreate(&gCtgMgmt.updateThread, &thAttr, ctgUpdateThreadFunc, NULL);
   (void)taosThreadAttrDestroy(&thAttr);
-
-_return:
-
-  if (code) {
-    terrno = TAOS_SYSTEM_ERROR(ERRNO);
-    CTG_ERR_RET(terrno);
-  }
-  
-  return TSDB_CODE_SUCCESS;
+  CTG_RET(code);
 }
 
 int32_t ctgGetTbMetaFromCache(SCatalog *pCtg, SRequestConnInfo *pConn, SCtgTbMetaCtx *ctx, STableMeta **pTableMeta) {
@@ -3955,8 +4043,9 @@ int32_t ctgGetTbMetaBFromCache(SCatalog* pCtg, SRequestConnInfo *pConn, SCtgTbMe
 }
 #endif
 
-int32_t ctgGetTbMetasFromCache(SCatalog *pCtg, SRequestConnInfo *pConn, SCtgTbMetasCtx *ctx, int32_t dbIdx,
-                               int32_t *fetchIdx, int32_t baseResIdx, SArray *pList, bool autoCreate) {
+int32_t ctgGetTbMetasFromCache(SCatalog *pCtg, SRequestConnInfo *pConn, SCtgTbMetasCtx *ctx, SCtgJob *pJob,
+                               int32_t dbIdx, int32_t *fetchIdx, int32_t baseResIdx, SArray *pList,
+                               bool autoCreate) {
   SVtableReferenceExt tmpReferenceExt = {0};
   int32_t     tbNum = taosArrayGetSize(pList);
   char        dbFName[TSDB_DB_FNAME_LEN] = {0};
@@ -4076,6 +4165,44 @@ int32_t ctgGetTbMetasFromCache(SCatalog *pCtg, SRequestConnInfo *pConn, SCtgTbMe
     }
 
     STableMeta *tbMeta = pCache->pMeta;
+
+    /*
+     * A requested column sample makes the meta fetch necessary even when the table meta itself is
+     * cached: the same vnode response carries the sample, and the meta write is idempotent.
+     */
+    STableRangeReq *pRangeReq = ctgFindTableRangeReq(pJob, pName);
+    /* A multi-vgroup value-range sort only exists for a super-table; an ordinal table samples
+     * its sort bounds at task creation, so do not force a vnode meta fetch for it. */
+    bool sortKeyOnRegTable = NULL != pRangeReq &&
+                             (pRangeReq->flags & (TABLE_COLUMN_RANGE_FLAG_SORT_KEY |
+                                                  TABLE_COLUMN_RANGE_FLAG_TIME_RANGE)) &&
+                             TSDB_SUPER_TABLE != tbMeta->tableType;
+    if (NULL != pRangeReq && !sortKeyOnRegTable) {
+      bool needSample = true;
+      if (NULL != pCache->pColumnRanges) {
+        int32_t rangeNum = (int32_t)taosArrayGetSize(pCache->pColumnRanges);
+        for (int32_t k = 0; k < rangeNum; ++k) {
+          SCtgColumnRange *pRange = taosArrayGet(pCache->pColumnRanges, k);
+          if (NULL != pRange && 0 == taosStrcasecmp(pRange->colName, pRangeReq->colName) &&
+              (taosGetTimestampMs() - pRange->sampledAtMs) <= CTG_COLUMN_RANGE_TTL_MS) {
+            needSample = false;
+            break;
+          }
+        }
+      }
+      if (needSample) {
+        int8_t tbType = tbMeta->tableType;
+        CTG_UNLOCK(CTG_READ, &pCache->metaLock);
+        taosHashRelease(dbCache->tbCache, pCache);
+        CTG_FLAG_SET_STB(flag, tbType);
+        CTG_ERR_JRET(ctgAddFetch(&ctx->pFetchs, dbIdx, i, fetchIdx, baseResIdx + i, flag));
+        if (NULL == taosArrayPush(ctx->pResList, &(SMetaData){0})) {
+          CTG_ERR_JRET(terrno);
+        }
+        CTG_META_NHIT_INC();
+        continue;
+      }
+    }
 
     if (ctgIsCachedMetaTouchedByTxn(pConn, pName, tbMeta)) {
       // Batch meta txn: the committed meta in the shared cache is stale for this txn, fetch it with the txnId

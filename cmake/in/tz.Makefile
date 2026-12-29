@@ -578,7 +578,7 @@ TZCOBJS=	zic.o
 TZDOBJS=	zdump.o localtime.o strftime.o
 DATEOBJS=	date.o localtime.o strftime.o
 LIBSRCS=	localtime.c asctime.c difftime.c strftime.c
-LIBOBJS=	localtime.o asctime.o difftime.o strftime.o
+LIBOBJS=	taosTzSegment.o asctime.o difftime.o strftime.o
 HEADERS=	tzfile.h private.h
 NONLIBSRCS=	zic.c zdump.c
 NEWUCBSRCS=	date.c
@@ -1360,6 +1360,7 @@ asctime.o:	private.h
 date.o:		private.h
 difftime.o:	private.h
 localtime.o:	private.h tzdir.h tzfile.h
+taosTzSegment.o: taosTzSegment.h localtime.c private.h tzdir.h tzfile.h
 strftime.o:	localtime.c private.h tzdir.h tzfile.h
 zdump.o:	private.h version.h
 zic.o:		private.h tzdir.h tzfile.h version.h

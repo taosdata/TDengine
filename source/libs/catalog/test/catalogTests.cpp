@@ -42,6 +42,7 @@
 #include "tdatablock.h"
 #include "tdef.h"
 #include "tglobal.h"
+#include "tref.h"
 #include "trpc.h"
 #include "tvariant.h"
 #include "ttimer.h"
@@ -3803,6 +3804,42 @@ TEST(apiTest, catalogGetDnodeList_test) {
 // ctgTestDbname is the full name of the database ("<acct>.<db>"); the table name of a request carries the short name
 static const char *ctgTestAuthDb = "db1";
 
+TEST(apiTest, cachedTableOwnerCheckTakesOneCatalogReadLock) {
+  SCatalog catalog = {};
+  catalog.userCache = taosHashInit(1, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BINARY), true, HASH_ENTRY_LOCK);
+  ASSERT_NE(catalog.userCache, nullptr);
+  SCtgUserAuth user = {};
+  user.userAuth.enable = 1;
+  user.userAuth.userId = ctgTestAuthUserId;
+  EXPECT_EQ(taosHashPut(catalog.userCache, ctgTestUsername, strlen(ctgTestUsername), &user, sizeof(user)), 0);
+
+  Stub stub;
+  stub.set(ctgGetTbMeta, +[](SCatalog*, SRequestConnInfo*, SCtgTbMetaCtx*, STableMeta** meta) -> int32_t {
+    EXPECT_EQ(atomic_load_32(&gCtgMgmt.lock), 1);
+    *meta = static_cast<STableMeta*>(taosMemoryCalloc(1, sizeof(STableMeta)));
+    if (*meta == nullptr) return terrno;
+    (*meta)->tableType = TSDB_NORMAL_TABLE;
+    (*meta)->ownerId = ctgTestAuthUserId;
+    return TSDB_CODE_SUCCESS;
+  });
+
+  SUserAuthInfo auth = {};
+  TAOS_STRCPY(auth.user, ctgTestUsername);
+  toName(1, ctgTestAuthDb, ctgTestTablename, &auth.tbName);
+  auth.privType = PRIV_TBL_SELECT;
+  auth.objType = PRIV_OBJ_TBL;
+  SUserAuthRes result = {};
+  SUserAuthRsp rsp = {};
+  const bool savedExit = gCtgMgmt.exit;
+  gCtgMgmt.exit = false;
+  EXPECT_EQ(catalogChkAuthFromCache(&catalog, &auth, &result, &rsp), TSDB_CODE_SUCCESS);
+  gCtgMgmt.exit = savedExit;
+  EXPECT_TRUE(rsp.exists);
+  EXPECT_TRUE(result.pass[AUTH_RES_BASIC]);
+  EXPECT_EQ(atomic_load_32(&gCtgMgmt.lock), 0);
+  taosHashCleanup(catalog.userCache);
+}
+
 // SELECT on <db>.<tb> granted to a user, keyed the way the auth check looks it up
 static void ctgTestGrantTableSelect(SGetUserAuthRsp *pRsp, const char *tbName) {
   pRsp->objPrivs = taosHashInit(4, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BINARY), true, HASH_ENTRY_LOCK);
@@ -4329,6 +4366,236 @@ TEST(viewMetaCache, rejectStaleVersion) {
   catalogDestroy();
 }
 
+TEST(clusterCache, lazyInitializationCanRetryAfterTimerOrWorkerFailure) {
+  static void *oldGeneration;
+  static int32_t failedPool;
+  ctgTestInitLogFile();
+  SCatalog *handle = nullptr;
+  {
+    Stub stub;
+    stub.set(taosTmrStart, +[](TAOS_TMR_CALLBACK, int32_t, void *param, void *) -> tmr_h {
+      oldGeneration = param;
+      terrno = TSDB_CODE_OUT_OF_MEMORY;
+      return nullptr;
+    });
+    EXPECT_EQ(catalogInit(nullptr), TSDB_CODE_OUT_OF_MEMORY);
+  }
+  ASSERT_EQ(catalogGetHandle(ctgTestClusterId, &handle), TSDB_CODE_CTG_NOT_READY);
+
+  {
+    Stub stub;
+    stub.set(ctgStartUpdateThread, +[]() -> int32_t {
+      EXPECT_EQ(gCtgMgmt.pCluster, nullptr);
+      failedPool = gCtgMgmt.jobPool;
+      return TSDB_CODE_CTG_SYS_ERROR;
+    });
+    EXPECT_EQ(catalogInit(nullptr), TSDB_CODE_CTG_SYS_ERROR);
+  }
+  ASSERT_EQ(catalogGetHandle(ctgTestClusterId, &handle), TSDB_CODE_CTG_NOT_READY);
+  EXPECT_EQ(gCtgMgmt.queue.head, nullptr);
+  EXPECT_EQ(gCtgMgmt.queue.tail, nullptr);
+  EXPECT_EQ(gCtgMgmt.timer, nullptr);
+  EXPECT_EQ(gCtgMgmt.cacheTimer, nullptr);
+  int32_t refs = -1;
+  ASSERT_EQ(taosGetRefSetCount(failedPool, &refs), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(refs, 0);
+
+  ASSERT_EQ(catalogInit(nullptr), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(catalogGetHandle(ctgTestClusterId, &handle), TSDB_CODE_SUCCESS);
+  ASSERT_NE(handle, nullptr);
+  {
+    Stub stub;
+    stub.set(taosTmrReset, +[](TAOS_TMR_CALLBACK, int32_t, void *, void *, tmr_h *) {
+      ADD_FAILURE() << "A callback from an earlier initialization rearmed the cache timer";
+      return false;
+    });
+    ctgProcessTimerEvent(oldGeneration, nullptr);
+  }
+  EXPECT_EQ(catalogGetStreamReloadHandle(ctgTestClusterId, &handle), TSDB_CODE_SUCCESS);
+  catalogDestroy();
+}
+
+TEST(clusterCache, shutdownWakesPendingRequestWithoutEnqueuingAStopOperation) {
+  SCatalog *handle = nullptr;
+  ctgTestInitLogFile();
+  ASSERT_EQ(catalogInit(nullptr), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(catalogGetHandle(ctgTestClusterId, &handle), TSDB_CODE_SUCCESS);
+
+  SCtgCacheOperation op = {};
+  op.opId = CTG_OP_REPLACE_EXT_SOURCE_CACHE;
+  op.syncOp = true;
+  ASSERT_EQ(tsem_init(&op.rspSem, 0, 0), TSDB_CODE_SUCCESS);
+  auto *msg = (SCtgReplaceExtSourceCacheMsg *)taosMemoryCalloc(1, sizeof(SCtgReplaceExtSourceCacheMsg));
+  ASSERT_NE(msg, nullptr);
+  msg->pCtg = handle;
+  msg->pNewHash = taosHashInit(4, taosGetDefaultHashFunction(TSDB_DATA_TYPE_INT), false, HASH_ENTRY_LOCK);
+  ASSERT_NE(msg->pNewHash, nullptr);
+  int32_t key = 1;
+  bool released = false;
+  bool *releasedPtr = &released;
+  taosHashSetFreeFp(msg->pNewHash, +[](void *value) { **(bool **)value = true; });
+  ASSERT_EQ(taosHashPut(msg->pNewHash, &key, sizeof(key), &releasedPtr, sizeof(releasedPtr)), TSDB_CODE_SUCCESS);
+  op.data = msg;
+
+  // Leave one pending request on an idle worker. Shutdown supplies the only wakeup.
+  auto *node = (SCtgQNode *)taosMemoryCalloc(1, sizeof(SCtgQNode));
+  ASSERT_NE(node, nullptr);
+  node->op = &op;
+  taosWLockLatch(&gCtgMgmt.queue.qlock);
+  gCtgMgmt.queue.tail->next = node;
+  gCtgMgmt.queue.tail = node;
+  ++gCtgMgmt.queue.qRemainNum;
+  taosWUnLockLatch(&gCtgMgmt.queue.qlock);
+  auto enqueued = gCtgMgmt.statInfo.runtime.numOfOpEnqueue;
+  auto aborted = gCtgMgmt.statInfo.runtime.numOfOpAbort;
+
+  catalogDestroy();
+
+  EXPECT_EQ(gCtgMgmt.statInfo.runtime.numOfOpEnqueue, enqueued);
+  EXPECT_EQ(gCtgMgmt.statInfo.runtime.numOfOpAbort, aborted + 1);
+  EXPECT_EQ(tsem_timewait(&op.rspSem, 100), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(tsem_destroy(&op.rspSem), TSDB_CODE_SUCCESS);
+  EXPECT_TRUE(released);
+  EXPECT_EQ(gCtgMgmt.queue.qRemainNum, 0u);
+  EXPECT_EQ(gCtgMgmt.queue.head, nullptr);
+  EXPECT_EQ(gCtgMgmt.queue.tail, nullptr);
+  EXPECT_EQ(gCtgMgmt.pCluster, nullptr);
+}
+
+TEST(clusterCache, reloadVirtualReferenceBatchPropagatesTransportTimeout) {
+  Stub stub;
+  stub.set(rpcSendRecvWithTimeout, +[](void* param, SEpSet*, SRpcMsg* req, SRpcMsg*, int8_t*, int32_t timeout) -> int32_t {
+    ++*static_cast<int*>(param);
+    EXPECT_GT(timeout, 0);
+    rpcFreeCont(req->pCont);
+    return TSDB_CODE_TIMEOUT_ERROR;
+  });
+  initQueryModuleMsgHandle();
+  SCatalog* catalog = nullptr;
+  ASSERT_EQ(0, catalogInit(nullptr));
+  ASSERT_EQ(0, catalogGetHandle(ctgTestClusterId, &catalog));
+  int calls = 0;
+  SRequestConnInfo conn = {};
+  conn.pTrans = &calls;
+  SName name = {TSDB_TABLE_NAME_T, 1, "db", "vst"};
+  SCatalogReq req = {};
+  req.pVStbRefDbs = taosArrayFromList(&name, 1, sizeof(name));
+  ASSERT_NE(req.pVStbRefDbs, nullptr);
+  SArray* refs = nullptr;
+  EXPECT_EQ(TSDB_CODE_TIMEOUT_ERROR, catalogGetVStbRefsSync(catalog, &conn, &req, &refs));
+  EXPECT_EQ(nullptr, refs);
+  EXPECT_EQ(1, calls);
+  taosArrayDestroy(req.pVStbRefDbs);
+  catalogDestroy();
+}
+
+TEST(clusterCache, rejectedCallbackCanCloseCatalogAfterUnlock) {
+  Stub stub;
+  stub.set(taosAsyncExec, +[](__async_exec_fn_t, void*, int32_t*) -> int32_t { return TSDB_CODE_APP_IS_STOPPING; });
+  SCatalog* catalog = nullptr;
+  ASSERT_EQ(0, catalogInit(nullptr));
+  ASSERT_EQ(0, catalogGetHandle(ctgTestClusterId, &catalog));
+  SCatalogReq req = {};
+  SRequestConnInfo conn = {};
+  int calls = 0;
+  auto cb = [](SMetaData*, void* param, int32_t code) {
+    ++*static_cast<int*>(param);
+    EXPECT_EQ(0, code);
+    ASSERT_EQ(0, atomic_load_32(&gCtgMgmt.lock));
+    catalogDestroy();
+  };
+  EXPECT_EQ(0, catalogAsyncGetAllMeta(catalog, &conn, &req, cb, &calls, nullptr));
+  EXPECT_EQ(1, calls);
+  EXPECT_EQ(-1, gCtgMgmt.jobPool);
+  catalogDestroy();
+}
+
+TEST(clusterCache, reloadUsesAFreshCompilerCacheForTheSameCluster) {
+  SCatalog *target = nullptr;
+  SCatalog *client = nullptr;
+  ctgTestInitLogFile();
+  ASSERT_EQ(catalogInit(nullptr), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(catalogGetStreamReloadHandle(ctgTestClusterId, &target), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(catalogGetHandle(ctgTestClusterId, &client), TSDB_CODE_SUCCESS);
+  ASSERT_NE(target, client);
+  EXPECT_EQ(target->clusterId, client->clusterId);
+
+  auto putView = [](SCatalog *catalog, int32_t version) {
+    auto *view = ctgTestBuildViewMetaRsp("v_reload", 7, version);
+    ASSERT_NE(view, nullptr);
+    ASSERT_EQ(catalogUpdateViewMeta(catalog, view), TSDB_CODE_SUCCESS);
+  };
+  putView(target, 1);
+  putView(client, 1);
+  ASSERT_NE(ctgTestGetViewCache(target, "1.db_view_test", "v_reload"), nullptr);
+  {
+    // Clearing one handle must not depend on allocating replacement hashes or rent slots.
+    Stub stub;
+    stub.set(taosHashInit, +[](size_t, _hash_fn_t, bool, SHashLockTypeE) -> SHashObj * { return nullptr; });
+    stub.set(ctgMetaRentInit, +[](SCtgRentMgmt *, uint32_t, int8_t, int32_t) { return TSDB_CODE_OUT_OF_MEMORY; });
+    SCatalog *next = nullptr;
+    ASSERT_EQ(catalogGetStreamReloadHandle(ctgTestClusterId, &next), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(next, target);
+  }
+  EXPECT_EQ(ctgTestGetViewCache(target, "1.db_view_test", "v_reload"), nullptr);
+  ASSERT_NE(ctgTestGetViewCache(client, "1.db_view_test", "v_reload"), nullptr);
+  ASSERT_NE(target->dbCache, nullptr);
+  ASSERT_NE(target->userCache, nullptr);
+  ASSERT_NE(target->dbRent.slots, nullptr);
+  ASSERT_NE(target->stbRent.slots, nullptr);
+  ASSERT_NE(target->viewRent.slots, nullptr);
+  ASSERT_NE(target->tsmaRent.slots, nullptr);
+  putView(target, 2);
+  auto *updated = ctgTestGetViewCache(target, "1.db_view_test", "v_reload");
+  ASSERT_NE(updated, nullptr);
+  ASSERT_NE(updated->pMeta, nullptr);
+  EXPECT_EQ(updated->pMeta->version, 2);
+  catalogDestroy();
+}
+
+TEST(clusterCache, reloadPreservesClientExternalSourceAndDisabledPushdown) {
+  SCatalog *client = nullptr, *compiler = nullptr;
+  ctgTestInitLogFile();
+  ASSERT_EQ(catalogInit(nullptr), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(catalogGetHandle(ctgTestClusterId, &client), TSDB_CODE_SUCCESS);
+
+  SGetExtSourceRsp source = {};
+  tstrncpy(source.source_name, "meters", sizeof(source.source_name));
+  source.type = EXT_SOURCE_ORACLE;
+  auto *sources = taosArrayFromList(&source, 1, sizeof(source));
+  ASSERT_NE(sources, nullptr);
+  int32_t code = catalogUpdateAllExtSources(client, 17, sources);
+  taosArrayDestroy(sources);
+  ASSERT_EQ(code, TSDB_CODE_SUCCESS);
+  // Preparing the compiler handle drains the earlier heartbeat update for the client.
+  ASSERT_EQ(catalogGetStreamReloadHandle(ctgTestClusterId, &compiler), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(ctgUpdateExtSourceEnqueue(compiler, source.source_name, &source, false), TSDB_CODE_SUCCESS);
+  SExtCapDemoteSpec demotion = {};
+  demotion.kind = EXT_DEMOTE_KIND_CLAUSE;
+  demotion.reasonCode = EXT_DEMOTE_REASON_USER_FORCED;
+  demotion.detail.clauseKind = EXT_CLAUSE_FILTER;
+  ASSERT_EQ(catalogDemoteExtSourceCapability(client, source.source_name, &demotion), TSDB_CODE_SUCCESS);
+
+  SExtSourceCapability cap = {};
+  bool found = false;
+  ASSERT_EQ(catalogGetExtSourceCapability(compiler, source.source_name, &cap, &found), TSDB_CODE_SUCCESS);
+  EXPECT_TRUE(found);
+  extCapDestroy(&cap);
+  // A source cached by an earlier compile must miss on the next compile.
+  ASSERT_EQ(catalogGetStreamReloadHandle(ctgTestClusterId, &compiler), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(catalogGetExtSourceCapability(compiler, source.source_name, &cap, &found), TSDB_CODE_SUCCESS);
+  EXPECT_FALSE(found);
+  extCapDestroy(&cap);
+  ASSERT_EQ(catalogGetExtSourceCapability(client, source.source_name, &cap, &found), TSDB_CODE_SUCCESS);
+  EXPECT_TRUE(found);
+  EXPECT_TRUE(capDisabled(&cap, nullptr, EXT_DEMOTE_KIND_CLAUSE, &demotion.detail.clauseKind));
+  extCapDestroy(&cap);
+  int64_t version = 0;
+  ASSERT_EQ(catalogGetExtSrcGlobalVer(client, &version), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(version, 17);
+  catalogDestroy();
+}
+
 static void ctgTestAddViewRent(SCatalog *pCtg, int32_t idx, uint32_t slotNum) {
   SViewVersion view = {0};
   view.viewId = (uint64_t)idx * slotNum + (uint64_t)(idx % (int32_t)slotNum);
@@ -4556,6 +4823,72 @@ class CtgExtSourceRefreshTest : public testing::Test {
   SGetExtSourceRsp source = {};
   int64_t globalVer = 0;
 };
+
+class CtgExtSourceApiLockTest : public CtgExtSourceRefreshTest {
+ protected:
+  void SetUp() override {
+    CtgExtSourceRefreshTest::SetUp();
+    gCtgMgmt.exit = false;
+    tsFederatedQueryEnable = true;
+
+    // This fixture has no other catalog readers. Count holds at the cache access and at the
+    // synchronous enqueue, without starting a writer that could deadlock the test itself.
+    enqueueStub.set(ctgReleaseExtSource, +[](SCatalog* ctg, SHashObj* hash, void* handle) {
+      EXPECT_EQ(atomic_load_32(&gCtgMgmt.lock), 1);
+      taosHashRelease(hash, handle);
+      taosRUnLockLatch(&ctg->extHashLatch);
+    });
+    enqueueStub.set(ctgEnqueue, +[](SCatalog*, SCtgCacheOperation* op, bool*) {
+      EXPECT_EQ(atomic_load_32(&gCtgMgmt.lock), 1);
+      EXPECT_EQ(op->opId, CTG_OP_UPDATE_EXT_CAPABILITY);
+      EXPECT_TRUE(op->syncOp);
+      int32_t code = ctgOpUpdateExtCap(op);
+      taosMemoryFree(op);
+      return code;
+    });
+  }
+
+  void TearDown() override {
+    EXPECT_EQ(atomic_load_32(&gCtgMgmt.lock), 0);
+    gCtgMgmt.exit = savedExit;
+    tsFederatedQueryEnable = savedFederated;
+    CtgExtSourceRefreshTest::TearDown();
+  }
+
+ private:
+  bool savedExit = gCtgMgmt.exit;
+  bool savedFederated = tsFederatedQueryEnable;
+};
+
+TEST_F(CtgExtSourceApiLockTest, syncLookupReadsCachedSourceAndPropagatesFetchFailure) {
+  enqueueStub.set(ctgGetExtSourceFromMnode,
+                  +[](SCatalog*, SRequestConnInfo*, const char* name, SGetExtSourceRsp*, SCtgTask*) -> int32_t {
+                    EXPECT_STREQ(name, "unknown");
+                    return TSDB_CODE_RPC_BROKEN_LINK;
+                  });
+  SRequestConnInfo conn = {};
+  SExtSourceInfo* info = nullptr;
+  ASSERT_EQ(catalogSyncGetExtSourceInfo(&catalog, &conn, source.source_name, &info), TSDB_CODE_SUCCESS);
+  ASSERT_NE(info, nullptr);
+  EXPECT_STREQ(info->host, source.host);
+  EXPECT_EQ(info->port, source.port);
+  EXPECT_EQ(info->meta_version, source.meta_version);
+  extCapDestroy(&info->capability);
+  taosMemoryFreeClear(info);
+
+  EXPECT_EQ(catalogSyncGetExtSourceInfo(&catalog, &conn, "unknown", &info), TSDB_CODE_RPC_BROKEN_LINK);
+  EXPECT_EQ(info, nullptr);
+}
+
+TEST_F(CtgExtSourceApiLockTest, restoreClearsCachedDemotionsAndAcceptsMissingSource) {
+  ASSERT_NE(entry(), nullptr);
+  ASSERT_NO_FATAL_FAILURE(disableClause(EXT_CLAUSE_FILTER));
+  ASSERT_TRUE(clauseDisabled(EXT_CLAUSE_FILTER));
+  ASSERT_EQ(catalogRestoreExtSourceCapabilities(&catalog, source.source_name), TSDB_CODE_SUCCESS);
+  EXPECT_FALSE(clauseDisabled(EXT_CLAUSE_FILTER));
+  EXPECT_EQ(catalogRestoreExtSourceCapabilities(&catalog, "unknown"), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(catalogRestoreExtSourceCapabilities(nullptr, source.source_name), TSDB_CODE_CTG_INVALID_INPUT);
+}
 
 TEST_F(CtgExtSourceRefreshTest, preservesDisabledPushdownAcrossHeartbeat) {
   ASSERT_NE(entry(), nullptr);

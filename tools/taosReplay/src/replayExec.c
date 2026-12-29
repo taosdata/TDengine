@@ -71,16 +71,64 @@ static bool replayCallAwaitedSynchronously(const SReplayEvent *event) {
   return event->apiType == WLR_API_STMT2_EXEC && event->stmt2Async;
 }
 
+/*
+ * Diagnostic recordings can contain management statements that change the state of
+ * objects outside the workload under test. TAOSREPLAY_EXCLUDE_SQL_PREFIXES accepts a
+ * comma-separated, case-insensitive list of SQL prefixes to skip. This filters the
+ * execution only; the recording and its checksums remain untouched.
+ */
+static bool replaySqlMatchesPrefix(const char *sql, uint32_t sqlLen, const char *prefix,
+                                   size_t prefixLen) {
+  while (sqlLen > 0 && (*sql == ' ' || *sql == '\t' || *sql == '\r' || *sql == '\n')) {
+    ++sql;
+    --sqlLen;
+  }
+  if ((size_t)sqlLen < prefixLen) return false;
+  for (size_t i = 0; i < prefixLen; ++i) {
+    unsigned char left = (unsigned char)sql[i];
+    unsigned char right = (unsigned char)prefix[i];
+    if (left >= 'a' && left <= 'z') left = (unsigned char)(left - 'a' + 'A');
+    if (right >= 'a' && right <= 'z') right = (unsigned char)(right - 'a' + 'A');
+    if (left != right) return false;
+  }
+  return true;
+}
+
+static bool replaySqlIsExcluded(const char *sql, uint32_t sqlLen) {
+  const char *list = getenv("TAOSREPLAY_EXCLUDE_SQL_PREFIXES");
+  if (list == NULL) return false;
+  while (*list != '\0') {
+    const char *end = strchr(list, ',');
+    size_t      len = end == NULL ? strlen(list) : (size_t)(end - list);
+    while (len > 0 && (*list == ' ' || *list == '\t')) {
+      ++list;
+      --len;
+    }
+    while (len > 0 && (list[len - 1] == ' ' || list[len - 1] == '\t')) --len;
+    if (len > 0 && replaySqlMatchesPrefix(sql, sqlLen, list, len)) return true;
+    if (end == NULL) break;
+    list = end + 1;
+  }
+  return false;
+}
+
+static void replayReportExcludedSql(const SReplayShared *sh, const SReplayEvent *event,
+                                    const char *sql) {
+  if (sh->opts != NULL && sh->opts->verbose) {
+    (void)fprintf(stderr, "replay: excluded SQL at eventSeq %" PRIu64 ": %s\n", event->eventSeq, sql);
+  } else {
+    (void)fprintf(stderr, "replay: excluded SQL at eventSeq %" PRIu64 "\n", event->eventSeq);
+  }
+}
+
 /* --------------------------------------------------------------- credentials */
 
 static const char *replayFindPassword(const SReplayOpts *opts, const char *user, uint32_t userLen) {
   int32_t i;
   for (i = 0; i < opts->credCount; ++i) {
-    const char *eq = strchr(opts->creds[i], '=');
-    if (eq == NULL) continue;
-    size_t nameLen = (size_t)(eq - opts->creds[i]);
-    if (user != NULL && nameLen == (size_t)userLen && strncmp(opts->creds[i], user, nameLen) == 0) {
-      return eq + 1;
+    if (user != NULL && opts->users[i] != NULL && strlen(opts->users[i]) == (size_t)userLen &&
+        strncmp(opts->users[i], user, (size_t)userLen) == 0) {
+      return opts->passwords[i];
     }
   }
   return NULL;
@@ -94,7 +142,7 @@ static const char *replayFindPassword(const SReplayOpts *opts, const char *user,
  * Returns 0 on success. atoi returned 0 for a malformed or empty suffix ("host:"), and
  * port 0 was then handed to taos_connect as if it had been resolved -- surfacing as an
  * opaque connection failure with nothing pointing at the mapping that caused it. The
- * --target-host branch already guards against a zero port; these paths did not.
+ * -h/--host branch already guards against a zero port; these paths did not.
  */
 static int32_t replayParsePort(const char *s, uint16_t *port) {
   int32_t v = 0;
@@ -122,7 +170,7 @@ static int32_t replayResolveEndpoint(const SReplayOpts *opts, const char *recEp,
 
   if (opts->targetHost != NULL) {
     if (strlen(opts->targetHost) >= hostLen) {
-      (void)fprintf(stderr, "--target-host is too long (max %zu)\n", hostLen - 1);
+      (void)fprintf(stderr, "-h/--host is too long (max %zu)\n", hostLen - 1);
       return -1;
     }
     tstrncpy(host, opts->targetHost, hostLen);
@@ -133,7 +181,7 @@ static int32_t replayResolveEndpoint(const SReplayOpts *opts, const char *recEp,
   /*
    * A recorded endpoint too long for the buffer is an ERROR, not an empty string.
    *
-   * Skipping the copy used to leave `recorded` empty, and with no --target-host and no
+   * Skipping the copy used to leave `recorded` empty, and with no -h/--host and no
    * --endpoint-map that fell straight into the recorded[0] == 0 branch below and
    * connected to localhost:6030 -- silently replaying against a different cluster than
    * the one named in the recording. That is precisely the misdirection DS 6.20 exists to
@@ -254,8 +302,9 @@ static int32_t replayResolveEndpoint(const SReplayOpts *opts, const char *recEp,
  */
 #define REPLAY_BIND_OOM (-2)
 
-static int32_t replayBuildBinds(const uint8_t *blob, uint32_t blobLen, TAOS_MULTI_BIND *out,
-                                int32_t capacity, bool fixedStride, int32_t **ownedLengths) {
+static int32_t replayBuildBinds(const uint8_t *blob, uint32_t blobLen, const SReplayOpts *opts,
+                                TAOS_MULTI_BIND *out, int32_t capacity, bool fixedStride,
+                                int32_t **ownedLengths) {
   SWlrBindCol cols[REPLAY_MAX_BIND_COLUMNS];
   int32_t     count = 0;
   int32_t     encodedCount = 0;
@@ -268,16 +317,32 @@ static int32_t replayBuildBinds(const uint8_t *blob, uint32_t blobLen, TAOS_MULT
   if (capacity > 0) {
     memset(ownedLengths, 0, (size_t)capacity * sizeof(*ownedLengths));
   }
-  if (blob == NULL || blobLen == 0) return -1;
-  if (wlrDecodeBind(blob, blobLen, NULL, 0, &encodedCount) != WLR_DECODE_OK) return -1;
+
+  /*
+   * Rewrite the bound timestamps before anything reads the blob, so every bind variant
+   * (single, batch, STMT2 by index, STMT2 by column) shares one implementation. A blob
+   * without a shiftable timestamp column comes back NULL and is bound as recorded.
+   */
+  uint8_t *shiftedBlob = NULL;
+  if (blob != NULL && blobLen != 0 && opts != NULL && opts->timeShiftUs != 0) {
+    uint32_t shiftedLen = 0;
+    shiftedBlob = replayShiftBindTimestamps(blob, blobLen, opts->timeShiftUs, &shiftedLen);
+    if (shiftedBlob != NULL) {
+      blob = shiftedBlob;
+      blobLen = shiftedLen;
+    }
+  }
+
+  if (blob == NULL || blobLen == 0) goto bind_build_failed;
+  if (wlrDecodeBind(blob, blobLen, NULL, 0, &encodedCount) != WLR_DECODE_OK) goto bind_build_failed;
   if (encodedCount <= 0 || encodedCount > capacity ||
       encodedCount > colCapacity) {
     (void)fprintf(stderr, "replay: bind payload has %d columns; maximum supported is %d\n",
                   encodedCount, (int32_t)(sizeof(cols) / sizeof(cols[0])));
-    return -1;
+    goto bind_build_failed;
   }
-  if (wlrDecodeBind(blob, blobLen, cols, colCapacity, &count) != WLR_DECODE_OK) return -1;
-  if (count <= 0 || count > colCapacity || count > capacity) return -1;
+  if (wlrDecodeBind(blob, blobLen, cols, colCapacity, &count) != WLR_DECODE_OK) goto bind_build_failed;
+  if (count <= 0 || count > colCapacity || count > capacity) goto bind_build_failed;
 
   for (i = 0; i < count; ++i) {
     uint32_t width = wlrTypeFixedWidth(cols[i].type);
@@ -353,9 +418,11 @@ static int32_t replayBuildBinds(const uint8_t *blob, uint32_t blobLen, TAOS_MULT
       if (packedOff != cols[i].valueBytes) goto bind_build_failed;
     }
   }
+  taosMemoryFree(shiftedBlob);
   return count;
 
 bind_build_failed:
+  taosMemoryFree(shiftedBlob);
   for (int32_t k = 0; k < capacity; ++k) {
     taosMemoryFree(ownedLengths[k]);
     ownedLengths[k] = NULL;
@@ -426,7 +493,7 @@ static int32_t replayBuildStmt2Tags(const uint8_t *blob, uint32_t blobLen, int32
     if (length > blobLen - offset) goto failed;
     if (length > 0) {
       TAOS_MULTI_BIND flat[REPLAY_MAX_BIND_COLUMNS];
-      int32_t count = replayBuildBinds(blob + offset, length, flat, REPLAY_MAX_BIND_COLUMNS - total,
+      int32_t count = replayBuildBinds(blob + offset, length, NULL, flat, REPLAY_MAX_BIND_COLUMNS - total,
                                        false, ownedLengths + total);
       if (count <= 0) {
         if (count == REPLAY_BIND_OOM) error = REPLAY_BIND_OOM;
@@ -527,6 +594,12 @@ static int64_t replayFetchCalls(const SReplayShared *sh, int32_t selfIdx) {
   if (terminalIdx < 0) return 0;
   const SReplayEvent *terminal = &sh->session->events[terminalIdx];
   return (terminal->fetchCallsSet && terminal->fetchCalls > 1) ? terminal->fetchCalls : 1;
+}
+
+/* The result belongs to a statement --drop-unchanged never sent. */
+static bool replayResultDropped(const SReplayShared *sh, const SReplayEvent *e, bool consume) {
+  if (sh->opts == NULL || sh->opts->dedup == NULL) return false;
+  return replayDedupResultDropped(sh->opts->dedup, e->sessionIdx, e->resultId, consume);
 }
 
 static void replayDropStmt2(SReplayShared *sh, const SReplayEvent *e, TAOS_STMT2 *stmt2) {
@@ -632,6 +705,7 @@ static int32_t replayRunEvent(SReplayShared *sh, const SReplayEvent *e, int32_t 
         const char *pass = (e->user != NULL) ? replayFindPassword(sh->opts, e->user, e->userLen) : NULL;
         TAOS *taos = taos_connect(host[0] ? host : NULL, user[0] ? user : "root", pass != NULL ? pass : "",
                                   db[0] ? db : NULL, port);
+        bool connectedWithDb = (taos != NULL && db[0] != 0);
         if (taos == NULL && db[0] != 0) {
           /*
            * A recording can open with a connection that names a database the target does
@@ -720,8 +794,15 @@ static int32_t replayRunEvent(SReplayShared *sh, const SReplayEvent *e, int32_t 
           if (terminalIdx >= 0) recId = sh->session->events[terminalIdx].connId;
         }
         if (recId == 0) { taos_close(taos); ++nSkip; break; }
-        if (replayLaneAddConn(sh, e->sessionIdx, recId, taos)) ++nExec;
-        else ++nSkip;
+        if (replayLaneAddConn(sh, e->sessionIdx, recId, taos)) {
+          ++nExec;
+          if (sh->opts != NULL && sh->opts->dedup != NULL) {
+            replayDedupSetDb(sh->opts->dedup, e->sessionIdx, recId, connectedWithDb ? db : NULL,
+                             connectedWithDb ? (int32_t)strlen(db) : 0);
+          }
+        } else {
+          ++nSkip;
+        }
         break;
       }
 
@@ -824,7 +905,7 @@ static int32_t replayRunEvent(SReplayShared *sh, const SReplayEvent *e, int32_t 
          * never created cannot be reproduced, so it is a skip rather than a no-op. */
         TAOS_RES *res = replayLaneAcquireResult(sh, e->sessionIdx, e->resultId);
         if (res == NULL) {
-          ++nSkip;
+          if (!replayResultDropped(sh, e, false)) ++nSkip;
           break;
         }
         taos_stop_query(res);
@@ -848,6 +929,9 @@ static int32_t replayRunEvent(SReplayShared *sh, const SReplayEvent *e, int32_t 
         db[e->dbLen] = 0;
         terrno = 0;
         int32_t code = taos_select_db(taos, db);
+        if (code == 0 && sh->opts != NULL && sh->opts->dedup != NULL) {
+          replayDedupSetDb(sh->opts->dedup, e->sessionIdx, e->connId, db, (int32_t)e->dbLen);
+        }
         taosMemoryFree(db);
         replayCompareOutcome(sh, selfIdx, e->apiType, code, &nErr, &nMis);
         int32_t terminalIdx = sh->terminalByBegin[selfIdx];
@@ -882,6 +966,58 @@ static int32_t replayRunEvent(SReplayShared *sh, const SReplayEvent *e, int32_t 
         if (sql == NULL) return replayFatalEvent(sh, REPLAY_EXIT_INTERNAL, nExec, nSkip, nErr, nMis);
         memcpy(sql, e->sql, e->sqlLen);
         sql[e->sqlLen] = 0;
+        if (replaySqlIsExcluded(sql, e->sqlLen)) {
+          replayReportExcludedSql(sh, e, sql);
+          ++nSkip;
+          taosMemoryFree(sql);
+          break;
+        }
+
+        int32_t sqlLen = (int32_t)e->sqlLen;
+
+        /*
+         * Report by exception: unchanged rows are removed before the shift, so the
+         * comparison sees recorded values. A statement left with no rows is not sent;
+         * its result ID is remembered so the recorded fetch/free on it is not counted
+         * as a skipped call.
+         */
+        bool rowsFiltered = false;
+        if (sh->opts != NULL && sh->opts->dedup != NULL) {
+          bool    allDropped = false;
+          int32_t filteredLen = 0;
+          char   *filtered =
+              replayDedupSql(sh->opts->dedup, e->sessionIdx, e->connId, sql, sqlLen, &filteredLen, &allDropped);
+          if (allDropped) {
+            uint64_t rid = e->resultId;
+            int32_t  terminalIdx = sh->terminalByBegin[selfIdx];
+            if (rid == 0 && terminalIdx >= 0) rid = sh->session->events[terminalIdx].resultId;
+            replayDedupNoteDroppedResult(sh->opts->dedup, e->sessionIdx, rid);
+            taosMemoryFree(sql);
+            break;
+          }
+          if (filtered != NULL) {
+            taosMemoryFree(sql);
+            sql = filtered;
+            sqlLen = filteredLen;
+            rowsFiltered = true;
+          }
+        }
+
+        /*
+         * Repetition shift (DS 6.23): a recorded write is re-issued at
+         * recorded_ts + shift so the next round lands on new primary keys instead of
+         * overwriting the previous one. Non-write statements return NULL here and keep
+         * the recorded text untouched.
+         */
+        if (sh->opts != NULL && sh->opts->timeShiftUs != 0) {
+          int32_t shiftedLen = 0;
+          char   *shifted = replayShiftSqlTimestamps(sql, sqlLen, sh->opts->timeShiftUs, &shiftedLen);
+          if (shifted != NULL) {
+            taosMemoryFree(sql);
+            sql = shifted;
+            sqlLen = shiftedLen;
+          }
+        }
 
         /*
          * A recorded reqid is reissued verbatim rather than letting the driver mint a
@@ -909,7 +1045,13 @@ static int32_t replayRunEvent(SReplayShared *sh, const SReplayEvent *e, int32_t 
           break;
         }
         int32_t   code = taos_errno(res);
-        replayCompareCount(sh, selfIdx, e->apiType, taos_affected_rows64(res), true, &nCountMis);
+        if (code == 0 && sh->opts != NULL && sh->opts->dedup != NULL) {
+          replayDedupNoteUse(sh->opts->dedup, e->sessionIdx, e->connId, sql, sqlLen);
+        }
+        /* A filtered statement writes fewer rows than recorded by construction. */
+        if (!rowsFiltered) {
+          replayCompareCount(sh, selfIdx, e->apiType, taos_affected_rows64(res), true, &nCountMis);
+        }
 
         /* Compare against the recorded outcome. Row values are not compared because
          * they were never recorded -- only codes and counts are (DS 6.23). */
@@ -999,7 +1141,7 @@ static int32_t replayRunEvent(SReplayShared *sh, const SReplayEvent *e, int32_t 
          * free_result. */
         TAOS_RES *res = replayLaneAcquireResult(sh, e->sessionIdx, e->resultId);
         if (res == NULL) {
-          ++nSkip;
+          if (!replayResultDropped(sh, e, false)) ++nSkip;
           break;
         }
         /* A folded pair stands for the whole fetch loop, including the call that
@@ -1030,7 +1172,7 @@ static int32_t replayRunEvent(SReplayShared *sh, const SReplayEvent *e, int32_t 
       case WLR_API_FETCH_RAW_BLOCK: {
         TAOS_RES *res = replayLaneAcquireResult(sh, e->sessionIdx, e->resultId);
         if (res == NULL) {
-          ++nSkip;
+          if (!replayResultDropped(sh, e, false)) ++nSkip;
           break;
         }
         int64_t calls = replayFetchCalls(sh, selfIdx);
@@ -1061,7 +1203,7 @@ static int32_t replayRunEvent(SReplayShared *sh, const SReplayEvent *e, int32_t 
       case WLR_API_FETCH_RAW_BLOCK_A: {
         TAOS_RES *res = replayLaneAcquireResult(sh, e->sessionIdx, e->resultId);
         if (res == NULL) {
-          ++nSkip;
+          if (!replayResultDropped(sh, e, false)) ++nSkip;
           break;
         }
         int32_t rows = 0;
@@ -1076,7 +1218,7 @@ static int32_t replayRunEvent(SReplayShared *sh, const SReplayEvent *e, int32_t 
       case WLR_API_FREE_RESULT: {
         if (replayLaneRetireResult(sh, e->sessionIdx, e->resultId)) {
           ++nExec;
-        } else {
+        } else if (!replayResultDropped(sh, e, true)) {
           /* Unknown or already retired result. */
           ++nSkip;
         }
@@ -1123,11 +1265,7 @@ static int32_t replayRunEvent(SReplayShared *sh, const SReplayEvent *e, int32_t 
           tbnameKey = tbnameKeyBuf;
         }
 
-        bool isRaw = (e->apiType == WLR_API_SML_INSERT_RAW ||
-                      e->apiType == WLR_API_SML_INSERT_RAW_WITH_REQID ||
-                      e->apiType == WLR_API_SML_INSERT_RAW_TTL ||
-                      e->apiType == WLR_API_SML_INSERT_RAW_TTL_WITH_REQID ||
-                      e->apiType == WLR_API_SML_INSERT_RAW_TTL_WITH_REQID_TBNAME_KEY);
+        bool isRaw = replaySmlEventIsRaw(e->apiType);
         int32_t replayCode = 0;
         bool resultRegistered = true;
 
@@ -1148,10 +1286,21 @@ static int32_t replayRunEvent(SReplayShared *sh, const SReplayEvent *e, int32_t 
             return replayFatalEvent(sh, REPLAY_EXIT_INTERNAL, nExec, nSkip, nErr, nMis);
           memcpy(raw, e->smlPayload, e->smlPayloadLen);
           raw[e->smlPayloadLen] = 0;
+          int32_t rawLen = (int32_t)e->smlPayloadLen;
+          if (sh->opts != NULL && sh->opts->timeShiftUs != 0) {
+            int32_t shiftedLen = 0;
+            char   *shifted =
+                replayShiftSmlTimestamps(raw, rawLen, e->smlPrecision, sh->opts->timeShiftUs, &shiftedLen);
+            if (shifted != NULL) {
+              taosMemoryFree(raw);
+              raw = shifted;
+              rawLen = shiftedLen;
+            }
+          }
           int32_t   totalRows = 0;
           terrno = 0;
           TAOS_RES *r = taos_schemaless_insert_raw_ttl_with_reqid_tbname_key(
-              taos, raw, (int32_t)e->smlPayloadLen, &totalRows, e->smlProtocol, e->smlPrecision,
+              taos, raw, rawLen, &totalRows, e->smlProtocol, e->smlPrecision,
               e->smlTtl, e->reqid, tbnameKey);
           replayCode = r == NULL ? terrno : taos_errno(r);
           if (r != NULL) {
@@ -1199,6 +1348,16 @@ static int32_t replayRunEvent(SReplayShared *sh, const SReplayEvent *e, int32_t 
             }
             if (lines[li].length > 0) memcpy(argv[li], lines[li].bytes, lines[li].length);
             argv[li][lines[li].length] = 0;
+            if (sh->opts != NULL && sh->opts->timeShiftUs != 0) {
+              int32_t shiftedLen = 0;
+              char   *shifted =
+                  replayShiftSmlLine(argv[li], lines[li].length, e->smlPrecision, sh->opts->timeShiftUs,
+                                     &shiftedLen);
+              if (shifted != NULL) {
+                taosMemoryFree(argv[li]);
+                argv[li] = shifted;
+              }
+            }
           }
           if (ok) {
             terrno = 0;
@@ -1283,8 +1442,15 @@ static int32_t replayRunEvent(SReplayShared *sh, const SReplayEvent *e, int32_t 
         if (sql == NULL) return replayFatalEvent(sh, REPLAY_EXIT_INTERNAL, nExec, nSkip, nErr, nMis);
         memcpy(sql, e->sql, e->sqlLen);
         sql[e->sqlLen] = 0;
+        bool filterExcluded = replaySqlIsExcluded(sql, e->sqlLen);
         replayLaneDropStmtResults(sh, e->sessionIdx, e->stmtId);
-        replayLaneSetStmtShape(sh, e->sessionIdx, e->stmtId, 0, false);
+        replayLaneResetStmtPrepare(sh, e->sessionIdx, e->stmtId, filterExcluded);
+        if (filterExcluded) {
+          replayReportExcludedSql(sh, e, sql);
+          taosMemoryFree(sql);
+          ++nSkip;
+          break;
+        }
         int32_t code = taos_stmt_prepare(stmt, sql, e->sqlLen);
         taosMemoryFree(sql);
         replayCompareOutcome(sh, selfIdx, e->apiType, code, &nErr, &nMis);
@@ -1294,8 +1460,10 @@ static int32_t replayRunEvent(SReplayShared *sh, const SReplayEvent *e, int32_t 
 
       case WLR_API_STMT_SET_TBNAME:
       case WLR_API_STMT_SET_SUB_TBNAME: {
-        TAOS_STMT *stmt = replayLaneFindStmt(sh, e->sessionIdx, e->stmtId);
-        if (stmt == NULL || e->tbname == NULL || e->tbnameLen == 0) {
+        bool       filterExcluded = false;
+        TAOS_STMT *stmt =
+            replayLaneFindStmtWithState(sh, e->sessionIdx, e->stmtId, NULL, &filterExcluded);
+        if (stmt == NULL || filterExcluded || e->tbname == NULL || e->tbnameLen == 0) {
           ++nSkip;
           break;
         }
@@ -1318,8 +1486,14 @@ static int32_t replayRunEvent(SReplayShared *sh, const SReplayEvent *e, int32_t 
 
       case WLR_API_STMT_SET_TAGS:
       case WLR_API_STMT_SET_TBNAME_TAGS: {
+        bool       filterExcluded = false;
+        TAOS_STMT *stmt =
+            replayLaneFindStmtWithState(sh, e->sessionIdx, e->stmtId, NULL, &filterExcluded);
+        if (stmt != NULL && filterExcluded) {
+          ++nSkip;
+          break;
+        }
         (void)fprintf(stderr, "replay: legacy STMT tag bind shape cannot be verified; skipping\n");
-        TAOS_STMT *stmt = replayLaneFindStmt(sh, e->sessionIdx, e->stmtId);
         if (stmt != NULL) {
           replayLaneDropStmt(sh, e->sessionIdx, e->stmtId);
           (void)taos_stmt_close(stmt);
@@ -1330,15 +1504,17 @@ static int32_t replayRunEvent(SReplayShared *sh, const SReplayEvent *e, int32_t 
 
       case WLR_API_STMT_BIND_PARAM:
       case WLR_API_STMT_BIND_PARAM_BATCH: {
-        TAOS_STMT      *stmt = replayLaneFindStmt(sh, e->sessionIdx, e->stmtId);
+        bool            filterExcluded = false;
+        TAOS_STMT      *stmt =
+            replayLaneFindStmtWithState(sh, e->sessionIdx, e->stmtId, NULL, &filterExcluded);
         TAOS_MULTI_BIND binds[REPLAY_MAX_BIND_COLUMNS];
         int32_t        *ownedLengths[REPLAY_MAX_BIND_COLUMNS];
         int32_t         n;
-        if (stmt == NULL) {
+        if (stmt == NULL || filterExcluded) {
           ++nSkip;
           break;
         }
-        n = replayBuildBinds(e->bindBytes, e->bindLen, binds, REPLAY_MAX_BIND_COLUMNS, true, ownedLengths);
+        n = replayBuildBinds(e->bindBytes, e->bindLen, sh->opts, binds, REPLAY_MAX_BIND_COLUMNS, true, ownedLengths);
         if (n == REPLAY_BIND_OOM) {
           return replayFatalEvent(sh, REPLAY_EXIT_INTERNAL, nExec, nSkip, nErr, nMis);
         }
@@ -1366,15 +1542,17 @@ static int32_t replayRunEvent(SReplayShared *sh, const SReplayEvent *e, int32_t 
       }
 
       case WLR_API_STMT_BIND_SINGLE_PARAM_BATCH: {
-        TAOS_STMT      *stmt = replayLaneFindStmt(sh, e->sessionIdx, e->stmtId);
+        bool            filterExcluded = false;
+        TAOS_STMT      *stmt =
+            replayLaneFindStmtWithState(sh, e->sessionIdx, e->stmtId, NULL, &filterExcluded);
         TAOS_MULTI_BIND binds[REPLAY_MAX_BIND_COLUMNS];
         int32_t        *ownedLengths[REPLAY_MAX_BIND_COLUMNS];
         int32_t         n;
-        if (stmt == NULL || !e->bindColIdxSet || e->bindColIdx < 0) {
+        if (stmt == NULL || filterExcluded || !e->bindColIdxSet || e->bindColIdx < 0) {
           ++nSkip;
           break;
         }
-        n = replayBuildBinds(e->bindBytes, e->bindLen, binds, REPLAY_MAX_BIND_COLUMNS, true, ownedLengths);
+        n = replayBuildBinds(e->bindBytes, e->bindLen, sh->opts, binds, REPLAY_MAX_BIND_COLUMNS, true, ownedLengths);
         if (n == REPLAY_BIND_OOM) {
           return replayFatalEvent(sh, REPLAY_EXIT_INTERNAL, nExec, nSkip, nErr, nMis);
         }
@@ -1404,8 +1582,10 @@ static int32_t replayRunEvent(SReplayShared *sh, const SReplayEvent *e, int32_t 
       }
 
       case WLR_API_STMT_ADD_BATCH: {
-        TAOS_STMT *stmt = replayLaneFindStmt(sh, e->sessionIdx, e->stmtId);
-        if (stmt == NULL) {
+        bool       filterExcluded = false;
+        TAOS_STMT *stmt =
+            replayLaneFindStmtWithState(sh, e->sessionIdx, e->stmtId, NULL, &filterExcluded);
+        if (stmt == NULL || filterExcluded) {
           ++nSkip;
           break;
         }
@@ -1416,8 +1596,10 @@ static int32_t replayRunEvent(SReplayShared *sh, const SReplayEvent *e, int32_t 
       }
 
       case WLR_API_STMT_EXECUTE: {
-        TAOS_STMT *stmt = replayLaneFindStmt(sh, e->sessionIdx, e->stmtId);
-        if (stmt == NULL) {
+        bool       filterExcluded = false;
+        TAOS_STMT *stmt =
+            replayLaneFindStmtWithState(sh, e->sessionIdx, e->stmtId, NULL, &filterExcluded);
+        if (stmt == NULL || filterExcluded) {
           ++nSkip;
           break;
         }
@@ -1447,18 +1629,21 @@ static int32_t replayRunEvent(SReplayShared *sh, const SReplayEvent *e, int32_t 
       case WLR_API_STMT_USE_RESULT:
       case WLR_API_STMT2_RESULT: {
         TAOS_RES *res = NULL;
-        uint64_t connId = 0;
+        uint64_t  connId = 0;
+        bool      filterExcluded = false;
         if (e->apiType == WLR_API_STMT_USE_RESULT) {
-          TAOS_STMT *stmt = replayLaneFindStmtWithConn(sh, e->sessionIdx, e->stmtId, &connId);
-          if (stmt == NULL) {
+          TAOS_STMT *stmt =
+              replayLaneFindStmtWithState(sh, e->sessionIdx, e->stmtId, &connId, &filterExcluded);
+          if (stmt == NULL || filterExcluded) {
             ++nSkip;
             break;
           }
           terrno = 0;
           res = taos_stmt_use_result(stmt);
         } else {
-          TAOS_STMT2 *stmt2 = replayLaneFindStmt2WithConn(sh, e->sessionIdx, e->stmtId, &connId);
-          if (stmt2 == NULL) {
+          TAOS_STMT2 *stmt2 =
+              replayLaneFindStmt2WithState(sh, e->sessionIdx, e->stmtId, &connId, &filterExcluded);
+          if (stmt2 == NULL || filterExcluded) {
             ++nSkip;
             break;
           }
@@ -1530,8 +1715,15 @@ static int32_t replayRunEvent(SReplayShared *sh, const SReplayEvent *e, int32_t 
         if (sql == NULL) return replayFatalEvent(sh, REPLAY_EXIT_INTERNAL, nExec, nSkip, nErr, nMis);
         memcpy(sql, e->sql, e->sqlLen);
         sql[e->sqlLen] = 0;
+        bool filterExcluded = replaySqlIsExcluded(sql, e->sqlLen);
         replayLaneDropStmtResults(sh, e->sessionIdx, e->stmtId);
-        replayLaneSetStmt2Shape(sh, e->sessionIdx, e->stmtId, 0, 0, false);
+        replayLaneResetStmt2Prepare(sh, e->sessionIdx, e->stmtId, filterExcluded);
+        if (filterExcluded) {
+          replayReportExcludedSql(sh, e, sql);
+          taosMemoryFree(sql);
+          ++nSkip;
+          break;
+        }
         int32_t code = taos_stmt2_prepare(stmt2, sql, e->sqlLen);
         taosMemoryFree(sql);
         if (code == TSDB_CODE_SUCCESS) {
@@ -1547,11 +1739,13 @@ static int32_t replayRunEvent(SReplayShared *sh, const SReplayEvent *e, int32_t 
 
       case WLR_API_STMT2_BIND_PARAM:
       case WLR_API_STMT2_BIND_PARAM_A: {
-        TAOS_STMT2     *stmt2 = replayLaneFindStmt2(sh, e->sessionIdx, e->stmtId);
+        bool            filterExcluded = false;
+        TAOS_STMT2     *stmt2 =
+            replayLaneFindStmt2WithState(sh, e->sessionIdx, e->stmtId, NULL, &filterExcluded);
         TAOS_MULTI_BIND flat[REPLAY_MAX_BIND_COLUMNS];
         int32_t        *ownedLengths[REPLAY_MAX_BIND_COLUMNS];
         int32_t         n;
-        if (stmt2 == NULL) {
+        if (stmt2 == NULL || filterExcluded) {
           ++nSkip;
           break;
         }
@@ -1559,7 +1753,7 @@ static int32_t replayRunEvent(SReplayShared *sh, const SReplayEvent *e, int32_t 
           (void)fprintf(stderr,
                         "replay: asynchronous STMT2 row bind is replayed synchronously; callback timing is not reproduced\n");
         }
-        n = replayBuildBinds(e->bindBytes, e->bindLen, flat, REPLAY_MAX_BIND_COLUMNS, false, ownedLengths);
+        n = replayBuildBinds(e->bindBytes, e->bindLen, sh->opts, flat, REPLAY_MAX_BIND_COLUMNS, false, ownedLengths);
         if (n == REPLAY_BIND_OOM) {
           return replayFatalEvent(sh, REPLAY_EXIT_INTERNAL, nExec, nSkip, nErr, nMis);
         }
@@ -1744,11 +1938,13 @@ static int32_t replayRunEvent(SReplayShared *sh, const SReplayEvent *e, int32_t 
 
       case WLR_API_STMT2_BIND_PARAM_COLUMN:
       case WLR_API_STMT2_BIND_PARAM_COLUMN_A: {
-        TAOS_STMT2     *stmt2 = replayLaneFindStmt2(sh, e->sessionIdx, e->stmtId);
+        bool            filterExcluded = false;
+        TAOS_STMT2     *stmt2 =
+            replayLaneFindStmt2WithState(sh, e->sessionIdx, e->stmtId, NULL, &filterExcluded);
         TAOS_MULTI_BIND flat[REPLAY_MAX_BIND_COLUMNS];
         int32_t        *ownedLengths[REPLAY_MAX_BIND_COLUMNS];
         int32_t         n;
-        if (stmt2 == NULL) {
+        if (stmt2 == NULL || filterExcluded) {
           ++nSkip;
           break;
         }
@@ -1756,7 +1952,7 @@ static int32_t replayRunEvent(SReplayShared *sh, const SReplayEvent *e, int32_t 
           (void)fprintf(stderr,
                         "replay: asynchronous STMT2 column bind is replayed synchronously; callback timing is not reproduced\n");
         }
-        n = replayBuildBinds(e->bindBytes, e->bindLen, flat, REPLAY_MAX_BIND_COLUMNS, false, ownedLengths);
+        n = replayBuildBinds(e->bindBytes, e->bindLen, sh->opts, flat, REPLAY_MAX_BIND_COLUMNS, false, ownedLengths);
         if (n == REPLAY_BIND_OOM) {
           return replayFatalEvent(sh, REPLAY_EXIT_INTERNAL, nExec, nSkip, nErr, nMis);
         }
@@ -1800,10 +1996,11 @@ static int32_t replayRunEvent(SReplayShared *sh, const SReplayEvent *e, int32_t 
       }
 
       case WLR_API_STMT2_EXEC: {
-        uint64_t connId = 0;
+        uint64_t   connId = 0;
+        bool       filterExcluded = false;
         TAOS_STMT2 *stmt2 =
-            replayLaneFindStmt2WithConn(sh, e->sessionIdx, e->stmtId, &connId);
-        if (stmt2 == NULL) {
+            replayLaneFindStmt2WithState(sh, e->sessionIdx, e->stmtId, &connId, &filterExcluded);
+        if (stmt2 == NULL || filterExcluded) {
           ++nSkip;
           break;
         }
@@ -2048,6 +2245,80 @@ static void *replayUnfinishedWatchdog(void *param) {
   return NULL;
 }
 
+/* Progress output. A replay of a large recording runs for tens of minutes, so
+ * silence is indistinguishable from a hang: report every 100k executed calls,
+ * and say something when the counters stop moving. */
+#define REPLAY_PROGRESS_STEP 100000
+#define REPLAY_PROGRESS_TICK_MS 1000
+#define REPLAY_PROGRESS_STALL_MS 30000
+
+typedef struct {
+  SReplayShared *shared;
+  int32_t        totalCalls;
+  int64_t        startMonoMs;
+} SReplayProgress;
+
+static void replayProgressSay(const char *fmt, ...) {
+  va_list ap;
+  va_start(ap, fmt);
+  (void)vprintf(fmt, ap);
+  va_end(ap);
+  (void)fflush(stdout);
+}
+
+static void *replayProgressMain(void *param) {
+  SReplayProgress *progress = (SReplayProgress *)param;
+  SReplayShared   *sh = progress->shared;
+  int32_t          nextMark = REPLAY_PROGRESS_STEP;
+  int32_t          lastExecuted = -1;
+  int64_t          lastMoveMs = taosGetMonoTimestampMs();
+
+  for (;;) {
+    (void)taosThreadMutexLock(&sh->depLock);
+    bool done = sh->replayDone;
+    (void)taosThreadMutexUnlock(&sh->depLock);
+    if (done) break;
+
+    taosMsleep(REPLAY_PROGRESS_TICK_MS);
+
+    int32_t executed;
+    int32_t skipped;
+    int32_t errors;
+    (void)taosThreadMutexLock(&sh->statLock);
+    executed = sh->executed;
+    skipped = sh->skipped;
+    errors = sh->errors;
+    (void)taosThreadMutexUnlock(&sh->statLock);
+
+    int64_t nowMs = taosGetMonoTimestampMs();
+    if (executed != lastExecuted) {
+      lastExecuted = executed;
+      lastMoveMs = nowMs;
+    }
+
+    if (executed >= nextMark) {
+      int64_t elapsedMs = nowMs - progress->startMonoMs;
+      double  percent =
+          (progress->totalCalls > 0) ? 100.0 * (double)executed / (double)progress->totalCalls : 0.0;
+      replayProgressSay("replay: progress %d/%d calls (%.1f%%), %d skipped, %d api errors, "
+                        "elapsed %" PRId64 "m%02" PRId64 "s\n",
+                        executed, progress->totalCalls, percent, skipped, errors,
+                        elapsedMs / 60000, (elapsedMs % 60000) / 1000);
+      while (nextMark <= executed) nextMark += REPLAY_PROGRESS_STEP;
+      continue;
+    }
+    if (nowMs - lastMoveMs >= REPLAY_PROGRESS_STALL_MS) {
+      /* Not a failure: a lane can block on a recorded dependency or an
+       * unfinished call. Saying so is what keeps the operator from killing a
+       * healthy run. */
+      replayProgressSay("replay: still running: %d/%d calls executed, no progress for %d s\n",
+                        executed, progress->totalCalls, (int32_t)((nowMs - lastMoveMs) / 1000));
+      lastMoveMs = nowMs;
+    }
+  }
+  return NULL;
+}
+
 int32_t replayExecute(const SReplayOpts *opts, SReplaySession *session) {
   SReplayShared *sh = NULL;
   SReplayLane   *lanes = NULL;
@@ -2056,7 +2327,13 @@ int32_t replayExecute(const SReplayOpts *opts, SReplaySession *session) {
   int32_t        exitCode = REPLAY_EXIT_OK;
   TdThread       timeoutThread;
   bool           timeoutStarted = false;
+  TdThread       progressThread;
+  bool           progressStarted = false;
+  SReplayProgress progress;
+  int32_t        totalCalls = 0;
+  SReplayDedupStats dedupBefore;
 
+  replayDedupGetStats(opts->dedup, &dedupBefore);
   for (int32_t index = 0; index < session->eventCount; ++index) {
     const SReplayEvent *event = &session->events[index];
     if (event->phase != WLR_PHASE_BEGIN) continue;
@@ -2157,8 +2434,9 @@ int32_t replayExecute(const SReplayOpts *opts, SReplaySession *session) {
     }
     if (e->user == NULL || e->userLen == 0) continue;
     if (replayFindPassword(opts, e->user, e->userLen) == NULL) {
-      (void)fprintf(stderr, "no --user-password given for recorded user '%.*s'\n", (int32_t)e->userLen,
-                    e->user);
+      (void)fprintf(stderr,
+                    "no credential given for recorded user '%.*s' (use -u/--user and -p/--password)\n",
+                    (int32_t)e->userLen, e->user);
       exitCode = REPLAY_EXIT_CONN;
       goto _done;
     }
@@ -2223,6 +2501,7 @@ int32_t replayExecute(const SReplayOpts *opts, SReplaySession *session) {
     /* Appended in ascending event order, which is what keeps a lane's calls causally
      * ordered (a fetch after its query). */
     lanes[li].eventIdx[lanes[li].eventCount++] = i;
+    ++totalCalls;
   }
 
   /* Async calls are awaited by their replay lane. That is safe only when the original
@@ -2230,11 +2509,12 @@ int32_t replayExecute(const SReplayOpts *opts, SReplaySession *session) {
    * recorded kill/stop behind the operation it was meant to cancel. Reject that
    * dependency shape before any target connection is opened or mutated.
    *
-   * --allow-async-overlap accepts the shape instead, replaying the calls in recorded
-   * begin order. The overlap itself is still not reproduced (the async APIs are
-   * reissued synchronously), so the flag trades exact concurrency for the ability to
-   * replay read-mostly workloads -- IDMP's taosAdapter, for one, issues another call
-   * on the same thread long before its asynchronous STMT2 exec completes. */
+   * Replaying such calls in recorded begin order is the default: the overlap itself
+   * is not reproduced (the async APIs are reissued synchronously), which lets
+   * read-mostly workloads replay -- IDMP's taosAdapter, for one, issues another call
+   * on the same thread long before its asynchronous STMT2 exec completes.
+   * --allow-sync-overlap clears the default and restores the strict behaviour that
+   * refuses the session instead. */
   int32_t overlapCount = 0;
   for (i = 0; i < laneCount; ++i) {
     int32_t eventPos;
@@ -2251,8 +2531,8 @@ int32_t replayExecute(const SReplayOpts *opts, SReplaySession *session) {
         (void)fprintf(stderr,
                       "replay: asynchronous call api=%u callId=%" PRIu64
                       " overlaps a later call on recorded thread %" PRIu64
-                      "; this dependency shape is not yet replayable safely\n"
-                      "        rerun with --allow-async-overlap to replay these calls in"
+                      "; this dependency shape is not replayable in --allow-sync-overlap mode\n"
+                      "        rerun without --allow-sync-overlap to replay these calls in"
                       " recorded order (the overlap itself is not reproduced)\n",
                       event->apiType, event->callId, lanes[i].originTid);
         exitCode = REPLAY_EXIT_INPUT;
@@ -2262,7 +2542,7 @@ int32_t replayExecute(const SReplayOpts *opts, SReplaySession *session) {
   }
   if (overlapCount > 0) {
     (void)fprintf(stderr,
-                  "replay: --allow-async-overlap: %d asynchronous call(s) completed after a"
+                  "replay: async overlap: %d asynchronous call(s) completed after a"
                   " later call on the same thread; replaying them in recorded begin order"
                   " (overlap not reproduced)\n",
                   overlapCount);
@@ -2290,6 +2570,26 @@ int32_t replayExecute(const SReplayOpts *opts, SReplaySession *session) {
   }
   timeoutStarted = true;
 
+  (void)printf("replay: replaying %d call(s) on %d worker lane(s), %d event(s); "
+               "progress every %d calls\n",
+               totalCalls, laneCount, session->eventCount, REPLAY_PROGRESS_STEP);
+  (void)fflush(stdout);
+  if (opts->verbose) {
+    /* Quiet by default: a recording can carry thousands of threads, and the
+     * per-lane detail is only worth printing when diagnosing pacing. */
+    for (i = 0; i < laneCount; ++i) {
+      (void)printf("replay: lane %d: thread %" PRIu64 " session %d, %d event(s)\n", i + 1,
+                   lanes[i].originTid, lanes[i].sessionIdx, lanes[i].eventCount);
+    }
+    (void)fflush(stdout);
+  }
+  progress.shared = sh;
+  progress.totalCalls = totalCalls;
+  progress.startMonoMs = taosGetMonoTimestampMs();
+  if (taosThreadCreate(&progressThread, NULL, replayProgressMain, &progress) == 0) {
+    progressStarted = true;
+  }
+
   for (i = 0; i < laneCount; ++i) {
     lanes[i].watchdogSlot = i;
     if (taosThreadCreate(&lanes[i].thread, NULL, replayLaneMain, &lanes[i]) == 0) {
@@ -2314,11 +2614,17 @@ int32_t replayExecute(const SReplayOpts *opts, SReplaySession *session) {
   }
 
 _done:
-  if (timeoutStarted) {
+  if (timeoutStarted || progressStarted) {
     (void)taosThreadMutexLock(&sh->depLock);
     sh->replayDone = true;
     (void)taosThreadCondBroadcast(&sh->depCond);
     (void)taosThreadMutexUnlock(&sh->depLock);
+  }
+  if (progressStarted) {
+    (void)taosThreadJoin(progressThread, NULL);
+    progressStarted = false;
+  }
+  if (timeoutStarted) {
     (void)taosThreadJoin(timeoutThread, NULL);
     timeoutStarted = false;
   }
@@ -2348,12 +2654,29 @@ _done:
   (void)printf("worker lanes         : %d  (one per recorded thread)\n", laneCount);
   (void)printf("connections replayed : %d\n", sh->connCount);
   (void)printf("events in input      : %d\n", session->eventCount);
+  if (session->truncatedByCap) {
+    (void)printf("                       : truncated at the event cap; later events were not replayed\n");
+  }
   (void)printf("calls executed       : %d\n", sh->executed);
   (void)printf("calls skipped        : %d\n", sh->skipped);
   (void)printf("api errors           : %d\n", sh->errors);
   (void)printf("code mismatches      : %d\n", sh->codeMismatches);
   (void)printf("count mismatches     : %d\n", sh->countMismatches);
   (void)printf("max schedule lateness: %.3f ms\n", (double)sh->maxLatenessNs / 1e6);
+  SReplayDedupStats dedup;
+  memset(&dedup, 0, sizeof(dedup));
+  if (opts->dedup != NULL) {
+    replayDedupGetStats(opts->dedup, &dedup);
+    dedup.rowsKept -= dedupBefore.rowsKept;
+    dedup.rowsDropped -= dedupBefore.rowsDropped;
+    dedup.stmtsRewritten -= dedupBefore.stmtsRewritten;
+    dedup.stmtsDropped -= dedupBefore.stmtsDropped;
+    (void)printf("unchanged rows       : %" PRId64 " dropped, %" PRId64 " written (tolerance %g, %" PRId64
+                 " tables)\n",
+                 dedup.rowsDropped, dedup.rowsKept, opts->dropTolerance, dedup.tables);
+    (void)printf("filtered inserts     : %" PRId64 " not sent, %" PRId64 " rewritten\n", dedup.stmtsDropped,
+                 dedup.stmtsRewritten);
+  }
   if (session->unfinishedCountKnown) {
     (void)printf("unfinished in input  : %d\n", session->unfinishedCalls);
   } else {
@@ -2373,17 +2696,15 @@ _done:
     TdFilePtr rf = NULL;
     int32_t pathN = snprintf(path, sizeof(path), "%s%sreplay-report.json", opts->reportDir, TD_DIRSEP);
     if (pathN < 0 || (size_t)pathN >= sizeof(path)) {
-      (void)fprintf(stderr, "--report-dir is too long (maximum report path is %zu bytes)\n",
+      (void)fprintf(stderr, "WARNING: --report-dir is too long; report not written (maximum path is %zu bytes)\n",
                     sizeof(path) - 1);
-      exitCode = REPLAY_EXIT_PARTIAL;
     } else {
       rf = taosOpenFile(path, TD_FILE_CREATE | TD_FILE_WRITE | TD_FILE_TRUNC | TD_FILE_PRIVATE);
     }
     if (rf == NULL) {
       if (pathN >= 0 && (size_t)pathN < sizeof(path)) {
-        (void)fprintf(stderr, "cannot write report to %s\n", path);
+        (void)fprintf(stderr, "WARNING: cannot write report to %s\n", path);
       }
-      exitCode = REPLAY_EXIT_PARTIAL;
     } else {
       char    buf[2048];
       char    unfinishedCalls[32] = "null";
@@ -2399,6 +2720,10 @@ _done:
                            "  \"recorderFailedOpen\": %s,\n"
                            "  \"workerLanes\": %d,\n"
                            "  \"eventsInInput\": %d,\n"
+                           "  \"truncatedAtCap\": %s,\n"
+                           "  \"inputEventCap\": %d,\n"
+                           "  \"skippedDbCalls\": %d,\n"
+                           "  \"skippedDbEvents\": %d,\n"
                            "  \"connectionsReplayed\": %d,\n"
                            "  \"callsExecuted\": %d,\n"
                            "  \"callsSkipped\": %d,\n"
@@ -2408,16 +2733,26 @@ _done:
                            "  \"maxScheduleLatenessMs\": %.3f,\n"
                            "  \"unfinishedCallsInInput\": %s,\n"
                            "  \"unfinishedCallCountKnown\": %s,\n"
-                           "  \"concurrencyReproduced\": %s\n"
+                           "  \"concurrencyReproduced\": %s,\n"
+                           "  \"dropUnchanged\": %s,\n"
+                           "  \"dropTolerance\": %g,\n"
+                           "  \"unchangedRowsDropped\": %" PRId64 ",\n"
+                           "  \"rowsWrittenAfterFilter\": %" PRId64 ",\n"
+                           "  \"insertsNotSent\": %" PRId64 ",\n"
+                           "  \"insertsRewritten\": %" PRId64 "\n"
                            "}\n",
                            session->bufferCount, session->sawSessionStop ? "true" : "false",
                            session->structurallyComplete ? "true" : "false",
                            session->sawFatal ? "true" : "false", laneCount, session->eventCount,
-                           sh->connCount, sh->executed, sh->skipped, sh->errors, sh->codeMismatches,
+                           session->truncatedByCap ? "true" : "false", replayEventLimit(session),
+                           session->skippedDbCalls, session->skippedDbEvents, sh->connCount,
+                           sh->executed, sh->skipped, sh->errors, sh->codeMismatches,
                            sh->countMismatches,
                            (double)sh->maxLatenessNs / 1e6, unfinishedCalls,
                            session->unfinishedCountKnown ? "true" : "false",
-                           laneCount > 1 ? "true" : "false");
+                           laneCount > 1 ? "true" : "false", opts->dedup != NULL ? "true" : "false",
+                           opts->dropTolerance, dedup.rowsDropped, dedup.rowsKept, dedup.stmtsDropped,
+                           dedup.stmtsRewritten);
       if (n < 0) {
         (void)fprintf(stderr, "failed to format replay report JSON\n");
       } else if (n > 0 && (size_t)n < sizeof(buf)) {
@@ -2431,8 +2766,7 @@ _done:
       if (reportWritten) {
         (void)printf("report written        : %s\n", path);
       } else {
-        (void)fprintf(stderr, "replay report was not written to %s\n", path);
-        if (exitCode == REPLAY_EXIT_OK) exitCode = REPLAY_EXIT_PARTIAL;
+        (void)fprintf(stderr, "WARNING: replay report was not written to %s\n", path);
       }
     }
   }

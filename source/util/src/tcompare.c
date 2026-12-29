@@ -1548,13 +1548,26 @@ static int32_t regexEvictPool(void) {
   return code;
 }
 
-static int32_t regexPoolAcquire(const char *pattern, const char *charset, SRegexPool ***reference) {
+static int regexCflags(int32_t opts) {
+  // DOTALL has no POSIX equivalent: '.' already matches a newline unless REG_NEWLINE is set.
+  return REG_EXTENDED | ((opts & TD_REGEX_ICASE) ? REG_ICASE : 0) | ((opts & TD_REGEX_MULTILINE) ? REG_NEWLINE : 0);
+}
+
+static int32_t regexPoolAcquire(const char *pattern, const char *charset, int32_t opts, SRegexPool ***reference) {
+  // Key: charset NUL pattern when opts == 0 (unchanged); charset NUL optsChar NUL pattern otherwise.
+  // A pattern never contains NUL, so the two forms cannot collide.
   size_t charsetLen = strlen(charset) + 1;
   size_t patternLen = strlen(pattern);
-  char *key = taosMemoryMalloc(charsetLen + patternLen);
+  size_t optsLen = opts != 0 ? 2 : 0;
+  char *key = taosMemoryMalloc(charsetLen + optsLen + patternLen);
   if (key == NULL) return terrno;
   memcpy(key, charset, charsetLen);
-  memcpy(key + charsetLen, pattern, patternLen);
+  if (opts != 0) {
+    key[charsetLen] = (char)('0' + (opts & 0x0F));
+    key[charsetLen + 1] = '\0';
+  }
+  memcpy(key + charsetLen + optsLen, pattern, patternLen);
+  size_t keyLen = charsetLen + optsLen + patternLen;
   int32_t code = TSDB_CODE_SUCCESS;
   (void)taosThreadMutexLock(&sRegexCache.poolLock);
   if (sRegexCache.poolHash == NULL) {
@@ -1562,7 +1575,7 @@ static int32_t regexPoolAcquire(const char *pattern, const char *charset, SRegex
     if (sRegexCache.poolHash == NULL) { code = terrno; goto _done; }
     taosHashSetFreeFp(sRegexCache.poolHash, regexPoolFree);
   }
-  *reference = taosHashAcquire(sRegexCache.poolHash, key, charsetLen + patternLen);
+  *reference = taosHashAcquire(sRegexCache.poolHash, key, keyLen);
   if (*reference == NULL) {
     SRegexPool *pool = taosMemoryCalloc(1, sizeof(*pool));
     if (pool == NULL) { code = terrno; goto _done; }
@@ -1595,7 +1608,7 @@ static int32_t regexPoolAcquire(const char *pattern, const char *charset, SRegex
         uError("failed to select regex compilation locale for charset:%s, code:%d", charset, code);
       } else {
         for (int32_t i = 0; i < pool->count; ++i) {
-          if (regcomp(&pool->slots[i], pattern, REG_EXTENDED) != 0) {
+          if (regcomp(&pool->slots[i], pattern, regexCflags(opts)) != 0) {
             code = TSDB_CODE_PAR_REGULAR_EXPRESSION_ERROR;
             break;
           }
@@ -1609,14 +1622,14 @@ static int32_t regexPoolAcquire(const char *pattern, const char *charset, SRegex
       pool->lastUsed = taosGetTimestampSec();
       code = regexEvictPool();
       if (code == 0) {
-        code = taosHashPut(sRegexCache.poolHash, key, charsetLen + patternLen, &pool, sizeof(pool));
+        code = taosHashPut(sRegexCache.poolHash, key, keyLen, &pool, sizeof(pool));
         if (code == 0) ++sRegexCache.poolCount;
       }
     }
     if (code != TSDB_CODE_SUCCESS) {
       regexPoolFree(&pool);
     } else {
-      *reference = taosHashAcquire(sRegexCache.poolHash, key, charsetLen + patternLen);
+      *reference = taosHashAcquire(sRegexCache.poolHash, key, keyLen);
       if (*reference == NULL) code = TSDB_CODE_APP_ERROR;
     }
   }
@@ -1802,6 +1815,32 @@ int32_t checkRegexPattern(const char *pPattern, void *charsetCxt) {
   return checkRegexPatternEx(pPattern, NULL, 0, charsetCxt);
 }
 
+int32_t checkRegexPatternOptsEx(const char *pPattern, int32_t opts, char *errBuf, int32_t errLen,
+                                void *charsetCxt) {
+  if (errBuf != NULL && errLen > 0) errBuf[0] = 0;
+  if (pPattern == NULL) return TSDB_CODE_PAR_REGULAR_EXPRESSION_ERROR;
+#ifndef WINDOWS
+  // The translator may run where the executor locale is not installed: validate ASCII
+  // syntax locally, defer patterns carrying multi-byte bytes to the first server-side compile.
+  for (const unsigned char *p = (const unsigned char *)pPattern; *p; ++p) {
+    if (*p >= 0x80) return TSDB_CODE_SUCCESS;
+  }
+  charsetCxt = taosConvInit("ANSI_X3.4-1968");
+  if (charsetCxt == NULL) return TSDB_CODE_CHARSET_CONVERT_ERROR;
+#endif
+  int32_t code = taosCheckRegexOptsCharset(pPattern, opts, charsetCxt);
+  if (code != 0 && errBuf != NULL && errLen > 0) {
+    (void)snprintf(errBuf, errLen, "%s", tstrerror(code));
+  }
+  return code;
+}
+
+int32_t taosCheckRegexOptsCharset(const char *pattern, int32_t opts, void *charsetCxt) {
+  // Compile through the same pool and options that execution will use.
+  int32_t code = taosExecRegexMatchOptsCharset("", pattern, opts, charsetCxt);
+  return code == 1 ? TSDB_CODE_SUCCESS : code;
+}
+
 int32_t getRegComp(const char *pPattern, HashRegexPtr **regexRet) {
   HashRegexPtr *ppUsingRegex = (HashRegexPtr *)taosHashAcquire(sRegexCache.regexHash, pPattern, strlen(pPattern));
   if (ppUsingRegex != NULL) {
@@ -1942,6 +1981,7 @@ int32_t threadGetRegComp(regex_t **regex, const char *pPattern) {
  */
 typedef struct SWinRegexSlot {
   char       *pattern;
+  int32_t     opts;
   pcre2_code *utfCode; /* compiled with PCRE2_UTF, used for text payloads */
 } SWinRegexSlot;
 
@@ -1956,13 +1996,20 @@ static void winRegexSlotReset(void) {
   gWinRegexSlot.utfCode = NULL;
 }
 
-static pcre2_code *winRegexCompile(const char *pPattern) {
-  if (gWinRegexSlot.pattern == NULL || strcmp(gWinRegexSlot.pattern, pPattern) != 0) {
+static uint32_t winRegexOptions(int32_t opts) {
+  // PCRE2 keeps '.' and '^'/'$' independent, so 'm' and 'n' both take effect here.
+  return PCRE2_UTF | ((opts & TD_REGEX_ICASE) ? PCRE2_CASELESS : 0) |
+         ((opts & TD_REGEX_MULTILINE) ? PCRE2_MULTILINE : 0) | ((opts & TD_REGEX_DOTALL) ? PCRE2_DOTALL : 0);
+}
+
+static pcre2_code *winRegexCompile(const char *pPattern, int32_t opts) {
+  if (gWinRegexSlot.pattern == NULL || strcmp(gWinRegexSlot.pattern, pPattern) != 0 || gWinRegexSlot.opts != opts) {
     winRegexSlotReset();
     gWinRegexSlot.pattern = taosStrdup(pPattern);
     if (gWinRegexSlot.pattern == NULL) {
       return NULL;
     }
+    gWinRegexSlot.opts = opts;
   }
 
   pcre2_code **slot = &gWinRegexSlot.utfCode;
@@ -1972,8 +2019,8 @@ static pcre2_code *winRegexCompile(const char *pPattern) {
 
   int32_t    errorCode = 0;
   PCRE2_SIZE errorOffset = 0;
-  *slot = pcre2_compile((PCRE2_SPTR)pPattern, PCRE2_ZERO_TERMINATED, PCRE2_UTF, &errorCode, &errorOffset,
-                        NULL);
+  *slot = pcre2_compile((PCRE2_SPTR)pPattern, PCRE2_ZERO_TERMINATED, winRegexOptions(opts), &errorCode,
+                        &errorOffset, NULL);
   if (*slot == NULL) {
     PCRE2_UCHAR msg[256] = {0};
     (void)pcre2_get_error_message(errorCode, msg, sizeof(msg));
@@ -1986,7 +2033,7 @@ static pcre2_code *winRegexCompile(const char *pPattern) {
 
 #ifdef WINDOWS
 static int32_t winRegexCharsetImpl(const char *string, const char *pattern, size_t count,
-                               regmatch_t *matches, int32_t flags, void *charsetCxt) {
+                               regmatch_t *matches, int32_t flags, int32_t opts, void *charsetCxt) {
 #ifndef USE_PCRE2
   return TSDB_CODE_OPS_NOT_SUPPORT;
 #else
@@ -2000,7 +2047,7 @@ static int32_t winRegexCharsetImpl(const char *string, const char *pattern, size
   if (result != 0) goto _exit;
   result = taosMbsToMbs(pattern, strlen(pattern), charsetCxt, utf8, &expression, NULL);
   if (result != 0) goto _exit;
-  pcre2_code *compiled = winRegexCompile(expression);
+  pcre2_code *compiled = winRegexCompile(expression, opts);
   if (compiled == NULL) { result = TSDB_CODE_PAR_REGULAR_EXPRESSION_ERROR; goto _exit; }
   data = pcre2_match_data_create_from_pattern(compiled, NULL);
   if (data == NULL) { result = TSDB_CODE_OUT_OF_MEMORY; goto _exit; }
@@ -2036,8 +2083,8 @@ _exit:
 }
 #endif
 
-int32_t taosExecRegexCapturesCharset(const char *string, const char *pattern, size_t count,
-                                    regmatch_t *matches, int32_t flags, void *charsetCxt) {
+int32_t taosExecRegexCapturesOptsCharset(const char *string, const char *pattern, size_t count,
+                                         regmatch_t *matches, int32_t flags, int32_t opts, void *charsetCxt) {
 #ifdef WINDOWS
   // Cached objects outlive the query whose memory pool happens to be active.
   bool poolEnabled = false;
@@ -2045,7 +2092,7 @@ int32_t taosExecRegexCapturesCharset(const char *string, const char *pattern, si
   (void)poolEnabled;
   (void)randomErrors;
   taosSaveDisableMemPoolUsage(poolEnabled, randomErrors);
-  int32_t code = winRegexCharsetImpl(string, pattern, count, matches, flags, charsetCxt);
+  int32_t code = winRegexCharsetImpl(string, pattern, count, matches, flags, opts, charsetCxt);
   taosRestoreEnableMemPoolUsage(poolEnabled, randomErrors);
   return code;
 #else
@@ -2081,7 +2128,7 @@ int32_t taosExecRegexCapturesCharset(const char *string, const char *pattern, si
   (void)randomErrors;
   taosSaveDisableMemPoolUsage(poolEnabled, randomErrors);
   SRegexPool **reference = NULL;
-  code = regexPoolAcquire(pattern, regexCanonicalCharset(taosConvCharset(charsetCxt)), &reference);
+  code = regexPoolAcquire(pattern, regexCanonicalCharset(taosConvCharset(charsetCxt)), opts, &reference);
   if (code == TSDB_CODE_SUCCESS) {
     SRegexPool *pool = *reference;
     int32_t slot = -1;
@@ -2128,6 +2175,11 @@ int32_t taosExecRegexCapturesCharset(const char *string, const char *pattern, si
 #endif
 }
 
+int32_t taosExecRegexCapturesCharset(const char *string, const char *pattern, size_t count,
+                                    regmatch_t *matches, int32_t flags, void *charsetCxt) {
+  return taosExecRegexCapturesOptsCharset(string, pattern, count, matches, flags, 0, charsetCxt);
+}
+
 int32_t taosExecRegexGroupsCharset(const char *string, const char *pattern, int32_t group,
                                   int32_t *start, int32_t *len, void *charsetCxt) {
   if (string == NULL || pattern == NULL) return TSDB_CODE_INVALID_PARA;
@@ -2156,6 +2208,88 @@ int32_t taosExecRegexGroupsCharset(const char *string, const char *pattern, int3
 
 int32_t taosExecRegexMatchCharset(const char *string, const char *pattern, void *charsetCxt) {
   return taosExecRegexGroupsCharset(string, pattern, -1, NULL, NULL, charsetCxt);
+}
+
+int32_t taosExecRegexMatchOptsCharset(const char *string, const char *pattern, int32_t opts, void *charsetCxt) {
+  if (string == NULL || pattern == NULL) return TSDB_CODE_INVALID_PARA;
+  // MATCH keeps its historical empty-pattern behavior (no match); REGEXP_LIKE and RLIKE rely on it.
+  if (*pattern == 0) return 1;
+  return taosExecRegexCapturesOptsCharset(string, pattern, 0, NULL, 0, opts, charsetCxt);
+}
+
+int32_t taosExecRegexGroupCount(const char *pattern, int32_t opts, void *charsetCxt, int32_t *groups) {
+  if (pattern == NULL || groups == NULL) return TSDB_CODE_INVALID_PARA;
+  *groups = 0;
+  // An empty pattern is handled before any compile: it has no capture groups.
+  if (*pattern == 0) return TSDB_CODE_SUCCESS;
+#ifdef WINDOWS
+#ifndef USE_PCRE2
+  // Win32 regex support is compiled in only through PCRE2; see winRegexCharsetImpl.
+  return TSDB_CODE_OPS_NOT_SUPPORT;
+#else
+  // Cached objects outlive the query whose memory pool happens to be active.
+  bool poolEnabled = false;
+  bool randomErrors = false;
+  (void)poolEnabled;
+  (void)randomErrors;
+  taosSaveDisableMemPoolUsage(poolEnabled, randomErrors);
+  int32_t code = TSDB_CODE_SUCCESS;
+  void   *utf8 = taosConvInit("UTF-8");
+  char   *expression = NULL;
+  if (utf8 == NULL) {
+    code = TSDB_CODE_CHARSET_CONVERT_ERROR;
+  } else if (taosMbsToMbs(pattern, strlen(pattern), charsetCxt, utf8, &expression, NULL) != 0) {
+    code = TSDB_CODE_CHARSET_CONVERT_ERROR;
+  } else {
+    pcre2_code *compiled = winRegexCompile(expression, opts);
+    if (compiled == NULL) {
+      code = TSDB_CODE_PAR_REGULAR_EXPRESSION_ERROR;
+    } else {
+      uint32_t count = 0;
+      if (pcre2_pattern_info(compiled, PCRE2_INFO_CAPTURECOUNT, &count) != 0) {
+        code = TSDB_CODE_PAR_REGULAR_EXPRESSION_ERROR;
+      } else {
+        *groups = (int32_t)count;
+      }
+    }
+  }
+  taosMemoryFree(expression);
+  taosRestoreEnableMemPoolUsage(poolEnabled, randomErrors);
+  return code;
+#endif
+#else
+  // Same compilation (locale pool and options) that regexec will use, so re_nsub describes the object
+  // whose offsets the captures API returns. Read the field only: regexec does not modify regex_t.
+  int32_t code = 0;
+  int32_t previousCancel = 0;
+  int32_t previousType = 0;
+  code = taosThreadSetCancelType(PTHREAD_CANCEL_DEFERRED, &previousType);
+  if (code != 0) return code;
+  code = taosThreadSetCancelState(PTHREAD_CANCEL_DISABLE, &previousCancel);
+  if (code != 0) {
+    (void)taosThreadSetCancelType(previousType, NULL);
+    return code;
+  }
+  bool poolEnabled = false;
+  bool randomErrors = false;
+  (void)poolEnabled;
+  (void)randomErrors;
+  taosSaveDisableMemPoolUsage(poolEnabled, randomErrors);
+  SRegexPool **reference = NULL;
+  code = regexPoolAcquire(pattern, regexCanonicalCharset(taosConvCharset(charsetCxt)), opts, &reference);
+  if (code == TSDB_CODE_SUCCESS) {
+    SRegexPool *pool = *reference;
+    if (pool->compiled > 0) {
+      *groups = (int32_t)pool->slots[0].re_nsub;
+    }
+    atomic_store_64(&pool->lastUsed, taosGetTimestampSec());
+    taosHashRelease(sRegexCache.poolHash, reference);
+  }
+  taosRestoreEnableMemPoolUsage(poolEnabled, randomErrors);
+  (void)taosThreadSetCancelState(previousCancel, NULL);
+  (void)taosThreadSetCancelType(previousType, NULL);
+  return code;
+#endif
 }
 
 int32_t taosCheckRegexCharset(const char *pattern, void *charsetCxt) {

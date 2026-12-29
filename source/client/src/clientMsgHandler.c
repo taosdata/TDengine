@@ -343,6 +343,7 @@ int32_t processConnectRsp(void* param, SDataBuf* pMsg, int32_t code) {
   } else {
     pTscObj->tokenName[0] = 0;
   }
+  pTscObj->streamTriggerSourceCols = connectRsp.streamTriggerSourceCols;
   tstrncpy(pTscObj->sVer, connectRsp.sVer, tListLen(pTscObj->sVer));
   // Expose the connected server's version to shared code (the parser gates features an older
   // server would silently drop, e.g. virtual child table owned columns/tags).
@@ -356,7 +357,7 @@ int32_t processConnectRsp(void* param, SDataBuf* pMsg, int32_t code) {
 
   // update the appInstInfo
   pTscObj->pAppInfo->clusterId = connectRsp.clusterId;
-  pTscObj->pAppInfo->serverCfg.monitorParas = connectRsp.monitorParas;
+  clientSetMonitorParas(pTscObj->pAppInfo, &connectRsp.monitorParas);
   pTscObj->pAppInfo->serverCfg.enableAuditDelete = connectRsp.enableAuditDelete;
   pTscObj->pAppInfo->serverCfg.enableAuditSelect = connectRsp.enableAuditSelect;
   pTscObj->pAppInfo->serverCfg.enableAuditInsert = connectRsp.enableAuditInsert;
@@ -398,13 +399,16 @@ int32_t processConnectRsp(void* param, SDataBuf* pMsg, int32_t code) {
     goto End;
   }
 
-  sessMetricRef(pTscObj->pSessMetric);
-
-  SSessParam pPara = {.type = SESSION_PER_USER, .value = 1};
-  code = tscUpdateSessMetric(pTscObj, &pPara);
-  if (TSDB_CODE_SUCCESS != code) {
-    tscError("failed to connect with user:%s, code:%s", pTscObj->user, tstrerror(code));
-    goto End;
+  SSessMetric *pSessMetric = (SSessMetric *)atomic_load_ptr(&pTscObj->pSessMetric);
+  if (pSessMetric != NULL) {
+    // Atomically check the per-user limit and occupy one slot; only a successful
+    // reservation marks the connection so close removes it exactly once.
+    code = sessMetricReserve(pSessMetric, SESSION_PER_USER);
+    if (TSDB_CODE_SUCCESS != code) {
+      tscError("failed to connect with user:%s, code:%s", pTscObj->user, tstrerror(code));
+      goto End;
+    }
+    atomic_store_8(&pTscObj->sessPerUserCounted, 1);
   }
 
   (void)taosThreadMutexLock(&clientHbMgr.lock);
@@ -955,7 +959,11 @@ static int32_t buildShowVariablesRsp(SArray* pVars, SRetrieveTableRsp** pRsp) {
     return code;
   }
 
-  size_t dataEncodeBufSize = blockGetEncodeSize(pBlock);
+  int32_t dataEncodeBufSize = blockGetEncodeSize(pBlock);
+  if (dataEncodeBufSize < 0) {
+    code = terrno;
+    goto _exit;
+  }
   size_t rspSize = sizeof(SRetrieveTableRsp) + dataEncodeBufSize + PAYLOAD_PREFIX_LEN;
   *pRsp = taosMemoryCalloc(1, rspSize);
   if (NULL == *pRsp) {
@@ -1114,7 +1122,11 @@ static int32_t buildRetriveTableRspForCompactDb(SCompactDbRsp* pCompactDb, SRetr
     return code;
   }
 
-  size_t dataEncodeBufSize = blockGetEncodeSize(pBlock);
+  int32_t dataEncodeBufSize = blockGetEncodeSize(pBlock);
+  if (dataEncodeBufSize < 0) {
+    code = terrno;
+    goto _exit;
+  }
   size_t rspSize = sizeof(SRetrieveTableRsp) + dataEncodeBufSize + PAYLOAD_PREFIX_LEN;
   *pRsp = taosMemoryCalloc(1, rspSize);
   if (NULL == *pRsp) {
@@ -1269,7 +1281,11 @@ static int32_t buildRetriveTableRspForScanDb(SScanDbRsp* pScanDb, SRetrieveTable
     return code;
   }
 
-  size_t dataEncodeBufSize = blockGetEncodeSize(pBlock);
+  int32_t dataEncodeBufSize = blockGetEncodeSize(pBlock);
+  if (dataEncodeBufSize < 0) {
+    code = terrno;
+    goto _exit;
+  }
   size_t rspSize = sizeof(SRetrieveTableRsp) + dataEncodeBufSize + PAYLOAD_PREFIX_LEN;
   *pRsp = taosMemoryCalloc(1, rspSize);
   if (NULL == *pRsp) {
@@ -1440,7 +1456,11 @@ static int32_t buildTableRspForCreateToken(SCreateTokenRsp* pResp, SRetrieveTabl
     return code;
   }
 
-  size_t dataEncodeBufSize = blockGetEncodeSize(pBlock);
+  int32_t dataEncodeBufSize = blockGetEncodeSize(pBlock);
+  if (dataEncodeBufSize < 0) {
+    code = terrno;
+    goto _exit;
+  }
   size_t rspSize = sizeof(SRetrieveTableRsp) + dataEncodeBufSize + PAYLOAD_PREFIX_LEN;
   *pRsp = taosMemoryCalloc(1, rspSize);
   if (NULL == *pRsp) {
@@ -1582,7 +1602,11 @@ static int32_t buildTableRspForCreateTotpSecret(SCreateTotpSecretRsp* pResp, SRe
     return code;
   }
 
-  size_t dataEncodeBufSize = blockGetEncodeSize(pBlock);
+  int32_t dataEncodeBufSize = blockGetEncodeSize(pBlock);
+  if (dataEncodeBufSize < 0) {
+    code = terrno;
+    goto _exit;
+  }
   size_t rspSize = sizeof(SRetrieveTableRsp) + dataEncodeBufSize + PAYLOAD_PREFIX_LEN;
   *pRsp = taosMemoryCalloc(1, rspSize);
   if (NULL == *pRsp) {
@@ -1926,6 +1950,8 @@ __async_send_cb_fn_t getMsgRspHandle(int32_t msgType) {
       return processAlterStbRsp;
     case TDMT_MND_SHOW_VARIABLES:
       return processShowVariablesRsp;
+    case TDMT_MND_RELOAD_STREAM:
+      return genericRspCallback;
     case TDMT_MND_COMPACT_DB:
       return processCompactDbRsp;
     case TDMT_MND_TRIM_DB:

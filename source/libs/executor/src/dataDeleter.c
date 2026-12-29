@@ -55,6 +55,7 @@ typedef struct SDataDeleterHandle {
   uint64_t            cachedSize;
   uint64_t            flags;
   TdThreadMutex       mutex;
+  SArray*             pProducerResults; /* SProducerCommitResult */
   // range mode (DELETE with an ordinary column filter) accumulates across every input block and
   // emits a single result from endPut, because the consumer reads exactly one SDeleterRes. This
   // list never leaves the process: vnodePreProcessDeleteMsg (the sole reader, via
@@ -196,7 +197,9 @@ static int32_t putRangeDeleteRes(SDataDeleterHandle* pHandle) {
   return TSDB_CODE_SUCCESS;
 }
 
-static int32_t toDataCacheEntry(SDataDeleterHandle* pHandle, const SInputData* pInput, SDataDeleterBuf* pBuf) {
+static int32_t toDataCacheEntry(SDataDeleterHandle* pHandle, int32_t paraId, const SInputData* pInput,
+                                SDataDeleterBuf* pBuf) {
+  TAOS_UNUSED(paraId);
   int32_t numOfCols = LIST_LENGTH(pHandle->pSchema->pSlots);
 
   SDataCacheEntry* pEntry = (SDataCacheEntry*)pBuf->pData;
@@ -253,6 +256,42 @@ static int32_t toDataCacheEntry(SDataDeleterHandle* pHandle, const SInputData* p
   return TSDB_CODE_SUCCESS;
 }
 
+static int32_t recordDeleterResult(SDataDeleterHandle* pHandle, int32_t paraId, int64_t affectedRows, int32_t code) {
+  if (NULL == pHandle) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  int32_t lockCode = taosThreadMutexLock(&pHandle->mutex);
+  if (TSDB_CODE_SUCCESS != lockCode) {
+    return lockCode;
+  }
+  SProducerCommitResult* pResult = NULL;
+  for (int32_t i = 0; i < (int32_t)taosArrayGetSize(pHandle->pProducerResults); ++i) {
+    SProducerCommitResult* pCurrent = taosArrayGet(pHandle->pProducerResults, i);
+    if (NULL != pCurrent && pCurrent->paraId == paraId) {
+      pResult = pCurrent;
+      break;
+    }
+  }
+  if (NULL == pResult) {
+    SProducerCommitResult result = {.paraId = paraId, .code = code, .affectedRows = affectedRows, .callbackDone = true};
+    pResult = taosArrayPush(pHandle->pProducerResults, &result);
+    if (NULL == pResult) {
+      (void)taosThreadMutexUnlock(&pHandle->mutex);
+      return terrno;
+    }
+  } else {
+    if (TSDB_CODE_SUCCESS == pResult->code && TSDB_CODE_SUCCESS != code) {
+      pResult->code = code;
+    }
+    if (TSDB_CODE_SUCCESS == code) {
+      pResult->affectedRows += affectedRows;
+    }
+  }
+  pResult->callbackDone = true;
+  (void)taosThreadMutexUnlock(&pHandle->mutex);
+  return TSDB_CODE_SUCCESS;
+}
+
 static int32_t allocBuf(SDataDeleterHandle* pDeleter, const SInputData* pInput, SDataDeleterBuf* pBuf) {
   uint32_t capacity = pDeleter->pManager->cfg.maxDataBlockNumPerQuery;
   if (taosQueueItemSize(pDeleter->pDataBlocks) > capacity) {
@@ -291,7 +330,8 @@ static int32_t getStatus(SDataDeleterHandle* pDeleter) {
   return status;
 }
 
-static int32_t putDataBlock(SDataSinkHandle* pHandle, const SInputData* pInput, bool* pContinue) {
+static int32_t putDataBlockWithProducer(SDataSinkHandle* pHandle, int32_t paraId, const SInputData* pInput,
+                                        bool* pContinue) {
   SDataDeleterHandle* pDeleter = (SDataDeleterHandle*)pHandle;
   SDataDeleterBuf*    pBuf = NULL;
 
@@ -317,7 +357,11 @@ static int32_t putDataBlock(SDataSinkHandle* pHandle, const SInputData* pInput, 
     return code;
   }
 
-  QRY_ERR_JRET(toDataCacheEntry(pDeleter, pInput, pBuf));
+  QRY_ERR_JRET(toDataCacheEntry(pDeleter, paraId, pInput, pBuf));
+  QRY_ERR_JRET(recordDeleterResult(pDeleter, paraId, ((SDataCacheEntry*)pBuf->pData)->dataLen == sizeof(SDeleterRes)
+                                                               ? ((SDeleterRes*)((SDataCacheEntry*)pBuf->pData)->data)->affectedRows
+                                                               : 0,
+                                   TSDB_CODE_SUCCESS));
   QRY_ERR_JRET(taosWriteQitem(pDeleter->pDataBlocks, pBuf));
   *pContinue = (DS_BUF_LOW == updateStatus(pDeleter) ? true : false);
 
@@ -327,6 +371,36 @@ _return:
 
   taosFreeQitem(pBuf);
   
+  return code;
+}
+
+static int32_t putDataBlock(SDataSinkHandle* pHandle, const SInputData* pInput, bool* pContinue) {
+  return putDataBlockWithProducer(pHandle, 0, pInput, pContinue);
+}
+
+static int32_t deleterPutByProducer(SDataSinkHandle* pHandle, int32_t paraId, const SInputData* pInput,
+                                    bool* pContinue) {
+  int32_t code = putDataBlockWithProducer(pHandle, paraId, pInput, pContinue);
+  if (code != TSDB_CODE_SUCCESS) {
+    SDataDeleterHandle* pDeleter = (SDataDeleterHandle*)pHandle;
+    if (taosThreadMutexLock(&pDeleter->mutex) == TSDB_CODE_SUCCESS) {
+      SProducerCommitResult* pResult = NULL;
+      for (int32_t i = 0; i < (int32_t)taosArrayGetSize(pDeleter->pProducerResults); ++i) {
+        SProducerCommitResult* pCurrent = taosArrayGet(pDeleter->pProducerResults, i);
+        if (pCurrent != NULL && pCurrent->paraId == paraId) {
+          pResult = pCurrent;
+          break;
+        }
+      }
+      if (pResult == NULL) {
+        SProducerCommitResult result = {.paraId = paraId, .code = code, .callbackDone = true};
+        pResult = taosArrayPush(pDeleter->pProducerResults, &result);
+      } else if (pResult->code == TSDB_CODE_SUCCESS) {
+        pResult->code = code;
+      }
+      (void)taosThreadMutexUnlock(&pDeleter->mutex);
+    }
+  }
   return code;
 }
 
@@ -353,7 +427,9 @@ static void endPut(struct SDataSinkHandle* pHandle, uint64_t useconds) {
 static void getDataLength(SDataSinkHandle* pHandle, int64_t* pLen, int64_t* pRawLen, bool* pQueryEnd) {
   SDataDeleterHandle* pDeleter = (SDataDeleterHandle*)pHandle;
   if (taosQueueEmpty(pDeleter->pDataBlocks)) {
+    (void)taosThreadMutexLock(&pDeleter->mutex);
     *pQueryEnd = pDeleter->queryEnd;
+    (void)taosThreadMutexUnlock(&pDeleter->mutex);
     *pLen = 0;
     return;
   }
@@ -369,7 +445,9 @@ static void getDataLength(SDataSinkHandle* pHandle, int64_t* pLen, int64_t* pRaw
   *pLen = pEntry->dataLen;
   *pRawLen = pEntry->dataLen;
 
+  (void)taosThreadMutexLock(&pDeleter->mutex);
   *pQueryEnd = pDeleter->queryEnd;
+  (void)taosThreadMutexUnlock(&pDeleter->mutex);
   qDebug("got data len %" PRId64 ", row num %d in sink", *pLen,
          ((SDataCacheEntry*)(pDeleter->nextOutput.pData))->numOfRows);
 }
@@ -377,14 +455,20 @@ static void getDataLength(SDataSinkHandle* pHandle, int64_t* pLen, int64_t* pRaw
 static int32_t getDataBlock(SDataSinkHandle* pHandle, SOutputData* pOutput) {
   SDataDeleterHandle* pDeleter = (SDataDeleterHandle*)pHandle;
   if (NULL == pDeleter->nextOutput.pData) {
-    if (!pDeleter->queryEnd) {
+    bool     queryEnd = false;
+    uint64_t useconds = 0;
+    (void)taosThreadMutexLock(&pDeleter->mutex);
+    queryEnd = pDeleter->queryEnd;
+    useconds = pDeleter->useconds;
+    (void)taosThreadMutexUnlock(&pDeleter->mutex);
+    if (!queryEnd) {
       qError("empty res while query not end in data deleter");
       return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
     }
-    pOutput->useconds = pDeleter->useconds;
+    pOutput->useconds = useconds;
     pOutput->precision = pDeleter->pSchema->precision;
     pOutput->bufStatus = DS_BUF_EMPTY;
-    pOutput->queryEnd = pDeleter->queryEnd;
+    pOutput->queryEnd = queryEnd;
     return TSDB_CODE_SUCCESS;
   }
 
@@ -427,6 +511,7 @@ static int32_t destroyDataSinker(SDataSinkHandle* pHandle) {
     }
   }
   taosCloseQueue(pDeleter->pDataBlocks);
+  taosArrayDestroy(pDeleter->pProducerResults);
   (void)taosThreadMutexDestroy(&pDeleter->mutex);
   nodesDestroyNode((SNode*)pDeleter->pSinkNode);
   pDeleter->pSinkNode = NULL;
@@ -475,6 +560,8 @@ int32_t createDataDeleter(SDataSinkManager* pManager, SDataSinkNode** ppDataSink
 
   SDataDeleterNode* pDeleterNode = (SDataDeleterNode*)pDataSink;
   deleter->sink.fPut = putDataBlock;
+  deleter->sink.fPutByProducer = deleterPutByProducer;
+  deleter->sink.producerPutEnabled = true;
   deleter->sink.fEndPut = endPut;
   deleter->sink.fGetLen = getDataLength;
   deleter->sink.fGetData = getDataBlock;
@@ -504,6 +591,11 @@ int32_t createDataDeleter(SDataSinkManager* pManager, SDataSinkNode** ppDataSink
   deleter->flags = DS_FLAG_USE_MEMPOOL;
   code = taosThreadMutexInit(&deleter->mutex, NULL);
   if (code) {
+    goto _end;
+  }
+  deleter->pProducerResults = taosArrayInit(4, sizeof(SProducerCommitResult));
+  if (deleter->pProducerResults == NULL) {
+    code = terrno;
     goto _end;
   }
 

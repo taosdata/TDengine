@@ -22,14 +22,53 @@ import re
 import shutil
 from pathlib import Path
 
-import numpy as np
-from statsmodels.stats.diagnostic import acorr_ljungbox
-from statsmodels.tsa.stattools import adfuller
-
 from lib.errors import white_noise_error_msg
 from lib.log import AppLogger
 
 SINGLE_COLUMN_ERROR_MSG = "only one column provided, more columns are expected"
+
+
+def to_float(value, name, expected="a number"):
+    """Return ``value`` as a finite float, or raise one consistent ValueError.
+
+    Parameters arrive as JSON payload fields, as text parsed by
+    ``parse_options`` or as values read from the configuration file, so every
+    caller needs the same TypeError/ValueError handling. ``expected`` keeps
+    keyword parameters readable in the message, for example
+    ``to_float(raw, "parameter 'gamma'", "'scale' or 'auto'")``.
+
+    NaN and +/-Inf are rejected here: callers range-check the result with a
+    comparison, and every comparison against NaN is False, so a non-finite
+    value would pass those bounds silently.
+
+    Booleans are rejected for the same reason as in to_int(): they are ints in
+    Python, so ``float(True)`` would quietly turn a stray flag into ``1.0``.
+    """
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be {expected}, got bool")
+    try:
+        result = float(value)
+    except (TypeError, ValueError, OverflowError):
+        # OverflowError covers an int too wide for float, such as ``2 ** 1024``,
+        # which JSON can carry because Python integers are unbounded.
+        raise ValueError("%s must be %s, got: %r" % (name, expected, value))
+    if not math.isfinite(result):
+        raise ValueError("%s must be %s, got: %r" % (name, expected, value))
+    return result
+
+
+def to_int(value, name, expected="an integer"):
+    """Return ``value`` as an integer, or raise one consistent ValueError.
+
+    Rejects booleans (which are technically ints in Python) and OverflowError
+    from excessively large numbers. Mirrors to_float() for consistency.
+    """
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be {expected}, got bool")
+    try:
+        return int(value)
+    except (ValueError, TypeError, OverflowError):
+        raise ValueError(f"{name} must be {expected}, got: {value!r}")
 
 
 def get_algo(json_obj, default):
@@ -133,6 +172,8 @@ def is_white_noise(input_list):
     if len(input_list) <= 16:  # the number of items in the list is insufficient
         return False
 
+    from statsmodels.stats.diagnostic import acorr_ljungbox
+
     res = acorr_ljungbox(input_list, lags=[6, 12, 16], boxpierce=True, return_df=True)
     q_lb = res.lb_pvalue.array[2]
     return q_lb >= 0.05
@@ -140,6 +181,8 @@ def is_white_noise(input_list):
 
 def is_stationary(input_list):
     """determine whether the input list is weak stationary or not"""
+    from statsmodels.tsa.stattools import adfuller
+
     adf, pvalue, usedlag, nobs, critical_values, _ = adfuller(input_list, autolag="AIC")
     AppLogger.info("adf is:%f critical value is:%s", adf, critical_values)
     return pvalue < 0.05
@@ -229,6 +272,8 @@ def get_ts_index(schema):
 
 def create_sequences(values, time_steps):
     """create sequences for training model"""
+    import numpy as np
+
     output = []
     for i in range(len(values) - time_steps + 1):
         output.append(values[i : (i + time_steps)])
@@ -302,14 +347,17 @@ def parse_time_delta_string(time_str: str):
 
 def parse_args():
     """Parse command line arguments (only used when running directly with python)"""
-    parser = argparse.ArgumentParser(description="TDgpt analytics service")
-    parser.add_argument(
-        "-c",
-        "--config",
-        dest="conf_path",
-        default=None,
-        help="path to configuration file",
-    )
+    parser = argparse.ArgumentParser(description='TDgpt analytics service')
+    parser.add_argument('-c', '--config', dest='conf_path', default=None,
+                        help='path to configuration file')
+    parser.add_argument('--tls', dest='tls_enabled', action='store_true', default=False,
+                        help='enable TLS for the server')
+    parser.add_argument('--tls-cert', dest='tls_cert_file', default=None,
+                        help='path to TLS certificate file')
+    parser.add_argument('--tls-key', dest='tls_key_file', default=None,
+                        help='path to TLS private key file')
+    parser.add_argument('--tls-ca', dest='tls_ca_file', default=None,
+                        help='path to TLS CA certificate file (optional)')
     return parser.parse_args()
 
 

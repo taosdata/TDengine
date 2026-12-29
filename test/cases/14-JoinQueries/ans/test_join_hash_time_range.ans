@@ -26,7 +26,7 @@ taos> EXPLAIN SELECT a.ts, a.device, b.metric FROM (SELECT ts, device, MAX(val) 
 *************************** 1.row ***************************
 QUERY_PLAN: -> Projection (columns=3 width=30 input_order=unknown)
 *************************** 2.row ***************************
-QUERY_PLAN:    -> Inner Join (columns=4 width=48 input_order=asc algo=Hash)
+QUERY_PLAN:    -> Inner Join (columns=3 width=30 input_order=asc algo=Hash)
 *************************** 3.row ***************************
 QUERY_PLAN:       -> Projection (columns=3 width=30 input_order=unknown)
 *************************** 4.row ***************************

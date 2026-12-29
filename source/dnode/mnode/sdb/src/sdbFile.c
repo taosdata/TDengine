@@ -631,7 +631,7 @@ static int32_t sdbReadFileImp(SSdb *pSdb) {
         mError("failed read sdb file since malloc new sdbRaw size:%d failed", bufLen);
         TAOS_CHECK_EXIT(code);
       }
-      mInfo("malloc new sdb raw size:%d, type:%d", bufLen, pRaw->type);
+      mDebug("malloc new sdb raw size:%d, type:%d", bufLen, pRaw->type);
       memcpy(pNewRaw, pRaw, sizeof(SSdbRaw));
       sdbFreeRaw(pRaw);
       pRaw = pNewRaw;
@@ -855,15 +855,20 @@ int32_t sdbWriteFileImp(SSdb *pSdb, int32_t skip_type) {
   mInfo("sdb file encryption mode is fixed for this snapshot, encrypt:%d, algo:%d, file:%s", sdbEncrypt, sdbAlgo,
         tmpfile);
 
-  // Guard against "encryption required but key missing": if the cluster requires encryption
-  // (key status LOADED) yet the local meta key is still empty, writing a plaintext snapshot would
-  // (a) wrongly clear mnode.json's encrypted flag and (b) produce a plaintext file in an encrypted
-  // cluster, which is exactly the mixed/inconsistent state this fix targets. Refuse to write and
-  // keep the previous (consistent) snapshot instead. NOT_EXIST / DISABLED are legitimate plaintext
-  // cases and are intentionally excluded from this guard.
-  if (tsEncryptKeysStatus == TSDB_ENCRYPT_KEY_STAT_LOADED && !sdbEncrypt) {
-    mError("encryption is required (key status LOADED) but meta key is empty, refusing to write a plaintext sdb "
-           "snapshot to avoid corrupting mnode.json, file:%s",
+  // Guard against "meta encryption required but key missing": if this mnode's sdb is already known to be
+  // encrypted (in-memory flag, or the encrypted flag persisted in mnode.json) yet the local meta key is
+  // empty, writing a plaintext snapshot would (a) wrongly clear mnode.json's encrypted flag and (b)
+  // produce a plaintext file in an encrypted cluster, which is exactly the mixed/inconsistent state this
+  // guard targets. Refuse to write and keep the previous (consistent) snapshot instead.
+  //
+  // The guard must NOT be keyed on tsEncryptKeysStatus alone: LOADED only means the taosk key files were
+  // loaded, and a cluster may enable data/cfg encryption only (meta key legitimately empty, sdb.data
+  // plaintext). Refusing there makes every sdb snapshot write fail, so mnode can never apply/commit its
+  // raft log. NOT_EXIST / DISABLED are likewise legitimate plaintext cases and excluded.
+  if (tsEncryptKeysStatus == TSDB_ENCRYPT_KEY_STAT_LOADED && !sdbEncrypt &&
+      (pSdb->encrypted || sdbReadEncryptedFlagFromMnodeJson(pSdb))) {
+    mError("sdb is encrypted but meta key is empty, refusing to write a plaintext sdb snapshot to avoid "
+           "corrupting mnode.json, file:%s",
            tmpfile);
     int32_t ret = 0;
     if ((ret = taosCloseFile(&pFile)) != 0) {
@@ -1283,7 +1288,7 @@ int32_t sdbDoRead(SSdb *pSdb, SSdbIter *pIter, void **ppBuf, int32_t *len) {
     return 0;
   } else {  // (readlen <= maxlen)
     pIter->total += readlen;
-    mInfo("sdbiter:%p, read:%d bytes from snapshot, total:%" PRId64, pIter, readlen, pIter->total);
+    mDebug("sdbiter:%p, read:%d bytes from snapshot, total:%" PRId64, pIter, readlen, pIter->total);
     *ppBuf = pBuf;
     *len = readlen;
     return 0;
@@ -1383,6 +1388,6 @@ int32_t sdbDoWrite(SSdb *pSdb, SSdbIter *pIter, void *pBuf, int32_t len) {
   }
 
   pIter->total += writelen;
-  mInfo("sdbiter:%p, write:%d bytes to snapshot, total:%" PRId64, pIter, writelen, pIter->total);
+  mDebug("sdbiter:%p, write:%d bytes to snapshot, total:%" PRId64, pIter, writelen, pIter->total);
   return 0;
 }

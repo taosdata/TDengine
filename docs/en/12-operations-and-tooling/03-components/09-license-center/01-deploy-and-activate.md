@@ -37,6 +37,8 @@ The default configuration file is `/etc/taoscls/taoscls.toml`:
 listen = "0.0.0.0"
 # The HTTP API service port.
 http_port = 6059
+# The P2P service port used for ELS synchronization and SDK connections.
+rpc_port = 6058
 
 [els]
 # The address of the ELS service.
@@ -56,12 +58,50 @@ level = "info"
 # The log file path.
 file = "/var/log/taoscls/taoscls.log"
 # The maximum size of a single rolling log file.
-max_size = "1GB"
+max_size = "100MB"
 # The number of rolling log files.
-max_files = 3
+max_files = 2
 # Optional fixed timezone offset for log timestamps. When omitted, the system local timezone is used.
 # timezone = "+08:00"
 ```
+
+The default values of `http_port` and `rpc_port` are 6059 and 6058, respectively. Omitting either setting retains its default; setting it to `0` disables the corresponding listener. Disabling inbound P2P listening does not prevent CLS from initiating connections to ELS. Setting `els.enable = false` only disables online ELS integration; local HTTP, the SDK P2P listener, and offline capabilities remain available.
+
+## Command-Line Usage
+
+Common commands:
+
+```bash
+# Initialize CLS and generate its ID and key pair; use the ELS address in host:port format
+taoscls init --central-server <host:port>
+
+# Check service status, effective configuration, and health
+taoscls server status
+taoscls server config
+taoscls server health [--els]
+
+# Show the local identity
+taoscls identity signature
+
+# Query, import, revoke, and delete licenses
+taoscls license list
+taoscls license show <license-id>
+taoscls license import --token-file /path/to/offline-license.key
+taoscls license import --from-els
+taoscls license revoke <license-id> [--reason "..."]
+taoscls license delete <license-id>
+
+# View instances, clusters, usage, and statistics
+taoscls instance list [--cluster-id <id>]
+taoscls cluster list
+taoscls usage [--cluster-id <id>]
+taoscls dashboard
+
+# Test ELS connectivity
+taoscls els test [--identity]
+```
+
+Common global options include `-c, --config <file>` to specify a configuration file, `--data-dir <dir>` to override `[database].path`, `-o, --output table|json` to set the output format, and `--offline` to prevent connections to ELS. Run `taoscls <command> --help` to view all options for a command. The `serve` subcommand does not accept `--offline` or a non-default `--output` value.
 
 ## Local Access
 

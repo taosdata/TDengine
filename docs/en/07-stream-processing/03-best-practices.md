@@ -33,6 +33,7 @@ Before creating a stream, users should carefully review the following key checkp
   - Each group can have its own independent output subtable. However, if there are too many groups this may result in too many result tables. Depending on how the results will be used and on system resource limits, you can decide whether each group really needs its own output subtable.
   - If multiple groups can be merged into a single subtable, you can configure those groups to use the same output table name ([OUTPUT_SUBTABLE(tbname_expr)]). Combined with a composite primary key design in the output table, this allows group results to be merged.
 - Use the optimal data writing method: The best ingestion pattern for stream processing is sequential writes per group. If there are a large number of out-of-order writes, update writes, or data deletions, this can trigger extensive recalculation. If sequential writing can be guaranteed, computation efficiency will improve significantly.
+- Use archive writes when backfilling history into stream-related subtables: Starting from `v3.4.5.0`, when you backfill historical data into a single existing subtable, you can use `INSERT ... ARCHIVE SELECT`. The real-time increment of stream processing ignores these archive writes. Historical computation and recalculation may still read data that has already been stored. See [Archive Writes](./02-instructions.md#archive-writes).
 - Check the degree of out-of-order writes: Based on the out-of-order behavior of each child table, determine whether a WATERMARK is needed and what an appropriate WATERMARK duration should be.
 - Assess the impact of out-of-order data on stream processing:
   - If out-of-order data is present, confirm whether it affects the correctness of results. In scenarios where timeliness is more important, or where trigger table disorder does not affect computation results, you can use STREAM_OPTIONS(IGNORE_DISORDER) to ignore the out-of-order data.
@@ -53,6 +54,16 @@ Before creating a stream, users should carefully review the following key checkp
 ### Stream Maintenance
 
 In the stream status display (query the table information_schema.ins_streams), several detailed status indicators are listed. Examples include whether real-time computations are keeping up with progress, how many recalculations (and what ratio) have occurred, and any error messages. Users and administrators should monitor this information to determine whether stream processing is functioning normally, and use it as a basis for analysis and optimization.
+
+### Notification Persistence
+
+`NOTIFY_PERSIST` persists event notifications to a notification database and distinguishes rows with the `(ts, messageId)` composite key. When consuming notifications continuously, follow these principles:
+
+- Paged scans: page through rows ordered by `(ts, messageId)`; see [Notification Persistence](./01-syntax.md#notification-persistence) for the schema and syntax. The page cursor advances on `(ts, messageId)` within a single scan; never treat the previous round's maximum `ts` or composite key as a permanent consumption watermark.
+- Rescan late-arriving rows: rows may commit after the cursor has passed them, so periodically rescan overlapping time ranges and reconcile historical ranges still within retention; each new round restarts paging from the range start.
+- Deduplicate by row identity: deduplicate reads by `(streamId, ts, messageId)` and add the array index when processing event-by-event. Do not deduplicate by `(windowStart, groupId)`: OPEN and CLOSE of the same window are distinct events, IDLE/RESUME may lack that field, and recalculation produces new events.
+- Retention and authorization: the notification database may be shared with business data, sharing that database's storage, permission scope, and commit resources. Plan retention and control access to the target database accordingly; do not rely on a permanent `ts` cursor and do not assume notifications are never lost.
+- Only by stopping new notifications, waiting for all commits to finish, and rescanning a stable range before the data expires can you verify completeness against that range's final visible set; during continuous operation, what you get is repeatable-query capability.
 
 ### Stream Creation Example
 

@@ -170,6 +170,7 @@ type Processor struct {
 	rotationInterval time.Duration
 	exitChan         chan struct{}
 	dbConn           *db.Connector
+	ownsConnector    bool
 	summaryTable     map[string]*Table
 	tables           map[string]struct{}
 }
@@ -287,18 +288,27 @@ type Value struct {
 }
 
 func NewProcessor(conf *config.Config) *Processor {
-	conn, err := db.NewConnectorWithRetryForever(conf.TDengine.Username, conf.TDengine.Password, conf.TDengine.Host, conf.TDengine.Port, conf.TDengine.Usessl)
+	conn, err := db.NewConnectorWithDbAndTokenWithRetryForever(conf.TDengine.Username, conf.TDengine.Password, conf.TDengine.Token, conf.TDengine.Host, conf.TDengine.Port, "", conf.TDengine.Usessl)
 	if err != nil {
 		panic(err)
 	}
+	processor, err := NewProcessorWithConnector(context.Background(), conf, conn)
+	if err != nil {
+		_ = conn.Close()
+		panic(err)
+	}
+	processor.ownsConnector = true
+	return processor
+}
+
+func NewProcessorWithConnector(ctx context.Context, conf *config.Config, conn *db.Connector) (*Processor, error) {
 	interval, err := time.ParseDuration(conf.RotationInterval)
 	if err != nil {
-		panic(err)
+		return nil, err
 	}
-	ctx := context.Background()
 	tables, err := ExpandMetricsFromConfig(ctx, conn, &conf.Metrics)
 	if err != nil {
-		panic(err)
+		return nil, err
 	}
 	p := &Processor{
 		prefix:           conf.Metrics.Prefix,
@@ -314,7 +324,7 @@ func NewProcessor(conf *config.Config) *Processor {
 	}
 	p.Prepare()
 	p.Process()
-	return p
+	return p, nil
 }
 
 func (p *Processor) Prepare() {
@@ -593,7 +603,10 @@ func (p *Processor) GetMetric() map[string]*Metric {
 
 func (p *Processor) Close() error {
 	close(p.exitChan)
-	return p.dbConn.Close()
+	if p.ownsConnector {
+		return p.dbConn.Close()
+	}
+	return nil
 }
 
 func getRoleStr(v float64) string {

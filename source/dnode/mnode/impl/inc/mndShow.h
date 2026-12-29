@@ -54,7 +54,10 @@ extern "C" {
         *((int32_t *)(LINO)) = __LINE__;            \
       }                                             \
       if (pObj) sdbRelease(pSdb, (pObj));           \
-      if (pObj) sdbCancelFetch(pSdb, (pObj));       \
+      if (pShow->pIter) {                           \
+        sdbCancelFetch(pSdb, pShow->pIter);         \
+        pShow->pIter = NULL;                        \
+      }                                             \
       goto LABEL;                                   \
     }                                               \
   } while (0)

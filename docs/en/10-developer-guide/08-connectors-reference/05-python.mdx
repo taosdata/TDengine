@@ -51,7 +51,7 @@ The method of establishing a connection with the server using the WebSocket inte
 
 ## Python Version Compatibility
 
-Supports Python 3.0 and above.
+`taospy` 2.9.0 requires Python 3.10 or later.
 
 ## Supported Platforms
 
@@ -64,6 +64,7 @@ Python Connector historical versions (it is recommended to use the latest versio
 
 |Python Connector Version | Major Changes                                                                           | TDengine Version|
 | --------- | ----------------------------------------------------------------------------------------------------- | ----------------- |
+|2.9.0 | 1. Support per-column mixed-precision timestamp decoding (requires client `v3.4.2.0` and higher) <br/> 2. Support per-connection timezone isolation and dynamic timezone sync, and fix DST offset conversion <br/> 3. Support 16 MB BLOB values and preserve embedded NUL bytes <br/> 4. Raise minimum Python version to 3.10 | - |
 |2.8.10 | Fix asynchronous query callback crashes | - |
 |2.8.9 | Data subscription supports token authentication | - |
 |2.8.8 | Support TOTP authentication and token authentication | - |

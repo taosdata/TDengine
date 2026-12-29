@@ -24,6 +24,7 @@ table_option: {
   | SMA(col_name [, col_name] ...)  
   | KEEP value
   | VIRTUAL {0 | 1}
+  | RECORD_RECV_TIME {0 | 1}
 }
 ```
 
@@ -63,6 +64,8 @@ Notes:
   - `COMPOSITE KEY` is not supported.
   - Compression options (`ENCODE` and `COMPRESS`) are not supported.
   - `BASE ON`: A virtual supertable can inherit columns and tags from one or more parent virtual supertables using the `BASE ON` clause. For details, see [Virtual Table Inheritance](./04-virtualtable.md#virtual-supertable-inheritance).
+
+- `RECORD_RECV_TIME`: Whether to record the time when data reaches the server. The value is `0` (off, default) or `1` (on). The setting applies to all child tables of the super table, and a child table cannot set it individually. Virtual super tables do not support this option. When enabled, the receive time can be queried through the [`_recv_time`](../04-data-query/01-query.md#pseudo-columns) pseudo column. Each row takes 8 additional bytes, which counts toward the row length limit. Rows written before the option was enabled read `NULL`. Use `SHOW CREATE STABLE` to check the current value.
 
 ## View Supertables
 
@@ -205,8 +208,14 @@ alter_table_options:
 alter_table_option: {
     COMMENT 'string_value'
   | KEEP value
+  | RECORD_RECV_TIME {0 | 1}
 }
 ```
+
+### Risk notice
+
+1. Dropping a tag that has a tag index (the first tag of a supertable is indexed by default; other tags can be indexed with `CREATE INDEX`, see [Tag Index](../06-index-and-view/01-tagindex.md)) makes the node iterate over all subtables while holding the write lock. On large tables this holds the lock for a long time and stalls queries on the vnode.
+2. When `tagFilterCache` is enabled, `ALTER STABLE` operations (`ADD TAG`, `DROP TAG`, `MODIFY TAG`, `RENAME TAG`) do not trigger a cache update, so queries may hit stale results and return inconsistent data; the cache can only be cleared by restarting the server taosd or by LRU eviction.
 
 Notes:
 
@@ -226,6 +235,7 @@ You can perform the following actions:
   - You cannot modify tag columns of other types.
   - You cannot modify the length of a column to be shorter.
 - `RENAME TAG`: Change the name of a tag column in the supertable. Note that this action affects all subtables within the supertable.
+- `RECORD_RECV_TIME`: Turn receive-time recording on or off for the super table. The setting applies to all child tables. See the notes under [Create a Supertable](#create-a-supertable).
 - `ADD BASE ON` / `DROP BASE ON`: Modify the inheritance relationship of a virtual supertable. For details, see [Virtual Table Inheritance](./04-virtualtable.md#alter-inheritance).
 
 :::important
@@ -307,6 +317,29 @@ ALTER STABLE stb_name MODIFY TAG tag_name data_type(length);
 
 - The specified column must be of a variable-length type such as `BINARY`, `VARCHAR`, or `NCHAR`.
 - The new length must be greater than the existing length. You cannot make a column shorter.
+
+### Record Receive Time
+
+The table option `RECORD_RECV_TIME` controls whether the time when data reaches the server is recorded. It can be specified when creating a super table or changed later:
+
+```sql
+-- Enable when creating the super table
+CREATE STABLE meters (ts TIMESTAMP, current FLOAT, voltage INT, phase FLOAT)
+  TAGS (location BINARY(64), groupId INT) RECORD_RECV_TIME 1;
+
+-- Enable or disable on an existing super table; applies to all child tables
+ALTER STABLE meters RECORD_RECV_TIME 1;
+ALTER STABLE meters RECORD_RECV_TIME 0;
+
+-- Check the current value
+SHOW CREATE STABLE meters;
+
+-- Query the receive time
+SELECT tbname, ts, _recv_time FROM meters
+  WHERE _recv_time >= '2026-11-20 00:00:00' AND _recv_time < '2026-11-20 01:00:00';
+```
+
+When enabled, every row written to the super table and all its child tables records the time when the server received it, which can be queried through the `_recv_time` pseudo column. The receive time is unrelated to the data timestamp `ts`, and `_recv_time - ts` for backfilled historical data is not the link latency. Rows written before the option was enabled read `NULL`. When the option is changed on a super table, the change takes effect on each vgroup in turn; wait until it completes before querying or comparing data.
 
 ### Querying Supertables
 

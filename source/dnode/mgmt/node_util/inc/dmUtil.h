@@ -233,6 +233,8 @@ void        dmGetMonitorSystemInfo(SMonSysInfo *pInfo);
 // dmFile.c
 int32_t dmReadFile(const char *path, const char *name, bool *pDeployed);
 int32_t dmReadFileJson(const char *path, const char *name, SJson **ppJson, bool* deployed);
+int32_t dmReadFileJsonWithEncrypted(const char *path, const char *name, SJson **ppJson, bool *deployed,
+                                    bool *encrypted);
 int32_t dmWriteFile(const char *path, const char *name, bool deployed);
 int32_t dmWriteFileWithEncrypted(const char *path, const char *name, bool deployed, bool encrypted);
 int32_t dmWriteFileJson(const char *path, const char *name, SJson *pJson);
@@ -259,6 +261,7 @@ int32_t dmCheckEpSetInCluster(SDnodeData *pData, int32_t nodeId, const SEpSet *p
 void    dmGetDnodeEp(void *pData, int32_t dnodeId, char *pEp, char *pFqdn, uint16_t *pPort);
 int32_t dmUpdateEncryptKey(char *key, bool toLogFile);
 int32_t dmGetEncryptKey();
+int32_t dmApplyKeySyncRsp(const SKeySyncRsp *rsp);
 
 SEpSet* dmGetSynEpset(int32_t leaderId);
 #ifdef __cplusplus

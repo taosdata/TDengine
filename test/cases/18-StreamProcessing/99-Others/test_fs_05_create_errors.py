@@ -42,26 +42,30 @@ from federated_query_common import (  # noqa: E402
 )
 
 sys.path.insert(0, "cases/18-StreamProcessing/99-Others")
-from fs_common import ensure_snode  # noqa: E402
+from fs_common import (  # noqa: E402
+    create_sink_dbs,
+    drop_sink_dbs,
+    ensure_snode,
+)
 
 
 class TestFsCreateErrors(FederatedQueryTestMixin):
     """FS §4.7.1 + §4.4 — CREATE STREAM validation errors."""
 
     DB = "fs_cerr"
+    NS_DB = DB + "_ns"
 
     @classmethod
     def setup_class(cls):
         cls.env = ExtSrcEnv()
         cls.env.ensure_env()
         ensure_snode()
-        tdSql.execute(f"DROP DATABASE IF EXISTS {cls.DB}")
-        tdSql.execute(f"CREATE DATABASE {cls.DB} PRECISION 'ms'")
+        create_sink_dbs(cls.DB, cls.NS_DB)
 
     @classmethod
     def teardown_class(cls):
         try:
-            tdSql.execute(f"DROP DATABASE IF EXISTS {cls.DB}")
+            drop_sink_dbs(cls.DB, cls.NS_DB)
         finally:
             cls.env.teardown_env()
 
@@ -180,12 +184,12 @@ class TestFsCreateErrors(FederatedQueryTestMixin):
                 'src_t val=1i 1704067200000000000',
             ])
             self._mk_influx_real(src, database=db)
-            tdSql.execute(f"USE {self.DB}")
+            tdSql.execute(f"USE {self.NS_DB}")
             # 'val' is a field, not a tag — must be rejected per FS §4.4.
             sql = (
                 f"CREATE STREAM s_cerr004 INTERVAL(1m) SLIDING(1m) "
                 f"FROM {src}.{db}.src_t PARTITION BY val "
-                f"INTO {self.DB}.sink_cerr004 AS "
+                f"INTO {self.NS_DB}.sink_cerr004 AS "
                 f"SELECT _twstart AS ts, COUNT(*) FROM %%trows"
             )
             tdSql.error(sql)
@@ -220,13 +224,13 @@ class TestFsCreateErrors(FederatedQueryTestMixin):
                 'src_t,host=a,region=x val=1i 1704067200000000000',
             ])
             self._mk_influx_real(src, database=db)
-            tdSql.execute(f"USE {self.DB}")
+            tdSql.execute(f"USE {self.NS_DB}")
             # 'host' is one tag of two (host, region) -> a tag subset, not
             # tbname/all-tags, so tbname must not resolve here.
             sql = (
                 f"CREATE STREAM s_cerr007 INTERVAL(1m) SLIDING(1m) "
                 f"FROM {src}.{db}.src_t PARTITION BY host "
-                f"INTO {self.DB}.sink_cerr007 "
+                f"INTO {self.NS_DB}.sink_cerr007 "
                 f"OUTPUT_SUBTABLE(CONCAT('h_', tbname)) AS "
                 f"SELECT _twstart AS ts, COUNT(*) FROM %%trows"
             )
@@ -259,13 +263,13 @@ class TestFsCreateErrors(FederatedQueryTestMixin):
                 'src_t,host=a,region=x val=1i 1704067200000000000',
             ])
             self._mk_influx_real(src, database=db)
-            tdSql.execute(f"USE {self.DB}")
+            tdSql.execute(f"USE {self.NS_DB}")
             # 'host' is one tag of two (host, region) -> a tag subset, not
             # tbname/all-tags, so tbname must not resolve here.
             sql = (
                 f"CREATE STREAM s_cerr007 INTERVAL(1m) SLIDING(1m) "
                 f"FROM {src}.{db}.src_t PARTITION BY upper(tbname) "
-                f"INTO {self.DB}.sink_cerr007 AS "
+                f"INTO {self.NS_DB}.sink_cerr007 AS "
                 f"SELECT _twstart AS ts, COUNT(*) FROM %%trows"
             )
             tdSql.error(sql)
@@ -442,12 +446,12 @@ class TestFsCreateErrors(FederatedQueryTestMixin):
                 "src_t,host=a val=1i 1704067200000000000",
             ])
             self._mk_influx_real(src, database=db)
-            tdSql.execute(f"USE {self.DB}")
+            tdSql.execute(f"USE {self.NS_DB}")
             sql = (
                 f"CREATE STREAM s_cerr011 INTERVAL(1m) SLIDING(1m) "
                 f"FROM {src}.{db}.src_t "
                 f"STREAM_OPTIONS(PRE_FILTER(abs(val) > 0)) "
-                f"INTO {self.DB}.sink_cerr011 AS "
+                f"INTO {self.NS_DB}.sink_cerr011 AS "
                 f"SELECT _twstart AS ts, COUNT(*) FROM %%trows"
             )
             tdSql.error(sql)
@@ -463,7 +467,7 @@ class TestFsCreateErrors(FederatedQueryTestMixin):
                     f"CREATE STREAM s_cerr011b INTERVAL(1m) SLIDING(1m) "
                     f"FROM {src}.{db}.src_t "
                     f"STREAM_OPTIONS(PRE_FILTER({expr})) "
-                    f"INTO {self.DB}.sink_cerr011b AS "
+                    f"INTO {self.NS_DB}.sink_cerr011b AS "
                     f"SELECT _twstart AS ts, COUNT(*) FROM %%trows"
                 )
                 tdSql.error(sql)
@@ -499,12 +503,12 @@ class TestFsCreateErrors(FederatedQueryTestMixin):
                 "src_t,host=a val=1i 1704067200000000000",
             ])
             self._mk_influx_real(src, database=db)
-            tdSql.execute(f"USE {self.DB}")
+            tdSql.execute(f"USE {self.NS_DB}")
             sql = (
                 f"CREATE STREAM s_cerr012 INTERVAL(1m) SLIDING(1m) "
                 f"FROM {src}.{db}.src_t "
                 f"STREAM_OPTIONS(PRE_FILTER(time >= '2023-01-01 00:00:00')) "
-                f"INTO {self.DB}.sink_cerr012 AS "
+                f"INTO {self.NS_DB}.sink_cerr012 AS "
                 f"SELECT _twstart AS ts, COUNT(*) FROM %%trows"
             )
             tdSql.execute(sql)
@@ -515,7 +519,7 @@ class TestFsCreateErrors(FederatedQueryTestMixin):
                 f"CREATE STREAM s_cerr012b INTERVAL(1m) SLIDING(1m) "
                 f"FROM {src}.{db}.src_t "
                 f"STREAM_OPTIONS(PRE_FILTER(time >= 'not-a-time')) "
-                f"INTO {self.DB}.sink_cerr012b AS "
+                f"INTO {self.NS_DB}.sink_cerr012b AS "
                 f"SELECT _twstart AS ts, COUNT(*) FROM %%trows"
             )
             tdSql.error(sql)
@@ -555,7 +559,7 @@ class TestFsCreateErrors(FederatedQueryTestMixin):
                 "src_t,host=a,zone=b val=1i 1704067200000000000",
             ])
             self._mk_influx_real(src, database=db)
-            tdSql.execute(f"USE {self.DB}")
+            tdSql.execute(f"USE {self.NS_DB}")
             # InfluxDB extracts the time range of every branch with the same
             # intersection rule regardless of AND/OR, so a disjunction of two
             # disjoint time bounds becomes an empty range and the rows vanish.
@@ -578,7 +582,7 @@ class TestFsCreateErrors(FederatedQueryTestMixin):
                     f"CREATE STREAM s_cerr013 INTERVAL(1m) SLIDING(1m) "
                     f"FROM {src}.{db}.src_t "
                     f"STREAM_OPTIONS(PRE_FILTER({expr})) "
-                    f"INTO {self.DB}.sink_cerr013 AS "
+                    f"INTO {self.NS_DB}.sink_cerr013 AS "
                     f"SELECT _twstart AS ts, COUNT(*) FROM %%trows"
                 )
                 tdSql.error(sql)
@@ -590,7 +594,7 @@ class TestFsCreateErrors(FederatedQueryTestMixin):
                 f"FROM {src}.{db}.src_t "
                 f"STREAM_OPTIONS(PRE_FILTER(time >= '2023-01-01 00:00:00' "
                 f"AND (val > 0 OR host = 'a'))) "
-                f"INTO {self.DB}.sink_cerr013ok AS "
+                f"INTO {self.NS_DB}.sink_cerr013ok AS "
                 f"SELECT _twstart AS ts, COUNT(*) FROM %%trows"
             )
             tdSql.execute(sql)

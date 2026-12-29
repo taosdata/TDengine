@@ -40,6 +40,7 @@ struct STaosQueue {
   int64_t       threadId;
   int64_t       memLimit;
   int64_t       itemLimit;
+  uint64_t      membershipGeneration;
   TdThreadMutex mutex;
 };
 
@@ -47,9 +48,13 @@ struct STaosQset {
   STaosQueue   *head;
   STaosQueue   *current;
   TdThreadMutex mutex;
+  TdThreadCond  readerCond;
   tsem_t        sem;
   int32_t       numOfQueues;
   int32_t       numOfItems;
+  int32_t       waitingReaders;
+  uint64_t      nextMembershipGeneration;
+  bool          closing;
 };
 
 struct STaosQall {
@@ -377,9 +382,22 @@ int32_t taosOpenQset(STaosQset **qset) {
     return terrno;
   }
 
-  (void)taosThreadMutexInit(&(*qset)->mutex, NULL);
-  if (tsem_init(&(*qset)->sem, 0, 0) != 0) {
+  if (taosThreadMutexInit(&(*qset)->mutex, NULL) != TSDB_CODE_SUCCESS) {
     taosMemoryFree(*qset);
+    *qset = NULL;
+    return terrno;
+  }
+  if (taosThreadCondInit(&(*qset)->readerCond, NULL) != TSDB_CODE_SUCCESS) {
+    (void)taosThreadMutexDestroy(&(*qset)->mutex);
+    taosMemoryFree(*qset);
+    *qset = NULL;
+    return terrno;
+  }
+  if (tsem_init(&(*qset)->sem, 0, 0) != 0) {
+    (void)taosThreadCondDestroy(&(*qset)->readerCond);
+    (void)taosThreadMutexDestroy(&(*qset)->mutex);
+    taosMemoryFree(*qset);
+    *qset = NULL;
     return terrno;
   }
 
@@ -392,16 +410,33 @@ void taosCloseQset(STaosQset *qset) {
 
   // remove all the queues from qset
   (void)taosThreadMutexLock(&qset->mutex);
+  qset->closing = true;
   while (qset->head) {
     STaosQueue *queue = qset->head;
     qset->head = qset->head->next;
 
     queue->qset = NULL;
     queue->next = NULL;
+    queue->membershipGeneration = 0;
+  }
+  int32_t waitingReaders = qset->waitingReaders;
+  for (int32_t i = 0; i < waitingReaders; ++i) {
+    if (tsem_post(&qset->sem) != TSDB_CODE_SUCCESS) {
+      uError("failed to wake query qset reader:%d, qset:%p", i, qset);
+      break;
+    }
+  }
+  while (qset->waitingReaders > 0) {
+    int32_t waitCode = taosThreadCondWait(&qset->readerCond, &qset->mutex);
+    if (waitCode != TSDB_CODE_SUCCESS) {
+      uError("failed to wait query qset readers, qset:%p, code:%s", qset, tstrerror(waitCode));
+      break;
+    }
   }
   (void)taosThreadMutexUnlock(&qset->mutex);
 
   (void)taosThreadMutexDestroy(&qset->mutex);
+  (void)taosThreadCondDestroy(&qset->readerCond);
   if (tsem_destroy(&qset->sem) != 0) {
     uError("failed to destroy semaphore for qset:%p", qset);
   }
@@ -420,12 +455,17 @@ void taosQsetThreadResume(STaosQset *qset) {
 }
 
 int32_t taosAddIntoQset(STaosQset *qset, STaosQueue *queue, void *ahandle) {
-  if (queue->qset) return TSDB_CODE_INVALID_PARA;
+  if (qset == NULL || queue == NULL || queue->qset) return TSDB_CODE_INVALID_PARA;
 
   (void)taosThreadMutexLock(&qset->mutex);
+  if (qset->closing) {
+    (void)taosThreadMutexUnlock(&qset->mutex);
+    return TSDB_CODE_INVALID_PARA;
+  }
 
   queue->next = qset->head;
   queue->ahandle = ahandle;
+  queue->membershipGeneration = ++qset->nextMembershipGeneration;
   qset->head = queue;
   qset->numOfQueues++;
 
@@ -470,6 +510,7 @@ void taosRemoveFromQset(STaosQset *qset, STaosQueue *queue) {
       (void)taosThreadMutexLock(&queue->mutex);
       (void)atomic_sub_fetch_32(&qset->numOfItems, queue->numOfItems);
       queue->qset = NULL;
+      queue->membershipGeneration = 0;
       queue->next = NULL;
       (void)taosThreadMutexUnlock(&queue->mutex);
     }
@@ -511,7 +552,6 @@ int32_t taosReadQitemFromQset(STaosQset *qset, void **ppItem, SQueueInfo *qinfo)
 
       queue->head = pNode->next;
       if (queue->head == NULL) queue->tail = NULL;
-      // queue->numOfItems--;
       queue->memOfItems -= (pNode->size + pNode->dataSize);
       (void)atomic_sub_fetch_32(&qset->numOfItems, 1);
       code = 1;
@@ -526,6 +566,105 @@ int32_t taosReadQitemFromQset(STaosQset *qset, void **ppItem, SQueueInfo *qinfo)
   (void)taosThreadMutexUnlock(&qset->mutex);
 
   return code;
+}
+
+int32_t taosReadQitemFromQsetForQuery(STaosQset *qset, void **ppItem, SQueueInfo *qinfo,
+                                      SQueryGroupScheduleState *pState, FQitemQueryId fpGetQueryId) {
+  if (qset == NULL || ppItem == NULL || qinfo == NULL || pState == NULL || fpGetQueryId == NULL) {
+    uError("%s invalid parameter, qset:%p item:%p info:%p state:%p callback:%p", __func__, qset, ppItem, qinfo,
+           pState, fpGetQueryId);
+    return TSDB_CODE_INVALID_PARA;
+  }
+  *ppItem = NULL;
+  (void)taosThreadMutexLock(&qset->mutex);
+  if (qset->closing) {
+    (void)taosThreadMutexUnlock(&qset->mutex);
+    return TSDB_CODE_QRY_TASK_CTX_NOT_EXIST;
+  }
+  ++qset->waitingReaders;
+  (void)taosThreadMutexUnlock(&qset->mutex);
+  if (tsem_wait(&qset->sem) != 0) {
+    uError("failed to wait semaphore for query qset:%p", qset);
+    (void)taosThreadMutexLock(&qset->mutex);
+    if (qset->waitingReaders > 0) {
+      --qset->waitingReaders;
+      (void)taosThreadCondSignal(&qset->readerCond);
+    }
+    (void)taosThreadMutexUnlock(&qset->mutex);
+    return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+  }
+  (void)taosThreadMutexLock(&qset->mutex);
+  --qset->waitingReaders;
+  if (qset->closing || qset->waitingReaders == 0) {
+    (void)taosThreadCondBroadcast(&qset->readerCond);
+  }
+  taosWLockLatch(&pState->lock);
+  if (qset->closing) {
+    taosWUnLockLatch(&pState->lock);
+    (void)taosThreadMutexUnlock(&qset->mutex);
+    return TSDB_CODE_QRY_TASK_CTX_NOT_EXIST;
+  }
+
+  STaosQueue *selected = NULL;
+  if (pState->lastQueue != NULL) {
+    for (STaosQueue *queue = qset->head; queue != NULL; queue = queue->next) {
+      if (queue == pState->lastQueue && queue->membershipGeneration == pState->lastQueueMembershipGeneration) {
+        selected = queue;
+        break;
+      }
+    }
+  }
+  if (selected != NULL) {
+    (void)taosThreadMutexLock(&selected->mutex);
+    if (selected->head == NULL || fpGetQueryId(selected->head->item) != pState->lastProcessedQueryId) {
+      (void)taosThreadMutexUnlock(&selected->mutex);
+      selected = NULL;
+    }
+  }
+  if (selected == NULL) {
+    pState->lastQueue = NULL;
+    pState->lastQueueMembershipGeneration = 0;
+    for (int32_t i = 0; i < qset->numOfQueues; ++i) {
+      if (qset->current == NULL) qset->current = qset->head;
+      STaosQueue *queue = qset->current;
+      if (queue != NULL) qset->current = queue->next;
+      if (queue == NULL) break;
+      (void)taosThreadMutexLock(&queue->mutex);
+      if (queue->head != NULL) {
+        selected = queue;
+        break;
+      }
+      (void)taosThreadMutexUnlock(&queue->mutex);
+    }
+  }
+  if (selected == NULL || selected->head == NULL) {
+    if (selected != NULL) (void)taosThreadMutexUnlock(&selected->mutex);
+    bool closing = qset->closing;
+    taosWUnLockLatch(&pState->lock);
+    (void)taosThreadMutexUnlock(&qset->mutex);
+    if (!closing && tsem_post(&qset->sem) != 0) {
+      uError("failed to restore query qset semaphore:%p", qset);
+    }
+    return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+  }
+
+  STaosQnode *node = selected->head;
+  selected->head = node->next;
+  if (selected->head == NULL) selected->tail = NULL;
+  selected->memOfItems -= node->size + node->dataSize;
+  (void)atomic_sub_fetch_32(&qset->numOfItems, 1);
+  *ppItem = node->item;
+  qinfo->ahandle = selected->ahandle;
+  qinfo->fp = selected->itemFp;
+  qinfo->queue = selected;
+  qinfo->timestamp = node->timestamp;
+  pState->lastProcessedQueryId = fpGetQueryId(*ppItem);
+  pState->lastQueue = selected;
+  pState->lastQueueMembershipGeneration = selected->membershipGeneration;
+  (void)taosThreadMutexUnlock(&selected->mutex);
+  taosWUnLockLatch(&pState->lock);
+  (void)taosThreadMutexUnlock(&qset->mutex);
+  return 1;
 }
 
 int32_t taosReadAllQitemsFromQset(STaosQset *qset, STaosQall *qall, SQueueInfo *qinfo) {

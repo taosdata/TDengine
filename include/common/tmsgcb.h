@@ -25,6 +25,7 @@
 extern "C" {
 #endif
 
+typedef struct SSubQResultCache SSubQResultCache;
 typedef struct SRpcMsg        SRpcMsg;
 typedef struct SMgmtWrapper   SMgmtWrapper;
 typedef struct SRpcHandleInfo SRpcHandleInfo;
@@ -50,6 +51,7 @@ typedef enum {
   STREAM_TRIGGER_QUEUE,
   AUDIT_QUEUE,
   BACKUP_QUEUE,
+  XNODE_TASK_CHECK_QUEUE,
   QUEUE_MAX,
 } EQueueType;
 
@@ -73,6 +75,7 @@ typedef struct {
   // Borrowed from SDnode. Both fields are NULL or valid together; SMsgCb never releases them.
   SCorrelationRuntime*          pCorrelationRuntime;
   const SCorrelationRuntimeOps* pCorrelationOps;
+  SSubQResultCache*       pSubQCache;  // Borrowed from SDnode.
   PutToQueueFp            putToQueueFp;
   GetQueueSizeFp          qsizeFp;
   SendReqFp               sendReqFp;

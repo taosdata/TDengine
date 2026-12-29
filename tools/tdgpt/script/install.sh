@@ -334,6 +334,12 @@ function install_bin_and_lib() {
     ${csudo}cp -r "${script_dir}/skills/." "${install_main_dir}/skills/"
   fi
 
+  # Documentation files
+  if [ -d "${script_dir}/doc" ]; then
+    ${csudo}mkdir -p "${install_main_dir}/doc"
+    ${csudo}cp -r "${script_dir}/doc/." "${install_main_dir}/doc/"
+  fi
+
   # Handle rmtaosanode separately
   sed -i.bak \
   -e "s|/usr/local/taos/taosanode|${install_main_dir}|g" \

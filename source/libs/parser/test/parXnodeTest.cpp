@@ -285,6 +285,32 @@ TEST_F(ParserXnodeTest, restartXnode) {
   run("RESTART XNODE");
 }
 
+TEST_F(ParserXnodeTest, undrainXnode) {
+  login("root");
+  useDb("root", "test");
+
+  setCheckDdlFunc([](const SQuery* pQuery, ParserStage stage) {
+    ASSERT_EQ(nodeType(pQuery->pRoot), QUERY_NODE_UNDRAIN_XNODE_STMT);
+    ASSERT_EQ(pQuery->pCmdMsg->msgType, TDMT_MND_UNDRAIN_XNODE);
+
+    SMDrainXnodeReq req = {0};
+    ASSERT_EQ(tDeserializeSMDrainXnodeReq(pQuery->pCmdMsg->pMsg, pQuery->pCmdMsg->msgLen, &req),
+              TSDB_CODE_SUCCESS);
+    EXPECT_EQ(req.xnodeId, 42);
+    tFreeSMDrainXnodeReq(&req);
+  });
+
+  run("UNDRAIN XNODE 42");
+}
+
+TEST_F(ParserXnodeTest, undrainXnodeRejectsInvalidId) {
+  login("root");
+  useDb("root", "test");
+
+  run("UNDRAIN XNODE 0", TSDB_CODE_PAR_SYNTAX_ERROR, PARSER_STAGE_PARSE);
+  run("UNDRAIN XNODE -1", TSDB_CODE_PAR_SYNTAX_ERROR, PARSER_STAGE_PARSE);
+}
+
 TEST_F(ParserXnodeTest, taskDsnSqlEscapesAreDecoded) {
   login("root");
   useDb("root", "test");
@@ -426,6 +452,88 @@ TEST_F(ParserXnodeTest, alterTaskParseErrorsReleaseInputs) {
   run("ALTER XNODE TASK 1 FROM 'source' TO '" + sink + "'", TSDB_CODE_PAR_SYNTAX_ERROR, PARSER_STAGE_PARSE);
 }
 
+TEST_F(ParserXnodeTest, planConditionDoesNotChangeJobConfig) {
+  useDb("root", "test");
+  const char* expected = nullptr;
+  setCheckDdlFunc([&](const SQuery* pQuery, ParserStage stage) {
+    ASSERT_EQ(pQuery->pCmdMsg->msgType, TDMT_MND_CREATE_XNODE_JOB);
+    SMCreateXnodeJobReq req = {};
+    ASSERT_EQ(tDeserializeSMCreateXnodeJobReq(pQuery->pCmdMsg->pMsg, pQuery->pCmdMsg->msgLen, &req),
+              TSDB_CODE_SUCCESS);
+    EXPECT_EQ(req.tid, 17);
+    EXPECT_EQ(req.xnodeId, 5);
+    EXPECT_EQ(req.via, 0);
+    EXPECT_STREQ(req.config.ptr, "{}");
+    EXPECT_STREQ(req.control.ptr, expected);
+    tFreeSMCreateXnodeJobReq(&req);
+  });
+  run("CREATE XNODE JOB ON 17 WITH CONFIG '{}' XNODE_ID 5");
+  expected = "2:123456";
+  run("CREATE XNODE JOB ON 17 WITH CONFIG '{}' XNODE_ID 5 XNODE_CONTROL '2:123456'");
+}
+
+TEST_F(ParserXnodeTest, taskControlConditionIsNotAStatusOrReason) {
+  useDb("root", "test");
+  const char* expected = nullptr;
+  setCheckDdlFunc([&](const SQuery* pQuery, ParserStage stage) {
+    ASSERT_EQ(pQuery->pCmdMsg->msgType, TDMT_MND_UPDATE_XNODE_TASK);
+    SMUpdateXnodeTaskReq req = {};
+    ASSERT_EQ(tDeserializeSMUpdateXnodeTaskReq(pQuery->pCmdMsg->pMsg, pQuery->pCmdMsg->msgLen, &req),
+              TSDB_CODE_SUCCESS);
+    EXPECT_EQ(req.tid, 17);
+    EXPECT_STREQ(req.status.ptr, "cleanup_done");
+    EXPECT_STREQ(req.control.ptr, expected);
+    EXPECT_EQ(req.reason.ptr, nullptr);
+    tFreeSMUpdateXnodeTaskReq(&req);
+  });
+  run("ALTER XNODE TASK 17 WITH status 'cleanup_done'");
+  expected = "v2:123456";
+  run("ALTER XNODE TASK 17 WITH status 'cleanup_done' xnode_control 'v2:123456'");
+}
+
+TEST_F(ParserXnodeTest, editTaskCarriesConditionOnTheControlQueue) {
+  useDb("root", "test");
+  const char* expected = "edit:stop:100:110";
+  setCheckDdlFunc([&](const SQuery* pQuery, ParserStage stage) {
+    ASSERT_EQ(pQuery->pCmdMsg->msgType, TDMT_MND_EDIT_XNODE_TASK);
+    SMUpdateXnodeTaskReq req = {};
+    ASSERT_EQ(tDeserializeSMUpdateXnodeTaskReq(pQuery->pCmdMsg->pMsg, pQuery->pCmdMsg->msgLen, &req),
+              TSDB_CODE_SUCCESS);
+    EXPECT_EQ(req.tid, 17);
+    EXPECT_STREQ(req.control.ptr, expected);
+    EXPECT_EQ(req.status.ptr, nullptr);
+    if (strcmp(expected, "edit:start:100:120") == 0) {
+      EXPECT_EQ(req.via, 42);
+      EXPECT_STREQ(req.sink.cstr.ptr, "taos:///target");
+    } else {
+      EXPECT_EQ(req.source.cstr.ptr, nullptr);
+      EXPECT_EQ(req.sink.cstr.ptr, nullptr);
+    }
+    tFreeSMUpdateXnodeTaskReq(&req);
+  });
+  run("ALTER XNODE TASK 17 WITH XNODE_CONTROL 'edit:stop:100:110'");
+  expected = "edit:start:100:120";
+  run("ALTER XNODE TASK 17 FROM 'mqtt://host/topic' TO 'taos:///target' WITH VIA 42 XNODE_CONTROL 'edit:start:100:120'");
+}
+
+TEST_F(ParserXnodeTest, controllerConfirmationIsNotATaskWrite) {
+  useDb("root", "test");
+  const char* expected = "lease:00112233445566778899aabbccddeeff:"
+                         "0e7b57ce478f3f9719b39baf892f8fd613daa2dbba48f3cd920f83d72dc73f32";
+  setCheckDdlFunc([&](const SQuery* pQuery, ParserStage stage) {
+    ASSERT_EQ(pQuery->pCmdMsg->msgType, TDMT_MND_XNODE_CONFIRM_CONTROLLER);
+    SMUpdateXnodeTaskReq req = {};
+    ASSERT_EQ(tDeserializeSMUpdateXnodeTaskReq(pQuery->pCmdMsg->pMsg, pQuery->pCmdMsg->msgLen, &req),
+              TSDB_CODE_SUCCESS);
+    EXPECT_EQ(req.tid, 0);
+    EXPECT_STREQ(req.control.ptr, expected);
+    EXPECT_EQ(req.status.ptr, nullptr);
+    tFreeSMUpdateXnodeTaskReq(&req);
+  });
+  run("ALTER XNODE TASK 0 WITH XNODE_CONTROL 'lease:00112233445566778899aabbccddeeff:"
+      "0e7b57ce478f3f9719b39baf892f8fd613daa2dbba48f3cd920f83d72dc73f32'");
+}
+
 TEST_F(ParserXnodeTest, alterTaskRejectsImmutableType) {
   login("root");
   useDb("root", "test");
@@ -473,6 +581,34 @@ TEST_F(ParserXnodeTest, emptyTaskIoIsRejected) {
   for (const string& statement : statements) {
     run(statement, TSDB_CODE_PAR_SYNTAX_ERROR, PARSER_STAGE_PARSE);
   }
+}
+
+TEST_F(ParserXnodeTest, controlViewIsQueryLocal) {
+  login("root");
+  useDb("root", "test");
+  auto check = [&](int mode, int count) {
+    setCheckDdlFunc([=](const SQuery* query, ParserStage stage) {
+      if (stage != PARSER_STAGE_TRANSLATE) return;
+      ASSERT_EQ(nodeType(query->pRoot), QUERY_NODE_SELECT_STMT);
+      EXPECT_EQ(query->xnodeDsnOutputMode, mode);
+      const auto* select = reinterpret_cast<const SSelectStmt*>(query->pRoot);
+      EXPECT_EQ(LIST_LENGTH(select->pProjectionList), count);
+    });
+  };
+  check(XNODE_SHOW_CONTROL_VIEW, 6);
+  run("SHOW XNODES WITH CONTROL_VIEW");
+  check(XNODE_DSN_OUTPUT_DEFAULT, 5);
+  run("SHOW XNODES");
+  check(XNODE_SHOW_CONTROL_VIEW, 20);
+  runClonedAst("show xnode tasks with control_view where id = 1");
+  check(XNODE_DSN_OUTPUT_ENCRYPTED, 15);
+  run("SHOW XNODE TASKS WITH ENCRYPTED");
+  check(XNODE_SHOW_CONTROL_VIEW | XNODE_DSN_OUTPUT_ENCRYPTED, 13);
+  run("SHOW XNODE JOBS WITH CONTROL_VIEW, ENCRYPTED WHERE task_id = 1");
+  check(XNODE_DSN_OUTPUT_DEFAULT, 10);
+  run("SHOW XNODE JOBS");
+  runParseOnly("SHOW XNODE AGENTS WITH CONTROL_VIEW", TSDB_CODE_PAR_SYNTAX_ERROR);
+  runParseOnly("SHOW XNODE TASKS WITH CONTROL_VIEW, CONTROL_VIEW", TSDB_CODE_PAR_SYNTAX_ERROR);
 }
 
 TEST_F(ParserXnodeTest, showXnodeDsnOutputModeIsPropagated) {

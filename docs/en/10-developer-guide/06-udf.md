@@ -170,10 +170,10 @@ int32_t aggfn_destroy() {
 ### Compilation
 
 In TDengine, to implement UDF, you need to write C language source code and compile it into a dynamic link library file according to TDengine's specifications.
-Prepare the UDF source code `bit_and.c` as described earlier. For example, on a Linux operating system, execute the following command to compile into a dynamic link library file.
+Prepare the UDF source code `bitand.c` as described earlier. For example, on a Linux operating system, execute the following command to compile into a dynamic link library file.
 
 ```shell
-gcc -g -O0 -fPIC -shared bit_and.c -o libbitand.so
+gcc -g -O0 -fPIC -shared bitand.c -o libbitand.so
 ```
 
 It is recommended to use GCC version 7.5 or above to ensure reliable operation.
@@ -242,13 +242,13 @@ To better operate the above data structures, some convenience functions are prov
 
 #### Scalar Function Example
 
-`bit_and` implements the bitwise AND function for multiple columns. If there is only one column, it returns that column. `bit_and` ignores null values.
+`bitand` implements the bitwise AND function for multiple columns. If there is only one column, it returns that column. `bitand` ignores null values.
 
 <details>
-<summary>bit_and.c</summary>
+<summary>bitand.c</summary>
 
 ```c
-{{#include docs/examples/udf/bit_and.c}}
+{{#include docs/examples/udf/bitand.c}}
 ```
 
 </details>

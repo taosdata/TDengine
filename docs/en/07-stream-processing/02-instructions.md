@@ -74,8 +74,11 @@ Recalculation can be either automatic or manual. If automatic recalculation is n
 Manual recalculation must be explicitly initiated by the user and can be started with an SQL command when needed.
 
 ```sql
-RECALCULATE STREAM [db_name.]stream_name FROM start_time [TO end_time];
+RECALCULATE STREAM [db_name.]stream_name FROM start_time [TO end_time]
+  [NOTIFY_OPTIONS(NOTIFY_HISTORY)];
 ```
+
+Append `NOTIFY_OPTIONS(NOTIFY_HISTORY)` to enable historical notifications for this recalculation. The recalculation uses the stream’s existing WebSocket addresses, event types, and filters. The stream must already have a notification address when the option is specified. Omit the option to inherit the stream’s `NOTIFY_HISTORY` setting.
 
 Notes:
 
@@ -97,6 +100,12 @@ Out-of-order data refers to records written to the trigger table in a non-sequen
 | Periodic trigger<br/>Sliding trigger<br/>Count window trigger whose sliding step is not 1 | Ignored; no processing performed.                            |
 | Count window trigger whose sliding step is 1, such as `COUNT_WINDOW(1)` or `COUNT_WINDOW(n, 1)` | Default: Handled through recalculation.<br/>Optional: Ignored with `STREAM_OPTIONS(IGNORE_DISORDER)`. |
 | Other window triggers                                        | Default: Handled through recalculation.<br/>Optional: Ignored; no processing performed. |
+
+#### Archive Writes {#archive-writes}
+
+When `INSERT ... ARCHIVE SELECT` writes into a single existing subtable, the real-time increment of stream processing ignores this write. The write is not treated as real-time data that triggers computation, and it is not treated as out-of-order data that triggers recalculation. Later writes to the same subtable without `ARCHIVE` still trigger stream processing. For syntax and limits, see [Archive Query Insert](../05-tdengine-sql/03-data-write/01-insert.md#archive-query-insert).
+
+After a successful archive write, the data is stored and can be read immediately by a normal query. Subscriptions still receive these rows by default. If the stream enables `FILL_HISTORY` or `FILL_HISTORY_FIRST`, or if recovery or manual recalculation occurs, computation may still read archive rows that have already been stored. An archive write does not undo real-time computation results that have already been triggered.
 
 #### Data Updates
 
@@ -199,6 +208,17 @@ The following rules and limitations apply to stream processing:
 - Grouping by regular data columns is not yet supported.
 - The Geometry data type is not yet supported.
 - The ON_FAILURE_PAUSE option in NOTIFY_OPTIONS is not yet supported.
+
+### Notification Persistence
+
+`NOTIFY_PERSIST` persists event notifications to a notification database. Rules and limitations:
+
+- The target database must already exist. The notification table stores timestamps in the database's `ms`, `us`, or `ns` precision. Stream creation creates the shared `stream_notifications` supertable and the stream's notification child table as needed.
+- Before enabling notification persistence, upgrade every node in the cluster to a version that supports the feature.
+- Object ownership: notification child tables are owned by stream ID and are deleted with UID-conditional checks; tables with unknown identity or same-name replacements are never reused. The notification database, the `stream_notifications` super table, and each stream's child table are never created or rebuilt at runtime. After a manual drop or replacement, the old stream keeps reporting target invalid instead of writing to a same-name new object; recreate the affected stream manually.
+- `DROP STREAM` keeps the notification child table and its history. Dropping the stream's database removes the notification tables in that database. Notification history in other databases remains queryable. Recreating a stream with the same name creates a new child table.
+- A nested-window trigger can stage up to 1 MiB per batch for persistence. If adding an event would exceed this limit, its persisted copy is discarded and cannot be recovered by querying the notification table. The event can still be pushed when a notification URL is configured.
+- Failure boundary: a persistence failure does not pause the stream or change the push result. Notification commits, result-table writes, and source writes can succeed or fail independently. Crashes, storage failures, retention cleanup, and deletion of notification tables can make notifications unrecoverable. Logs aid diagnosis only. There is no notification-loss counter or reliable audit ledger.
 
 ### Compatibility Notes
 

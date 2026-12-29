@@ -19,6 +19,7 @@
 #include "query.h"
 #include "tglobal.h"
 #include "tmsg.h"
+#include "tdTestSeam.h"
 #include "trpc.h"
 #include "tsched.h"
 #include "tworker.h"
@@ -226,6 +227,11 @@ bool tIsValidSchema(struct SSchema* pSchema, int32_t numOfCols, int32_t numOfTag
 }
 
 static STaskQueue taskQueue = {0};
+/* One thread, one FIFO: server messages that describe the same stream (fetch responses) must be
+ * handled in the order they were received. A worker pool picks queued items in order but runs
+ * them concurrently, so a small response can overtake a large one and an end marker can be
+ * processed before the block that precedes it. */
+static STaskQueue serialTaskQueue = {0};
 static int32_t    shutdownSentinel = 0;
 
 bool beginAsyncWorkShutdown() {
@@ -265,12 +271,29 @@ int32_t initTaskQueue() {
     return -1;
   }
 
+  memset(&serialTaskQueue, 0, sizeof(serialTaskQueue));
+  serialTaskQueue.wrokrerPool.name = "rspWorkPool";
+  serialTaskQueue.wrokrerPool.min = 1;
+  serialTaskQueue.wrokrerPool.max = 1;
+  int32_t sCode = tQueryAutoQWorkerInit(&serialTaskQueue.wrokrerPool);
+  if (TSDB_CODE_SUCCESS != sCode) {
+    qError("failed to init response thread");
+    return -1;
+  }
+
+  serialTaskQueue.pTaskQueue = tQueryAutoQWorkerAllocQueue(&serialTaskQueue.wrokrerPool, NULL, (FItem)processTaskQueue);
+  if (NULL == serialTaskQueue.pTaskQueue) {
+    qError("failed to init response task queue");
+    return -1;
+  }
+
   qInfo("task queue is initialized, numOfThreads: %d", tsNumOfTaskQueueThreads);
   return 0;
 }
 
 int32_t cleanupTaskQueue() {
   tQueryAutoQWorkerCleanup(&taskQueue.wrokrerPool);
+  tQueryAutoQWorkerCleanup(&serialTaskQueue.wrokrerPool);
   return 0;
 }
 
@@ -290,6 +313,30 @@ int32_t taosAsyncExec(__async_exec_fn_t execFn, void* execParam, int32_t* code) 
   pSchedMsg->msg = code;
 
   rc = taosWriteQitem(taskQueue.pTaskQueue, pSchedMsg);
+  if (rc) {
+    taosFreeQitem(pSchedMsg);
+  }
+
+  return rc;
+}
+
+/* Same contract as taosAsyncExec, but the work is performed by a single thread in FIFO order. */
+int32_t taosAsyncExecSerial(__async_exec_fn_t execFn, void* execParam, int32_t* code) {
+  SSchedMsg* pSchedMsg;
+  if (!mayCreateAsyncWork()) {
+    return TSDB_CODE_APP_IS_STOPPING;
+  }
+
+  int32_t rc = taosAllocateQitem(sizeof(SSchedMsg), DEF_QITEM, 0, (void**)&pSchedMsg);
+  if (rc) {
+    return rc;
+  }
+  pSchedMsg->fp = NULL;
+  pSchedMsg->ahandle = execFn;
+  pSchedMsg->thandle = execParam;
+  pSchedMsg->msg = code;
+
+  rc = taosWriteQitem(serialTaskQueue.pTaskQueue, pSchedMsg);
   if (rc) {
     taosFreeQitem(pSchedMsg);
   }
@@ -391,10 +438,15 @@ int32_t asyncSendMsgToServerExt(void* pTransporter, SEpSet* epSet, int64_t* pTra
     .info.ahandle = (void*)pInfo,
     .info.handle = pInfo->msgInfo.handle,
     .info.persistHandle = persistHandle,
+    .info.spreadThread = pInfo->msgInfo.spreadThread,
     .code = 0
   };
   TRACE_SET_ROOTID(&rpcMsg.info.traceId, pInfo->requestId);
-  TRACE_SET_MSGID(&rpcMsg.info.traceId, tGenIdPI64());
+  TRACE_SET_MSGID(&rpcMsg.info.traceId, pInfo->msgInfo.reqId != 0 ? pInfo->msgInfo.reqId : tGenIdPI64());
+  /* The message id travels in the trace header and is echoed back by the server, so it is the
+   * per-request identity a client can match a response against even when requests of one stream
+   * ride different connections. */
+  pInfo->msgInfo.reqId = rpcMsg.info.traceId.msgId;
   int32_t msgType = pInfo->msgType;
 
   int code = rpcSendRequestWithCtx(pTransporter, epSet, &rpcMsg, pTransporterId, rpcCtx);
@@ -407,6 +459,9 @@ int32_t asyncSendMsgToServerExt(void* pTransporter, SEpSet* epSet, int64_t* pTra
 }
 
 int32_t asyncSendMsgToServer(void* pTransporter, SEpSet* epSet, int64_t* pTransporterId, SMsgSendInfo* pInfo) {
+  TD_SEAM_RET(asyncSendMsgToServer,
+              int32_t (*)(void*, SEpSet*, int64_t*, SMsgSendInfo*),
+              (pTransporter, epSet, pTransporterId, pInfo));
   return asyncSendMsgToServerExt(pTransporter, epSet, pTransporterId, pInfo, false, NULL);
 }
 

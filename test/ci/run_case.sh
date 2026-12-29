@@ -104,7 +104,7 @@ if [[ -n "${XNODED_TEST_MOCK_MODE:-}" ]]; then
     _mock_source="${_SOURCE_BASE}/test/ci/mock_xnoded.c"
     _mock_dir="$(mktemp -d "${TMPDIR:-/tmp}/xnoded-mock.XXXXXX")" || exit 1
     _mock_binary="${_mock_dir}/xnoded"
-    if ! gcc -std=c11 -O2 -Wall -Wextra -Werror "${_mock_source}" -o "${_mock_binary}"; then
+    if ! gcc -std=c11 -O2 -Wall -Wextra -Werror "${_mock_source}" -o "${_mock_binary}" -lcrypto; then
         rm -rf "${_mock_dir}"
         echo "ERROR: failed to build mock xnoded: ${_mock_source}"
         exit 1
@@ -246,8 +246,7 @@ function _try_repo_connector() {
             return 2
         fi
         # detect_leaks=0：预载 libasan 后 LSan 会在进程退出时把解释器自身的分配报成
-        # 泄漏并以非零码退出，探针只关心能否 import 与来源校验（pytest.sh 靠管道 tee
-        # 吞掉该退出码，探针不能）
+        # 泄漏并以非零码退出，探针只关心能否 import 与来源校验。
         # 探针挂 timeout 兜底：import libtaos 阶段若阻塞会拖死整个用例（普通用例有
         # $TIMEOUT_CMD 保护，探针此前没有）；60s 覆盖 ASan 初始化的慢启动。镜像若
         # 缺少 coreutils timeout 则退回无界执行（不劣于引入 timeout 前），避免把

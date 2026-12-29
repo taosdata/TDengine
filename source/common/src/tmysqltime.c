@@ -481,6 +481,103 @@ static bool mysqlFormatToken(char token, const SMySqlCivilTime* civil, char* out
   }
 }
 
+int32_t tMysqlFormatTimeCivil(const SMySqlCivilTime* civil, const char* format, int32_t formatLen, char* output,
+                              int32_t capacity) {
+  if (civil == NULL || format == NULL || output == NULL || formatLen < 0 || capacity < 1) return -1;
+  int32_t length = 0;
+  output[0] = '\0';
+  if (civil->negativeTime) {
+    if (!mysqlAppend(output, capacity, &length, "-", 1)) return -1;
+  }
+  int32_t hour24 = civil->hour % 24;
+  int32_t hour12 = civil->hour % 12;
+  if (hour12 == 0) hour12 = 12;
+  for (int32_t i = 0; i < formatLen; ++i) {
+    if (format[i] != '%' || i + 1 >= formatLen) {
+      if (!mysqlAppend(output, capacity, &length, format + i, 1)) return -1;
+      continue;
+    }
+    char token = format[++i];
+    switch (token) {
+      case 'M':
+      case 'b':
+      case 'W':
+      case 'a':
+      case 'D':
+      case 'j':
+      case 'U':
+      case 'u':
+      case 'V':
+      case 'v':
+      case 'X':
+      case 'x':
+      case 'w':
+        return MYSQL_TIME_FORMAT_NULL;
+      case 'Y':
+        if (!mysqlAppend(output, capacity, &length, "0000", 4)) return -1;
+        break;
+      case 'y':
+      case 'm':
+      case 'd':
+        if (!mysqlAppend(output, capacity, &length, "00", 2)) return -1;
+        break;
+      case 'c':
+      case 'e':
+        if (!mysqlAppend(output, capacity, &length, "0", 1)) return -1;
+        break;
+      case 'H':
+        if (!mysqlAppendNumber(output, capacity, &length, civil->hour, 2)) return -1;
+        break;
+      case 'k':
+        if (!mysqlAppendNumber(output, capacity, &length, civil->hour, 1)) return -1;
+        break;
+      case 'h':
+      case 'I':
+        if (!mysqlAppendNumber(output, capacity, &length, hour12, 2)) return -1;
+        break;
+      case 'l':
+        if (!mysqlAppendNumber(output, capacity, &length, hour12, 1)) return -1;
+        break;
+      case 'i':
+        if (!mysqlAppendNumber(output, capacity, &length, civil->minute, 2)) return -1;
+        break;
+      case 's':
+      case 'S':
+        if (!mysqlAppendNumber(output, capacity, &length, civil->second, 2)) return -1;
+        break;
+      case 'f':
+        if (!mysqlAppendNumber(output, capacity, &length, civil->microsecond, 6)) return -1;
+        break;
+      case 'p':
+        if (!mysqlAppend(output, capacity, &length, hour24 < 12 ? "AM" : "PM", 2)) return -1;
+        break;
+      case 'T':
+        if (!mysqlAppendNumber(output, capacity, &length, civil->hour, 2) ||
+            !mysqlAppend(output, capacity, &length, ":", 1) ||
+            !mysqlAppendNumber(output, capacity, &length, civil->minute, 2) ||
+            !mysqlAppend(output, capacity, &length, ":", 1) ||
+            !mysqlAppendNumber(output, capacity, &length, civil->second, 2)) {
+          return -1;
+        }
+        break;
+      case 'r':
+        if (!mysqlAppendNumber(output, capacity, &length, hour12, 2) ||
+            !mysqlAppend(output, capacity, &length, ":", 1) ||
+            !mysqlAppendNumber(output, capacity, &length, civil->minute, 2) ||
+            !mysqlAppend(output, capacity, &length, ":", 1) ||
+            !mysqlAppendNumber(output, capacity, &length, civil->second, 2) ||
+            !mysqlAppend(output, capacity, &length, hour24 < 12 ? " AM" : " PM", 3)) {
+          return -1;
+        }
+        break;
+      default:
+        if (!mysqlAppend(output, capacity, &length, &token, 1)) return -1;
+        break;
+    }
+  }
+  return length;
+}
+
 int32_t tMysqlFormatCivil(const SMySqlCivilTime* civil, const char* format, int32_t formatLen, char* output,
                           int32_t capacity) {
   if (civil == NULL || format == NULL || output == NULL || formatLen < 0 || capacity < 1) return -1;
@@ -759,4 +856,81 @@ EMySqlTimeParseResult tMysqlParseCivilFormat(const char* text, int32_t len, cons
     result->day = 0;
   }
   return status;
+}
+
+// The only table of unit words. Indexed by EMySqlTimeUnit, so the entry order must match the enum.
+static const char* const kMysqlUnitWords[MYSQL_UNIT_INVALID] = {
+    "MICROSECOND",        "SECOND",          "MINUTE",          "HOUR",
+    "DAY",                "WEEK",            "MONTH",           "QUARTER",
+    "YEAR",               "SECOND_MICROSECOND", "MINUTE_MICROSECOND", "MINUTE_SECOND",
+    "HOUR_MICROSECOND",   "HOUR_SECOND",     "HOUR_MINUTE",     "DAY_MICROSECOND",
+    "DAY_SECOND",         "DAY_MINUTE",      "DAY_HOUR",        "YEAR_MONTH"};
+
+EMySqlTimeUnit tMysqlParseTimeUnit(const char* unit) {
+  if (unit == NULL || unit[0] == '\0') return MYSQL_UNIT_INVALID;
+  // Pick the single candidate from the first letter and the length (the few words that share both differ at one
+  // fixed position), then confirm it with one case-insensitive compare against the table. No scan over the table.
+  size_t         length = strlen(unit);
+  EMySqlTimeUnit candidate = MYSQL_UNIT_INVALID;
+  switch (toupper((unsigned char)unit[0])) {
+    case 'M':
+      switch (length) {
+        case 5: candidate = MYSQL_UNIT_MONTH; break;
+        case 6: candidate = MYSQL_UNIT_MINUTE; break;
+        case 11: candidate = MYSQL_UNIT_MICROSECOND; break;
+        case 13: candidate = MYSQL_UNIT_MINUTE_SECOND; break;
+        case 18: candidate = MYSQL_UNIT_MINUTE_MICROSECOND; break;
+        default: break;
+      }
+      break;
+    case 'S':
+      if (length == 6) candidate = MYSQL_UNIT_SECOND;
+      else if (length == 18) candidate = MYSQL_UNIT_SECOND_MICROSECOND;
+      break;
+    case 'H':
+      if (length == 4) candidate = MYSQL_UNIT_HOUR;
+      else if (length == 16) candidate = MYSQL_UNIT_HOUR_MICROSECOND;
+      else if (length == 11) {  // HOUR_SECOND / HOUR_MINUTE differ at index 5
+        candidate = toupper((unsigned char)unit[5]) == 'S' ? MYSQL_UNIT_HOUR_SECOND : MYSQL_UNIT_HOUR_MINUTE;
+      }
+      break;
+    case 'D':
+      if (length == 3) candidate = MYSQL_UNIT_DAY;
+      else if (length == 8) candidate = MYSQL_UNIT_DAY_HOUR;
+      else if (length == 15) candidate = MYSQL_UNIT_DAY_MICROSECOND;
+      else if (length == 10) {  // DAY_SECOND / DAY_MINUTE differ at index 4
+        candidate = toupper((unsigned char)unit[4]) == 'S' ? MYSQL_UNIT_DAY_SECOND : MYSQL_UNIT_DAY_MINUTE;
+      }
+      break;
+    case 'W':
+      if (length == 4) candidate = MYSQL_UNIT_WEEK;
+      break;
+    case 'Q':
+      if (length == 7) candidate = MYSQL_UNIT_QUARTER;
+      break;
+    case 'Y':
+      if (length == 4) candidate = MYSQL_UNIT_YEAR;
+      else if (length == 10) candidate = MYSQL_UNIT_YEAR_MONTH;
+      break;
+    default:
+      break;
+  }
+  return (candidate != MYSQL_UNIT_INVALID && strcasecmp(unit, kMysqlUnitWords[candidate]) == 0) ? candidate
+                                                                                                  : MYSQL_UNIT_INVALID;
+}
+
+EMySqlTimeUnit tMysqlParseTimeStampUnit(const char* unit) {
+  EMySqlTimeUnit parsed = tMysqlParseTimeUnit(unit);
+  return parsed <= MYSQL_UNIT_YEAR ? parsed : MYSQL_UNIT_INVALID;
+}
+
+int32_t tMysqlTimeStampUnitPrefixLen(const char* text, int32_t len) {
+  static const char prefix[] = "SQL_TSI_";
+  const int32_t     prefixLen = (int32_t)sizeof(prefix) - 1;
+  if (text == NULL || len <= prefixLen || 0 != strncasecmp(text, prefix, (size_t)prefixLen)) return 0;
+  if (len - prefixLen == (int32_t)strlen("MICROSECOND") &&
+      0 == strncasecmp(text + prefixLen, "MICROSECOND", (size_t)(len - prefixLen))) {
+    return 0;
+  }
+  return prefixLen;
 }

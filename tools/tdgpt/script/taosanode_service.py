@@ -360,6 +360,14 @@ def get_logger(name: str = "taosanode_service") -> logging.Logger:
     return _logger
 
 
+def _prepend_pythonpath(env: Dict[str, str], install_dir: str) -> None:
+    pythonpath = env.get("PYTHONPATH", "")
+    if not pythonpath:
+        env["PYTHONPATH"] = install_dir
+    elif pythonpath.partition(os.pathsep)[0] != install_dir:
+        env["PYTHONPATH"] = install_dir + os.pathsep + pythonpath
+
+
 class Config:
     """Configuration manager"""
 
@@ -425,13 +433,24 @@ class Config:
             spec.loader.exec_module(config_module)
 
             # Extract paths from config
+            configured_log_dir = getattr(config_module, 'log_dir', None)
+            app_log = getattr(config_module, 'app_log', None)
+            if configured_log_dir:
+                self.log_dir = configured_log_dir
+            elif app_log:
+                self.log_dir = os.path.dirname(os.path.abspath(app_log))
+
+            configured_data_dir = getattr(config_module, 'data_dir', None)
+            if configured_data_dir:
+                self.data_dir = configured_data_dir
+
             if hasattr(config_module, 'pidfile'):
                 self.pid_file = config_module.pidfile
             else:
                 self.pid_file = PID_FILE
 
-            if hasattr(config_module, 'app_log'):
-                self.app_log = config_module.app_log
+            if app_log:
+                self.app_log = app_log
             else:
                 self.app_log = os.path.join(self.log_dir, "taosanode.app.log")
 
@@ -905,11 +924,7 @@ class TaosanodeService:
         """Build a consistent runtime environment for import checks and service start."""
         env = os.environ.copy()
         env["TDGPT_CONF"] = self.config.config_path
-        lib_root = self.config.install_dir
-        existing_pythonpath = env.get("PYTHONPATH", "").strip()
-        env["PYTHONPATH"] = (
-            lib_root if not existing_pythonpath else lib_root + os.pathsep + existing_pythonpath
-        )
+        _prepend_pythonpath(env, self.config.install_dir)
         env["PYTHONIOENCODING"] = "utf-8"
         env.setdefault("PYTHONUTF8", "1")
         return env
@@ -1988,6 +2003,7 @@ class ModelService:
         cmd = [python_exe, script_path] + args
         worker_env = os.environ.copy()
         worker_env["TDGPT_MODEL_DIR"] = os.path.dirname(model_dir)
+        _prepend_pythonpath(worker_env, self.config.install_dir)
 
         # Log file with rotation
         log_file = os.path.join(
@@ -2382,7 +2398,7 @@ Examples:
                  "resource-list", "resource-verify", "resource-delete", "install-service",
                  "uninstall-service", "start-service", "stop-service", "runtime-status",
                  "runtime-upgrade", "runtime-upgrade-status", "runtime-upgrade-recover", "runtime-upgrade-run",
-                 "runtime-maintenance-status"],
+                 "runtime-maintenance-status", "runtime-snapshots", "runtime-snapshots-cleanup"],
         help="Command to execute"
     )
     parser.add_argument(
@@ -2430,6 +2446,7 @@ Examples:
         "--python-runtime-dir",
         help="Host Python runtime directory used to relocate imported TSFM venvs",
     )
+    parser.add_argument("--apply", action="store_true", help="Delete eligible historical runtime snapshots")
     parser.add_argument("--release", default=None, help="Resource release version or manifest URL")
     parser.add_argument(
         "--resource-base-url",
@@ -2472,7 +2489,7 @@ Examples:
             result = run_upgrade_task(config, args.target, model_service)
             print(json.dumps(result, indent=2))
         elif args.command in {"model-start", "model-stop", "resource-import", "resource-apply", "resource-delete",
-                              "runtime-upgrade", "runtime-upgrade-recover"}:
+                              "runtime-upgrade", "runtime-upgrade-recover", "runtime-snapshots", "runtime-snapshots-cleanup"}:
             with lifecycle_lock(config.resource_dir):
                 if args.command not in {"runtime-upgrade", "runtime-upgrade-recover"}:
                     from runtime_upgrade import RuntimeUpgrade
@@ -2526,6 +2543,8 @@ def execute_command(args, config):
             result = upgrade.inventory(args.release or "", args.resource_base_url or config.resource_base_url)
         elif args.command == "runtime-upgrade-status":
             result = upgrade.status(args.target)
+        elif args.command in {"runtime-snapshots", "runtime-snapshots-cleanup"}:
+            result = upgrade.snapshots(apply=args.command == "runtime-snapshots-cleanup" and args.apply)
         else:
             if args.command == "runtime-upgrade-recover":
                 result = upgrade.queue_recovery(args.target)

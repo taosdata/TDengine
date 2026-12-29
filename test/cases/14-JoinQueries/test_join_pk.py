@@ -389,6 +389,7 @@ class TestJoinPk:
         tdCom.compare_testcase_result(
             self.sqlFile, self.ansFile, testCase,
             result_transform=tdCom.normalize_windows_shanghai_explain,
+            sort_rows=True,
         )
      
     def join_with_const_condition(self):

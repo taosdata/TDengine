@@ -94,6 +94,7 @@ class TestStreamRecalcCombinedOptions:
         Since: v3.3.7.0
 
         Labels: common,ci,integration,functional
+
         Jira: None
 
         History:
@@ -118,10 +119,12 @@ class TestStreamRecalcCombinedOptions:
         tdLog.info("create database")
         tdSql.prepare(dbname="qdb", vgroups=1)
         tdSql.prepare(dbname="tdb", vgroups=1) 
+        tdSql.prepare(dbname="rdb_ns", vgroups=1, precision="ns")
         tdSql.prepare(dbname="rdb", vgroups=1)
         clusterComCheck.checkDbReady("qdb")
         clusterComCheck.checkDbReady("tdb") 
         clusterComCheck.checkDbReady("rdb")
+        clusterComCheck.checkDbReady("rdb_ns")
 
     def prepareQueryData(self):
         tdLog.info("prepare child tables for query")
@@ -299,7 +302,13 @@ class TestStreamRecalcCombinedOptions:
         # Test 5: PERIOD with EXPIRED_TIME + WATERMARK - test option interaction
         stream = StreamItem(
             id=5,
-            stream="create stream rdb.s_period_combined period(30s) from tdb.trigger_period_combined partition by tbname stream_options(expired_time(1h) |  watermark(45s)) into rdb.r_period_combined as select _tlocaltime ts, count(*) cnt, avg(cint) avg_val from qdb.meters;",
+            stream=(
+                "create stream rdb.s_period_combined period(30s) "
+                "from tdb.trigger_period_combined partition by tbname "
+                "stream_options(expired_time(1h) | watermark(45s)) "
+                "into rdb_ns.r_period_combined as select _tlocaltime ts, "
+                "count(*) cnt, avg(cint) avg_val from qdb.meters;"
+            ),
             check_func=self.check05,
         )
         self.streams.append(stream)
@@ -502,11 +511,12 @@ class TestStreamRecalcCombinedOptions:
     def check05(self):
         # Test period with EXPIRED_TIME + WATERMARK - test option interaction
         tdLog.info("Check 5: PERIOD with EXPIRED_TIME + WATERMARK tests option interaction")
-        tdSql.checkTableType(dbname="rdb", stbname="r_period_combined", columns=3, tags=1)
+        tdSql.checkTableType(dbname="rdb_ns", stbname="r_period_combined",
+                             columns=3, tags=1)
 
         # Check initial results from period trigger
         tdSql.checkResultsByFunc(
-                sql=f"select count(*) from rdb.r_period_combined",
+                sql="select count(*) from rdb_ns.r_period_combined",
                 func=lambda: (
                     tdSql.getRows() == 1
                     and tdSql.getData(0, 0) >= 0
@@ -520,7 +530,7 @@ class TestStreamRecalcCombinedOptions:
         # Verify expired data doesn't trigger period computation
         result_count_after_expired = 0
         for retry in range(3):
-            tdSql.query("select count(*) from rdb.r_period_combined;")
+            tdSql.query("select count(*) from rdb_ns.r_period_combined;")
             result_count_after_expired = tdSql.getData(0, 0)
             if result_count_after_expired > 0:
                 break

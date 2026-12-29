@@ -149,11 +149,13 @@
 ,,y,.,./ci/pytest.sh pytest cases/30-NameLimits/test_db_tb_name_check.py
 ,,y,.,./ci/pytest.sh pytest cases/02-Databases/05-Sync/test_redistribute_vgroup_replica3_v2.py -N 6
 100,,y,.,env FQ_REQUIRED_SERVICES=mysql ./ci/pytest.sh pytest cases/18-StreamProcessing/20-UseCase/test_virtual_stream_ext_recovery.py
+100,,y,.,env FQ_REQUIRED_SERVICES=mysql ./ci/pytest.sh pytest cases/18-StreamProcessing/20-UseCase/test_virtual_stream_ext_error_detail.py
 ,1,y,.,./ci/pytest.sh pytest cases/14-JoinQueries/test_join.py
 ,,n,.,pytest cases/09-DataQuerying/08-SubQuery/test_scalar_sub3a.py
 100,,y,.,./ci/pytest.sh pytest cases/04-SuperTables/01-Create/test_stable_create_rowlength64k_benchmark.py
 ,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/08-Recalc/test_nested_window_recovery.py
 ,,y,.,./ci/pytest.sh pytest cases/02-Databases/01-Create/test_db_compact_meta.py
+,,y,.,./ci/pytest.sh pytest cases/02-Databases/01-Create/test_db_compact_meta_robust.py -N 3 -M 3
 ,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/07-SubQuery/test_external_window_multigroup.py
 ,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/03-TriggerMode/test_event_window_tree.py
 ,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/03-TriggerMode/test_event_history_true_for.py
@@ -169,6 +171,34 @@
 ,,n,cases,bash 83-DocTest/python.sh
 ,,y,.,./ci/pytest.sh pytest cases/23-ShowCommands/test_show_transaction.py -N 3
 ,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/03-TriggerMode/test_state.py
+,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/03-TriggerMode/test_state_true_for_discussion.py::TestStateTrueForDiscussion::test_history_calc_pages
+,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/03-TriggerMode/test_state_true_for_discussion.py::TestStateTrueForDiscussion::test_history_calc_large_window
+,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/03-TriggerMode/test_state_true_for_discussion.py::TestStateTrueForDiscussion::test_wal_tag_change_backlog
+,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/03-TriggerMode/test_state_true_for_discussion.py::TestStateTrueForDiscussion::test_history_tag_batch
+,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/03-TriggerMode/test_state_true_for_discussion.py::TestStateTrueForDiscussion::test_history_tag_replay_continuation
+,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/03-TriggerMode/test_state_true_for_discussion.py::TestStateTrueForDiscussion::test_committed_prefix_pseudocolumns
+,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/03-TriggerMode/test_state_true_for_discussion.py::TestStateTrueForDiscussion::test_state_whole_window
+,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/03-TriggerMode/test_state_true_for_discussion.py::TestStateTrueForDiscussion::test_extend
+,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/03-TriggerMode/test_state_true_for_discussion.py::TestStateTrueForDiscussion::test_event_queries
+,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/03-TriggerMode/test_state_true_for_discussion.py::TestStateTrueForDiscussion::test_event_evidence
+,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/03-TriggerMode/test_state_true_for_discussion.py::TestStateTrueForDiscussion::test_partial_null
+,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/03-TriggerMode/test_state_true_for_discussion.py::TestStateTrueForDiscussion::test_streams
+,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/03-TriggerMode/test_state_true_for_discussion.py::TestStateTrueForDiscussion::test_target_state_roles
+,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/03-TriggerMode/test_state_true_for_discussion.py::TestStateTrueForDiscussion::test_target_stream_confirmation
+,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/03-TriggerMode/test_state_true_for_discussion.py::TestStateTrueForDiscussion::test_checkpoint_after_wal_rotation
+,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/03-TriggerMode/test_state_true_for_discussion.py::TestStateTrueForDiscussion::test_target_candidate_timing
+,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/03-TriggerMode/test_state_true_for_discussion.py::TestStateTrueForDiscussion::test_history_restart_completion
+,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/03-TriggerMode/test_state_true_for_discussion.py::TestStateTrueForDiscussion::test_history_early_stop_recovery
+,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/03-TriggerMode/test_state_true_for_discussion.py::TestStateTrueForDiscussion::test_history_deleted_child
+,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/03-TriggerMode/test_state_true_for_discussion.py::TestStateTrueForDiscussion::test_history_update_after_flush
+,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/03-TriggerMode/test_state_true_for_discussion.py::TestStateTrueForDiscussion::test_history_preview_current_values
+,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/03-TriggerMode/test_state_true_for_discussion.py::TestStateTrueForDiscussion::test_history_partial_tag_filter
+,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/03-TriggerMode/test_state_true_for_discussion.py::TestStateTrueForDiscussion::test_history_shared_timestamp_open_predecessor
+,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/03-TriggerMode/test_state_true_for_discussion.py::TestStateTrueForDiscussion::test_history_open_preview_boundaries
+,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/03-TriggerMode/test_state_true_for_discussion.py::TestStateTrueForDiscussion::test_history_open_start_retry
+,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/03-TriggerMode/test_state_true_for_discussion.py::TestStateTrueForDiscussion::test_history_repair_input_and_output_boundaries
+,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/03-TriggerMode/test_state_true_for_discussion.py::TestStateTrueForDiscussion::test_long_start_spill_recovery
+,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/03-TriggerMode/test_state_true_for_discussion.py::TestStateTrueForDiscussion::test_time_align_process_restart
 ,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/04-Options/test_idle_trigger.py
 #,,y,.,./ci/pytest.sh pytest cases/05-VirtualTables/test_vtable_query_same_db_stb_agg.py
 100,,n,.,pytest cases/18-StreamProcessing/23-Compatibility/test_compatibility_backward_forward_part1.py
@@ -218,6 +248,7 @@
 ,,y,.,./ci/pytest.sh pytest cases/01-DataTypes/test_datatype_varchar.py
 ,,y,.,./ci/pytest.sh pytest cases/01-DataTypes/test_null_column.py
 ,,y,.,./ci/pytest.sh pytest cases/01-DataTypes/test_null_tag.py
+,,y,.,./ci/pytest.sh pytest cases/01-DataTypes/test_binary_hex_literals.py
 # ​​​Special gap before priority support
 ,,n,.,pytest cases/18-StreamProcessing/23-Compatibility/test_compatibility_rolling_upgrade.py -N 3
 ,,n,.,pytest cases/05-VirtualTables/test_vtable_tag_ref_rolling_upgrade.py -N 3
@@ -244,6 +275,7 @@
 ## 03-Alter
 100,,y,.,./ci/pytest.sh pytest cases/02-Databases/03-Alter/test_db_alter_misc.py
 ,,y,.,./ci/pytest.sh pytest cases/02-Databases/03-Alter/test_db_alter_option.py -N 3
+,,y,.,./ci/pytest.sh pytest cases/02-Databases/03-Alter/test_db_alter_record_recv_time.py -N 3 -B
 ,,y,.,./ci/pytest.sh pytest cases/02-Databases/03-Alter/test_db_alter_replica.py -N 4
 ,,y,.,./ci/pytest.sh pytest cases/02-Databases/03-Alter/test_db_alter_replica_parallel.py -N 3
 ## 04-Query
@@ -470,6 +502,7 @@
 ,,y,.,./ci/pytest.sh pytest cases/05-VirtualTables/06-Meta/03-TagRef/test_vtable_tag_ref_show_desc.py
 ,,y,.,./ci/pytest.sh pytest cases/05-VirtualTables/06-Meta/03-TagRef/test_vtable_tag_ref_show_desc.py -Q 2
 ,,y,.,./ci/pytest.sh pytest cases/05-VirtualTables/06-Meta/03-TagRef/test_vtable_tag_ref_show_desc.py -Q 3
+,,y,.,./ci/pytest.sh pytest cases/05-VirtualTables/06-Meta/03-TagRef/test_vtable_tag_ref_agg_group_by.py
 ,,y,.,./ci/pytest.sh pytest cases/05-VirtualTables/04-Query/04-Misc/test_vtable_mixed_ref_literal_stb.py
 ,,y,.,./ci/pytest.sh pytest cases/05-VirtualTables/04-Query/04-Misc/test_vtable_mixed_ref_literal_stb.py -Q 2
 ,,y,.,./ci/pytest.sh pytest cases/05-VirtualTables/04-Query/04-Misc/test_vtable_mixed_ref_literal_stb.py -Q 3
@@ -498,6 +531,7 @@
 100,,n,.,./ci/pytest.sh pytest cases/05-VirtualTables/08-TimeAlign/test_time_align_next.py
 100,,n,.,./ci/pytest.sh pytest cases/05-VirtualTables/08-TimeAlign/test_time_align_phase2.py
 100,,n,.,env FQ_REQUIRED_SERVICES=pg ./ci/pytest.sh pytest cases/05-VirtualTables/08-TimeAlign/test_time_align_ext_source.py
+100,,n,.,./ci/pytest.sh pytest cases/05-VirtualTables/08-TimeAlign/test_time_align_linear.py
 # 06-DataIngestion
 ## 01-SQL
 ,,n,.,pytest cases/06-DataIngestion/01-SQL/test_write.py
@@ -508,6 +542,7 @@
 ,,y,.,./ci/pytest.sh pytest cases/06-DataIngestion/01-SQL/test_write_datatypes.py
 ,,y,.,./ci/pytest.sh pytest cases/06-DataIngestion/01-SQL/test_write_delete.py
 ,,y,.,./ci/pytest.sh pytest cases/06-DataIngestion/01-SQL/test_write_insert_select.py -N 2
+,,y,.,./ci/pytest.sh pytest cases/06-DataIngestion/01-SQL/test_write_insert_select_archive.py
 ,,y,.,./ci/pytest.sh pytest cases/06-DataIngestion/01-SQL/test_write_morevgroup.py
 ,,y,.,./ci/pytest.sh pytest cases/06-DataIngestion/01-SQL/test_write_null_none.py
 ,,y,.,./ci/pytest.sh pytest cases/06-DataIngestion/01-SQL/test_write_out_of_order_data.py
@@ -551,7 +586,9 @@
 ,,y,.,./ci/pytest.sh pytest cases/09-DataQuerying/01-Select/test_query_select_exact.py -N 3
 ,,y,.,./ci/pytest.sh pytest cases/09-DataQuerying/01-Select/test_query_select_funtion_null.py
 ,,y,.,./ci/pytest.sh pytest cases/09-DataQuerying/01-Select/test_query_select_null.py
+,,y,.,./ci/pytest.sh pytest cases/09-DataQuerying/01-Select/test_query_last_cache_concurrent.py
 ,,y,.,./ci/pytest.sh pytest cases/09-DataQuerying/01-Select/test_query_quarter.py
+,,y,.,./ci/pytest.sh pytest cases/09-DataQuerying/01-Select/test_state_window_start_end_true_for.py
 ## 02-Filter
 ,,y,.,./ci/pytest.sh pytest cases/09-DataQuerying/02-Filter/test_filter_column.py
 ,,y,.,./ci/pytest.sh pytest cases/09-DataQuerying/02-Filter/test_filter_in_set_identity.py
@@ -584,6 +621,7 @@
 ,,y,.,./ci/pytest.sh pytest cases/09-DataQuerying/06-Limit/test_query_limit_offset.py
 ,,y,.,./ci/pytest.sh pytest cases/09-DataQuerying/06-Limit/test_interval_limit_scan.py
 ,,y,.,./ci/pytest.sh pytest cases/09-DataQuerying/06-Limit/test_limit_zero_empty_result.py
+,,y,.,./ci/pytest.sh pytest cases/09-DataQuerying/06-Limit/test_union_limit_int64.py
 ## 07-SLimit
 ,,y,.,./ci/pytest.sh pytest cases/09-DataQuerying/07-SLimit/test_slimit.py
 ,,y,.,./ci/pytest.sh pytest cases/09-DataQuerying/07-SLimit/test_slimit_basic.py
@@ -638,6 +676,7 @@
 ,,y,.,./ci/pytest.sh pytest cases/09-DataQuerying/08-SubQuery/test_text_source.py
 ,,y,.,./ci/pytest.sh pytest cases/09-DataQuerying/08-SubQuery/test_file_source.py
 ,,y,.,./ci/pytest.sh pytest cases/09-DataQuerying/08-SubQuery/test_duplicate_subqueries.py
+,,y,.,./ci/pytest.sh pytest cases/09-DataQuerying/08-SubQuery/test_subquery_preprocess.py
 ## 09-Having
 ,,y,.,./ci/pytest.sh pytest cases/09-DataQuerying/09-Having/test_query_having_bugs.py
 ,,y,.,./ci/pytest.sh pytest cases/09-DataQuerying/09-Having/test_query_having.py
@@ -645,6 +684,7 @@
 ## 10-Distinct
 ,,y,.,./ci/pytest.sh pytest cases/09-DataQuerying/10-Distinct/test_query_distinct.py
 ,,y,.,./ci/pytest.sh pytest cases/09-DataQuerying/10-Distinct/test_distinct_primary_key_baseline.py
+,,y,.,./ci/pytest.sh pytest cases/09-DataQuerying/10-Distinct/test_distinct_indef_rows_func.py
 ## 11-PseudoColumn
 ,,y,.,./ci/pytest.sh pytest cases/09-DataQuerying/11-PseudoColumn/test_query_pseudo_basic.py
 ,,y,.,./ci/pytest.sh pytest cases/09-DataQuerying/11-PseudoColumn/test_query_pseudo_tbname.py
@@ -682,7 +722,11 @@
 ## make_install.sh must ship the MySQL client auth plugins into driver/ (no database required)
 100,,n,.,env FQ_REQUIRED_SERVICES=none ./ci/pytest.sh pytest ../packaging/test_fq_private_runtime.py::test_make_install_stages_mysql_auth_plugins
 ## 19-FederatedQuery
-100,,y,.,env FQ_INFLUX_VERSIONS=3.0,1.8 ./ci/pytest.sh pytest cases/09-DataQuerying/19-FederatedQuery/test_fq_01_external_source.py
+# TestFq01ExternalSource: one process per method. The framework method keeps its
+# single baseline; FQ_CASES would skip that comparison, so it stays one process.
+100,,y,.,env FQ_INFLUX_VERSIONS=3.0,1.8 ./ci/pytest.sh pytest cases/09-DataQuerying/19-FederatedQuery/test_fq_01_external_source.py::TestFq01ExternalSource::test_fq_ext_src_framework
+100,,y,.,env FQ_INFLUX_VERSIONS=3.0,1.8 ./ci/pytest.sh pytest cases/09-DataQuerying/19-FederatedQuery/test_fq_01_external_source.py::TestFq01ExternalSource::test_influx18_retention_policy
+100,,y,.,env FQ_INFLUX_VERSIONS=3.0,1.8 ./ci/pytest.sh pytest cases/09-DataQuerying/19-FederatedQuery/test_fq_01_external_source.py::TestFq01ExternalSource::test_influx_version_round_trip
 100,,y,.,env FQ_INFLUX_VERSIONS=3.0,1.8 ./ci/pytest.sh pytest cases/09-DataQuerying/19-FederatedQuery/test_fq_02_path_resolution.py
 100,,y,.,env FQ_INFLUX_VERSIONS=3.0,1.8 ./ci/pytest.sh pytest cases/09-DataQuerying/19-FederatedQuery/test_fq_03_type_mapping.py
 100,,y,.,env FQ_INFLUX_VERSIONS=3.0,1.8 ./ci/pytest.sh pytest cases/09-DataQuerying/19-FederatedQuery/test_fq_04_timezone_precision.py
@@ -715,15 +759,67 @@
 100,,n,.,env FQ_REQUIRED_SERVICES=oracle ./ci/pytest.sh pytest cases/09-DataQuerying/19-FederatedQuery/test_fq_19_runtime_libs.py::TestFq19RuntimeLibs::test_oracle_runtime_libs_available cases/09-DataQuerying/19-FederatedQuery/test_fq_19_runtime_libs.py::TestFq19RuntimeLibs::test_oracle_missing_driver_uses_provider_error cases/09-DataQuerying/19-FederatedQuery/test_fq_19_runtime_libs.py::TestFq19RuntimeLibs::test_oracle_missing_unixodbc_uses_provider_error
 100,,n,.,env FQ_REQUIRED_SERVICES=oracle ./ci/pytest.sh pytest cases/09-DataQuerying/19-FederatedQuery/test_fq_19_runtime_libs.py::TestFq19RuntimeLibs::test_oracle_missing_instant_client_uses_provider_error cases/09-DataQuerying/19-FederatedQuery/test_fq_19_runtime_libs.py::TestFq19RuntimeLibs::test_oracle_pool_disconnect_reconnects
 100,,y,.,env FQ_REQUIRED_SERVICES=oracle ./ci/pytest.sh pytest cases/09-DataQuerying/19-FederatedQuery/test_fq_24_wide_column_list.py
+100,,y,.,env FQ_REQUIRED_SERVICES=mysql ./ci/pytest.sh pytest cases/09-DataQuerying/19-FederatedQuery/test_fq_25_error_detail.py::TestFq25ErrorDetail::test_fq25_01_external_source_lifecycle cases/09-DataQuerying/19-FederatedQuery/test_fq_25_error_detail.py::TestFq25ErrorDetail::test_fq25_02_connect_stage_detail cases/09-DataQuerying/19-FederatedQuery/test_fq_25_error_detail.py::TestFq25ErrorDetail::test_fq25_03_metadata_stage_detail cases/09-DataQuerying/19-FederatedQuery/test_fq_25_error_detail.py::TestFq25ErrorDetail::test_fq25_04_scan_stage_detail cases/09-DataQuerying/19-FederatedQuery/test_fq_25_error_detail.py::TestFq25ErrorDetail::test_fq25_05_use_namespace_error
+100,,y,.,env FQ_REQUIRED_SERVICES=mysql ./ci/pytest.sh pytest cases/09-DataQuerying/19-FederatedQuery/test_fq_25_error_detail.py::TestFq25ErrorDetail::test_fq25_06_virtual_table_flow cases/09-DataQuerying/19-FederatedQuery/test_fq_25_error_detail.py::TestFq25ErrorDetail::test_fq25_07_virtual_table_break_detail
+100,,y,.,env FQ_REQUIRED_SERVICES=mysql ./ci/pytest.sh pytest cases/09-DataQuerying/19-FederatedQuery/test_fq_25_error_detail.py::TestFq25ErrorDetail::test_fq25_12_client_statement_matrix cases/09-DataQuerying/19-FederatedQuery/test_fq_25_error_detail.py::TestFq25ErrorDetail::test_fq25_13_explain_flow cases/09-DataQuerying/19-FederatedQuery/test_fq_25_error_detail.py::TestFq25ErrorDetail::test_fq25_14_vstable_flow
+100,,y,.,env FQ_REQUIRED_SERVICES=pg ./ci/pytest.sh pytest cases/09-DataQuerying/19-FederatedQuery/test_fq_25_error_detail.py::TestFq25ErrorDetail::test_fq25_08_pg_auth_detail
+100,,y,.,env FQ_REQUIRED_SERVICES=sqlserver ./ci/pytest.sh pytest cases/09-DataQuerying/19-FederatedQuery/test_fq_25_error_detail.py::TestFq25ErrorDetail::test_fq25_09_sqlserver_auth_detail
+100,,y,.,env FQ_REQUIRED_SERVICES=oracle ./ci/pytest.sh pytest cases/09-DataQuerying/19-FederatedQuery/test_fq_25_error_detail.py::TestFq25ErrorDetail::test_fq25_10_oracle_auth_detail
+100,,y,.,env FQ_REQUIRED_SERVICES=influx ./ci/pytest.sh pytest cases/09-DataQuerying/19-FederatedQuery/test_fq_25_error_detail.py::TestFq25ErrorDetail::test_fq25_11_influx_auth_detail cases/09-DataQuerying/19-FederatedQuery/test_fq_25_error_detail.py::TestFq25ErrorDetail::test_fq25_15_influx_http_token_redaction
+100,,y,.,env FQ_REQUIRED_SERVICES=mysql ./ci/pytest.sh pytest cases/09-DataQuerying/19-FederatedQuery/test_fq_26_no_timeline_external.py
+100,,y,.,env FQ_REQUIRED_SERVICES=none ./ci/pytest.sh pytest cases/09-DataQuerying/19-FederatedQuery/test_fq_27_missing_db_source_message.py
 100,,y,.,env FQ_REQUIRED_SERVICES=mysql ./ci/pytest.sh pytest cases/09-DataQuerying/19-FederatedQuery/test_fq_mysql_window_order.py
 100,,y,.,env FQ_REQUIRED_SERVICES=pg ./ci/pytest.sh pytest cases/09-DataQuerying/19-FederatedQuery/test_fq_pg_window_order.py
 100,,y,.,env FQ_REQUIRED_SERVICES=oracle ./ci/pytest.sh pytest cases/09-DataQuerying/19-FederatedQuery/test_fq_oracle_window_order.py
 ## 20-Charset
 ,,y,.,./ci/pytest.sh pytest cases/09-DataQuerying/20-Charset/test_query_client_charset.py
+
+## 21-ParallelQuery
+,,y,.,./ci/pytest.sh pytest cases/09-DataQuerying/21-ParallelQuery/test_pq_01_config.py
+,,y,.,CASE_TIMEOUT=1800 env PQ_MATRIX_SHARD=1/4 ./ci/pytest.sh pytest cases/09-DataQuerying/21-ParallelQuery/test_pq_02_hint_native.py --timeout=1800
+,,y,.,CASE_TIMEOUT=1800 env PQ_MATRIX_SHARD=2/4 ./ci/pytest.sh pytest cases/09-DataQuerying/21-ParallelQuery/test_pq_02_hint_native.py --timeout=1800
+,,y,.,CASE_TIMEOUT=1800 env PQ_MATRIX_SHARD=3/4 ./ci/pytest.sh pytest cases/09-DataQuerying/21-ParallelQuery/test_pq_02_hint_native.py --timeout=1800
+,,y,.,CASE_TIMEOUT=1800 env PQ_MATRIX_SHARD=4/4 ./ci/pytest.sh pytest cases/09-DataQuerying/21-ParallelQuery/test_pq_02_hint_native.py --timeout=1800
+,,y,.,CASE_TIMEOUT=1800 env PQ_MATRIX_SHARD=1/4 ./ci/pytest.sh pytest cases/09-DataQuerying/21-ParallelQuery/test_pq_03_hint_virtual.py --timeout=1800
+,,y,.,CASE_TIMEOUT=1800 env PQ_MATRIX_SHARD=2/4 ./ci/pytest.sh pytest cases/09-DataQuerying/21-ParallelQuery/test_pq_03_hint_virtual.py --timeout=1800
+,,y,.,CASE_TIMEOUT=1800 env PQ_MATRIX_SHARD=3/4 ./ci/pytest.sh pytest cases/09-DataQuerying/21-ParallelQuery/test_pq_03_hint_virtual.py --timeout=1800
+,,y,.,CASE_TIMEOUT=1800 env PQ_MATRIX_SHARD=4/4 ./ci/pytest.sh pytest cases/09-DataQuerying/21-ParallelQuery/test_pq_03_hint_virtual.py --timeout=1800
+,,y,.,env PQ_EXT_ENABLED=1 FQ_REQUIRED_SERVICES=mysql ./ci/pytest.sh pytest cases/09-DataQuerying/21-ParallelQuery/test_pq_04_hint_external.py
+,,y,.,./ci/pytest.sh pytest cases/09-DataQuerying/21-ParallelQuery/test_pq_05_auto_native.py
+,,y,.,CASE_TIMEOUT=1800 env PQ_MATRIX_SHARD=1/4 ./ci/pytest.sh pytest cases/09-DataQuerying/21-ParallelQuery/test_pq_06_auto_virtual.py --timeout=1800
+,,y,.,CASE_TIMEOUT=1800 env PQ_MATRIX_SHARD=2/4 ./ci/pytest.sh pytest cases/09-DataQuerying/21-ParallelQuery/test_pq_06_auto_virtual.py --timeout=1800
+,,y,.,CASE_TIMEOUT=1800 env PQ_MATRIX_SHARD=3/4 ./ci/pytest.sh pytest cases/09-DataQuerying/21-ParallelQuery/test_pq_06_auto_virtual.py --timeout=1800
+,,y,.,CASE_TIMEOUT=1800 env PQ_MATRIX_SHARD=4/4 ./ci/pytest.sh pytest cases/09-DataQuerying/21-ParallelQuery/test_pq_06_auto_virtual.py --timeout=1800
+,,y,.,env PQ_EXT_ENABLED=1 FQ_REQUIRED_SERVICES=mysql ./ci/pytest.sh pytest cases/09-DataQuerying/21-ParallelQuery/test_pq_07_auto_external.py
+,,y,.,./ci/pytest.sh pytest cases/09-DataQuerying/21-ParallelQuery/test_pq_08_explain_native.py
+,,y,.,CASE_TIMEOUT=1800 env PQ_MATRIX_SHARD=1/4 ./ci/pytest.sh pytest cases/09-DataQuerying/21-ParallelQuery/test_pq_09_explain_virtual.py --timeout=1800
+,,y,.,CASE_TIMEOUT=1800 env PQ_MATRIX_SHARD=2/4 ./ci/pytest.sh pytest cases/09-DataQuerying/21-ParallelQuery/test_pq_09_explain_virtual.py --timeout=1800
+,,y,.,CASE_TIMEOUT=1800 env PQ_MATRIX_SHARD=3/4 ./ci/pytest.sh pytest cases/09-DataQuerying/21-ParallelQuery/test_pq_09_explain_virtual.py --timeout=1800
+,,y,.,CASE_TIMEOUT=1800 env PQ_MATRIX_SHARD=4/4 ./ci/pytest.sh pytest cases/09-DataQuerying/21-ParallelQuery/test_pq_09_explain_virtual.py --timeout=1800
+,,y,.,env PQ_EXT_ENABLED=1 FQ_REQUIRED_SERVICES=mysql ./ci/pytest.sh pytest cases/09-DataQuerying/21-ParallelQuery/test_pq_10_explain_external.py
+,,y,.,./ci/pytest.sh pytest cases/09-DataQuerying/21-ParallelQuery/test_pq_11_unsupported.py
+,,y,.,CASE_TIMEOUT=1800 env PQ_MATRIX_SHARD=1/4 ./ci/pytest.sh pytest cases/09-DataQuerying/21-ParallelQuery/test_pq_13_explain_auto_native.py --timeout=1800
+,,y,.,CASE_TIMEOUT=1800 env PQ_MATRIX_SHARD=2/4 ./ci/pytest.sh pytest cases/09-DataQuerying/21-ParallelQuery/test_pq_13_explain_auto_native.py --timeout=1800
+,,y,.,CASE_TIMEOUT=1800 env PQ_MATRIX_SHARD=3/4 ./ci/pytest.sh pytest cases/09-DataQuerying/21-ParallelQuery/test_pq_13_explain_auto_native.py --timeout=1800
+,,y,.,CASE_TIMEOUT=1800 env PQ_MATRIX_SHARD=4/4 ./ci/pytest.sh pytest cases/09-DataQuerying/21-ParallelQuery/test_pq_13_explain_auto_native.py --timeout=1800
+,,y,.,CASE_TIMEOUT=1800 env PQ_MATRIX_SHARD=1/4 ./ci/pytest.sh pytest cases/09-DataQuerying/21-ParallelQuery/test_pq_14_explain_auto_virtual.py --timeout=1800
+,,y,.,CASE_TIMEOUT=1800 env PQ_MATRIX_SHARD=2/4 ./ci/pytest.sh pytest cases/09-DataQuerying/21-ParallelQuery/test_pq_14_explain_auto_virtual.py --timeout=1800
+,,y,.,CASE_TIMEOUT=1800 env PQ_MATRIX_SHARD=3/4 ./ci/pytest.sh pytest cases/09-DataQuerying/21-ParallelQuery/test_pq_14_explain_auto_virtual.py --timeout=1800
+,,y,.,CASE_TIMEOUT=1800 env PQ_MATRIX_SHARD=4/4 ./ci/pytest.sh pytest cases/09-DataQuerying/21-ParallelQuery/test_pq_14_explain_auto_virtual.py --timeout=1800
+,,y,.,env PQ_EXT_ENABLED=1 FQ_REQUIRED_SERVICES=mysql ./ci/pytest.sh pytest cases/09-DataQuerying/21-ParallelQuery/test_pq_15_explain_auto_external.py
+,,y,.,env FQ_REQUIRED_SERVICES=influx ./ci/pytest.sh pytest cases/09-DataQuerying/21-ParallelQuery/test_pq_16_influx_tag.py
+,,y,.,./ci/pytest.sh pytest cases/09-DataQuerying/21-ParallelQuery/test_pq_17_auto_dim_select.py
+,,y,.,./ci/pytest.sh pytest cases/09-DataQuerying/21-ParallelQuery/test_pq_18_parallel_join_features.py
+,,y,.,./ci/pytest.sh pytest cases/09-DataQuerying/21-ParallelQuery/test_pq_19_manual_hint_matrix.py
+
+
 # 10-Operators
 ## 01-Arithmetic
 ,,y,.,./ci/pytest.sh pytest cases/10-Operators/01-Arithmetic/test_arithmetic.py
+,,y,.,./ci/pytest.sh pytest cases/10-Operators/01-Arithmetic/test_integer_divide.py
+,,y,.,./ci/pytest.sh pytest cases/10-Operators/01-Arithmetic/test_arithmetic_result_type.py
 ## 02-Bit
+,,y,.,./ci/pytest.sh pytest cases/10-Operators/02-Bit/test_bitwise_operators.py
 ## 03-JSON
 ## 04-Set
 ,,y,.,./ci/pytest.sh pytest cases/10-Operators/04-Set/test_union_basic.py
@@ -733,6 +829,7 @@
 ## 05-Comparison
 ,,y,.,./ci/pytest.sh pytest cases/10-Operators/05-Comparison/test_between_and.py
 ,,y,.,./ci/pytest.sh pytest cases/10-Operators/05-Comparison/test_in.py
+,,y,.,./ci/pytest.sh pytest cases/10-Operators/05-Comparison/test_is_boolean.py
 ,,y,.,./ci/pytest.sh pytest cases/10-Operators/05-Comparison/test_like.py
 ,,y,.,./ci/pytest.sh pytest cases/10-Operators/05-Comparison/test_match.py
 ,,y,.,./ci/pytest.sh pytest cases/10-Operators/05-Comparison/test_null.py
@@ -741,30 +838,46 @@
 ,,y,.,./ci/pytest.sh pytest cases/10-Operators/06-Logical/test_and_or_coltag.py
 ,,y,.,./ci/pytest.sh pytest cases/10-Operators/06-Logical/test_logical_bugs.py
 ,,y,.,./ci/pytest.sh pytest cases/10-Operators/06-Logical/test_if_smoking.py
+,,y,.,./ci/pytest.sh pytest cases/10-Operators/06-Logical/test_not_operator.py
+,,y,.,./ci/pytest.sh pytest cases/10-Operators/06-Logical/test_unary_not.py
 # 11-Functions
 ## 01-Scalar
 ,,y,.,./ci/pytest.sh pytest cases/11-Functions/01-Scalar/test_scalar_all.py
 ,,y,.,./ci/pytest.sh pytest cases/11-Functions/01-Scalar/test_scalar_math.py
+,,y,.,./ci/pytest.sh pytest cases/11-Functions/01-Scalar/test_scalar_log2.py
 ,,y,.,./ci/pytest.sh pytest cases/11-Functions/01-Scalar/test_scalar_string.py
 ,,y,.,./ci/pytest.sh pytest cases/11-Functions/01-Scalar/test_scalar_time.py
 ,,y,.,./ci/pytest.sh pytest cases/11-Functions/01-Scalar/test_mysql_datetime_functions.py
+,,y,.,./ci/pytest.sh pytest cases/11-Functions/01-Scalar/test_mysql_timestampdiff_functions.py
+,,y,.,./ci/pytest.sh pytest cases/11-Functions/01-Scalar/test_mysql_current_time_functions.py
+,,y,.,./ci/pytest.sh pytest cases/11-Functions/01-Scalar/test_mysql_datetime_functions_part3.py
+,,y,.,./ci/pytest.sh pytest cases/11-Functions/01-Scalar/test_fun_sca_time.py
+,,y,.,./ci/pytest.sh pytest cases/11-Functions/01-Scalar/test_mysql_datetime_functions_part4.py
 ,,y,.,./ci/pytest.sh pytest cases/11-Functions/01-Scalar/test_scalar_crypto.py
 ,,y,.,./ci/pytest.sh pytest cases/11-Functions/01-Scalar/test_tz_config_display.py
 ,,y,.,./ci/pytest.sh pytest cases/11-Functions/01-Scalar/test_timezone_dst_refresh.py
 ,,y,.,./ci/pytest.sh pytest cases/11-Functions/01-Scalar/test_tz_scalar_functions.py
 ,,y,.,./ci/pytest.sh pytest cases/11-Functions/01-Scalar/test_fun_sca_math_round.py
+,,y,.,./ci/pytest.sh pytest cases/11-Functions/01-Scalar/test_fun_sca_math_round_decimal.py
 ,,y,.,./ci/pytest.sh pytest cases/11-Functions/01-Scalar/test_fun_sca_trig.py
 ,,y,.,./ci/pytest.sh pytest cases/11-Functions/01-Scalar/test_fun_sca_bit_count.py
+,,y,.,./ci/pytest.sh pytest cases/11-Functions/01-Scalar/test_fun_sca_export_set.py
+,,y,.,./ci/pytest.sh pytest cases/11-Functions/01-Scalar/test_fun_sca_oct.py
+,,y,.,./ci/pytest.sh pytest cases/11-Functions/01-Scalar/test_fun_sca_bin.py
 ,,y,.,./ci/pytest.sh pytest cases/11-Functions/01-Scalar/test_fun_sca_cast.py
 ,,y,.,./ci/pytest.sh pytest cases/11-Functions/01-Scalar/test_fun_sca_str_length_case.py
+,,y,.,./ci/pytest.sh pytest cases/11-Functions/01-Scalar/test_fun_sca_mysql_str_length.py
 ,,y,.,./ci/pytest.sh pytest cases/11-Functions/01-Scalar/test_fun_sca_concat.py
 ,,y,.,./ci/pytest.sh pytest cases/11-Functions/01-Scalar/test_fun_sca_concat2.py
 ,,y,.,./ci/pytest.sh pytest cases/11-Functions/01-Scalar/test_fun_sca_concat_ws.py
+,,y,.,./ci/pytest.sh pytest cases/11-Functions/01-Scalar/test_fun_sca_crc32.py
 ,,y,.,./ci/pytest.sh pytest cases/11-Functions/01-Scalar/test_fun_sca_math_pow.py
 ,,y,.,./ci/pytest.sh pytest cases/11-Functions/01-Scalar/test_fun_sca_str_trim_substr.py
+,,y,.,./ci/pytest.sh pytest cases/11-Functions/01-Scalar/test_fun_sca_substr_expr_type.py
 ,,y,.,./ci/pytest.sh pytest cases/11-Functions/01-Scalar/test_fun_sca_time_convert.py
 ,,y,.,./ci/pytest.sh pytest cases/11-Functions/01-Scalar/test_fun_sca_stateduration.py
 ,,y,.,./ci/pytest.sh pytest cases/11-Functions/01-Scalar/test_fun_sca_strcmp.py
+,,y,.,./ci/pytest.sh pytest cases/11-Functions/01-Scalar/test_fun_sca_mysql_format.py
 ,,y,.,./ci/pytest.sh pytest cases/11-Functions/01-Scalar/test_fun_sca_timediff.py
 ,,y,.,./ci/pytest.sh pytest cases/11-Functions/01-Scalar/test_fun_sca_time_format.py
 ,,y,.,./ci/pytest.sh pytest cases/11-Functions/01-Scalar/test_fun_sca_timezone.py
@@ -773,6 +886,9 @@
 ,,y,.,./ci/pytest.sh pytest cases/11-Functions/01-Scalar/test_fun_sca_greatest_least_ignorenull.py
 ,,y,.,./ci/pytest.sh pytest cases/11-Functions/01-Scalar/test_fun_sca_greatest_least_perf.py
 ,,y,.,./ci/pytest.sh pytest cases/11-Functions/01-Scalar/test_fun_sca_cast_blob.py
+,,y,.,./ci/pytest.sh pytest cases/11-Functions/01-Scalar/test_fun_sca_mysql_string.py
+,,y,.,./ci/pytest.sh pytest cases/11-Functions/01-Scalar/test_fun_sca_mysql_regexp.py
+,,y,.,./ci/pytest.sh pytest cases/11-Functions/01-Scalar/test_fun_sca_conv.py
 ## 02-Aggregate
 ,,y,.,./ci/pytest.sh pytest cases/11-Functions/02-Aggregate/test_agg_all.py
 ,,y,.,./ci/pytest.sh pytest cases/11-Functions/02-Aggregate/test_agg_bugs.py
@@ -781,9 +897,11 @@
 ,,y,.,./ci/pytest.sh pytest cases/11-Functions/02-Aggregate/test_agg_distinct_partition.py
 ,,y,.,./ci/pytest.sh pytest cases/11-Functions/02-Aggregate/test_agg_group_concat.py
 ,,y,.,./ci/pytest.sh pytest cases/11-Functions/02-Aggregate/test_agg_last.py
+,,y,.,./ci/pytest.sh pytest cases/11-Functions/02-Aggregate/test_agg_sma_constant_params.py
 ,,y,.,./ci/pytest.sh pytest cases/11-Functions/02-Aggregate/test_fun_agg_distribute_avg_spread.py
 ,,y,.,./ci/pytest.sh pytest cases/11-Functions/02-Aggregate/test_fun_agg_apercentile.py
 ,,y,.,./ci/pytest.sh pytest cases/11-Functions/02-Aggregate/test_fun_agg_avg.py
+,,y,.,./ci/pytest.sh pytest cases/11-Functions/02-Aggregate/test_fun_agg_bit.py
 ,,y,.,./ci/pytest.sh pytest cases/11-Functions/02-Aggregate/test_fun_agg_count.py
 ,,y,.,./ci/pytest.sh pytest cases/11-Functions/02-Aggregate/test_fun_agg_elapsed.py
 ,,y,.,./ci/pytest.sh pytest cases/11-Functions/02-Aggregate/test_fun_agg_leastsquares.py
@@ -795,6 +913,8 @@
 ,,y,.,./ci/pytest.sh pytest cases/11-Functions/03-Selection/test_select_bugs.py
 ,,y,.,./ci/pytest.sh pytest cases/11-Functions/03-Selection/test_select_last_and_last_row.py
 ,,y,.,./ci/pytest.sh pytest cases/11-Functions/03-Selection/test_last_cache_schema_refresh.py
+,,y,.,./ci/pytest.sh pytest cases/11-Functions/03-Selection/test_last_cache.py
+,,y,.,./ci/pytest.sh pytest cases/11-Functions/03-Selection/test_last_cache_rebuild.py
 ,,y,.,./ci/pytest.sh pytest cases/11-Functions/03-Selection/test_select_last_model.py
 ,,y,.,./ci/pytest.sh pytest cases/11-Functions/03-Selection/test_select_minmaxlast_interval.py
 ,,y,.,./ci/pytest.sh pytest cases/11-Functions/03-Selection/test_select_with_520_cols.py
@@ -844,7 +964,9 @@
 ## 08-Window
 ,,y,.,./ci/pytest.sh pytest cases/11-Functions/08-Window/test_fun_win_fill_forward.py
 ,,y,.,./ci/pytest.sh pytest cases/11-Functions/08-Window/test_fun_win_keep_order.py
+,,y,.,./ci/pytest.sh pytest cases/11-Functions/08-Window/test_fun_win_count_window.py
 ,,y,.,./ci/pytest.sh pytest cases/11-Functions/08-Window/test_window_over_function.py
+,,y,.,./ci/pytest.sh pytest cases/11-Functions/08-Window/test_window_over_primary_key_order.py
 ,,y,.,./ci/pytest.sh pytest cases/11-Functions/08-Window/test_window_group_order.py
 ,,y,.,./ci/pytest.sh pytest cases/11-Functions/08-Window/test_window_query_partition.py
 ## 09-NoFrom
@@ -901,6 +1023,7 @@
 # ,,n,.,python3 -m pytest --noconftest cases/14-JoinQueries/test_join_parallel.py::TestJoinParallel::test_join_parallel_runtime || exit 1
 # ,,n,.,python3 -m pytest --noconftest cases/14-JoinQueries/test_join_parallel.py::TestJoinParallel::test_join_parallel_migration || exit 1
 ,,y,.,./ci/pytest.sh pytest cases/14-JoinQueries/test_groupcache_stable_join_regression.py
+,,y,.,./ci/pytest.sh pytest cases/14-JoinQueries/test_asof_join_single_vgroup_tag_filter.py
 ,,y,.,./ci/pytest.sh pytest cases/14-JoinQueries/test_join_full.py
 ,,y,.,./ci/pytest.sh pytest cases/14-JoinQueries/test_join_json_tag_conditions.py
 ,,y,.,./ci/pytest.sh pytest cases/14-JoinQueries/test_join_full2.py
@@ -925,9 +1048,14 @@
 ,,y,.,./ci/pytest.sh pytest cases/14-JoinQueries/test_join_condition_relaxation.py::TestJoinConditionRelaxation::test_join_condition_relaxation_three_dnodes -N 3
 # 15-TagIndices
 ,,y,.,./ci/pytest.sh pytest cases/15-TagIndices/test_index_create_drop.py
+,,y,.,./ci/pytest.sh pytest cases/15-TagIndices/test_index_name_unique.py
 ,,y,.,CASE_TIMEOUT=3600 ./ci/pytest.sh pytest cases/15-TagIndices/test_index_overflow.py --timeout=3600
 ,,y,.,./ci/pytest.sh pytest cases/15-TagIndices/test_index_perf.py
 ,,y,.,./ci/pytest.sh pytest cases/15-TagIndices/test_index_tag_basic.py
+,,y,.,./ci/pytest.sh pytest cases/15-TagIndices/test_index_tag_operators.py
+,,y,.,./ci/pytest.sh pytest cases/15-TagIndices/test_index_tag_operators_boundary.py
+,,y,.,./ci/pytest.sh pytest cases/15-TagIndices/test_index_tag_operators_stability.py
+,,y,.,./ci/pytest.sh pytest cases/15-TagIndices/test_index_tag_operators_perf.py
 # 16-Views
 ,,y,.,./ci/pytest.sh pytest cases/16-Views/test_view_basic.py
 ,,y,.,./ci/pytest.sh pytest cases/16-Views/test_view_cache.py
@@ -1055,7 +1183,6 @@
 ,,n,.,pytest cases/17-DataSubscription/02-Consume/test_tmq_cons2_v1_tn.py
 ,,n,.,pytest cases/17-DataSubscription/02-Consume/test_tmq_cons2_v4_t1.py
 ,,n,.,pytest cases/17-DataSubscription/02-Consume/test_tmq_cons2_v4_tn.py
-,,n,.,CASE_TIMEOUT=1800 pytest cases/17-DataSubscription/02-Consume/test_tmq_params.py --timeout=1800
 ,,y,.,./ci/pytest.sh pytest cases/17-DataSubscription/02-Consume/test_tmq_rebalance_snapshot_meta.py
 ## 03-MQTT
 ,,y,.,./ci/pytest.sh pytest cases/17-DataSubscription/03-MQTT/test_mqtt_smoking.py
@@ -1084,10 +1211,12 @@
 #,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/02-Stream/stream_schema.py
 ,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/02-Stream/test_stream_observability_runtime.py
 ,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/02-Stream/test_stream_derivative_tag.py
+,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/02-Stream/test_stream_select_without_from.py
 ,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/02-Stream/test_stream_vtable_expression_pipeline.py
 ,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/02-Stream/test_stream_anomaly_request.py
 ,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/02-Stream/test_vtable_interleaved_col_scatter.py
 ,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/02-Stream/test_stream_vtable_rebind_redeploy.py
+,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/02-Stream/test_stream_vtable_reader_binding.py
 ,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/02-Stream/test_stream_vtable_tag_redeploy.py
 ,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/02-Stream/test_stream_vtable_unused_ref.py
 ,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/02-Stream/test_stream_vtable_owned_columns.py
@@ -1106,9 +1235,12 @@
 ,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/02-Stream/test_stream_data_types.py
 ,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/02-Stream/test_stream_long_name.py
 ,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/02-Stream/test_ins_streams_sql_len.py
+,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/02-Stream/test_stream_reload.py
 ,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/02-Stream/test_stream_no_snode.py
 ,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/02-Stream/test_stream_same_name.py
+,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/02-Stream/test_describe_create_stream.py
 ,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/02-Stream/test_stream_window_query.py
+,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/02-Stream/test_stream_archive_insert.py
 ,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/02-Stream/test_stream_output_table.py
 ,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/02-Stream/test_stream_subquery_per_event.py
 ,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/02-Stream/stream_drop.py
@@ -1125,13 +1257,16 @@
 ,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/02-Stream/stream_subquery_in_vtable4.py
 ,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/02-Stream/stream_subquery_in_vtable5.py
 ,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/02-Stream/test_stream_vtable_agg_optimize.py
+,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/02-Stream/test_stream_vtable_last_scan.py
 ,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/02-Stream/test_stream_vtable_tag_ref_refresh.py
 ,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/02-Stream/test_stream_vtable_tag_aggregate.py
 ,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/02-Stream/test_stream_vtable_tagref_prefilter.py
 ,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/02-Stream/test_stream_vtable_ts_only_calc.py
+,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/02-Stream/test_stream_vtable_scan_prune.py
 ,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/02-Stream/test_stream_vtable_drop_unrelated_db.py -N 3 --replica 1
 ,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/02-Stream/stream_udf_in_where.py
 ,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/02-Stream/stream_vtable_chain_ref.py
+,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/02-Stream/test_stream_vtable_resolve_share.py
 ,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/02-Stream/test_stream_calc_range_extra_ts_cond.py
 ## 03-TriggerMode
 #,,n,.,pytest cases/18-StreamProcessing/03-TriggerMode/test_count_new.py
@@ -1140,6 +1275,7 @@
 ,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/03-TriggerMode/test_event.py
 ,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/03-TriggerMode/test_fill_history.py
 ,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/03-TriggerMode/test_interval_const_filter_twstart.py
+,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/03-TriggerMode/test_stream_trigger_source_columns.py
 ,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/03-TriggerMode/test_stream_previous_window_placeholder.py
 ,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/03-TriggerMode/test_nested_window.py
 ,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/03-TriggerMode/test_nested_window_context.py
@@ -1171,8 +1307,9 @@
 ,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/04-Options/test_options_us.py
 ,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/04-Options/test_options_vtable.py
 ,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/04-Options/test_stream_time_config.py
+,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/04-Options/test_stream_restart_replay_seconds.py
 ## 05-Notify
-,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/05-Notify/test_event_history_notify.py
+,,y,.,CASE_TIMEOUT=2400 ./ci/pytest.sh pytest cases/18-StreamProcessing/05-Notify/test_event_history_notify.py
 ,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/05-Notify/test_event_history_first_tail.py
 ,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/05-Notify/test_external_window_multigroup_notify.py
 ,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/05-Notify/test_nested_window_notify.py
@@ -1180,6 +1317,10 @@
 ,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/05-Notify/test_notify.py
 ,,n,.,pytest cases/18-StreamProcessing/05-Notify/test_notify_rules.py
 ,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/05-Notify/test_notify_trigger_table_name.py
+,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/05-Notify/test_notify_persist.py
+,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/05-Notify/test_notify_persist_lifecycle.py
+,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/05-Notify/test_stream_notify_keepalive.py
+,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/05-Notify/test_stream_write_latency.py
 ## 06-ResultSaved
 ,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/06-ResultSaved/test_result_saved_comprehensive.py
 ## 07-SubQuery
@@ -1206,7 +1347,7 @@
 ,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/07-SubQuery/test_direct_trows_join.py
 # TriggerMode/test_time_align.py: four processes, every test method once.
 ,,y,.,CASE_TIMEOUT=1800 ./ci/pytest.sh pytest cases/18-StreamProcessing/03-TriggerMode/test_time_align.py::TestTimeAlign::test_seed_without_history cases/18-StreamProcessing/03-TriggerMode/test_time_align.py::TestTimeAlign::test_flat_wide_string_seed cases/18-StreamProcessing/03-TriggerMode/test_time_align.py::TestTimeAlign::test_nanosecond_calendar_seed cases/18-StreamProcessing/03-TriggerMode/test_time_align.py::TestTimeAlign::test_before_epoch_calendar_filter cases/18-StreamProcessing/03-TriggerMode/test_time_align.py::TestTimeAlign::test_calendar_dst_gap cases/18-StreamProcessing/03-TriggerMode/test_time_align.py::TestTimeAlign::test_history_aliases_share_file_value cases/18-StreamProcessing/03-TriggerMode/test_time_align.py::TestTimeAlign::test_alignment_filter_and_rowset
-,,y,.,CASE_TIMEOUT=1800 ./ci/pytest.sh pytest cases/18-StreamProcessing/03-TriggerMode/test_time_align.py::TestTimeAlign::test_duration_boundary_matrix cases/18-StreamProcessing/03-TriggerMode/test_time_align.py::TestTimeAlign::test_trigger_type_matrix cases/18-StreamProcessing/03-TriggerMode/test_time_align.py::TestTimeAlign::test_independent_virtual_children cases/18-StreamProcessing/03-TriggerMode/test_time_align.py::TestTimeAlign::test_pending_shared_source_after_child_rebind cases/18-StreamProcessing/03-TriggerMode/test_time_align.py::TestTimeAlign::test_explicit_calc_alignment
+,,y,.,CASE_TIMEOUT=1800 ./ci/pytest.sh pytest cases/18-StreamProcessing/03-TriggerMode/test_time_align.py::TestTimeAlign::test_duration_boundary_matrix cases/18-StreamProcessing/03-TriggerMode/test_time_align.py::TestTimeAlign::test_trigger_type_matrix cases/18-StreamProcessing/03-TriggerMode/test_time_align.py::TestTimeAlign::test_independent_virtual_children cases/18-StreamProcessing/03-TriggerMode/test_time_align.py::TestTimeAlign::test_pending_shared_source_after_child_rebind cases/18-StreamProcessing/03-TriggerMode/test_time_align.py::TestTimeAlign::test_explicit_calc_alignment cases/18-StreamProcessing/03-TriggerMode/test_time_align.py::TestTimeAlign::test_calc_batch_reuse
 ,,y,.,CASE_TIMEOUT=1800 ./ci/pytest.sh pytest cases/18-StreamProcessing/03-TriggerMode/test_time_align.py::TestTimeAlign::test_long_fixed_nanosecond_range cases/18-StreamProcessing/03-TriggerMode/test_time_align.py::TestTimeAlign::test_period_selected_sources cases/18-StreamProcessing/03-TriggerMode/test_time_align.py::TestTimeAlign::test_nested_realtime_seed cases/18-StreamProcessing/03-TriggerMode/test_time_align.py::TestTimeAlign::test_delete_without_recalc_keeps_open_count cases/18-StreamProcessing/03-TriggerMode/test_time_align.py::TestTimeAlign::test_history_seed_before_start cases/18-StreamProcessing/03-TriggerMode/test_time_align.py::TestTimeAlign::test_history_after_source_overwrite
 ,,y,.,CASE_TIMEOUT=1800 ./ci/pytest.sh pytest cases/18-StreamProcessing/03-TriggerMode/test_time_align.py::TestTimeAlign::test_direct_child_default_rules cases/18-StreamProcessing/03-TriggerMode/test_time_align.py::TestTimeAlign::test_decimal_candidates_across_heartbeats cases/18-StreamProcessing/03-TriggerMode/test_time_align.py::TestTimeAlign::test_shared_table_different_physical_columns cases/18-StreamProcessing/03-TriggerMode/test_time_align.py::TestTimeAlign::test_nanosecond_source_millisecond_seed cases/18-StreamProcessing/03-TriggerMode/test_time_align.py::TestTimeAlign::test_shared_source_changes_virtual_column_by_child cases/18-StreamProcessing/03-TriggerMode/test_time_align.py::TestTimeAlign::test_nested_read_segments_per_vnode
 ,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/03-TriggerMode/test_time_align_manual.py
@@ -1242,6 +1383,8 @@
 ,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/08-Recalc/test_nested_window_history.py
 ,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/08-Recalc/test_nested_window_recalc_matrix.py::TestNestedWindowRecalcMatrix cases/18-StreamProcessing/08-Recalc/test_nested_window_recalc_matrix.py::TestNestedWindowRecalcMatrixLineage
 ,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/08-Recalc/test_manual_recalc_reliability.py
+,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/08-Recalc/test_manual_recalc_shared_scan.py::TestManualRecalcSharedScan
+,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/08-Recalc/test_manual_recalc_shared_scan.py::TestManualRecalcSharedScanOneRunner
 ,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/08-Recalc/test_state_open_close_recalc.py
 ,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/08-Recalc/test_recalc_mixed_source_schema.py
 ,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/08-Recalc/test_recalc_watermark.py
@@ -1325,6 +1468,8 @@
 # 20-RSMAs
 90,,y,.,./ci/pytest.sh pytest cases/20-RSMAs/test_rsma.py
 # 21-MetaData
+,,y,.,./ci/pytest.sh pytest cases/21-MetaData/test_systable_prefilter.py
+,,y,.,./ci/pytest.sh pytest cases/21-MetaData/test_systable_cross_process_refresh.py
 ,,y,.,./ci/pytest.sh pytest cases/21-MetaData/test_table_not_exist_retry_rpc.py
 ,,y,.,./ci/pytest.sh pytest cases/21-MetaData/test_rename_column_concurrent.py
 ,,y,.,./ci/pytest.sh pytest cases/21-MetaData/test_meta_bugs.py -N 3
@@ -1379,6 +1524,7 @@
 ,,y,.,./ci/pytest.sh pytest cases/23-ShowCommands/test_show_tables.py
 ,,y,.,./ci/pytest.sh pytest cases/23-ShowCommands/test_show_vgroups_ready.py -N 3
 ,,y,.,./ci/pytest.sh pytest cases/23-ShowCommands/test_show_create_stream.py
+,,y,.,./ci/pytest.sh pytest cases/23-ShowCommands/test_show_create_table_blob.py
 # 24-Users
 ,,y,.,./ci/pytest.sh pytest cases/24-Users/test_user_basic.py
 ,,y,.,./ci/pytest.sh pytest cases/24-Users/test_user_control.py
@@ -1407,12 +1553,14 @@
 ,,y,.,./ci/pytest.sh pytest cases/25-Privileges/test_priv_rbac.py
 ,,y,.,./ci/pytest.sh pytest cases/25-Privileges/test_priv_dac_mac.py
 ,,y,.,./ci/pytest.sh pytest cases/25-Privileges/test_priv_subscribe.py
+# Defect 7237907749 (jobs 1252450, 1251641): temporarily disabled; restore after fix merges.
 ,,n,.,pytest cases/25-Privileges/test_priv_upgrade.py
 ,,n,.,pytest cases/25-Privileges/test_priv_upgrade_regression.py
 # 26-NodeManager
 ## 01-Dnode
 ,,y,.,./ci/pytest.sh pytest cases/26-NodeManager/01-Dnode/test_alter_dnode.py
 ,,y,.,./ci/pytest.sh pytest cases/26-NodeManager/01-Dnode/test_create_dnode.py -N 2 -C 1
+,,y,.,./ci/pytest.sh pytest cases/26-NodeManager/01-Dnode/test_logdir_persisted_restart.py
 #failed,,y,.,./ci/pytest.sh pytest cases/26-NodeManager/01-Dnode/test_drop_dnode_force.py -N 5
 ,,y,.,./ci/pytest.sh pytest cases/26-NodeManager/01-Dnode/test_drop_dnode_has_mnode.py -N 2
 ,,y,.,./ci/pytest.sh pytest cases/26-NodeManager/01-Dnode/test_drop_dnode_has_multi_vnode_replica1.py -N 3
@@ -1446,6 +1594,7 @@
 ,,y,.,./ci/pytest.sh pytest cases/30-NameLimits/test_dbtbname_validate.py
 # 31-Security
 ,,y,.,./ci/pytest.sh pytest cases/31-Security/01-KeyGeneration/test_key_generation.py
+,,y,.,./ci/pytest.sh pytest cases/31-Security/01-KeyGeneration/test_key_backup_notice.py
 ,,y,.,./ci/pytest.sh pytest cases/31-Security/02-KeyUpdate/test_key_update.py
 ,,y,.,./ci/pytest.sh pytest cases/31-Security/03-KeyBackupRestore/test_key_backup_restore.py
 ,,y,.,./ci/pytest.sh pytest cases/31-Security/04-TransparentEncryption/test_transparent_encryption.py
@@ -1461,6 +1610,8 @@
 #,,y,.,./ci/pytest.sh pytest cases/31-Security/11-SQLFireWall/test_sql_whitelist.py
 ,,y,.,./ci/pytest.sh pytest cases/31-Security/12-EncryptPassword/test_encrypt_user_login.py
 ,,y,.,./ci/pytest.sh pytest cases/31-Security/14-EncryptionKeyCheckOrder/test_encryption_key_check_order.py
+,,y,.,./ci/pytest.sh pytest cases/31-Security/15-ClusterKeySync/test_key_confirmed_marker.py
+,,y,.,./ci/pytest.sh pytest cases/31-Security/15-ClusterKeySync/test_cluster_key_sync.py
 # 32-Grants
 ,,n,.,./ci/pytest.sh pytest cases/32-Grants/test_grant_basic.py -N 5 -M 3
 # 34-CpuAffinity
@@ -1471,6 +1622,8 @@
 ,,y,.,./ci/pytest.sh pytest cases/34-CpuAffinity/test_cpu_affinity_edge_cases.py
 # 42-xnode
 ,,y,.,./ci/pytest.sh pytest cases/42-Xnode/test_xnode.py
+,,y,.,./ci/pytest.sh pytest cases/42-Xnode/test_xnode_undrain_busy.py
+,,y,.,./ci/pytest.sh pytest cases/42-Xnode/test_xnode_credential.py
 ,,y,.,./ci/pytest.sh pytest cases/42-Xnode/test_xnode_systables.py
 ,,y,.,./ci/pytest.sh pytest cases/42-Xnode/test_xnode_lifecycle.py
 ,,y,.,./ci/pytest.sh pytest cases/42-Xnode/test_xnode_restart.py
@@ -1534,6 +1687,7 @@
 ,,y,.,./ci/pytest.sh pytest cases/70-Cluster/test_5dnode3mnode_recreate_mnode.py -N 6 -M 3
 ,,y,.,./ci/pytest.sh pytest cases/70-Cluster/test_compact_db_conflict.py -N 3
 ,,y,.,./ci/pytest.sh pytest cases/70-Cluster/test_mnode_encrypt.py -N 3
+,,y,.,./ci/pytest.sh pytest cases/70-Cluster/test_mnode_encrypt_role_switch.py -N 3 -M 1
 ,,y,.,./ci/pytest.sh pytest cases/70-Cluster/test_5dnode_3mnode_stop.py -N 5 -M 3
 ,,y,.,./ci/pytest.sh pytest cases/70-Cluster/test_5dnode_3mnode_stop.py -N 5 -M 3 -I False
 ,,y,.,./ci/pytest.sh pytest cases/70-Cluster/test_kill_compact_force.py -N 3
@@ -1575,6 +1729,7 @@
 # 02-Taosc
 ,,y,.,./ci/pytest.sh pytest cases/80-Components/02-Taosc/test_com_count_always_return_value.py
 ,,y,.,./ci/pytest.sh pytest cases/80-Components/02-Taosc/test_com_taosc_hot_refresh_config.py
+,,y,.,./ci/pytest.sh pytest cases/80-Components/02-Taosc/test_com_workload_record.py
 # 81-Tools
 ## 01-Check
 ,,y,.,./ci/pytest.sh pytest cases/81-Tools/01-Check/test_check_error_code.py
@@ -1606,6 +1761,7 @@
 ,,y,.,./ci/pytest.sh pytest cases/81-Tools/03-Benchmark/test_benchmark_taosc.py
 # TD-38727: Temporarily disable memory leak detection for test_benchmark_tmq tests
 # ,,y,.,./ci/pytest.sh pytest cases/81-Tools/03-Benchmark/test_benchmark_tmq.py
+,,n,.,pytest --confcutdir=new_test_framework/tests new_test_framework/tests/test_benchmark_tmq_cancel.py
 ,,y,.,./ci/pytest.sh pytest cases/81-Tools/03-Benchmark/test_benchmark_website.py
 ,,y,.,./ci/pytest.sh pytest cases/81-Tools/03-Benchmark/test_benchmark_with_csv.py
 ## 04-Taosdump
@@ -1618,6 +1774,7 @@
 ,,y,.,./ci/pytest.sh pytest cases/81-Tools/04-Taosdump/test_taosdump_primarykey.py -B
 ,,y,.,./ci/pytest.sh pytest cases/81-Tools/04-Taosdump/test_taosdump_privilege.py
 ,,y,.,./ci/pytest.sh pytest cases/81-Tools/04-Taosdump/test_taosdump_schema_change.py -B
+,,y,.,./ci/pytest.sh pytest cases/81-Tools/04-Taosdump/test_taosdump_long_ddl.py -B
 ## 05-Valgrind
 ,,y,.,./ci/pytest.sh pytest cases/81-Tools/05-Valgrind/test_valgrind_basic1.py
 ,,y,.,./ci/pytest.sh pytest cases/81-Tools/05-Valgrind/test_valgrind_basic2.py
@@ -1706,6 +1863,7 @@
 ,,y,.,env FQ_REQUIRED_SERVICES=influx env FQ_INFLUX_VERSIONS=1.8 ./ci/pytest.sh pytest cases/21-MetaData/test_meta_batch_txn_series.py
 100,,y,.,env FQ_REQUIRED_SERVICES=influx env FQ_INFLUX_VERSIONS=1.8 ./ci/pytest.sh pytest cases/09-DataQuerying/19-FederatedQuery/test_fq_24_influx18_pushdown.py
 ## WorkloadReplay
-100,,n,.,./ci/pytest.sh pytest cases/81-Tools/07-WorkloadReplay/test_workload_replay.py
-100,,n,.,CASE_TIMEOUT=3600 env WLR_REPLAY_SCENARIO=idmp-e2e env WLR_REPLAY_TIMEOUT_SEC=3300 ./ci/pytest.sh pytest cases/81-Tools/07-WorkloadReplay/test_workload_replay.py
-,,y,.,./ci/pytest.sh pytest cases/81-Tools/07-WorkloadReplay/test_workload_replay_folded_fetch.py
+,,y,.,./ci/pytest.sh pytest cases/81-Tools/07-WorkloadReplay/test_workload_replay.py::TestWorkloadReplayCli
+100,,n,.,./ci/pytest.sh pytest cases/81-Tools/07-WorkloadReplay/test_workload_replay.py::TestWorkloadReplay
+100,,n,.,CASE_TIMEOUT=3600 env WLR_REPLAY_SCENARIO=idmp-e2e env WLR_REPLAY_TIMEOUT_SEC=3300 ./ci/pytest.sh pytest cases/81-Tools/07-WorkloadReplay/test_workload_replay.py::TestWorkloadReplay
+

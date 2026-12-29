@@ -8,10 +8,17 @@
 # Unauthorized copying, modification, distribution, or disclosure, in whole
 # or in part, by any medium, is strictly prohibited.
 
-FROM tdengine/tsdb-base:1.2 AS base
+ARG BASE_IMAGE=tdengine/tsdb-base:1.2
+FROM ${BASE_IMAGE} AS base
+
+ARG BUILD_ENTERPRISE=0
+
+RUN if [ "${BUILD_ENTERPRISE}" = "1" ] && [ ! -x /usr/bin/java ]; then \
+        echo 'Enterprise builds require Java in the base image; pass --build-arg BASE_IMAGE=tdengine/tsdb-base:1.2-ee (or an equivalent base with Java).' >&2; \
+        exit 1; \
+    fi
 
 ARG pkgFile
-ARG BUILD_ENTERPRISE=0
 
 COPY ${pkgFile} /tmp/
 COPY normalize-legacy-config.sh /tmp/normalize-legacy-config.sh
@@ -48,14 +55,9 @@ RUN set -eux; \
             exit 1; \
         }; \
     done; \
-    # preserve plugins if plugins exist; the JVM-based taosX plugins (influxdb,
-    # opentsdb, pspace) are dropped along with the JRE they need -- only the
-    # native opc plugin is kept
+    # preserve plugins from the Enterprise package
     if [ "${BUILD_ENTERPRISE}" = "1" ]; then \
         cp -rf "${TAOS_PLUGIN_DIR}" "${TAO_MISC_DIR}"; \
-        rm -rf "${TAO_MISC_DIR}"/plugins/influxdb \
-               "${TAO_MISC_DIR}"/plugins/opentsdb \
-               "${TAO_MISC_DIR}"/plugins/pspace; \
     fi; \
     # create relative symlinks for driver libs so they survive COPY into /usr/local/lib
     cd "${TAOS_DRIVER_DIR}"; \
@@ -68,7 +70,7 @@ RUN set -eux; \
            "${TAOS_DRIVER_DIR}"/libjemalloc* \
            "${TAOS_DRIVER_DIR}"/libtcmalloc*
 
-FROM tdengine/tsdb-base:1.2
+FROM ${BASE_IMAGE}
 
 COPY --from=base /tmp/tdengine/  /usr/local/taos/
 COPY --from=base /etc/taos/ /etc/taos/

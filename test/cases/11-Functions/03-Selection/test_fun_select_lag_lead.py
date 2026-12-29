@@ -34,7 +34,10 @@ class TestFunSelectLagLead:
         tdSql.execute("create table ct2 using st tags(2)")
         tdSql.execute("create table ct_geo(ts timestamp, vg geometry(64))")
         tdSql.execute("create table ct_decimal(ts timestamp, vd decimal(10, 5))")
-        tdSql.execute("create table ct_num(ts timestamp, i int, b bigint, ti tinyint)")
+        tdSql.execute(
+            "create table ct_num(ts timestamp, i int, b bigint, ti tinyint, "
+            "uti tinyint unsigned, ui int unsigned)"
+        )
 
         tdSql.execute(
             "insert into ct1 values"
@@ -77,9 +80,9 @@ class TestFunSelectLagLead:
         )
         tdSql.execute(
             "insert into ct_num values"
-            "('2025-01-01 00:00:01', 1, 1, 1)"
-            "('2025-01-01 00:00:02', 2, 2, 2)"
-            "('2025-01-01 00:00:03', 3, 3, 3)"
+            "('2025-01-01 00:00:01', 1, 1, 1, 1, 1)"
+            "('2025-01-01 00:00:02', 2, 2, 2, 2, 2)"
+            "('2025-01-01 00:00:03', 3, 3, 3, 3, 3)"
         )
 
     def _case_lag_basic(self):
@@ -239,7 +242,8 @@ class TestFunSelectLagLead:
         tdSql.query(
             "select lag(i, 1, 2147483647), lag(i, 1, -2147483648), "
             "lag(ti, 1, 127), lag(ti, 1, -128), "
-            "lag(b, 1, 4294967303), lead(b, 1, 4294967303) "
+            "lag(b, 1, 4294967303), lead(b, 1, 4294967303), "
+            "lag(uti, 1, 255), lag(ui, 1, 4294967295) "
             "from ct_num order by ts"
         )
         tdSql.checkRows(3)
@@ -250,6 +254,8 @@ class TestFunSelectLagLead:
         tdSql.checkData(0, 4, 4294967303)
         tdSql.checkData(0, 5, 2)
         tdSql.checkData(2, 5, 4294967303)
+        tdSql.checkData(0, 6, 255)
+        tdSql.checkData(0, 7, 4294967295)
 
         tdSql.error("select lag(i, 1, 4294967303) from ct_num")
         tdSql.error("select lead(i, 1, 4294967303) from ct_num")
@@ -258,6 +264,9 @@ class TestFunSelectLagLead:
         tdSql.error("select lag(ti, 1, 263) from ct_num")
         tdSql.error("select lead(ti, 1, 128) from ct_num")
         tdSql.error("select lag(ti, 1, -129) from ct_num")
+        tdSql.error("select lag(uti, 1, 256) from ct_num")
+        tdSql.error("select lag(uti, 1, -1) from ct_num")
+        tdSql.error("select lag(ui, 1, 4294967296) from ct_num")
 
     def _case_geometry_type(self):
         tdSql.query("select _rowts, lag(vg, 1), lead(vg, 1) from ct_geo order by ts")
@@ -638,10 +647,12 @@ class TestFunSelectLagLead:
         9. Validate lag/lead with null inputs, descending timelines, empty results, and large offsets on small inputs.
         10. Validate lag/lead support GEOMETRY input type.
         11. Validate non-NULL default values for GEOMETRY and DECIMAL input types.
+        12. Validate integer default values outside the input type range are rejected.
 
         Since: v3.4.0.0
 
         Labels: common,ci,integration,functional
+
         Jira: None
 
         History:

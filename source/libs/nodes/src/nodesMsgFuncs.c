@@ -34,17 +34,20 @@
 
 #define NODES_MSG_DEFAULT_LEN 1024
 #define TLV_TYPE_ARRAY_ELEM   0
+#define LOCAL_MERGE_MAX_PRODUCERS 4096
 
 static bool isPhysiOperatorType(ENodeType type) {
   return type >= QUERY_NODE_PHYSICAL_PLAN_TAG_SCAN && type <= QUERY_NODE_PHYSICAL_PLAN_SCALAR_CHECK &&
          type != QUERY_NODE_PHYSICAL_SUBPLAN && type != QUERY_NODE_PHYSICAL_PLAN &&
-         type != QUERY_NODE_PHYSICAL_PLAN_DISPATCH && type != QUERY_NODE_PHYSICAL_PLAN_INSERT &&
-         type != QUERY_NODE_PHYSICAL_PLAN_QUERY_INSERT && type != QUERY_NODE_PHYSICAL_PLAN_DELETE;
+         type != QUERY_NODE_PHYSICAL_PLAN_DISPATCH && type != QUERY_NODE_PHYSICAL_PLAN_SHARDER &&
+         type != QUERY_NODE_PHYSICAL_PLAN_INSERT && type != QUERY_NODE_PHYSICAL_PLAN_QUERY_INSERT &&
+         type != QUERY_NODE_PHYSICAL_PLAN_DELETE;
 }
 
 static bool isPhysiSinkType(ENodeType type) {
-  return type == QUERY_NODE_PHYSICAL_PLAN_DISPATCH || type == QUERY_NODE_PHYSICAL_PLAN_INSERT ||
-         type == QUERY_NODE_PHYSICAL_PLAN_QUERY_INSERT || type == QUERY_NODE_PHYSICAL_PLAN_DELETE;
+  return type == QUERY_NODE_PHYSICAL_PLAN_DISPATCH || type == QUERY_NODE_PHYSICAL_PLAN_SHARDER ||
+         type == QUERY_NODE_PHYSICAL_PLAN_INSERT || type == QUERY_NODE_PHYSICAL_PLAN_QUERY_INSERT ||
+         type == QUERY_NODE_PHYSICAL_PLAN_DELETE;
 }
 
 static bool isPhysiExpr(const SNode* pNode) {
@@ -111,6 +114,10 @@ static int32_t msgToNodeFromTlv(STlv* pTlv, void** pObj);
 static int32_t msgToNodeList(STlvDecoder* pDecoder, void** pObj);
 static int32_t msgToNodeListFromTlv(STlv* pTlv, void** pObj);
 static int32_t msgToSArray(STlv* pTlv, void** pObj);
+static int32_t queryNodeAddrToMsg(const void* pObj, STlvEncoder* pEncoder);
+static int32_t msgToQueryNodeAddr(STlvDecoder* pDecoder, void* pObj);
+static void    paraOutputDimToStr(const SOutputDimSuggest* pDim, char* buf, size_t cap);
+static int32_t paraOutputDimFromStr(const char* str, SOutputDimSuggest* pDim);
 
 
 static int32_t initTlvEncoderWithSize(STlvEncoder* pEncoder, int32_t size) {
@@ -654,15 +661,6 @@ static int32_t tlvDecodeDynObjFromTlv(STlv* pTlv, FMakeObject makeFunc, FToObjec
   return code;
 }
 
-static int32_t tlvDecodeDynObj(STlvDecoder* pDecoder, FMakeObject makeFunc, FToObject toFunc, void** pObj) {
-  STlv*   pTlv = NULL;
-  int32_t code = tlvGetNextTlv(pDecoder, &pTlv);
-  if (TSDB_CODE_SUCCESS == code) {
-    code = NULL == pTlv ? TSDB_CODE_INVALID_MSG_LEN : tlvDecodeDynObjFromTlv(pTlv, makeFunc, toFunc, pObj);
-  }
-  return code;
-}
-
 enum { DATA_TYPE_CODE_TYPE = 1, DATA_TYPE_CODE_PRECISION, DATA_TYPE_CODE_SCALE, DATA_TYPE_CODE_BYTES };
 
 static int32_t dataTypeInlineToMsg(const void* pObj, STlvEncoder* pEncoder) {
@@ -1100,6 +1098,9 @@ static int32_t datumToMsg(const void* pObj, STlvEncoder* pEncoder) {
     case TSDB_DATA_TYPE_DECIMAL64:
       code = tlvEncodeI64(pEncoder, VALUE_CODE_DATUM, pNode->datum.i);
       break;
+    case TSDB_DATA_TYPE_MEDIUMBLOB:
+      if (!nodesIsBinaryLiteralDatum(pNode)) break;
+      // fall through
     case TSDB_DATA_TYPE_BLOB:
       if (pNode->datum.p) {
         code = tlvEncodeBinary(pEncoder, VALUE_CODE_DATUM, pNode->datum.p, blobDataTLen(pNode->datum.p));
@@ -1265,6 +1266,9 @@ static int32_t msgToDatum(STlv* pTlv, void* pObj) {
       code = tlvDecodeI64(pTlv, &pNode->datum.i);
       *(int64_t*)&pNode->typeData = pNode->datum.i;
       break;
+    case TSDB_DATA_TYPE_MEDIUMBLOB:
+      if (!nodesIsBinaryLiteralDatum(pNode)) break;
+      // fall through
     case TSDB_DATA_TYPE_BLOB:
       if (pNode->node.resType.bytes < 0 || pNode->node.resType.bytes > TSDB_MAX_BLOB_LEN ||
           pTlv->len < BLOBSTR_HEADER_SIZE || pTlv->len > pNode->node.resType.bytes + BLOBSTR_HEADER_SIZE) {
@@ -1333,6 +1337,9 @@ static int32_t msgToValueNode(STlvDecoder* pDecoder, void* pObj) {
     }
   }
 
+  if (code == TSDB_CODE_SUCCESS && nodesIsBinaryLiteralDecimal(pNode) && !hasDatum) {
+    return TSDB_CODE_INVALID_MSG;
+  }
   return code;
 }
 
@@ -1745,6 +1752,7 @@ enum {
   FUNCTION_CODE_TZ_NAME,
   FUNCTION_CODE_CHARSET_NAME,
   FUNCTION_CODE_IGNORE_RESULT_ROW_COUNT,
+  FUNCTION_CODE_SAMPLE_PARAM_IDX,
 };
 
 static int32_t functionNodeToMsg(const void* pObj, STlvEncoder* pEncoder) {
@@ -1789,6 +1797,10 @@ static int32_t functionNodeToMsg(const void* pObj, STlvEncoder* pEncoder) {
   }
   if (TSDB_CODE_SUCCESS == code) {
     code = tlvEncodeBool(pEncoder, FUNCTION_CODE_IS_DISTINCT, pNode->isDistinct);
+  }
+  if (!code && pNode->sampleParamIdx) {
+    code = tlvEncodeI32(pEncoder, FUNCTION_CODE_SAMPLE_PARAM_IDX,
+                        pNode->sampleParamIdx);
   }
   if (TSDB_CODE_SUCCESS == code && pNode->ignoreResultRowCount) {
     code = tlvEncodeBool(pEncoder, FUNCTION_CODE_IGNORE_RESULT_ROW_COUNT, pNode->ignoreResultRowCount);
@@ -1852,6 +1864,9 @@ static int32_t msgToFunctionNode(STlvDecoder* pDecoder, void* pObj) {
         break;
       case FUNCTION_CODE_IS_DISTINCT:
         code = tlvDecodeBool(pTlv, &pNode->isDistinct);
+        break;
+      case FUNCTION_CODE_SAMPLE_PARAM_IDX:
+        code = tlvDecodeI32(pTlv, &pNode->sampleParamIdx);
         break;
       case FUNCTION_CODE_IGNORE_RESULT_ROW_COUNT:
         code = tlvDecodeBool(pTlv, &pNode->ignoreResultRowCount);
@@ -2166,9 +2181,7 @@ static int32_t msgToTargetNode(STlvDecoder* pDecoder, void* pObj) {
   return code;
 }
 
-enum { TIME_RANGE_CODE_START = 1,
-       TIME_RANGE_CODE_END,
-       TIME_RANGE_CODE_NEED_CALC };
+enum { TIME_RANGE_CODE_START = 1, TIME_RANGE_CODE_END, TIME_RANGE_CODE_NEED_CALC, TIME_RANGE_CODE_ALIGN_COLS };
 
 static int32_t timeRangeNodeToMsg(const void* pObj, STlvEncoder* pEncoder) {
   const STimeRangeNode* pNode = (const STimeRangeNode*)pObj;
@@ -2179,6 +2192,9 @@ static int32_t timeRangeNodeToMsg(const void* pObj, STlvEncoder* pEncoder) {
   }
   if (TSDB_CODE_SUCCESS == code) {
     code = tlvEncodeBool(pEncoder, TIME_RANGE_CODE_NEED_CALC, pNode->needCalc);
+  }
+  if (code == TSDB_CODE_SUCCESS && pNode->pAlignRangeCols) {
+    code = tlvEncodeObj(pEncoder, TIME_RANGE_CODE_ALIGN_COLS, nodeListToMsg, pNode->pAlignRangeCols);
   }
 
   return code;
@@ -2196,6 +2212,9 @@ static int32_t msgToTimeRangeNode(STlvDecoder* pDecoder, void* pObj) {
         break;
       case TIME_RANGE_CODE_END:
         code = msgToNodeFromTlv(pTlv, (void**)&pNode->pEnd);
+        break;
+      case TIME_RANGE_CODE_ALIGN_COLS:
+        code = msgToNodeListFromTlv(pTlv, (void**)&pNode->pAlignRangeCols);
         break;
       case TIME_RANGE_CODE_NEED_CALC:
         code = tlvDecodeBool(pTlv, &pNode->needCalc);
@@ -2511,31 +2530,61 @@ static int32_t msgToEpSet(STlvDecoder* pDecoder, void* pObj) {
   SEpSet* pNode = (SEpSet*)pObj;
 
   int32_t code = TSDB_CODE_SUCCESS;
+  int32_t endpointCount = 0;
+  bool    gotInUse = false;
+  bool    gotNumOfEps = false;
+  bool    gotEndpoints = false;
   STlv*   pTlv = NULL;
-  int32_t decodedEps = -1;
   tlvForEach(pDecoder, pTlv, code) {
     switch (pTlv->type) {
       case EP_SET_CODE_IN_USE:
+        if (gotInUse) {
+          code = TSDB_CODE_INVALID_MSG;
+          break;
+        }
         code = tlvDecodeI8(pTlv, &pNode->inUse);
+        gotInUse = true;
         break;
       case EP_SET_CODE_NUM_OF_EPS:
+        if (gotNumOfEps) {
+          code = TSDB_CODE_INVALID_MSG;
+          break;
+        }
         code = tlvDecodeI8(pTlv, &pNode->numOfEps);
+        gotNumOfEps = true;
+        break;
+      case EP_SET_CODE_EPS: {
+        if (gotEndpoints) {
+          code = TSDB_CODE_INVALID_MSG;
+          break;
+        }
+        gotEndpoints = true;
+        STlvDecoder endpointDecoder = {.bufSize = pTlv->len, .offset = 0, .pBuf = pTlv->value};
+        STlv*       pEndpoint = NULL;
+        tlvForEach(&endpointDecoder, pEndpoint, code) {
+          if (pEndpoint->type != TLV_TYPE_ARRAY_ELEM || endpointCount >= TSDB_MAX_REPLICA) {
+            code = TSDB_CODE_INVALID_MSG;
+            break;
+          }
+          code = tlvDecodeObjFromTlv(pEndpoint, msgToEp, &pNode->eps[endpointCount]);
+          ++endpointCount;
+        }
         if (TSDB_CODE_SUCCESS == code && (pNode->numOfEps < 0 || pNode->numOfEps > TSDB_MAX_REPLICA)) {
           code = TSDB_CODE_INVALID_MSG_LEN;
         }
         break;
-      case EP_SET_CODE_EPS:
-        code = tlvDecodeObjArrayFromTlv(pTlv, msgToEp, pNode->eps, sizeof(SEp), TSDB_MAX_REPLICA, &decodedEps);
-        break;
+      }
       default:
         break;
     }
   }
 
-  if (TSDB_CODE_SUCCESS == code && decodedEps >= 0 && decodedEps != pNode->numOfEps) {
-    code = TSDB_CODE_INVALID_MSG_LEN;
+  if (TSDB_CODE_SUCCESS == code &&
+      (!gotInUse || !gotNumOfEps || pNode->numOfEps < 0 || pNode->numOfEps > TSDB_MAX_REPLICA ||
+       endpointCount != pNode->numOfEps || (pNode->numOfEps > 0 && (pNode->inUse < 0 || pNode->inUse >= pNode->numOfEps)) ||
+       (0 == pNode->numOfEps && 0 != pNode->inUse))) {
+    code = TSDB_CODE_INVALID_MSG;
   }
-
   return code;
 }
 
@@ -2598,6 +2647,7 @@ enum {
   DOWNSTREAM_SOURCE_CODE_PRODUCER_QUERY_ID,
   DOWNSTREAM_SOURCE_CODE_LOCAL_EXEC,
   DOWNSTREAM_SOURCE_CODE_FOLLOWER_READ,
+  DOWNSTREAM_SOURCE_CODE_BLOCK_HANDOFF,
 };
 
 static int32_t downstreamSourceNodeInlineToMsg(const void* pObj, STlvEncoder* pEncoder) {
@@ -2619,6 +2669,40 @@ static int32_t downstreamSourceNodeInlineToMsg(const void* pObj, STlvEncoder* pE
   if (TSDB_CODE_SUCCESS == code) {
     code = tlvEncodeValueU64(pEncoder, pNode->clientId);
   }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tlvEncodeValueI32(pEncoder, pNode->outputShardId);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tlvEncodeValueU64(pEncoder, pNode->exchangeId);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tlvEncodeValueU64(pEncoder, pNode->outputShardVersion);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tlvEncodeValueI32(pEncoder, pNode->routeId);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tlvEncodeValueU64(pEncoder, pNode->routeVersion);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tlvEncodeValueI8(pEncoder, pNode->sourceRange.type);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tlvEncodeValueU64(pEncoder, pNode->sourceRange.tableListVersion);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    if (pNode->sourceRange.type == PARA_EXEC_TIME_RANGE) {
+      code = tlvEncodeValueI64(pEncoder, pNode->sourceRange.range.timeRange.begin);
+      if (TSDB_CODE_SUCCESS == code) {
+        code = tlvEncodeValueI64(pEncoder, pNode->sourceRange.range.timeRange.endExclusive);
+      }
+    } else {
+      code = tlvEncodeValueI32(pEncoder, pNode->sourceRange.range.ordinal.begin);
+      if (TSDB_CODE_SUCCESS == code) {
+        code = tlvEncodeValueI32(pEncoder, pNode->sourceRange.range.ordinal.end);
+      }
+    }
+  }
 
   return code;
 }
@@ -2634,6 +2718,13 @@ static int32_t downstreamSourceNodeToMsg(const void* pObj, STlvEncoder* pEncoder
   }
   if (TSDB_CODE_SUCCESS == code && pNode->allowFollowerRead) {
     code = tlvEncodeBool(pEncoder, DOWNSTREAM_SOURCE_CODE_FOLLOWER_READ, true);
+  }
+  // Written unconditionally, for the same reason as the physi node field: the decoder starts from
+  // UNSET, so omitting COPY would make a decided source look undecided. A receiver built before
+  // this tag existed ignores it and still decodes UNSET, which fails loudly rather than silently
+  // copying.
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tlvEncodeEnum(pEncoder, DOWNSTREAM_SOURCE_CODE_BLOCK_HANDOFF, pNode->blockHandoff);
   }
   return code;
 }
@@ -2657,6 +2748,44 @@ static int32_t msgToDownstreamSourceNodeInlineToMsg(STlvDecoder* pDecoder, void*
   if (TSDB_CODE_SUCCESS == code && !tlvDecodeEnd(pDecoder)) {
     code = tlvDecodeValueU64(pDecoder, &pNode->clientId);
   }
+  if (TSDB_CODE_SUCCESS == code && !tlvDecodeEnd(pDecoder)) {
+    code = tlvDecodeValueI32(pDecoder, &pNode->outputShardId);
+  }
+  if (TSDB_CODE_SUCCESS == code && !tlvDecodeEnd(pDecoder)) {
+    code = tlvDecodeValueU64(pDecoder, &pNode->exchangeId);
+  } else if (TSDB_CODE_SUCCESS == code) {
+    pNode->exchangeId = 0;
+  }
+  if (TSDB_CODE_SUCCESS == code && !tlvDecodeEnd(pDecoder)) {
+    code = tlvDecodeValueU64(pDecoder, &pNode->outputShardVersion);
+  }
+  if (TSDB_CODE_SUCCESS == code && !tlvDecodeEnd(pDecoder)) {
+    code = tlvDecodeValueI32(pDecoder, &pNode->routeId);
+  }
+  if (TSDB_CODE_SUCCESS == code && !tlvDecodeEnd(pDecoder)) {
+    code = tlvDecodeValueU64(pDecoder, &pNode->routeVersion);
+  }
+  if (TSDB_CODE_SUCCESS == code && !tlvDecodeEnd(pDecoder)) {
+    int8_t rangeType = PARA_EXEC_NONE;
+    code = tlvDecodeValueI8(pDecoder, &rangeType);
+    pNode->sourceRange.type = (EParaExecInput)rangeType;
+  }
+  if (TSDB_CODE_SUCCESS == code && !tlvDecodeEnd(pDecoder)) {
+    code = tlvDecodeValueU64(pDecoder, &pNode->sourceRange.tableListVersion);
+  }
+  if (TSDB_CODE_SUCCESS == code && !tlvDecodeEnd(pDecoder)) {
+    if (pNode->sourceRange.type == PARA_EXEC_TIME_RANGE) {
+      code = tlvDecodeValueI64(pDecoder, &pNode->sourceRange.range.timeRange.begin);
+      if (TSDB_CODE_SUCCESS == code) {
+        code = tlvDecodeValueI64(pDecoder, &pNode->sourceRange.range.timeRange.endExclusive);
+      }
+    } else {
+      code = tlvDecodeValueI32(pDecoder, &pNode->sourceRange.range.ordinal.begin);
+      if (TSDB_CODE_SUCCESS == code) {
+        code = tlvDecodeValueI32(pDecoder, &pNode->sourceRange.range.ordinal.end);
+      }
+    }
+  }
 
   return code;
 }
@@ -2679,6 +2808,9 @@ static int32_t msgToDownstreamSourceNode(STlvDecoder* pDecoder, void* pObj) {
         break;
       case DOWNSTREAM_SOURCE_CODE_FOLLOWER_READ:
         code = tlvDecodeBool(pTlv, &pNode->allowFollowerRead);
+        break;
+      case DOWNSTREAM_SOURCE_CODE_BLOCK_HANDOFF:
+        code = tlvDecodeEnum(pTlv, &pNode->blockHandoff, sizeof(pNode->blockHandoff));
         break;
       default:
         break;
@@ -2989,7 +3121,51 @@ enum {
   PHY_NODE_CODE_DYNAMIC_OP,
   PHY_NODE_CODE_FORCE_NONBLOCKING_OPTR,
   PHY_NODE_CODE_REQUIRE_DATA_ORDER,
-  PHY_NODE_CODE_RESULT_DATA_ORDER
+  PHY_NODE_CODE_RESULT_DATA_ORDER,
+  PHY_NODE_CODE_PARA_ORDINAL,
+  PHY_NODE_CODE_PARA_ORDINAL_ASSIGNED,
+  PHY_NODE_CODE_PARA_ENABLED,
+  PHY_NODE_CODE_PARA_FORCE,
+  PHY_NODE_CODE_PARA_INPUT_TYPE,
+  PHY_NODE_CODE_PARA_INPUT_METHOD,
+  PHY_NODE_CODE_PARA_MAX_COUNT,
+  PHY_NODE_CODE_PARA_ALLOW_ADJUST,
+  PHY_NODE_CODE_PARA_OUTPUT_MODE,
+  PHY_NODE_CODE_PARA_FETCH_MODE,
+  PHY_NODE_CODE_LOCAL_MERGE_SCOPE,
+  PHY_NODE_CODE_LOCAL_MERGE_ROLE,
+  PHY_NODE_CODE_LOCAL_MERGE_FUNCTION_ID,
+  PHY_NODE_CODE_LOCAL_MERGE_REDUCER_ID,
+  PHY_NODE_CODE_LOCAL_MERGE_RANGE_TYPE,
+  PHY_NODE_CODE_LOCAL_MERGE_RANGE_VERSION,
+  PHY_NODE_CODE_LOCAL_MERGE_RANGE_BEGIN,
+  PHY_NODE_CODE_LOCAL_MERGE_RANGE_END,
+  PHY_NODE_CODE_PARA_FORCE_DOWNSTREAM_SAME_NODE,
+  // Appended, never inserted: TLV codes are a wire contract between planner and vnode.
+  PHY_NODE_CODE_BLOCK_HANDOFF,
+  PHY_NODE_CODE_PARA_SERVER_SELECT_DIMENSION,
+  PHY_NODE_CODE_PARA_SERVER_SELECT_OUTPUT_MODE,
+  PHY_NODE_CODE_PARA_OUTPUT_DIM_VALID,
+  PHY_NODE_CODE_PARA_OUTPUT_DIM_TYPE,
+  PHY_NODE_CODE_PARA_OUTPUT_DIM_COLUMNS,
+  PHY_NODE_CODE_PARA_PARENT_SUGGEST_VALID,
+  PHY_NODE_CODE_PARA_PARENT_SUGGEST_TYPE,
+  PHY_NODE_CODE_PARA_PARENT_SUGGEST_COLUMNS,
+  PHY_NODE_CODE_PARA_IS_ROOT,
+  PHY_NODE_CODE_PARA_DYNAMIC_SHARDS,
+  PHY_NODE_CODE_PARA_DYNAMIC_SCAN_SOURCE,
+  // The operator's own-result shard contract and the value-range sort axes. Appended for the same
+  // reason as the block above: a receiver that predates them ignores the tags.
+  PHY_NODE_CODE_PARA_SELF_OUTPUT_VALID,
+  PHY_NODE_CODE_PARA_SELF_OUTPUT_MODE,
+  PHY_NODE_CODE_PARA_SELF_OUTPUT_COUNT,
+  PHY_NODE_CODE_PARA_SHARD_ORDERED_OUTPUT,
+  PHY_NODE_CODE_PARA_RANGE_KEY_SLOT,
+  PHY_NODE_CODE_PARA_RANGE_KEY_TYPE,
+  PHY_NODE_CODE_PARA_RANGE_SHARD_COUNT,
+  PHY_NODE_CODE_PARA_RANGE_BOUNDS_SAMPLED,
+  PHY_NODE_CODE_PARA_RANGE_BOUNDS,
+  PHY_NODE_CODE_PARA_REPLAY_OUTPUT,
 };
 
 static int32_t physiNodeToMsg(const void* pObj, STlvEncoder* pEncoder) {
@@ -3026,7 +3202,152 @@ static int32_t physiNodeToMsg(const void* pObj, STlvEncoder* pEncoder) {
   if (TSDB_CODE_SUCCESS == code) { 
     code = tlvEncodeBool(pEncoder, PHY_NODE_CODE_FORCE_NONBLOCKING_OPTR, pNode->forceCreateNonBlockingOptr);
   }
-
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tlvEncodeI32(pEncoder, PHY_NODE_CODE_PARA_ORDINAL, pNode->paraPlan.operatorIdentity.ordinal);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tlvEncodeBool(pEncoder, PHY_NODE_CODE_PARA_ORDINAL_ASSIGNED, pNode->paraPlan.operatorIdentity.assigned);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tlvEncodeBool(pEncoder, PHY_NODE_CODE_PARA_ENABLED, pNode->paraPlan.para.enabled);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tlvEncodeBool(pEncoder, PHY_NODE_CODE_PARA_FORCE, pNode->paraPlan.para.force);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tlvEncodeEnum(pEncoder, PHY_NODE_CODE_PARA_INPUT_TYPE, pNode->paraPlan.para.inputType);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tlvEncodeEnum(pEncoder, PHY_NODE_CODE_PARA_INPUT_METHOD, pNode->paraPlan.para.inputMethod);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tlvEncodeI32(pEncoder, PHY_NODE_CODE_PARA_MAX_COUNT, pNode->paraPlan.para.maxParaCount);
+  }
+  if (TSDB_CODE_SUCCESS == code && pNode->paraPlan.para.serverSelectDimension) {
+    code = tlvEncodeBool(pEncoder, PHY_NODE_CODE_PARA_SERVER_SELECT_DIMENSION, true);
+  }
+  if (TSDB_CODE_SUCCESS == code && pNode->paraPlan.para.serverSelectOutputMode) {
+    code = tlvEncodeBool(pEncoder, PHY_NODE_CODE_PARA_SERVER_SELECT_OUTPUT_MODE, true);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tlvEncodeBool(pEncoder, PHY_NODE_CODE_PARA_ALLOW_ADJUST, pNode->paraPlan.para.allowAdjust);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tlvEncodeBool(pEncoder, PHY_NODE_CODE_PARA_FORCE_DOWNSTREAM_SAME_NODE,
+                         pNode->paraPlan.para.forceDownstreamSameNode);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tlvEncodeEnum(pEncoder, PHY_NODE_CODE_PARA_OUTPUT_MODE, pNode->paraPlan.para.outputMode);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tlvEncodeEnum(pEncoder, PHY_NODE_CODE_PARA_FETCH_MODE, pNode->paraPlan.para.fetchMode);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tlvEncodeEnum(pEncoder, PHY_NODE_CODE_LOCAL_MERGE_SCOPE, pNode->paraPlan.para.localMergeScope);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tlvEncodeEnum(pEncoder, PHY_NODE_CODE_LOCAL_MERGE_ROLE, pNode->paraPlan.para.localMergeRole);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tlvEncodeI32(pEncoder, PHY_NODE_CODE_LOCAL_MERGE_FUNCTION_ID, pNode->paraPlan.para.localMergeFunctionId);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tlvEncodeI32(pEncoder, PHY_NODE_CODE_LOCAL_MERGE_REDUCER_ID, pNode->paraPlan.para.localMergeReducerId);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tlvEncodeEnum(pEncoder, PHY_NODE_CODE_LOCAL_MERGE_RANGE_TYPE, pNode->paraPlan.para.localMergeRange.type);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tlvEncodeU64(pEncoder, PHY_NODE_CODE_LOCAL_MERGE_RANGE_VERSION,
+                        pNode->paraPlan.para.localMergeRange.tableListVersion);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    if (pNode->paraPlan.para.localMergeRange.type == PARA_EXEC_TIME_RANGE) {
+      code = tlvEncodeI64(pEncoder, PHY_NODE_CODE_LOCAL_MERGE_RANGE_BEGIN,
+                          pNode->paraPlan.para.localMergeRange.range.timeRange.begin);
+    } else {
+      code = tlvEncodeI32(pEncoder, PHY_NODE_CODE_LOCAL_MERGE_RANGE_BEGIN,
+                          pNode->paraPlan.para.localMergeRange.range.ordinal.begin);
+    }
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    if (pNode->paraPlan.para.localMergeRange.type == PARA_EXEC_TIME_RANGE) {
+      code = tlvEncodeI64(pEncoder, PHY_NODE_CODE_LOCAL_MERGE_RANGE_END,
+                          pNode->paraPlan.para.localMergeRange.range.timeRange.endExclusive);
+    } else {
+      code = tlvEncodeI32(pEncoder, PHY_NODE_CODE_LOCAL_MERGE_RANGE_END,
+                          pNode->paraPlan.para.localMergeRange.range.ordinal.end);
+    }
+  }
+  // Written unconditionally, including UNSET: the decoder starts from UNSET, so dropping COPY from
+  // the wire would turn a perfectly valid COPY node into an undecided one, and the executor rejects
+  // undecided nodes. (A receiver built before this field existed ignores the tag and still decodes
+  // UNSET, which is what makes the rolling upgrade fail loudly instead of silently copying.)
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tlvEncodeEnum(pEncoder, PHY_NODE_CODE_BLOCK_HANDOFF, pNode->blockHandoff);
+  }
+  if (TSDB_CODE_SUCCESS == code && pNode->paraPlan.para.outputDimValid) {
+    char cols[PARA_OUTPUT_DIM_MAX_COLUMNS * 8] = {0};
+    paraOutputDimToStr(&pNode->paraPlan.para.outputDim, cols, sizeof(cols));
+    code = tlvEncodeBool(pEncoder, PHY_NODE_CODE_PARA_OUTPUT_DIM_VALID, true);
+    if (TSDB_CODE_SUCCESS == code) {
+      code = tlvEncodeI32(pEncoder, PHY_NODE_CODE_PARA_OUTPUT_DIM_TYPE, (int32_t)pNode->paraPlan.para.outputDim.type);
+    }
+    if (TSDB_CODE_SUCCESS == code) {
+      code = tlvEncodeCStr(pEncoder, PHY_NODE_CODE_PARA_OUTPUT_DIM_COLUMNS, cols);
+    }
+  }
+  if (TSDB_CODE_SUCCESS == code && pNode->paraPlan.para.parentParaSuggestValid) {
+    char cols[PARA_OUTPUT_DIM_MAX_COLUMNS * 8] = {0};
+    paraOutputDimToStr(&pNode->paraPlan.para.parentParaSuggest, cols, sizeof(cols));
+    code = tlvEncodeBool(pEncoder, PHY_NODE_CODE_PARA_PARENT_SUGGEST_VALID, true);
+    if (TSDB_CODE_SUCCESS == code) {
+      code = tlvEncodeI32(pEncoder, PHY_NODE_CODE_PARA_PARENT_SUGGEST_TYPE,
+                          (int32_t)pNode->paraPlan.para.parentParaSuggest.type);
+    }
+    if (TSDB_CODE_SUCCESS == code) {
+      code = tlvEncodeCStr(pEncoder, PHY_NODE_CODE_PARA_PARENT_SUGGEST_COLUMNS, cols);
+    }
+  }
+  if (TSDB_CODE_SUCCESS == code && pNode->paraPlan.para.isRoot) {
+    code = tlvEncodeBool(pEncoder, PHY_NODE_CODE_PARA_IS_ROOT, true);
+  }
+  if (TSDB_CODE_SUCCESS == code && pNode->paraPlan.para.dynamicShards) {
+    code = tlvEncodeBool(pEncoder, PHY_NODE_CODE_PARA_DYNAMIC_SHARDS, true);
+  }
+  if (TSDB_CODE_SUCCESS == code && pNode->paraPlan.para.dynamicScanSource) {
+    code = tlvEncodeBool(pEncoder, PHY_NODE_CODE_PARA_DYNAMIC_SCAN_SOURCE, true);
+  }
+  if (TSDB_CODE_SUCCESS == code && pNode->paraPlan.para.selfOutputValid) {
+    code = tlvEncodeBool(pEncoder, PHY_NODE_CODE_PARA_SELF_OUTPUT_VALID, true);
+    if (TSDB_CODE_SUCCESS == code) {
+      code = tlvEncodeI32(pEncoder, PHY_NODE_CODE_PARA_SELF_OUTPUT_MODE,
+                          (int32_t)pNode->paraPlan.para.selfOutputMode);
+    }
+    if (TSDB_CODE_SUCCESS == code) {
+      code = tlvEncodeI32(pEncoder, PHY_NODE_CODE_PARA_SELF_OUTPUT_COUNT,
+                          pNode->paraPlan.para.selfOutputShardCount);
+    }
+  }
+  if (TSDB_CODE_SUCCESS == code && pNode->paraPlan.para.shardOrderedOutput) {
+    code = tlvEncodeBool(pEncoder, PHY_NODE_CODE_PARA_SHARD_ORDERED_OUTPUT, true);
+  }
+  if (TSDB_CODE_SUCCESS == code && pNode->paraPlan.para.rangeKeySlot >= 0) {
+    code = tlvEncodeI32(pEncoder, PHY_NODE_CODE_PARA_RANGE_KEY_SLOT, (int32_t)pNode->paraPlan.para.rangeKeySlot);
+    if (TSDB_CODE_SUCCESS == code) {
+      code = tlvEncodeI32(pEncoder, PHY_NODE_CODE_PARA_RANGE_KEY_TYPE, (int32_t)pNode->paraPlan.para.rangeKeyType);
+    }
+    if (TSDB_CODE_SUCCESS == code) {
+      code = tlvEncodeI32(pEncoder, PHY_NODE_CODE_PARA_RANGE_SHARD_COUNT,
+                          pNode->paraPlan.para.rangeShardCount);
+    }
+  }
+  if (TSDB_CODE_SUCCESS == code && pNode->paraPlan.para.rangeBoundsSampled) {
+    code = tlvEncodeBool(pEncoder, PHY_NODE_CODE_PARA_RANGE_BOUNDS_SAMPLED, true);
+  }
+  if (TSDB_CODE_SUCCESS == code && pNode->paraPlan.para.replayOutput) {
+    code = tlvEncodeBool(pEncoder, PHY_NODE_CODE_PARA_REPLAY_OUTPUT, true);
+  }
   return code;
 }
 
@@ -3034,6 +3355,9 @@ static int32_t msgToPhysiNode(STlvDecoder* pDecoder, void* pObj) {
   SPhysiNode* pNode = (SPhysiNode*)pObj;
   pNode->requireDataOrder = DATA_ORDER_LEVEL_NONE;
   pNode->resultDataOrder = DATA_ORDER_LEVEL_NONE;
+  // Anything not on the wire was not decided by the sending planner. Keep it UNSET so the
+  // consumer-side validation can fail instead of guessing a mode.
+  pNode->blockHandoff = BLOCK_HANDOFF_UNSET;
 
   int32_t code = TSDB_CODE_SUCCESS;
   STlv*   pTlv = NULL;
@@ -3072,6 +3396,150 @@ static int32_t msgToPhysiNode(STlvDecoder* pDecoder, void* pObj) {
       case PHY_NODE_CODE_FORCE_NONBLOCKING_OPTR:
         code = tlvDecodeBool(pTlv, &pNode->forceCreateNonBlockingOptr);
         break;
+      case PHY_NODE_CODE_PARA_ORDINAL:
+        code = tlvDecodeI32(pTlv, &pNode->paraPlan.operatorIdentity.ordinal);
+        break;
+      case PHY_NODE_CODE_PARA_ORDINAL_ASSIGNED:
+        code = tlvDecodeBool(pTlv, &pNode->paraPlan.operatorIdentity.assigned);
+        break;
+      case PHY_NODE_CODE_PARA_ENABLED:
+        code = tlvDecodeBool(pTlv, &pNode->paraPlan.para.enabled);
+        break;
+      case PHY_NODE_CODE_PARA_FORCE:
+        code = tlvDecodeBool(pTlv, &pNode->paraPlan.para.force);
+        break;
+      case PHY_NODE_CODE_PARA_INPUT_TYPE:
+        code = tlvDecodeEnum(pTlv, &pNode->paraPlan.para.inputType, sizeof(pNode->paraPlan.para.inputType));
+        break;
+      case PHY_NODE_CODE_PARA_INPUT_METHOD:
+        code = tlvDecodeEnum(pTlv, &pNode->paraPlan.para.inputMethod, sizeof(pNode->paraPlan.para.inputMethod));
+        break;
+      case PHY_NODE_CODE_PARA_MAX_COUNT:
+        code = tlvDecodeI32(pTlv, &pNode->paraPlan.para.maxParaCount);
+        break;
+      case PHY_NODE_CODE_PARA_SERVER_SELECT_DIMENSION:
+        code = tlvDecodeBool(pTlv, &pNode->paraPlan.para.serverSelectDimension);
+        break;
+      case PHY_NODE_CODE_PARA_SERVER_SELECT_OUTPUT_MODE:
+        code = tlvDecodeBool(pTlv, &pNode->paraPlan.para.serverSelectOutputMode);
+        break;
+      case PHY_NODE_CODE_PARA_ALLOW_ADJUST:
+        code = tlvDecodeBool(pTlv, &pNode->paraPlan.para.allowAdjust);
+        break;
+      case PHY_NODE_CODE_PARA_FORCE_DOWNSTREAM_SAME_NODE:
+        code = tlvDecodeBool(pTlv, &pNode->paraPlan.para.forceDownstreamSameNode);
+        break;
+      case PHY_NODE_CODE_PARA_OUTPUT_MODE:
+        code = tlvDecodeEnum(pTlv, &pNode->paraPlan.para.outputMode, sizeof(pNode->paraPlan.para.outputMode));
+        break;
+      case PHY_NODE_CODE_PARA_FETCH_MODE:
+        code = tlvDecodeEnum(pTlv, &pNode->paraPlan.para.fetchMode, sizeof(pNode->paraPlan.para.fetchMode));
+        break;
+      case PHY_NODE_CODE_LOCAL_MERGE_SCOPE:
+        code = tlvDecodeEnum(pTlv, &pNode->paraPlan.para.localMergeScope, sizeof(pNode->paraPlan.para.localMergeScope));
+        break;
+      case PHY_NODE_CODE_LOCAL_MERGE_ROLE:
+        code = tlvDecodeEnum(pTlv, &pNode->paraPlan.para.localMergeRole, sizeof(pNode->paraPlan.para.localMergeRole));
+        break;
+      case PHY_NODE_CODE_LOCAL_MERGE_FUNCTION_ID:
+        code = tlvDecodeI32(pTlv, &pNode->paraPlan.para.localMergeFunctionId);
+        break;
+      case PHY_NODE_CODE_LOCAL_MERGE_REDUCER_ID:
+        code = tlvDecodeI32(pTlv, &pNode->paraPlan.para.localMergeReducerId);
+        break;
+      case PHY_NODE_CODE_LOCAL_MERGE_RANGE_TYPE:
+        code = tlvDecodeEnum(pTlv, &pNode->paraPlan.para.localMergeRange.type, sizeof(pNode->paraPlan.para.localMergeRange.type));
+        break;
+      case PHY_NODE_CODE_LOCAL_MERGE_RANGE_VERSION:
+        code = tlvDecodeU64(pTlv, &pNode->paraPlan.para.localMergeRange.tableListVersion);
+        break;
+      case PHY_NODE_CODE_LOCAL_MERGE_RANGE_BEGIN:
+        if (pNode->paraPlan.para.localMergeRange.type == PARA_EXEC_TIME_RANGE) {
+          code = tlvDecodeI64(pTlv, &pNode->paraPlan.para.localMergeRange.range.timeRange.begin);
+        } else {
+          code = tlvDecodeI32(pTlv, &pNode->paraPlan.para.localMergeRange.range.ordinal.begin);
+        }
+        break;
+      case PHY_NODE_CODE_LOCAL_MERGE_RANGE_END:
+        if (pNode->paraPlan.para.localMergeRange.type == PARA_EXEC_TIME_RANGE) {
+          code = tlvDecodeI64(pTlv, &pNode->paraPlan.para.localMergeRange.range.timeRange.endExclusive);
+        } else {
+          code = tlvDecodeI32(pTlv, &pNode->paraPlan.para.localMergeRange.range.ordinal.end);
+        }
+        break;
+      case PHY_NODE_CODE_BLOCK_HANDOFF:
+        code = tlvDecodeEnum(pTlv, &pNode->blockHandoff, sizeof(pNode->blockHandoff));
+        break;
+      case PHY_NODE_CODE_PARA_OUTPUT_DIM_VALID:
+        code = tlvDecodeBool(pTlv, &pNode->paraPlan.para.outputDimValid);
+        break;
+      case PHY_NODE_CODE_PARA_OUTPUT_DIM_TYPE:
+        code = tlvDecodeI32(pTlv, (int32_t*)&pNode->paraPlan.para.outputDim.type);
+        break;
+      case PHY_NODE_CODE_PARA_OUTPUT_DIM_COLUMNS: {
+        char cols[PARA_OUTPUT_DIM_MAX_COLUMNS * 8] = {0};
+        code = tlvDecodeCStr(pTlv, cols, sizeof(cols));
+        if (TSDB_CODE_SUCCESS == code) {
+          code = paraOutputDimFromStr(cols, &pNode->paraPlan.para.outputDim);
+        }
+        break;
+      }
+      case PHY_NODE_CODE_PARA_PARENT_SUGGEST_VALID:
+        code = tlvDecodeBool(pTlv, &pNode->paraPlan.para.parentParaSuggestValid);
+        break;
+      case PHY_NODE_CODE_PARA_PARENT_SUGGEST_TYPE:
+        code = tlvDecodeI32(pTlv, (int32_t*)&pNode->paraPlan.para.parentParaSuggest.type);
+        break;
+      case PHY_NODE_CODE_PARA_PARENT_SUGGEST_COLUMNS: {
+        char cols[PARA_OUTPUT_DIM_MAX_COLUMNS * 8] = {0};
+        code = tlvDecodeCStr(pTlv, cols, sizeof(cols));
+        if (TSDB_CODE_SUCCESS == code) {
+          code = paraOutputDimFromStr(cols, &pNode->paraPlan.para.parentParaSuggest);
+        }
+        break;
+      }
+      case PHY_NODE_CODE_PARA_IS_ROOT:
+        code = tlvDecodeBool(pTlv, &pNode->paraPlan.para.isRoot);
+        break;
+      case PHY_NODE_CODE_PARA_DYNAMIC_SHARDS:
+        code = tlvDecodeBool(pTlv, &pNode->paraPlan.para.dynamicShards);
+        break;
+      case PHY_NODE_CODE_PARA_DYNAMIC_SCAN_SOURCE:
+        code = tlvDecodeBool(pTlv, &pNode->paraPlan.para.dynamicScanSource);
+        break;
+      case PHY_NODE_CODE_PARA_SELF_OUTPUT_VALID:
+        code = tlvDecodeBool(pTlv, &pNode->paraPlan.para.selfOutputValid);
+        break;
+      case PHY_NODE_CODE_PARA_SELF_OUTPUT_MODE:
+        code = tlvDecodeI32(pTlv, (int32_t*)&pNode->paraPlan.para.selfOutputMode);
+        break;
+      case PHY_NODE_CODE_PARA_SELF_OUTPUT_COUNT:
+        code = tlvDecodeI32(pTlv, &pNode->paraPlan.para.selfOutputShardCount);
+        break;
+      case PHY_NODE_CODE_PARA_SHARD_ORDERED_OUTPUT:
+        code = tlvDecodeBool(pTlv, &pNode->paraPlan.para.shardOrderedOutput);
+        break;
+      case PHY_NODE_CODE_PARA_RANGE_KEY_SLOT: {
+        int32_t slot = 0;
+        code = tlvDecodeI32(pTlv, &slot);
+        if (TSDB_CODE_SUCCESS == code) pNode->paraPlan.para.rangeKeySlot = (int16_t)slot;
+        break;
+      }
+      case PHY_NODE_CODE_PARA_RANGE_KEY_TYPE: {
+        int32_t keyType = 0;
+        code = tlvDecodeI32(pTlv, &keyType);
+        if (TSDB_CODE_SUCCESS == code) pNode->paraPlan.para.rangeKeyType = (int8_t)keyType;
+        break;
+      }
+      case PHY_NODE_CODE_PARA_RANGE_SHARD_COUNT:
+        code = tlvDecodeI32(pTlv, &pNode->paraPlan.para.rangeShardCount);
+        break;
+      case PHY_NODE_CODE_PARA_RANGE_BOUNDS_SAMPLED:
+        code = tlvDecodeBool(pTlv, &pNode->paraPlan.para.rangeBoundsSampled);
+        break;
+      case PHY_NODE_CODE_PARA_REPLAY_OUTPUT:
+        code = tlvDecodeBool(pTlv, &pNode->paraPlan.para.replayOutput);
+        break;
       default:
         break;
     }
@@ -3105,7 +3573,10 @@ enum {
   PHY_SCAN_CODE_BASE_GROUP_ORDER_SCAN,
   PHY_SCAN_CODE_BASE_VIRTUAL_STABLE_SCAN,
   PHY_SCAN_CODE_BASE_OUTPUT_TS_PRECISION,
-  PHY_SCAN_CODE_BASE_USE_TRIGGER_TABLE_LIST
+  PHY_SCAN_CODE_BASE_USE_TRIGGER_TABLE_LIST,
+  PHY_SCAN_CODE_BASE_TAG_COND,
+  PHY_SCAN_CODE_BASE_TAG_INDEX_COND,
+  PHY_SCAN_CODE_BASE_TAG_COND_ON_SCANS
 };
 
 static int32_t physiScanNodeToMsg(const void* pObj, STlvEncoder* pEncoder) {
@@ -3141,6 +3612,15 @@ static int32_t physiScanNodeToMsg(const void* pObj, STlvEncoder* pEncoder) {
   }
   if (TSDB_CODE_SUCCESS == code && pNode->useTriggerTableList) {
     code = tlvEncodeBool(pEncoder, PHY_SCAN_CODE_BASE_USE_TRIGGER_TABLE_LIST, pNode->useTriggerTableList);
+  }
+  if (TSDB_CODE_SUCCESS == code && pNode->tagCondOnScans) {
+    code = tlvEncodeBool(pEncoder, PHY_SCAN_CODE_BASE_TAG_COND_ON_SCANS, true);
+  }
+  if (TSDB_CODE_SUCCESS == code && pNode->tagCondOnScans && NULL != pNode->pTagCond) {
+    code = tlvEncodeObj(pEncoder, PHY_SCAN_CODE_BASE_TAG_COND, nodeToMsg, pNode->pTagCond);
+  }
+  if (TSDB_CODE_SUCCESS == code && pNode->tagCondOnScans && NULL != pNode->pTagIndexCond) {
+    code = tlvEncodeObj(pEncoder, PHY_SCAN_CODE_BASE_TAG_INDEX_COND, nodeToMsg, pNode->pTagIndexCond);
   }
 
   return code;
@@ -3187,13 +3667,24 @@ static int32_t msgToPhysiScanNode(STlvDecoder* pDecoder, void* pObj) {
       case PHY_SCAN_CODE_BASE_USE_TRIGGER_TABLE_LIST:
         code = tlvDecodeBool(pTlv, &pNode->useTriggerTableList);
         break;
+      case PHY_SCAN_CODE_BASE_TAG_COND:
+        code = msgToNodeFromTlv(pTlv, (void**)&pNode->pTagCond);
+        break;
+      case PHY_SCAN_CODE_BASE_TAG_INDEX_COND:
+        code = msgToNodeFromTlv(pTlv, (void**)&pNode->pTagIndexCond);
+        break;
+      case PHY_SCAN_CODE_BASE_TAG_COND_ON_SCANS:
+        code = tlvDecodeBool(pTlv, &pNode->tagCondOnScans);
+        break;
       default:
         break;
     }
   }
 
   if (TSDB_CODE_SUCCESS == code &&
-      (!isValidScanTargets(pNode->pScanCols, true) || !isValidScanTargets(pNode->pScanPseudoCols, false))) {
+      (!isValidScanTargets(pNode->pScanCols, true) || !isValidScanTargets(pNode->pScanPseudoCols, false) ||
+       (pNode->pTagCond && !isPhysiExpr(pNode->pTagCond)) ||
+       (pNode->pTagIndexCond && !isPhysiExpr(pNode->pTagIndexCond)))) {
     return TSDB_CODE_INVALID_MSG;
   }
   return code;
@@ -3225,6 +3716,8 @@ enum {
   PHY_VIRTUAL_TABLE_SCAN_CODE_ALIGN_COLS,
   // Client timezone name for calendar-unit TIME_ALIGN time ranges.
   PHY_VIRTUAL_TABLE_SCAN_CODE_TIMEZONE_NAME,
+  // Pruned child scan: source positions no longer equal vtable slot ids.
+  PHY_VIRTUAL_TABLE_SCAN_CODE_PRUNED_DATA_SCAN,
 };
 
 static int32_t physiVirtualTableScanNodeToMsg(const void* pObj, STlvEncoder* pEncoder) {
@@ -3299,6 +3792,11 @@ static int32_t physiVirtualTableScanNodeToMsg(const void* pObj, STlvEncoder* pEn
   if (TSDB_CODE_SUCCESS == code && pNode->timezoneName[0] != '\0') {
     code = tlvEncodeCStr(pEncoder, PHY_VIRTUAL_TABLE_SCAN_CODE_TIMEZONE_NAME, pNode->timezoneName);
   }
+  if (TSDB_CODE_SUCCESS == code && pNode->prunedDataScan) {
+    // Only emitted when true so plans from older encoders keep decoding with
+    // the full-layout default.
+    code = tlvEncodeBool(pEncoder, PHY_VIRTUAL_TABLE_SCAN_CODE_PRUNED_DATA_SCAN, pNode->prunedDataScan);
+  }
 
   return code;
 }
@@ -3372,6 +3870,9 @@ static int32_t msgToPhysiVirtualTableScanNode(STlvDecoder* pDecoder, void* pObj)
         break;
       case PHY_VIRTUAL_TABLE_SCAN_CODE_TIMEZONE_NAME:
         code = tlvDecodeCStr(pTlv, pNode->timezoneName, sizeof(pNode->timezoneName));
+        break;
+      case PHY_VIRTUAL_TABLE_SCAN_CODE_PRUNED_DATA_SCAN:
+        code = tlvDecodeBool(pTlv, &pNode->prunedDataScan);
         break;
       default:
         break;
@@ -3832,7 +4333,9 @@ static int32_t msgToExtTableNode(STlvDecoder* pDecoder, void* pObj) {
 
 enum {
   PHY_TAG_SCAN_CODE_SCAN = 1,
-  PHY_TAG_SCAN_CODE_ONLY_META_CTB_IDX
+  PHY_TAG_SCAN_CODE_ONLY_META_CTB_IDX,
+  PHY_TAG_SCAN_CODE_GROUP_TAGS,
+  PHY_TAG_SCAN_CODE_GROUP_SORT
 };
 
 static int32_t physiTagScanNodeToMsg(const void* pObj, STlvEncoder* pEncoder) {
@@ -3842,6 +4345,12 @@ static int32_t physiTagScanNodeToMsg(const void* pObj, STlvEncoder* pEncoder) {
 
   if (TSDB_CODE_SUCCESS == code) {
     code = tlvEncodeBool(pEncoder, PHY_TAG_SCAN_CODE_ONLY_META_CTB_IDX, pNode->onlyMetaCtbIdx);
+  }
+  if (TSDB_CODE_SUCCESS == code && NULL != pNode->pGroupTags) {
+    code = tlvEncodeObj(pEncoder, PHY_TAG_SCAN_CODE_GROUP_TAGS, nodeListToMsg, pNode->pGroupTags);
+  }
+  if (TSDB_CODE_SUCCESS == code && pNode->groupSort) {
+    code = tlvEncodeBool(pEncoder, PHY_TAG_SCAN_CODE_GROUP_SORT, pNode->groupSort);
   }
   return code;
 }
@@ -3858,6 +4367,12 @@ static int32_t msgToPhysiTagScanNode(STlvDecoder* pDecoder, void* pObj) {
         break;
       case PHY_TAG_SCAN_CODE_ONLY_META_CTB_IDX:
         code = tlvDecodeBool(pTlv, &pNode->onlyMetaCtbIdx);
+        break;
+      case PHY_TAG_SCAN_CODE_GROUP_TAGS:
+        code = msgToNodeListFromTlv(pTlv, (void**)&pNode->pGroupTags);
+        break;
+      case PHY_TAG_SCAN_CODE_GROUP_SORT:
+        code = tlvDecodeBool(pTlv, &pNode->groupSort);
         break;
       default:
         break;
@@ -4053,20 +4568,69 @@ enum {
   PHY_TABLE_SCAN_CODE_INTERVAL_LIMIT,
   PHY_TABLE_SCAN_CODE_ALIGN_COLS,
   PHY_TABLE_SCAN_CODE_LAST_SCAN_TYPE,
+  PHY_TABLE_SCAN_CODE_ALIGN_SEED_MODE,
+  PHY_TABLE_SCAN_CODE_ALIGN_SEED_PREV_COLS,
+  PHY_TABLE_SCAN_CODE_ALIGN_SEED_NEXT_COLS,
+  PHY_TABLE_SCAN_CODE_ALIGN_RANGE,
+  PHY_TABLE_SCAN_CODE_EMPTY_GROUP_TAGS,
+  PHY_TABLE_SCAN_CODE_TEMPORAL_CARRY,
+  PHY_TABLE_SCAN_CODE_TEMPORAL_WIN_EXPAND,
+  PHY_TABLE_SCAN_CODE_TEMPORAL_WIN_BEGIN,
+  PHY_TABLE_SCAN_CODE_TEMPORAL_WIN_END,
 };
+
+static int32_t alignScanRangeToMsg(const void* obj, STlvEncoder* encoder) {
+  const STableScanPhysiNode* scan = obj;
+  TAOS_CHECK_RETURN(tlvEncodeValueI64(encoder, scan->scanRange.skey));
+  TAOS_CHECK_RETURN(tlvEncodeValueI64(encoder, scan->scanRange.ekey));
+  return tlvEncodeValueBool(encoder, scan->alignSourceRange);
+}
+
+static int32_t msgToAlignScanRange(STlvDecoder* decoder, void* obj) {
+  STableScanPhysiNode* scan = obj;
+  TAOS_CHECK_RETURN(tlvDecodeValueI64(decoder, &scan->scanRange.skey));
+  TAOS_CHECK_RETURN(tlvDecodeValueI64(decoder, &scan->scanRange.ekey));
+  return tlvDecodeValueBool(decoder, &scan->alignSourceRange);
+}
+
+static int32_t alignSeedColsToMsg(const void* pObj, STlvEncoder* pEncoder) {
+  const SArray* cols = pObj;
+  for (int32_t i = 0; i < taosArrayGetSize(cols); ++i) {
+    int32_t code = tlvEncodeValueI16(pEncoder, *(col_id_t*)taosArrayGet(cols, i));
+    if (code != TSDB_CODE_SUCCESS) return code;
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t msgToAlignSeedCols(STlvDecoder* decoder, void* pObj) {
+  SArray** cols = pObj;
+  if (*cols != NULL || decoder->bufSize % sizeof(col_id_t) != 0) {
+    return TSDB_CODE_INVALID_MSG_LEN;
+  }
+  int32_t count = decoder->bufSize / sizeof(col_id_t);
+  *cols = taosArrayInit_s(sizeof(col_id_t), count);
+  if (*cols == NULL) return terrno;
+  for (int32_t i = 0; i < count; ++i) {
+    int32_t code = tlvDecodeValueI16(decoder, taosArrayGet(*cols, i));
+    if (code != TSDB_CODE_SUCCESS) return code;
+  }
+  return TSDB_CODE_SUCCESS;
+}
 
 static int32_t physiTableScanNodeInlineToMsg(const void* pObj, STlvEncoder* pEncoder) {
   const STableScanPhysiNode* pNode = (const STableScanPhysiNode*)pObj;
 
+  // Older executors skip the extension. Give them every row needed to interpolate.
+  STimeWindow legacyRange = nodesLegacyAlignScanRange(pNode);
   int32_t code = tlvEncodeValueU8(pEncoder, pNode->scanSeq[0]);
   if (TSDB_CODE_SUCCESS == code) {
     code = tlvEncodeValueU8(pEncoder, pNode->scanSeq[1]);
   }
   if (TSDB_CODE_SUCCESS == code) {
-    code = tlvEncodeValueI64(pEncoder, pNode->scanRange.skey);
+    code = tlvEncodeValueI64(pEncoder, legacyRange.skey);
   }
   if (TSDB_CODE_SUCCESS == code) {
-    code = tlvEncodeValueI64(pEncoder, pNode->scanRange.ekey);
+    code = tlvEncodeValueI64(pEncoder, legacyRange.ekey);
   }
   if (TSDB_CODE_SUCCESS == code) {
     code = tlvEncodeValueDouble(pEncoder, pNode->ratio);
@@ -4150,6 +4714,10 @@ static int32_t physiTableScanNodeToMsg(const void* pObj, STlvEncoder* pEncoder) 
   if (TSDB_CODE_SUCCESS == code) {
     code = tlvEncodeObj(pEncoder, PHY_TABLE_SCAN_CODE_GROUP_TAGS, nodeListToMsg, pNode->pGroupTags);
   }
+  if (code == TSDB_CODE_SUCCESS && pNode->pEmptyGroupTags) {
+    code = tlvEncodeObj(pEncoder, PHY_TABLE_SCAN_CODE_EMPTY_GROUP_TAGS,
+                        nodeListToMsg, pNode->pEmptyGroupTags);
+  }
   if (TSDB_CODE_SUCCESS == code) {
     code = tlvEncodeObj(pEncoder, PHY_TABLE_SCAN_CODE_TAGS, nodeListToMsg, pNode->pTags);
   }
@@ -4175,6 +4743,18 @@ static int32_t physiTableScanNodeToMsg(const void* pObj, STlvEncoder* pEncoder) 
   if (TSDB_CODE_SUCCESS == code) {
     code = tlvEncodeBool(pEncoder, PHY_TABLE_SCAN_CODE_TWO_PASS_RESCAN_SOURCE, pNode->twoPassRescanSource);
   }
+  if (TSDB_CODE_SUCCESS == code && pNode->temporalCarry) {
+    code = tlvEncodeBool(pEncoder, PHY_TABLE_SCAN_CODE_TEMPORAL_CARRY, pNode->temporalCarry);
+  }
+  if (TSDB_CODE_SUCCESS == code && pNode->temporalWinExpand) {
+    code = tlvEncodeBool(pEncoder, PHY_TABLE_SCAN_CODE_TEMPORAL_WIN_EXPAND, pNode->temporalWinExpand);
+  }
+  if (TSDB_CODE_SUCCESS == code && pNode->temporalWinExpand) {
+    code = tlvEncodeI64(pEncoder, PHY_TABLE_SCAN_CODE_TEMPORAL_WIN_BEGIN, pNode->temporalWinBeginOffset);
+  }
+  if (TSDB_CODE_SUCCESS == code && pNode->temporalWinExpand) {
+    code = tlvEncodeI64(pEncoder, PHY_TABLE_SCAN_CODE_TEMPORAL_WIN_END, pNode->temporalWinEndOffset);
+  }
   if (TSDB_CODE_SUCCESS == code) {
     code = tlvEncodeI32(pEncoder, PHY_TABLE_SCAN_CODE_LAST_SCAN_TYPE,
                         (int32_t)pNode->lastScanType);
@@ -4185,6 +4765,20 @@ static int32_t physiTableScanNodeToMsg(const void* pObj, STlvEncoder* pEncoder) 
   }
   if (TSDB_CODE_SUCCESS == code && pNode->pAlignCols != NULL) {
     code = tlvEncodeObj(pEncoder, PHY_TABLE_SCAN_CODE_ALIGN_COLS, nodeListToMsg, pNode->pAlignCols);
+  }
+  if (code == TSDB_CODE_SUCCESS && (pNode->alignSourceRange || pNode->alignSeedMode != ALIGN_SEED_NONE)) {
+    code = tlvEncodeObj(pEncoder, PHY_TABLE_SCAN_CODE_ALIGN_RANGE, alignScanRangeToMsg, pNode);
+  }
+  if (code == TSDB_CODE_SUCCESS && pNode->alignSeedMode != ALIGN_SEED_NONE) {
+    code = tlvEncodeU8(pEncoder, PHY_TABLE_SCAN_CODE_ALIGN_SEED_MODE, pNode->alignSeedMode);
+    if (code == TSDB_CODE_SUCCESS && taosArrayGetSize(pNode->pAlignSeedPrevCols) > 0) {
+      code = tlvEncodeObj(pEncoder, PHY_TABLE_SCAN_CODE_ALIGN_SEED_PREV_COLS,
+                          alignSeedColsToMsg, pNode->pAlignSeedPrevCols);
+    }
+    if (code == TSDB_CODE_SUCCESS && taosArrayGetSize(pNode->pAlignSeedNextCols) > 0) {
+      code = tlvEncodeObj(pEncoder, PHY_TABLE_SCAN_CODE_ALIGN_SEED_NEXT_COLS,
+                          alignSeedColsToMsg, pNode->pAlignSeedNextCols);
+    }
   }
 
   return code;
@@ -4281,6 +4875,7 @@ static int32_t msgToPhysiTableScanNode(STlvDecoder* pDecoder, void* pObj) {
   pNode->lastScanType = LAST_SCAN_NONE;
   pNode->intervalLimit = 0;
 
+  STlv* alignRange = NULL;
   int32_t code = TSDB_CODE_SUCCESS;
   STlv*   pTlv = NULL;
   tlvForEach(pDecoder, pTlv, code) {
@@ -4293,6 +4888,9 @@ static int32_t msgToPhysiTableScanNode(STlvDecoder* pDecoder, void* pObj) {
         break;
       case PHY_TABLE_SCAN_CODE_DYN_SCAN_FUNCS:
         code = msgToNodeListFromTlv(pTlv, (void**)&pNode->pDynamicScanFuncs);
+        break;
+      case PHY_TABLE_SCAN_CODE_EMPTY_GROUP_TAGS:
+        code = msgToNodeListFromTlv(pTlv, (void**)&pNode->pEmptyGroupTags);
         break;
       case PHY_TABLE_SCAN_CODE_GROUP_TAGS:
         code = msgToNodeListFromTlv(pTlv, (void**)&pNode->pGroupTags);
@@ -4331,6 +4929,18 @@ static int32_t msgToPhysiTableScanNode(STlvDecoder* pDecoder, void* pObj) {
       case PHY_TABLE_SCAN_CODE_TWO_PASS_RESCAN_SOURCE:
         code = tlvDecodeBool(pTlv, &pNode->twoPassRescanSource);
         break;
+      case PHY_TABLE_SCAN_CODE_TEMPORAL_CARRY:
+        code = tlvDecodeBool(pTlv, &pNode->temporalCarry);
+        break;
+      case PHY_TABLE_SCAN_CODE_TEMPORAL_WIN_EXPAND:
+        code = tlvDecodeBool(pTlv, &pNode->temporalWinExpand);
+        break;
+      case PHY_TABLE_SCAN_CODE_TEMPORAL_WIN_BEGIN:
+        code = tlvDecodeI64(pTlv, &pNode->temporalWinBeginOffset);
+        break;
+      case PHY_TABLE_SCAN_CODE_TEMPORAL_WIN_END:
+        code = tlvDecodeI64(pTlv, &pNode->temporalWinEndOffset);
+        break;
       case PHY_TABLE_SCAN_CODE_INTERP_MODE:
         code = tlvDecodeI8(pTlv, &pNode->interpMode);
         break;
@@ -4353,6 +4963,18 @@ static int32_t msgToPhysiTableScanNode(STlvDecoder* pDecoder, void* pObj) {
       case PHY_TABLE_SCAN_CODE_INTERVAL_LIMIT:
         code = tlvDecodeI64(pTlv, &pNode->intervalLimit);
         break;
+      case PHY_TABLE_SCAN_CODE_ALIGN_RANGE:
+        alignRange = pTlv;
+        break;
+      case PHY_TABLE_SCAN_CODE_ALIGN_SEED_MODE:
+        code = tlvDecodeU8(pTlv, &pNode->alignSeedMode);
+        break;
+      case PHY_TABLE_SCAN_CODE_ALIGN_SEED_PREV_COLS:
+        code = tlvDecodeObjFromTlv(pTlv, msgToAlignSeedCols, &pNode->pAlignSeedPrevCols);
+        break;
+      case PHY_TABLE_SCAN_CODE_ALIGN_SEED_NEXT_COLS:
+        code = tlvDecodeObjFromTlv(pTlv, msgToAlignSeedCols, &pNode->pAlignSeedNextCols);
+        break;
       case PHY_TABLE_SCAN_CODE_ALIGN_COLS:
         code = msgToNodeListFromTlv(pTlv, (void**)&pNode->pAlignCols);
         break;
@@ -4361,6 +4983,12 @@ static int32_t msgToPhysiTableScanNode(STlvDecoder* pDecoder, void* pObj) {
     }
   }
 
+  if (code == TSDB_CODE_SUCCESS && alignRange != NULL) {
+    code = tlvDecodeObjFromTlv(alignRange, msgToAlignScanRange, pNode);
+  } else if (code == TSDB_CODE_SUCCESS && pNode->pAlignCols != NULL) {
+    // Legacy optimizers could derive a join range independently of TIME_ALIGN.
+    pNode->scanRange = TSWINDOW_INITIALIZER;
+  }
   return code;
 }
 
@@ -4561,7 +5189,9 @@ enum {
   PHY_SORT_MERGE_JOIN_CODE_INPUT_ROW_NUM1,
   PHY_SORT_MERGE_JOIN_CODE_INPUT_ROW_SIZE1,
   PHY_SORT_MERGE_JOIN_CODE_SEQ_WIN_GROUP,
-  PHY_SORT_MERGE_JOIN_CODE_GROUP_JOIN
+  PHY_SORT_MERGE_JOIN_CODE_GROUP_JOIN,
+  PHY_SORT_MERGE_JOIN_CODE_COUNT_ONLY,
+  PHY_SORT_MERGE_JOIN_CODE_COUNT_SLOT_ID
 };
 
 static int32_t physiMergeJoinNodeToMsg(const void* pObj, STlvEncoder* pEncoder) {
@@ -4628,7 +5258,13 @@ static int32_t physiMergeJoinNodeToMsg(const void* pObj, STlvEncoder* pEncoder) 
   if (TSDB_CODE_SUCCESS == code) {
     code = tlvEncodeBool(pEncoder, PHY_SORT_MERGE_JOIN_CODE_GROUP_JOIN, pNode->grpJoin);
   }
-  
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tlvEncodeBool(pEncoder, PHY_SORT_MERGE_JOIN_CODE_COUNT_ONLY, pNode->countOnly);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tlvEncodeI32(pEncoder, PHY_SORT_MERGE_JOIN_CODE_COUNT_SLOT_ID, pNode->countSlotId);
+  }
+
   return code;
 }
 
@@ -4702,6 +5338,15 @@ static int32_t msgToPhysiMergeJoinNode(STlvDecoder* pDecoder, void* pObj) {
       case PHY_SORT_MERGE_JOIN_CODE_GROUP_JOIN:
         code = tlvDecodeBool(pTlv, &pNode->grpJoin);
         break;
+      case PHY_SORT_MERGE_JOIN_CODE_COUNT_ONLY:
+        code = tlvDecodeBool(pTlv, &pNode->countOnly);
+        break;
+      case PHY_SORT_MERGE_JOIN_CODE_COUNT_SLOT_ID: {
+        int32_t countSlotId = -1;
+        code = tlvDecodeI32(pTlv, &countSlotId);
+        pNode->countSlotId = (int16_t)countSlotId;
+        break;
+      }
       default:
         break;
     }
@@ -4735,7 +5380,10 @@ enum {
   PHY_HASH_JOIN_CODE_TIME_RANGE_SKEY,
   PHY_HASH_JOIN_CODE_TIME_RANGE_EKEY,
   PHY_HASH_JOIN_CODE_MULTI_GROUP_JOIN,
-
+  PHY_HASH_JOIN_CODE_COUNT_ONLY,
+  PHY_HASH_JOIN_CODE_COUNT_SLOT_ID,
+  PHY_HASH_JOIN_CODE_COUNT_TS_SET,
+  PHY_HASH_JOIN_CODE_COUNT_TS_COUNTED,
 };
 
 static int32_t physiHashJoinNodeToMsg(const void* pObj, STlvEncoder* pEncoder) {
@@ -4801,6 +5449,18 @@ static int32_t physiHashJoinNodeToMsg(const void* pObj, STlvEncoder* pEncoder) {
   }
   if (TSDB_CODE_SUCCESS == code) {
     code = tlvEncodeBool(pEncoder, PHY_HASH_JOIN_CODE_MULTI_GROUP_JOIN, pNode->multiGroupJoin);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tlvEncodeBool(pEncoder, PHY_HASH_JOIN_CODE_COUNT_ONLY, pNode->countOnly);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tlvEncodeI32(pEncoder, PHY_HASH_JOIN_CODE_COUNT_SLOT_ID, pNode->countSlotId);
+  }
+  if (TSDB_CODE_SUCCESS == code && pNode->countOnlyTsSet) {
+    code = tlvEncodeBool(pEncoder, PHY_HASH_JOIN_CODE_COUNT_TS_SET, pNode->countOnlyTsSet);
+  }
+  if (TSDB_CODE_SUCCESS == code && pNode->countOnlyTsCounted) {
+    code = tlvEncodeBool(pEncoder, PHY_HASH_JOIN_CODE_COUNT_TS_COUNTED, pNode->countOnlyTsCounted);
   }
 
   return code;
@@ -4877,6 +5537,21 @@ static int32_t msgToPhysiHashJoinNode(STlvDecoder* pDecoder, void* pObj) {
       case PHY_HASH_JOIN_CODE_MULTI_GROUP_JOIN:
         code = tlvDecodeBool(pTlv, &pNode->multiGroupJoin);
         break;
+      case PHY_HASH_JOIN_CODE_COUNT_ONLY:
+        code = tlvDecodeBool(pTlv, &pNode->countOnly);
+        break;
+      case PHY_HASH_JOIN_CODE_COUNT_SLOT_ID: {
+        int32_t countSlotId = -1;
+        code = tlvDecodeI32(pTlv, &countSlotId);
+        pNode->countSlotId = (int16_t)countSlotId;
+        break;
+      }
+      case PHY_HASH_JOIN_CODE_COUNT_TS_SET:
+        code = tlvDecodeBool(pTlv, &pNode->countOnlyTsSet);
+        break;
+      case PHY_HASH_JOIN_CODE_COUNT_TS_COUNTED:
+        code = tlvDecodeBool(pTlv, &pNode->countOnlyTsCounted);
+        break;
       default:
         break;
     }
@@ -4899,6 +5574,7 @@ enum {
   PHY_AGG_CODE_HAS_COUNT_LIKE_FUNCS,
   PHY_AGG_CODE_HAS_MIXED_DISTINCT,
   PHY_AGG_CODE_NUM_DISTINCT_FUNCS,
+  PHY_AGG_CODE_PARTIAL_AGG,
 };
 
 static int32_t physiAggNodeToMsg(const void* pObj, STlvEncoder* pEncoder) {
@@ -4928,6 +5604,9 @@ static int32_t physiAggNodeToMsg(const void* pObj, STlvEncoder* pEncoder) {
   }
   if (TSDB_CODE_SUCCESS == code) {
     code = tlvEncodeI32(pEncoder, PHY_AGG_CODE_NUM_DISTINCT_FUNCS, pNode->numDistinctFuncs);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tlvEncodeBool(pEncoder, PHY_AGG_CODE_PARTIAL_AGG, pNode->partialAgg);
   }
 
   return code;
@@ -4967,6 +5646,9 @@ static int32_t msgToPhysiAggNode(STlvDecoder* pDecoder, void* pObj) {
       case PHY_AGG_CODE_NUM_DISTINCT_FUNCS:
         code = tlvDecodeI32(pTlv, &pNode->numDistinctFuncs);
         break;
+      case PHY_AGG_CODE_PARTIAL_AGG:
+        code = tlvDecodeBool(pTlv, &pNode->partialAgg);
+        break;
       default:
         break;
     }
@@ -4987,6 +5669,23 @@ enum {
   PHY_EXCHANGE_CODE_SINGLE_SOURCE,
   PHY_EXCHANGE_CODE_FAST_INTERVAL,
   PHY_EXCHANGE_CODE_LOCAL_BLOCK_EXCHANGE,
+  // Parallel-contract fields are appended so the tags 3.0 already uses keep their values.
+  PHY_EXCHANGE_CODE_PARA_CONTRACT_ENABLED,
+  PHY_EXCHANGE_CODE_PARA_CONTRACT_FORCE,
+  PHY_EXCHANGE_CODE_PARA_CONTRACT_INPUT_TYPE,
+  PHY_EXCHANGE_CODE_PARA_CONTRACT_INPUT_METHOD,
+  PHY_EXCHANGE_CODE_PARA_CONTRACT_MAX_COUNT,
+  PHY_EXCHANGE_CODE_PARA_CONTRACT_ALLOW_ADJUST,
+  PHY_EXCHANGE_CODE_PARA_CONTRACT_OUTPUT_MODE,
+  PHY_EXCHANGE_CODE_PARA_CONTRACT_FETCH_MODE,
+  PHY_EXCHANGE_CODE_OUTPUT_SHARD_REQUIRED,
+  PHY_EXCHANGE_CODE_OUTPUT_SHARD_KEEP_INPUT,
+  PHY_EXCHANGE_CODE_OUTPUT_SHARD_STATIC_ROUTE,
+  PHY_EXCHANGE_CODE_DYNAMIC_ADJUST_ALLOWED,
+  PHY_EXCHANGE_CODE_FETCH_CONCURRENT,
+  PHY_EXCHANGE_CODE_FETCH_ORDERED,
+  PHY_EXCHANGE_CODE_PARA_CONTRACT_FORCE_DOWNSTREAM_SAME_NODE,
+  PHY_EXCHANGE_CODE_BROADCAST_SOURCES,
 };
 
 static int32_t physiExchangeNodeToMsg(const void* pObj, STlvEncoder* pEncoder) {
@@ -5020,8 +5719,42 @@ static int32_t physiExchangeNodeToMsg(const void* pObj, STlvEncoder* pEncoder) {
   if (TSDB_CODE_SUCCESS == code) {
     code = tlvEncodeBool(pEncoder, PHY_EXCHANGE_CODE_FAST_INTERVAL, pNode->fastInterval);
   }
+  if (TSDB_CODE_SUCCESS == code) code = tlvEncodeBool(pEncoder, PHY_EXCHANGE_CODE_PARA_CONTRACT_ENABLED,
+                                                        pNode->paraContract.para.enabled);
+  if (TSDB_CODE_SUCCESS == code) code = tlvEncodeBool(pEncoder, PHY_EXCHANGE_CODE_PARA_CONTRACT_FORCE,
+                                                        pNode->paraContract.para.force);
+  if (TSDB_CODE_SUCCESS == code) code = tlvEncodeEnum(pEncoder, PHY_EXCHANGE_CODE_PARA_CONTRACT_INPUT_TYPE,
+                                                        pNode->paraContract.para.inputType);
+  if (TSDB_CODE_SUCCESS == code) code = tlvEncodeEnum(pEncoder, PHY_EXCHANGE_CODE_PARA_CONTRACT_INPUT_METHOD,
+                                                        pNode->paraContract.para.inputMethod);
+  if (TSDB_CODE_SUCCESS == code) code = tlvEncodeI32(pEncoder, PHY_EXCHANGE_CODE_PARA_CONTRACT_MAX_COUNT,
+                                                       pNode->paraContract.para.maxParaCount);
+  if (TSDB_CODE_SUCCESS == code) code = tlvEncodeBool(pEncoder, PHY_EXCHANGE_CODE_PARA_CONTRACT_ALLOW_ADJUST,
+                                                        pNode->paraContract.para.allowAdjust);
+  if (TSDB_CODE_SUCCESS == code) code = tlvEncodeBool(pEncoder,
+                                                        PHY_EXCHANGE_CODE_PARA_CONTRACT_FORCE_DOWNSTREAM_SAME_NODE,
+                                                        pNode->paraContract.para.forceDownstreamSameNode);
+  if (TSDB_CODE_SUCCESS == code) code = tlvEncodeEnum(pEncoder, PHY_EXCHANGE_CODE_PARA_CONTRACT_OUTPUT_MODE,
+                                                        pNode->paraContract.para.outputMode);
+  if (TSDB_CODE_SUCCESS == code) code = tlvEncodeEnum(pEncoder, PHY_EXCHANGE_CODE_PARA_CONTRACT_FETCH_MODE,
+                                                        pNode->paraContract.para.fetchMode);
+  if (TSDB_CODE_SUCCESS == code) code = tlvEncodeBool(pEncoder, PHY_EXCHANGE_CODE_OUTPUT_SHARD_REQUIRED,
+                                                        pNode->paraContract.outputShardRequired);
+  if (TSDB_CODE_SUCCESS == code) code = tlvEncodeBool(pEncoder, PHY_EXCHANGE_CODE_OUTPUT_SHARD_KEEP_INPUT,
+                                                        pNode->paraContract.outputShardCanKeepInput);
+  if (TSDB_CODE_SUCCESS == code) code = tlvEncodeBool(pEncoder, PHY_EXCHANGE_CODE_OUTPUT_SHARD_STATIC_ROUTE,
+                                                        pNode->paraContract.outputShardCanStaticRoute);
+  if (TSDB_CODE_SUCCESS == code) code = tlvEncodeBool(pEncoder, PHY_EXCHANGE_CODE_DYNAMIC_ADJUST_ALLOWED,
+                                                        pNode->paraContract.dynamicAdjustAllowed);
+  if (TSDB_CODE_SUCCESS == code) code = tlvEncodeBool(pEncoder, PHY_EXCHANGE_CODE_FETCH_CONCURRENT,
+                                                        pNode->paraContract.exchangeFetchConcurrent);
+  if (TSDB_CODE_SUCCESS == code) code = tlvEncodeBool(pEncoder, PHY_EXCHANGE_CODE_FETCH_ORDERED,
+                                                        pNode->paraContract.exchangeFetchOrdered);
   if (TSDB_CODE_SUCCESS == code) {
     code = tlvEncodeBool(pEncoder, PHY_EXCHANGE_CODE_LOCAL_BLOCK_EXCHANGE, pNode->localBlockExchange);
+  }
+  if (TSDB_CODE_SUCCESS == code && pNode->broadcastSources) {
+    code = tlvEncodeBool(pEncoder, PHY_EXCHANGE_CODE_BROADCAST_SOURCES, true);
   }
 
   return code;
@@ -5064,8 +5797,56 @@ static int32_t msgToPhysiExchangeNode(STlvDecoder* pDecoder, void* pObj) {
       case PHY_EXCHANGE_CODE_FAST_INTERVAL:
         code = tlvDecodeBool(pTlv, &pNode->fastInterval);
         break;
+      case PHY_EXCHANGE_CODE_PARA_CONTRACT_ENABLED:
+        code = tlvDecodeBool(pTlv, &pNode->paraContract.para.enabled);
+        break;
+      case PHY_EXCHANGE_CODE_PARA_CONTRACT_FORCE:
+        code = tlvDecodeBool(pTlv, &pNode->paraContract.para.force);
+        break;
+      case PHY_EXCHANGE_CODE_PARA_CONTRACT_INPUT_TYPE:
+        code = tlvDecodeEnum(pTlv, &pNode->paraContract.para.inputType, sizeof(pNode->paraContract.para.inputType));
+        break;
+      case PHY_EXCHANGE_CODE_PARA_CONTRACT_INPUT_METHOD:
+        code = tlvDecodeEnum(pTlv, &pNode->paraContract.para.inputMethod, sizeof(pNode->paraContract.para.inputMethod));
+        break;
+      case PHY_EXCHANGE_CODE_PARA_CONTRACT_MAX_COUNT:
+        code = tlvDecodeI32(pTlv, &pNode->paraContract.para.maxParaCount);
+        break;
+      case PHY_EXCHANGE_CODE_PARA_CONTRACT_ALLOW_ADJUST:
+        code = tlvDecodeBool(pTlv, &pNode->paraContract.para.allowAdjust);
+        break;
+      case PHY_EXCHANGE_CODE_PARA_CONTRACT_FORCE_DOWNSTREAM_SAME_NODE:
+        code = tlvDecodeBool(pTlv, &pNode->paraContract.para.forceDownstreamSameNode);
+        break;
+      case PHY_EXCHANGE_CODE_PARA_CONTRACT_OUTPUT_MODE:
+        code = tlvDecodeEnum(pTlv, &pNode->paraContract.para.outputMode, sizeof(pNode->paraContract.para.outputMode));
+        break;
+      case PHY_EXCHANGE_CODE_PARA_CONTRACT_FETCH_MODE:
+        code = tlvDecodeEnum(pTlv, &pNode->paraContract.para.fetchMode, sizeof(pNode->paraContract.para.fetchMode));
+        break;
+      case PHY_EXCHANGE_CODE_OUTPUT_SHARD_REQUIRED:
+        code = tlvDecodeBool(pTlv, &pNode->paraContract.outputShardRequired);
+        break;
+      case PHY_EXCHANGE_CODE_OUTPUT_SHARD_KEEP_INPUT:
+        code = tlvDecodeBool(pTlv, &pNode->paraContract.outputShardCanKeepInput);
+        break;
+      case PHY_EXCHANGE_CODE_OUTPUT_SHARD_STATIC_ROUTE:
+        code = tlvDecodeBool(pTlv, &pNode->paraContract.outputShardCanStaticRoute);
+        break;
+      case PHY_EXCHANGE_CODE_DYNAMIC_ADJUST_ALLOWED:
+        code = tlvDecodeBool(pTlv, &pNode->paraContract.dynamicAdjustAllowed);
+        break;
+      case PHY_EXCHANGE_CODE_FETCH_CONCURRENT:
+        code = tlvDecodeBool(pTlv, &pNode->paraContract.exchangeFetchConcurrent);
+        break;
+      case PHY_EXCHANGE_CODE_FETCH_ORDERED:
+        code = tlvDecodeBool(pTlv, &pNode->paraContract.exchangeFetchOrdered);
+        break;
       case PHY_EXCHANGE_CODE_LOCAL_BLOCK_EXCHANGE:
         code = tlvDecodeBool(pTlv, &pNode->localBlockExchange);
+        break;
+      case PHY_EXCHANGE_CODE_BROADCAST_SOURCES:
+        code = tlvDecodeBool(pTlv, &pNode->broadcastSources);
         break;
       default:
         break;
@@ -5087,6 +5868,7 @@ enum {
   PHY_MERGE_CODE_TYPE,
   PHY_MERGE_CODE_OUTER_GROUP_PHASE_MODE,
   PHY_MERGE_CODE_SRC_END_GROUP_ID,
+  PHY_MERGE_CODE_LOCAL_BLOCK_EXCHANGE,
 };
 
 static int32_t physiMergeNodeToMsg(const void* pObj, STlvEncoder* pEncoder) {
@@ -5124,6 +5906,9 @@ static int32_t physiMergeNodeToMsg(const void* pObj, STlvEncoder* pEncoder) {
   }
   if (TSDB_CODE_SUCCESS == code) {
     code = tlvEncodeI32(pEncoder, PHY_MERGE_CODE_SRC_END_GROUP_ID, pNode->srcEndGroupId);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tlvEncodeBool(pEncoder, PHY_MERGE_CODE_LOCAL_BLOCK_EXCHANGE, pNode->localBlockExchange);
   }
 
   return code;
@@ -5168,6 +5953,9 @@ static int32_t msgToPhysiMergeNode(STlvDecoder* pDecoder, void* pObj) {
         break;
       case PHY_MERGE_CODE_SRC_END_GROUP_ID:
         code = tlvDecodeI32(pTlv, &pNode->srcEndGroupId);
+        break;
+      case PHY_MERGE_CODE_LOCAL_BLOCK_EXCHANGE:
+        code = tlvDecodeBool(pTlv, &pNode->localBlockExchange);
         break;
       default:
         break;
@@ -5917,7 +6705,10 @@ enum {
   PHY_EXT_CODE_INPUT_MODE,
   PHY_EXT_CODE_WINDOW_CONDITIONS,
   PHY_EXT_CODE_BROADCAST_INPUT_REUSABLE,
-  PHY_EXT_CODE_BROADCAST_READER_BATCH = 20
+  PHY_EXT_CODE_BROADCAST_READER_BATCH = 20,
+  PHY_EXT_CODE_TIME_RANGE_PUSHDOWN_TARGET = 21,
+  PHY_EXT_CODE_ROW_START = 22,
+  PHY_EXT_CODE_ROW_COUNT
 };
 
 static int32_t physiExternalWindowNodeToMsg(const void* pObj, STlvEncoder* pEncoder) {
@@ -5980,6 +6771,13 @@ static int32_t physiExternalWindowNodeToMsg(const void* pObj, STlvEncoder* pEnco
   }
   if (TSDB_CODE_SUCCESS == code) {
     code = tlvEncodeBool(pEncoder, PHY_EXT_CODE_BROADCAST_READER_BATCH, pNode->broadcastReaderBatch);
+  }
+  if (TSDB_CODE_SUCCESS == code && pNode->timeRangePushDownTarget != 0) {
+    code = tlvEncodeI32(pEncoder, PHY_EXT_CODE_TIME_RANGE_PUSHDOWN_TARGET, pNode->timeRangePushDownTarget);
+  }
+  if (TSDB_CODE_SUCCESS == code && pNode->extWinRowCount > 0) {
+    code = tlvEncodeI64(pEncoder, PHY_EXT_CODE_ROW_START, pNode->extWinRowStart);
+    if (TSDB_CODE_SUCCESS == code) code = tlvEncodeI64(pEncoder, PHY_EXT_CODE_ROW_COUNT, pNode->extWinRowCount);
   }
   return code;
 }
@@ -6048,8 +6846,17 @@ static int32_t msgToPhysiExternalWindowNode(STlvDecoder* pDecoder, void* pObj) {
       case PHY_EXT_CODE_BROADCAST_INPUT_REUSABLE:
         code = tlvDecodeBool(pTlv, &pNode->broadcastInputReusable);
         break;
+      case PHY_EXT_CODE_TIME_RANGE_PUSHDOWN_TARGET:
+        code = tlvDecodeI32(pTlv, &pNode->timeRangePushDownTarget);
+        break;
       case PHY_EXT_CODE_BROADCAST_READER_BATCH:
         code = tlvDecodeBool(pTlv, &pNode->broadcastReaderBatch);
+        break;
+      case PHY_EXT_CODE_ROW_START:
+        code = tlvDecodeI64(pTlv, &pNode->extWinRowStart);
+        break;
+      case PHY_EXT_CODE_ROW_COUNT:
+        code = tlvDecodeI64(pTlv, &pNode->extWinRowCount);
         break;
       default:
         break;
@@ -6058,7 +6865,10 @@ static int32_t msgToPhysiExternalWindowNode(STlvDecoder* pDecoder, void* pObj) {
   return code;
 }
 
-enum { PHY_STATE_CODE_WINDOW = 1, PHY_STATE_CODE_KEY, PHY_STATE_CODE_TRUE_FOR_DURATION, PHY_STATE_CODE_EXTEND_OPTION, PHY_STATE_CODE_TRUE_FOR_TYPE, PHY_STATE_CODE_TRUE_FOR_COUNT };
+enum { PHY_STATE_CODE_WINDOW = 1, PHY_STATE_CODE_KEY, PHY_STATE_CODE_TRUE_FOR_DURATION, PHY_STATE_CODE_EXTEND_OPTION,
+       PHY_STATE_CODE_TRUE_FOR_TYPE, PHY_STATE_CODE_TRUE_FOR_COUNT, PHY_STATE_CODE_START_TRUE_FOR_TYPE,
+       PHY_STATE_CODE_START_TRUE_FOR_COUNT, PHY_STATE_CODE_START_TRUE_FOR_DURATION, PHY_STATE_CODE_END_TRUE_FOR_TYPE,
+       PHY_STATE_CODE_END_TRUE_FOR_COUNT, PHY_STATE_CODE_END_TRUE_FOR_DURATION, PHY_STATE_CODE_ZEROTHS };
 
 static int32_t physiStateWindowNodeToMsg(const void* pObj, STlvEncoder* pEncoder) {
   const SStateWindowPhysiNode* pNode = (const SStateWindowPhysiNode*)pObj;
@@ -6066,6 +6876,9 @@ static int32_t physiStateWindowNodeToMsg(const void* pObj, STlvEncoder* pEncoder
   int32_t code = tlvEncodeObj(pEncoder, PHY_STATE_CODE_WINDOW, physiWindowNodeToMsg, &pNode->window);
   if (TSDB_CODE_SUCCESS == code) {
     code = tlvEncodeObj(pEncoder, PHY_STATE_CODE_KEY, nodeListToMsg, pNode->pStateKeys);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tlvEncodeObj(pEncoder, PHY_STATE_CODE_ZEROTHS, nodeListToMsg, pNode->pStateZeroths);
   }
   if (TSDB_CODE_SUCCESS == code) {
     code = tlvEncodeI32(pEncoder, PHY_STATE_CODE_TRUE_FOR_TYPE, pNode->trueForType);
@@ -6078,6 +6891,24 @@ static int32_t physiStateWindowNodeToMsg(const void* pObj, STlvEncoder* pEncoder
   }
   if (TSDB_CODE_SUCCESS == code) {
     code = tlvEncodeI32(pEncoder, PHY_STATE_CODE_EXTEND_OPTION, pNode->extendOption);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tlvEncodeI32(pEncoder, PHY_STATE_CODE_START_TRUE_FOR_TYPE, pNode->startTrueForType);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tlvEncodeI32(pEncoder, PHY_STATE_CODE_START_TRUE_FOR_COUNT, pNode->startTrueForCount);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tlvEncodeI64(pEncoder, PHY_STATE_CODE_START_TRUE_FOR_DURATION, pNode->startTrueForDuration);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tlvEncodeI32(pEncoder, PHY_STATE_CODE_END_TRUE_FOR_TYPE, pNode->endTrueForType);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tlvEncodeI32(pEncoder, PHY_STATE_CODE_END_TRUE_FOR_COUNT, pNode->endTrueForCount);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tlvEncodeI64(pEncoder, PHY_STATE_CODE_END_TRUE_FOR_DURATION, pNode->endTrueForDuration);
   }
 
   return code;
@@ -6096,6 +6927,9 @@ static int32_t msgToPhysiStateWindowNode(STlvDecoder* pDecoder, void* pObj) {
       case PHY_STATE_CODE_KEY:
         code = msgToNodeListFromTlv(pTlv, (void**)&pNode->pStateKeys);
         break;
+      case PHY_STATE_CODE_ZEROTHS:
+        code = msgToNodeListFromTlv(pTlv, (void**)&pNode->pStateZeroths);
+        break;
       case PHY_STATE_CODE_TRUE_FOR_TYPE:
         code = tlvDecodeI32(pTlv, (int32_t*)&pNode->trueForType);
         break;
@@ -6107,6 +6941,25 @@ static int32_t msgToPhysiStateWindowNode(STlvDecoder* pDecoder, void* pObj) {
         break;
       case PHY_STATE_CODE_EXTEND_OPTION:
         code = tlvDecodeI32(pTlv, (int32_t*)&pNode->extendOption);
+        break;
+      case PHY_STATE_CODE_START_TRUE_FOR_TYPE:
+        code = tlvDecodeI32(pTlv, (int32_t*)&pNode->startTrueForType);
+        break;
+      case PHY_STATE_CODE_START_TRUE_FOR_COUNT:
+        code = tlvDecodeI32(pTlv, &pNode->startTrueForCount);
+        break;
+      case PHY_STATE_CODE_START_TRUE_FOR_DURATION:
+        code = tlvDecodeI64(pTlv, &pNode->startTrueForDuration);
+        break;
+      case PHY_STATE_CODE_END_TRUE_FOR_TYPE:
+        code = tlvDecodeI32(pTlv, (int32_t*)&pNode->endTrueForType);
+        break;
+      case PHY_STATE_CODE_END_TRUE_FOR_COUNT:
+        code = tlvDecodeI32(pTlv, &pNode->endTrueForCount);
+        break;
+      case PHY_STATE_CODE_END_TRUE_FOR_DURATION:
+        code = tlvDecodeI64(pTlv, &pNode->endTrueForDuration);
+        break;
       default:
         break;
     }
@@ -6767,6 +7620,154 @@ static int32_t msgToPhysiDispatchNode(STlvDecoder* pDecoder, void* pObj) {
 }
 
 enum {
+  PHY_SHARDER_CODE_SINK = 1,
+  PHY_SHARDER_CODE_LOCAL_BLOCK_EXCHANGE,
+  PHY_SHARDER_CODE_OUTPUT_MODE,
+  PHY_SHARDER_CODE_OUTPUT_SHARD_COUNT,
+  PHY_SHARDER_CODE_INPUT_SHARD_COUNT,
+  PHY_SHARDER_CODE_GROUP_KEY_SLOTS,
+  PHY_SHARDER_CODE_DYNAMIC_SCHEMA,
+  PHY_SHARDER_CODE_RANGE_KEY_SLOT,
+  PHY_SHARDER_CODE_RANGE_KEY_TYPE,
+  PHY_SHARDER_CODE_RANGE_BOUNDS,
+  PHY_SHARDER_CODE_RANGE_BOUNDS_SAMPLED,
+  PHY_SHARDER_CODE_SHARD_ORDERED_OUTPUT,
+  PHY_SHARDER_CODE_RANGE_DOMAIN_VALID,
+  PHY_SHARDER_CODE_RANGE_DOMAIN_LO,
+  PHY_SHARDER_CODE_RANGE_DOMAIN_HI,
+  PHY_SHARDER_CODE_REPLAY_OUTPUT,
+};
+
+static int32_t physiSharderNodeToMsg(const void* pObj, STlvEncoder* pEncoder) {
+  const SDataSharderNode* pNode = (const SDataSharderNode*)pObj;
+  int32_t                 code = tlvEncodeObj(pEncoder, PHY_SHARDER_CODE_SINK, physicDataSinkNodeToMsg, &pNode->sink);
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tlvEncodeBool(pEncoder, PHY_SHARDER_CODE_LOCAL_BLOCK_EXCHANGE, pNode->localBlockExchange);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tlvEncodeBool(pEncoder, PHY_SHARDER_CODE_DYNAMIC_SCHEMA, pNode->dynamicSchema);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tlvEncodeI32(pEncoder, PHY_SHARDER_CODE_OUTPUT_MODE, (int32_t)pNode->outputMode);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tlvEncodeI32(pEncoder, PHY_SHARDER_CODE_OUTPUT_SHARD_COUNT, pNode->outputShardCount);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tlvEncodeI32(pEncoder, PHY_SHARDER_CODE_INPUT_SHARD_COUNT, pNode->inputShardCount);
+  }
+  if (TSDB_CODE_SUCCESS == code && NULL != pNode->pGroupKeySlots) {
+    code = tlvEncodeObj(pEncoder, PHY_SHARDER_CODE_GROUP_KEY_SLOTS, SArrayToMsg, pNode->pGroupKeySlots);
+  }
+  if (TSDB_CODE_SUCCESS == code && pNode->rangeKeySlot >= 0) {
+    code = tlvEncodeI32(pEncoder, PHY_SHARDER_CODE_RANGE_KEY_SLOT, (int32_t)pNode->rangeKeySlot);
+    if (TSDB_CODE_SUCCESS == code) {
+      code = tlvEncodeI32(pEncoder, PHY_SHARDER_CODE_RANGE_KEY_TYPE, (int32_t)pNode->rangeKeyType);
+    }
+  }
+  if (TSDB_CODE_SUCCESS == code && pNode->rangeBoundsSampled) {
+    code = tlvEncodeBool(pEncoder, PHY_SHARDER_CODE_RANGE_BOUNDS_SAMPLED, true);
+  }
+  if (TSDB_CODE_SUCCESS == code && pNode->shardOrderedOutput) {
+    code = tlvEncodeBool(pEncoder, PHY_SHARDER_CODE_SHARD_ORDERED_OUTPUT, true);
+  }
+  if (TSDB_CODE_SUCCESS == code && NULL != pNode->pRangeBounds) {
+    code = tlvEncodeObj(pEncoder, PHY_SHARDER_CODE_RANGE_BOUNDS, SArrayToMsg, pNode->pRangeBounds);
+  }
+  if (TSDB_CODE_SUCCESS == code && pNode->rangeDomainValid) {
+    code = tlvEncodeBool(pEncoder, PHY_SHARDER_CODE_RANGE_DOMAIN_VALID, true);
+    if (TSDB_CODE_SUCCESS == code) {
+      code = tlvEncodeI64(pEncoder, PHY_SHARDER_CODE_RANGE_DOMAIN_LO, pNode->rangeDomainLo);
+    }
+    if (TSDB_CODE_SUCCESS == code) {
+      code = tlvEncodeI64(pEncoder, PHY_SHARDER_CODE_RANGE_DOMAIN_HI, pNode->rangeDomainHi);
+    }
+  }
+  if (TSDB_CODE_SUCCESS == code && pNode->replayOutput) {
+    code = tlvEncodeBool(pEncoder, PHY_SHARDER_CODE_REPLAY_OUTPUT, true);
+  }
+  return code;
+}
+
+static int32_t msgToPhysiSharderNode(STlvDecoder* pDecoder, void* pObj) {
+  SDataSharderNode* pNode = (SDataSharderNode*)pObj;
+
+  int32_t code = TSDB_CODE_SUCCESS;
+  STlv*   pTlv = NULL;
+  tlvForEach(pDecoder, pTlv, code) {
+    switch (pTlv->type) {
+      case PHY_SHARDER_CODE_SINK:
+        code = tlvDecodeObjFromTlv(pTlv, msgToPhysicDataSinkNode, &pNode->sink);
+        break;
+      case PHY_SHARDER_CODE_LOCAL_BLOCK_EXCHANGE:
+        code = tlvDecodeBool(pTlv, &pNode->localBlockExchange);
+        break;
+      case PHY_SHARDER_CODE_OUTPUT_MODE: {
+        int32_t mode = OUTPUT_SHARD_NONE;
+        code = tlvDecodeI32(pTlv, &mode);
+        if (TSDB_CODE_SUCCESS == code && (mode < OUTPUT_SHARD_NONE || mode > OUTPUT_SHARD_ROUND_ROBIN)) {
+          nodesError("invalid sharder output mode:%d", mode);
+          code = TSDB_CODE_INVALID_MSG;
+        }
+        if (TSDB_CODE_SUCCESS == code) {
+          pNode->outputMode = (EOutputShardMode)mode;
+        }
+        break;
+      }
+      case PHY_SHARDER_CODE_OUTPUT_SHARD_COUNT:
+        code = tlvDecodeI32(pTlv, &pNode->outputShardCount);
+        break;
+      case PHY_SHARDER_CODE_INPUT_SHARD_COUNT:
+        code = tlvDecodeI32(pTlv, &pNode->inputShardCount);
+        break;
+      case PHY_SHARDER_CODE_GROUP_KEY_SLOTS:
+        code = msgToSArray(pTlv, (void**)&pNode->pGroupKeySlots);
+        break;
+      case PHY_SHARDER_CODE_DYNAMIC_SCHEMA:
+        code = tlvDecodeBool(pTlv, &pNode->dynamicSchema);
+        break;
+      case PHY_SHARDER_CODE_RANGE_KEY_SLOT: {
+        int32_t slot = 0;
+        code = tlvDecodeI32(pTlv, &slot);
+        if (TSDB_CODE_SUCCESS == code) pNode->rangeKeySlot = (int16_t)slot;
+        break;
+      }
+      case PHY_SHARDER_CODE_RANGE_KEY_TYPE: {
+        int32_t keyType = 0;
+        code = tlvDecodeI32(pTlv, &keyType);
+        if (TSDB_CODE_SUCCESS == code) pNode->rangeKeyType = (int8_t)keyType;
+        break;
+      }
+      case PHY_SHARDER_CODE_RANGE_BOUNDS:
+        code = msgToSArray(pTlv, (void**)&pNode->pRangeBounds);
+        break;
+      case PHY_SHARDER_CODE_RANGE_BOUNDS_SAMPLED:
+        code = tlvDecodeBool(pTlv, &pNode->rangeBoundsSampled);
+        break;
+      case PHY_SHARDER_CODE_SHARD_ORDERED_OUTPUT:
+        code = tlvDecodeBool(pTlv, &pNode->shardOrderedOutput);
+        break;
+      case PHY_SHARDER_CODE_RANGE_DOMAIN_VALID:
+        code = tlvDecodeBool(pTlv, &pNode->rangeDomainValid);
+        break;
+      case PHY_SHARDER_CODE_RANGE_DOMAIN_LO:
+        code = tlvDecodeI64(pTlv, &pNode->rangeDomainLo);
+        break;
+      case PHY_SHARDER_CODE_RANGE_DOMAIN_HI:
+        code = tlvDecodeI64(pTlv, &pNode->rangeDomainHi);
+        break;
+      case PHY_SHARDER_CODE_REPLAY_OUTPUT:
+        code = tlvDecodeBool(pTlv, &pNode->replayOutput);
+        break;
+      default:
+        break;
+    }
+  }
+
+  return code;
+}
+
+enum {
   PHY_QUERY_INSERT_CODE_SINK = 1,
   PHY_QUERY_INSERT_CODE_COLS,
   PHY_QUERY_INSERT_CODE_TABLE_ID,
@@ -6775,7 +7776,8 @@ enum {
   PHY_QUERY_INSERT_CODE_TABLE_NAME,
   PHY_QUERY_INSERT_CODE_VG_ID,
   PHY_QUERY_INSERT_CODE_EP_SET,
-  PHY_QUERY_INSERT_CODE_EXPLAIN
+  PHY_QUERY_INSERT_CODE_EXPLAIN,
+  PHY_QUERY_INSERT_CODE_ARCHIVE
 };
 
 static int32_t physiQueryInsertNodeToMsg(const void* pObj, STlvEncoder* pEncoder) {
@@ -6805,6 +7807,10 @@ static int32_t physiQueryInsertNodeToMsg(const void* pObj, STlvEncoder* pEncoder
   }
   if (TSDB_CODE_SUCCESS == code) {
     code = tlvEncodeBool(pEncoder, PHY_QUERY_INSERT_CODE_EXPLAIN, pNode->explain);
+  }
+  // Encoded only when set, so plans of ordinary INSERT INTO SELECT stay byte-identical.
+  if (TSDB_CODE_SUCCESS == code && pNode->archive) {
+    code = tlvEncodeBool(pEncoder, PHY_QUERY_INSERT_CODE_ARCHIVE, pNode->archive);
   }
 
   return code;
@@ -6843,6 +7849,9 @@ static int32_t msgToPhysiQueryInsertNode(STlvDecoder* pDecoder, void* pObj) {
         break;
       case PHY_QUERY_INSERT_CODE_EXPLAIN:
         code = tlvDecodeBool(pTlv, &pNode->explain);
+        break;
+      case PHY_QUERY_INSERT_CODE_ARCHIVE:
+        code = tlvDecodeBool(pTlv, &pNode->archive);
         break;
       default:
         break;
@@ -7017,7 +8026,6 @@ static int32_t msgToPhysiGroupCacheNode(STlvDecoder* pDecoder, void* pObj) {
   return code;
 }
 
-
 enum {
   PHY_DYN_QUERY_CTRL_CODE_BASE_NODE = 1,
   PHY_DYN_QUERY_CTRL_CODE_QUERY_TYPE,
@@ -7056,6 +8064,7 @@ enum {
   PHY_DYN_QUERY_CTRL_CODE_VTB_SCAN_TAG_REF_SOURCE_COL_ID,
   PHY_DYN_QUERY_CTRL_CODE_VTB_SCAN_TAG_REF_SOURCE_COL_TYPE,
   PHY_DYN_QUERY_CTRL_CODE_VTB_SCAN_TAG_REF_TERMINAL_COL_NAME,
+  PHY_DYN_QUERY_CTRL_CODE_NUM_VALUE_COLS,
 };
 
 static int32_t physiDynQueryCtrlNodeToMsg(const void* pObj, STlvEncoder* pEncoder) {
@@ -7130,6 +8139,9 @@ static int32_t physiDynQueryCtrlNodeToMsg(const void* pObj, STlvEncoder* pEncode
         }
         if (TSDB_CODE_SUCCESS == code) {
           code = tlvEncodeObj(pEncoder, PHY_DYN_QUERY_CTRL_CODE_VTB_SCAN_SCAN_COLS, nodeListToMsg, pNode->vtbScan.pScanCols);
+        }
+        if (code == TSDB_CODE_SUCCESS && pNode->vtbScan.numValueCols) {
+          code = tlvEncodeI32(pEncoder, PHY_DYN_QUERY_CTRL_CODE_NUM_VALUE_COLS, pNode->vtbScan.numValueCols);
         }
         if (TSDB_CODE_SUCCESS == code) {
           code = tlvEncodeU64(pEncoder, PHY_DYN_QUERY_CTRL_CODE_VTB_SCAN_UID, pNode->vtbScan.uid);
@@ -7233,6 +8245,9 @@ static int32_t msgToPhysiDynQueryCtrlNode(STlvDecoder* pDecoder, void* pObj) {
         break;
       case PHY_DYN_QUERY_CTRL_CODE_VTB_SCAN_EP_SET:
         code = tlvDecodeObjFromTlv(pTlv, msgToEpSet, &pNode->vtbScan.mgmtEpSet);
+        break;
+      case PHY_DYN_QUERY_CTRL_CODE_NUM_VALUE_COLS:
+        code = tlvDecodeI32(pTlv, &pNode->vtbScan.numValueCols);
         break;
       case PHY_DYN_QUERY_CTRL_CODE_VTB_SCAN_SCAN_COLS:
         code = msgToNodeListFromTlv(pTlv, (void**)&pNode->vtbScan.pScanCols);
@@ -7417,13 +8432,516 @@ enum {
   SUBPLAN_CODE_SUBQUERY_DEPS,
   SUBPLAN_CODE_SUBQUERY_DEPS_KNOWN,
   SUBPLAN_CODE_CHARSET,
+  SUBPLAN_CODE_STREAM_SCALAR_SUBQUERY,
+  SUBPLAN_CODE_STREAM_SUBQUERY,
+  SUBPLAN_CODE_STREAM_RUNNER_DEPLOYS,
+  SUBPLAN_CODE_STREAM_RUNNER_REPLICAS,
+  // Parallel-execution fields are appended so every tag already carried by a 3.0 peer keeps its
+  // value; readers skip unknown tags, so append-only keeps both directions decodable.
+  SUBPLAN_CODE_LOCAL_MERGE_CONTRACT,
+  SUBPLAN_CODE_PARA_EXEC,
 };
+
+static void paraOutputDimToStr(const SOutputDimSuggest* pDim, char* buf, size_t cap) {
+  size_t off = 0;
+  if (buf == NULL || cap == 0) return;
+  buf[0] = '\0';
+  for (int32_t i = 0; i < pDim->numColumns && i < PARA_OUTPUT_DIM_MAX_COLUMNS; ++i) {
+    int32_t n = snprintf(buf + off, cap - off, i == 0 ? "%d" : ",%d", (int)pDim->columns[i]);
+    if (n < 0 || (size_t)n >= cap - off) {
+      buf[cap - 1] = '\0';
+      return;
+    }
+    off += (size_t)n;
+  }
+}
+
+static int32_t paraOutputDimFromStr(const char* str, SOutputDimSuggest* pDim) {
+  pDim->numColumns = 0;
+  if (str == NULL || str[0] == '\0') return TSDB_CODE_SUCCESS;
+  const char* p = str;
+  while (*p != '\0' && pDim->numColumns < PARA_OUTPUT_DIM_MAX_COLUMNS) {
+    char* end = NULL;
+    int64_t v = taosStr2Int64(p, &end, 10);
+    if (end == p) return TSDB_CODE_INVALID_PARA;
+    pDim->columns[pDim->numColumns++] = (int16_t)v;
+    if (*end == ',') {
+      p = end + 1;
+    } else if (*end == '\0') {
+      break;
+    } else {
+      return TSDB_CODE_INVALID_PARA;
+    }
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t subplanParaExecToMsg(const void* pObj, STlvEncoder* pEncoder) {
+  const SParaExecDesc* pPara = (const SParaExecDesc*)pObj;
+  int32_t code = tlvEncodeValueBool(pEncoder, pPara->enabled);
+  if (TSDB_CODE_SUCCESS == code) code = tlvEncodeValueBool(pEncoder, pPara->force);
+  if (TSDB_CODE_SUCCESS == code) code = tlvEncodeValueEnum(pEncoder, pPara->inputType);
+  if (TSDB_CODE_SUCCESS == code) code = tlvEncodeValueEnum(pEncoder, pPara->inputMethod);
+  if (TSDB_CODE_SUCCESS == code) code = tlvEncodeValueI32(pEncoder, pPara->maxParaCount);
+  if (TSDB_CODE_SUCCESS == code) code = tlvEncodeValueBool(pEncoder, pPara->allowAdjust);
+  if (TSDB_CODE_SUCCESS == code) code = tlvEncodeValueEnum(pEncoder, pPara->outputMode);
+  if (TSDB_CODE_SUCCESS == code) code = tlvEncodeValueEnum(pEncoder, pPara->fetchMode);
+  if (TSDB_CODE_SUCCESS == code) code = tlvEncodeValueEnum(pEncoder, pPara->localMergeScope);
+  if (TSDB_CODE_SUCCESS == code) code = tlvEncodeValueEnum(pEncoder, pPara->localMergeRole);
+  if (TSDB_CODE_SUCCESS == code) code = tlvEncodeValueI32(pEncoder, pPara->localMergeFunctionId);
+  if (TSDB_CODE_SUCCESS == code) code = tlvEncodeValueI32(pEncoder, pPara->localMergeReducerId);
+  if (TSDB_CODE_SUCCESS == code) code = tlvEncodeValueEnum(pEncoder, pPara->localMergeRange.type);
+  if (TSDB_CODE_SUCCESS == code) code = tlvEncodeValueU64(pEncoder, pPara->localMergeRange.tableListVersion);
+  if (TSDB_CODE_SUCCESS == code) {
+    if (PARA_EXEC_TIME_RANGE == pPara->localMergeRange.type) {
+      code = tlvEncodeValueI64(pEncoder, pPara->localMergeRange.range.timeRange.begin);
+    } else {
+      code = tlvEncodeValueI32(pEncoder, pPara->localMergeRange.range.ordinal.begin);
+    }
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    if (PARA_EXEC_TIME_RANGE == pPara->localMergeRange.type) {
+      code = tlvEncodeValueI64(pEncoder, pPara->localMergeRange.range.timeRange.endExclusive);
+    } else {
+      code = tlvEncodeValueI32(pEncoder, pPara->localMergeRange.range.ordinal.end);
+    }
+  }
+  if (TSDB_CODE_SUCCESS == code && NULL != pPara->pGroupKeySlots) {
+    code = tlvEncodeObj(pEncoder, 1, SArrayToMsg, pPara->pGroupKeySlots);
+  }
+  if (TSDB_CODE_SUCCESS == code && pPara->forceDownstreamSameNode) {
+    code = tlvEncodeBool(pEncoder, 2, pPara->forceDownstreamSameNode);
+  }
+  if (TSDB_CODE_SUCCESS == code && pPara->selfOutputValid) {
+    code = tlvEncodeBool(pEncoder, 3, pPara->selfOutputValid);
+    if (TSDB_CODE_SUCCESS == code) code = tlvEncodeI32(pEncoder, 4, (int32_t)pPara->selfOutputMode);
+    if (TSDB_CODE_SUCCESS == code) code = tlvEncodeI32(pEncoder, 5, pPara->selfOutputShardCount);
+  }
+  if (TSDB_CODE_SUCCESS == code && pPara->durationDimension) {
+    code = tlvEncodeBool(pEncoder, 6, pPara->durationDimension);
+    if (TSDB_CODE_SUCCESS == code) code = tlvEncodeI64(pEncoder, 7, pPara->fileDurationMs);
+  } else if (TSDB_CODE_SUCCESS == code && pPara->serverSelectDimension && pPara->fileDurationMs > 0) {
+    // The server may replace the TABLE candidate with a duration-window split on a
+    // single input; the duration is what makes that choice executable.
+    code = tlvEncodeI64(pEncoder, 7, pPara->fileDurationMs);
+  } else if (TSDB_CODE_SUCCESS == code && pPara->alignedTimeWindows && pPara->fileDurationMs > 0) {
+    // The aligned windows are cut from the unified scan range; the file duration travels with the
+    // flag when the plan carries one even though neither duration nor server-select is set.
+    code = tlvEncodeI64(pEncoder, 7, pPara->fileDurationMs);
+  }
+  if (TSDB_CODE_SUCCESS == code && pPara->serverSelectDimension) {
+    code = tlvEncodeBool(pEncoder, 8, pPara->serverSelectDimension);
+  }
+  if (TSDB_CODE_SUCCESS == code && pPara->serverSelectOutputMode) {
+    code = tlvEncodeBool(pEncoder, 9, pPara->serverSelectOutputMode);
+  }
+  if (TSDB_CODE_SUCCESS == code && pPara->outputDimValid) {
+    char cols[PARA_OUTPUT_DIM_MAX_COLUMNS * 8] = {0};
+    paraOutputDimToStr(&pPara->outputDim, cols, sizeof(cols));
+    code = tlvEncodeBool(pEncoder, 10, true);
+    if (TSDB_CODE_SUCCESS == code) code = tlvEncodeI32(pEncoder, 11, (int32_t)pPara->outputDim.type);
+    if (TSDB_CODE_SUCCESS == code) code = tlvEncodeCStr(pEncoder, 12, cols);
+  }
+  if (TSDB_CODE_SUCCESS == code && pPara->parentParaSuggestValid) {
+    char cols[PARA_OUTPUT_DIM_MAX_COLUMNS * 8] = {0};
+    paraOutputDimToStr(&pPara->parentParaSuggest, cols, sizeof(cols));
+    code = tlvEncodeBool(pEncoder, 13, true);
+    if (TSDB_CODE_SUCCESS == code) code = tlvEncodeI32(pEncoder, 14, (int32_t)pPara->parentParaSuggest.type);
+    if (TSDB_CODE_SUCCESS == code) code = tlvEncodeCStr(pEncoder, 15, cols);
+  }
+  if (TSDB_CODE_SUCCESS == code && pPara->isRoot) {
+    code = tlvEncodeBool(pEncoder, 16, true);
+  }
+  if (TSDB_CODE_SUCCESS == code && pPara->dynamicShards) {
+    code = tlvEncodeBool(pEncoder, 17, true);
+  }
+  if (TSDB_CODE_SUCCESS == code && pPara->dynamicScanSource) {
+    code = tlvEncodeBool(pEncoder, 18, true);
+  }
+  if (TSDB_CODE_SUCCESS == code && pPara->fileSetDimension) {
+    code = tlvEncodeBool(pEncoder, 19, true);
+  }
+  if (TSDB_CODE_SUCCESS == code && pPara->rangeKeySlot >= 0) {
+    code = tlvEncodeI32(pEncoder, 20, (int32_t)pPara->rangeKeySlot);
+    if (TSDB_CODE_SUCCESS == code) code = tlvEncodeI32(pEncoder, 21, (int32_t)pPara->rangeKeyType);
+    if (TSDB_CODE_SUCCESS == code) code = tlvEncodeI32(pEncoder, 22, pPara->rangeShardCount);
+  }
+  if (TSDB_CODE_SUCCESS == code && pPara->rangeBoundsSampled) {
+    code = tlvEncodeBool(pEncoder, 23, true);
+  }
+  if (TSDB_CODE_SUCCESS == code && pPara->shardOrderedOutput) {
+    code = tlvEncodeBool(pEncoder, 24, true);
+  }
+  if (TSDB_CODE_SUCCESS == code && NULL != pPara->pRangeBounds) {
+    code = tlvEncodeObj(pEncoder, 25, SArrayToMsg, pPara->pRangeBounds);
+  }
+  if (TSDB_CODE_SUCCESS == code && pPara->rangeShardsFull) {
+    code = tlvEncodeBool(pEncoder, 26, true);
+  }
+  if (TSDB_CODE_SUCCESS == code && pPara->alignedTimeWindows) {
+    code = tlvEncodeBool(pEncoder, 27, true);
+  }
+  if (TSDB_CODE_SUCCESS == code && pPara->replayOutput) {
+    code = tlvEncodeBool(pEncoder, 28, true);
+  }
+  if (TSDB_CODE_SUCCESS == code && pPara->durationTimeSplit) {
+    code = tlvEncodeBool(pEncoder, 29, true);
+  }
+  if (TSDB_CODE_SUCCESS == code && pPara->alignedTimeDomainValid) {
+    code = tlvEncodeBool(pEncoder, 30, true);
+    if (TSDB_CODE_SUCCESS == code) code = tlvEncodeI64(pEncoder, 31, pPara->alignedTimeLo);
+    if (TSDB_CODE_SUCCESS == code) code = tlvEncodeI64(pEncoder, 32, pPara->alignedTimeHi);
+  }
+  return code;
+}
+
+static int32_t msgToSubplanParaExec(STlvDecoder* pDecoder, void* pObj) {
+  SParaExecDesc* pPara = (SParaExecDesc*)pObj;
+  int32_t code = tlvDecodeValueBool(pDecoder, &pPara->enabled);
+  if (TSDB_CODE_SUCCESS == code) code = tlvDecodeValueBool(pDecoder, &pPara->force);
+  if (TSDB_CODE_SUCCESS == code) code = tlvDecodeValueEnum(pDecoder, &pPara->inputType, sizeof(pPara->inputType));
+  if (TSDB_CODE_SUCCESS == code) code = tlvDecodeValueEnum(pDecoder, &pPara->inputMethod, sizeof(pPara->inputMethod));
+  if (TSDB_CODE_SUCCESS == code) code = tlvDecodeValueI32(pDecoder, &pPara->maxParaCount);
+  if (TSDB_CODE_SUCCESS == code) code = tlvDecodeValueBool(pDecoder, &pPara->allowAdjust);
+  if (TSDB_CODE_SUCCESS == code) code = tlvDecodeValueEnum(pDecoder, &pPara->outputMode, sizeof(pPara->outputMode));
+  if (TSDB_CODE_SUCCESS == code) code = tlvDecodeValueEnum(pDecoder, &pPara->fetchMode, sizeof(pPara->fetchMode));
+  if (TSDB_CODE_SUCCESS == code) code = tlvDecodeValueEnum(pDecoder, &pPara->localMergeScope, sizeof(pPara->localMergeScope));
+  if (TSDB_CODE_SUCCESS == code) code = tlvDecodeValueEnum(pDecoder, &pPara->localMergeRole, sizeof(pPara->localMergeRole));
+  if (TSDB_CODE_SUCCESS == code) code = tlvDecodeValueI32(pDecoder, &pPara->localMergeFunctionId);
+  if (TSDB_CODE_SUCCESS == code) code = tlvDecodeValueI32(pDecoder, &pPara->localMergeReducerId);
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tlvDecodeValueEnum(pDecoder, &pPara->localMergeRange.type, sizeof(pPara->localMergeRange.type));
+  }
+  if (TSDB_CODE_SUCCESS == code) code = tlvDecodeValueU64(pDecoder, &pPara->localMergeRange.tableListVersion);
+  if (TSDB_CODE_SUCCESS == code) {
+    if (PARA_EXEC_TIME_RANGE == pPara->localMergeRange.type) {
+      code = tlvDecodeValueI64(pDecoder, &pPara->localMergeRange.range.timeRange.begin);
+    } else {
+      code = tlvDecodeValueI32(pDecoder, &pPara->localMergeRange.range.ordinal.begin);
+    }
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    if (PARA_EXEC_TIME_RANGE == pPara->localMergeRange.type) {
+      code = tlvDecodeValueI64(pDecoder, &pPara->localMergeRange.range.timeRange.endExclusive);
+    } else {
+      code = tlvDecodeValueI32(pDecoder, &pPara->localMergeRange.range.ordinal.end);
+    }
+  }
+  while (TSDB_CODE_SUCCESS == code && !tlvDecodeEnd(pDecoder)) {
+    STlv* pTlv = NULL;
+    code = tlvGetNextTlv(pDecoder, &pTlv);
+    if (TSDB_CODE_SUCCESS != code || NULL == pTlv) {
+      break;
+    }
+    if (pTlv->type == 1 && NULL == pPara->pGroupKeySlots) {
+      code = msgToSArray(pTlv, (void**)&pPara->pGroupKeySlots);
+    } else if (pTlv->type == 2) {
+      code = tlvDecodeBool(pTlv, &pPara->forceDownstreamSameNode);
+    } else if (pTlv->type == 3) {
+      code = tlvDecodeBool(pTlv, &pPara->selfOutputValid);
+    } else if (pTlv->type == 4) {
+      code = tlvDecodeI32(pTlv, (int32_t*)&pPara->selfOutputMode);
+    } else if (pTlv->type == 5) {
+      code = tlvDecodeI32(pTlv, &pPara->selfOutputShardCount);
+    } else if (pTlv->type == 6) {
+      code = tlvDecodeBool(pTlv, &pPara->durationDimension);
+    } else if (pTlv->type == 7) {
+      code = tlvDecodeI64(pTlv, &pPara->fileDurationMs);
+    } else if (pTlv->type == 8) {
+      code = tlvDecodeBool(pTlv, &pPara->serverSelectDimension);
+    } else if (pTlv->type == 9) {
+      code = tlvDecodeBool(pTlv, &pPara->serverSelectOutputMode);
+    } else if (pTlv->type == 10) {
+      code = tlvDecodeBool(pTlv, &pPara->outputDimValid);
+    } else if (pTlv->type == 11) {
+      code = tlvDecodeI32(pTlv, (int32_t*)&pPara->outputDim.type);
+    } else if (pTlv->type == 12) {
+      char cols[PARA_OUTPUT_DIM_MAX_COLUMNS * 8] = {0};
+      code = tlvDecodeCStr(pTlv, cols, sizeof(cols));
+      if (TSDB_CODE_SUCCESS == code) code = paraOutputDimFromStr(cols, &pPara->outputDim);
+    } else if (pTlv->type == 13) {
+      code = tlvDecodeBool(pTlv, &pPara->parentParaSuggestValid);
+    } else if (pTlv->type == 14) {
+      code = tlvDecodeI32(pTlv, (int32_t*)&pPara->parentParaSuggest.type);
+    } else if (pTlv->type == 15) {
+      char cols[PARA_OUTPUT_DIM_MAX_COLUMNS * 8] = {0};
+      code = tlvDecodeCStr(pTlv, cols, sizeof(cols));
+      if (TSDB_CODE_SUCCESS == code) code = paraOutputDimFromStr(cols, &pPara->parentParaSuggest);
+    } else if (pTlv->type == 16) {
+      code = tlvDecodeBool(pTlv, &pPara->isRoot);
+    } else if (pTlv->type == 17) {
+      code = tlvDecodeBool(pTlv, &pPara->dynamicShards);
+    } else if (pTlv->type == 18) {
+      code = tlvDecodeBool(pTlv, &pPara->dynamicScanSource);
+    } else if (pTlv->type == 19) {
+      code = tlvDecodeBool(pTlv, &pPara->fileSetDimension);
+    } else if (pTlv->type == 20) {
+      int32_t slot = 0;
+      code = tlvDecodeI32(pTlv, &slot);
+      if (TSDB_CODE_SUCCESS == code) pPara->rangeKeySlot = (int16_t)slot;
+    } else if (pTlv->type == 21) {
+      int32_t keyType = 0;
+      code = tlvDecodeI32(pTlv, &keyType);
+      if (TSDB_CODE_SUCCESS == code) pPara->rangeKeyType = (int8_t)keyType;
+    } else if (pTlv->type == 22) {
+      code = tlvDecodeI32(pTlv, &pPara->rangeShardCount);
+    } else if (pTlv->type == 23) {
+      code = tlvDecodeBool(pTlv, &pPara->rangeBoundsSampled);
+    } else if (pTlv->type == 24) {
+      code = tlvDecodeBool(pTlv, &pPara->shardOrderedOutput);
+    } else if (pTlv->type == 25) {
+      code = msgToSArray(pTlv, (void**)&pPara->pRangeBounds);
+      if (TSDB_CODE_SUCCESS == code) {
+        pPara->pRangeBoundsOwned = true;
+      }
+    } else if (pTlv->type == 26) {
+      code = tlvDecodeBool(pTlv, &pPara->rangeShardsFull);
+    } else if (pTlv->type == 27) {
+      code = tlvDecodeBool(pTlv, &pPara->alignedTimeWindows);
+    } else if (pTlv->type == 28) {
+      code = tlvDecodeBool(pTlv, &pPara->replayOutput);
+    } else if (pTlv->type == 29) {
+      code = tlvDecodeBool(pTlv, &pPara->durationTimeSplit);
+    } else if (pTlv->type == 30) {
+      code = tlvDecodeBool(pTlv, &pPara->alignedTimeDomainValid);
+    } else if (pTlv->type == 31) {
+      code = tlvDecodeI64(pTlv, &pPara->alignedTimeLo);
+    } else if (pTlv->type == 32) {
+      code = tlvDecodeI64(pTlv, &pPara->alignedTimeHi);
+    }
+  }
+  return code;
+}
+
+enum {
+  LOCAL_MERGE_CONTRACT_CODE_QUERY_ID = 1,
+  LOCAL_MERGE_CONTRACT_CODE_CLIENT_ID,
+  LOCAL_MERGE_CONTRACT_CODE_FUNCTION_ID,
+  LOCAL_MERGE_CONTRACT_CODE_MEMBERSHIP_VERSION,
+  LOCAL_MERGE_CONTRACT_CODE_PRODUCERS
+};
+
+enum {
+  LOCAL_MERGE_PRODUCER_CODE_SID = 1,
+  LOCAL_MERGE_PRODUCER_CODE_QUERY_ID,
+  LOCAL_MERGE_PRODUCER_CODE_CLIENT_ID,
+  LOCAL_MERGE_PRODUCER_CODE_TASK_ID,
+  LOCAL_MERGE_PRODUCER_CODE_REF_ID,
+  LOCAL_MERGE_PRODUCER_CODE_EXEC_ID,
+  LOCAL_MERGE_PRODUCER_CODE_ADDR,
+};
+
+static int32_t localMergeProducerToMsg(const void* pObj, STlvEncoder* pEncoder) {
+  const SLocalMergeProducerIdentity* pProducer = pObj;
+  if (NULL == pProducer) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+
+  int32_t code = tlvEncodeU64(pEncoder, LOCAL_MERGE_PRODUCER_CODE_SID, pProducer->sId);
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tlvEncodeU64(pEncoder, LOCAL_MERGE_PRODUCER_CODE_QUERY_ID, pProducer->queryId);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tlvEncodeU64(pEncoder, LOCAL_MERGE_PRODUCER_CODE_CLIENT_ID, pProducer->clientId);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tlvEncodeU64(pEncoder, LOCAL_MERGE_PRODUCER_CODE_TASK_ID, pProducer->taskId);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tlvEncodeI64(pEncoder, LOCAL_MERGE_PRODUCER_CODE_REF_ID, pProducer->refId);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tlvEncodeI32(pEncoder, LOCAL_MERGE_PRODUCER_CODE_EXEC_ID, pProducer->execId);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tlvEncodeObj(pEncoder, LOCAL_MERGE_PRODUCER_CODE_ADDR, queryNodeAddrToMsg, &pProducer->addr);
+  }
+  return code;
+}
+
+static int32_t msgToLocalMergeProducer(STlvDecoder* pDecoder, void* pObj) {
+  SLocalMergeProducerIdentity* pProducer = pObj;
+  int32_t                      code = TSDB_CODE_SUCCESS;
+  uint8_t                      fields = 0;
+  STlv*                        pTlv = NULL;
+  tlvForEach(pDecoder, pTlv, code) {
+    switch (pTlv->type) {
+      case LOCAL_MERGE_PRODUCER_CODE_SID:
+        if (fields & (1U << 0)) return TSDB_CODE_INVALID_MSG;
+        code = tlvDecodeU64(pTlv, &pProducer->sId);
+        fields |= 1U << 0;
+        break;
+      case LOCAL_MERGE_PRODUCER_CODE_QUERY_ID:
+        if (fields & (1U << 1)) return TSDB_CODE_INVALID_MSG;
+        code = tlvDecodeU64(pTlv, &pProducer->queryId);
+        fields |= 1U << 1;
+        break;
+      case LOCAL_MERGE_PRODUCER_CODE_CLIENT_ID:
+        if (fields & (1U << 2)) return TSDB_CODE_INVALID_MSG;
+        code = tlvDecodeU64(pTlv, &pProducer->clientId);
+        fields |= 1U << 2;
+        break;
+      case LOCAL_MERGE_PRODUCER_CODE_TASK_ID:
+        if (fields & (1U << 3)) return TSDB_CODE_INVALID_MSG;
+        code = tlvDecodeU64(pTlv, &pProducer->taskId);
+        fields |= 1U << 3;
+        break;
+      case LOCAL_MERGE_PRODUCER_CODE_REF_ID:
+        if (fields & (1U << 4)) return TSDB_CODE_INVALID_MSG;
+        code = tlvDecodeI64(pTlv, &pProducer->refId);
+        fields |= 1U << 4;
+        break;
+      case LOCAL_MERGE_PRODUCER_CODE_EXEC_ID:
+        if (fields & (1U << 5)) return TSDB_CODE_INVALID_MSG;
+        code = tlvDecodeI32(pTlv, &pProducer->execId);
+        fields |= 1U << 5;
+        break;
+      case LOCAL_MERGE_PRODUCER_CODE_ADDR:
+        if (fields & (1U << 6)) return TSDB_CODE_INVALID_MSG;
+        code = tlvDecodeObjFromTlv(pTlv, msgToQueryNodeAddr, &pProducer->addr);
+        fields |= 1U << 6;
+        break;
+      default:
+        break;
+    }
+  }
+  return TSDB_CODE_SUCCESS == code && fields != 0x7f ? TSDB_CODE_INVALID_MSG : code;
+}
+
+static int32_t localMergeProducersToMsg(const void* pObj, STlvEncoder* pEncoder) {
+  const SArray* pProducers = pObj;
+  if (NULL == pProducers || pProducers->elemSize != sizeof(SLocalMergeProducerIdentity) ||
+      taosArrayGetSize(pProducers) <= 0 || taosArrayGetSize(pProducers) > LOCAL_MERGE_MAX_PRODUCERS) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  return tlvEncodeObjArray(pEncoder, LOCAL_MERGE_CONTRACT_CODE_PRODUCERS, localMergeProducerToMsg,
+                           pProducers->pData, sizeof(SLocalMergeProducerIdentity),
+                           (int32_t)taosArrayGetSize(pProducers));
+}
+
+static int32_t msgToLocalMergeProducers(STlv* pTlv, SArray** ppProducers) {
+  if (NULL == pTlv || NULL == ppProducers || NULL != *ppProducers) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+
+  int32_t      code = TSDB_CODE_SUCCESS;
+  int32_t      count = 0;
+  STlv*        pElement = NULL;
+  STlvDecoder  decoder = {.bufSize = pTlv->len, .offset = 0, .pBuf = pTlv->value};
+  SArray*      pProducers = taosArrayInit(1, sizeof(SLocalMergeProducerIdentity));
+  if (NULL == pProducers) {
+    return terrno;
+  }
+  tlvForEach(&decoder, pElement, code) {
+    SLocalMergeProducerIdentity producer = {0};
+    if (pElement->type != TLV_TYPE_ARRAY_ELEM || ++count > LOCAL_MERGE_MAX_PRODUCERS) {
+      code = TSDB_CODE_INVALID_MSG;
+      break;
+    }
+    code = tlvDecodeObjFromTlv(pElement, msgToLocalMergeProducer, &producer);
+    if (TSDB_CODE_SUCCESS == code && NULL == taosArrayPush(pProducers, &producer)) {
+      code = terrno;
+    }
+  }
+  if (TSDB_CODE_SUCCESS != code || 0 == count) {
+    taosArrayDestroy(pProducers);
+    return TSDB_CODE_SUCCESS == code ? TSDB_CODE_INVALID_MSG : code;
+  }
+  *ppProducers = pProducers;
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t localMergeContractToMsg(const void* pObj, STlvEncoder* pEncoder) {
+  const SLocalMergeRuntimeContract* pContract = pObj;
+  if (NULL == pContract || NULL == pContract->pProducerIds || pContract->registryKey.functionId <= 0 ||
+      pContract->membershipVersion == 0 || taosArrayGetSize(pContract->pProducerIds) <= 0 ||
+      pContract->pProducerIds->elemSize != sizeof(SLocalMergeProducerIdentity)) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+
+  uint64_t membershipVersion = 0;
+  int32_t code = tBuildLocalMergeMembershipVersion(pContract->pProducerIds, &membershipVersion);
+  if (TSDB_CODE_SUCCESS != code || membershipVersion != pContract->membershipVersion) {
+    return TSDB_CODE_SUCCESS == code ? TSDB_CODE_INVALID_PARA : code;
+  }
+
+  code = tlvEncodeU64(pEncoder, LOCAL_MERGE_CONTRACT_CODE_QUERY_ID, pContract->registryKey.queryId);
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tlvEncodeU64(pEncoder, LOCAL_MERGE_CONTRACT_CODE_CLIENT_ID, pContract->registryKey.clientId);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tlvEncodeI32(pEncoder, LOCAL_MERGE_CONTRACT_CODE_FUNCTION_ID, pContract->registryKey.functionId);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tlvEncodeU64(pEncoder, LOCAL_MERGE_CONTRACT_CODE_MEMBERSHIP_VERSION, pContract->membershipVersion);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = localMergeProducersToMsg(pContract->pProducerIds, pEncoder);
+  }
+  return code;
+}
+
+static int32_t msgToLocalMergeContract(STlvDecoder* pDecoder, void* pObj) {
+  SLocalMergeRuntimeContract* pContract = pObj;
+  int32_t code = TSDB_CODE_SUCCESS;
+  uint8_t fields = 0;
+  STlv* pTlv = NULL;
+  tlvForEach(pDecoder, pTlv, code) {
+    switch (pTlv->type) {
+      case LOCAL_MERGE_CONTRACT_CODE_QUERY_ID:
+        if (fields & (1U << 0)) return TSDB_CODE_INVALID_MSG;
+        code = tlvDecodeU64(pTlv, &pContract->registryKey.queryId);
+        fields |= 1U << 0;
+        break;
+      case LOCAL_MERGE_CONTRACT_CODE_CLIENT_ID:
+        if (fields & (1U << 1)) return TSDB_CODE_INVALID_MSG;
+        code = tlvDecodeU64(pTlv, &pContract->registryKey.clientId);
+        fields |= 1U << 1;
+        break;
+      case LOCAL_MERGE_CONTRACT_CODE_FUNCTION_ID:
+        if (fields & (1U << 2)) return TSDB_CODE_INVALID_MSG;
+        code = tlvDecodeI32(pTlv, &pContract->registryKey.functionId);
+        fields |= 1U << 2;
+        break;
+      case LOCAL_MERGE_CONTRACT_CODE_MEMBERSHIP_VERSION:
+        if (fields & (1U << 3)) return TSDB_CODE_INVALID_MSG;
+        code = tlvDecodeU64(pTlv, &pContract->membershipVersion);
+        fields |= 1U << 3;
+        break;
+      case LOCAL_MERGE_CONTRACT_CODE_PRODUCERS:
+        if (fields & (1U << 4)) return TSDB_CODE_INVALID_MSG;
+        code = msgToLocalMergeProducers(pTlv, &pContract->pProducerIds);
+        fields |= 1U << 4;
+        break;
+      default:
+        break;
+    }
+  }
+  if (TSDB_CODE_SUCCESS == code &&
+      (fields != 0x1f || NULL == pContract->pProducerIds || pContract->registryKey.functionId <= 0 ||
+                                    pContract->membershipVersion == 0 ||
+                                    pContract->pProducerIds->elemSize != sizeof(SLocalMergeProducerIdentity) ||
+                                    taosArrayGetSize(pContract->pProducerIds) <= 0)) {
+    code = TSDB_CODE_INVALID_MSG;
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    uint64_t membershipVersion = 0;
+    code = tBuildLocalMergeMembershipVersion(pContract->pProducerIds, &membershipVersion);
+    if (TSDB_CODE_SUCCESS == code && membershipVersion != pContract->membershipVersion) {
+      code = TSDB_CODE_INVALID_MSG;
+    }
+  }
+  if (TSDB_CODE_SUCCESS != code) {
+    taosArrayDestroy(pContract->pProducerIds);
+    pContract->pProducerIds = NULL;
+  }
+  return code;
+}
 
 typedef struct SSubplanInlineAttrs {
   const SSubplan*       plan;
   const SSubplanTarget* target;
 } SSubplanInlineAttrs;
-
 static int32_t subplanInlineToMsg(const void* pObj, STlvEncoder* pEncoder) {
   const SSubplanInlineAttrs* attrs = pObj;
   const SSubplan* pNode = attrs->plan;
@@ -7502,6 +9020,13 @@ static int32_t encodeSubplanBody(const SSubplan* pNode, STlvEncoder* pEncoder, b
   if (TSDB_CODE_SUCCESS == code && NULL != pNode->pSubQ) {
     code = tlvEncodeObj(pEncoder, SUBPLAN_CODE_SUBQ, nodeListToMsg, pNode->pSubQ);
   }
+  if (TSDB_CODE_SUCCESS == code && NULL != pNode->pLocalMergeContract) {
+    code = tlvEncodeObj(pEncoder, SUBPLAN_CODE_LOCAL_MERGE_CONTRACT, localMergeContractToMsg,
+                         pNode->pLocalMergeContract);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = tlvEncodeObj(pEncoder, SUBPLAN_CODE_PARA_EXEC, subplanParaExecToMsg, &pNode->para);
+  }
   if (TSDB_CODE_SUCCESS == code) {
     code = tlvEncodeBool(pEncoder, SUBPLAN_CODE_LOCAL_BLOCK_EXCHANGE, pNode->localBlockExchange);
   }
@@ -7517,6 +9042,18 @@ static int32_t encodeSubplanBody(const SSubplan* pNode, STlvEncoder* pEncoder, b
   }
   if (TSDB_CODE_SUCCESS == code) {
     code = tlvEncodeCStr(pEncoder, SUBPLAN_CODE_CHARSET, pNode->charsetName);
+  }
+  if (TSDB_CODE_SUCCESS == code && pNode->streamRunnerDeploys > 0) {
+    code = tlvEncodeI32(pEncoder, SUBPLAN_CODE_STREAM_RUNNER_DEPLOYS, pNode->streamRunnerDeploys);
+  }
+  if (TSDB_CODE_SUCCESS == code && pNode->streamRunnerReplicas > 0) {
+    code = tlvEncodeI32(pEncoder, SUBPLAN_CODE_STREAM_RUNNER_REPLICAS, pNode->streamRunnerReplicas);
+  }
+  if (TSDB_CODE_SUCCESS == code && pNode->streamSubquery) {
+    code = tlvEncodeBool(pEncoder, SUBPLAN_CODE_STREAM_SUBQUERY, true);
+  }
+  if (TSDB_CODE_SUCCESS == code && pNode->streamScalarSubquery) {
+    code = tlvEncodeBool(pEncoder, SUBPLAN_CODE_STREAM_SCALAR_SUBQUERY, true);
   }
   return code;
 }
@@ -7653,6 +9190,20 @@ static int32_t msgToSubplan(STlvDecoder* pDecoder, void* pObj) {
       case SUBPLAN_CODE_SUBQ:
         code = msgToNodeListFromTlv(pTlv, (void**)&pNode->pSubQ);
         break;
+      case SUBPLAN_CODE_LOCAL_MERGE_CONTRACT:
+        pNode->pLocalMergeContract = taosMemoryCalloc(1, sizeof(*pNode->pLocalMergeContract));
+        if (NULL == pNode->pLocalMergeContract) {
+          code = terrno;
+        } else {
+          code = tlvDecodeObjFromTlv(pTlv, msgToLocalMergeContract, pNode->pLocalMergeContract);
+          if (TSDB_CODE_SUCCESS != code) {
+            taosMemoryFreeClear(pNode->pLocalMergeContract);
+          }
+        }
+        break;
+      case SUBPLAN_CODE_PARA_EXEC:
+        code = tlvDecodeObjFromTlv(pTlv, msgToSubplanParaExec, &pNode->para);
+        break;
       case SUBPLAN_CODE_LOCAL_BLOCK_EXCHANGE:
         code = tlvDecodeBool(pTlv, &pNode->localBlockExchange);
         break;
@@ -7661,6 +9212,18 @@ static int32_t msgToSubplan(STlvDecoder* pDecoder, void* pObj) {
         break;
       case SUBPLAN_CODE_SUBQUERY_DEPS:
         code = msgToSubqueryDependencies(pTlv, &pNode->pSubqueryDeps);
+        break;
+      case SUBPLAN_CODE_STREAM_RUNNER_DEPLOYS:
+        code = tlvDecodeI32(pTlv, &pNode->streamRunnerDeploys);
+        break;
+      case SUBPLAN_CODE_STREAM_RUNNER_REPLICAS:
+        code = tlvDecodeI32(pTlv, &pNode->streamRunnerReplicas);
+        break;
+      case SUBPLAN_CODE_STREAM_SUBQUERY:
+        code = tlvDecodeBool(pTlv, &pNode->streamSubquery);
+        break;
+      case SUBPLAN_CODE_STREAM_SCALAR_SUBQUERY:
+        code = tlvDecodeBool(pTlv, &pNode->streamScalarSubquery);
         break;
       case SUBPLAN_CODE_CHARSET:
         code = tlvDecodeCStr(pTlv, pNode->charsetName, sizeof(pNode->charsetName));
@@ -8362,7 +9925,10 @@ enum { QUERY_PLAN_CODE_INLINE_ATTRS = 1, QUERY_PLAN_CODE_SUBPLANS, QUERY_PLAN_CO
        QUERY_PLAN_CODE_EXPLAIN_VERBOSE, QUERY_PLAN_CODE_EXPLAIN_RATIO,
        QUERY_PLAN_CODE_HAS_FEDERATED_SCAN, QUERY_PLAN_CODE_HAS_SCAN,
        QUERY_PLAN_CODE_SUBQUERY_DEPS_KNOWN, QUERY_PLAN_CODE_SUBQUERY_DEPENDENCIES,
-       QUERY_PLAN_CODE_COUNT_INCLUDES_SUBQUERIES };
+       QUERY_PLAN_CODE_COUNT_INCLUDES_SUBQUERIES,
+       // Appended: a decoded plan executed by the scheduler keeps the fetcher serial
+       // (paraExecution default false) unless the writer marked it parallel.
+       QUERY_PLAN_CODE_PARA_EXECUTION };
 
 enum { SUBPLAN_LINK_CODE_PARENT = 1, SUBPLAN_LINK_CODE_CHILD };
 
@@ -8518,6 +10084,9 @@ static int32_t queryPlanToMsgImpl(const void* pObj, STlvEncoder* pEncoder) {
   if (TSDB_CODE_SUCCESS == code) {
     code = tlvEncodeBool(pEncoder, QUERY_PLAN_CODE_HAS_SCAN, pNode->hasScan);
   }
+  if (TSDB_CODE_SUCCESS == code && pNode->paraExecution) {
+    code = tlvEncodeBool(pEncoder, QUERY_PLAN_CODE_PARA_EXECUTION, true);
+  }
   if (TSDB_CODE_SUCCESS == code && pNode->subqueryDepsKnown) {
     code = tlvEncodeBool(pEncoder, QUERY_PLAN_CODE_SUBQUERY_DEPS_KNOWN, true);
     if (TSDB_CODE_SUCCESS == code) {
@@ -8564,6 +10133,7 @@ static int32_t msgToQueryPlan(STlvDecoder* pDecoder, void* pObj) {
   bool hasDagLinks = false;
   bool countIncludesSubqueries = false;
   SArray* pLinks = NULL;
+  int32_t expectedNumOfSubplans = 0;
   int32_t code = TSDB_CODE_SUCCESS;
   STlv*   pTlv = NULL;
   tlvForEach(pDecoder, pTlv, code) {
@@ -8630,15 +10200,37 @@ static int32_t msgToQueryPlan(STlvDecoder* pDecoder, void* pObj) {
       case QUERY_PLAN_CODE_COUNT_INCLUDES_SUBQUERIES:
         code = tlvDecodeBool(pTlv, &countIncludesSubqueries);
         break;
+      case QUERY_PLAN_CODE_PARA_EXECUTION:
+        code = tlvDecodeBool(pTlv, &pNode->paraExecution);
+        break;
       default:
         break;
     }
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    expectedNumOfSubplans = pNode->numOfSubplans;
+    code = nodesGetLocalSubplanNum(pNode, &pNode->numOfSubplans);
   }
   if (TSDB_CODE_SUCCESS == code && hasDagLinks) {
     code = nodesRestoreSubplanDag(pNode, pLinks);
   }
   if (code == TSDB_CODE_SUCCESS && countIncludesSubqueries) {
     code = nodesCountPlanAndSubqueries(pNode, pNode->numOfSubplans, &pNode->numOfSubplans);
+  }
+  if (TSDB_CODE_SUCCESS == code && !countIncludesSubqueries &&
+      expectedNumOfSubplans != pNode->numOfSubplans) {
+    // Older writers omitted COUNT_INCLUDES_SUBQUERIES and put the recursive total in the
+    // inline count. Accept that spelling; anything else is a corrupt plan.
+    int32_t actualNumOfSubplans = 0;
+    code = nodesGetTotalSubplanNum(pNode, &actualNumOfSubplans);
+    if (TSDB_CODE_SUCCESS == code) {
+      pNode->numOfSubplans = actualNumOfSubplans;
+      if (expectedNumOfSubplans != actualNumOfSubplans) {
+        code = TSDB_CODE_PLAN_INTERNAL_ERROR;
+        nodesError("%s toMsg error numOfSubplan %d != %d", nodesNodeName(pNode->type),
+                   expectedNumOfSubplans, actualNumOfSubplans);
+      }
+    }
   }
   taosArrayDestroy(pLinks);
   if ((qDebugFlag & DEBUG_DEBUG) && TSDB_CODE_SUCCESS == code) {
@@ -9032,6 +10624,9 @@ enum {
   LOGIC_JOIN_CODE_COL_EQ_COND,
   LOGIC_JOIN_CODE_IS_CROSS_JOIN,
   LOGIC_JOIN_CODE_SCALAR_SUBQUERY_JOIN,
+  LOGIC_JOIN_CODE_COUNT_ONLY,
+  LOGIC_JOIN_CODE_COUNT_TS_SET,
+  LOGIC_JOIN_CODE_COUNT_TS_COUNTED,
 };
 
 static int32_t logicJoinNodeToMsg(const void* pObj, STlvEncoder* pEncoder) {
@@ -9054,6 +10649,15 @@ static int32_t logicJoinNodeToMsg(const void* pObj, STlvEncoder* pEncoder) {
   }
   if (TSDB_CODE_SUCCESS == code && pNode->scalarSubqueryJoin) {
     code = tlvEncodeBool(pEncoder, LOGIC_JOIN_CODE_SCALAR_SUBQUERY_JOIN, true);
+  }
+  if (TSDB_CODE_SUCCESS == code && pNode->countOnly) {
+    code = tlvEncodeBool(pEncoder, LOGIC_JOIN_CODE_COUNT_ONLY, true);
+  }
+  if (TSDB_CODE_SUCCESS == code && pNode->countOnlyTsSet) {
+    code = tlvEncodeBool(pEncoder, LOGIC_JOIN_CODE_COUNT_TS_SET, true);
+  }
+  if (TSDB_CODE_SUCCESS == code && pNode->countOnlyTsCounted) {
+    code = tlvEncodeBool(pEncoder, LOGIC_JOIN_CODE_COUNT_TS_COUNTED, true);
   }
   return code;
 }
@@ -9085,6 +10689,15 @@ static int32_t msgToLogicJoinNode(STlvDecoder* pDecoder, void* pObj) {
       case LOGIC_JOIN_CODE_SCALAR_SUBQUERY_JOIN:
         code = tlvDecodeBool(pTlv, &pNode->scalarSubqueryJoin);
         break;
+      case LOGIC_JOIN_CODE_COUNT_ONLY:
+        code = tlvDecodeBool(pTlv, &pNode->countOnly);
+        break;
+      case LOGIC_JOIN_CODE_COUNT_TS_SET:
+        code = tlvDecodeBool(pTlv, &pNode->countOnlyTsSet);
+        break;
+      case LOGIC_JOIN_CODE_COUNT_TS_COUNTED:
+        code = tlvDecodeBool(pTlv, &pNode->countOnlyTsCounted);
+        break;
       default:
         break;
     }
@@ -9101,6 +10714,7 @@ enum {
   LOGIC_PARTITION_CODE_AGG_FUNCS,
   LOGIC_PARTITION_CODE_PHASED_MODE,
   LOGIC_PARTITION_CODE_EXTWIN_GROUP_BATCH,
+  LOGIC_PARTITION_CODE_PARTITION_FIRST_AGG,
 };
 
 static int32_t logicPartitionNodeToMsg(const void* pObj, STlvEncoder* pEncoder) {
@@ -9119,6 +10733,10 @@ static int32_t logicPartitionNodeToMsg(const void* pObj, STlvEncoder* pEncoder) 
   if (TSDB_CODE_SUCCESS == code) {
     code = tlvEncodeBool(pEncoder, LOGIC_PARTITION_CODE_EXTWIN_GROUP_BATCH,
                          pNode->extWinGroupBatch);
+  }
+  if (TSDB_CODE_SUCCESS == code && pNode->partitionFirstAgg) {
+    code = tlvEncodeBool(pEncoder, LOGIC_PARTITION_CODE_PARTITION_FIRST_AGG,
+                         pNode->partitionFirstAgg);
   }
   return code;
 }
@@ -9140,6 +10758,9 @@ static int32_t msgToLogicPartitionNode(STlvDecoder* pDecoder, void* pObj) {
         break;
       case LOGIC_PARTITION_CODE_PHASED_MODE:
         code = tlvDecodeBool(pTlv, &pNode->phasedMode);
+        break;
+      case LOGIC_PARTITION_CODE_PARTITION_FIRST_AGG:
+        code = tlvDecodeBool(pTlv, &pNode->partitionFirstAgg);
         break;
       case LOGIC_PARTITION_CODE_EXTWIN_GROUP_BATCH:
         code = tlvDecodeBool(pTlv, &pNode->extWinGroupBatch);
@@ -9360,7 +10981,6 @@ static int32_t specificNodeToMsg(const void* pObj, STlvEncoder* pEncoder) {
     case QUERY_NODE_PHYSICAL_PLAN_MERGE_SESSION:
       code = physiSessionWindowNodeToMsg(pObj, pEncoder);
       break;
-    case QUERY_NODE_PHYSICAL_PLAN_EXTERNAL_WINDOW:
     case QUERY_NODE_PHYSICAL_PLAN_HASH_EXTERNAL:
     case QUERY_NODE_PHYSICAL_PLAN_MERGE_ALIGNED_EXTERNAL:
       code = physiExternalWindowNodeToMsg(pObj, pEncoder);
@@ -9395,6 +11015,9 @@ static int32_t specificNodeToMsg(const void* pObj, STlvEncoder* pEncoder) {
       break;
     case QUERY_NODE_PHYSICAL_PLAN_DISPATCH:
       code = physiDispatchNodeToMsg(pObj, pEncoder);
+      break;
+    case QUERY_NODE_PHYSICAL_PLAN_SHARDER:
+      code = physiSharderNodeToMsg(pObj, pEncoder);
       break;
     case QUERY_NODE_PHYSICAL_PLAN_QUERY_INSERT:
       code = physiQueryInsertNodeToMsg(pObj, pEncoder);
@@ -9625,7 +11248,6 @@ static int32_t msgToSpecificNode(STlvDecoder* pDecoder, void* pObj) {
     case QUERY_NODE_PHYSICAL_PLAN_MERGE_SESSION:
       code = msgToPhysiSessionWindowNode(pDecoder, pObj);
       break;
-    case QUERY_NODE_PHYSICAL_PLAN_EXTERNAL_WINDOW:
     case QUERY_NODE_PHYSICAL_PLAN_HASH_EXTERNAL:
     case QUERY_NODE_PHYSICAL_PLAN_MERGE_ALIGNED_EXTERNAL:
       code = msgToPhysiExternalWindowNode(pDecoder, pObj);
@@ -9660,6 +11282,9 @@ static int32_t msgToSpecificNode(STlvDecoder* pDecoder, void* pObj) {
       break;
     case QUERY_NODE_PHYSICAL_PLAN_DISPATCH:
       code = msgToPhysiDispatchNode(pDecoder, pObj);
+      break;
+    case QUERY_NODE_PHYSICAL_PLAN_SHARDER:
+      code = msgToPhysiSharderNode(pDecoder, pObj);
       break;
     case QUERY_NODE_PHYSICAL_PLAN_QUERY_INSERT:
       code = msgToPhysiQueryInsertNode(pDecoder, pObj);
@@ -9725,14 +11350,76 @@ static int32_t msgToSpecificNode(STlvDecoder* pDecoder, void* pObj) {
 }
 
 static int32_t nodeToMsg(const void* pObj, STlvEncoder* pEncoder) {
+  if (nodeType(pObj) == QUERY_NODE_VALUE && nodesIsBinaryLiteralDecimal((const SValueNode*)pObj)) {
+    const SValueNode* value = (const SValueNode*)pObj;
+    int8_t type = value->node.resType.type;
+    int32_t bytes = type == TSDB_DATA_TYPE_DECIMAL64 ? DECIMAL64_BYTES : DECIMAL128_BYTES;
+    if (IS_VAL_UNSET(value->flag) || value->node.resType.bytes != bytes ||
+        (type == TSDB_DATA_TYPE_DECIMAL && value->datum.p == NULL)) {
+      return TSDB_CODE_INVALID_PARA;
+    }
+    return tlvEncodeObj(pEncoder, QUERY_NODE_BINARY_LITERAL_VALUE_WIRE, specificNodeToMsg, pObj);
+  }
+  if (nodeType(pObj) == QUERY_NODE_VALUE && nodesIsBinaryLiteralDatum((const SValueNode*)pObj)) {
+    const SValueNode* value = (const SValueNode*)pObj;
+    bool blob = IS_STR_DATA_BLOB(value->node.resType.type);
+    int32_t header = blob ? BLOBSTR_HEADER_SIZE : VARSTR_HEADER_SIZE;
+    int32_t limit = blob ? TSDB_MAX_BLOB_LEN : TSDB_MAX_BINARY_LEN;
+    int32_t capacity = value->node.resType.bytes;
+    if (value->datum.p == NULL || capacity < header || capacity > limit || IS_VAL_UNSET(value->flag)) {
+      return TSDB_CODE_INVALID_PARA;
+    }
+    uint32_t len = blob ? blobDataLen(value->datum.p) : varDataLen(value->datum.p);
+    if (len > (uint32_t)(capacity - header) ||
+        (value->node.resType.type == TSDB_DATA_TYPE_NCHAR && len % TSDB_NCHAR_SIZE != 0)) {
+      return TSDB_CODE_INVALID_PARA;
+    }
+    return tlvEncodeObj(pEncoder, QUERY_NODE_BINARY_LITERAL_VALUE_WIRE, specificNodeToMsg, pObj);
+  }
   return tlvEncodeObj(pEncoder, nodeType(pObj), specificNodeToMsg, pObj);
+}
+
+static int32_t makeWireNode(int16_t type, SNode** pNode) {
+  return nodesMakeNode(type == QUERY_NODE_BINARY_LITERAL_VALUE_WIRE ? QUERY_NODE_VALUE : type, pNode);
 }
 
 static int32_t msgToNode(STlvDecoder* pDecoder, void** pObj) {
   static threadlocal int32_t depth = 0;
   if (depth >= 64) return TSDB_CODE_INVALID_MSG_LEN;
   ++depth;
-  int32_t code = tlvDecodeDynObj(pDecoder, (FMakeObject)nodesMakeNode, msgToSpecificNode, pObj);
+  STlv* pTlv = NULL;
+  int32_t code = tlvGetNextTlv(pDecoder, &pTlv);
+  if (code == TSDB_CODE_SUCCESS && pTlv == NULL) code = TSDB_CODE_INVALID_MSG_LEN;
+  if (code == TSDB_CODE_SUCCESS) {
+    code = tlvDecodeDynObjFromTlv(pTlv, makeWireNode, msgToSpecificNode, pObj);
+  }
+  if (code == TSDB_CODE_SUCCESS && pTlv->type == QUERY_NODE_BINARY_LITERAL_VALUE_WIRE) {
+    SValueNode* value = (SValueNode*)*pObj;
+    if (nodesIsBinaryLiteralDecimal(value)) {
+      int8_t type = value->node.resType.type;
+      int32_t bytes = type == TSDB_DATA_TYPE_DECIMAL64 ? DECIMAL64_BYTES : DECIMAL128_BYTES;
+      if (IS_VAL_UNSET(value->flag) || value->node.resType.bytes != bytes ||
+          (type == TSDB_DATA_TYPE_DECIMAL && value->datum.p == NULL)) {
+        code = TSDB_CODE_INVALID_MSG;
+      }
+    } else if (!nodesIsBinaryLiteralDatum(value) || IS_VAL_UNSET(value->flag) || value->datum.p == NULL) {
+      code = TSDB_CODE_INVALID_MSG;
+    } else {
+      bool blob = IS_STR_DATA_BLOB(value->node.resType.type);
+      int32_t header = blob ? BLOBSTR_HEADER_SIZE : VARSTR_HEADER_SIZE;
+      int32_t limit = blob ? TSDB_MAX_BLOB_LEN : TSDB_MAX_BINARY_LEN;
+      int32_t capacity = value->node.resType.bytes;
+      uint32_t len = blob ? blobDataLen(value->datum.p) : varDataLen(value->datum.p);
+      if (capacity < header || capacity > limit || len > (uint32_t)(capacity - header) ||
+          (value->node.resType.type == TSDB_DATA_TYPE_NCHAR && len % TSDB_NCHAR_SIZE != 0)) {
+        code = TSDB_CODE_INVALID_MSG_LEN;
+      }
+    }
+  }
+  if (code != TSDB_CODE_SUCCESS && pTlv != NULL && pTlv->type == QUERY_NODE_BINARY_LITERAL_VALUE_WIRE) {
+    nodesDestroyNode(*pObj);
+    *pObj = NULL;
+  }
   --depth;
   return code;
 }
@@ -9740,6 +11427,378 @@ static int32_t msgToNode(STlvDecoder* pDecoder, void** pObj) {
 static int32_t msgToNodeFromTlv(STlv* pTlv, void** pObj) {
   STlvDecoder decoder = {.bufSize = pTlv->len, .offset = 0, .pBuf = pTlv->value};
   return msgToNode(&decoder, pObj);
+}
+
+static bool isValidParaExecInput(EParaExecInput inputType) {
+  return inputType >= PARA_EXEC_NONE && inputType <= PARA_EXEC_BLOCK_RANGE;
+}
+
+static bool isValidParaExecMethod(EParaExecMethod inputMethod) {
+  return inputMethod >= PARA_METHOD_RANGE && inputMethod <= PARA_METHOD_METADATA;
+}
+
+static bool isValidParaFetchMode(EParaFetchMode fetchMode) {
+  return fetchMode >= PARA_FETCH_SINGLE && fetchMode <= PARA_FETCH_ORDERED;
+}
+
+static bool isValidOutputShardMode(EOutputShardMode outputMode) {
+  return outputMode >= OUTPUT_SHARD_NONE && outputMode <= OUTPUT_SHARD_ROUND_ROBIN;
+}
+
+static bool isValidLocalMergeScope(ELocalMergeScope scope) {
+  return scope >= LOCAL_MERGE_NONE && scope <= LOCAL_MERGE_DNODE_VNODE_TASKS;
+}
+
+static bool isValidLocalMergeRole(ELocalMergeRole role) {
+  return role >= LOCAL_MERGE_ROLE_NONE && role <= LOCAL_MERGE_ROLE_CONSUMER;
+}
+
+static int32_t validateParaRange(const SParaRange* pRange) {
+  if (NULL == pRange || !isValidParaExecInput(pRange->type)) {
+    return TSDB_CODE_INVALID_MSG;
+  }
+
+  switch (pRange->type) {
+    case PARA_EXEC_NONE:
+      return pRange->tableListVersion == 0 && pRange->range.ordinal.begin == 0 && pRange->range.ordinal.end == 0
+                 ? TSDB_CODE_SUCCESS
+                 : TSDB_CODE_INVALID_MSG;
+    case PARA_EXEC_TABLE:
+    case PARA_EXEC_GROUP:
+      return pRange->tableListVersion > 0 && pRange->range.ordinal.begin >= 0 &&
+                     pRange->range.ordinal.end >= pRange->range.ordinal.begin
+                 ? TSDB_CODE_SUCCESS
+                 : TSDB_CODE_INVALID_MSG;
+    case PARA_EXEC_TIME_RANGE:
+      return 0 == pRange->tableListVersion && pRange->range.timeRange.begin < pRange->range.timeRange.endExclusive
+                 ? TSDB_CODE_SUCCESS
+                 : TSDB_CODE_INVALID_MSG;
+    case PARA_EXEC_EXCHANGE:
+      return 0 == pRange->tableListVersion && pRange->range.ordinal.begin >= 0 &&
+                     pRange->range.ordinal.begin < INT32_MAX &&
+                     pRange->range.ordinal.end == pRange->range.ordinal.begin + 1
+                 ? TSDB_CODE_SUCCESS
+                 : TSDB_CODE_INVALID_MSG;
+    case PARA_EXEC_BLOCK_RANGE:
+      return pRange->tableListVersion > 0 && pRange->range.blockRange.begin <= pRange->range.blockRange.end
+                 ? TSDB_CODE_SUCCESS
+                 : TSDB_CODE_INVALID_MSG;
+    default:
+      return TSDB_CODE_INVALID_MSG;
+  }
+}
+
+static bool isValidOutputDimType(EOutputDimType type) {
+  return OUTPUT_DIM_NONE == type || OUTPUT_DIM_TABLE == type || OUTPUT_DIM_COLUMN == type || OUTPUT_DIM_TAG == type;
+}
+
+static int32_t validateParaExecDesc(const SParaExecDesc* pPara) {
+  if (NULL == pPara || !isValidParaExecInput(pPara->inputType) || !isValidParaExecMethod(pPara->inputMethod) ||
+      !isValidOutputShardMode(pPara->outputMode) || !isValidParaFetchMode(pPara->fetchMode) ||
+      !isValidLocalMergeScope(pPara->localMergeScope) || !isValidLocalMergeRole(pPara->localMergeRole)) {
+    return TSDB_CODE_INVALID_MSG;
+  }
+  if ((pPara->outputDimValid &&
+       (!isValidOutputDimType(pPara->outputDim.type) || pPara->outputDim.numColumns < 0 ||
+        pPara->outputDim.numColumns > PARA_OUTPUT_DIM_MAX_COLUMNS)) ||
+      (pPara->parentParaSuggestValid &&
+       (!isValidOutputDimType(pPara->parentParaSuggest.type) || pPara->parentParaSuggest.numColumns < 0 ||
+        pPara->parentParaSuggest.numColumns > PARA_OUTPUT_DIM_MAX_COLUMNS))) {
+    return TSDB_CODE_INVALID_MSG;
+  }
+
+  if (pPara->enabled) {
+    // A count of 0 means "this node decides how many" (auto parallelism); a negative count is
+    // never valid. Everything else about the contract must still be fully specified.
+    if (pPara->maxParaCount < 0 ||
+        !((pPara->inputType == PARA_EXEC_TABLE &&
+           (pPara->inputMethod == PARA_METHOD_RANGE || pPara->inputMethod == PARA_METHOD_METADATA)) ||
+          (pPara->inputType == PARA_EXEC_GROUP &&
+           (pPara->inputMethod == PARA_METHOD_RANGE || pPara->inputMethod == PARA_METHOD_HASH)) ||
+          (pPara->inputType == PARA_EXEC_TIME_RANGE && pPara->inputMethod == PARA_METHOD_RANGE) ||
+          (pPara->inputType == PARA_EXEC_BLOCK_RANGE && pPara->inputMethod == PARA_METHOD_RANGE) ||
+          (pPara->inputType == PARA_EXEC_EXCHANGE && pPara->inputMethod == PARA_METHOD_HASH)) ||
+        (pPara->replayOutput && pPara->outputMode != OUTPUT_SHARD_KEEP_INPUT)) {
+      return TSDB_CODE_INVALID_MSG;
+    }
+  } else if (!pPara->dynamicShards &&
+             (pPara->inputType != PARA_EXEC_NONE || pPara->maxParaCount != 0 || pPara->force ||
+              pPara->allowAdjust || pPara->forceDownstreamSameNode || pPara->serverSelectDimension ||
+              pPara->serverSelectOutputMode || pPara->outputMode != OUTPUT_SHARD_NONE ||
+              pPara->replayOutput || pPara->fetchMode != PARA_FETCH_SINGLE)) {
+    /*
+     * A dynamic-shard descriptor carries the runtime decision (shard count and input dimension)
+     * without being an execution-parallelism cut of its own. Every other disabled descriptor
+     * must stay empty so a stale contract is never mistaken for a decision.
+     */
+    return TSDB_CODE_INVALID_MSG;
+  }
+
+  if (pPara->localMergeScope == LOCAL_MERGE_NONE) {
+    if (pPara->localMergeRole != LOCAL_MERGE_ROLE_NONE || pPara->localMergeFunctionId != 0 ||
+        pPara->localMergeReducerId != LOCAL_MERGE_REDUCER_NONE) {
+      return TSDB_CODE_INVALID_MSG;
+    }
+  } else if ((pPara->localMergeRole != LOCAL_MERGE_ROLE_PRODUCER &&
+              pPara->localMergeRole != LOCAL_MERGE_ROLE_CONSUMER) ||
+             pPara->localMergeFunctionId <= 0 || pPara->localMergeReducerId <= LOCAL_MERGE_REDUCER_NONE) {
+    return TSDB_CODE_INVALID_MSG;
+  }
+
+  if (NULL != pPara->pGroupKeySlots &&
+      (!pPara->enabled || pPara->outputMode != OUTPUT_SHARD_HASH_GROUP ||
+       pPara->pGroupKeySlots->elemSize != sizeof(int16_t) || taosArrayGetSize(pPara->pGroupKeySlots) <= 0)) {
+    return TSDB_CODE_INVALID_MSG;
+  }
+
+  return validateParaRange(&pPara->localMergeRange);
+}
+
+static int32_t validateExchangeParaContract(const SExchangeParaContract* pContract) {
+  int32_t code = validateParaExecDesc(&pContract->para);
+  if (TSDB_CODE_SUCCESS != code) {
+    return code;
+  }
+  if (!pContract->para.enabled) {
+    return !pContract->outputShardRequired && !pContract->outputShardCanKeepInput &&
+                   !pContract->outputShardCanStaticRoute && !pContract->dynamicAdjustAllowed &&
+                   !pContract->exchangeFetchConcurrent && !pContract->exchangeFetchOrdered
+               ? TSDB_CODE_SUCCESS
+               : TSDB_CODE_INVALID_MSG;
+  }
+
+  return pContract->outputShardRequired == (pContract->para.outputMode != OUTPUT_SHARD_NONE) &&
+                 pContract->outputShardCanKeepInput == (pContract->para.outputMode == OUTPUT_SHARD_KEEP_INPUT) &&
+                 pContract->outputShardCanStaticRoute == (pContract->para.outputMode == OUTPUT_SHARD_STATIC_ROUTE) &&
+                 pContract->dynamicAdjustAllowed == pContract->para.allowAdjust &&
+                 pContract->exchangeFetchConcurrent == (pContract->para.fetchMode == PARA_FETCH_CONCURRENT) &&
+                 pContract->exchangeFetchOrdered == (pContract->para.fetchMode == PARA_FETCH_ORDERED)
+             ? TSDB_CODE_SUCCESS
+             : TSDB_CODE_INVALID_MSG;
+}
+
+static bool paraExecDescEqual(const SParaExecDesc* pLeft, const SParaExecDesc* pRight) {
+  if (pLeft->enabled != pRight->enabled || pLeft->force != pRight->force ||
+      pLeft->serverSelectDimension != pRight->serverSelectDimension ||
+      pLeft->serverSelectOutputMode != pRight->serverSelectOutputMode || pLeft->inputType != pRight->inputType ||
+      pLeft->inputMethod != pRight->inputMethod || pLeft->maxParaCount != pRight->maxParaCount ||
+      pLeft->allowAdjust != pRight->allowAdjust ||
+      pLeft->forceDownstreamSameNode != pRight->forceDownstreamSameNode || pLeft->outputMode != pRight->outputMode ||
+      pLeft->fetchMode != pRight->fetchMode || pLeft->localMergeScope != pRight->localMergeScope ||
+      pLeft->localMergeRole != pRight->localMergeRole || pLeft->localMergeFunctionId != pRight->localMergeFunctionId ||
+      pLeft->localMergeReducerId != pRight->localMergeReducerId ||
+      pLeft->localMergeRange.type != pRight->localMergeRange.type ||
+      pLeft->localMergeRange.tableListVersion != pRight->localMergeRange.tableListVersion ||
+      pLeft->outputDimValid != pRight->outputDimValid || pLeft->outputDim.type != pRight->outputDim.type ||
+      pLeft->outputDim.numColumns != pRight->outputDim.numColumns ||
+      pLeft->parentParaSuggestValid != pRight->parentParaSuggestValid ||
+      pLeft->parentParaSuggest.type != pRight->parentParaSuggest.type ||
+      pLeft->parentParaSuggest.numColumns != pRight->parentParaSuggest.numColumns ||
+      pLeft->isRoot != pRight->isRoot || pLeft->replayOutput != pRight->replayOutput) {
+    return false;
+  }
+  if (pLeft->outputDimValid &&
+      (pLeft->outputDim.numColumns != pRight->outputDim.numColumns ||
+       0 != memcmp(pLeft->outputDim.columns, pRight->outputDim.columns,
+                   sizeof(int16_t) * pLeft->outputDim.numColumns))) {
+    return false;
+  }
+  if (pLeft->parentParaSuggestValid &&
+      (pLeft->parentParaSuggest.numColumns != pRight->parentParaSuggest.numColumns ||
+       0 != memcmp(pLeft->parentParaSuggest.columns, pRight->parentParaSuggest.columns,
+                   sizeof(int16_t) * pLeft->parentParaSuggest.numColumns))) {
+    return false;
+  }
+
+  if ((NULL == pLeft->pGroupKeySlots) != (NULL == pRight->pGroupKeySlots)) {
+    return false;
+  }
+  if (NULL != pLeft->pGroupKeySlots &&
+      (pLeft->pGroupKeySlots->elemSize != pRight->pGroupKeySlots->elemSize ||
+       taosArrayGetSize(pLeft->pGroupKeySlots) != taosArrayGetSize(pRight->pGroupKeySlots) ||
+       0 != memcmp(pLeft->pGroupKeySlots->pData, pRight->pGroupKeySlots->pData,
+                   pLeft->pGroupKeySlots->elemSize * taosArrayGetSize(pLeft->pGroupKeySlots)))) {
+    return false;
+  }
+  if (PARA_EXEC_TIME_RANGE == pLeft->localMergeRange.type) {
+    return pLeft->localMergeRange.range.timeRange.begin == pRight->localMergeRange.range.timeRange.begin &&
+           pLeft->localMergeRange.range.timeRange.endExclusive == pRight->localMergeRange.range.timeRange.endExclusive;
+  }
+  return pLeft->localMergeRange.range.ordinal.begin == pRight->localMergeRange.range.ordinal.begin &&
+         pLeft->localMergeRange.range.ordinal.end == pRight->localMergeRange.range.ordinal.end;
+}
+
+static int32_t collectEnabledSubplanParaNode(const SPhysiNode* pNode, const SParaExecDesc** ppPara) {
+  if (NULL == pNode || NULL == ppPara) {
+    return TSDB_CODE_INVALID_MSG;
+  }
+
+  if (pNode->paraPlan.para.enabled) {
+    if (NULL != *ppPara) {
+      return TSDB_CODE_INVALID_MSG;
+    }
+    *ppPara = &pNode->paraPlan.para;
+  }
+
+  SNode* pChild = NULL;
+  FOREACH(pChild, pNode->pChildren) {
+    int32_t code = collectEnabledSubplanParaNode((const SPhysiNode*)pChild, ppPara);
+    if (TSDB_CODE_SUCCESS != code) {
+      return code;
+    }
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t validateSubplanParaContract(const SSubplan* pSubplan) {
+  if (NULL == pSubplan) {
+    return TSDB_CODE_INVALID_MSG;
+  }
+  if (NULL == pSubplan->pNode) {
+    return pSubplan->para.enabled ? TSDB_CODE_INVALID_MSG : TSDB_CODE_SUCCESS;
+  }
+
+  const SParaExecDesc* pOperatorPara = NULL;
+  int32_t code = collectEnabledSubplanParaNode(pSubplan->pNode, &pOperatorPara);
+  if (TSDB_CODE_SUCCESS != code) {
+    return code;
+  }
+
+  if (pSubplan->para.enabled != (NULL != pOperatorPara)) {
+    return TSDB_CODE_INVALID_MSG;
+  }
+  if (NULL != pOperatorPara) {
+    SParaExecDesc subplanPara = pSubplan->para;
+    subplanPara.pGroupKeySlots = pOperatorPara->pGroupKeySlots;
+    if (!paraExecDescEqual(&subplanPara, pOperatorPara)) {
+      return TSDB_CODE_INVALID_MSG;
+    }
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+static bool isPhysicalPlanNodeType(ENodeType type) {
+  switch (type) {
+    case QUERY_NODE_PHYSICAL_PLAN_TAG_SCAN:
+    case QUERY_NODE_PHYSICAL_PLAN_TABLE_SCAN:
+    case QUERY_NODE_PHYSICAL_PLAN_TABLE_SEQ_SCAN:
+    case QUERY_NODE_PHYSICAL_PLAN_TABLE_MERGE_SCAN:
+    case QUERY_NODE_PHYSICAL_PLAN_STREAM_SCAN:
+    case QUERY_NODE_PHYSICAL_PLAN_SYSTABLE_SCAN:
+    case QUERY_NODE_PHYSICAL_PLAN_BLOCK_DIST_SCAN:
+    case QUERY_NODE_PHYSICAL_PLAN_LAST_ROW_SCAN:
+    case QUERY_NODE_PHYSICAL_PLAN_TABLE_COUNT_SCAN:
+    case QUERY_NODE_PHYSICAL_PLAN_PROJECT:
+    case QUERY_NODE_PHYSICAL_PLAN_MERGE_JOIN:
+    case QUERY_NODE_PHYSICAL_PLAN_HASH_JOIN:
+    case QUERY_NODE_PHYSICAL_PLAN_HASH_AGG:
+    case QUERY_NODE_PHYSICAL_PLAN_EXCHANGE:
+    case QUERY_NODE_PHYSICAL_PLAN_MERGE:
+    case QUERY_NODE_PHYSICAL_PLAN_SORT:
+    case QUERY_NODE_PHYSICAL_PLAN_GROUP_SORT:
+    case QUERY_NODE_PHYSICAL_PLAN_HASH_INTERVAL:
+    case QUERY_NODE_PHYSICAL_PLAN_MERGE_INTERVAL:
+    case QUERY_NODE_PHYSICAL_PLAN_MERGE_ALIGNED_INTERVAL:
+    case QUERY_NODE_PHYSICAL_PLAN_FILL:
+    case QUERY_NODE_PHYSICAL_PLAN_WINDOW_FUNC:
+    case QUERY_NODE_PHYSICAL_PLAN_MERGE_SESSION:
+    case QUERY_NODE_PHYSICAL_PLAN_MERGE_STATE:
+    case QUERY_NODE_PHYSICAL_PLAN_MERGE_EVENT:
+    case QUERY_NODE_PHYSICAL_PLAN_MERGE_COUNT:
+    case QUERY_NODE_PHYSICAL_PLAN_ROWSET_SOURCE:
+    case QUERY_NODE_PHYSICAL_PLAN_MERGE_ANOMALY:
+    case QUERY_NODE_PHYSICAL_PLAN_PARTITION:
+    case QUERY_NODE_PHYSICAL_PLAN_DISTINCT_FILTER:
+    case QUERY_NODE_PHYSICAL_PLAN_INDEF_ROWS_FUNC:
+    case QUERY_NODE_PHYSICAL_PLAN_INTERP_FUNC:
+    case QUERY_NODE_PHYSICAL_PLAN_FORECAST_FUNC:
+    case QUERY_NODE_PHYSICAL_PLAN_ANALYSIS_FUNC:
+    case QUERY_NODE_PHYSICAL_PLAN_GROUP_CACHE:
+    case QUERY_NODE_PHYSICAL_PLAN_DYN_QUERY_CTRL:
+    case QUERY_NODE_PHYSICAL_PLAN_VIRTUAL_TABLE_SCAN:
+    case QUERY_NODE_PHYSICAL_PLAN_TAG_REF_SOURCE:
+    case QUERY_NODE_PHYSICAL_PLAN_HASH_EXTERNAL:
+    case QUERY_NODE_PHYSICAL_PLAN_MERGE_ALIGNED_EXTERNAL:
+    case QUERY_NODE_PHYSICAL_PLAN_FEDERATED_SCAN:
+      return true;
+    default:
+      return false;
+  }
+}
+
+static int32_t validateDecodedParaPlanNode(const SNode* pNode) {
+  if (NULL == pNode) {
+    return TSDB_CODE_INVALID_MSG;
+  }
+
+  ENodeType type = nodeType(pNode);
+  if (type == QUERY_NODE_NODE_LIST) {
+    SNode* pItem = NULL;
+    FOREACH(pItem, ((const SNodeListNode*)pNode)->pNodeList) {
+      int32_t code = validateDecodedParaPlanNode(pItem);
+      if (TSDB_CODE_SUCCESS != code) {
+        return code;
+      }
+    }
+    return TSDB_CODE_SUCCESS;
+  }
+  if (type == QUERY_NODE_PHYSICAL_SUBPLAN) {
+    const SSubplan* pSubplan = (const SSubplan*)pNode;
+    int32_t code = validateParaExecDesc(&pSubplan->para);
+    if (TSDB_CODE_SUCCESS != code) {
+      return code;
+    }
+    code = validateSubplanParaContract(pSubplan);
+    if (TSDB_CODE_SUCCESS != code) {
+      return code;
+    }
+    return NULL == pSubplan->pNode ? TSDB_CODE_SUCCESS : validateDecodedParaPlanNode((const SNode*)pSubplan->pNode);
+  }
+  if (type == QUERY_NODE_PHYSICAL_PLAN) {
+    const SQueryPlan* pPlan = (const SQueryPlan*)pNode;
+    SNode* pLevel = NULL;
+    FOREACH(pLevel, pPlan->pSubplans) {
+      int32_t code = validateDecodedParaPlanNode(pLevel);
+      if (TSDB_CODE_SUCCESS != code) {
+        return code;
+      }
+    }
+    SNode* pChildPlan = NULL;
+    FOREACH(pChildPlan, pPlan->pChildren) {
+      int32_t code = validateDecodedParaPlanNode(pChildPlan);
+      if (TSDB_CODE_SUCCESS != code) {
+        return code;
+      }
+    }
+    return TSDB_CODE_SUCCESS;
+  }
+  if (!isPhysicalPlanNodeType(type)) {
+    return TSDB_CODE_SUCCESS;
+  }
+
+  const SPhysiNode* pPhysi = (const SPhysiNode*)pNode;
+  if (pPhysi->paraPlan.operatorIdentity.assigned && pPhysi->paraPlan.operatorIdentity.ordinal < 0) {
+    return TSDB_CODE_INVALID_MSG;
+  }
+  int32_t code = validateParaExecDesc(&pPhysi->paraPlan.para);
+  if (TSDB_CODE_SUCCESS != code) {
+    return code;
+  }
+  if (type == QUERY_NODE_PHYSICAL_PLAN_EXCHANGE) {
+    code = validateExchangeParaContract(&((const SExchangePhysiNode*)pNode)->paraContract);
+    if (TSDB_CODE_SUCCESS != code) {
+      return code;
+    }
+  }
+
+  SNode* pChild = NULL;
+  FOREACH(pChild, pPhysi->pChildren) {
+    code = validateDecodedParaPlanNode(pChild);
+    if (TSDB_CODE_SUCCESS != code) {
+      return code;
+    }
+  }
+  return TSDB_CODE_SUCCESS;
 }
 
 static int32_t nodeListToMsg(const void* pObj, STlvEncoder* pEncoder) {
@@ -9892,6 +11951,9 @@ int32_t nodesMsgToNodeWithValidator(const char* pMsg, int32_t len, SNode** pNode
   nodeMsgValidation = previousValidation;
   if (code == TSDB_CODE_SUCCESS) {
     code = validation.code;
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = validateDecodedParaPlanNode(*pNode);
   }
   if (TSDB_CODE_SUCCESS != code) {
     nodesDestroyNode(*pNode);

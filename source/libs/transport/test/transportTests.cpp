@@ -218,6 +218,31 @@ TEST(TransCompressTest, RejectsInvalidOriginalLength) {
   taosMemoryFree(msg);
 }
 
+TEST(TransFrameLengthTest, IncludesHeaderAndMatchesReceiverLimit) {
+  EXPECT_TRUE(transFrameLenValid((int32_t)sizeof(STransMsgHead)));
+  EXPECT_TRUE(transFrameLenValid((int32_t)TRANS_MSG_LIMIT - 1));
+  EXPECT_FALSE(transFrameLenValid((int32_t)TRANS_MSG_LIMIT));
+  EXPECT_FALSE(transFrameLenValid(0));
+
+  STransMsgHead head = {};
+  head.version = TRANS_VER;
+  head.msgLen = htonl((uint32_t)TRANS_MSG_LIMIT - 1);
+  SConnBuffer buf = {};
+  buf.buf = (char *)&head;
+  buf.len = sizeof(head);
+  buf.cap = sizeof(head);
+  buf.left = -1;
+  EXPECT_FALSE(transReadComplete(&buf));
+  EXPECT_FALSE(buf.invalid);
+  EXPECT_EQ((int32_t)TRANS_MSG_LIMIT - 1, buf.total);
+
+  head.msgLen = htonl((uint32_t)TRANS_MSG_LIMIT);
+  buf.left = -1;
+  buf.invalid = 0;
+  EXPECT_TRUE(transReadComplete(&buf));
+  EXPECT_TRUE(buf.invalid);
+}
+
 namespace {
 // Content length shared by the compression tests.
 constexpr int32_t kTestContLen = 4096;
@@ -499,6 +524,57 @@ int32_t cloneVal(void *src, void **dst) {
 
 #ifndef TD_ASTRA_RPC
 extern "C" int32_t runNativeHeartbeatScenario(int32_t, int32_t *, int32_t *, int32_t *, int64_t *);
+extern "C" int32_t sendOnStoppedNativeQueue(void *, SEpSet *, SRpcMsg *, SRpcMsg *, int32_t *);
+extern "C" int32_t testCliCrcPoolSubmitAfterThreadCreateFailure(int32_t failCount);
+extern "C" int32_t testCliInlineCrcFailureReleasesResponse(int32_t *callbacks, int32_t *lastCode, int32_t *contNull,
+                                                           int32_t *freeCalls, int32_t *freedExpected);
+
+TEST(TransChecksumPoolTest, ThreadCreateFailureFallsBackToInlineVerification) {
+  EXPECT_EQ(0, testCliCrcPoolSubmitAfterThreadCreateFailure(1));
+}
+
+TEST(TransChecksumPoolTest, InlineCrcFailureReleasesResponseBuffer) {
+  int32_t callbacks = 0, lastCode = 0, contNull = 0, freeCalls = 0, freedExpected = 0;
+  ASSERT_EQ(0, testCliInlineCrcFailureReleasesResponse(&callbacks, &lastCode, &contNull, &freeCalls, &freedExpected));
+  EXPECT_EQ(1, callbacks);
+  EXPECT_EQ(TSDB_CODE_INVALID_MSG, lastCode);
+  EXPECT_EQ(1, contNull);
+  EXPECT_EQ(1, freeCalls);
+  EXPECT_EQ(1, freedExpected);
+}
+
+TEST(NativeSyncRequestTest, StoppedQueueReturnsModuleQuitAndConsumesRequestBody) {
+  SRpcInit init{};
+  init.label = (char *)"stoppedQueue";
+  init.user = (char *)"user";
+  init.connType = TAOS_CONN_CLIENT;
+  init.numOfThreads = 1;
+  init.shareConnLimit = 1;
+  void *client = rpcOpen(&init);
+  ASSERT_NE(client, nullptr);
+
+  SEpSet eps{};
+  eps.numOfEps = 1;
+  eps.eps[0].port = 6030;
+  tstrncpy(eps.eps[0].fqdn, "127.0.0.1", sizeof(eps.eps[0].fqdn));
+  SRpcMsg req{}, rsp{};
+  req.msgType = TDMT_STREAM_SYNC_CHECKPOINT;
+  req.contLen = 1;
+  req.pCont = rpcMallocCont(req.contLen);
+  if (req.pCont == nullptr) {
+    rpcClose(client);
+    FAIL() << "failed to allocate the checkpoint request";
+  }
+  int32_t sendCode = 0;
+  int32_t setupCode = sendOnStoppedNativeQueue(client, &eps, &req, &rsp, &sendCode);
+  if (setupCode != TSDB_CODE_SUCCESS) rpcFreeCont(req.pCont);
+  rpcClose(client);
+  ASSERT_EQ(setupCode, TSDB_CODE_SUCCESS);
+  EXPECT_EQ(sendCode, TSDB_CODE_RPC_MODULE_QUIT);
+  EXPECT_EQ(rsp.code, sendCode);
+  EXPECT_EQ(req.pCont, nullptr);
+  EXPECT_EQ(rsp.pCont, nullptr);
+}
 
 class NativeHeartbeatTest : public testing::Test {
  protected:
@@ -556,6 +632,35 @@ TEST_F(NativeHeartbeatTest, OtherResponseKeepsContextFallback) {
 #endif
 
 #ifdef TD_ASTRA_RPC
+extern "C" int32_t runAstraCheckpointWait(bool, int32_t*, int32_t*, int32_t*);
+
+TEST(AstraCheckpointTest, TimeoutReleasesWaiterAndDropsLateResponse) {
+  int32_t code = 0, pending = -1, lateBodyFrees = 0;
+  ASSERT_EQ(0, runAstraCheckpointWait(false, &code, &pending, &lateBodyFrees));
+  EXPECT_EQ(TSDB_CODE_TIMEOUT_ERROR, code);
+  EXPECT_EQ(0, pending);
+  EXPECT_EQ(1, lateBodyFrees);
+}
+
+TEST(AstraCheckpointTest, QueueRefusalReturnsSendError) {
+  int32_t code = 0, pending = -1, lateBodyFrees = 0;
+  ASSERT_EQ(0, runAstraCheckpointWait(true, &code, &pending, &lateBodyFrees));
+  EXPECT_EQ(TSDB_CODE_UTIL_QUEUE_OUT_OF_MEMORY, code);
+  EXPECT_EQ(0, pending);
+}
+
+extern "C" int32_t runAstraInterleavedCheckpointReplies(int32_t*, int32_t*, int32_t*, int32_t*);
+
+TEST(AstraCheckpointTest, SameSequenceOnTwoClientsAndDuplicateReply) {
+  int32_t delivered[2] = {0}, secondWait = 0, discarded = 0, asyncCallbacks = 0;
+  ASSERT_EQ(0, runAstraInterleavedCheckpointReplies(delivered, &secondWait, &discarded, &asyncCallbacks));
+  EXPECT_EQ(1, delivered[0]);
+  EXPECT_EQ(3, delivered[1]);
+  EXPECT_EQ(1, asyncCallbacks);
+  EXPECT_EQ(TSDB_CODE_TIMEOUT_ERROR, secondWait);
+  EXPECT_EQ(1, discarded);
+}
+
 extern "C" int32_t runAstraHeartbeatScenario(int32_t, int32_t *, int32_t *, int32_t *, int32_t *);
 
 class AstraHeartbeatTest : public testing::Test {
@@ -1015,5 +1120,205 @@ TEST_F(AsyncSlotEnv, invalidSlotIsRejected) {
   EXPECT_TRUE(gAsyncProbe.order.empty());
 }
 
+#ifdef BUILD_TEST_SEAM
+// Defect 7227765637: a partial async-pool init used to destroy the pool, set *pPool NULL
+// and still return 0, so callers continued with a NULL pool and dereferenced it. Failure
+// must return the error code, leave *pPool NULL, and close/drain handles registered in
+// earlier slots so the loop can be closed cleanly.
+void expectCreateFailureAtSlot(int32_t slot, ETransAsyncPoolFault fault, int32_t expectedCode) {
+  uv_loop_t loop;
+  ASSERT_EQ(0, uv_loop_init(&loop));
+
+  SAsyncPool  sentinel;
+  SAsyncPool* pool = &sentinel;
+
+  transAsyncPoolSetFaultForTest(slot, fault);
+  int32_t code = transAsyncPoolCreate(&loop, 8, NULL, asyncSlotTestCb, &pool);
+  transAsyncPoolSetFaultForTest(-1, TRANS_ASYNC_POOL_FAULT_NONE);
+
+  EXPECT_EQ(expectedCode, code);
+  EXPECT_EQ(nullptr, pool);
+  EXPECT_EQ(0, uv_loop_close(&loop));
+}
+
+TEST(AsyncPoolCreateFailure, ItemAllocFailureAtEverySlotReportsErrorAndNullPool) {
+  for (int32_t slot = 0; slot < 8; slot++) {
+    expectCreateFailureAtSlot(slot, TRANS_ASYNC_POOL_FAULT_ITEM_ALLOC, TSDB_CODE_OUT_OF_MEMORY);
+  }
+}
+
+TEST(AsyncPoolCreateFailure, MutexInitFailureAtEverySlotReportsErrorAndNullPool) {
+  for (int32_t slot = 0; slot < 8; slot++) {
+    expectCreateFailureAtSlot(slot, TRANS_ASYNC_POOL_FAULT_MUTEX_INIT, TSDB_CODE_THIRDPARTY_ERROR);
+  }
+}
+
+TEST(AsyncPoolCreateFailure, UvAsyncInitFailureAtEverySlotReportsErrorAndNullPool) {
+  for (int32_t slot = 0; slot < 8; slot++) {
+    expectCreateFailureAtSlot(slot, TRANS_ASYNC_POOL_FAULT_UV_ASYNC_INIT, TSDB_CODE_THIRDPARTY_ERROR);
+  }
+}
+
+TEST(AsyncPoolCreateFailure, LoopStaysUsableAfterPartialInitFailure) {
+  uv_loop_t loop;
+  ASSERT_EQ(0, uv_loop_init(&loop));
+
+  SAsyncPool* pool = nullptr;
+  transAsyncPoolSetFaultForTest(3, TRANS_ASYNC_POOL_FAULT_UV_ASYNC_INIT);
+  ASSERT_NE(0, transAsyncPoolCreate(&loop, 8, NULL, asyncSlotTestCb, &pool));
+  EXPECT_EQ(nullptr, pool);
+
+  // The one-shot fault is consumed; the same loop must still accept a full pool.
+  ASSERT_EQ(0, transAsyncPoolCreate(&loop, 8, NULL, asyncSlotTestCb, &pool));
+  ASSERT_NE(nullptr, pool);
+  gAsyncProbe.pool = pool;
+  gAsyncProbe.order.clear();
+  transAsyncPoolDestroy(pool);
+  gAsyncProbe.pool = nullptr;
+  EXPECT_EQ(0, uv_loop_close(&loop));
+}
+
+TEST(AsyncPoolCreateFailure, InvalidArgsAreRejected) {
+  uv_loop_t loop;
+  ASSERT_EQ(0, uv_loop_init(&loop));
+
+  SAsyncPool  sentinel;
+  SAsyncPool* pool = &sentinel;
+  EXPECT_NE(0, transAsyncPoolCreate(NULL, 8, NULL, asyncSlotTestCb, &pool));
+  EXPECT_EQ(nullptr, pool);
+
+  pool = &sentinel;
+  EXPECT_NE(0, transAsyncPoolCreate(&loop, 0, NULL, asyncSlotTestCb, &pool));
+  EXPECT_EQ(nullptr, pool);
+
+  pool = &sentinel;
+  EXPECT_NE(0, transAsyncPoolCreate(&loop, -1, NULL, asyncSlotTestCb, &pool));
+  EXPECT_EQ(nullptr, pool);
+
+  EXPECT_NE(0, transAsyncPoolCreate(&loop, 8, NULL, asyncSlotTestCb, NULL));
+  EXPECT_EQ(0, uv_loop_close(&loop));
+}
+
+TEST(AsyncPoolDestroy, ClosesLiveHandlesWithoutPriorWalk) {
+  uv_loop_t loop;
+  ASSERT_EQ(0, uv_loop_init(&loop));
+
+  SAsyncPool* pool = nullptr;
+  ASSERT_EQ(0, transAsyncPoolCreate(&loop, 8, NULL, asyncSlotTestCb, &pool));
+  ASSERT_NE(nullptr, pool);
+  gAsyncProbe.pool = pool;
+  gAsyncProbe.order.clear();
+
+  // No uv_walk/uv_close first: destroy must close the handles and drain the loop itself.
+  transAsyncPoolDestroy(pool);
+  gAsyncProbe.pool = nullptr;
+  EXPECT_EQ(0, uv_loop_close(&loop));
+
+  transAsyncPoolDestroy(nullptr);  // idempotent on NULL
+}
+
+TEST(AsyncPoolDestroy, NullPoolOperationsAreRejected) {
+  AsyncSlotMsg* m = newAsyncSlotMsg(1);
+  ASSERT_NE(nullptr, m);
+
+  EXPECT_NE(0, transAsyncSend(nullptr, &m->q));
+  int32_t idx = -1;
+  EXPECT_NE(0, transAsyncSendWithIdx(nullptr, &m->q, &idx));
+  EXPECT_NE(0, transAsyncSendToIdx(nullptr, 0, &m->q));
+  EXPECT_TRUE(transAsyncPoolIsEmpty(nullptr));
+
+  taosMemoryFree(m);
+}
+#endif
+
 }  // namespace
+
+// Defect 7184497985: ASYNC_CHECK_HANDLE used to leave through _return1, which
+// releases a reference, even when its own validation acquire returned NULL and
+// therefore took none. Releasing a reference that was never acquired drops the
+// count below the number of real holders and frees the SExHandle while another
+// thread still holds it, which is the heap-use-after-free on exh->handle in
+// transReleaseSrvHandle.
+static int32_t g_transSvrRefFreed = 0;
+static void    transSvrTestRefFp(void *p) { g_transSvrRefFreed++; }
+
+TEST(TransSvrHandleRef, ReleaseSrvHandleDoesNotDropForeignReference) {
+  g_transSvrRefFreed = 0;
+  int32_t refMgt = taosOpenRef(16, transSvrTestRefFp);
+  ASSERT_GE(refMgt, 0);
+
+  SExHandle *exh = (SExHandle *)taosMemoryCalloc(1, sizeof(SExHandle));
+  ASSERT_NE(exh, nullptr);
+
+  // createConn(): the ref entry itself plus the reference the connection holds.
+  exh->refId = transAddExHandle(refMgt, exh);
+  ASSERT_GE(exh->refId, 0);
+  ASSERT_EQ(exh, transAcquireExHandle(refMgt, exh->refId));
+
+  // A second holder, i.e. the thread that is inside transReleaseSrvHandle.
+  ASSERT_EQ(exh, transAcquireExHandle(refMgt, exh->refId));
+
+  // uvDestroyConn(): drop the reference the connection holds, then mark the ref
+  // removed. The count stays above zero because of the holder above, so the node
+  // survives with removed set and every later acquire fails without taking a ref.
+  transReleaseExHandle(refMgt, exh->refId);
+  transRemoveExHandle(refMgt, exh->refId);
+  EXPECT_EQ(0, g_transSvrRefFreed);
+
+  // Another thread releases the very same handle while that holder is still alive.
+  SRpcHandleInfo info = {0};
+  info.handle = exh;
+  info.refId = exh->refId;
+  info.refIdMgt = refMgt;
+  EXPECT_EQ(TSDB_CODE_INVALID_MSG, transReleaseSrvHandle(&info, 0));
+  EXPECT_EQ(0, g_transSvrRefFreed);
+
+  // Only the last real holder may let the object go.
+  transReleaseExHandle(refMgt, exh->refId);
+  EXPECT_EQ(1, g_transSvrRefFreed);
+
+  taosMemoryFree(exh);
+  taosCloseRef(refMgt);
+}
+
+// Defect 7184497985, second site: the worker loop drained a queued message whose
+// handle transAcquireExHandle() could no longer acquire (ref already removed while
+// another holder keeps the object alive) and still called transReleaseExHandle(),
+// giving back a reference the loop had never taken.
+extern "C" void tdSeamTest_drainAsyncMsg(int32_t refMgt, SExHandle *exh, int64_t refId);
+
+TEST(TransSvrHandleRef, AsyncQueueLoopDoesNotDropForeignReference) {
+  g_transSvrRefFreed = 0;
+  int32_t refMgt = taosOpenRef(16, transSvrTestRefFp);
+  ASSERT_GE(refMgt, 0);
+
+  SExHandle *exh = (SExHandle *)taosMemoryCalloc(1, sizeof(SExHandle));
+  ASSERT_NE(exh, nullptr);
+
+  // createConn(): the ref entry itself plus the reference the connection holds.
+  exh->refId = transAddExHandle(refMgt, exh);
+  ASSERT_GE(exh->refId, 0);
+  ASSERT_EQ(exh, transAcquireExHandle(refMgt, exh->refId));
+
+  // A second holder, i.e. a thread that is still using the handle.
+  ASSERT_EQ(exh, transAcquireExHandle(refMgt, exh->refId));
+
+  // uvDestroyConn(): drop the reference the connection holds, then mark the ref
+  // removed. The node survives with removed set, so the acquire inside the loop
+  // fails and takes no reference at all.
+  transReleaseExHandle(refMgt, exh->refId);
+  transRemoveExHandle(refMgt, exh->refId);
+  EXPECT_EQ(0, g_transSvrRefFreed);
+
+  // The worker loop drains a response that was queued for that connection.
+  tdSeamTest_drainAsyncMsg(refMgt, exh, exh->refId);
+  EXPECT_EQ(0, g_transSvrRefFreed);
+
+  // Only the last real holder may let the object go.
+  transReleaseExHandle(refMgt, exh->refId);
+  EXPECT_EQ(1, g_transSvrRefFreed);
+
+  taosMemoryFree(exh);
+  taosCloseRef(refMgt);
+}
 #endif

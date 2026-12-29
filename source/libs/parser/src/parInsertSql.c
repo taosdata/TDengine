@@ -15,6 +15,8 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include <ctype.h>
+
 #include "crypt.h"
 #include "decimal.h"
 #include "geosWrapper.h"
@@ -59,6 +61,7 @@ typedef struct SInsertParseContext {
   bool           forceUpdate;
   bool           needTableTagVal;
   bool           needRequest;  // whether or not request server
+  bool           fromFile;
   // bool           isStmtBind;   // whether is stmt bind
   uint8_t stmtTbNameFlag;
   SSHashObj* pParsedValues;  // <cid, SColVal> for stmt bind col
@@ -392,12 +395,95 @@ static int32_t parseTimestampOrInterval(const char** end, SToken* pToken, int16_
   return TSDB_CODE_SUCCESS;
 }
 
+// Parses the `ts + interval`, `interval + ts`, `ts - interval` continuation of a timestamp literal.
+// The quoted operand may be a timestamp with an arbitrary number of fractional digits, so this
+// needs a TSDB_MAX_BYTES_PER_ROW-sized scratch buffer to keep every currently accepted literal
+// working. With -fstack-clash-protection a frame that large makes the compiler emit a
+// page-probing loop at function entry, so keeping the buffer in this separate, non-inlined
+// function keeps that cost off parseTime, which runs once per inserted row.
+#if defined(_MSC_VER)
+__declspec(noinline)
+#elif defined(__GNUC__)
+__attribute__((noinline))
+#endif
+static int32_t parseTimeOffset(const char** ppTokenEnd, const SToken* pToken, int32_t opLen,
+                               const SToken* pTimeOpToken, int16_t timePrec, int64_t ts, int64_t interval,
+                               bool firstIsTS, int64_t* pTime, SMsgBuf* pMsgBuf, timezone_t tz) {
+  int32_t     index = 0;
+  int64_t     tempInterval = 0, tempTs = 0;
+  bool        secondIsTs = false;
+  const char* pTokenEnd = *ppTokenEnd;
+
+  pTokenEnd += opLen;
+  index = 0;
+  SToken valueToken = tStrGetToken(pTokenEnd, &index, false, NULL);
+  pTokenEnd += index;
+  char tmpTokenBuf[TSDB_MAX_BYTES_PER_ROW];
+  if (TK_NK_STRING == valueToken.type) {
+    if (valueToken.n >= TSDB_MAX_BYTES_PER_ROW) {
+      return buildSyntaxErrMsg(pMsgBuf, "invalid timestamp format", valueToken.z);
+    }
+    int32_t len = trimString(valueToken.z, valueToken.n, tmpTokenBuf, TSDB_MAX_BYTES_PER_ROW);
+    valueToken.z = tmpTokenBuf;
+    valueToken.n = len;
+  }
+
+  if (TSDB_CODE_SUCCESS !=
+      parseTimestampOrInterval(&pTokenEnd, &valueToken, timePrec, &tempTs, &tempInterval, pMsgBuf, &secondIsTs, tz)) {
+    return buildSyntaxErrMsg(pMsgBuf, "invalid timestamp format", pToken->z);
+  }
+
+  if (valueToken.n < 2) {
+    return buildSyntaxErrMsg(pMsgBuf, "value expected in timestamp", pTimeOpToken->z);
+  }
+
+  if (secondIsTs) {
+    // not support operator between tow timestamp, such as today() + now()
+    if (firstIsTS) {
+      return buildSyntaxErrMsg(pMsgBuf, "invalid timestamp format", pToken->z);
+    }
+    ts = tempTs;
+  } else {
+    // not support operator between tow interval, such as 2h + 3s
+    if (!firstIsTS) {
+      return buildSyntaxErrMsg(pMsgBuf, "invalid timestamp format", pToken->z);
+    }
+    interval = tempInterval;
+  }
+  if (pTimeOpToken->type == TK_NK_MINUS) {
+    // not support interval - ts,such as 2h - today()
+    if (secondIsTs) {
+      return buildSyntaxErrMsg(pMsgBuf, "invalid timestamp format", pToken->z);
+    }
+    *pTime = ts - interval;
+  } else {
+    *pTime = ts + interval;
+  }
+
+  for (int k = valueToken.n; valueToken.z[k] != '\0'; k++) {
+    if (valueToken.z[k] == ' ' || valueToken.z[k] == '\t') continue;
+    if (valueToken.z[k] == '(' && valueToken.z[k + 1] == ')') {  // for insert NOW()/TODAY()
+      *ppTokenEnd = pTokenEnd = &valueToken.z[k + 2];
+      k++;
+      continue;
+    }
+    if (valueToken.z[k] == ',' || valueToken.z[k] == ')') {
+      *ppTokenEnd = pTokenEnd;
+      return TSDB_CODE_SUCCESS;
+    }
+    return buildSyntaxErrMsg(pMsgBuf, "invalid timestamp format", pToken->z);
+  }
+
+  *ppTokenEnd = pTokenEnd;
+  return TSDB_CODE_SUCCESS;
+}
+
 static int parseTime(const char** end, SToken* pToken, int16_t timePrec, int64_t* time, SMsgBuf* pMsgBuf,
                      timezone_t tz) {
   int32_t     index = 0, i = 0;
-  int64_t     interval = 0, tempInterval = 0;
-  int64_t     ts = 0, tempTs = 0;
-  bool        firstIsTS = false, secondIsTs = false;
+  int64_t     interval = 0;
+  int64_t     ts = 0;
+  bool        firstIsTS = false;
   const char* pTokenEnd = *end;
 
   if (TSDB_CODE_SUCCESS !=
@@ -411,21 +497,48 @@ static int parseTime(const char** end, SToken* pToken, int16_t timePrec, int64_t
 
   for (int k = pToken->n; pToken->z[k] != '\0'; k++) {
     if (pToken->z[k] == ' ' || pToken->z[k] == '\t') continue;
-    if (pToken->z[k] == '(') {  // for insert NOW()/TODAY()
-      if (pToken->z[k + 1] == ')') {
-        *end = pTokenEnd = &pToken->z[k + 2];
-        ++k;
+    if (pToken->z[k] == '(') {  // for insert NOW([fsp])/TODAY()
+      int32_t p = k + 1;
+      while (pToken->z[p] == ' ' || pToken->z[p] == '\t' || pToken->z[p] == '\n' ||
+             pToken->z[p] == '\r' || pToken->z[p] == '\f') {
+        ++p;
+      }
+      if (pToken->z[p] == ')') {
+        *end = pTokenEnd = &pToken->z[p + 1];
+        k = p;
         continue;
-      } else {
-        char nc = pToken->z[k + 1];
-        while (nc == ' ' || nc == '\t' || nc == '\n' || nc == '\r' || nc == '\f') {
-          nc = pToken->z[(++k) + 1];
+      }
+      if (pToken->type == TK_NOW) {
+        int64_t fsp = 0;
+        int32_t digits = 0;
+        while (pToken->z[p] >= '0' && pToken->z[p] <= '9' && fsp <= 6) {
+          fsp = fsp * 10 + (pToken->z[p] - '0');
+          ++p;
+          ++digits;
         }
-        if (nc == ')') {
-          *end = pTokenEnd = &pToken->z[k + 2];
-          ++k;
-          continue;
+        while (pToken->z[p] == ' ' || pToken->z[p] == '\t') {
+          ++p;
         }
+        if (digits == 0 || fsp < 0 || fsp > 6 || pToken->z[p] != ')') {
+          return generateSyntaxErrMsgExt(pMsgBuf, TSDB_CODE_FUNC_FUNTION_PARA_TYPE,
+                                         "Invalid parameter data type : %s", "now");
+        }
+        int32_t precDigits = 9;
+        if (timePrec == TSDB_TIME_PRECISION_MILLI) {
+          precDigits = 3;
+        } else if (timePrec == TSDB_TIME_PRECISION_MICRO) {
+          precDigits = 6;
+        }
+        int64_t quantum = 1;
+        for (int32_t d = (int32_t)fsp; d < precDigits; ++d) quantum *= 10;
+        if (quantum > 1) ts -= ts % quantum;
+        // A tag value like "now(3)" ends right after ')', so the loop below exits at
+        // '\0' without hitting the ',' / ')' branches. Write the truncated value back
+        // here, otherwise the caller keeps the untruncated statement clock.
+        *time = ts;
+        *end = pTokenEnd = &pToken->z[p + 1];
+        k = p;
+        continue;
       }
     }
     if (pToken->z[k] == ',') {
@@ -460,64 +573,10 @@ static int parseTime(const char** end, SToken* pToken, int16_t timePrec, int64_t
   SToken token = tStrGetToken(pTokenEnd, &index, false, NULL);
 
   if (token.type == TK_NK_MINUS || token.type == TK_NK_PLUS) {
-    pTokenEnd += index;
-    index = 0;
-    SToken valueToken = tStrGetToken(pTokenEnd, &index, false, NULL);
-    pTokenEnd += index;
-    char tmpTokenBuf[TSDB_MAX_BYTES_PER_ROW];
-    if (TK_NK_STRING == valueToken.type) {
-      if (valueToken.n >= TSDB_MAX_BYTES_PER_ROW) {
-        return buildSyntaxErrMsg(pMsgBuf, "invalid timestamp format", valueToken.z);
-      }
-      int32_t len = trimString(valueToken.z, valueToken.n, tmpTokenBuf, TSDB_MAX_BYTES_PER_ROW);
-      valueToken.z = tmpTokenBuf;
-      valueToken.n = len;
-    }
-
-    if (TSDB_CODE_SUCCESS !=
-        parseTimestampOrInterval(&pTokenEnd, &valueToken, timePrec, &tempTs, &tempInterval, pMsgBuf, &secondIsTs, tz)) {
-      return buildSyntaxErrMsg(pMsgBuf, "invalid timestamp format", pToken->z);
-    }
-
-    if (valueToken.n < 2) {
-      return buildSyntaxErrMsg(pMsgBuf, "value expected in timestamp", token.z);
-    }
-
-    if (secondIsTs) {
-      // not support operator between tow timestamp, such as today() + now()
-      if (firstIsTS) {
-        return buildSyntaxErrMsg(pMsgBuf, "invalid timestamp format", pToken->z);
-      }
-      ts = tempTs;
-    } else {
-      // not support operator between tow interval, such as 2h + 3s
-      if (!firstIsTS) {
-        return buildSyntaxErrMsg(pMsgBuf, "invalid timestamp format", pToken->z);
-      }
-      interval = tempInterval;
-    }
-    if (token.type == TK_NK_MINUS) {
-      // not support interval - ts,such as 2h - today()
-      if (secondIsTs) {
-        return buildSyntaxErrMsg(pMsgBuf, "invalid timestamp format", pToken->z);
-      }
-      *time = ts - interval;
-    } else {
-      *time = ts + interval;
-    }
-
-    for (int k = valueToken.n; valueToken.z[k] != '\0'; k++) {
-      if (valueToken.z[k] == ' ' || valueToken.z[k] == '\t') continue;
-      if (valueToken.z[k] == '(' && valueToken.z[k + 1] == ')') {  // for insert NOW()/TODAY()
-        *end = pTokenEnd = &valueToken.z[k + 2];
-        k++;
-        continue;
-      }
-      if (valueToken.z[k] == ',' || valueToken.z[k] == ')') {
-        *end = pTokenEnd;
-        return TSDB_CODE_SUCCESS;
-      }
-      return buildSyntaxErrMsg(pMsgBuf, "invalid timestamp format", pToken->z);
+    int32_t code =
+        parseTimeOffset(&pTokenEnd, pToken, index, &token, timePrec, ts, interval, firstIsTS, time, pMsgBuf, tz);
+    if (TSDB_CODE_SUCCESS != code) {
+      return code;
     }
   }
 
@@ -581,785 +640,808 @@ static int32_t parseSingleStrParam(SInsertParseContext* pCxt, const char** ppSql
   return TSDB_CODE_SUCCESS;
 }
 
-static int32_t parseBinary(SInsertParseContext* pCxt, const char** ppSql, SToken* pToken, SColVal* pVal,
-                           SSchema* pSchema) {
+// The encrypted and hashed forms below need TSDB_MAX_BYTES_PER_ROW-sized scratch buffers on
+// the stack. With -fstack-clash-protection the compiler emits a page-probing loop at the top
+// of any function with a large frame, so keeping this code in a separate non-inlined function
+// keeps that cost off the plain-copy path that every string value in a FILE import takes.
+#if defined(_MSC_VER)
+__declspec(noinline)
+#elif defined(__GNUC__)
+__attribute__((noinline))
+#endif
+static int32_t parseBinaryCrypto(SInsertParseContext* pCxt, const char** ppSql, SToken* pToken,
+                                 SColVal* pVal, SSchema* pSchema) {
   int32_t   code = 0;
   int32_t   bytes = pSchema->bytes;
   uint8_t** pData = &pVal->value.pData;
   uint32_t* nData = &pVal->value.nData;
 
-  if (pToken->type == TK_FROM_BASE64 || pToken->type == TK_TO_BASE64 || pToken->type == TK_MD5 ||
-      pToken->type == TK_SHA || pToken->type == TK_SHA1 || pToken->type == TK_SHA2 || pToken->type == TK_AES_ENCRYPT ||
-      pToken->type == TK_AES_DECRYPT || pToken->type == TK_SM4_ENCRYPT || pToken->type == TK_SM4_DECRYPT) {
-    char*   input = NULL;
-    int32_t inputBytes = 0;
-    int32_t outputBytes = 0;
-    bool    final = false;
+  char*   input = NULL;
+  int32_t inputBytes = 0;
+  int32_t outputBytes = 0;
+  bool    final = false;
 
-    char* tmpTokenBuf = taosMemoryMalloc(TSDB_MAX_BYTES_PER_ROW);
-    if (NULL == tmpTokenBuf) {
+  char* tmpTokenBuf = taosMemoryMalloc(TSDB_MAX_BYTES_PER_ROW);
+  if (NULL == tmpTokenBuf) {
+    return terrno;
+  }
+
+  if (pToken->type == TK_FROM_BASE64) {
+    code = parseSingleStrParam(pCxt, ppSql, pToken, pVal, tmpTokenBuf, &inputBytes, &final);
+    if (TSDB_CODE_SUCCESS != code || final) {
+      taosMemoryFree(tmpTokenBuf);
+
+      return code;
+    }
+
+    input = tmpTokenBuf;
+
+    outputBytes = tbase64_decode_len(inputBytes);
+    if (outputBytes + VARSTR_HEADER_SIZE > bytes) {
+      taosMemoryFree(tmpTokenBuf);
+
+      return generateSyntaxErrMsg(&pCxt->msg, TSDB_CODE_PAR_VALUE_TOO_LONG, pSchema->name);
+    }
+
+    *pData = taosMemoryMalloc(outputBytes);
+    if (NULL == *pData) {
+      taosMemoryFree(tmpTokenBuf);
+
       return terrno;
     }
 
-    if (pToken->type == TK_FROM_BASE64) {
-      code = parseSingleStrParam(pCxt, ppSql, pToken, pVal, tmpTokenBuf, &inputBytes, &final);
-      if (TSDB_CODE_SUCCESS != code || final) {
+    if (TSDB_CODE_SUCCESS != tbase64_decode(*pData, (const uint8_t*)input, inputBytes, (VarDataLenT*)&outputBytes)) {
+      pVal->flag = CV_FLAG_NULL;
+
+      taosMemoryFree(tmpTokenBuf);
+
+      return TSDB_CODE_SUCCESS;
+    }
+    *nData = outputBytes;
+  } else if (pToken->type == TK_TO_BASE64) {
+    code = parseSingleStrParam(pCxt, ppSql, pToken, pVal, tmpTokenBuf, &inputBytes, &final);
+    if (TSDB_CODE_SUCCESS != code || final) {
+      taosMemoryFree(tmpTokenBuf);
+
+      return code;
+    }
+
+    input = tmpTokenBuf;
+
+    outputBytes = tbase64_encode_len(inputBytes);
+    if (outputBytes + VARSTR_HEADER_SIZE > bytes) {
+      taosMemoryFree(tmpTokenBuf);
+
+      return generateSyntaxErrMsg(&pCxt->msg, TSDB_CODE_PAR_VALUE_TOO_LONG, pSchema->name);
+    }
+
+    *pData = taosMemoryMalloc(outputBytes);
+    if (NULL == *pData) {
+      taosMemoryFree(tmpTokenBuf);
+
+      return terrno;
+    }
+
+    tbase64_encode(*pData, input, inputBytes, outputBytes);
+    *nData = outputBytes;
+  } else if (pToken->type == TK_MD5) {
+    code = parseSingleStrParam(pCxt, ppSql, pToken, pVal, tmpTokenBuf, &inputBytes, &final);
+    if (TSDB_CODE_SUCCESS != code || final) {
+      taosMemoryFree(tmpTokenBuf);
+
+      return code;
+    }
+
+    input = tmpTokenBuf;
+
+    if (MD5_OUTPUT_LEN + VARSTR_HEADER_SIZE > bytes) {
+      taosMemoryFree(tmpTokenBuf);
+
+      return generateSyntaxErrMsg(&pCxt->msg, TSDB_CODE_PAR_VALUE_TOO_LONG, pSchema->name);
+    }
+
+    int32_t bufLen = TMAX(MD5_OUTPUT_LEN + VARSTR_HEADER_SIZE + 1, inputBytes);
+    *pData = taosMemoryMalloc(bufLen);
+    if (NULL == *pData) {
+      taosMemoryFree(tmpTokenBuf);
+
+      return terrno;
+    }
+
+    (void)memcpy(*pData, input, inputBytes);
+    int32_t len = taosCreateMD5Hash(*pData, inputBytes, bufLen);
+    *nData = len;
+  } else if (pToken->type == TK_SHA2) {
+    NEXT_VALID_TOKEN(*ppSql, *pToken);
+    if (TK_NK_LP != pToken->type) {
+      taosMemoryFree(tmpTokenBuf);
+
+      return buildSyntaxErrMsg(&pCxt->msg, "( expected", pToken->z);
+    }
+
+    NEXT_VALID_TOKEN(*ppSql, *pToken);
+    if (TK_NULL == pToken->type) {
+      NEXT_VALID_TOKEN(*ppSql, *pToken);
+      if (TK_NK_COMMA != pToken->type) {
         taosMemoryFree(tmpTokenBuf);
 
-        return code;
+        return buildSyntaxErrMsg(&pCxt->msg, ", expected", pToken->z);
       }
 
-      input = tmpTokenBuf;
-
-      outputBytes = tbase64_decode_len(inputBytes);
-      if (outputBytes + VARSTR_HEADER_SIZE > bytes) {
+      NEXT_VALID_TOKEN(*ppSql, *pToken);
+      if (TK_NK_INTEGER != pToken->type) {
         taosMemoryFree(tmpTokenBuf);
 
-        return generateSyntaxErrMsg(&pCxt->msg, TSDB_CODE_PAR_VALUE_TOO_LONG, pSchema->name);
+        return buildSyntaxErrMsg(&pCxt->msg, "integer [224, 256, 384, 512] expected", pToken->z);
       }
 
-      *pData = taosMemoryMalloc(outputBytes);
-      if (NULL == *pData) {
-        taosMemoryFree(tmpTokenBuf);
-
-        return terrno;
-      }
-
-      if (TSDB_CODE_SUCCESS != tbase64_decode(*pData, (const uint8_t*)input, inputBytes, (VarDataLenT*)&outputBytes)) {
+      NEXT_VALID_TOKEN(*ppSql, *pToken);
+      if (TK_NK_RP == pToken->type) {
         pVal->flag = CV_FLAG_NULL;
 
         taosMemoryFree(tmpTokenBuf);
 
         return TSDB_CODE_SUCCESS;
       }
-      *nData = outputBytes;
-    } else if (pToken->type == TK_TO_BASE64) {
-      code = parseSingleStrParam(pCxt, ppSql, pToken, pVal, tmpTokenBuf, &inputBytes, &final);
-      if (TSDB_CODE_SUCCESS != code || final) {
+    } else if (TK_NK_STRING != pToken->type) {
+      taosMemoryFree(tmpTokenBuf);
+
+      return buildSyntaxErrMsg(&pCxt->msg, "string expected", pToken->z);
+    }
+
+    inputBytes = trimString(pToken->z, pToken->n, tmpTokenBuf, TSDB_MAX_BYTES_PER_ROW);
+    input = tmpTokenBuf;
+
+    NEXT_VALID_TOKEN(*ppSql, *pToken);
+    if (TK_NK_COMMA != pToken->type) {
+      taosMemoryFree(tmpTokenBuf);
+
+      return buildSyntaxErrMsg(&pCxt->msg, ", expected", pToken->z);
+    }
+
+    int64_t digestLen = 224;
+    NEXT_VALID_TOKEN(*ppSql, *pToken);
+    if (TK_NK_INTEGER != pToken->type) {
+      taosMemoryFree(tmpTokenBuf);
+
+      return buildSyntaxErrMsg(&pCxt->msg, "integer [224, 256, 384, 512] expected", pToken->z);
+    } else {
+      if (TSDB_CODE_SUCCESS != toInteger(pToken->z, pToken->n, 10, &digestLen)) {
         taosMemoryFree(tmpTokenBuf);
 
-        return code;
+        return buildSyntaxErrMsg(&pCxt->msg, "invalid integer format", pToken->z);
       }
 
-      input = tmpTokenBuf;
-
-      outputBytes = tbase64_encode_len(inputBytes);
-      if (outputBytes + VARSTR_HEADER_SIZE > bytes) {
+      if (224 != digestLen && 256 != digestLen && 384 != digestLen && 512 != digestLen) {
         taosMemoryFree(tmpTokenBuf);
 
-        return generateSyntaxErrMsg(&pCxt->msg, TSDB_CODE_PAR_VALUE_TOO_LONG, pSchema->name);
+        return buildSyntaxErrMsg(&pCxt->msg, "sha2 digest length must be one of 224, 256, 384, 512", pToken->z);
       }
+    }
 
-      *pData = taosMemoryMalloc(outputBytes);
-      if (NULL == *pData) {
-        taosMemoryFree(tmpTokenBuf);
+    NEXT_VALID_TOKEN(*ppSql, *pToken);
+    if (TK_NK_RP != pToken->type) {
+      taosMemoryFree(tmpTokenBuf);
 
-        return terrno;
-      }
+      return buildSyntaxErrMsg(&pCxt->msg, ") expected", pToken->z);
+    }
 
-      tbase64_encode(*pData, input, inputBytes, outputBytes);
-      *nData = outputBytes;
-    } else if (pToken->type == TK_MD5) {
-      code = parseSingleStrParam(pCxt, ppSql, pToken, pVal, tmpTokenBuf, &inputBytes, &final);
-      if (TSDB_CODE_SUCCESS != code || final) {
-        taosMemoryFree(tmpTokenBuf);
+    if (SHA2_OUTPUT_LEN + VARSTR_HEADER_SIZE > bytes) {
+      taosMemoryFree(tmpTokenBuf);
 
-        return code;
-      }
+      return generateSyntaxErrMsg(&pCxt->msg, TSDB_CODE_PAR_VALUE_TOO_LONG, pSchema->name);
+    }
 
-      input = tmpTokenBuf;
+    int32_t bufLen = TMAX(SHA2_OUTPUT_LEN + VARSTR_HEADER_SIZE + 1, inputBytes);
+    *pData = taosMemoryMalloc(bufLen);
+    if (NULL == *pData) {
+      taosMemoryFree(tmpTokenBuf);
 
-      if (MD5_OUTPUT_LEN + VARSTR_HEADER_SIZE > bytes) {
-        taosMemoryFree(tmpTokenBuf);
+      return terrno;
+    }
 
-        return generateSyntaxErrMsg(&pCxt->msg, TSDB_CODE_PAR_VALUE_TOO_LONG, pSchema->name);
-      }
+    (void)memcpy(*pData, input, inputBytes);
+    int32_t len = taosCreateSHA2Hash((char *)*pData, inputBytes, digestLen, bufLen);
+    *nData = len;
+  } else if (pToken->type == TK_SHA || pToken->type == TK_SHA1) {
+    NEXT_VALID_TOKEN(*ppSql, *pToken);
+    if (TK_NK_LP != pToken->type) {
+      taosMemoryFree(tmpTokenBuf);
 
-      int32_t bufLen = TMAX(MD5_OUTPUT_LEN + VARSTR_HEADER_SIZE + 1, inputBytes);
-      *pData = taosMemoryMalloc(bufLen);
-      if (NULL == *pData) {
-        taosMemoryFree(tmpTokenBuf);
+      return buildSyntaxErrMsg(&pCxt->msg, "( expected", pToken->z);
+    }
 
-        return terrno;
-      }
-
-      (void)memcpy(*pData, input, inputBytes);
-      int32_t len = taosCreateMD5Hash(*pData, inputBytes, bufLen);
-      *nData = len;
-    } else if (pToken->type == TK_SHA2) {
+    NEXT_VALID_TOKEN(*ppSql, *pToken);
+    if (TK_NULL == pToken->type) {
       NEXT_VALID_TOKEN(*ppSql, *pToken);
-      if (TK_NK_LP != pToken->type) {
+      if (TK_NK_RP == pToken->type) {
+        pVal->flag = CV_FLAG_NULL;
+
         taosMemoryFree(tmpTokenBuf);
 
-        return buildSyntaxErrMsg(&pCxt->msg, "( expected", pToken->z);
+        return TSDB_CODE_SUCCESS;
       }
+    } else if (TK_NK_STRING != pToken->type) {
+      taosMemoryFree(tmpTokenBuf);
 
-      NEXT_VALID_TOKEN(*ppSql, *pToken);
-      if (TK_NULL == pToken->type) {
-        NEXT_VALID_TOKEN(*ppSql, *pToken);
-        if (TK_NK_COMMA != pToken->type) {
-          taosMemoryFree(tmpTokenBuf);
+      return buildSyntaxErrMsg(&pCxt->msg, "string expected", pToken->z);
+    }
 
-          return buildSyntaxErrMsg(&pCxt->msg, ", expected", pToken->z);
-        }
+    inputBytes = trimString(pToken->z, pToken->n, tmpTokenBuf, TSDB_MAX_BYTES_PER_ROW);
+    input = tmpTokenBuf;
 
-        NEXT_VALID_TOKEN(*ppSql, *pToken);
-        if (TK_NK_INTEGER != pToken->type) {
-          taosMemoryFree(tmpTokenBuf);
+    NEXT_VALID_TOKEN(*ppSql, *pToken);
+    if (TK_NK_RP != pToken->type) {
+      taosMemoryFree(tmpTokenBuf);
 
-          return buildSyntaxErrMsg(&pCxt->msg, "integer [224, 256, 384, 512] expected", pToken->z);
-        }
+      return buildSyntaxErrMsg(&pCxt->msg, ") expected", pToken->z);
+    }
 
-        NEXT_VALID_TOKEN(*ppSql, *pToken);
-        if (TK_NK_RP == pToken->type) {
-          pVal->flag = CV_FLAG_NULL;
+    if (SHA1_OUTPUT_LEN + VARSTR_HEADER_SIZE > bytes) {
+      taosMemoryFree(tmpTokenBuf);
 
-          taosMemoryFree(tmpTokenBuf);
+      return generateSyntaxErrMsg(&pCxt->msg, TSDB_CODE_PAR_VALUE_TOO_LONG, pSchema->name);
+    }
 
-          return TSDB_CODE_SUCCESS;
-        }
-      } else if (TK_NK_STRING != pToken->type) {
-        taosMemoryFree(tmpTokenBuf);
+    int32_t bufLen = TMAX(SHA1_OUTPUT_LEN + VARSTR_HEADER_SIZE + 1, inputBytes);
+    *pData = taosMemoryMalloc(bufLen);
+    if (NULL == *pData) {
+      taosMemoryFree(tmpTokenBuf);
 
-        return buildSyntaxErrMsg(&pCxt->msg, "string expected", pToken->z);
-      }
+      return terrno;
+    }
 
-      inputBytes = trimString(pToken->z, pToken->n, tmpTokenBuf, TSDB_MAX_BYTES_PER_ROW);
-      input = tmpTokenBuf;
+    (void)memcpy(*pData, input, inputBytes);
+    int32_t len = taosCreateSHA1Hash((char *)(*pData), inputBytes, bufLen) ;
+    *nData = len;
+  } else if (pToken->type == TK_AES_ENCRYPT) {
+    NEXT_VALID_TOKEN(*ppSql, *pToken);
+    if (TK_NK_LP != pToken->type) {
+      taosMemoryFree(tmpTokenBuf);
 
-      NEXT_VALID_TOKEN(*ppSql, *pToken);
-      if (TK_NK_COMMA != pToken->type) {
-        taosMemoryFree(tmpTokenBuf);
+      return buildSyntaxErrMsg(&pCxt->msg, "( expected", pToken->z);
+    }
 
-        return buildSyntaxErrMsg(&pCxt->msg, ", expected", pToken->z);
-      }
+    NEXT_VALID_TOKEN(*ppSql, *pToken);
+    if (TK_NK_STRING != pToken->type && TK_NULL != pToken->type) {
+      taosMemoryFree(tmpTokenBuf);
 
-      int64_t digestLen = 224;
-      NEXT_VALID_TOKEN(*ppSql, *pToken);
-      if (TK_NK_INTEGER != pToken->type) {
-        taosMemoryFree(tmpTokenBuf);
-
-        return buildSyntaxErrMsg(&pCxt->msg, "integer [224, 256, 384, 512] expected", pToken->z);
-      } else {
-        if (TSDB_CODE_SUCCESS != toInteger(pToken->z, pToken->n, 10, &digestLen)) {
-          taosMemoryFree(tmpTokenBuf);
-
-          return buildSyntaxErrMsg(&pCxt->msg, "invalid integer format", pToken->z);
-        }
-
-        if (224 != digestLen && 256 != digestLen && 384 != digestLen && 512 != digestLen) {
-          taosMemoryFree(tmpTokenBuf);
-
-          return buildSyntaxErrMsg(&pCxt->msg, "sha2 digest length must be one of 224, 256, 384, 512", pToken->z);
-        }
-      }
-
-      NEXT_VALID_TOKEN(*ppSql, *pToken);
-      if (TK_NK_RP != pToken->type) {
-        taosMemoryFree(tmpTokenBuf);
-
-        return buildSyntaxErrMsg(&pCxt->msg, ") expected", pToken->z);
-      }
-
-      if (SHA2_OUTPUT_LEN + VARSTR_HEADER_SIZE > bytes) {
-        taosMemoryFree(tmpTokenBuf);
-
-        return generateSyntaxErrMsg(&pCxt->msg, TSDB_CODE_PAR_VALUE_TOO_LONG, pSchema->name);
-      }
-
-      int32_t bufLen = TMAX(SHA2_OUTPUT_LEN + VARSTR_HEADER_SIZE + 1, inputBytes);
-      *pData = taosMemoryMalloc(bufLen);
-      if (NULL == *pData) {
-        taosMemoryFree(tmpTokenBuf);
-
-        return terrno;
-      }
-
-      (void)memcpy(*pData, input, inputBytes);
-      int32_t len = taosCreateSHA2Hash((char *)*pData, inputBytes, digestLen, bufLen);
-      *nData = len;
-    } else if (pToken->type == TK_SHA || pToken->type == TK_SHA1) {
-      NEXT_VALID_TOKEN(*ppSql, *pToken);
-      if (TK_NK_LP != pToken->type) {
-        taosMemoryFree(tmpTokenBuf);
-
-        return buildSyntaxErrMsg(&pCxt->msg, "( expected", pToken->z);
-      }
-
-      NEXT_VALID_TOKEN(*ppSql, *pToken);
-      if (TK_NULL == pToken->type) {
-        NEXT_VALID_TOKEN(*ppSql, *pToken);
-        if (TK_NK_RP == pToken->type) {
-          pVal->flag = CV_FLAG_NULL;
-
-          taosMemoryFree(tmpTokenBuf);
-
-          return TSDB_CODE_SUCCESS;
-        }
-      } else if (TK_NK_STRING != pToken->type) {
-        taosMemoryFree(tmpTokenBuf);
-
-        return buildSyntaxErrMsg(&pCxt->msg, "string expected", pToken->z);
-      }
-
-      inputBytes = trimString(pToken->z, pToken->n, tmpTokenBuf, TSDB_MAX_BYTES_PER_ROW);
-      input = tmpTokenBuf;
-
-      NEXT_VALID_TOKEN(*ppSql, *pToken);
-      if (TK_NK_RP != pToken->type) {
-        taosMemoryFree(tmpTokenBuf);
-
-        return buildSyntaxErrMsg(&pCxt->msg, ") expected", pToken->z);
-      }
-
-      if (SHA1_OUTPUT_LEN + VARSTR_HEADER_SIZE > bytes) {
-        taosMemoryFree(tmpTokenBuf);
-
-        return generateSyntaxErrMsg(&pCxt->msg, TSDB_CODE_PAR_VALUE_TOO_LONG, pSchema->name);
-      }
-
-      int32_t bufLen = TMAX(SHA1_OUTPUT_LEN + VARSTR_HEADER_SIZE + 1, inputBytes);
-      *pData = taosMemoryMalloc(bufLen);
-      if (NULL == *pData) {
-        taosMemoryFree(tmpTokenBuf);
-
-        return terrno;
-      }
-
-      (void)memcpy(*pData, input, inputBytes);
-      int32_t len = taosCreateSHA1Hash((char *)(*pData), inputBytes, bufLen) ;
-      *nData = len;
-    } else if (pToken->type == TK_AES_ENCRYPT) {
-      NEXT_VALID_TOKEN(*ppSql, *pToken);
-      if (TK_NK_LP != pToken->type) {
-        taosMemoryFree(tmpTokenBuf);
-
-        return buildSyntaxErrMsg(&pCxt->msg, "( expected", pToken->z);
-      }
-
-      NEXT_VALID_TOKEN(*ppSql, *pToken);
-      if (TK_NK_STRING != pToken->type && TK_NULL != pToken->type) {
-        taosMemoryFree(tmpTokenBuf);
-
-        return buildSyntaxErrMsg(&pCxt->msg, "string or null expected", pToken->z);
-      } else if (TK_NULL == pToken->type) {
-        NEXT_VALID_TOKEN(*ppSql, *pToken);
-        if (TK_NK_COMMA != pToken->type) {
-          taosMemoryFree(tmpTokenBuf);
-
-          return buildSyntaxErrMsg(&pCxt->msg, ", expected", pToken->z);
-        }
-
-        NEXT_VALID_TOKEN(*ppSql, *pToken);
-        if (TK_NK_STRING != pToken->type) {
-          taosMemoryFree(tmpTokenBuf);
-
-          return buildSyntaxErrMsg(&pCxt->msg, "key string expected", pToken->z);
-        }
-
-        NEXT_VALID_TOKEN(*ppSql, *pToken);
-        if (TK_NK_RP == pToken->type) {
-          pVal->flag = CV_FLAG_NULL;
-
-          taosMemoryFree(tmpTokenBuf);
-
-          return TSDB_CODE_SUCCESS;
-        } else if (TK_NK_STRING == pToken->type) {
-          NEXT_VALID_TOKEN(*ppSql, *pToken);
-          if (TK_NK_RP == pToken->type) {
-            pVal->flag = CV_FLAG_NULL;
-
-            taosMemoryFree(tmpTokenBuf);
-
-            return TSDB_CODE_SUCCESS;
-          }
-        } else {
-          taosMemoryFree(tmpTokenBuf);
-
-          return buildSyntaxErrMsg(&pCxt->msg, "iv string expected", pToken->z);
-        }
-      } else {
-        inputBytes = trimString(pToken->z, pToken->n, tmpTokenBuf, TSDB_MAX_BYTES_PER_ROW);
-        input = tmpTokenBuf;
-      }
-
+      return buildSyntaxErrMsg(&pCxt->msg, "string or null expected", pToken->z);
+    } else if (TK_NULL == pToken->type) {
       NEXT_VALID_TOKEN(*ppSql, *pToken);
       if (TK_NK_COMMA != pToken->type) {
         taosMemoryFree(tmpTokenBuf);
 
         return buildSyntaxErrMsg(&pCxt->msg, ", expected", pToken->z);
       }
-
-      char*   key = NULL;
-      int32_t keyBytes = 0;
-      char    tmpKeyBuf[TSDB_MAX_BYTES_PER_ROW];
 
       NEXT_VALID_TOKEN(*ppSql, *pToken);
       if (TK_NK_STRING != pToken->type) {
         taosMemoryFree(tmpTokenBuf);
 
-        return buildSyntaxErrMsg(&pCxt->msg, "key expected", pToken->z);
-      } else {
-        keyBytes = trimString(pToken->z, pToken->n, tmpKeyBuf, TSDB_MAX_BYTES_PER_ROW);
-        key = tmpKeyBuf;
+        return buildSyntaxErrMsg(&pCxt->msg, "key string expected", pToken->z);
       }
 
-      char*   iv = NULL;
-      int32_t ivBytes = 0;
-      char    tmpIvBuf[TSDB_MAX_BYTES_PER_ROW];
-
       NEXT_VALID_TOKEN(*ppSql, *pToken);
-      if (TK_NK_RP != pToken->type && TK_NK_STRING != pToken->type) {
+      if (TK_NK_RP == pToken->type) {
+        pVal->flag = CV_FLAG_NULL;
+
         taosMemoryFree(tmpTokenBuf);
 
-        return buildSyntaxErrMsg(&pCxt->msg, ") or iv expected", pToken->z);
+        return TSDB_CODE_SUCCESS;
       } else if (TK_NK_STRING == pToken->type) {
-        ivBytes = trimString(pToken->z, pToken->n, tmpIvBuf, TSDB_MAX_BYTES_PER_ROW);
-        iv = tmpIvBuf;
-
         NEXT_VALID_TOKEN(*ppSql, *pToken);
-        if (TK_NK_RP != pToken->type) {
+        if (TK_NK_RP == pToken->type) {
+          pVal->flag = CV_FLAG_NULL;
+
           taosMemoryFree(tmpTokenBuf);
 
-          return buildSyntaxErrMsg(&pCxt->msg, ") expected", pToken->z);
+          return TSDB_CODE_SUCCESS;
         }
-      }
-      if (iv != NULL && ivBytes != TAOS_AES_BLOCK_LEN) {
-        taosMemoryFree(tmpTokenBuf);
-        return generateSyntaxErrMsgExt(&pCxt->msg, TSDB_CODE_PAR_INVALID_VARBINARY,
-                                       "iv must be exactly %d bytes, got %d", TAOS_AES_BLOCK_LEN, ivBytes);
-      }
-
-      int32_t outputBytes = taes_encrypt_len(inputBytes);
-      if (outputBytes == 0 || outputBytes > bytes - VARSTR_HEADER_SIZE) {
+      } else {
         taosMemoryFree(tmpTokenBuf);
 
-        return generateSyntaxErrMsg(&pCxt->msg, TSDB_CODE_PAR_VALUE_TOO_LONG, pSchema->name);
+        return buildSyntaxErrMsg(&pCxt->msg, "iv string expected", pToken->z);
       }
+    } else {
+      inputBytes = trimString(pToken->z, pToken->n, tmpTokenBuf, TSDB_MAX_BYTES_PER_ROW);
+      input = tmpTokenBuf;
+    }
 
-      int32_t bufLen = outputBytes + VARSTR_HEADER_SIZE + 1;
-      *pData = taosMemoryCalloc(1, bufLen);
-      if (NULL == *pData) {
+    NEXT_VALID_TOKEN(*ppSql, *pToken);
+    if (TK_NK_COMMA != pToken->type) {
+      taosMemoryFree(tmpTokenBuf);
+
+      return buildSyntaxErrMsg(&pCxt->msg, ", expected", pToken->z);
+    }
+
+    char*   key = NULL;
+    int32_t keyBytes = 0;
+    char    tmpKeyBuf[TSDB_MAX_BYTES_PER_ROW];
+
+    NEXT_VALID_TOKEN(*ppSql, *pToken);
+    if (TK_NK_STRING != pToken->type) {
+      taosMemoryFree(tmpTokenBuf);
+
+      return buildSyntaxErrMsg(&pCxt->msg, "key expected", pToken->z);
+    } else {
+      keyBytes = trimString(pToken->z, pToken->n, tmpKeyBuf, TSDB_MAX_BYTES_PER_ROW);
+      key = tmpKeyBuf;
+    }
+
+    char*   iv = NULL;
+    int32_t ivBytes = 0;
+    char    tmpIvBuf[TSDB_MAX_BYTES_PER_ROW];
+
+    NEXT_VALID_TOKEN(*ppSql, *pToken);
+    if (TK_NK_RP != pToken->type && TK_NK_STRING != pToken->type) {
+      taosMemoryFree(tmpTokenBuf);
+
+      return buildSyntaxErrMsg(&pCxt->msg, ") or iv expected", pToken->z);
+    } else if (TK_NK_STRING == pToken->type) {
+      ivBytes = trimString(pToken->z, pToken->n, tmpIvBuf, TSDB_MAX_BYTES_PER_ROW);
+      iv = tmpIvBuf;
+
+      NEXT_VALID_TOKEN(*ppSql, *pToken);
+      if (TK_NK_RP != pToken->type) {
         taosMemoryFree(tmpTokenBuf);
 
-        return terrno;
+        return buildSyntaxErrMsg(&pCxt->msg, ") expected", pToken->z);
       }
+    }
+    if (iv != NULL && ivBytes != TAOS_AES_BLOCK_LEN) {
+      taosMemoryFree(tmpTokenBuf);
+      return generateSyntaxErrMsgExt(&pCxt->msg, TSDB_CODE_PAR_INVALID_VARBINARY,
+                                     "iv must be exactly %d bytes, got %d", TAOS_AES_BLOCK_LEN, ivBytes);
+    }
 
-      (void)memcpy(*pData, input, inputBytes);
+    int32_t outputBytes = taes_encrypt_len(inputBytes);
+    if (outputBytes == 0 || outputBytes > bytes - VARSTR_HEADER_SIZE) {
+      taosMemoryFree(tmpTokenBuf);
 
-      int32_t keypaddedlen = taes_encrypt_len(keyBytes);
-      if (keypaddedlen == 0) {
-        taosMemoryFreeClear(*pData);
-        taosMemoryFree(tmpTokenBuf);
-        return generateSyntaxErrMsg(&pCxt->msg, TSDB_CODE_PAR_VALUE_TOO_LONG, pSchema->name);
-      }
-      char*   pKeyPaddingBuf = taosMemoryMalloc(keypaddedlen);
-      if (!pKeyPaddingBuf) {
-        taosMemoryFree(tmpTokenBuf);
+      return generateSyntaxErrMsg(&pCxt->msg, TSDB_CODE_PAR_VALUE_TOO_LONG, pSchema->name);
+    }
 
-        return terrno;
-      }
-      (void)memcpy(pKeyPaddingBuf, key, keyBytes);
+    int32_t bufLen = outputBytes + VARSTR_HEADER_SIZE + 1;
+    *pData = taosMemoryCalloc(1, bufLen);
+    if (NULL == *pData) {
+      taosMemoryFree(tmpTokenBuf);
 
-      int32_t len = taosAesEncrypt(pKeyPaddingBuf, keyBytes, *pData, inputBytes, iv);
-      if (len < 0) {
-        taosMemoryFree(pKeyPaddingBuf);
-        taosMemoryFreeClear(*pData);
-        *nData = 0;
-        taosMemoryFree(tmpTokenBuf);
-        return generateSyntaxErrMsg(&pCxt->msg, TSDB_CODE_PAR_INVALID_VARBINARY, pSchema->name);
-      }
-      *nData = len;
+      return terrno;
+    }
 
+    (void)memcpy(*pData, input, inputBytes);
+
+    int32_t keypaddedlen = taes_encrypt_len(keyBytes);
+    if (keypaddedlen == 0) {
+      taosMemoryFreeClear(*pData);
+      taosMemoryFree(tmpTokenBuf);
+      return generateSyntaxErrMsg(&pCxt->msg, TSDB_CODE_PAR_VALUE_TOO_LONG, pSchema->name);
+    }
+    char*   pKeyPaddingBuf = taosMemoryMalloc(keypaddedlen);
+    if (!pKeyPaddingBuf) {
+      taosMemoryFreeClear(*pData);
+      taosMemoryFree(tmpTokenBuf);
+
+      return terrno;
+    }
+    (void)memcpy(pKeyPaddingBuf, key, keyBytes);
+
+    int32_t len = taosAesEncrypt(pKeyPaddingBuf, keyBytes, *pData, inputBytes, iv);
+    if (len < 0) {
       taosMemoryFree(pKeyPaddingBuf);
-    } else if (pToken->type == TK_AES_DECRYPT) {
-      NEXT_VALID_TOKEN(*ppSql, *pToken);
-      if (TK_NK_LP != pToken->type) {
-        taosMemoryFree(tmpTokenBuf);
+      taosMemoryFreeClear(*pData);
+      *nData = 0;
+      taosMemoryFree(tmpTokenBuf);
+      return generateSyntaxErrMsg(&pCxt->msg, TSDB_CODE_PAR_INVALID_VARBINARY, pSchema->name);
+    }
+    *nData = len;
 
-        return buildSyntaxErrMsg(&pCxt->msg, "( expected", pToken->z);
-      }
+    taosMemoryFree(pKeyPaddingBuf);
+  } else if (pToken->type == TK_AES_DECRYPT) {
+    NEXT_VALID_TOKEN(*ppSql, *pToken);
+    if (TK_NK_LP != pToken->type) {
+      taosMemoryFree(tmpTokenBuf);
 
-      NEXT_VALID_TOKEN(*ppSql, *pToken);
-      bool nullInput = pToken->type == TK_NULL;
-      if (TK_NK_STRING != pToken->type && TK_NULL != pToken->type) {
-        taosMemoryFree(tmpTokenBuf);
+      return buildSyntaxErrMsg(&pCxt->msg, "( expected", pToken->z);
+    }
 
-        return buildSyntaxErrMsg(&pCxt->msg, "string or null expected", pToken->z);
-      } else if (!nullInput) {
-        inputBytes = trimString(pToken->z, pToken->n, tmpTokenBuf, TSDB_MAX_BYTES_PER_ROW);
-        input = tmpTokenBuf;
-      }
+    NEXT_VALID_TOKEN(*ppSql, *pToken);
+    bool nullInput = pToken->type == TK_NULL;
+    if (TK_NK_STRING != pToken->type && TK_NULL != pToken->type) {
+      taosMemoryFree(tmpTokenBuf);
 
-      NEXT_VALID_TOKEN(*ppSql, *pToken);
-      if (TK_NK_COMMA != pToken->type) {
-        taosMemoryFree(tmpTokenBuf);
+      return buildSyntaxErrMsg(&pCxt->msg, "string or null expected", pToken->z);
+    } else if (!nullInput) {
+      inputBytes = trimString(pToken->z, pToken->n, tmpTokenBuf, TSDB_MAX_BYTES_PER_ROW);
+      input = tmpTokenBuf;
+    }
 
-        return buildSyntaxErrMsg(&pCxt->msg, ", expected", pToken->z);
-      }
+    NEXT_VALID_TOKEN(*ppSql, *pToken);
+    if (TK_NK_COMMA != pToken->type) {
+      taosMemoryFree(tmpTokenBuf);
 
-      char*   key = NULL;
-      int32_t keyBytes = 0;
-      char    tmpKeyBuf[TSDB_MAX_BYTES_PER_ROW];
+      return buildSyntaxErrMsg(&pCxt->msg, ", expected", pToken->z);
+    }
 
+    char*   key = NULL;
+    int32_t keyBytes = 0;
+    char    tmpKeyBuf[TSDB_MAX_BYTES_PER_ROW];
+
+    NEXT_VALID_TOKEN(*ppSql, *pToken);
+    if (TK_NK_STRING != pToken->type) {
+      taosMemoryFree(tmpTokenBuf);
+
+      return buildSyntaxErrMsg(&pCxt->msg, "key expected", pToken->z);
+    } else {
+      keyBytes = trimString(pToken->z, pToken->n, tmpKeyBuf, TSDB_MAX_BYTES_PER_ROW);
+      key = tmpKeyBuf;
+    }
+
+    char*   iv = NULL;
+    int32_t ivBytes = 0;
+    char    tmpIvBuf[TSDB_MAX_BYTES_PER_ROW];
+    bool    legacyIv = false;
+
+    NEXT_VALID_TOKEN(*ppSql, *pToken);
+    if (TK_NK_COMMA == pToken->type) {
       NEXT_VALID_TOKEN(*ppSql, *pToken);
       if (TK_NK_STRING != pToken->type) {
         taosMemoryFree(tmpTokenBuf);
-
-        return buildSyntaxErrMsg(&pCxt->msg, "key expected", pToken->z);
-      } else {
-        keyBytes = trimString(pToken->z, pToken->n, tmpKeyBuf, TSDB_MAX_BYTES_PER_ROW);
-        key = tmpKeyBuf;
+        return buildSyntaxErrMsg(&pCxt->msg, "iv string expected", pToken->z);
       }
-
-      char*   iv = NULL;
-      int32_t ivBytes = 0;
-      char    tmpIvBuf[TSDB_MAX_BYTES_PER_ROW];
-      bool    legacyIv = false;
+      ivBytes = trimString(pToken->z, pToken->n, tmpIvBuf, TSDB_MAX_BYTES_PER_ROW);
+      iv = tmpIvBuf;
 
       NEXT_VALID_TOKEN(*ppSql, *pToken);
       if (TK_NK_COMMA == pToken->type) {
         NEXT_VALID_TOKEN(*ppSql, *pToken);
         if (TK_NK_STRING != pToken->type) {
           taosMemoryFree(tmpTokenBuf);
-          return buildSyntaxErrMsg(&pCxt->msg, "iv string expected", pToken->z);
+          return buildSyntaxErrMsg(&pCxt->msg, "IV mode string expected", pToken->z);
         }
-        ivBytes = trimString(pToken->z, pToken->n, tmpIvBuf, TSDB_MAX_BYTES_PER_ROW);
-        iv = tmpIvBuf;
-
+        char    mode[8] = {0};
+        int32_t modeLen = trimString(pToken->z, pToken->n, mode, sizeof(mode));
+        if (modeLen == 6 && strncasecmp(mode, "legacy", 6) == 0) {
+          legacyIv = true;
+        } else if (modeLen != 3 || strncasecmp(mode, "raw", 3) != 0) {
+          taosMemoryFree(tmpTokenBuf);
+          return buildSyntaxErrMsg(&pCxt->msg, "IV mode must be raw or legacy", pToken->z);
+        }
         NEXT_VALID_TOKEN(*ppSql, *pToken);
-        if (TK_NK_COMMA == pToken->type) {
-          NEXT_VALID_TOKEN(*ppSql, *pToken);
-          if (TK_NK_STRING != pToken->type) {
-            taosMemoryFree(tmpTokenBuf);
-            return buildSyntaxErrMsg(&pCxt->msg, "IV mode string expected", pToken->z);
-          }
-          char    mode[8] = {0};
-          int32_t modeLen = trimString(pToken->z, pToken->n, mode, sizeof(mode));
-          if (modeLen == 6 && strncasecmp(mode, "legacy", 6) == 0) {
-            legacyIv = true;
-          } else if (modeLen != 3 || strncasecmp(mode, "raw", 3) != 0) {
-            taosMemoryFree(tmpTokenBuf);
-            return buildSyntaxErrMsg(&pCxt->msg, "IV mode must be raw or legacy", pToken->z);
-          }
-          NEXT_VALID_TOKEN(*ppSql, *pToken);
-        }
       }
-      if (TK_NK_RP != pToken->type) {
-        taosMemoryFree(tmpTokenBuf);
-        return buildSyntaxErrMsg(&pCxt->msg, ") expected", pToken->z);
-      }
-      if (iv != NULL && ivBytes != TAOS_AES_BLOCK_LEN) {
-        taosMemoryFree(tmpTokenBuf);
-        return generateSyntaxErrMsgExt(&pCxt->msg, TSDB_CODE_PAR_INVALID_VARBINARY,
-                                       "iv must be exactly %d bytes, got %d", TAOS_AES_BLOCK_LEN, ivBytes);
-      }
-      if (nullInput) {
-        pVal->flag = CV_FLAG_NULL;
-        taosMemoryFree(tmpTokenBuf);
-        return TSDB_CODE_SUCCESS;
-      }
-
-      int32_t outputBytes = taes_encrypt_len(inputBytes);
-      if (outputBytes == 0 || outputBytes > bytes - VARSTR_HEADER_SIZE) {
-        taosMemoryFree(tmpTokenBuf);
-
-        return generateSyntaxErrMsg(&pCxt->msg, TSDB_CODE_PAR_VALUE_TOO_LONG, pSchema->name);
-      }
-
-      int32_t bufLen = outputBytes + VARSTR_HEADER_SIZE + 1;
-      *pData = taosMemoryMalloc(bufLen);
-      if (NULL == *pData) {
-        taosMemoryFree(tmpTokenBuf);
-
-        return terrno;
-      }
-
-      (void)memcpy(*pData, input, inputBytes);
-
-      int32_t keypaddedlen = taes_encrypt_len(keyBytes);
-      if (keypaddedlen == 0) {
-        taosMemoryFreeClear(*pData);
-        taosMemoryFree(tmpTokenBuf);
-        return generateSyntaxErrMsg(&pCxt->msg, TSDB_CODE_PAR_VALUE_TOO_LONG, pSchema->name);
-      }
-      char*   pKeyPaddingBuf = taosMemoryMalloc(keypaddedlen);
-      if (!pKeyPaddingBuf) {
-        taosMemoryFreeClear(*pData);
-        taosMemoryFree(tmpTokenBuf);
-
-        return terrno;
-      }
-      (void)memcpy(pKeyPaddingBuf, key, keyBytes);
-
-      char legacyIvVar[VARSTR_HEADER_SIZE + TAOS_AES_BLOCK_LEN] = {0};
-      if (legacyIv) {
-        varDataSetLen(legacyIvVar, TAOS_AES_BLOCK_LEN);
-        memcpy(varDataVal(legacyIvVar), iv, TAOS_AES_BLOCK_LEN);
-      }
-      int32_t len = legacyIv
-                        ? taosAesDecryptLegacyVarDataIv(pKeyPaddingBuf, keyBytes, *pData, inputBytes, legacyIvVar)
-                        : taosAesDecrypt(pKeyPaddingBuf, keyBytes, *pData, inputBytes, iv);
-      if (len < 0) {
-        taosMemoryFree(pKeyPaddingBuf);
-        taosMemoryFreeClear(*pData);
-        *nData = 0;
-        taosMemoryFree(tmpTokenBuf);
-        return generateSyntaxErrMsg(&pCxt->msg, TSDB_CODE_PAR_INVALID_VARBINARY, pSchema->name);
-      }
-      *nData = len;
-
-      taosMemoryFree(pKeyPaddingBuf);
-    } else if (pToken->type == TK_SM4_ENCRYPT) {
-      NEXT_VALID_TOKEN(*ppSql, *pToken);
-      if (TK_NK_LP != pToken->type) {
-        taosMemoryFree(tmpTokenBuf);
-
-        return buildSyntaxErrMsg(&pCxt->msg, "( expected", pToken->z);
-      }
-
-      NEXT_VALID_TOKEN(*ppSql, *pToken);
-      if (TK_NK_STRING != pToken->type && TK_NULL != pToken->type) {
-        taosMemoryFree(tmpTokenBuf);
-
-        return buildSyntaxErrMsg(&pCxt->msg, "string or null expected", pToken->z);
-      } else if (TK_NULL == pToken->type) {
-        NEXT_VALID_TOKEN(*ppSql, *pToken);
-        if (TK_NK_COMMA != pToken->type) {
-          taosMemoryFree(tmpTokenBuf);
-
-          return buildSyntaxErrMsg(&pCxt->msg, ", expected", pToken->z);
-        }
-
-        NEXT_VALID_TOKEN(*ppSql, *pToken);
-        if (TK_NK_STRING != pToken->type) {
-          taosMemoryFree(tmpTokenBuf);
-
-          return buildSyntaxErrMsg(&pCxt->msg, "key string expected", pToken->z);
-        }
-
-        NEXT_VALID_TOKEN(*ppSql, *pToken);
-        if (TK_NK_RP == pToken->type) {
-          pVal->flag = CV_FLAG_NULL;
-
-          taosMemoryFree(tmpTokenBuf);
-
-          return TSDB_CODE_SUCCESS;
-        } else {
-          taosMemoryFree(tmpTokenBuf);
-
-          return buildSyntaxErrMsg(&pCxt->msg, ") expected", pToken->z);
-        }
-      } else {
-        inputBytes = trimString(pToken->z, pToken->n, tmpTokenBuf, TSDB_MAX_BYTES_PER_ROW);
-        input = tmpTokenBuf;
-      }
-
-      NEXT_VALID_TOKEN(*ppSql, *pToken);
-      if (TK_NK_COMMA != pToken->type) {
-        taosMemoryFree(tmpTokenBuf);
-
-        return buildSyntaxErrMsg(&pCxt->msg, ", expected", pToken->z);
-      }
-
-      char*   key = NULL;
-      int32_t keyBytes = 0;
-      char    tmpKeyBuf[TSDB_MAX_BYTES_PER_ROW];
-
-      NEXT_VALID_TOKEN(*ppSql, *pToken);
-      if (TK_NK_STRING != pToken->type) {
-        taosMemoryFree(tmpTokenBuf);
-
-        return buildSyntaxErrMsg(&pCxt->msg, "key expected", pToken->z);
-      } else {
-        keyBytes = trimString(pToken->z, pToken->n, tmpKeyBuf, TSDB_MAX_BYTES_PER_ROW);
-        key = tmpKeyBuf;
-      }
-
-      NEXT_VALID_TOKEN(*ppSql, *pToken);
-      if (TK_NK_RP != pToken->type) {
-        taosMemoryFree(tmpTokenBuf);
-
-        return buildSyntaxErrMsg(&pCxt->msg, ") expected", pToken->z);
-      }
-
-      int32_t outputBytes = tsm4_encrypt_len(inputBytes);
-      if (outputBytes == 0 || outputBytes > bytes - VARSTR_HEADER_SIZE) {
-        taosMemoryFree(tmpTokenBuf);
-
-        return generateSyntaxErrMsg(&pCxt->msg, TSDB_CODE_PAR_VALUE_TOO_LONG, pSchema->name);
-      }
-
-      int32_t bufLen = outputBytes + VARSTR_HEADER_SIZE + 1;
-      *pData = taosMemoryMalloc(bufLen);
-      if (NULL == *pData) {
-        taosMemoryFree(tmpTokenBuf);
-
-        return terrno;
-      }
-
-      (void)memcpy(*pData, input, inputBytes);
-
-      int32_t keypaddedlen = tsm4_encrypt_len(keyBytes);
-      if (keypaddedlen == 0) {
-        taosMemoryFreeClear(*pData);
-        taosMemoryFree(tmpTokenBuf);
-        return generateSyntaxErrMsg(&pCxt->msg, TSDB_CODE_PAR_VALUE_TOO_LONG, pSchema->name);
-      }
-      char*   pKeyPaddingBuf = taosMemoryMalloc(keypaddedlen);
-      if (!pKeyPaddingBuf) {
-        taosMemoryFree(tmpTokenBuf);
-
-        return terrno;
-      }
-      (void)memcpy(pKeyPaddingBuf, key, keyBytes);
-
-      int32_t len = taosSm4Encrypt(pKeyPaddingBuf, keyBytes, *pData, inputBytes);
-      if (len < 0) {
-        taosMemoryFree(pKeyPaddingBuf);
-        taosMemoryFreeClear(*pData);
-        *nData = 0;
-        taosMemoryFree(tmpTokenBuf);
-        return generateSyntaxErrMsg(&pCxt->msg, TSDB_CODE_PAR_INVALID_VARBINARY, pSchema->name);
-      }
-      *nData = len;
-
-      taosMemoryFree(pKeyPaddingBuf);
-    } else if (pToken->type == TK_SM4_DECRYPT) {
-      NEXT_VALID_TOKEN(*ppSql, *pToken);
-      if (TK_NK_LP != pToken->type) {
-        taosMemoryFree(tmpTokenBuf);
-
-        return buildSyntaxErrMsg(&pCxt->msg, "( expected", pToken->z);
-      }
-
-      NEXT_VALID_TOKEN(*ppSql, *pToken);
-      if (TK_NK_STRING != pToken->type && TK_NULL != pToken->type) {
-        taosMemoryFree(tmpTokenBuf);
-
-        return buildSyntaxErrMsg(&pCxt->msg, "string or null expected", pToken->z);
-      } else if (TK_NULL == pToken->type) {
-        NEXT_VALID_TOKEN(*ppSql, *pToken);
-        if (TK_NK_COMMA != pToken->type) {
-          taosMemoryFree(tmpTokenBuf);
-
-          return buildSyntaxErrMsg(&pCxt->msg, ", expected", pToken->z);
-        }
-
-        NEXT_VALID_TOKEN(*ppSql, *pToken);
-        if (TK_NK_STRING != pToken->type) {
-          taosMemoryFree(tmpTokenBuf);
-
-          return buildSyntaxErrMsg(&pCxt->msg, "key string expected", pToken->z);
-        }
-
-        NEXT_VALID_TOKEN(*ppSql, *pToken);
-        if (TK_NK_RP == pToken->type) {
-          pVal->flag = CV_FLAG_NULL;
-
-          taosMemoryFree(tmpTokenBuf);
-
-          return TSDB_CODE_SUCCESS;
-        } else {
-          taosMemoryFree(tmpTokenBuf);
-
-          return buildSyntaxErrMsg(&pCxt->msg, ") expected", pToken->z);
-        }
-      } else {
-        inputBytes = trimString(pToken->z, pToken->n, tmpTokenBuf, TSDB_MAX_BYTES_PER_ROW);
-        input = tmpTokenBuf;
-      }
-
-      NEXT_VALID_TOKEN(*ppSql, *pToken);
-      if (TK_NK_COMMA != pToken->type) {
-        taosMemoryFree(tmpTokenBuf);
-
-        return buildSyntaxErrMsg(&pCxt->msg, ", expected", pToken->z);
-      }
-
-      char*   key = NULL;
-      int32_t keyBytes = 0;
-      char    tmpKeyBuf[TSDB_MAX_BYTES_PER_ROW];
-
-      NEXT_VALID_TOKEN(*ppSql, *pToken);
-      if (TK_NK_STRING != pToken->type) {
-        taosMemoryFree(tmpTokenBuf);
-
-        return buildSyntaxErrMsg(&pCxt->msg, "key expected", pToken->z);
-      } else {
-        keyBytes = trimString(pToken->z, pToken->n, tmpKeyBuf, TSDB_MAX_BYTES_PER_ROW);
-        key = tmpKeyBuf;
-      }
-
-      NEXT_VALID_TOKEN(*ppSql, *pToken);
-      if (TK_NK_RP != pToken->type) {
-        taosMemoryFree(tmpTokenBuf);
-
-        return buildSyntaxErrMsg(&pCxt->msg, ") expected", pToken->z);
-      }
-
-      int32_t outputBytes = tsm4_encrypt_len(inputBytes);
-      if (outputBytes == 0 || outputBytes > bytes - VARSTR_HEADER_SIZE) {
-        taosMemoryFree(tmpTokenBuf);
-
-        return generateSyntaxErrMsg(&pCxt->msg, TSDB_CODE_PAR_VALUE_TOO_LONG, pSchema->name);
-      }
-
-      int32_t bufLen = outputBytes + VARSTR_HEADER_SIZE + 1;
-      *pData = taosMemoryMalloc(bufLen);
-      if (NULL == *pData) {
-        taosMemoryFree(tmpTokenBuf);
-
-        return terrno;
-      }
-
-      (void)memcpy(*pData, input, inputBytes);
-
-      int32_t keypaddedlen = tsm4_encrypt_len(keyBytes);
-      if (keypaddedlen == 0) {
-        taosMemoryFreeClear(*pData);
-        taosMemoryFree(tmpTokenBuf);
-        return generateSyntaxErrMsg(&pCxt->msg, TSDB_CODE_PAR_VALUE_TOO_LONG, pSchema->name);
-      }
-      char*   pKeyPaddingBuf = taosMemoryMalloc(keypaddedlen);
-      if (!pKeyPaddingBuf) {
-        taosMemoryFreeClear(*pData);
-        taosMemoryFree(tmpTokenBuf);
-
-        return terrno;
-      }
-      (void)memcpy(pKeyPaddingBuf, key, keyBytes);
-
-      int32_t len = taosSm4Decrypt(pKeyPaddingBuf, keyBytes, *pData, inputBytes);
-      if (len < 0) {
-        taosMemoryFree(pKeyPaddingBuf);
-        taosMemoryFreeClear(*pData);
-        *nData = 0;
-        taosMemoryFree(tmpTokenBuf);
-        return generateSyntaxErrMsg(&pCxt->msg, TSDB_CODE_PAR_INVALID_VARBINARY, pSchema->name);
-      }
-      *nData = len;
-
-      taosMemoryFree(pKeyPaddingBuf);
-    } else {
+    }
+    if (TK_NK_RP != pToken->type) {
       taosMemoryFree(tmpTokenBuf);
-
-      return buildSyntaxErrMsg(&pCxt->msg, "invalid identifier", pToken->z);
+      return buildSyntaxErrMsg(&pCxt->msg, ") expected", pToken->z);
+    }
+    if (iv != NULL && ivBytes != TAOS_AES_BLOCK_LEN) {
+      taosMemoryFree(tmpTokenBuf);
+      return generateSyntaxErrMsgExt(&pCxt->msg, TSDB_CODE_PAR_INVALID_VARBINARY,
+                                     "iv must be exactly %d bytes, got %d", TAOS_AES_BLOCK_LEN, ivBytes);
+    }
+    if (nullInput) {
+      pVal->flag = CV_FLAG_NULL;
+      taosMemoryFree(tmpTokenBuf);
+      return TSDB_CODE_SUCCESS;
     }
 
-    taosMemoryFree(tmpTokenBuf);
-  } else {
-    if (pToken->n + VARSTR_HEADER_SIZE > bytes) {
+    int32_t outputBytes = taes_encrypt_len(inputBytes);
+    if (outputBytes == 0 || outputBytes > bytes - VARSTR_HEADER_SIZE) {
+      taosMemoryFree(tmpTokenBuf);
+
       return generateSyntaxErrMsg(&pCxt->msg, TSDB_CODE_PAR_VALUE_TOO_LONG, pSchema->name);
     }
 
-    *pData = taosMemoryMalloc(pToken->n);
+    int32_t bufLen = outputBytes + VARSTR_HEADER_SIZE + 1;
+    *pData = taosMemoryMalloc(bufLen);
     if (NULL == *pData) {
+      taosMemoryFree(tmpTokenBuf);
+
       return terrno;
     }
-    memcpy(*pData, pToken->z, pToken->n);
-    *nData = pToken->n;
+
+    (void)memcpy(*pData, input, inputBytes);
+
+    int32_t keypaddedlen = taes_encrypt_len(keyBytes);
+    if (keypaddedlen == 0) {
+      taosMemoryFreeClear(*pData);
+      taosMemoryFree(tmpTokenBuf);
+      return generateSyntaxErrMsg(&pCxt->msg, TSDB_CODE_PAR_VALUE_TOO_LONG, pSchema->name);
+    }
+    char*   pKeyPaddingBuf = taosMemoryMalloc(keypaddedlen);
+    if (!pKeyPaddingBuf) {
+      taosMemoryFreeClear(*pData);
+      taosMemoryFree(tmpTokenBuf);
+
+      return terrno;
+    }
+    (void)memcpy(pKeyPaddingBuf, key, keyBytes);
+
+    char legacyIvVar[VARSTR_HEADER_SIZE + TAOS_AES_BLOCK_LEN] = {0};
+    if (legacyIv) {
+      varDataSetLen(legacyIvVar, TAOS_AES_BLOCK_LEN);
+      memcpy(varDataVal(legacyIvVar), iv, TAOS_AES_BLOCK_LEN);
+    }
+    int32_t len = legacyIv
+                      ? taosAesDecryptLegacyVarDataIv(pKeyPaddingBuf, keyBytes, *pData, inputBytes, legacyIvVar)
+                      : taosAesDecrypt(pKeyPaddingBuf, keyBytes, *pData, inputBytes, iv);
+    if (len < 0) {
+      taosMemoryFree(pKeyPaddingBuf);
+      taosMemoryFreeClear(*pData);
+      *nData = 0;
+      taosMemoryFree(tmpTokenBuf);
+      return generateSyntaxErrMsg(&pCxt->msg, TSDB_CODE_PAR_INVALID_VARBINARY, pSchema->name);
+    }
+    *nData = len;
+
+    taosMemoryFree(pKeyPaddingBuf);
+  } else if (pToken->type == TK_SM4_ENCRYPT) {
+    NEXT_VALID_TOKEN(*ppSql, *pToken);
+    if (TK_NK_LP != pToken->type) {
+      taosMemoryFree(tmpTokenBuf);
+
+      return buildSyntaxErrMsg(&pCxt->msg, "( expected", pToken->z);
+    }
+
+    NEXT_VALID_TOKEN(*ppSql, *pToken);
+    if (TK_NK_STRING != pToken->type && TK_NULL != pToken->type) {
+      taosMemoryFree(tmpTokenBuf);
+
+      return buildSyntaxErrMsg(&pCxt->msg, "string or null expected", pToken->z);
+    } else if (TK_NULL == pToken->type) {
+      NEXT_VALID_TOKEN(*ppSql, *pToken);
+      if (TK_NK_COMMA != pToken->type) {
+        taosMemoryFree(tmpTokenBuf);
+
+        return buildSyntaxErrMsg(&pCxt->msg, ", expected", pToken->z);
+      }
+
+      NEXT_VALID_TOKEN(*ppSql, *pToken);
+      if (TK_NK_STRING != pToken->type) {
+        taosMemoryFree(tmpTokenBuf);
+
+        return buildSyntaxErrMsg(&pCxt->msg, "key string expected", pToken->z);
+      }
+
+      NEXT_VALID_TOKEN(*ppSql, *pToken);
+      if (TK_NK_RP == pToken->type) {
+        pVal->flag = CV_FLAG_NULL;
+
+        taosMemoryFree(tmpTokenBuf);
+
+        return TSDB_CODE_SUCCESS;
+      } else {
+        taosMemoryFree(tmpTokenBuf);
+
+        return buildSyntaxErrMsg(&pCxt->msg, ") expected", pToken->z);
+      }
+    } else {
+      inputBytes = trimString(pToken->z, pToken->n, tmpTokenBuf, TSDB_MAX_BYTES_PER_ROW);
+      input = tmpTokenBuf;
+    }
+
+    NEXT_VALID_TOKEN(*ppSql, *pToken);
+    if (TK_NK_COMMA != pToken->type) {
+      taosMemoryFree(tmpTokenBuf);
+
+      return buildSyntaxErrMsg(&pCxt->msg, ", expected", pToken->z);
+    }
+
+    char*   key = NULL;
+    int32_t keyBytes = 0;
+    char    tmpKeyBuf[TSDB_MAX_BYTES_PER_ROW];
+
+    NEXT_VALID_TOKEN(*ppSql, *pToken);
+    if (TK_NK_STRING != pToken->type) {
+      taosMemoryFree(tmpTokenBuf);
+
+      return buildSyntaxErrMsg(&pCxt->msg, "key expected", pToken->z);
+    } else {
+      keyBytes = trimString(pToken->z, pToken->n, tmpKeyBuf, TSDB_MAX_BYTES_PER_ROW);
+      key = tmpKeyBuf;
+    }
+
+    NEXT_VALID_TOKEN(*ppSql, *pToken);
+    if (TK_NK_RP != pToken->type) {
+      taosMemoryFree(tmpTokenBuf);
+
+      return buildSyntaxErrMsg(&pCxt->msg, ") expected", pToken->z);
+    }
+
+    int32_t outputBytes = tsm4_encrypt_len(inputBytes);
+    if (outputBytes == 0 || outputBytes > bytes - VARSTR_HEADER_SIZE) {
+      taosMemoryFree(tmpTokenBuf);
+
+      return generateSyntaxErrMsg(&pCxt->msg, TSDB_CODE_PAR_VALUE_TOO_LONG, pSchema->name);
+    }
+
+    int32_t bufLen = outputBytes + VARSTR_HEADER_SIZE + 1;
+    *pData = taosMemoryMalloc(bufLen);
+    if (NULL == *pData) {
+      taosMemoryFree(tmpTokenBuf);
+
+      return terrno;
+    }
+
+    (void)memcpy(*pData, input, inputBytes);
+
+    int32_t keypaddedlen = tsm4_encrypt_len(keyBytes);
+    if (keypaddedlen == 0) {
+      taosMemoryFreeClear(*pData);
+      taosMemoryFree(tmpTokenBuf);
+      return generateSyntaxErrMsg(&pCxt->msg, TSDB_CODE_PAR_VALUE_TOO_LONG, pSchema->name);
+    }
+    char*   pKeyPaddingBuf = taosMemoryMalloc(keypaddedlen);
+    if (!pKeyPaddingBuf) {
+      taosMemoryFreeClear(*pData);
+      taosMemoryFree(tmpTokenBuf);
+
+      return terrno;
+    }
+    (void)memcpy(pKeyPaddingBuf, key, keyBytes);
+
+    int32_t len = taosSm4Encrypt(pKeyPaddingBuf, keyBytes, *pData, inputBytes);
+    if (len < 0) {
+      taosMemoryFree(pKeyPaddingBuf);
+      taosMemoryFreeClear(*pData);
+      *nData = 0;
+      taosMemoryFree(tmpTokenBuf);
+      return generateSyntaxErrMsg(&pCxt->msg, TSDB_CODE_PAR_INVALID_VARBINARY, pSchema->name);
+    }
+    *nData = len;
+
+    taosMemoryFree(pKeyPaddingBuf);
+  } else if (pToken->type == TK_SM4_DECRYPT) {
+    NEXT_VALID_TOKEN(*ppSql, *pToken);
+    if (TK_NK_LP != pToken->type) {
+      taosMemoryFree(tmpTokenBuf);
+
+      return buildSyntaxErrMsg(&pCxt->msg, "( expected", pToken->z);
+    }
+
+    NEXT_VALID_TOKEN(*ppSql, *pToken);
+    if (TK_NK_STRING != pToken->type && TK_NULL != pToken->type) {
+      taosMemoryFree(tmpTokenBuf);
+
+      return buildSyntaxErrMsg(&pCxt->msg, "string or null expected", pToken->z);
+    } else if (TK_NULL == pToken->type) {
+      NEXT_VALID_TOKEN(*ppSql, *pToken);
+      if (TK_NK_COMMA != pToken->type) {
+        taosMemoryFree(tmpTokenBuf);
+
+        return buildSyntaxErrMsg(&pCxt->msg, ", expected", pToken->z);
+      }
+
+      NEXT_VALID_TOKEN(*ppSql, *pToken);
+      if (TK_NK_STRING != pToken->type) {
+        taosMemoryFree(tmpTokenBuf);
+
+        return buildSyntaxErrMsg(&pCxt->msg, "key string expected", pToken->z);
+      }
+
+      NEXT_VALID_TOKEN(*ppSql, *pToken);
+      if (TK_NK_RP == pToken->type) {
+        pVal->flag = CV_FLAG_NULL;
+
+        taosMemoryFree(tmpTokenBuf);
+
+        return TSDB_CODE_SUCCESS;
+      } else {
+        taosMemoryFree(tmpTokenBuf);
+
+        return buildSyntaxErrMsg(&pCxt->msg, ") expected", pToken->z);
+      }
+    } else {
+      inputBytes = trimString(pToken->z, pToken->n, tmpTokenBuf, TSDB_MAX_BYTES_PER_ROW);
+      input = tmpTokenBuf;
+    }
+
+    NEXT_VALID_TOKEN(*ppSql, *pToken);
+    if (TK_NK_COMMA != pToken->type) {
+      taosMemoryFree(tmpTokenBuf);
+
+      return buildSyntaxErrMsg(&pCxt->msg, ", expected", pToken->z);
+    }
+
+    char*   key = NULL;
+    int32_t keyBytes = 0;
+    char    tmpKeyBuf[TSDB_MAX_BYTES_PER_ROW];
+
+    NEXT_VALID_TOKEN(*ppSql, *pToken);
+    if (TK_NK_STRING != pToken->type) {
+      taosMemoryFree(tmpTokenBuf);
+
+      return buildSyntaxErrMsg(&pCxt->msg, "key expected", pToken->z);
+    } else {
+      keyBytes = trimString(pToken->z, pToken->n, tmpKeyBuf, TSDB_MAX_BYTES_PER_ROW);
+      key = tmpKeyBuf;
+    }
+
+    NEXT_VALID_TOKEN(*ppSql, *pToken);
+    if (TK_NK_RP != pToken->type) {
+      taosMemoryFree(tmpTokenBuf);
+
+      return buildSyntaxErrMsg(&pCxt->msg, ") expected", pToken->z);
+    }
+
+    int32_t outputBytes = tsm4_encrypt_len(inputBytes);
+    if (outputBytes == 0 || outputBytes > bytes - VARSTR_HEADER_SIZE) {
+      taosMemoryFree(tmpTokenBuf);
+
+      return generateSyntaxErrMsg(&pCxt->msg, TSDB_CODE_PAR_VALUE_TOO_LONG, pSchema->name);
+    }
+
+    int32_t bufLen = outputBytes + VARSTR_HEADER_SIZE + 1;
+    *pData = taosMemoryMalloc(bufLen);
+    if (NULL == *pData) {
+      taosMemoryFree(tmpTokenBuf);
+
+      return terrno;
+    }
+
+    (void)memcpy(*pData, input, inputBytes);
+
+    int32_t keypaddedlen = tsm4_encrypt_len(keyBytes);
+    if (keypaddedlen == 0) {
+      taosMemoryFreeClear(*pData);
+      taosMemoryFree(tmpTokenBuf);
+      return generateSyntaxErrMsg(&pCxt->msg, TSDB_CODE_PAR_VALUE_TOO_LONG, pSchema->name);
+    }
+    char*   pKeyPaddingBuf = taosMemoryMalloc(keypaddedlen);
+    if (!pKeyPaddingBuf) {
+      taosMemoryFreeClear(*pData);
+      taosMemoryFree(tmpTokenBuf);
+
+      return terrno;
+    }
+    (void)memcpy(pKeyPaddingBuf, key, keyBytes);
+
+    int32_t len = taosSm4Decrypt(pKeyPaddingBuf, keyBytes, *pData, inputBytes);
+    if (len < 0) {
+      taosMemoryFree(pKeyPaddingBuf);
+      taosMemoryFreeClear(*pData);
+      *nData = 0;
+      taosMemoryFree(tmpTokenBuf);
+      return generateSyntaxErrMsg(&pCxt->msg, TSDB_CODE_PAR_INVALID_VARBINARY, pSchema->name);
+    }
+    *nData = len;
+
+    taosMemoryFree(pKeyPaddingBuf);
+  } else {
+    taosMemoryFree(tmpTokenBuf);
+
+    return buildSyntaxErrMsg(&pCxt->msg, "invalid identifier", pToken->z);
   }
+
+  taosMemoryFree(tmpTokenBuf);
+
+  pVal->flag = CV_FLAG_VALUE;
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t parseBinary(SInsertParseContext* pCxt, const char** ppSql, SToken* pToken, SColVal* pVal,
+                           SSchema* pSchema) {
+  if (pToken->type == TK_FROM_BASE64 || pToken->type == TK_TO_BASE64 || pToken->type == TK_MD5 ||
+      pToken->type == TK_SHA || pToken->type == TK_SHA1 || pToken->type == TK_SHA2 || pToken->type == TK_AES_ENCRYPT ||
+      pToken->type == TK_AES_DECRYPT || pToken->type == TK_SM4_ENCRYPT || pToken->type == TK_SM4_DECRYPT) {
+    return parseBinaryCrypto(pCxt, ppSql, pToken, pVal, pSchema);
+  }
+
+  int32_t   bytes = pSchema->bytes;
+  uint8_t** pData = &pVal->value.pData;
+  uint32_t* nData = &pVal->value.nData;
+
+  if (pToken->n + VARSTR_HEADER_SIZE > bytes) {
+    return generateSyntaxErrMsg(&pCxt->msg, TSDB_CODE_PAR_VALUE_TOO_LONG, pSchema->name);
+  }
+
+  *pData = taosMemoryMalloc(pToken->n);
+  if (NULL == *pData) {
+    return terrno;
+  }
+  memcpy(*pData, pToken->z, pToken->n);
+  *nData = pToken->n;
 
   pVal->flag = CV_FLAG_VALUE;
   return TSDB_CODE_SUCCESS;
@@ -1440,8 +1522,108 @@ _error:
   return TSDB_CODE_SUCCESS;
 }
 
+static bool isBinaryLiteralToken(const SToken* pToken) {
+  return pToken->type == TK_NK_BIN || pToken->type == TK_NK_HEX ||
+         pToken->type == TK_NK_BIT_LITERAL || pToken->type == TK_NK_HEX_LITERAL;
+}
+
+int32_t checkFileValueToken(const SToken* pToken, SMsgBuf* pMsgBuf) {
+  if (pToken->type == TK_NK_BIT_LITERAL || pToken->type == TK_NK_HEX_LITERAL ||
+      (isBinaryLiteralToken(pToken) && pToken->n > 1 && (pToken->z[0] == '+' || pToken->z[0] == '-') &&
+       isspace((unsigned char)pToken->z[1]))) {
+    return buildSyntaxErrMsg(pMsgBuf, "invalid data or symbol", pToken->z);
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+static bool isBinaryLiteralNumericTarget(int8_t type) {
+  return IS_NUMERIC_TYPE(type) || type == TSDB_DATA_TYPE_BOOL || type == TSDB_DATA_TYPE_TIMESTAMP;
+}
+
+static int32_t binaryLiteralNumericToken(const SToken* pToken, SToken* pNumeric, char* buf, size_t size) {
+  bool     negative = pToken->z[0] == '-';
+  uint32_t offset = negative || pToken->z[0] == '+';
+  while (offset < pToken->n && isspace((unsigned char)pToken->z[offset])) ++offset;
+  uint64_t value = 0;
+  int32_t  code = binaryLiteralToUInt64(pToken->z + offset, pToken->n - offset, &value);
+  if (code != TSDB_CODE_SUCCESS) return code;
+  if (negative && value > (uint64_t)INT64_MAX + 1) return TSDB_CODE_TSC_VALUE_OUT_OF_RANGE;
+
+  int32_t len = snprintf(buf, size, "%s%" PRIu64, negative ? "-" : "", value);
+  if (len < 0 || (size_t)len >= size) return TSDB_CODE_APP_ERROR;
+  *pNumeric = (SToken){.z = buf, .n = len, .type = TK_NK_INTEGER};
+  return TSDB_CODE_SUCCESS;
+}
+
+int32_t insParseBinaryLiteralBytes(const SToken* pToken, const SSchema* pSchema, SMsgBuf* pMsgBuf,
+                                   void* charsetCxt, uint8_t** ppData, uint32_t* pLen) {
+  if (pToken->z[0] == '+' || pToken->z[0] == '-') {
+    return buildSyntaxErrMsg(pMsgBuf, "invalid binary literal", pToken->z);
+  }
+
+  uint8_t* data = NULL;
+  uint32_t len = 0;
+  int32_t code = decodeBinaryLiteral(pToken->z, pToken->n, &data, &len);
+  if (code != TSDB_CODE_SUCCESS) return code;
+
+  int8_t type = pSchema->type;
+  if (IS_STR_DATA_BLOB(type)) {
+    if (len > TSDB_MAX_BLOB_LEN - BLOBSTR_HEADER_SIZE) {
+      code = TSDB_CODE_BLOB_VALUE_TOO_LONG;
+    }
+  } else if (type != TSDB_DATA_TYPE_NCHAR && len > pSchema->bytes - VARSTR_HEADER_SIZE) {
+    code = TSDB_CODE_PAR_VALUE_TOO_LONG;
+  }
+  if (code != TSDB_CODE_SUCCESS) {
+    taosMemoryFree(data);
+    if (code == TSDB_CODE_BLOB_VALUE_TOO_LONG) {
+      return pMsgBuf->buf == NULL ? code : generateSyntaxErrMsgExt(pMsgBuf, code, "%s", tstrerror(code));
+    }
+    return generateSyntaxErrMsg(pMsgBuf, code, pSchema->name);
+  }
+
+  if ((type == TSDB_DATA_TYPE_BINARY || type == TSDB_DATA_TYPE_NCHAR) && len > 0) {
+    int64_t capacity = (int64_t)len * TSDB_NCHAR_SIZE;
+    if (type == TSDB_DATA_TYPE_NCHAR && capacity > pSchema->bytes - VARSTR_HEADER_SIZE) {
+      capacity = pSchema->bytes - VARSTR_HEADER_SIZE;
+    }
+    if (capacity <= 0 || capacity > INT32_MAX) {
+      taosMemoryFree(data);
+      return generateSyntaxErrMsg(pMsgBuf, TSDB_CODE_PAR_VALUE_TOO_LONG, pSchema->name);
+    }
+    uint8_t* converted = taosMemoryMalloc(capacity);
+    if (converted == NULL) {
+      taosMemoryFree(data);
+      return terrno;
+    }
+    int32_t convertedLen = 0;
+    if (!taosMbsToUcs4((char*)data, len, (TdUcs4*)converted, capacity, &convertedLen, charsetCxt)) {
+      code = terrno;
+      taosMemoryFree(converted);
+      taosMemoryFree(data);
+      if (code == TAOS_SYSTEM_ERROR(E2BIG)) {
+        return generateSyntaxErrMsg(pMsgBuf, TSDB_CODE_PAR_VALUE_TOO_LONG, pSchema->name);
+      }
+      if (code == TAOS_SYSTEM_ERROR(EILSEQ) || code == TAOS_SYSTEM_ERROR(EINVAL)) {
+        return TSDB_CODE_CHARSET_CONVERT_ERROR;
+      }
+      return code;
+    }
+    if (type == TSDB_DATA_TYPE_NCHAR) {
+      taosMemoryFree(data);
+      data = converted;
+      len = convertedLen;
+    } else {
+      taosMemoryFree(converted);
+    }
+  }
+  *ppData = data;
+  *pLen = len;
+  return TSDB_CODE_SUCCESS;
+}
+
 static int32_t parseTagToken(const char** end, SToken* pToken, SSchema* pSchema, int16_t timePrec, STagVal* val,
-                             SMsgBuf* pMsgBuf, timezone_t tz, void* charsetCxt) {
+                             SMsgBuf* pMsgBuf, timezone_t tz, void* charsetCxt, bool fromFile) {
   int64_t  iv;
   uint64_t uv;
   char*    endptr = NULL;
@@ -1459,6 +1641,24 @@ static int32_t parseTagToken(const char** end, SToken* pToken, SSchema* pSchema,
 
   val->cid = pSchema->colId;
   val->type = pSchema->type;
+
+  if (!fromFile && isBinaryLiteralToken(pToken)) {
+    if (isBinaryLiteralNumericTarget(pSchema->type) || pToken->z[0] == '+' || pToken->z[0] == '-') {
+      if (IS_DECIMAL_TYPE(pSchema->type)) return TSDB_CODE_PAR_WRONG_VALUE_TYPE;
+      char numericBuf[32];
+      SToken numeric = {0};
+      code = binaryLiteralNumericToken(pToken, &numeric, numericBuf, sizeof(numericBuf));
+      if (code != TSDB_CODE_SUCCESS) return code;
+      return parseTagToken(end, &numeric, pSchema, timePrec, val, pMsgBuf, tz, charsetCxt, false);
+    }
+    if (pSchema->type == TSDB_DATA_TYPE_BINARY || pSchema->type == TSDB_DATA_TYPE_NCHAR ||
+        pSchema->type == TSDB_DATA_TYPE_VARBINARY) {
+      return insParseBinaryLiteralBytes(pToken, pSchema, pMsgBuf, charsetCxt, &val->pData, &val->nData);
+    }
+    if (!IS_STR_DATA_BLOB(pSchema->type)) {
+      return buildSyntaxErrMsg(pMsgBuf, "invalid binary literal target", pToken->z);
+    }
+  }
 
   switch (pSchema->type) {
     case TSDB_DATA_TYPE_BOOL: {
@@ -1661,7 +1861,10 @@ static int32_t parseTagToken(const char** end, SToken* pToken, SSchema* pSchema,
       break;
     }
     case TSDB_DATA_TYPE_TIMESTAMP: {
-      if (parseTime(end, pToken, timePrec, &iv, pMsgBuf, tz) != TSDB_CODE_SUCCESS) {
+      int32_t timeCode = parseTime(end, pToken, timePrec, &iv, pMsgBuf, tz);
+      if (timeCode != TSDB_CODE_SUCCESS) {
+        // An invalid NOW(fsp) keeps its translation-time parameter error and message.
+        if (timeCode == TSDB_CODE_FUNC_FUNTION_PARA_TYPE) return timeCode;
         return buildSyntaxErrMsg(pMsgBuf, "invalid timestamp", pToken->z);
       }
 
@@ -1698,7 +1901,7 @@ static int32_t parseBoundTagsClause(SInsertParseContext* pCxt, SVnodeModifyOpStm
 }
 
 int32_t parseTagValue(SMsgBuf* pMsgBuf, const char** pSql, uint8_t precision, SSchema* pTagSchema, SToken* pToken,
-                      SArray* pTagName, SArray* pTagVals, STag** pTag, timezone_t tz, void* charsetCxt) {
+                      SArray* pTagName, SArray* pTagVals, STag** pTag, timezone_t tz, void* charsetCxt, bool fromFile) {
   bool isNull = isNullValue(pTagSchema->type, pToken);
   if (!isNull && pTagName) {
     int32_t code = insTagNameAppend(pTagName, pTagSchema->name, pTagSchema->colId);
@@ -1706,6 +1909,9 @@ int32_t parseTagValue(SMsgBuf* pMsgBuf, const char** pSql, uint8_t precision, SS
   }
 
   if (pTagSchema->type == TSDB_DATA_TYPE_JSON) {
+    if (!fromFile && isBinaryLiteralToken(pToken)) {
+      return buildSyntaxErrMsg(pMsgBuf, "invalid json data", pToken->z);
+    }
     if (pToken->n > (TSDB_MAX_JSON_TAG_LEN - VARSTR_HEADER_SIZE) / TSDB_NCHAR_SIZE) {
       return buildSyntaxErrMsg(pMsgBuf, "json string too long than 4095", pToken->z);
     }
@@ -1720,7 +1926,7 @@ int32_t parseTagValue(SMsgBuf* pMsgBuf, const char** pSql, uint8_t precision, SS
   if (isNull) return 0;
 
   STagVal val = {0};
-  int32_t code = parseTagToken(pSql, pToken, pTagSchema, precision, &val, pMsgBuf, tz, charsetCxt);
+  int32_t code = parseTagToken(pSql, pToken, pTagSchema, precision, &val, pMsgBuf, tz, charsetCxt, fromFile);
   if (TSDB_CODE_SUCCESS == code) {
     if (NULL == taosArrayPush(pTagVals, &val)) {
       code = terrno;
@@ -1748,13 +1954,31 @@ static int32_t buildCreateTbReq(SVnodeModifyOpStmt* pStmt, STag* pTag, SArray* p
                              TSDB_DEFAULT_TABLE_TTL);
 }
 
+#if !defined(TD_ENTERPRISE) && !defined(TD_ASTRA)
+// Rejects SM4 crypto functions in the community build before any value/tag conversion runs, so
+// every insert path (column values, tags, inline create-table tag values) reports the same error
+// instead of silently storing the plaintext produced by the built-in no-op implementations.
+static int32_t communityOnlyCryptErrMsg(SMsgBuf* pMsgBuf, const SToken* pToken) {
+  return generateSyntaxErrMsgExt(pMsgBuf, TSDB_CODE_OPS_NOT_SUPPORT,
+                                 "%.*s is only supported in TDengine Enterprise edition", (int32_t)pToken->n,
+                                 pToken->z);
+}
+#endif
+
 int32_t checkAndTrimValue(SToken* pToken, char* tmpTokenBuf, SMsgBuf* pMsgBuf, int8_t type) {
+#if !defined(TD_ENTERPRISE) && !defined(TD_ASTRA)
+  if (pToken->type == TK_SM4_ENCRYPT || pToken->type == TK_SM4_DECRYPT) {
+    return communityOnlyCryptErrMsg(pMsgBuf, pToken);
+  }
+#endif
+
   if (pToken->type == TK_NK_QUESTION) {
     return buildInvalidOperationMsg(pMsgBuf, "insert into super table syntax is not supported for stmt");
   }
   if ((pToken->type != TK_NOW && pToken->type != TK_TODAY && pToken->type != TK_NK_INTEGER &&
        pToken->type != TK_NK_STRING && pToken->type != TK_NK_FLOAT && pToken->type != TK_NK_BOOL &&
        pToken->type != TK_NULL && pToken->type != TK_NK_HEX && pToken->type != TK_NK_OCT && pToken->type != TK_NK_BIN &&
+       pToken->type != TK_NK_BIT_LITERAL && pToken->type != TK_NK_HEX_LITERAL &&
        pToken->type != TK_NK_VARIABLE &&
        pToken->type != TK_FROM_BASE64 && pToken->type != TK_TO_BASE64 &&
        pToken->type != TK_MD5 && pToken->type != TK_SHA && pToken->type != TK_SHA1 && pToken->type != TK_SHA2 &&
@@ -1953,7 +2177,7 @@ static int32_t parseTagsClauseImpl(SInsertParseContext* pCxt, SVnodeModifyOpStmt
     }
     if (TSDB_CODE_SUCCESS == code) {
       code = parseTagValue(&pCxt->msg, &pStmt->pSql, precision, pTagSchema, &token, pTagName, pTagVals, &pTag,
-                           pCxt->pComCxt->timezone, pCxt->pComCxt->charsetCxt);
+                           pCxt->pComCxt->timezone, pCxt->pComCxt->charsetCxt, false);
     }
     if (pCxt->pComCxt->stmtBindVersion == 2) {
       pTagsIndex[numOfTags++] = pCxt->tags.pColIndex[i];
@@ -2756,6 +2980,23 @@ static int32_t parseSchemaClauseTop(SInsertParseContext* pCxt, SVnodeModifyOpStm
 
 static int32_t parseValueTokenImpl(SInsertParseContext* pCxt, const char** pSql, SToken* pToken, SSchema* pSchema,
                                    const SSchemaExt* pExtSchema, int16_t timePrec, SColVal* pVal) {
+  if (!pCxt->fromFile && isBinaryLiteralToken(pToken)) {
+    if (isBinaryLiteralNumericTarget(pSchema->type) || pToken->z[0] == '+' || pToken->z[0] == '-') {
+      char numericBuf[32];
+      SToken numeric = {0};
+      int32_t code = binaryLiteralNumericToken(pToken, &numeric, numericBuf, sizeof(numericBuf));
+      if (code != TSDB_CODE_SUCCESS) return code;
+      return parseValueTokenImpl(pCxt, pSql, &numeric, pSchema, pExtSchema, timePrec, pVal);
+    }
+    if (pSchema->type == TSDB_DATA_TYPE_BINARY || pSchema->type == TSDB_DATA_TYPE_NCHAR ||
+        pSchema->type == TSDB_DATA_TYPE_VARBINARY || IS_STR_DATA_BLOB(pSchema->type)) {
+      int32_t code = insParseBinaryLiteralBytes(pToken, pSchema, &pCxt->msg, pCxt->pComCxt->charsetCxt,
+                                               &pVal->value.pData, &pVal->value.nData);
+      if (code == TSDB_CODE_SUCCESS) pVal->flag = CV_FLAG_VALUE;
+      return code;
+    }
+    return buildSyntaxErrMsg(&pCxt->msg, "invalid binary literal target", pToken->z);
+  }
   switch (pSchema->type) {
     case TSDB_DATA_TYPE_BOOL: {
       if ((pToken->type == TK_NK_BOOL || pToken->type == TK_NK_STRING) && (pToken->n != 0)) {
@@ -2953,8 +3194,10 @@ static int32_t parseValueTokenImpl(SInsertParseContext* pCxt, const char** pSql,
       break;
     }
     case TSDB_DATA_TYPE_TIMESTAMP: {
-      if (parseTime(pSql, pToken, timePrec, &VALUE_GET_TRIVIAL_DATUM(&pVal->value), &pCxt->msg,
-                    pCxt->pComCxt->timezone) != TSDB_CODE_SUCCESS) {
+      int32_t timeCode = parseTime(pSql, pToken, timePrec, &VALUE_GET_TRIVIAL_DATUM(&pVal->value), &pCxt->msg,
+                                   pCxt->pComCxt->timezone);
+      if (timeCode != TSDB_CODE_SUCCESS) {
+        if (timeCode == TSDB_CODE_FUNC_FUNTION_PARA_TYPE) return timeCode;
         return buildSyntaxErrMsg(&pCxt->msg, "invalid timestamp", pToken->z);
       }
       break;
@@ -3116,7 +3359,7 @@ static int32_t processCtbTagsAfterCtbName(SInsertParseContext* pCxt, SVnodeModif
       if (code == TSDB_CODE_SUCCESS) {
         code = parseTagValue(&pCxt->msg, NULL, precision, pTagSchema, pTagToken, pStbRowsCxt->aTagNames,
                              pStbRowsCxt->aTagVals, &pStbRowsCxt->pTag, pCxt->pComCxt->timezone,
-                             pCxt->pComCxt->charsetCxt);
+                             pCxt->pComCxt->charsetCxt, pCxt->fromFile);
       }
     }
     if (code == TSDB_CODE_SUCCESS && !pStbRowsCxt->isJsonTag) {
@@ -3149,6 +3392,10 @@ static int32_t doGetStbRowValues(SInsertParseContext* pCxt, SVnodeModifyOpStmt* 
     const char* pTmpSql = *ppSql;
     bool        ignoreComma = false;
     NEXT_TOKEN_WITH_PREV_EXT(*ppSql, *pToken, &ignoreComma);
+
+    if (pCxt->fromFile && (code = checkFileValueToken(pToken, &pCxt->msg)) != TSDB_CODE_SUCCESS) {
+      break;
+    }
 
     if (ignoreComma) {
       code = buildSyntaxErrMsg(&pCxt->msg, "invalid data or symbol", pTmpSql);
@@ -3290,7 +3537,8 @@ static int32_t doGetStbRowValues(SInsertParseContext* pCxt, SVnodeModifyOpStmt* 
           if (code == TSDB_CODE_SUCCESS) {
             code = parseTagValue(&pCxt->msg, ppSql, precision, (SSchema*)pTagSchema, pToken,
                                  pCxt->tags.parseredTags->STagNames, pCxt->tags.parseredTags->pTagVals,
-                                 &pStbRowsCxt->pTag, pCxt->pComCxt->timezone, pCxt->pComCxt->charsetCxt);
+                                 &pStbRowsCxt->pTag, pCxt->pComCxt->timezone, pCxt->pComCxt->charsetCxt,
+                                 pCxt->fromFile);
           }
 
           pCxt->tags.parseredTags->pTagIndex[pCxt->tags.parseredTags->numOfTags++] = pCols->pColIndex[i] - numOfCols;
@@ -3335,7 +3583,8 @@ static int32_t doGetStbRowValues(SInsertParseContext* pCxt, SVnodeModifyOpStmt* 
             }
             if (code == TSDB_CODE_SUCCESS) {
               code = parseTagValue(&pCxt->msg, ppSql, precision, (SSchema*)pTagSchema, pToken, pTagNames, pTagVals,
-                                   &pStbRowsCxt->pTag, pCxt->pComCxt->timezone, pCxt->pComCxt->charsetCxt);
+                                   &pStbRowsCxt->pTag, pCxt->pComCxt->timezone, pCxt->pComCxt->charsetCxt,
+                                   pCxt->fromFile);
             }
           }
         } else if (pCols->pColIndex[i] == tbnameIdx) {
@@ -3352,9 +3601,16 @@ static int32_t doGetStbRowValues(SInsertParseContext* pCxt, SVnodeModifyOpStmt* 
     }
 
     if (code == TSDB_CODE_SUCCESS && i < pCols->numOfBound - 1) {
-      NEXT_VALID_TOKEN(*ppSql, *pToken);
-      if (TK_NK_COMMA != pToken->type) {
-        code = buildSyntaxErrMsg(&pCxt->msg, ", expected", pToken->z);
+      if (pStmt->pCsvParser && **ppSql == ',') {
+        pToken->n = 1;
+        pToken->type = TK_NK_COMMA;
+        pToken->z = (char*)*ppSql;
+        ++(*ppSql);
+      } else {
+        NEXT_VALID_TOKEN(*ppSql, *pToken);
+        if (TK_NK_COMMA != pToken->type) {
+          code = buildSyntaxErrMsg(&pCxt->msg, ", expected", pToken->z);
+        }
       }
     }
   }
@@ -3373,8 +3629,8 @@ static int32_t getStbRowValues(SInsertParseContext* pCxt, SVnodeModifyOpStmt* pS
   const char* pOrigSql = *ppSql;
 
   int32_t  code = TSDB_CODE_SUCCESS;
-  SToken   tagTokens[TSDB_MAX_TAGS] = {0};
-  SSchema* tagSchemas[TSDB_MAX_TAGS] = {0};
+  SToken   tagTokens[TSDB_MAX_TAGS];
+  SSchema* tagSchemas[TSDB_MAX_TAGS];
   int      numOfTagTokens = 0;
 
   code = doGetStbRowValues(pCxt, pStmt, ppSql, pStbRowsCxt, pToken, pCols, pSchemas, pExtSchemas, tagTokens, tagSchemas,
@@ -3556,6 +3812,20 @@ static int32_t parseStbBoundInfo(SVnodeModifyOpStmt* pStmt, SStbRowsDataContext*
   return TSDB_CODE_SUCCESS;
 }
 
+// The rows of one table in one batch are allocated from a single arena, which the batch data owns and
+// releases in one go. It is created on the first row of the batch, so a path that never builds rows
+// pays nothing for it.
+static int32_t insEnsureRowArena(SSubmitTbData* pData) {
+  if (pData->pRowArena != NULL) {
+    return TSDB_CODE_SUCCESS;
+  }
+  pData->pRowArena = tRowArenaCreate();
+  if (pData->pRowArena == NULL) {
+    return terrno;
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
 static int32_t parseOneStbRow(SInsertParseContext* pCxt, SVnodeModifyOpStmt* pStmt, const char** ppSql,
                               SStbRowsDataContext* pStbRowsCxt, bool* pGotRow, SToken* pToken,
                               STableDataCxt** ppTableDataCxt) {
@@ -3603,9 +3873,13 @@ static int32_t parseOneStbRow(SInsertParseContext* pCxt, SVnodeModifyOpStmt* pSt
     }
   }
   if (code == TSDB_CODE_SUCCESS && pCxt->pComCxt->stmtBindVersion == 0) {
+    code = insEnsureRowArena((*ppTableDataCxt)->pData);
+    TAOS_CHECK_GOTO(code, NULL, _return);
+
     SRow** pRow = taosArrayReserve((*ppTableDataCxt)->pData->aRowP, 1);
     if ((*ppTableDataCxt)->hasBlob) {
       SRowBuildScanInfo sinfo = {.hasBlob = 1, .scanType = ROW_BUILD_UPDATE};
+      sinfo.pArena = (*ppTableDataCxt)->pData->pRowArena;
       if ((*ppTableDataCxt)->pData->pBlobSet == NULL) {
         code = tBlobSetCreate(1024, 0, &(*ppTableDataCxt)->pData->pBlobSet);
         TAOS_CHECK_GOTO(code, NULL, _return);
@@ -3614,6 +3888,7 @@ static int32_t parseOneStbRow(SInsertParseContext* pCxt, SVnodeModifyOpStmt* pSt
                                (*ppTableDataCxt)->pData->pBlobSet, &sinfo);
     } else {
       SRowBuildScanInfo sinfo = {0};
+      sinfo.pArena = (*ppTableDataCxt)->pData->pRowArena;
       code = tRowBuild(pStbRowsCxt->aColVals, (*ppTableDataCxt)->pSchema, pRow, &sinfo);
     }
     if (TSDB_CODE_SUCCESS == code) {
@@ -3637,7 +3912,7 @@ _return:
 }
 
 static int parseOneRow(SInsertParseContext* pCxt, const char** pSql, STableDataCxt* pTableCxt, bool* pGotRow,
-                       SToken* pToken) {
+                       SToken* pToken, bool csvMode) {
   SBoundColInfo*    pCols = &pTableCxt->boundColsInfo;
   SSchema*          pSchemas = getTableColumnSchema(pTableCxt->pMeta);
   const SSchemaExt* pExtSchemas = getTableColumnExtSchema(pTableCxt->pMeta);
@@ -3648,6 +3923,9 @@ static int parseOneRow(SInsertParseContext* pCxt, const char** pSql, STableDataC
     const char* pOrigSql = *pSql;
     bool        ignoreComma = false;
     NEXT_TOKEN_WITH_PREV_EXT(*pSql, *pToken, &ignoreComma);
+    if (csvMode && (code = checkFileValueToken(pToken, &pCxt->msg)) != TSDB_CODE_SUCCESS) {
+      break;
+    }
     if (ignoreComma) {
       code = buildSyntaxErrMsg(&pCxt->msg, "invalid data or symbol", pOrigSql);
       break;
@@ -3705,26 +3983,40 @@ static int parseOneRow(SInsertParseContext* pCxt, const char** pSql, STableDataC
     }
 
     if (TSDB_CODE_SUCCESS == code && i < pCols->numOfBound - 1) {
-      NEXT_VALID_TOKEN(*pSql, *pToken);
-      if (TK_NK_COMMA != pToken->type) {
-        // ')' before all columns are consumed means the client has a stale schema with
-        // more columns than the server (e.g. after DROP COLUMN from another connection).
-        // Any other unexpected token is a genuine syntax error in the SQL.
-        if (!pCxt->forceUpdate && TK_NK_RP == pToken->type) {
-          code = TSDB_CODE_TDB_INVALID_TABLE_SCHEMA_VER;
-          parserWarn("QID:0x%" PRIx64 ", column number is smaller than %d, need retry", pCxt->pComCxt->requestId,
-                     pCols->numOfBound);
-        } else {
-          code = buildSyntaxErrMsg(&pCxt->msg, ", expected", pToken->z);
+      // A csv row uses a comma as the field separator, so consume it directly instead of running
+      // the tokenizer over it. Anything else (a space before the comma, an unexpected token) still
+      // goes through the tokenizer so the diagnostics stay the same.
+      if (csvMode && **pSql == ',') {
+        pToken->n = 1;
+        pToken->type = TK_NK_COMMA;
+        pToken->z = (char*)*pSql;
+        ++(*pSql);
+      } else {
+        NEXT_VALID_TOKEN(*pSql, *pToken);
+        if (TK_NK_COMMA != pToken->type) {
+          // ')' before all columns are consumed means the client has a stale schema with
+          // more columns than the server (e.g. after DROP COLUMN from another connection).
+          // Any other unexpected token is a genuine syntax error in the SQL.
+          if (!pCxt->forceUpdate && TK_NK_RP == pToken->type) {
+            code = TSDB_CODE_TDB_INVALID_TABLE_SCHEMA_VER;
+            parserWarn("QID:0x%" PRIx64 ", column number is smaller than %d, need retry", pCxt->pComCxt->requestId,
+                       pCols->numOfBound);
+          } else {
+            code = buildSyntaxErrMsg(&pCxt->msg, ", expected", pToken->z);
+          }
         }
       }
     }
   }
 
   if (TSDB_CODE_SUCCESS == code && pCxt->pComCxt->stmtBindVersion == 0) {
+    code = insEnsureRowArena(pTableCxt->pData);
+    TAOS_CHECK_RETURN(code);
+
     SRow** pRow = taosArrayReserve(pTableCxt->pData->aRowP, 1);
     if (pTableCxt->hasBlob) {
       SRowBuildScanInfo sinfo = {.hasBlob = 1, .scanType = ROW_BUILD_UPDATE};
+      sinfo.pArena = pTableCxt->pData->pRowArena;
       if (pTableCxt->pData->pBlobSet == NULL) {
         code = tBlobSetCreate(1024, 0, &pTableCxt->pData->pBlobSet);
         TAOS_CHECK_RETURN(code);
@@ -3732,6 +4024,7 @@ static int parseOneRow(SInsertParseContext* pCxt, const char** pSql, STableDataC
       code = tRowBuildWithBlob(pTableCxt->pValues, pTableCxt->pSchema, pRow, pTableCxt->pData->pBlobSet, &sinfo);
     } else {
       SRowBuildScanInfo sinfo = {0};
+      sinfo.pArena = pTableCxt->pData->pRowArena;
       code = tRowBuild(pTableCxt->pValues, pTableCxt->pSchema, pRow, &sinfo);
     }
     if (TSDB_CODE_SUCCESS == code) {
@@ -3767,7 +4060,7 @@ static int32_t parseValues(SInsertParseContext* pCxt, SVnodeModifyOpStmt* pStmt,
     bool gotRow = false;
     if (TSDB_CODE_SUCCESS == code) {
       if (!pStmt->stbSyntax) {
-        code = parseOneRow(pCxt, &pStmt->pSql, rowsDataCxt.pTableDataCxt, &gotRow, pToken);
+        code = parseOneRow(pCxt, &pStmt->pSql, rowsDataCxt.pTableDataCxt, &gotRow, pToken, false);
       } else {
         // foreach subtable
         STableDataCxt* pTableDataCxt = NULL;
@@ -3841,6 +4134,44 @@ static int32_t csvParserReadLine(SCsvParser* parser) {
       }
     }
 
+    // Outside a quoted field, and with no pending "content after closing quote" check, a run of
+    // bytes up to the next quote, CR or LF can be appended in one go. Commas are ordinary bytes
+    // here too; they only set the "start of field" flag, which is tracked while scanning. This
+    // replaces the per-byte state updates, the per-byte capacity check and the per-byte store
+    // with one memcpy per run, and usually cuts the runs per line from one per field to one per
+    // quoted field.
+    if (!inQuotes && !afterQuote) {
+      const char* start = parser->buffer + parser->bufferPos;
+      size_t      available = parser->bufferLen - parser->bufferPos;
+      size_t      span = 0;
+      bool        atFieldStart = fieldStart;
+      while (span < available) {
+        char c = start[span];
+        if (c == CSV_QUOTE_SINGLE || c == CSV_QUOTE_DOUBLE || c == '\r' || c == '\n') {
+          break;
+        }
+        // A comma opens a new field; a space leaves the flag alone, so `, "x"` still allows the
+        // quoted field to open; any other byte ends the start of the field.
+        if (c == CSV_DEFAULT_DELIMITER) {
+          atFieldStart = true;
+        } else if (c != ' ') {
+          atFieldStart = false;
+        }
+        ++span;
+      }
+      if (span > 0) {
+        code = csvParserExpandLineBuffer(parser, lineLen + span + 1);
+        if (code != TSDB_CODE_SUCCESS) {
+          break;
+        }
+        memcpy(parser->lineBuffer + lineLen, start, span);
+        lineLen += span;
+        parser->bufferPos += span;
+        fieldStart = atFieldStart;
+        continue;
+      }
+    }
+
     char ch = parser->buffer[parser->bufferPos++];
 
     // Handle quotes - support both single and double quotes
@@ -3857,6 +4188,17 @@ static int32_t csvParserReadLine(SCsvParser* parser) {
       fieldStart = false;
       afterQuote = false;
     } else if (inQuotes && ch == currentQuote) {
+      // Whether this quote closes the field or is the first half of a doubled quote is decided
+      // by the next byte, which may still be unread. Refill first: without it a doubled quote
+      // that straddles the input buffer boundary is taken for a closing quote and the row is
+      // rejected as an invalid CSV format.
+      if (parser->bufferPos >= parser->bufferLen && !parser->eof) {
+        code = csvParserFillBuffer(parser);
+        if (code != TSDB_CODE_SUCCESS) {
+          break;
+        }
+      }
+
       // Check for escaped quote (double quote)
       if (parser->bufferPos < parser->bufferLen && parser->buffer[parser->bufferPos] == currentQuote) {
         // Escaped quote - keep both quotes in line for subsequent processing
@@ -3919,11 +4261,16 @@ static int32_t csvParserReadLine(SCsvParser* parser) {
     parser->lineBuffer[lineLen++] = ch;
   }
 
-  if (code == TSDB_CODE_SUCCESS) {
+  if (code == TSDB_CODE_SUCCESS || code == TSDB_CODE_TSC_INVALID_INPUT) {
+    // The terminator sits one byte past the line content, and a line may be exactly
+    // lineBufferCapacity bytes long, so grow the buffer by that one byte first. Without this
+    // the NUL of a 64 KiB line is written past the end of the allocation.
+    int32_t expandCode = csvParserExpandLineBuffer(parser, lineLen + 1);
+    if (expandCode != TSDB_CODE_SUCCESS) {
+      return expandCode;
+    }
+    // On the invalid path this keeps the buffer readable for the error message.
     parser->lineBuffer[lineLen] = '\0';
-  } else if (code == TSDB_CODE_TSC_INVALID_INPUT) {
-    // Set a more descriptive error for invalid CSV format
-    parser->lineBuffer[lineLen] = '\0';  // Null-terminate for error reporting
   }
 
   return code;
@@ -3976,18 +4323,18 @@ static int32_t parseCsvFile(SInsertParseContext* pCxt, SVnodeModifyOpStmt* pStmt
     }
 
     // Skip empty lines
-    if (!pStmt->pCsvParser->lineBuffer || strlen(pStmt->pCsvParser->lineBuffer) == 0) {
+    if (!pStmt->pCsvParser->lineBuffer || pStmt->pCsvParser->lineBuffer[0] == 0) {
       firstLine = false;
       continue;
     }
 
-    bool   gotRow = false;
-    SToken token;
-    (void)strtolower(pStmt->pCsvParser->lineBuffer, pStmt->pCsvParser->lineBuffer);
+    bool        gotRow = false;
+    SToken      token;
     const char* pRow = pStmt->pCsvParser->lineBuffer;
 
     if (!pStmt->stbSyntax) {
-      code = parseOneRow(pCxt, (const char**)&pRow, rowsDataCxt.pTableDataCxt, &gotRow, &token);
+      code = parseOneRow(pCxt, (const char**)&pRow, rowsDataCxt.pTableDataCxt, &gotRow, &token,
+                         pStmt->pCsvParser != NULL);
     } else {
       STableDataCxt* pTableDataCxt = NULL;
       code = parseOneStbRow(pCxt, pStmt, (const char**)&pRow, rowsDataCxt.pStbRowsCxt, &gotRow, &token, &pTableDataCxt);
@@ -4041,7 +4388,9 @@ static int32_t parseDataFromFileImpl(SInsertParseContext* pCxt, SVnodeModifyOpSt
     }
   }
   int32_t numOfRows = 0;
+  pCxt->fromFile = true;
   int32_t code = parseCsvFile(pCxt, pStmt, rowsDataCxt, &numOfRows);
+  pCxt->fromFile = false;
   if (TSDB_CODE_SUCCESS == code) {
     pStmt->totalRowsNum += numOfRows;
     pStmt->totalTbNum += 1;
@@ -4137,6 +4486,9 @@ static int32_t parseDataClause(SInsertParseContext* pCxt, SVnodeModifyOpStmt* pS
       return parseFileClause(pCxt, pStmt, rowsDataCxt, &token);
     default:
       break;
+  }
+  if (isArchiveToken(&token)) {
+    return generateSyntaxErrMsg(&pCxt->msg, TSDB_CODE_PAR_ARCHIVE_INSERT_TARGET);
   }
   return buildSyntaxErrMsg(&pCxt->msg, "keyword VALUES or FILE is expected", token.z);
 }
@@ -4343,7 +4695,14 @@ static int32_t checkTableClauseFirstToken(SInsertParseContext* pCxt, SVnodeModif
     return code;
   }
 
-  if (TK_NK_ID != pTbName->type && TK_NK_STRING != pTbName->type && TK_NK_QUESTION != pTbName->type) {
+  // The VALUES pre-parser reads raw tokens before the grammar applies its identifier fallback.
+  bool isKeywordName = TK_MOD == pTbName->type || TK_DIV == pTbName->type;
+  if (isKeywordName) {
+    parserDebug("QID:0x%" PRIx64 ", accept keyword as table name: %.*s", pCxt->pComCxt->requestId, pTbName->n,
+                pTbName->z);
+  }
+  bool isTableIdentifier = TK_NK_ID == pTbName->type || isKeywordName;
+  if (!isTableIdentifier && TK_NK_STRING != pTbName->type && TK_NK_QUESTION != pTbName->type) {
     return buildSyntaxErrMsg(&pCxt->msg, "table_name is expected", pTbName->z);
   }
 
@@ -4374,7 +4733,7 @@ static int32_t checkTableClauseFirstToken(SInsertParseContext* pCxt, SVnodeModif
     return TSDB_CODE_SUCCESS;
   }
 
-  if (TK_NK_ID == pTbName->type) {
+  if (isTableIdentifier) {
     pCxt->stmtTbNameFlag |= IS_FIXED_VALUE;
   }
 
@@ -4813,45 +5172,50 @@ static int32_t initInsertQuery(SInsertParseContext* pCxt, SCatalogReq* pCatalogR
 
 static int32_t setRefreshMeta(SQuery* pQuery) {
   SVnodeModifyOpStmt* pStmt = (SVnodeModifyOpStmt*)pQuery->pRoot;
-  int32_t             code = 0;
 
   if (taosHashGetSize(pStmt->pTableNameHashObj) > 0) {
-    taosArrayDestroy(pQuery->pTableList);
-    pQuery->pTableList = taosArrayInit(taosHashGetSize(pStmt->pTableNameHashObj), sizeof(SName));
-    if (!pQuery->pTableList) {
-      code = terrno;
-    } else {
-      SName* pTable = taosHashIterate(pStmt->pTableNameHashObj, NULL);
-      while (NULL != pTable) {
-        if (NULL == taosArrayPush(pQuery->pTableList, pTable)) {
-          code = terrno;
-          taosHashCancelIterate(pStmt->pTableNameHashObj, pTable);
-          break;
-        }
-        pTable = taosHashIterate(pStmt->pTableNameHashObj, pTable);
+    if (pQuery->pTableList == NULL) {
+      pQuery->pTableList = taosArrayInit(taosHashGetSize(pStmt->pTableNameHashObj), sizeof(SName));
+      if (!pQuery->pTableList) {
+        return terrno;
       }
+    } else {
+      taosArrayClear(pQuery->pTableList);
+    }
+
+    SName* pTable = taosHashIterate(pStmt->pTableNameHashObj, NULL);
+    while (NULL != pTable) {
+      if (NULL == taosArrayPush(pQuery->pTableList, pTable)) {
+        int32_t code = terrno;
+        taosHashCancelIterate(pStmt->pTableNameHashObj, pTable);
+        return code;
+      }
+      pTable = taosHashIterate(pStmt->pTableNameHashObj, pTable);
     }
   }
 
-  if (TSDB_CODE_SUCCESS == code && taosHashGetSize(pStmt->pDbFNameHashObj) > 0) {
-    taosArrayDestroy(pQuery->pDbList);
-    pQuery->pDbList = taosArrayInit(taosHashGetSize(pStmt->pDbFNameHashObj), TSDB_DB_FNAME_LEN);
-    if (!pQuery->pDbList) {
-      code = terrno;
-    } else {
-      char* pDb = taosHashIterate(pStmt->pDbFNameHashObj, NULL);
-      while (NULL != pDb) {
-        if (NULL == taosArrayPush(pQuery->pDbList, pDb)) {
-          code = terrno;
-          taosHashCancelIterate(pStmt->pDbFNameHashObj, pDb);
-          break;
-        }
-        pDb = taosHashIterate(pStmt->pDbFNameHashObj, pDb);
+  if (taosHashGetSize(pStmt->pDbFNameHashObj) > 0) {
+    if (pQuery->pDbList == NULL) {
+      pQuery->pDbList = taosArrayInit(taosHashGetSize(pStmt->pDbFNameHashObj), TSDB_DB_FNAME_LEN);
+      if (!pQuery->pDbList) {
+        return terrno;
       }
+    } else {
+      taosArrayClear(pQuery->pDbList);
+    }
+
+    char* pDb = taosHashIterate(pStmt->pDbFNameHashObj, NULL);
+    while (NULL != pDb) {
+      if (NULL == taosArrayPush(pQuery->pDbList, pDb)) {
+        int32_t code = terrno;
+        taosHashCancelIterate(pStmt->pDbFNameHashObj, pDb);
+        return code;
+      }
+      pDb = taosHashIterate(pStmt->pDbFNameHashObj, pDb);
     }
   }
 
-  return code;
+  return 0;
 }
 
 // INSERT INTO

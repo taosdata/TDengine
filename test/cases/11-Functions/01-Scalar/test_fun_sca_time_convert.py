@@ -340,6 +340,65 @@ class TestFunScaTimeConvert:
         self.today_check_stb_tb()
 
 
+    def test_insert_current_time_arithmetic(self):
+        """Time arithmetic in INSERT
+
+        1. Write NOW and TODAY expressions to a nanosecond timestamp column
+        2. Verify the offsets of the stored timestamps across midnight
+
+        Since: v3.0.0.0
+
+        Labels: common,ci,integration,functional
+
+        Jira: None
+
+        """
+        db = "db_insert_current_time"
+        tdSql.execute(f"create database {db} precision 'ns'")
+        tdSql.execute(f"use {db}")
+        tdSql.execute("create table t (ts timestamp, id int)")
+
+        second_ns = 1_000_000_000
+        day_ns = 86_400 * second_ns
+        now_cases = (
+            ("now() - 2m", -120 * second_ns),
+            ("2d + now", 2 * day_ns),
+            ("now() + 2s", 2 * second_ns),
+        )
+        for case_id, (expression, offset) in enumerate(now_cases, 1):
+            before = time.time_ns()
+            tdSql.execute(f"insert into t values ({expression}, {case_id})")
+            after = time.time_ns()
+            tdSql.query(f"select ts from t where id = {case_id}")
+            tdSql.checkRows(1)
+            actual = tdSql.getData(0, 0)
+            assert before + offset <= actual <= after + offset, (
+                f"{expression}: expected {before + offset} <= {actual} <= {after + offset}"
+            )
+
+        today_cases = (
+            ("today() + 2b", 2),
+            ("today + 2a", 2_000_000),
+            ("today() - 2s", -2 * second_ns),
+            ("today - 2h", -7_200 * second_ns),
+            ("2w + today", 14 * day_ns),
+        )
+        for case_id, (expression, offset) in enumerate(today_cases, 1 + len(now_cases)):
+            tdSql.query("select cast(today() as bigint) from t limit 1")
+            before = tdSql.getData(0, 0)
+            tdSql.execute(f"insert into t values ({expression}, {case_id})")
+            tdSql.query("select cast(today() as bigint) from t limit 1")
+            after = tdSql.getData(0, 0)
+            tdSql.query(f"select ts from t where id = {case_id}")
+            tdSql.checkRows(1)
+            actual = tdSql.getData(0, 0)
+            assert actual in (before + offset, after + offset), (
+                f"{expression}: got {actual}, expected {before + offset} or {after + offset}"
+            )
+
+        tdSql.execute(f"drop database {db}")
+
+
     def create_database(self,tsql, dbName,dropFlag=1,vgroups=2,replica=1, duration:str='1d'):
         if dropFlag == 1:
             tsql.execute("drop database if exists %s"%(dbName))

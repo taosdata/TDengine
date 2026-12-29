@@ -40,12 +40,19 @@ int32_t qwBuildAndSendDropRsp(SRpcHandleInfo *pConn, int32_t code);
 int32_t qwBuildAndSendCancelRsp(SRpcHandleInfo *pConn, int32_t code);
 int32_t qwBuildAndSendFetchRsp(SQWTaskCtx *ctx, int32_t rspType, SRpcHandleInfo *pConn, void *pRsp, int32_t dataLength,
                                int32_t code);
+int32_t qwBuildAndSendFetchRspEx(SQWTaskCtx *ctx, int32_t rspType, SRpcHandleInfo *pConn, void *pRsp,
+                                 int32_t dataLength, int32_t code, SOutputData *pSegOut);
 void    qwBuildFetchRsp(void *msg, SOutputData *input, int32_t len, int32_t rawDataLen, bool qComplete);
 int32_t qwBuildAndSendCQueryMsg(QW_FPARAMS_DEF, SRpcHandleInfo *pConn, int32_t taskType);
+int32_t qwBuildAndSendParaCQueryMsg(QW_FPARAMS_DEF, SRpcHandleInfo *pConn, int32_t taskType, int32_t paraId,
+                                     uint64_t paraGeneration);
 int32_t qwBuildAndSendQueryRsp(int32_t rspType, SRpcHandleInfo *pConn, int32_t code, SQWTaskCtx *ctx);
-int32_t qwBuildAndSendExplainRsp(SRpcHandleInfo *pConn, SArray *pExecList);
+/* Builds the complete input coverage represented by one task output shard. */
+int32_t qwBuildOutputShardSourceRange(const SQWTaskCtx *ctx, int32_t outputShardId, SParaRange *pRange);
+int32_t qwBuildAndSendExplainRsp(SRpcHandleInfo *pConn, SArray *pExecList, SArray* pParaExecList);
 int32_t qwBuildAndSendErrorRsp(int32_t rspType, SRpcHandleInfo *pConn, int32_t code);
 void    qwFreeFetchRsp(SQWTaskCtx *ctx, void *msg);
+void    qwReleaseFetchRspPayload(SQWTaskCtx *ctx, void *msg);
 int32_t qwMallocFetchRsp(int8_t rpcMalloc, int32_t length, SRetrieveTableRsp **rsp);
 int32_t qwBuildAndSendHbRsp(SRpcHandleInfo *pConn, SSchedulerHbRsp *rsp, int32_t code);
 int32_t qwRegisterQueryBrokenLinkArg(QW_FPARAMS_DEF, SRpcHandleInfo *pConn);

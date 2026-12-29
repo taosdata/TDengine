@@ -258,9 +258,9 @@ static int32_t metaCheckDropTableReq(SMeta *pMeta, int64_t version, SVDropTbReq 
   // Vacuum internal (version < 0): verify pNameIdx[name] still maps to the caller's uid.
   // A new CREATE may have already reclaimed the name after ROLLBACK. In that case, the
   // old uid's entry is orphaned  -  we must NOT proceed or we would corrupt the new table.
-  if (version < 0 && pReq->uid != 0 && uidFromName != pReq->uid) {
+  if ((pReq->requireUidMatch || (version < 0 && pReq->uid != 0)) && uidFromName != pReq->uid) {
     metaULock(pMeta);
-    metaInfo("vgId:%d, %s: vacuum uid %" PRId64 " but pNameIdx[%s]=%" PRId64 " (name reclaimed), skip",
+    metaInfo("vgId:%d, %s: expected uid %" PRId64 " but pNameIdx[%s]=%" PRId64 ", skip drop",
              TD_VID(pMeta->pVnode), __func__, pReq->uid, pReq->name, uidFromName);
     return TSDB_CODE_TDB_TABLE_NOT_EXIST;
   }
@@ -299,6 +299,116 @@ static int32_t metaCheckDropTableReq(SMeta *pMeta, int64_t version, SVDropTbReq 
   pReq->suid = info.suid;
 
   return code;
+}
+
+// Strict stream-notification object protocol (DS 6.4). These checks verify the
+// name -> uid mapping and the entry identity WITHOUT the name-based back-fill
+// that metaCheckDropTableReq performs; a name reclaimed by a different uid must
+// never be clobbered, and a create may only replay when the expected identity
+// matches exactly.
+int32_t metaGetNameIdxUid(SMeta *pMeta, const char *name, tb_uid_t *pUid) {
+  TD_SEAM_RET(metaGetNameIdxUid, int32_t (*)(SMeta *, const char *, tb_uid_t *), (pMeta, name, pUid));
+  if (name == NULL || strlen(name) == 0 || pUid == NULL) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+
+  void   *value = NULL;
+  int32_t valueSize = 0;
+
+  metaRLock(pMeta);
+  int32_t code = tdbTbGet(pMeta->pNameIdx, name, strlen(name) + 1, &value, &valueSize);
+  metaULock(pMeta);
+  if (code != 0) {
+    return code;
+  }
+  *pUid = *(tb_uid_t *)value;
+  tdbFree(value);
+  return TSDB_CODE_SUCCESS;
+}
+
+static bool metaStreamNotifyTagsMatch(const STag *pStored, const SStreamNotifyObjectReq *pReq) {
+  const STag *pExpected = (const STag *)pReq->pTag;
+  if (pStored == NULL || pStored->nTag != 2 || tTagIsJson(pStored) || pReq->tagNum != 2 || pReq->tagLen <= 0 ||
+      tTagValidate(pExpected, pReq->tagLen) != TSDB_CODE_SUCCESS || pExpected->nTag != 2 ||
+      tTagIsJson(pExpected)) {
+    return false;
+  }
+
+  STagVal storedName = {.cid = 4}, expectedName = {.cid = 4};
+  STagVal storedId = {.cid = 5}, expectedId = {.cid = 5};
+  return tTagGet(pStored, &storedName) && tTagGet(pExpected, &expectedName) &&
+         storedName.type == TSDB_DATA_TYPE_VARCHAR && expectedName.type == TSDB_DATA_TYPE_VARCHAR &&
+         storedName.nData == expectedName.nData && memcmp(storedName.pData, expectedName.pData, storedName.nData) == 0 &&
+         tTagGet(pStored, &storedId) && tTagGet(pExpected, &expectedId) &&
+         storedId.type == TSDB_DATA_TYPE_BIGINT && expectedId.type == TSDB_DATA_TYPE_BIGINT &&
+         storedId.i64 == expectedId.i64;
+}
+
+int32_t metaCheckStreamNotifyCreateReq(SMeta *pMeta, SStreamNotifyObjectReq *pReq) {
+  tb_uid_t uidFromName = 0;
+  int32_t  code = metaGetNameIdxUid(pMeta, pReq->ctbName, &uidFromName);
+  if (code != TSDB_CODE_SUCCESS) {
+    if (code == TSDB_CODE_TDB_TABLE_NOT_EXIST || code == TSDB_CODE_NOT_FOUND) {
+      return META_NOTIFY_CREATE_PROCEED;  // name free -> create
+    }
+    return code;  // internal error
+  }
+
+  SMetaEntry *pExist = NULL;
+  metaRLock(pMeta);
+  int32_t fetchCode = metaFetchEntryByUid(pMeta, uidFromName, &pExist);
+  metaULock(pMeta);
+
+  // Another active txn's PRE_CREATE shadow holds this name: retryable conflict,
+  // regardless of whether the shadow uid matches ours (a commit/rollback will
+  // settle the name).
+  if (fetchCode == 0 && pExist != NULL && pExist->txnId != 0 && pExist->txnStatus == META_TXN_PRE_CREATE &&
+      pExist->txnId != pReq->txnId) {
+    metaFetchEntryFree(&pExist);
+    return META_NOTIFY_CREATE_CONFLICT;
+  }
+
+  if (uidFromName != pReq->ctbUid) {
+    metaFetchEntryFree(&pExist);
+    return META_NOTIFY_CREATE_REJECT;
+  }
+
+  if (pExist == NULL) {
+    // name -> uid matches our expected uid but the entry is gone: internal
+    // inconsistency. Let the create path surface the real result.
+    return META_NOTIFY_CREATE_PROCEED;
+  }
+
+  bool replay = pExist->type == TSDB_CHILD_TABLE && pExist->type == pReq->type &&
+                pExist->ctbEntry.suid == pReq->stbUid &&
+                metaStreamNotifyTagsMatch((const STag *)pExist->ctbEntry.pTags, pReq);
+  bool preparedReplay = replay && pReq->txnId != 0 && pExist->txnId == pReq->txnId &&
+                        pExist->txnStatus == META_TXN_PRE_CREATE;
+  metaFetchEntryFree(&pExist);
+
+  if (replay) {
+    if (preparedReplay) return META_NOTIFY_CREATE_PREPARED_REPLAY;
+    return META_NOTIFY_CREATE_REPLAY;  // identical identity -> idempotent success
+  }
+  metaDebug("notify child table:%s uid:%" PRId64 " has a different parent, type or ownership tags",
+            pReq->ctbName, pReq->ctbUid);
+  return META_NOTIFY_CREATE_REJECT;
+}
+
+int32_t metaCheckStreamNotifyDropReq(SMeta *pMeta, SStreamNotifyObjectReq *pReq) {
+  tb_uid_t uidFromName = 0;
+  int32_t  code = metaGetNameIdxUid(pMeta, pReq->ctbName, &uidFromName);
+  if (code != TSDB_CODE_SUCCESS) {
+    if (code == TSDB_CODE_TDB_TABLE_NOT_EXIST || code == TSDB_CODE_NOT_FOUND) {
+      return META_NOTIFY_DROP_SKIP_MISSING;  // already gone -> cleanup complete
+    }
+    return code;  // internal error (never map comm error to "missing")
+  }
+
+  if (uidFromName != pReq->ctbUid) {
+    return META_NOTIFY_DROP_SKIP_REPLACED;  // name reclaimed by a different object: do not clobber it
+  }
+  return META_NOTIFY_DROP_DELETE;
 }
 
 static int32_t metaCheckDropSuperTableReq(SMeta *pMeta, int64_t version, SVDropStbReq *pReq) {
@@ -896,6 +1006,9 @@ static int32_t metaBuildCreateNormalTableRsp(SMeta *pMeta, SMetaEntry *pEntry, S
     }
   }
 
+  // RECORD_RECV_TIME: the hidden column was already stripped by metaUpdateMetaRsp, before the tag schema is
+  // appended below (tags are placed right after numOfColumns).
+
   // owned tags (CREATE TABLE ... TAGS on a plain normal table): append the tag schema so the
   // client catalog does not cache a tag-less meta  -  same fix as the virtual-normal-table path.
   code = metaAppendNtbTagSchemaToRsp(pEntry, *ppRsp);
@@ -973,6 +1086,30 @@ static int32_t metaCreateNormalTable(SMeta *pMeta, int64_t version, SVCreateTbRe
     metaError("vgId:%d, %s failed at %s:%d since %s, version:%" PRId64 " name:%s", TD_VID(pMeta->pVnode), __func__,
               __FILE__, __LINE__, tstrerror(code), version, pReq->name);
     TAOS_RETURN(code);
+  }
+
+  // RECORD_RECV_TIME: recordRecvTime == 1 for a table that records the
+  // receive time. Append the hidden column (reserved column id, always last) to the schema, the column compress
+  // info and the ext schema. nextCid was computed above and is not affected.
+  if (pReq->recordRecvTime == 1 && pReq->ntb.schemaRow.nCols > 0 &&
+      !HAS_RECV_TIME_COL(pReq->ntb.schemaRow.pSchema, pReq->ntb.schemaRow.nCols)) {
+    int32_t n = pReq->ntb.schemaRow.nCols;
+    if (n + 1 + pReq->ntb.schemaTag.nCols > TSDB_MAX_COLUMNS_NON_VIRTUAL) {
+      TAOS_RETURN(TSDB_CODE_PAR_TOO_MANY_COLUMNS);
+    }
+    int32_t rowSize = TSDB_RECV_TIME_COL_BYTES;
+    for (int32_t i = 0; i < n; ++i) rowSize += pReq->ntb.schemaRow.pSchema[i].bytes;
+    if (rowSize > TSDB_MAX_BYTES_PER_ROW) {
+      TAOS_RETURN(TSDB_CODE_PAR_INVALID_ROW_LENGTH);
+    }
+    SColCmpr   *pCmpr = (pReq->colCmpr.pColCmpr != NULL && pReq->colCmpr.nCols == n) ? pReq->colCmpr.pColCmpr : NULL;
+    SExtSchema *pExt = pReq->pExtSchemas;
+    code = tAppendRecvTimeColumn(&pReq->ntb.schemaRow.pSchema, &pCmpr, &pExt, n);
+    if (pCmpr != NULL) pReq->colCmpr.pColCmpr = pCmpr;
+    pReq->pExtSchemas = pExt;
+    if (code != 0) TAOS_RETURN(code);
+    pReq->ntb.schemaRow.nCols = n + 1;
+    if (pCmpr != NULL) pReq->colCmpr.nCols = n + 1;
   }
 
   SMetaEntry entry = {
@@ -1585,6 +1722,8 @@ _exit:
 // Alter Normal Table
 
 int32_t metaCreateTable2(SMeta *pMeta, int64_t version, SVCreateTbReq *pReq, STableMetaRsp **ppRsp) {
+  TD_SEAM_RET(metaCreateTable2, int32_t (*)(SMeta *, int64_t, SVCreateTbReq *, STableMetaRsp **),
+              (pMeta, version, pReq, ppRsp));
   int32_t code = TSDB_CODE_SUCCESS;
   if (TSDB_CHILD_TABLE == pReq->type) {
     code = metaCreateChildTable(pMeta, version, pReq, ppRsp);
@@ -1705,10 +1844,13 @@ int32_t metaMarkTableTxnStatus(SMeta *pMeta, int64_t uid, int64_t txnId, int8_t 
     return code;
   }
 
+  atomic_add_fetch_64(&pMeta->tableEntryGen, 1);
   code = tdbTbUpsert(pMeta->pTbDb, &key, sizeof(key), newValue, encodeSize, pMeta->txn);
   taosMemoryFree(newValue);
   if (code == TSDB_CODE_SUCCESS && bumpVtableGen) {
-    metaBumpVtableGen(pMeta);
+    metaBumpVtableGenForEntry(pMeta, &entry);
+    metaDebug("vgId:%d, invalidated vc_cols metadata for uid:%" PRId64 ", type:%d, txnId:%" PRId64 ", status:%d",
+              TD_VID(pMeta->pVnode), uid, entry.type, txnId, txnStatus);
   }
   metaULock(pMeta);
   if (code) {
@@ -1930,6 +2072,7 @@ int32_t metaRollbackAlterTable(SMeta *pMeta, int64_t uid, int64_t prevVersion) {
     }
     metaReaderClear(&mr2);
   }
+  atomic_add_fetch_64(&pMeta->tableEntryGen, 1);
   code = tdbTbUpsert(pMeta->pUidIdx, &uid, sizeof(uid), &uidVal, sizeof(uidVal), pMeta->txn);
   if (code) {
     metaULock(pMeta);
@@ -2959,7 +3102,10 @@ int32_t metaAddTableColumn(SMeta *pMeta, int64_t version, SVAlterTbReq *pReq, ST
   SSchema        *pColumn;
   SExtSchema      extSchema = {0};
   pEntry->version = version;
-  for (int32_t i = 0; i < pSchema->nCols; i++) {
+  // the hidden RECORD_RECV_TIME column is internal and always the last one, excluded by the loop upper bound
+  int32_t nUserCols = pSchema->nCols;
+  if (HAS_RECV_TIME_COL(pSchema->pSchema, nUserCols)) nUserCols--;
+  for (int32_t i = 0; i < nUserCols; i++) {
     pColumn = &pSchema->pSchema[i];
     if (strncmp(pColumn->name, pReq->colName, TSDB_COL_NAME_LEN) == 0) {
       metaError("vgId:%d, %s failed at %s:%d since column %s already exists in table %s, version:%" PRId64,
@@ -3000,9 +3146,10 @@ int32_t metaAddTableColumn(SMeta *pMeta, int64_t version, SVAlterTbReq *pReq, ST
   pColumn->bytes = pReq->bytes;
   pColumn->type = pReq->type;
   pColumn->flags = pReq->flags;
-  if (pEntry->ntbEntry.ncid > INT16_MAX) {
-    metaError("vgId:%d, %s failed at %s:%d since column id %d exceeds max column id %d, version:%" PRId64,
-              TD_VID(pMeta->pVnode), __func__, __FILE__, __LINE__, pEntry->ntbEntry.ncid, INT16_MAX,
+  // user column ids must stay below the reserved id of the hidden receive-time column
+  if (pEntry->ntbEntry.ncid >= TSDB_RECV_TIME_COL_ID) {
+    metaError("vgId:%d, %s failed at %s:%d since column id %d reaches reserved column id %d, version:%" PRId64,
+              TD_VID(pMeta->pVnode), __func__, __FILE__, __LINE__, pEntry->ntbEntry.ncid, TSDB_RECV_TIME_COL_ID,
               version);
     metaFetchEntryFree(&pEntry);
     TAOS_RETURN(TSDB_CODE_VND_EXCEED_MAX_COL_ID);
@@ -3098,6 +3245,26 @@ int32_t metaAddTableColumn(SMeta *pMeta, int64_t version, SVAlterTbReq *pReq, ST
               __func__, __FILE__, __LINE__, tstrerror(code), version);
     metaFetchEntryFree(&pEntry);
     TAOS_RETURN(code);
+  }
+
+  // RECORD_RECV_TIME: the hidden column must stay the last one. The new column was appended behind it, so move the
+  // hidden entry back to the last slot of the schema, the column compress array and the ext schemas (each entry
+  // carries its own column id, so swapping the last two entries keeps every mapping intact).
+  if (pSchema->nCols >= 2 && nUserCols < pSchema->nCols - 1) {
+    int32_t  nLast = pSchema->nCols - 1;
+    SSchema  tmpSchema = pSchema->pSchema[nLast];
+    pSchema->pSchema[nLast] = pSchema->pSchema[nLast - 1];
+    pSchema->pSchema[nLast - 1] = tmpSchema;
+    if (pEntry->colCmpr.pColCmpr != NULL && pEntry->colCmpr.nCols == pSchema->nCols) {
+      SColCmpr tmpCmpr = pEntry->colCmpr.pColCmpr[nLast];
+      pEntry->colCmpr.pColCmpr[nLast] = pEntry->colCmpr.pColCmpr[nLast - 1];
+      pEntry->colCmpr.pColCmpr[nLast - 1] = tmpCmpr;
+    }
+    if (pEntry->pExtSchemas != NULL) {
+      SExtSchema tmpExt = pEntry->pExtSchemas[nLast];
+      pEntry->pExtSchemas[nLast] = pEntry->pExtSchemas[nLast - 1];
+      pEntry->pExtSchemas[nLast - 1] = tmpExt;
+    }
   }
 
   // do handle entry
@@ -3250,10 +3417,12 @@ int32_t metaAddTableTag(SMeta *pMeta, int64_t version, SVAlterTbReq *pReq, STabl
     metaFetchEntryFree(&pEntry);
     TAOS_RETURN(TSDB_CODE_PAR_INVALID_TAGS_LENGTH);
   }
-  // validate the column-id budget up front, before mutating the schema
-  if (pEntry->ntbEntry.ncid > INT16_MAX) {
-    metaError("vgId:%d, %s failed at %s:%d since column id %d exceeds max column id %d, version:%" PRId64,
-              TD_VID(pMeta->pVnode), __func__, __FILE__, __LINE__, pEntry->ntbEntry.ncid, INT16_MAX, version);
+  // validate the column-id budget up front, before mutating the schema; user column ids must stay below the
+  // reserved id of the hidden receive-time column
+  if (pEntry->ntbEntry.ncid >= TSDB_RECV_TIME_COL_ID) {
+    metaError("vgId:%d, %s failed at %s:%d since column id %d reaches reserved column id %d, version:%" PRId64,
+              TD_VID(pMeta->pVnode), __func__, __FILE__, __LINE__, pEntry->ntbEntry.ncid, TSDB_RECV_TIME_COL_ID,
+              version);
     metaFetchEntryFree(&pEntry);
     TAOS_RETURN(TSDB_CODE_VND_EXCEED_MAX_COL_ID);
   }
@@ -3554,14 +3723,17 @@ int32_t metaDropTableColumn(SMeta *pMeta, int64_t version, SVAlterTbReq *pReq, S
   SSchema        *pColumn = NULL;
   SSchema         tColumn;
   int32_t         iColumn = 0;
-  for (; iColumn < pSchema->nCols; iColumn++) {
+  // the hidden RECORD_RECV_TIME column is internal and always the last one, excluded by the loop upper bound
+  int32_t nUserCols = pSchema->nCols;
+  if (HAS_RECV_TIME_COL(pSchema->pSchema, nUserCols)) nUserCols--;
+  for (; iColumn < nUserCols; iColumn++) {
     pColumn = &pSchema->pSchema[iColumn];
     if (strncmp(pColumn->name, pReq->colName, TSDB_COL_NAME_LEN) == 0) {
       break;
     }
   }
 
-  if (iColumn == pSchema->nCols) {
+  if (iColumn == nUserCols) {
     metaError("vgId:%d, %s failed at %s:%d since column %s not found in table %s, version:%" PRId64,
               TD_VID(pMeta->pVnode), __func__, __FILE__, __LINE__, pReq->colName, pReq->tbName, version);
     metaFetchEntryFree(&pEntry);
@@ -3735,7 +3907,10 @@ int32_t metaAlterTableColumnName(SMeta *pMeta, int64_t version, SVAlterTbReq *pR
   SSchemaWrapper *pSchema = &pEntry->ntbEntry.schemaRow;
   SSchema        *pColumn = NULL;
   int32_t         iColumn = 0;
-  for (int32_t i = 0; i < pSchema->nCols; i++) {
+  // the hidden RECORD_RECV_TIME column is internal and always the last one, excluded by the loop upper bound
+  int32_t nUserCols = pSchema->nCols;
+  if (HAS_RECV_TIME_COL(pSchema->pSchema, nUserCols)) nUserCols--;
+  for (int32_t i = 0; i < nUserCols; i++) {
     if (strncmp(pSchema->pSchema[i].name, pReq->colName, TSDB_COL_NAME_LEN) == 0) {
       pColumn = &pSchema->pSchema[i];
       iColumn = i;
@@ -3989,7 +4164,14 @@ int32_t metaAlterTableColumnBytes(SMeta *pMeta, int64_t version, SVAlterTbReq *p
   SSchema        *pColumn = NULL;
   int32_t         iColumn = 0;
   int32_t         rowSize = 0;
-  for (int32_t i = 0; i < pSchema->nCols; i++) {
+  // the hidden RECORD_RECV_TIME column is internal and always the last one: it is never matched by name (excluded by
+  // the loop upper bound) but it still takes row length
+  int32_t nUserCols = pSchema->nCols;
+  if (HAS_RECV_TIME_COL(pSchema->pSchema, nUserCols)) {
+    nUserCols--;
+    rowSize += pSchema->pSchema[nUserCols].bytes;
+  }
+  for (int32_t i = 0; i < nUserCols; i++) {
     if (strncmp(pSchema->pSchema[i].name, pReq->colName, TSDB_COL_NAME_LEN) == 0) {
       pColumn = &pSchema->pSchema[i];
       iColumn = i;
@@ -5129,6 +5311,10 @@ static int32_t metaGetChildUidsByTagCond(SMeta *pMeta, tb_uid_t suid, SNode *pTa
         .metaFilterCreateTime = metaFilterCreateTime,
         .metaFilterTableName = metaFilterTableName,
         .metaFilterTtl = metaFilterTtl,
+        // Search the JSON tag index under the meta read lock: the caller does not hold pMeta->lock here, and a
+        // concurrent "compact ... meta_only" could close and reopen pMeta->pTagIvtIdx, so the pointer taken above
+        // (metaArg.ivtIdx) must not be searched directly.
+        .metaJsonIndexSearch = metaJsonIndexSearch,
     };
 
     SIdxFltStatus idxStatus = SFLT_NOT_INDEX;
@@ -5602,6 +5788,50 @@ int32_t metaUpdateTableOptions2(SMeta *pMeta, int64_t version, SVAlterTbReq *pRe
       pEntry->ctbEntry.commentLen = pReq->newCommentLen;
     }
   } else if (pEntry->type == TSDB_NORMAL_TABLE) {
+    // RECORD_RECV_TIME: recordRecvTime is 0 or 1 for a normal table. Add or remove the
+    // hidden receive-time column (reserved id, always last) when it differs from the current schema.
+    if (pReq->recordRecvTime == 0 || pReq->recordRecvTime == 1) {
+      SSchemaWrapper *pSchema = &pEntry->ntbEntry.schemaRow;
+      int32_t         n = pSchema->nCols;
+      bool            has = HAS_RECV_TIME_COL(pSchema->pSchema, n);
+      bool            want = (pReq->recordRecvTime == 1);
+      if (want && !has) {
+        // same invariant as metaAddTableColumn: a user column id must stay below the reserved id of the hidden column
+        if (pEntry->ntbEntry.ncid >= TSDB_RECV_TIME_COL_ID) {
+          metaError("vgId:%d, %s failed at %s:%d since next column id %d reaches reserved column id %d, version:%" PRId64,
+                    TD_VID(pMeta->pVnode), __func__, __FILE__, __LINE__, pEntry->ntbEntry.ncid,
+                    TSDB_RECV_TIME_COL_ID, version);
+          metaFetchEntryFree(&pEntry);
+          TAOS_RETURN(TSDB_CODE_VND_EXCEED_MAX_COL_ID);
+        }
+        if (n + 1 + pEntry->ntbEntry.schemaTag.nCols > TSDB_MAX_COLUMNS_NON_VIRTUAL) {
+          metaFetchEntryFree(&pEntry);
+          TAOS_RETURN(TSDB_CODE_PAR_TOO_MANY_COLUMNS);
+        }
+        int32_t rowSize = TSDB_RECV_TIME_COL_BYTES;
+        for (int32_t i = 0; i < n; ++i) rowSize += pSchema->pSchema[i].bytes;
+        if (rowSize > TSDB_MAX_BYTES_PER_ROW) {
+          metaFetchEntryFree(&pEntry);
+          TAOS_RETURN(TSDB_CODE_PAR_INVALID_ROW_LENGTH);
+        }
+        SColCmpr   *pCmpr = (pEntry->colCmpr.pColCmpr != NULL && pEntry->colCmpr.nCols == n) ? pEntry->colCmpr.pColCmpr : NULL;
+        SExtSchema *pExt = pEntry->pExtSchemas;
+        code = tAppendRecvTimeColumn(&pSchema->pSchema, &pCmpr, &pExt, n);
+        if (pCmpr != NULL) pEntry->colCmpr.pColCmpr = pCmpr;
+        pEntry->pExtSchemas = pExt;
+        if (code != 0) {
+          metaFetchEntryFree(&pEntry);
+          TAOS_RETURN(code);
+        }
+        if (pCmpr != NULL) pEntry->colCmpr.nCols = n + 1;
+        pSchema->nCols = n + 1;
+        pSchema->version++;
+      } else if (!want && has) {
+        pSchema->nCols = n - 1;
+        if (pEntry->colCmpr.nCols == n) pEntry->colCmpr.nCols = n - 1;
+        pSchema->version++;
+      }
+    }
     if (pReq->updateTTL) {
       pEntry->ntbEntry.ttlDays = pReq->newTTL;
     }
@@ -6916,7 +7146,7 @@ int32_t metaAddIndexToSuperTable(SMeta *pMeta, int64_t version, SVCreateStbReq *
     metaError("vgId:%d, %s failed at %s:%d since %s, uid:%" PRId64 " name:%s version:%" PRId64, TD_VID(pMeta->pVnode),
               __func__, __FILE__, __LINE__, tstrerror(code), pEntry->uid, pReq->name, version);
     metaFetchEntryFree(&pEntry);
-    TAOS_RETURN(TSDB_CODE_INVALID_MSG);
+    TAOS_RETURN(code);
   } else {
     metaInfo("vgId:%d, table %s uid %" PRId64 " is updated, version:%" PRId64, TD_VID(pMeta->pVnode), pReq->name,
              pEntry->uid, version);

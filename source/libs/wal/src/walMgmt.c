@@ -215,7 +215,24 @@ SWal *walOpen(const char *path, SWalCfg *pCfg) {
   if (code < 0) {
     wWarn("vgId:%d, failed to load meta, code:0x%x", pWal->cfg.vgId, code);
   }
-  if (pWal->cfg.level != TAOS_WAL_SKIP) {
+  /*
+   * A level-0 WAL normally only holds the skip-mode placeholder files. If a segment written
+   * after a switch to a persistent level remains (the vnode config may not have survived an
+   * abrupt stop), repair it as a normal WAL so the recovered last version matches the files
+   * instead of the stale meta.
+   */
+  bool hasRealSegment = false;
+  if (pWal->cfg.level == TAOS_WAL_SKIP && pWal->fileInfoSet != NULL) {
+    int32_t numOfFiles = (int32_t)taosArrayGetSize(pWal->fileInfoSet);
+    for (int32_t i = 0; i < numOfFiles; ++i) {
+      SWalFileInfo* pInfo = (SWalFileInfo*)taosArrayGet(pWal->fileInfoSet, i);
+      if (pInfo != NULL && pInfo->firstVer >= 0) {
+        hasRealSegment = true;
+        break;
+      }
+    }
+  }
+  if (pWal->cfg.level != TAOS_WAL_SKIP || hasRealSegment) {
     code = walCheckAndRepairMeta(pWal);
     if (code < 0) {
       wError("vgId:%d, cannot open wal since repair meta file failed since %s", pWal->cfg.vgId, tstrerror(code));
@@ -229,7 +246,7 @@ SWal *walOpen(const char *path, SWalCfg *pCfg) {
     }
 
     // Open .txn files and recover any missing entries (after main WAL repair).
-    if (pWal->cfg.enableTxnFile) {
+    if (pWal->cfg.level != TAOS_WAL_SKIP && pWal->cfg.enableTxnFile) {
       code = walTxnFilesOpen(pWal);
       if (code != TSDB_CODE_SUCCESS) {
         wWarn("vgId:%d, walTxnFilesOpen failed since %s, disabling .txn support", pWal->cfg.vgId, tstrerror(code));
@@ -277,10 +294,12 @@ _err:
 int32_t walAlter(SWal *pWal, SWalCfg *pCfg) {
   if (pWal == NULL) TAOS_RETURN(TSDB_CODE_APP_ERROR);
 
+  TAOS_UNUSED(taosThreadRwlockWrlock(&pWal->mutex));
   if (pWal->cfg.level == pCfg->level && pWal->cfg.fsyncPeriod == pCfg->fsyncPeriod &&
       pWal->cfg.retentionPeriod == pCfg->retentionPeriod && pWal->cfg.retentionSize == pCfg->retentionSize) {
     wDebug("vgId:%d, walLevel:%d fsync:%d walRetentionPeriod:%d walRetentionSize:%" PRId64 " not change",
            pWal->cfg.vgId, pWal->cfg.level, pWal->cfg.fsyncPeriod, pWal->cfg.retentionPeriod, pWal->cfg.retentionSize);
+    TAOS_UNUSED(taosThreadRwlockUnlock(&pWal->mutex));
 
     TAOS_RETURN(TSDB_CODE_SUCCESS);
   }
@@ -292,6 +311,22 @@ int32_t walAlter(SWal *pWal, SWalCfg *pCfg) {
 
   if (pWal->cfg.level == TAOS_WAL_SKIP && pCfg->level != TAOS_WAL_SKIP) {
     wInfo("vgId:%d, remove all wals, path:%s", pWal->cfg.vgId, pWal->path);
+    /*
+     * The skip level keeps placeholder files and one placeholder file-info entry. Close those
+     * handles and drop the placeholder state before deleting the directory, so the next append
+     * opens a normal segment at vers.lastVer + 1 instead of writing through handles whose files
+     * were just unlinked.
+     */
+    walTxnFilesClose(pWal);
+    TAOS_UNUSED(taosCloseFile(&pWal->pLogFile));
+    TAOS_UNUSED(taosCloseFile(&pWal->pIdxFile));
+    pWal->pLogFile = NULL;
+    pWal->pIdxFile = NULL;
+    taosArrayClear(pWal->fileInfoSet);
+    taosArrayClear(pWal->toDeleteFiles);
+    pWal->writeCur = -1;
+    pWal->totSize = 0;
+    pWal->lastRollSeq = -1;
     taosRemoveDir(pWal->path);
     if (taosMkDir(pWal->path) != 0) {
       wError("vgId:%d, path:%s, failed to create directory since %s", pWal->cfg.vgId, pWal->path, tstrerror(terrno));
@@ -305,6 +340,7 @@ int32_t walAlter(SWal *pWal, SWalCfg *pCfg) {
 
   pWal->fsyncSeq = pCfg->fsyncPeriod / 1000;
   if (pWal->fsyncSeq <= 0) pWal->fsyncSeq = 1;
+  TAOS_UNUSED(taosThreadRwlockUnlock(&pWal->mutex));
 
   TAOS_RETURN(TSDB_CODE_SUCCESS);
 }

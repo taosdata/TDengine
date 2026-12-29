@@ -252,6 +252,10 @@ class TestShowDiskInfo:
         for vgid in range(2, 2+self.vgroups):
             tsdb_path = os.path.join(self.dnode_path, path, "vnode", f"vnode{vgid}", "tsdb")
             size += self.get_disk_usage(tsdb_path)
+            # last.db is reported separately as ins_disk_usage.cache_rdb
+            last_path = os.path.join(tsdb_path, "last")
+            if os.path.isdir(last_path):
+                size -= self.get_disk_usage(last_path)
         return int(size/1024)
 
     def _value_check(self, size1, size2, threshold=1000):

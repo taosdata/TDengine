@@ -101,6 +101,7 @@ typedef struct {
   FItem            fp;
   void            *param;
   SQWorkerPoolType poolType;
+  bool             preferContinuousQuery;
   bool             stopNoWaitQueue;
   int32_t          threadCategory;  // EThreadCategory or -1 for no affinity
 } SSingleWorkerCfg;
@@ -174,6 +175,8 @@ typedef struct SQueryAutoQWorkerPool {
   SList                          *exitedWorkers;
   STaosQset                      *qset;
   struct SQueryAutoQWorkerPoolCB *pCb;
+  SQueryGroupScheduleState        querySchedule;
+  bool                            preferContinuousQuery;
   bool                            stopNoWaitQueue;
   volatile bool                   exit;
   int32_t                         threadCategory;  // EThreadCategory or -1 for no affinity

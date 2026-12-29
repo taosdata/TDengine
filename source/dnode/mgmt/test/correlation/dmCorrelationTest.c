@@ -188,7 +188,7 @@ int32_t p14MockSchedulerFetchRows(int64_t jobId, SSchedulerReq* pReq) {
     return TSDB_CODE_SUCCESS;
   }
   if (MOCK_REMOTE_ERROR == step) {
-    pReq->fetchFp(NULL, pReq->cbParam, TSDB_CODE_QRY_JOB_NOT_EXIST);
+    pReq->fetchFp(NULL, pReq->cbParam, TSDB_CODE_QRY_JOB_NOT_EXIST, 0);
     return TSDB_CODE_SUCCESS;
   }
   SRetrieveTableRsp* pRsp = (MOCK_ONE_MORE == step || MOCK_ONE_DONE == step)
@@ -197,7 +197,7 @@ int32_t p14MockSchedulerFetchRows(int64_t jobId, SSchedulerReq* pReq) {
     return terrno;
   }
   pRsp->completed = MOCK_EMPTY_DONE == step || MOCK_ONE_DONE == step;
-  pReq->fetchFp(pRsp, pReq->cbParam, TSDB_CODE_SUCCESS);  // Callback before fetch returns.
+  pReq->fetchFp(pRsp, pReq->cbParam, TSDB_CODE_SUCCESS, 0);  // Callback before fetch returns.
   return TSDB_CODE_SUCCESS;
 }
 
@@ -222,7 +222,7 @@ void p14MockSchedulerFreeJob(int64_t* pJobId, int32_t code) {
   if (NULL != mockScheduler.fetchCallback) {
     SRetrieveTableRsp* pRsp = makeOneRowRsp(42);
     mockScheduler.lateFetchHasPayload = NULL != pRsp;
-    mockScheduler.fetchCallback(pRsp, mockScheduler.pFetchCallback, TSDB_CODE_SUCCESS);
+    mockScheduler.fetchCallback(pRsp, mockScheduler.pFetchCallback, TSDB_CODE_SUCCESS, 0);
     ++mockScheduler.lateFetchCount;
   }
   if (mockScheduler.delayedRelease &&
@@ -509,17 +509,17 @@ int main(void) {
   call.code = TSDB_CODE_SUCCESS;
   call.state = CORRELATION_CALL_FETCHING;
   call.fetchInFlight = true;
-  dmCorrelationFetchCallback(taosMemoryCalloc(1, sizeof(SRetrieveTableRsp)), &call, TSDB_CODE_SUCCESS);
+  dmCorrelationFetchCallback(taosMemoryCalloc(1, sizeof(SRetrieveTableRsp)), &call, TSDB_CODE_SUCCESS, 0);
   CHECK(call.fetchDone && !call.fetchInFlight && NULL != call.pFetchRsp);
   call.state = CORRELATION_CALL_TERMINAL;
-  dmCorrelationFetchCallback(taosMemoryCalloc(1, sizeof(SRetrieveTableRsp)), &call, TSDB_CODE_SUCCESS);
+  dmCorrelationFetchCallback(taosMemoryCalloc(1, sizeof(SRetrieveTableRsp)), &call, TSDB_CODE_SUCCESS, 0);
   CHECK(NULL != call.pFetchRsp && CORRELATION_CALL_TERMINAL == call.state);
   taosMemoryFree(call.pFetchRsp);
   call.pFetchRsp = NULL;
   call.fetchDone = false;
   call.fetchInFlight = true;
   call.state = CORRELATION_CALL_FETCHING;
-  dmCorrelationFetchCallback(NULL, &call, TSDB_CODE_QRY_JOB_NOT_EXIST);
+  dmCorrelationFetchCallback(NULL, &call, TSDB_CODE_QRY_JOB_NOT_EXIST, 0);
   CHECK(call.fetchDone && !call.fetchInFlight && CORRELATION_CALL_TERMINAL == call.state);
   CHECK(TSDB_CODE_QRY_JOB_NOT_EXIST == call.code && NULL == call.pFetchRsp);
   CHECK(TSDB_CODE_SUCCESS == tsem_destroy(&call.ready));
@@ -541,7 +541,7 @@ int main(void) {
   SRetrieveTableRsp* pEarlyRsp = taosMemoryCalloc(1, sizeof(SRetrieveTableRsp));
   CHECK(NULL != pEarlyRsp);
   pEarlyRsp->completed = true;
-  dmCorrelationFetchCallback(pEarlyRsp, &earlyCall, TSDB_CODE_SUCCESS);
+  dmCorrelationFetchCallback(pEarlyRsp, &earlyCall, TSDB_CODE_SUCCESS, 0);
   CHECK(TSDB_CODE_SUCCESS == dmWaitCorrelationCall(&earlyCall, CORRELATION_WAIT_FETCH, &wait, &blocked));
   CHECK(!blocked && earlyCall.fetchDone && !earlyCall.fetchInFlight && earlyCall.pFetchRsp == pEarlyRsp);
   taosMemoryFree(earlyCall.pFetchRsp);
@@ -559,7 +559,7 @@ int main(void) {
   CHECK(TSDB_CODE_QRY_JOB_NOT_EXIST == failedCall.code && CORRELATION_CALL_TERMINAL == failedCall.state);
   failedCall.fetchInFlight = true;
   dmCorrelationFetchCallback(taosMemoryCalloc(1, sizeof(SRetrieveTableRsp)), &failedCall,
-                             TSDB_CODE_SUCCESS);
+                             TSDB_CODE_SUCCESS, 0);
   CHECK(NULL == failedCall.pFetchRsp && !failedCall.fetchDone);
   CHECK(TSDB_CODE_SUCCESS == tsem_destroy(&failedCall.ready));
   CHECK(TSDB_CODE_SUCCESS == taosThreadMutexDestroy(&failedCall.lock));
@@ -629,10 +629,10 @@ int main(void) {
   identityCallA.fetchInFlight = true;
   identityCallB.state = CORRELATION_CALL_FETCHING;
   identityCallB.fetchInFlight = true;
-  dmCorrelationFetchCallback(taosMemoryCalloc(1, sizeof(SRetrieveTableRsp)), &identityCallA, TSDB_CODE_SUCCESS);
+  dmCorrelationFetchCallback(taosMemoryCalloc(1, sizeof(SRetrieveTableRsp)), &identityCallA, TSDB_CODE_SUCCESS, 0);
   CHECK(NULL == identityCallA.pFetchRsp && TSDB_CODE_QRY_TASK_CANCELLED == identityCallA.code);
   CHECK(!identityCallB.fetchDone && NULL == identityCallB.pFetchRsp);
-  dmCorrelationFetchCallback(taosMemoryCalloc(1, sizeof(SRetrieveTableRsp)), &identityCallB, TSDB_CODE_SUCCESS);
+  dmCorrelationFetchCallback(taosMemoryCalloc(1, sizeof(SRetrieveTableRsp)), &identityCallB, TSDB_CODE_SUCCESS, 0);
   CHECK(identityCallB.fetchDone && NULL != identityCallB.pFetchRsp && TSDB_CODE_SUCCESS == identityCallB.code);
   taosMemoryFree(identityCallB.pFetchRsp);
   CHECK(TSDB_CODE_SUCCESS == tsem_destroy(&identityCallA.ready));

@@ -16,10 +16,12 @@
  */
 
 // #include <iostream>
+#include <cstring>
 #include <string>
 #include <gtest/gtest.h>
 // #include "nodes.h"
 // #include "planner.h"
+#include "systable.h"
 
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wwrite-strings"
@@ -29,14 +31,14 @@
 
 // #include <libs/transport/trpc.h>
 #include "../../inc/mndArbGroup.h"
+#include "../../inc/mndVgroup.h"
 
 namespace {
 
 void generateArbToken(int32_t nodeId, int32_t vgId, char* buf) {
+  static uint64_t tokenSeq = 0;
   memset(buf, 0, TSDB_ARB_TOKEN_SIZE);
-  int32_t randVal = taosSafeRand() % 1000;
-  int64_t currentMs = taosGetTimestampMs();
-  snprintf(buf, TSDB_ARB_TOKEN_SIZE, "d%d#g%d#%" PRId64 "#%d", nodeId, vgId, currentMs, randVal);
+  snprintf(buf, TSDB_ARB_TOKEN_SIZE, "d%d#g%d#%" PRIu64, nodeId, vgId, tokenSeq++);
 }
 
 struct ScopedMutex {
@@ -127,6 +129,7 @@ TEST_F(ArbgroupTest, 02_process_heart_beat_rsp) {
   strncpy(group.assignedLeader.token, group.members[0].state.token, TSDB_ARB_TOKEN_SIZE);
 
   taosThreadMutexInit(&group.mutex, NULL);
+  ScopedMutex guard(&group.mutex);
 
   // --------------------------------------------------------------------------------
   {  // expired hb => skip
@@ -144,6 +147,28 @@ TEST_F(ArbgroupTest, 02_process_heart_beat_rsp) {
     ASSERT_NE(group.members[0].state.lastHbMs, nowMs);
   }
 
+  {
+    SVArbHbRspMember rspMember = {0};
+    rspMember.vgId = vgId;
+    rspMember.hbSeq = group.members[0].state.responsedHbSeq - 1;
+    generateArbToken(dnodeId, vgId, rspMember.memberToken);
+    ASSERT_STRNE(group.members[0].state.token, rspMember.memberToken);
+    const std::string oldToken = group.members[0].state.token;
+    const int32_t oldHbSeq = group.members[0].state.responsedHbSeq;
+    const int64_t oldHbMs = group.members[0].state.lastHbMs;
+
+    SArbGroup newGroup = {0};
+    bool      updateToken = mndArbIsNeedUpdateTokenByHeartBeat(&group, &rspMember, oldHbMs + 10, dnodeId, &newGroup);
+
+    ASSERT_EQ(updateToken, false);
+    ASSERT_EQ(group.members[0].state.responsedHbSeq, oldHbSeq);
+    ASSERT_EQ(group.members[0].state.lastHbMs, oldHbMs);
+    ASSERT_EQ(std::string(group.members[0].state.token), oldToken);
+    ASSERT_EQ(group.isSync, true);
+    ASSERT_EQ(group.assignedLeader.assignedDnodeId, dnodeId);
+    ASSERT_EQ(std::string(group.assignedLeader.token), oldToken);
+  }
+
   {  // old token
     SVArbHbRspMember rspMember = {0};
     rspMember.vgId = vgId;
@@ -157,6 +182,9 @@ TEST_F(ArbgroupTest, 02_process_heart_beat_rsp) {
     ASSERT_EQ(updateToken, false);
     ASSERT_EQ(group.members[0].state.responsedHbSeq, rspMember.hbSeq);
     ASSERT_EQ(group.members[0].state.lastHbMs, nowMs);
+    ASSERT_EQ(group.isSync, true);
+    ASSERT_EQ(group.assignedLeader.assignedDnodeId, dnodeId);
+    ASSERT_STREQ(group.assignedLeader.token, group.members[0].state.token);
   }
 
   {  // new token
@@ -164,6 +192,7 @@ TEST_F(ArbgroupTest, 02_process_heart_beat_rsp) {
     rspMember.vgId = vgId;
     rspMember.hbSeq = group.members[0].state.responsedHbSeq + 1;
     generateArbToken(dnodeId, vgId, rspMember.memberToken);
+    ASSERT_STRNE(group.members[0].state.token, rspMember.memberToken);
     int32_t nowMs = group.members[0].state.lastHbMs + 10;
 
     SArbGroup newGroup = {0};
@@ -178,8 +207,6 @@ TEST_F(ArbgroupTest, 02_process_heart_beat_rsp) {
     ASSERT_EQ(newGroup.assignedLeader.assignedDnodeId, 0);
     ASSERT_EQ(std::string(newGroup.assignedLeader.token).size(), 0);
   }
-
-  taosThreadMutexDestroy(&group.mutex);
 }
 
 TEST_F(ArbgroupTest, 03_process_check_sync_rsp) {
@@ -208,7 +235,8 @@ TEST_F(ArbgroupTest, 03_process_check_sync_rsp) {
     strncpy(member0Token, group.members[0].state.token, TSDB_ARB_TOKEN_SIZE);
     char member1Token[TSDB_ARB_TOKEN_SIZE] = {0};
     generateArbToken(2, 5, member1Token);
-    bool newIsSync = false;
+    ASSERT_STRNE(member1Token, group.members[1].state.token);
+    bool newIsSync = true;
 
     SArbGroup newGroup = {0};
     bool updateIsSync = mndArbIsNeedUpdateSyncStatusByCheckSync(&group, vgId, member0Token, member1Token, newIsSync, &newGroup, 0);
@@ -259,6 +287,7 @@ TEST_F(ArbgroupTest, 04_process_set_assigned_leader){
   {  // token mismatch => skip
     char memberToken[TSDB_ARB_TOKEN_SIZE] = {0};
     generateArbToken(dnodeId, vgId, memberToken);
+    ASSERT_STRNE(memberToken, group.assignedLeader.token);
     int32_t errcode = TSDB_CODE_SUCCESS;
 
     SArbGroup newGroup = {0};
@@ -590,5 +619,82 @@ TEST_F(ArbgroupTest, 07_redistribute_realigns_arbgroup_dnode) {
     ASSERT_EQ(std::string(old.members[0].state.token), oldTok0);
     ASSERT_EQ(std::string(old.members[1].state.token), oldTok1);
   }
+}
+
+// Regression guard for "show arbgroups" db_name truncation: the retrieve used the 32-byte
+// arbitrator token size as the copy limit, so a database name longer than 32 characters was
+// silently clipped and databases could not be told apart by name. Drive the real registered
+// retrieve callback (the one behind "show arbgroups" / information_schema.ins_arbgroups) over an
+// SDB row pair (vgroup + arbgroup) and verify the complete name is reported.
+TEST_F(ArbgroupTest, 08_show_arbgroups_keeps_long_db_name) {
+  const char  *dbName = "arbgroups_db_name_longer_than_32_chars_0123456789";
+  const size_t dbNameLen = std::strlen(dbName);
+  ASSERT_GT(static_cast<int32_t>(dbNameLen), TSDB_ARB_TOKEN_SIZE);
+  ASSERT_LE(static_cast<int32_t>(dbNameLen), TSDB_DB_NAME_LEN - 1);
+
+  SMnode  mnode = {};
+  SSdbOpt opt = {};
+  opt.pMnode = &mnode;
+  opt.path = TD_TMP_DIR_PATH "mnode_test_arbgroup_show";
+  taosRemoveDir(opt.path);
+  mnode.pSdb = sdbInit(&opt);
+  ASSERT_NE(mnode.pSdb, nullptr);
+  ASSERT_EQ(mndInitVgroup(&mnode), 0);
+  ASSERT_EQ(mndInitArbGroup(&mnode), 0);
+
+  // One vgroup carrying the long database name, plus the arbgroup row that points at it.
+  SVgObj vg = {};
+  vg.vgId = 1;
+  vg.dbUid = 1001;
+  vg.replica = 2;
+  vg.vnodeGid[0].dnodeId = 1;
+  vg.vnodeGid[1].dnodeId = 2;
+  tstrncpy(vg.dbName, dbName, TSDB_DB_FNAME_LEN);
+  SSdbRaw *pVgRaw = mndVgroupActionEncode(&vg);
+  ASSERT_NE(pVgRaw, nullptr);
+  ASSERT_EQ(sdbSetRawStatus(pVgRaw, SDB_STATUS_READY), 0);
+  ASSERT_EQ(sdbWrite(mnode.pSdb, pVgRaw), 0);
+
+  SArbGroup group = {};
+  group.vgId = 1;
+  group.dbUid = 1001;
+  group.members[0].info.dnodeId = 1;
+  group.members[1].info.dnodeId = 2;
+  group.isSync = 1;
+  group.assignedLeader.assignedDnodeId = 1;
+  SSdbRaw *pGroupRaw = mndArbGroupActionEncode(&group);
+  ASSERT_NE(pGroupRaw, nullptr);
+  ASSERT_EQ(sdbSetRawStatus(pGroupRaw, SDB_STATUS_READY), 0);
+  ASSERT_EQ(sdbWrite(mnode.pSdb, pGroupRaw), 0);
+
+  // Build the result block the same way mndProcessShowRetrieveReq does, from the ins_arbgroups schema.
+  const SSysTableMeta *pMeta = getSysTableMeta(TSDB_INFORMATION_SCHEMA_DB, TSDB_INS_TABLE_ARBGROUPS);
+  ASSERT_NE(pMeta, nullptr);
+  SSDataBlock *pBlock = nullptr;
+  ASSERT_EQ(createDataBlock(&pBlock), 0);
+  for (int32_t i = 0; i < pMeta->colNum; ++i) {
+    SColumnInfoData column = createColumnInfoData(pMeta->schema[i].type, pMeta->schema[i].bytes, i + 1);
+    ASSERT_EQ(blockDataAppendColInfo(pBlock, &column), 0);
+  }
+  ASSERT_EQ(blockDataEnsureCapacity(pBlock, 8), 0);
+
+  SRpcMsg  request = {};
+  request.info.node = &mnode;
+  SShowObj show = {};
+  ShowRetrieveFp retrieve = mnode.showMgmt.retrieveFps[TSDB_MGMT_TABLE_ARBGROUP];
+  ASSERT_NE(retrieve, nullptr);
+  ASSERT_EQ(retrieve(&request, &show, pBlock, 8), 1);
+
+  const SColumnInfoData *pDbNameCol = static_cast<const SColumnInfoData *>(taosArrayGet(pBlock->pDataBlock, 0));
+  const char            *pValue = colDataGetData(pDbNameCol, 0);
+  ASSERT_EQ(std::string(varDataVal(pValue), varDataLen(pValue)), std::string(dbName));
+  // The value must also fit the declared db_name column width that clients size row buffers from.
+  ASSERT_LE(static_cast<int32_t>(dbNameLen) + VARSTR_HEADER_SIZE, pMeta->schema[0].bytes);
+
+  blockDataDestroy(pBlock);
+  mndCleanupArbGroup(&mnode);
+  mndCleanupVgroup(&mnode);
+  sdbCleanup(mnode.pSdb);
+  taosRemoveDir(opt.path);
 }
 #pragma GCC diagnostic pop

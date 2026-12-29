@@ -32,6 +32,7 @@
 #include "mndUser.h"
 #include "mndVgroup.h"
 #include "mndView.h"
+#include "mndXnode.h"
 #include "osTime.h"
 #include "tlogKeyOp.h"
 
@@ -39,10 +40,18 @@
 #define TRANS_VER2_NUMBER    2
 #define TRANS_VER3_NUMBER    3
 #define TRANS_VER_USER_DATA  4
-#define TRANS_VER_CURRENT    4 // current version
+#define TRANS_VER_CONFLICT_DBS 5
+#define TRANS_VER_CURRENT      TRANS_VER_CONFLICT_DBS
+#define TRANS_LEGACY_CONFLICT_DB_COUNT 2
 
 #define TRANS_ARRAY_SIZE     8
 #define TRANS_RESERVE_SIZE   35
+// sver<=2 records had no groupParallelNum/reload fields: their trailing bytes are pure reserve,
+// whose size varied across releases (48 for 3.0-3.3.0 and 3.2, 44 for 3.3.1-3.3.5, 42 for
+// 3.3.6.0-3.3.6.12). Decoding them with the current fixed tail leaves at most 48 - 43 = 5 zero
+// bytes unread (3 bytes for 3.3.6.0 v2 records, 5 bytes for 3.3.0-3.3.5/3.2 v1 records).
+#define TRANS_LEGACY_PADDING_MAX 5
+#define TRANS_FLAG_POST_COMMIT_DONE 0x10
 #define TRANS_ACTION_TIMEOUT (1000 * 1000 * 60 * 15)
 
 // KEYOP: opername -> canonical "key operation" category for the transactions that are
@@ -114,9 +123,11 @@ static void    mndTransDropActions(SArray *pArray);
 static int32_t mndTransExecuteActions(SMnode *pMnode, STrans *pTrans, SArray *pArray, bool topHalf, bool notSend);
 static int32_t mndTransExecuteRedoLogs(SMnode *pMnode, STrans *pTrans, bool topHalf);
 static int32_t mndTransExecuteUndoLogs(SMnode *pMnode, STrans *pTrans, bool topHalf);
-static int32_t mndTransExecuteRedoActions(SMnode *pMnode, STrans *pTrans, bool topHalf, bool notSend);
+static int32_t mndTransExecuteRedoActionsParallel(SMnode *pMnode, STrans *pTrans, bool topHalf, bool notSend);
 static int32_t mndTransExecuteUndoActions(SMnode *pMnode, STrans *pTrans, bool topHalf, bool notSend);
-static int32_t mndTransExecuteCommitActions(SMnode *pMnode, STrans *pTrans, bool topHalf);
+static int32_t mndTransExecuteCommitActions(SMnode *pMnode, STrans *pTrans, bool topHalf, bool hasPostCommit);
+static bool    mndTransHasPostCommitActions(const STrans *pTrans);
+static bool    mndTransWaitsForVnodeCommit(const STrans *pTrans);
 static bool    mndTransPerformRedoLogStage(SMnode *pMnode, STrans *pTrans, bool topHalf);
 static bool    mndTransPerformRedoActionStage(SMnode *pMnode, STrans *pTrans, bool topHalf, bool notSend);
 static bool    mndTransPerformUndoLogStage(SMnode *pMnode, STrans *pTrans, bool topHalf);
@@ -127,6 +138,93 @@ static bool    mndTransPerformRollbackStage(SMnode *pMnode, STrans *pTrans, bool
 static bool    mndTransPerformFinishStage(SMnode *pMnode, STrans *pTrans, bool topHalf);
 static bool    mndTransIsStreamStopCallback(ETrnFunc stopFunc);
 static void    mndTransDropDataImpl(STrans *pTrans, bool destroyMutex);
+
+// This context is set only while the mnode-write worker is consuming an item.
+// It is deliberately thread-local and non-persistent: it protects the local
+// transaction entry point without adding another distributed lifecycle state.
+static threadlocal bool tsMndWriteContext = false;
+
+bool mndWriteContextEnter(void) {
+  bool previous = tsMndWriteContext;
+  tsMndWriteContext = true;
+  return previous;
+}
+
+void mndWriteContextLeave(bool previous) { tsMndWriteContext = previous; }
+
+bool mndWriteContextActive(void) { return tsMndWriteContext; }
+
+static bool mndTransIsXnodeOper(EOperType oper) {
+  switch (oper) {
+    case MND_OPER_CREATE_XNODE:
+    case MND_OPER_UPDATE_XNODE:
+    case MND_OPER_DROP_XNODE:
+    case MND_OPER_DRAIN_XNODE:
+    case MND_OPER_CREATE_XNODE_TASK:
+    case MND_OPER_START_XNODE_TASK:
+    case MND_OPER_STOP_XNODE_TASK:
+    case MND_OPER_UPDATE_XNODE_TASK:
+    case MND_OPER_DROP_XNODE_TASK:
+    case MND_OPER_CREATE_XNODE_JOB:
+    case MND_OPER_UPDATE_XNODE_JOB:
+    case MND_OPER_REBALANCE_XNODE_JOB:
+    case MND_OPER_DROP_XNODE_JOB:
+    case MND_OPER_CREATE_XNODE_AGENT:
+    case MND_OPER_UPDATE_XNODE_AGENT:
+    case MND_OPER_DROP_XNODE_AGENT:
+    case MND_OPER_RESTART_XNODE:
+    case MND_OPER_UNDRAIN_XNODE:
+      return true;
+    default:
+      return false;
+  }
+}
+
+// Transactions written before the XNode operation marker was added have oper == 0.
+// Keep a compatibility-only fallback for those already-persisted rows; all new XNode
+// transactions are marked explicitly by mndXnodeTransCreate in mndXnode.c.
+static bool mndTransIsLegacyXnodeName(const char *opername) {
+  if (opername == NULL) return false;
+  const size_t len = sizeof("xnode") - 1;
+  for (size_t pos = 0; pos + len <= TSDB_TRANS_OPER_LEN && opername[pos] != 0; ++pos) {
+    if (strncmp(opername + pos, "xnode", len) == 0) return true;
+  }
+  return false;
+}
+
+static bool mndTransIsXnode(const STrans *pTrans) {
+  if (pTrans == NULL) return false;
+  return mndTransIsXnodeOper(pTrans->oper) ||
+         (pTrans->oper == (EOperType)0 && mndTransIsLegacyXnodeName(pTrans->opername));
+}
+
+static int32_t mndTransRequireWriteContext(const STrans *pTrans) {
+  if (!mndTransIsXnode(pTrans) || mndWriteContextActive()) return TSDB_CODE_SUCCESS;
+
+  mError("xnode transaction:%d operation:%.*s was attempted outside mnode-write", pTrans->id,
+         TSDB_TRANS_OPER_LEN, pTrans->opername);
+  return TSDB_CODE_INTERNAL_ERROR;
+}
+
+// XNode transactions contain only local metadata. Never admit callbacks
+// or message actions that would turn a replay into a lifecycle command.
+static int32_t mndTransCheckXnodeLogs(const STrans *pTrans) {
+  if (!mndTransIsXnode(pTrans)) return TSDB_CODE_SUCCESS;
+  if (pTrans->startFunc || pTrans->stopFunc ||
+      (pTrans->exec != TRN_EXEC_SERIAL && pTrans->exec != TRN_EXEC_PARALLEL)) {
+    return TSDB_CODE_MND_TRANS_INVALID_STAGE;
+  }
+  SArray *logs[] = {pTrans->prepareActions, pTrans->redoActions, pTrans->undoActions, pTrans->commitActions};
+  for (size_t stage = 0; stage < sizeof(logs) / sizeof(logs[0]); ++stage) {
+    for (size_t pos = 0; pos < taosArrayGetSize(logs[stage]); ++pos) {
+      const STransAction *action = taosArrayGet(logs[stage], pos);
+      if (action == NULL || action->actionType != TRANS_ACTION_RAW || action->pRaw == NULL) {
+        return TSDB_CODE_MND_TRANS_INVALID_STAGE;
+      }
+    }
+  }
+  return TSDB_CODE_SUCCESS;
+}
 
 static inline bool mndTransIsInSyncContext(bool topHalf) { return !topHalf; }
 
@@ -156,6 +254,7 @@ static int32_t mndProcessKillTransReq(SRpcMsg *pReq);
 static int32_t mndRetrieveTrans(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBlock, int32_t rows);
 static void    mndCancelGetNextTrans(SMnode *pMnode, void *pIter);
 static int32_t mndRetrieveTransDetail(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBlock, int32_t rows);
+static void    mndCancelGetNextTransDetail(SMnode *pMnode, void *pIter);
 static int32_t tsMaxTransId = 0;
 
 int32_t mndInitTrans(SMnode *pMnode) {
@@ -175,6 +274,7 @@ int32_t mndInitTrans(SMnode *pMnode) {
   mndAddShowRetrieveHandle(pMnode, TSDB_MGMT_TABLE_TRANS, mndRetrieveTrans);
   mndAddShowFreeIterHandle(pMnode, TSDB_MGMT_TABLE_TRANS, mndCancelGetNextTrans);
   mndAddShowRetrieveHandle(pMnode, TSDB_MGMT_TABLE_TRANSACTION_DETAIL, mndRetrieveTransDetail);
+  mndAddShowFreeIterHandle(pMnode, TSDB_MGMT_TABLE_TRANSACTION_DETAIL, mndCancelGetNextTransDetail);
   return sdbSetTable(pMnode->pSdb, table);
 }
 
@@ -246,15 +346,29 @@ SSdbRaw *mndTransEncode(STrans *pTrans) {
   int32_t code = 0;
   int32_t lino = 0;
   terrno = TSDB_CODE_INVALID_MSG;
-  int8_t sver = TRANS_VER_CURRENT;
+  size_t  conflictDbCount = taosArrayGetSize(pTrans->pConflictDbs);
+  int8_t  sver = conflictDbCount > TRANS_LEGACY_CONFLICT_DB_COUNT ? TRANS_VER_CONFLICT_DBS : TRANS_VER_USER_DATA;
+  int64_t conflictDbBytes = 0;
+  if (sver == TRANS_VER_CONFLICT_DBS) {
+    conflictDbBytes = sizeof(int32_t) + (int64_t)conflictDbCount * TSDB_DB_FNAME_LEN;
+  } else if (conflictDbCount > 0) {
+    conflictDbBytes = TRANS_LEGACY_CONFLICT_DB_COUNT * TSDB_DB_FNAME_LEN;
+  }
 
-  int32_t rawDataLen = sizeof(STrans) + TRANS_RESERVE_SIZE + pTrans->paramLen + pTrans->userDataLen;
+  int64_t rawDataLen = sizeof(STrans) + (int64_t)TRANS_RESERVE_SIZE + pTrans->paramLen + pTrans->userDataLen;
+  rawDataLen += conflictDbBytes;
   rawDataLen += mndTransGetActionsSize(pTrans->prepareActions);
   rawDataLen += mndTransGetActionsSize(pTrans->redoActions);
   rawDataLen += mndTransGetActionsSize(pTrans->undoActions);
   rawDataLen += mndTransGetActionsSize(pTrans->commitActions);
 
-  SSdbRaw *pRaw = sdbAllocRaw(SDB_TRANS, sver, rawDataLen);
+  if (rawDataLen > INT32_MAX - (int64_t)sizeof(SSdbRaw)) {
+    terrno = TSDB_CODE_SDB_INVALID_DATA_LEN;
+    mError("trans:%d, encoded transaction exceeds the SDB length limit", pTrans->id);
+    return NULL;
+  }
+
+  SSdbRaw *pRaw = sdbAllocRaw(SDB_TRANS, sver, (int32_t)rawDataLen);
   if (pRaw == NULL) {
     mError("trans:%d, failed to alloc raw since %s", pTrans->id, terrstr());
     return NULL;
@@ -267,7 +381,13 @@ SSdbRaw *mndTransEncode(STrans *pTrans) {
   SDB_SET_INT8(pRaw, dataPos, pTrans->conflict, _OVER)
   SDB_SET_INT8(pRaw, dataPos, pTrans->exec, _OVER)
   SDB_SET_INT8(pRaw, dataPos, pTrans->oper, _OVER)
-  SDB_SET_INT8(pRaw, dataPos, 0, _OVER)
+  // Preserve the original cancellation bit in transaction records written before recovery stop.
+  // Bits 0-3 carry the reload state, bit 4 carries postCommitDone.
+  int8_t transFlags = atomic_load_8(&pTrans->reloadCancelRequested) |
+                      (atomic_load_8(&pTrans->reloadStopRequested) << 1) |
+                      (atomic_load_8(&pTrans->reloadSafeStopped) << 2) | (pTrans->reloadApplyStop << 3) |
+                      (pTrans->postCommitDone ? TRANS_FLAG_POST_COMMIT_DONE : 0);
+  SDB_SET_INT8(pRaw, dataPos, transFlags, _OVER)
   SDB_SET_INT16(pRaw, dataPos, pTrans->originRpcType, _OVER)
   SDB_SET_INT64(pRaw, dataPos, pTrans->createdTime, _OVER)
   SDB_SET_BINARY(pRaw, dataPos, pTrans->dbname, TSDB_TABLE_FNAME_LEN, _OVER)
@@ -339,7 +459,22 @@ SSdbRaw *mndTransEncode(STrans *pTrans) {
 
   SDB_SET_INT32(pRaw, dataPos, pTrans->groupParallelNum, _OVER)
 
-  SDB_SET_RESERVE(pRaw, dataPos, TRANS_RESERVE_SIZE, _OVER)
+  SDB_SET_INT64(pRaw, dataPos, atomic_load_64(&pTrans->reloadRollbackAt), _OVER)
+  SDB_SET_INT64(pRaw, dataPos, pTrans->reloadSnodeVersion, _OVER)
+  SDB_SET_INT64(pRaw, dataPos, pTrans->reloadDnodeVersion, _OVER)
+  SDB_SET_INT32(pRaw, dataPos, pTrans->reloadBatchAccounted, _OVER)
+  SDB_SET_RESERVE(pRaw, dataPos, TRANS_RESERVE_SIZE - 3 * sizeof(int64_t) - sizeof(int32_t), _OVER)
+  if (sver == TRANS_VER_CONFLICT_DBS) {
+    SDB_SET_INT32(pRaw, dataPos, (int32_t)conflictDbCount, _OVER)
+  }
+  for (size_t i = 0; i < conflictDbCount; ++i) {
+    const char *dbname = taosArrayGet(pTrans->pConflictDbs, i);
+    SDB_SET_BINARY(pRaw, dataPos, dbname, TSDB_DB_FNAME_LEN, _OVER)
+  }
+  if (conflictDbCount == 1) {
+    const char emptyDb[TSDB_DB_FNAME_LEN] = {0};
+    SDB_SET_BINARY(pRaw, dataPos, emptyDb, sizeof(emptyDb), _OVER)
+  }
   SDB_SET_DATALEN(pRaw, dataPos, _OVER)
 
   terrno = 0;
@@ -581,11 +716,16 @@ SSdbRow *mndTransDecode(SSdbRaw *pRaw) {
   SDB_GET_INT8(pRaw, dataPos, &exec, _OVER)
   SDB_GET_INT8(pRaw, dataPos, &oper, _OVER)
   SDB_GET_INT8(pRaw, dataPos, &reserved, _OVER)
+  pTrans->reloadCancelRequested = (reserved & 1) != 0;
+  pTrans->reloadStopRequested = (reserved & 2) != 0;
+  pTrans->reloadSafeStopped = (reserved & 4) != 0;
+  pTrans->reloadApplyStop = (reserved & 8) != 0;
   pTrans->stage = stage;
   pTrans->policy = policy;
   pTrans->conflict = conflict;
   pTrans->exec = exec;
   pTrans->oper = oper;
+  pTrans->postCommitDone = (reserved & TRANS_FLAG_POST_COMMIT_DONE) != 0;
   SDB_GET_INT16(pRaw, dataPos, &pTrans->originRpcType, _OVER)
   SDB_GET_INT64(pRaw, dataPos, &pTrans->createdTime, _OVER)
   SDB_GET_BINARY(pRaw, dataPos, pTrans->dbname, TSDB_TABLE_FNAME_LEN, _OVER)
@@ -695,8 +835,45 @@ SSdbRow *mndTransDecode(SSdbRaw *pRaw) {
   pTrans->groupParallelNum = 0;
   SDB_GET_INT32(pRaw, dataPos, &pTrans->groupParallelNum, _OVER)
 
-  SDB_GET_RESERVE(pRaw, dataPos, TRANS_RESERVE_SIZE, _OVER)
-
+  SDB_GET_INT64(pRaw, dataPos, &pTrans->reloadRollbackAt, _OVER)
+  SDB_GET_INT64(pRaw, dataPos, &pTrans->reloadSnodeVersion, _OVER)
+  SDB_GET_INT64(pRaw, dataPos, &pTrans->reloadDnodeVersion, _OVER)
+  SDB_GET_INT32(pRaw, dataPos, &pTrans->reloadBatchAccounted, _OVER)
+  SDB_GET_RESERVE(pRaw, dataPos, TRANS_RESERVE_SIZE - 3 * sizeof(int64_t) - sizeof(int32_t), _OVER)
+  const char legacyPaddingZero[TRANS_LEGACY_PADDING_MAX] = {0};
+  const int32_t tailLen = pRaw->dataLen - dataPos;
+  int32_t conflictDbCount = 0;
+  if (sver >= TRANS_VER_CONFLICT_DBS) {
+    SDB_GET_INT32(pRaw, dataPos, &conflictDbCount, _OVER)
+    if (conflictDbCount <= 0 ||
+        (int64_t)conflictDbCount * TSDB_DB_FNAME_LEN != pRaw->dataLen - dataPos) {
+      terrno = TSDB_CODE_SDB_INVALID_DATA_LEN;
+      goto _OVER;
+    }
+  } else if ((sver == TRANS_VER1_NUMBER || sver == TRANS_VER2_NUMBER) && tailLen > 0 &&
+             tailLen <= TRANS_LEGACY_PADDING_MAX &&
+             memcmp(pRaw->pData + dataPos, legacyPaddingZero, tailLen) == 0) {
+    dataPos += tailLen;
+    mDebug("trans:%d, consumed %d bytes of legacy transaction padding", pTrans->id, tailLen);
+  } else if (tailLen > 0) {
+    if (tailLen != TRANS_LEGACY_CONFLICT_DB_COUNT * TSDB_DB_FNAME_LEN) {
+      terrno = TSDB_CODE_SDB_INVALID_DATA_LEN;
+      goto _OVER;
+    }
+    conflictDbCount = TRANS_LEGACY_CONFLICT_DB_COUNT;
+  }
+  for (int32_t i = 0; i < conflictDbCount; ++i) {
+    char dbname[TSDB_DB_FNAME_LEN];
+    SDB_GET_BINARY(pRaw, dataPos, dbname, sizeof(dbname), _OVER)
+    if (dbname[sizeof(dbname) - 1] != '\0') {
+      terrno = TSDB_CODE_INVALID_MSG;
+      goto _OVER;
+    }
+    if (dbname[0] != '\0') {
+      terrno = mndTransAddConflictDb(pTrans, dbname);
+      if (terrno != TSDB_CODE_SUCCESS) goto _OVER;
+    }
+  }
   terrno = 0;
 
 _OVER:
@@ -732,6 +909,8 @@ static const char *mndTransStr(ETrnStage stage) {
       return "finished";
     case TRN_STAGE_PRE_FINISH:
       return "pre-finish";
+    case TRN_STAGE_POST_COMMIT_ACTION:
+      return "postCommitAction";
     default:
       return "invalid";
   }
@@ -778,11 +957,11 @@ static int32_t mndTransGetActionErrCode(SArray *pActions) {
 }
 
 static void mndTransTestStartFunc(SMnode *pMnode, void *param, int32_t paramLen) {
-  mInfo("test trans start, param:%s, len:%d", (char *)param, paramLen);
+  mDebug("test trans start, param:%s, len:%d", (char *)param, paramLen);
 }
 
 static void mndTransTestStopFunc(SMnode *pMnode, void *param, int32_t paramLen) {
-  mInfo("test trans stop, param:%s, len:%d", (char *)param, paramLen);
+  mDebug("test trans stop, param:%s, len:%d", (char *)param, paramLen);
 }
 
 static TransCbFp mndTransGetCbFp(ETrnFunc ftype) {
@@ -803,13 +982,57 @@ static TransCbFp mndTransGetCbFp(ETrnFunc ftype) {
       return mndStreamRecalcTransStopped;
     case TRANS_STOP_FUNC_STREAM_LIFECYCLE:
       return mndStreamLifecycleTransStopped;
+    case TRANS_STOP_FUNC_STREAM_DROP_BATCH:
+      return mndStreamDropBatchTransStopped;
+    case TRANS_STOP_FUNC_STREAM_CREATE_MARKER:
+      return mndStreamCreateMarkerStopped;
     default:
       return NULL;
   }
 }
 
 static bool mndTransIsStreamStopCallback(ETrnFunc stopFunc) {
-  return stopFunc == TRANS_STOP_FUNC_STREAM_LIFECYCLE || stopFunc == TRANS_STOP_FUNC_STREAM_RECALC;
+  return stopFunc == TRANS_STOP_FUNC_STREAM_LIFECYCLE || stopFunc == TRANS_STOP_FUNC_STREAM_RECALC ||
+         stopFunc == TRANS_STOP_FUNC_STREAM_DROP_BATCH || stopFunc == TRANS_STOP_FUNC_STREAM_CREATE_MARKER;
+}
+
+static bool mndTransIsOnlineReload(const STrans *pTrans) {
+  return pTrans->policy == TRN_POLICY_ROLLBACK &&
+         (pTrans->originRpcType == TDMT_MND_RELOAD_STREAM || pTrans->originRpcType == TDMT_MND_RELOAD_STREAM_STEP);
+}
+
+static bool mndTransIsReload(const STrans *trans) {
+  return trans->originRpcType == TDMT_MND_RELOAD_STREAM || trans->originRpcType == TDMT_MND_RELOAD_STREAM_STEP;
+}
+
+static bool mndTransCanCancelReload(const STrans *trans) {
+  return (mndTransIsOnlineReload(trans) || trans->conflict == TRN_CONFLICT_RELOAD_BATCH) &&
+         trans->stage <= TRN_STAGE_REDO_ACTION;
+}
+
+static void mndTransApplyReloadProgress(STrans *live, STrans *applied) {
+  if (mndTransIsReload(applied)) {
+    if (applied->reloadCancelRequested) atomic_store_8(&live->reloadCancelRequested, 1);
+    if (applied->reloadStopRequested) atomic_store_8(&live->reloadStopRequested, 1);
+    if (applied->reloadSafeStopped) atomic_store_8(&live->reloadSafeStopped, 1);
+    if (applied->reloadRollbackAt) atomic_store_64(&live->reloadRollbackAt, applied->reloadRollbackAt);
+  }
+  if (mndTransIsOnlineReload(applied)) {
+    // The final undo action starts the restored original plan. Earlier undo steps must prevent a late
+    // candidate START even when the negative drain receipt has already advanced the transaction cursor.
+    live->appliedReloadStartBlocked = atomic_load_8(&live->reloadStopRequested) ||
+        applied->stage == TRN_STAGE_ROLLBACK ||
+        (applied->stage == TRN_STAGE_UNDO_ACTION &&
+         (int64_t)applied->actionPos + 1 < (int64_t)taosArrayGetSize(applied->undoActions));
+  }
+  if (applied->conflict == TRN_CONFLICT_RELOAD_BATCH) {
+    live->appliedReloadStep = applied->stage <= TRN_STAGE_REDO_ACTION ? applied->actionPos : INT32_MAX;
+    live->reloadBatchAccounted = applied->reloadBatchAccounted;
+  } else if (applied->originRpcType == TDMT_MND_RELOAD_STREAM_STEP && mndTransIsOnlineReload(applied) &&
+             applied->stage == TRN_STAGE_UNDO_ACTION && applied->actionPos == taosArrayGetSize(applied->undoActions)) {
+    int32_t error = mndTransGetActionErrCode(applied->redoActions);
+    atomic_store_32(&live->appliedReloadUndoError, error ? error : TSDB_CODE_MND_TRANS_UNKNOW_ERROR);
+  }
 }
 
 static void mndTransPublishStreamBeforeRsp(SSdb *pSdb, STrans *pTrans) {
@@ -839,10 +1062,15 @@ static void mndTransPublishStreamBeforeRsp(SSdb *pSdb, STrans *pTrans) {
 }
 
 static int32_t mndTransActionInsert(SSdb *pSdb, STrans *pTrans) {
-  mInfo("trans:%d, perform insert action, row:%p stage:%s, callfunc:1, startFunc:%d", pTrans->id, pTrans,
+  mDebug("trans:%d, perform insert action, row:%p stage:%s, callfunc:1, startFunc:%d", pTrans->id, pTrans,
         mndTransStr(pTrans->stage), pTrans->startFunc);
 
   (void)taosThreadMutexInit(&pTrans->mutex, NULL);
+  TAOS_CHECK_RETURN(mndTransCheckXnodeLogs(pTrans));
+
+  // A delayed handoff wakeup cannot recreate a finished transaction.
+  if (pTrans->originRpcType == TDMT_MND_STREAM_HANDOFF) return TSDB_CODE_SDB_OBJ_NOT_THERE;
+  mndTransApplyReloadProgress(pTrans, pTrans);
 
   if (pTrans->startFunc > 0) {
     TransCbFp fp = mndTransGetCbFp(pTrans->startFunc);
@@ -930,6 +1158,8 @@ static void mndTransDropDataImpl(STrans *pTrans, bool destroyMutex) {
     pTrans->userData = NULL;
     pTrans->userDataLen = 0;
   }
+  taosArrayDestroy(pTrans->pConflictDbs);
+  pTrans->pConflictDbs = NULL;
   if (destroyMutex) (void)taosThreadMutexDestroy(&pTrans->mutex);
 }
 
@@ -945,7 +1175,7 @@ void mndTransFreeDecoded(SSdbRow *pRow) {
 }
 
 static int32_t mndTransDelete(SSdb *pSdb, STrans *pTrans, bool callFunc) {
-  mInfo("trans:%d, perform delete action, row:%p stage:%s callfunc:%d, stopFunc:%d", pTrans->id, pTrans,
+  mDebug("trans:%d, perform delete action, row:%p stage:%s callfunc:%d, stopFunc:%d", pTrans->id, pTrans,
         mndTransStr(pTrans->stage), callFunc, pTrans->stopFunc);
 
   if (pTrans->stopFunc > 0 && callFunc && !mndTransIsStreamStopCallback(pTrans->stopFunc)) {
@@ -983,11 +1213,12 @@ static void mndTransUpdateActions(SArray *pOldArray, SArray *pNewArray) {
     pOldAction->msgSent = pNewAction->msgSent;
     pOldAction->msgReceived = pNewAction->msgReceived;
     pOldAction->errCode = pNewAction->errCode;
+    if (pOldAction->msgType == TDMT_MND_RELOAD_STREAM_STEP) mndCopyReloadStepResult(pOldAction, pNewAction);
   }
 }
 
 static int32_t mndTransActionUpdate(SSdb *pSdb, STrans *pOld, STrans *pNew) {
-  mInfo("trans:%d, perform update action, old row:%p stage:%s create:%" PRId64 ", new row:%p stage:%s create:%" PRId64,
+  mDebug("trans:%d, perform update action, old row:%p stage:%s create:%" PRId64 ", new row:%p stage:%s create:%" PRId64,
         pOld->id, pOld, mndTransStr(pOld->stage), pOld->createdTime, pNew, mndTransStr(pNew->stage), pNew->createdTime);
 
   if (pOld->createdTime != pNew->createdTime) {
@@ -999,10 +1230,64 @@ static int32_t mndTransActionUpdate(SSdb *pSdb, STrans *pOld, STrans *pNew) {
     TAOS_RETURN(TSDB_CODE_MND_TRANS_SYNC_TIMEOUT);
   }
 
+  if (pNew->originRpcType == TDMT_MND_STREAM_HANDOFF) {
+    // Control records carry only the transaction identity. They never replace its action cursor.
+    if (pNew->reloadApplyStop) {
+      if (!mndCanStopReloadRecovery(pOld) || !atomic_load_8(&pOld->reloadStopRequested))
+        return TSDB_CODE_MND_TRANS_INVALID_STAGE;
+      return mndApplyReloadRecoveryStop(pSdb->pMnode, pOld);
+    }
+    if (pNew->reloadStopRequested) {
+      TAOS_CHECK_RETURN(mndCheckReloadRecoveryStop(pSdb->pMnode, pOld));
+      atomic_store_8(&pOld->reloadStopRequested, 1);
+      pOld->appliedReloadStartBlocked = true;
+      return 0;
+    }
+    if (!pNew->reloadCancelRequested) return mndTransIsOnlineReload(pOld) ? 0 : TSDB_CODE_INVALID_MSG;
+    if (!mndTransIsReload(pOld) || pOld->stage >= TRN_STAGE_COMMIT_ACTION)
+      return TSDB_CODE_MND_TRANS_INVALID_STAGE;
+    if (!atomic_load_8(&pOld->reloadCancelRequested)) {
+      atomic_store_64(&pOld->reloadRollbackAt, pNew->reloadRollbackAt);
+      atomic_store_8(&pOld->reloadCancelRequested, 1);
+    }
+    return 0;
+  }
+
+  // A later commit proposal cannot overtake a cancellation already applied by Raft.
+  if (mndTransIsOnlineReload(pOld) && pNew->stage == TRN_STAGE_COMMIT &&
+      atomic_load_8(&pOld->reloadCancelRequested)) {
+    int32_t count = taosArrayGetSize(pNew->redoActions);
+    STransAction *action = count ? taosArrayGet(pNew->redoActions, count - 1) : NULL;
+    if (action) action->errCode = TSDB_CODE_STREAM_EXEC_CANCELLED;
+    pNew->stage = TRN_STAGE_ROLLBACK;
+    pNew->actionPos = 0;
+  }
+  if (atomic_load_8(&pOld->reloadStopRequested) && !atomic_load_8(&pNew->reloadSafeStopped) &&
+      pNew->stage == TRN_STAGE_UNDO_ACTION && pNew->actionPos == taosArrayGetSize(pNew->undoActions))
+    return TSDB_CODE_MND_TRANS_CONFLICT;
+
+  bool waitsForVnodeCommit = mndTransWaitsForVnodeCommit(pOld);
+  if (pNew->stage == TRN_STAGE_PRE_FINISH && waitsForVnodeCommit && !pNew->postCommitDone &&
+      (pOld->stage == TRN_STAGE_COMMIT_ACTION || pOld->stage == TRN_STAGE_POST_COMMIT_ACTION)) {
+    mError("trans:%d cannot publish catalog before vnode commit", pOld->id);
+    TAOS_RETURN(TSDB_CODE_MND_TRANS_INVALID_STAGE);
+  }
+  if (pNew->stage == TRN_STAGE_PRE_FINISH &&
+      ((waitsForVnodeCommit && pNew->postCommitDone && pOld->stage != TRN_STAGE_FINISH) ||
+       (!waitsForVnodeCommit && pOld->stage == TRN_STAGE_COMMIT_ACTION && mndTransHasPostCommitActions(pOld)))) {
+    int32_t code = mndTransExecuteCommitActions(pSdb->pMnode, pOld, false, true);
+    if (code != TSDB_CODE_SUCCESS) {
+      mError("trans:%d cannot finish before applying local commit records, code:%s", pOld->id, tstrerror(code));
+      TAOS_RETURN(code);
+    }
+  }
+
+  mndTransApplyReloadProgress(pOld, pNew);
   mndTransUpdateActions(pOld->prepareActions, pNew->prepareActions);
   mndTransUpdateActions(pOld->redoActions, pNew->redoActions);
   mndTransUpdateActions(pOld->undoActions, pNew->undoActions);
   mndTransUpdateActions(pOld->commitActions, pNew->commitActions);
+  pOld->postCommitDone = pNew->postCommitDone;
   pOld->stage = pNew->stage;
   pOld->actionPos = pNew->actionPos;
   TSWAP(pOld->userData, pNew->userData);
@@ -1052,12 +1337,26 @@ STrans *mndAcquireTrans(SMnode *pMnode, int32_t transId) {
 
 void mndReleaseTrans(SMnode *pMnode, STrans *pTrans) {
   SSdb *pSdb = pMnode->pSdb;
-  if (pTrans != NULL) mInfo("vgId:1, trans:%d, release transaction", pTrans->id);
+  if (pTrans != NULL) mDebug("vgId:1, trans:%d, release transaction", pTrans->id);
   sdbRelease(pSdb, pTrans);
 }
 
+// NOTE: mndTransCreate, and everything that follows it (mndTransPrepare, mndTransCheckConflict, ...), MUST be
+// called on the mnode write thread only.
+// The trans id is derived from sdbMaxId/tsMaxTransId without any serialization, and sync allows only one
+// proposal waiting for confirm at a time. Creating or preparing a trans from any other thread (a private
+// thread, a read/query thread, a timer thread, ...) can allocate a duplicated trans id and race with the write
+// thread, resulting in errors such as "cannot be proposed since trans:xxx already waiting for confirm",
+// "Last Transaction not finished" and "Sync timeout While execute transaction".
+// If you are not on the write thread, post a message (e.g. TDMT_MND_CLS_APPLY) to the mnode write queue and
+// create the trans in its handler.
 STrans *mndTransCreate(SMnode *pMnode, ETrnPolicy policy, ETrnConflct conflict, const SRpcMsg *pReq,
                        const char *opername) {
+  if (!mndWriteContextActive() && mndTransIsLegacyXnodeName(opername)) {
+    mError("cannot allocate transaction for %s outside mnode-write", opername);
+    terrno = TSDB_CODE_INTERNAL_ERROR;
+    return NULL;
+  }
   STrans *pTrans = taosMemoryCalloc(1, sizeof(STrans));
   if (pTrans == NULL) {
     terrno = TSDB_CODE_OUT_OF_MEMORY;
@@ -1171,7 +1470,7 @@ static int32_t mndTransAddActionToGroup(STrans *pTrans, STransAction *pAction) {
     }
   }
   if (redoAction != NULL) {
-    mInfo("trans:%d, append action into group %d, msgType:%s", pTrans->id, pAction->groupId,
+    mDebug("trans:%d, append action into group %d, msgType:%s", pTrans->id, pAction->groupId,
           TMSG_INFO(pAction->msgType));
     void *ptr = taosArrayPush(*redoAction, &pAction);
     if (ptr == NULL) {
@@ -1241,6 +1540,13 @@ int32_t mndTransAppendCommitlog(STrans *pTrans, SSdbRaw *pRaw) {
   return mndTransAppendAction(pTrans->commitActions, &action);
 }
 
+int32_t mndTransAppendCommitAction(STrans *pTrans, STransAction *pAction) {
+  pAction->stage = TRN_STAGE_POST_COMMIT_ACTION;
+  pAction->actionType = TRANS_ACTION_MSG;
+  pAction->mTraceId = pTrans->mTraceId;
+  return mndTransAppendAction(pTrans->commitActions, pAction);
+}
+
 int32_t mndTransAppendPrepareLog(STrans *pTrans, SSdbRaw *pRaw) {
   STransAction action = {
       .pRaw = pRaw, .stage = TRN_STAGE_PREPARE, .actionType = TRANS_ACTION_RAW, .mTraceId = pTrans->mTraceId};
@@ -1289,7 +1595,7 @@ int32_t mndSetRpcInfoForDbTrans(SMnode *pMnode, SRpcMsg *pMsg, EOperType oper, c
 
     if (pTrans->oper == oper) {
       if (taosStrcasecmp(dbname, pTrans->dbname) == 0) {
-        mInfo("trans:%d, db:%s oper:%d matched with input", pTrans->id, dbname, oper);
+        mDebug("trans:%d, db:%s oper:%d matched with input", pTrans->id, dbname, oper);
         taosWLockLatch(&pTrans->lockRpcArray);
         if (pTrans->pRpcArray == NULL) {
           pTrans->pRpcArray = taosArrayInit(4, sizeof(SRpcHandleInfo));
@@ -1316,6 +1622,31 @@ void mndTransSetDbName(STrans *pTrans, const char *dbname, const char *stbname) 
   if (stbname != NULL) {
     tstrncpy(pTrans->stbname, stbname, TSDB_TABLE_FNAME_LEN);
   }
+}
+
+static bool mndTransHasConflictDb(const STrans *pTrans, const char *dbname) {
+  for (size_t i = 0; i < taosArrayGetSize(pTrans->pConflictDbs); ++i) {
+    const char *registered = taosArrayGet(pTrans->pConflictDbs, i);
+    if (taosStrcasecmp(dbname, registered) == 0) return true;
+  }
+  return false;
+}
+
+int32_t mndTransAddConflictDb(STrans *pTrans, const char *dbname) {
+  if (pTrans == NULL || dbname == NULL || dbname[0] == '\0' || strlen(dbname) >= TSDB_DB_FNAME_LEN) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  if (mndTransHasConflictDb(pTrans, dbname)) return TSDB_CODE_SUCCESS;
+
+  if (pTrans->pConflictDbs == NULL) {
+    pTrans->pConflictDbs = taosArrayInit(TRANS_LEGACY_CONFLICT_DB_COUNT, TSDB_DB_FNAME_LEN);
+    if (pTrans->pConflictDbs == NULL) return terrno;
+  }
+  char name[TSDB_DB_FNAME_LEN] = {0};
+  tstrncpy(name, dbname, sizeof(name));
+  if (taosArrayPush(pTrans->pConflictDbs, name) == NULL) return terrno;
+  mDebug("trans:%d registered conflict database:%s", pTrans->id, name);
+  return TSDB_CODE_SUCCESS;
 }
 
 void mndTransSetUserData(STrans *pTrans, void* data, int32_t dataLen) {
@@ -1365,6 +1696,7 @@ void mndTransSetOper(STrans *pTrans, EOperType oper) { pTrans->oper = oper; }
 
 static int32_t mndTransSync(SMnode *pMnode, STrans *pTrans, bool *pSyncStarted) {
   int32_t  code = 0;
+  TAOS_CHECK_RETURN(mndTransRequireWriteContext(pTrans));
   SSdbRaw *pRaw = mndTransEncode(pTrans);
   if (pRaw == NULL) {
     code = TSDB_CODE_MND_RETURN_VALUE_NULL;
@@ -1390,10 +1722,64 @@ static int32_t mndTransSync(SMnode *pMnode, STrans *pTrans, bool *pSyncStarted) 
   TAOS_RETURN(code);
 }
 
-static bool mndCheckDbConflict(const char *conflict, STrans *pTrans) {
+static int32_t mndTransDropDatabaseCount(const STrans *pTrans) {
+  if (pTrans->originRpcType != TDMT_MND_DROP_STREAM ||
+      pTrans->stopFunc != TRANS_STOP_FUNC_STREAM_DROP_BATCH || pTrans->userData == NULL ||
+      pTrans->userDataLen <= 0 || pTrans->userDataLen % (2 * TSDB_DB_FNAME_LEN) != 0) {
+    return 0;
+  }
+  return pTrans->userDataLen / TSDB_DB_FNAME_LEN;
+}
+
+static bool mndTransIsImplicitNotify(SMnode *pMnode, const STrans *pTrans) {
+  if ((pTrans->originRpcType == TDMT_MND_CREATE_STREAM_NOTIFY_PERSIST ||
+       pTrans->originRpcType == TDMT_MND_DROP_STREAM) && mndTransWaitsForVnodeCommit(pTrans)) {
+    return true;
+  }
+  if (pTrans->originRpcType != TDMT_MND_DROP_STREAM || pTrans->stopFunc != TRANS_STOP_FUNC_STREAM_DROP_BATCH) {
+    return false;
+  }
+  sdbReadLock(pMnode->pSdb, SDB_TRANS);
+  bool hasDropDatabases = mndTransDropDatabaseCount(pTrans) > 0;
+  sdbUnLock(pMnode->pSdb, SDB_TRANS);
+  return hasDropDatabases;
+}
+
+static bool mndCheckDbConflict(const char *conflict, const STrans *pTrans) {
   if (conflict[0] == 0) return false;
-  if (taosStrcasecmp(conflict, pTrans->dbname) == 0) return true;
+  if (taosStrcasecmp(conflict, pTrans->dbname) == 0 || mndTransHasConflictDb(pTrans, conflict)) {
+    return true;
+  }
+  int32_t numOfDbs = mndTransDropDatabaseCount(pTrans);
+  if (numOfDbs == 0) return false;
+  const char (*names)[TSDB_DB_FNAME_LEN] = pTrans->userData;
+  for (int32_t db = 0; db < numOfDbs; ++db) {
+    if (taosStrncasecmp(conflict, names[db], TSDB_DB_FNAME_LEN) == 0) return true;
+  }
   return false;
+}
+
+static bool mndTransDbNamesConflict(const STrans *pNew, const STrans *pTrans) {
+  if (mndCheckDbConflict(pNew->dbname, pTrans)) {
+    return true;
+  }
+  for (size_t i = 0; i < taosArrayGetSize(pNew->pConflictDbs); ++i) {
+    const char *dbname = taosArrayGet(pNew->pConflictDbs, i);
+    if (mndCheckDbConflict(dbname, pTrans)) return true;
+  }
+  const char (*names)[TSDB_DB_FNAME_LEN] = pNew->userData;
+  int32_t numOfDbs = mndTransDropDatabaseCount(pNew);
+  for (int32_t db = 0; db < numOfDbs; ++db) {
+    if (names[db][TSDB_DB_FNAME_LEN - 1] == 0 && mndCheckDbConflict(names[db], pTrans)) return true;
+  }
+  return false;
+}
+
+static bool mndTransDbConflict(SSdb *pSdb, const STrans *pNew, const STrans *pTrans) {
+  sdbReadLock(pSdb, SDB_TRANS);
+  bool conflict = mndTransDbNamesConflict(pNew, pTrans);
+  sdbUnLock(pSdb, SDB_TRANS);
+  return conflict;
 }
 
 static bool mndCheckStbConflict(const char *conflict, STrans *pTrans) {
@@ -1432,10 +1818,21 @@ static bool mndCheckTransConflict(SMnode *pMnode, STrans *pNew) {
 
     if (pNew->conflict == TRN_CONFLICT_GLOBAL) conflict = true;
 
+    if (pNew->conflict == TRN_CONFLICT_RELOAD_BATCH) {
+      if (pTrans->conflict == TRN_CONFLICT_GLOBAL) conflict = true;
+      if (pTrans->conflict == TRN_CONFLICT_RELOAD_BATCH) {
+        mndTransLogConflict(pNew, pTrans, mndCheckDbConflict(pNew->dbname, pTrans), &conflict);
+      }
+    }
+
+    if (pNew->conflict == TRN_CONFLICT_XNODE_RDB && pTrans->conflict == TRN_CONFLICT_XNODE_RDB) {
+      conflict = true;
+    }
+
     if (pNew->conflict == TRN_CONFLICT_DB) {
       if (pTrans->conflict == TRN_CONFLICT_GLOBAL) conflict = true;
       if (pTrans->conflict == TRN_CONFLICT_DB || pTrans->conflict == TRN_CONFLICT_DB_INSIDE) {
-        mndTransLogConflict(pNew, pTrans, mndCheckDbConflict(pNew->dbname, pTrans), &conflict);
+        mndTransLogConflict(pNew, pTrans, mndTransDbConflict(pMnode->pSdb, pNew, pTrans), &conflict);
         mndTransLogConflict(pNew, pTrans, mndCheckStbConflict(pNew->stbname, pTrans), &conflict);
       }
     }
@@ -1443,7 +1840,7 @@ static bool mndCheckTransConflict(SMnode *pMnode, STrans *pNew) {
     if (pNew->conflict == TRN_CONFLICT_DB_INSIDE) {
       if (pTrans->conflict == TRN_CONFLICT_GLOBAL) conflict = true;
       if (pTrans->conflict == TRN_CONFLICT_DB) {
-        mndTransLogConflict(pNew, pTrans, mndCheckDbConflict(pNew->dbname, pTrans), &conflict);
+        mndTransLogConflict(pNew, pTrans, mndTransDbConflict(pMnode->pSdb, pNew, pTrans), &conflict);
         mndTransLogConflict(pNew, pTrans, mndCheckStbConflict(pNew->stbname, pTrans), &conflict);
       }
       if (pTrans->conflict == TRN_CONFLICT_DB_INSIDE) {
@@ -1486,7 +1883,8 @@ static bool mndCheckTransConflict(SMnode *pMnode, STrans *pNew) {
 int32_t mndTransCheckConflict(SMnode *pMnode, STrans *pTrans) {
   int32_t code = 0;
   if (pTrans->conflict == TRN_CONFLICT_DB || pTrans->conflict == TRN_CONFLICT_DB_INSIDE) {
-    if (strlen(pTrans->dbname) == 0 && strlen(pTrans->stbname) == 0) {
+    if (pTrans->dbname[0] == '\0' && pTrans->stbname[0] == '\0' && taosArrayGetSize(pTrans->pConflictDbs) == 0 &&
+        mndTransDropDatabaseCount(pTrans) == 0) {
       code = TSDB_CODE_MND_TRANS_CONFLICT;
       mError("trans:%d, failed to check tran conflict since db not set", pTrans->id);
       TAOS_RETURN(code);
@@ -1624,10 +2022,14 @@ static int32_t mndTransCheckCommitActions(SMnode *pMnode, STrans *pTrans) {
     mError("trans:%d, commit actions of non-changeless trans are empty", pTrans->id);
     TAOS_RETURN(code);
   }
-  if (mndTransActionsOfSameType(pTrans->commitActions) == false) {
-    code = TSDB_CODE_MND_TRANS_INVALID_STAGE;
-    mError("trans:%d, types of commit actions are not the same", pTrans->id);
-    TAOS_RETURN(code);
+  for (int32_t i = 0; i < taosArrayGetSize(pTrans->commitActions); ++i) {
+    STransAction *pAction = taosArrayGet(pTrans->commitActions, i);
+    if (pAction->actionType != TRANS_ACTION_RAW &&
+        (pAction->actionType != TRANS_ACTION_MSG || pAction->stage != TRN_STAGE_POST_COMMIT_ACTION)) {
+      mError("trans:%d, invalid commit action:%d type:%d stage:%d", pTrans->id, i, pAction->actionType,
+             pAction->stage);
+      TAOS_RETURN(TSDB_CODE_MND_TRANS_INVALID_STAGE);
+    }
   }
 
   TAOS_RETURN(code);
@@ -1641,40 +2043,47 @@ int32_t mndTransPrepareWithSyncStatus(SMnode *pMnode, STrans *pTrans, bool *pSyn
   if (pTrans == NULL) {
     TAOS_CHECK_RETURN(TSDB_CODE_INVALID_PARA);
   }
+  TAOS_CHECK_RETURN(mndTransRequireWriteContext(pTrans));
+  TAOS_CHECK_RETURN(mndTransCheckXnodeLogs(pTrans));
 
-  mInfo("trans:%d, action list:", pTrans->id);
+  mDebug("trans:%d, action list:", pTrans->id);
   int32_t index = 0;
   for (int32_t i = 0; i < taosArrayGetSize(pTrans->prepareActions); ++i, ++index) {
     STransAction *pAction = taosArrayGet(pTrans->prepareActions, i);
-    mInfo("trans:%d, action:%d, %s:%d sdbType:%s, sdbStatus:%s", pTrans->id, index, mndTransStr(pAction->stage),
+    mDebug("trans:%d, action:%d, %s:%d sdbType:%s, sdbStatus:%s", pTrans->id, index, mndTransStr(pAction->stage),
           pAction->id, sdbTableName(pAction->pRaw->type), sdbStatusName(pAction->pRaw->status));
   }
 
   for (int32_t i = 0; i < taosArrayGetSize(pTrans->redoActions); ++i, ++index) {
     STransAction *pAction = taosArrayGet(pTrans->redoActions, i);
     if (pAction->actionType == TRANS_ACTION_MSG) {
-      mInfo("trans:%d, action:%d, %s:%d msgType:%s", pTrans->id, index, mndTransStr(pAction->stage), pAction->id,
+      mDebug("trans:%d, action:%d, %s:%d msgType:%s", pTrans->id, index, mndTransStr(pAction->stage), pAction->id,
             TMSG_INFO(pAction->msgType));
       ;
     } else {
-      mInfo("trans:%d, action:%d, %s:%d sdbType:%s, sdbStatus:%s", pTrans->id, index, mndTransStr(pAction->stage),
+      mDebug("trans:%d, action:%d, %s:%d sdbType:%s, sdbStatus:%s", pTrans->id, index, mndTransStr(pAction->stage),
             pAction->id, sdbTableName(pAction->pRaw->type), sdbStatusName(pAction->pRaw->status));
     }
   }
 
   for (int32_t i = 0; i < taosArrayGetSize(pTrans->commitActions); ++i, ++index) {
     STransAction *pAction = taosArrayGet(pTrans->commitActions, i);
-    mInfo("trans:%d, action:%d, %s:%d sdbType:%s, sdbStatus:%s", pTrans->id, index, mndTransStr(pAction->stage), i,
-          sdbTableName(pAction->pRaw->type), sdbStatusName(pAction->pRaw->status));
+    if (pAction->actionType == TRANS_ACTION_MSG) {
+      mDebug("trans:%d, action:%d, %s:%d msgType:%s", pTrans->id, index, mndTransStr(pAction->stage), i,
+            TMSG_INFO(pAction->msgType));
+    } else {
+      mDebug("trans:%d, action:%d, %s:%d sdbType:%s, sdbStatus:%s", pTrans->id, index, mndTransStr(pAction->stage), i,
+            sdbTableName(pAction->pRaw->type), sdbStatusName(pAction->pRaw->status));
+    }
   }
 
   for (int32_t i = 0; i < taosArrayGetSize(pTrans->undoActions); ++i, ++index) {
     STransAction *pAction = taosArrayGet(pTrans->undoActions, i);
     if (pAction->actionType == TRANS_ACTION_MSG) {
-      mInfo("trans:%d, action:%d, %s:%d msgType:%s", pTrans->id, index, mndTransStr(pAction->stage), pAction->id,
+      mDebug("trans:%d, action:%d, %s:%d msgType:%s", pTrans->id, index, mndTransStr(pAction->stage), pAction->id,
             TMSG_INFO(pAction->msgType));
     } else {
-      mInfo("trans:%d, action:%d, %s:%d sdbType:%s, sdbStatus:%s", pTrans->id, index, mndTransStr(pAction->stage),
+      mDebug("trans:%d, action:%d, %s:%d sdbType:%s, sdbStatus:%s", pTrans->id, index, mndTransStr(pAction->stage),
             pAction->id, sdbTableName(pAction->pRaw->type), sdbStatusName(pAction->pRaw->status));
     }
   }
@@ -1711,7 +2120,7 @@ int32_t mndTransPrepareWithSyncStatus(SMnode *pMnode, STrans *pTrans, bool *pSyn
   pTrans->rpcRsp = NULL;
   pTrans->rpcRspLen = 0;
 
-  mInfo("trans:%d, execute transaction in prepare", pTrans->id);
+  mDebug("trans:%d, execute transaction in prepare", pTrans->id);
   mndTransExecute(pMnode, pNew, false);
   mndReleaseTrans(pMnode, pNew);
   // TDOD change to TAOS_RETURN(code);
@@ -1752,9 +2161,17 @@ static int32_t mndTransPreFinish(SMnode *pMnode, STrans *pTrans) {
 }
 
 static void mndTransSendRpcRsp(SMnode *pMnode, STrans *pTrans) {
+  // A transient online handoff error must not consume the caller's reply handle.
+  bool onlineReload = mndTransIsOnlineReload(pTrans);
+  bool rollbackPending = false;
+  const int32_t recoveredBatchError = mndGetReloadStepFailure(pTrans, &rollbackPending);
+  if (onlineReload && pTrans->stage != TRN_STAGE_FINISH && !recoveredBatchError) return;
+
   bool    sendRsp = false;
-  int32_t code = pTrans->code;
+  int32_t code = recoveredBatchError ? recoveredBatchError : pTrans->code;
   if (code == 0) code = mndTransGetActionErrCode(pTrans->redoActions);
+  // A duplicate reply handle can acquire a transient routing error below, even after a successful commit.
+  const int32_t reloadStepError = onlineReload && pTrans->originRpcType == TDMT_MND_RELOAD_STREAM_STEP ? code : 0;
 
   if (pTrans->stage == TRN_STAGE_FINISH) {
     bool streamCallbackPending = false;
@@ -1766,12 +2183,16 @@ static void mndTransSendRpcRsp(SMnode *pMnode, STrans *pTrans) {
   }
 
   if (pTrans->policy == TRN_POLICY_ROLLBACK) {
-    if (pTrans->stage == TRN_STAGE_UNDO_ACTION || pTrans->stage == TRN_STAGE_ROLLBACK) {
+    if (!mndTransWaitsForVnodeCommit(pTrans) && pTrans->stopFunc != TRANS_STOP_FUNC_STREAM_CREATE_MARKER &&
+        (pTrans->stage == TRN_STAGE_UNDO_ACTION || pTrans->stage == TRN_STAGE_ROLLBACK)) {
       if (code == 0) code = TSDB_CODE_MND_TRANS_UNKNOW_ERROR;
       sendRsp = true;
     }
   } else {
-    if (pTrans->stage == TRN_STAGE_REDO_ACTION) {
+    // A coordinated database drop has already recorded an irreversible
+    // decision. Keep its request until the external and source actions finish.
+    if (pTrans->stage == TRN_STAGE_REDO_ACTION &&
+        !(pTrans->originRpcType == TDMT_MND_DROP_DB && pTrans->exec == TRN_EXEC_SERIAL)) {
       if (code == TSDB_CODE_SYN_NOT_LEADER || code == TSDB_CODE_SYN_RESTORING || code == TSDB_CODE_APP_IS_STARTING ||
           code == TSDB_CODE_SYN_PROPOSE_NOT_READY) {
         if (pTrans->failedTimes > 60) sendRsp = true;
@@ -1789,7 +2210,7 @@ static void mndTransSendRpcRsp(SMnode *pMnode, STrans *pTrans) {
           mndTransStr(pTrans->stage), pTrans->failedTimes, code);
   }
 
-  mInfo("vgId:1, trans:%d, start to lock rpc array", pTrans->id);
+  mDebug("vgId:1, trans:%d, start to lock rpc array", pTrans->id);
   taosWLockLatch(&pTrans->lockRpcArray);
   int32_t size = taosArrayGetSize(pTrans->pRpcArray);
   if (size <= 0) {
@@ -1816,7 +2237,7 @@ static void mndTransSendRpcRsp(SMnode *pMnode, STrans *pTrans) {
       SRpcMsg rspMsg = {.code = code, .info = *pInfo};
 
       if (pTrans->originRpcType == TDMT_MND_CREATE_DB) {
-        mInfo("trans:%d, origin msgtype:%s", pTrans->id, TMSG_INFO(pTrans->originRpcType));
+        mDebug("trans:%d, origin msgtype:%s", pTrans->id, TMSG_INFO(pTrans->originRpcType));
 
         // Stamp each newly created vgroup's leader immediately after commit, using the leader dnodeId
         // captured from the alter-confirm responses. This closes the heartbeat-lag window during which
@@ -1914,7 +2335,19 @@ static void mndTransSendRpcRsp(SMnode *pMnode, STrans *pTrans) {
         }
       }
 
-      if (code != TSDB_CODE_SUCCESS) {
+      if (reloadStepError) {
+        rspMsg.code = mndBuildReloadStepFailure(reloadStepError, rollbackPending,
+                                                atomic_load_8(&pTrans->reloadSafeStopped), &rspMsg);
+      } else if (onlineReload && code && (rollbackPending || atomic_load_8(&pTrans->reloadSafeStopped))) {
+        char detail[TSDB_RESERVE_VALUE_LEN];
+        const char *status = rollbackPending ? "old plan recovery pending" : "old plan kept stopped";
+        snprintf(detail, sizeof(detail), "reload failed, %s (transaction %d): %s", status, pTrans->id, tstrerror(code));
+        rspMsg.pCont = rpcMallocCont(strlen(detail) + 1);
+        if (rspMsg.pCont) {
+          rspMsg.contLen = strlen(detail) + 1;
+          memcpy(rspMsg.pCont, detail, rspMsg.contLen);
+        }
+      } else if (code != TSDB_CODE_SUCCESS) {
         // failed trans: attach the action's error-detail text when present; the (stale)
         // success rpcRsp built at trans creation must not go out on an error response. Only
         // attach when the final error code is the one that produced the detail, so a later
@@ -1946,13 +2379,23 @@ static void mndTransSendRpcRsp(SMnode *pMnode, STrans *pTrans) {
   taosWUnLockLatch(&pTrans->lockRpcArray);
 }
 
+// Called by queue admission and completion. Avoid taking SDB or transaction locks on the RPC thread.
+int32_t mndTrackReloadUndo(SMnode *pMnode, int64_t msgId, bool pending) {
+  if (pending) return taosHashPut(pMnode->pendingReloadUndo, &msgId, sizeof(msgId), &pending, sizeof(pending));
+  return taosHashRemove(pMnode->pendingReloadUndo, &msgId, sizeof(msgId));
+}
+
+static bool mndReloadUndoPending(SMnode *pMnode, int64_t msgId) {
+  return pMnode->pendingReloadUndo && taosHashGet(pMnode->pendingReloadUndo, &msgId, sizeof(msgId));
+}
+
 int32_t mndTransProcessRsp(SRpcMsg *pRsp) {
   int32_t code = 0;
   SMnode *pMnode = pRsp->info.node;
 #ifndef TD_ASTRA_32
   int64_t signature = (int64_t)(pRsp->info.ahandle);
   int32_t transId = (int32_t)(signature >> 32);
-  int32_t action = (int32_t)((signature << 32) >> 32);
+  int32_t action = (int32_t)(uint32_t)signature;
 #else
   int32_t transId = (int32_t)(pRsp->info.ahandle);
   int32_t action = (int32_t)(pRsp->info.ahandleEx);
@@ -1966,32 +2409,79 @@ int32_t mndTransProcessRsp(SRpcMsg *pRsp) {
     goto _OVER;
   }
 
+  code = mndTransRequireWriteContext(pTrans);
+  if (code != TSDB_CODE_SUCCESS) goto _OVER;
+
+  bool postCommit = action < 0;
+  if (postCommit != (pTrans->stage == TRN_STAGE_POST_COMMIT_ACTION)) {
+    mDebug("trans:%d, ignored action:%d response from a different stage, stage:%s", transId, action,
+           mndTransStr(pTrans->stage));
+    goto _OVER;
+  }
+
+  // Redo and undo can reuse an action index. Check the reply kind and current position under
+  // the transaction mutex so a late ARM or START reply cannot complete rollback.
+  bool handoff = pRsp->msgType == TDMT_MND_STREAM_HANDOFF_RSP || pRsp->msgType == TDMT_MND_STREAM_HANDOFF_UNDO_RSP;
+  if (handoff) {
+    (void)taosThreadMutexLock(&pTrans->mutex);
+    ETrnStage     stage = pRsp->msgType == TDMT_MND_STREAM_HANDOFF_RSP ? TRN_STAGE_REDO_ACTION : TRN_STAGE_UNDO_ACTION;
+    STransAction *active = NULL;
+    if (pTrans->stage == stage && action == pTrans->actionPos && action >= 0)
+      active = taosArrayGet(stage == TRN_STAGE_REDO_ACTION ? pTrans->redoActions : pTrans->undoActions, action);
+    // Repeated undo probes can legitimately disagree after an in-place THAW. Only the
+    // current attempt may decide whether to execute the guarded STOP.
+    bool staleUndo = stage == TRN_STAGE_UNDO_ACTION &&
+                     (pTrans->reloadUndoMsgId != trace->msgId || mndReloadUndoPending(pMnode, trace->msgId));
+    if (staleUndo || !active || active->msgType + 1 != pRsp->msgType || !active->msgSent || active->msgReceived) {
+      (void)taosThreadMutexUnlock(&pTrans->mutex);
+      goto _OVER;
+    }
+  }
   SArray *pArray = NULL;
   if (pTrans->stage == TRN_STAGE_REDO_ACTION) {
     pArray = pTrans->redoActions;
   } else if (pTrans->stage == TRN_STAGE_UNDO_ACTION) {
     pArray = pTrans->undoActions;
+  } else if (pTrans->stage == TRN_STAGE_POST_COMMIT_ACTION) {
+    pArray = pTrans->commitActions;
+    action = -(action + 1);
   } else {
     mError("trans:%d, invalid trans stage:%d while recv action rsp", pTrans->id, pTrans->stage);
+    if (handoff) (void)taosThreadMutexUnlock(&pTrans->mutex);
     goto _OVER;
   }
 
   if (pArray == NULL) {
     mError("trans:%d, invalid trans stage:%d", transId, pTrans->stage);
+    if (handoff) (void)taosThreadMutexUnlock(&pTrans->mutex);
     goto _OVER;
   }
 
   int32_t actionNum = taosArrayGetSize(pArray);
   if (action < 0 || action >= actionNum) {
     mError("trans:%d, invalid action:%d", transId, action);
+    if (handoff) (void)taosThreadMutexUnlock(&pTrans->mutex);
     goto _OVER;
   }
 
   STransAction *pAction = taosArrayGet(pArray, action);
-  if (pAction != NULL) {
+  if (pAction != NULL && pAction->actionType == TRANS_ACTION_MSG) {
+    bool reloadStep = pAction->msgType == TDMT_MND_RELOAD_STREAM_STEP;
+    if (reloadStep) {
+      (void)taosThreadMutexLock(&pTrans->mutex);
+      // A delayed reply must not change a receipt already accepted by the serial coordinator.
+      if (pTrans->stage != TRN_STAGE_REDO_ACTION || action != pTrans->actionPos ||
+          (pAction->msgReceived && pAction->errCode == 0)) {
+        (void)taosThreadMutexUnlock(&pTrans->mutex);
+        goto _OVER;
+      }
+    }
     if (pAction->msgSent) {
       pAction->msgReceived = 1;
       pAction->errCode = pRsp->code;
+      if (!pRsp->code && reloadStep) {
+        pAction->errCode = mndRecordReloadStepResult(pAction, pRsp);
+      }
       pAction->endTime = taosGetTimestampMs();
 
       // Capture the alter-confirm leader dnodeId so we can stamp the vgroup leader right after
@@ -2038,12 +2528,22 @@ int32_t mndTransProcessRsp(SRpcMsg *pRsp) {
             transId, mndTransStr(pAction->stage), action, pRsp->code, tstrerror(pRsp->code),
             pAction->acceptableCode, tstrerror(pAction->acceptableCode), pAction->retryCode);
     }
-
+    // The handoff worker verifies drain and checkpoint progress. Keep the Raft write serialized
+    // with other proposals and leave this action pending until the post-stop probe succeeds.
+    bool persistStop = handoff && pTrans->reloadStopReady && atomic_load_8(&pTrans->reloadStopRequested) &&
+                       mndCanStopReloadRecovery(pTrans);
+    if (persistStop) pTrans->reloadStopReady = false;
+    if (reloadStep || handoff) (void)taosThreadMutexUnlock(&pTrans->mutex);
+    if (persistStop) {
+      int32_t stopCode = mndPersistReloadRecoveryStop(pMnode, pTrans);
+      if (stopCode) mError("trans:%d, failed to persist reload stop: %s", transId, tstrerror(stopCode));
+    }
   } else {
+    if (handoff) (void)taosThreadMutexUnlock(&pTrans->mutex);
     mInfo("trans:%d, invalid action, index:%d, code:0x%x", transId, action, pRsp->code);
   }
 
-  mInfo("trans:%d, execute transaction in process response", pTrans->id);
+  mDebug("trans:%d, execute transaction in process response", pTrans->id);
   mndTransExecute(pMnode, pTrans, true);
 
 _OVER:
@@ -2123,7 +2623,7 @@ static int32_t mndTransWriteSingleLog(SMnode *pMnode, STrans *pTrans, STransActi
     pAction->rawWritten = true;
     pAction->errCode = 0;
     code = 0;
-    mInfo("trans:%d, %s:%d write to sdb, type:%s status:%s", pTrans->id, mndTransStr(pAction->stage), pAction->id,
+    mDebug("trans:%d, %s:%d write to sdb, type:%s status:%s", pTrans->id, mndTransStr(pAction->stage), pAction->id,
           sdbTableName(pAction->pRaw->type), sdbStatusName(pAction->pRaw->status));
 
     mndSetTransLastAction(pTrans, pAction);
@@ -2162,6 +2662,115 @@ static bool mndTransVnodeGoneForUserTxn(SMnode *pMnode, STrans *pTrans, STransAc
   return mndTransVgroupIsGone(pMnode, pAction->groupId);
 }
 
+static int32_t mndTransResolveNotifyCleanup(SMnode *pMnode, const STransAction *pAction, txn_id_t markerTxnId,
+                                           int32_t *pVgId, SEpSet *pEpSet) {
+  SStreamNotifyObjectReq req = {0};
+  SDecoder decoder = {0};
+  SSHashObj *pDbVgroups = NULL;
+  SDbObj *pDb = NULL;
+  void *pIter = NULL;
+  ESdbStatus dbStatus = SDB_STATUS_READY;
+  int32_t code = TSDB_CODE_INVALID_MSG;
+  if (pAction->contLen <= (int32_t)sizeof(SMsgHead)) return code;
+
+  tDecoderInit(&decoder, POINTER_SHIFT(pAction->pCont, sizeof(SMsgHead)), pAction->contLen - sizeof(SMsgHead));
+  code = tDecodeSStreamNotifyObjectReq(&decoder, &req);
+  if (code != TSDB_CODE_SUCCESS) goto _exit;
+  int8_t expectedOp = pAction->stage == TRN_STAGE_UNDO_ACTION ? STREAM_NOTIFY_OP_CREATE : STREAM_NOTIFY_OP_DROP;
+  if (req.op != expectedOp || req.dbUid == 0 || (markerTxnId != 0 && markerTxnId != req.txnId)) {
+    code = TSDB_CODE_INVALID_MSG;
+    goto _exit;
+  }
+
+  while ((pIter = sdbFetchAll(pMnode->pSdb, SDB_DB, pIter, (void **)&pDb, &dbStatus, true)) != NULL) {
+    if (pDb->uid == req.dbUid) {
+      sdbCancelFetch(pMnode->pSdb, pIter);
+      break;
+    }
+    mndReleaseDb(pMnode, pDb);
+  }
+  if (pDb == NULL || dbStatus == SDB_STATUS_DROPPED) {
+    *pVgId = 0;
+    mDebug("notify cleanup found no original database, dbUid:%" PRId64 ", vgId:%d", req.dbUid, pAction->groupId);
+    goto _exit;
+  }
+  if (dbStatus != SDB_STATUS_READY) {
+    code = dbStatus == SDB_STATUS_DROPPING ? TSDB_CODE_MND_DB_IN_DROPPING : TSDB_CODE_MND_DB_IN_CREATING;
+    mDebug("notify cleanup waiting for dbUid:%" PRId64 " status:%s", req.dbUid, sdbStatusName(dbStatus));
+    goto _exit;
+  }
+  code = mstBuildDBVgroupsMap(pMnode, &pDbVgroups);
+  if (code == TSDB_CODE_SUCCESS) code = mstGetTableVgId(pDbVgroups, pDb->name, req.ctbName, pVgId);
+  if (code == TSDB_CODE_SUCCESS) {
+    SVgObj *pVgroup = mndAcquireVgroup(pMnode, *pVgId);
+    if (pVgroup == NULL) {
+      code = TSDB_CODE_MND_VGROUP_NOT_EXIST;
+    } else {
+      if (pVgroup->dbUid == req.dbUid) {
+        *pEpSet = mndGetVgroupEpset(pMnode, pVgroup);
+        mDebug("notify cleanup rerouted from vgId:%d to vgId:%d", pAction->groupId, *pVgId);
+      } else {
+        code = TSDB_CODE_MND_VGROUP_NOT_EXIST;
+      }
+      mndReleaseVgroup(pMnode, pVgroup);
+    }
+  }
+
+_exit:
+  if (pDb != NULL) mndReleaseDb(pMnode, pDb);
+  if (pDbVgroups != NULL) mstDestroyDbVgroupsHash(pDbVgroups);
+  tDecoderClear(&decoder);
+  tdDestroySStreamNotifyObjectReq(&req);
+  return code;
+}
+
+static txn_id_t mndTransDropStreamMarkerTxnId(const STrans *pTrans, const STransAction *pAction) {
+  if (pTrans->originRpcType != TDMT_MND_DROP_STREAM ||
+      pTrans->userDataLen != sizeof(SMndTxnStreamCreate) || pTrans->userData == NULL ||
+      (pAction->stage != TRN_STAGE_REDO_ACTION && pAction->stage != TRN_STAGE_UNDO_ACTION)) {
+    return 0;
+  }
+  SMndTxnStreamCreate marker = {0};
+  memcpy(&marker, pTrans->userData, sizeof(marker));
+  return marker.txnId;
+}
+
+static int32_t mndTransRefreshNotifyDecisionTerm(SMnode *pMnode, const STrans *pTrans, SRpcMsg *pMsg) {
+  if ((pMsg->msgType != TDMT_VND_TXN_COMMIT && pMsg->msgType != TDMT_VND_TXN_ROLLBACK) ||
+      (pTrans->oper != MND_OPER_COMMIT_TXN && pTrans->oper != MND_OPER_ROLLBACK_TXN &&
+       !mndTransIsImplicitNotify(pMnode, pTrans))) {
+    return TSDB_CODE_SUCCESS;
+  }
+
+  if (pMsg->contLen <= (int32_t)sizeof(SMsgHead)) return TSDB_CODE_INVALID_MSG;
+  int64_t term = mndGetTerm(pMnode);
+  if (term < 0) return (int32_t)term;
+  if (mndCannotExecuteTrans(pMnode, true)) return TSDB_CODE_MND_TRANS_CTX_SWITCH;
+
+  void *body = POINTER_SHIFT(pMsg->pCont, sizeof(SMsgHead));
+  int32_t bodyLen = pMsg->contLen - sizeof(SMsgHead);
+  int32_t len = 0;
+  int64_t txnId = 0;
+  if (pMsg->msgType == TDMT_VND_TXN_COMMIT) {
+    SVTxnCommitReq req = {0};
+    TAOS_CHECK_RETURN(tDeserializeSVTxnCommitReq(body, bodyLen, &req));
+    req.term = term;
+    txnId = req.txnId;
+    len = tSerializeSVTxnCommitReq(body, bodyLen, &req);
+  } else {
+    SVTxnRollbackReq req = {0};
+    TAOS_CHECK_RETURN(tDeserializeSVTxnRollbackReq(body, bodyLen, &req));
+    req.term = term;
+    txnId = req.txnId;
+    len = tSerializeSVTxnRollbackReq(body, bodyLen, &req);
+  }
+  if (len != bodyLen) return len < 0 ? len : TSDB_CODE_INVALID_MSG;
+
+  mDebug("trans:%d txn:%" PRId64 " sends %s in term:%" PRId64, pTrans->id, txnId,
+         TMSG_INFO(pMsg->msgType), term);
+  return TSDB_CODE_SUCCESS;
+}
+
 // execute in trans context
 static int32_t mndTransSendSingleMsg(SMnode *pMnode, STrans *pTrans, STransAction *pAction, bool topHalf,
                                      bool notSend) {
@@ -2170,7 +2779,18 @@ static int32_t mndTransSendSingleMsg(SMnode *pMnode, STrans *pTrans, STransActio
     TAOS_RETURN(TSDB_CODE_MND_TRANS_CTX_SWITCH);
   }
 
-  if (!notSend && mndTransVnodeGoneForUserTxn(pMnode, pTrans, pAction)) {
+  bool dropDbNotifyCleanup = pTrans->originRpcType == TDMT_MND_DROP_DB && pAction->stage == TRN_STAGE_REDO_ACTION;
+  txn_id_t markerTxnId = mndTransDropStreamMarkerTxnId(pTrans, pAction);
+  bool notifyVgroupGone = !notSend &&
+                         (dropDbNotifyCleanup || pAction->stage == TRN_STAGE_POST_COMMIT_ACTION || markerTxnId != 0) &&
+                         pAction->msgType == TDMT_VND_STREAM_NOTIFY_OBJECT && pAction->groupId > 0 &&
+                         mndTransVgroupIsGone(pMnode, pAction->groupId);
+  int32_t targetVgId = pAction->groupId;
+  SEpSet epSet = pAction->epSet;
+  if (notifyVgroupGone) {
+    TAOS_CHECK_RETURN(mndTransResolveNotifyCleanup(pMnode, pAction, markerTxnId, &targetVgId, &epSet));
+  }
+  if ((notifyVgroupGone && targetVgId == 0) || (!notSend && mndTransVnodeGoneForUserTxn(pMnode, pTrans, pAction))) {
     // Record it exactly as a successful round trip, which is what every executor looks at.
     mWarn("trans:%d, %s:%d (%s) skipped: vgId:%d no longer exists, its database was dropped during the txn",
           pTrans->id, mndTransStr(pAction->stage), pAction->id, TMSG_INFO(pAction->msgType), pAction->groupId);
@@ -2188,17 +2808,17 @@ static int32_t mndTransSendSingleMsg(SMnode *pMnode, STrans *pTrans, STransActio
     return 0;
   }
 
+  int32_t responseActionId = pAction->id;
+  if (pAction->stage == TRN_STAGE_POST_COMMIT_ACTION) responseActionId = -pAction->id - 1;
 #ifndef TD_ASTRA_32
-  int64_t signature = pTrans->id;
-  signature = (signature << 32);
-  signature += pAction->id;
+  uint64_t signature = ((uint64_t)(uint32_t)pTrans->id << 32) | (uint32_t)responseActionId;
 
   SRpcMsg rpcMsg = {.msgType = pAction->msgType, .contLen = pAction->contLen, .info.ahandle = (void *)signature};
 #else
   SRpcMsg rpcMsg = {.msgType = pAction->msgType,
                     .contLen = pAction->contLen,
                     .info.ahandle = (void *)pTrans->id,
-                    .info.ahandleEx = (void *)pAction->id};
+                    .info.ahandleEx = (void *)responseActionId};
 #endif
   rpcMsg.pCont = rpcMallocCont(pAction->contLen);
   if (rpcMsg.pCont == NULL) {
@@ -2211,6 +2831,13 @@ static int32_t mndTransSendSingleMsg(SMnode *pMnode, STrans *pTrans, STransActio
   STraceId* trace = &(rpcMsg.info.traceId);
 
   memcpy(rpcMsg.pCont, pAction->pCont, pAction->contLen);
+  int32_t code = mndTransRefreshNotifyDecisionTerm(pMnode, pTrans, &rpcMsg);
+  if (code != TSDB_CODE_SUCCESS) {
+    mDebug("trans:%d could not refresh transaction decision term: %s", pTrans->id, tstrerror(code));
+    rpcFreeCont(rpcMsg.pCont);
+    return code;
+  }
+  if (notifyVgroupGone) ((SMsgHead *)rpcMsg.pCont)->vgId = htonl(targetVgId);
 
   char    detail[1024] = {0};
   int32_t len = snprintf(detail, sizeof(detail), "msgType:%s numOfEps:%d inUse:%d", TMSG_INFO(pAction->msgType),
@@ -2220,8 +2847,10 @@ static int32_t mndTransSendSingleMsg(SMnode *pMnode, STrans *pTrans, STransActio
                     pAction->epSet.eps[i].port);
   }
 
-  int32_t code = tmsgSendReq(&pAction->epSet, &rpcMsg);
+  code = tmsgSendReq(&epSet, &rpcMsg);
   if (code == 0) {
+    // The transport can assign a new msgId during send. Record the actual wire identity.
+    if (pAction->msgType == TDMT_MND_STREAM_HANDOFF_UNDO) pTrans->reloadUndoMsgId = trace->msgId;
     pAction->msgSent = 1;
     // pAction->msgReceived = 0;
     pAction->errCode = TSDB_CODE_ACTION_IN_PROGRESS;
@@ -2248,7 +2877,7 @@ static int32_t mndTransExecNullMsg(SMnode *pMnode, STrans *pTrans, STransAction 
   if (!topHalf) return TSDB_CODE_MND_TRANS_CTX_SWITCH;
   pAction->rawWritten = 0;
   pAction->errCode = 0;
-  mInfo("trans:%d, %s:%d confirm action executed", pTrans->id, mndTransStr(pAction->stage), pAction->id);
+  mDebug("trans:%d, %s:%d confirm action executed", pTrans->id, mndTransStr(pAction->stage), pAction->id);
 
   mndSetTransLastAction(pTrans, pAction);
   return 0;
@@ -2271,6 +2900,7 @@ static int32_t mndTransExecSingleActions(SMnode *pMnode, STrans *pTrans, SArray 
 
   for (int32_t action = 0; action < numOfActions; ++action) {
     STransAction *pAction = taosArrayGet(pArray, action);
+    if (pTrans->stage == TRN_STAGE_POST_COMMIT_ACTION && pAction->actionType == TRANS_ACTION_RAW) continue;
     code = mndTransExecSingleAction(pMnode, pTrans, pAction, topHalf, notSend);
     if (code != 0) {
       mInfo("trans:%d, action:%d not executed since %s. numOfActions:%d", pTrans->id, action, tstrerror(code),
@@ -2296,6 +2926,10 @@ static int32_t mndTransExecuteActions(SMnode *pMnode, STrans *pTrans, SArray *pA
   STransAction *pErrAction = NULL;
   for (int32_t action = 0; action < numOfActions; ++action) {
     STransAction *pAction = taosArrayGet(pArray, action);
+    if (pTrans->stage == TRN_STAGE_POST_COMMIT_ACTION && pAction->actionType == TRANS_ACTION_RAW) {
+      numOfExecuted++;
+      continue;
+    }
     if (pAction->msgReceived || pAction->rawWritten) {
       numOfExecuted++;
       if (pAction->errCode != 0 && pAction->errCode != pAction->acceptableCode) {
@@ -2311,7 +2945,7 @@ static int32_t mndTransExecuteActions(SMnode *pMnode, STrans *pTrans, SArray *pA
 
   if (numOfExecuted == numOfActions) {
     if (errCode == 0) {
-      mInfo("trans:%d, all %d actions execute successfully", pTrans->id, numOfActions);
+      mDebug("trans:%d, all %d actions execute successfully", pTrans->id, numOfActions);
       return 0;
     } else {
       mError("trans:%d, all %d actions executed, code:0x%x", pTrans->id, numOfActions, errCode & 0XFFFF);
@@ -2320,7 +2954,7 @@ static int32_t mndTransExecuteActions(SMnode *pMnode, STrans *pTrans, SArray *pA
       return errCode;
     }
   } else {
-    mInfo("trans:%d, %d of %d actions executed", pTrans->id, numOfExecuted, numOfActions);
+    mDebug("trans:%d, %d of %d actions executed", pTrans->id, numOfExecuted, numOfActions);
 
     for (int32_t action = 0; action < numOfActions; ++action) {
       STransAction *pAction = taosArrayGet(pArray, action);
@@ -2346,7 +2980,7 @@ static int32_t mndTransExecuteActions(SMnode *pMnode, STrans *pTrans, SArray *pA
   }
 }
 
-static int32_t mndTransExecuteRedoActions(SMnode *pMnode, STrans *pTrans, bool topHalf, bool notSend) {
+static int32_t mndTransExecuteRedoActionsParallel(SMnode *pMnode, STrans *pTrans, bool topHalf, bool notSend) {
   int32_t code = mndTransExecuteActions(pMnode, pTrans, pTrans->redoActions, topHalf, notSend);
   if (code != 0 && code != TSDB_CODE_ACTION_IN_PROGRESS && code != TSDB_CODE_MND_TRANS_CTX_SWITCH) {
     mError("trans:%d, failed to execute redoActions since:%s, code:0x%x, in %s", pTrans->id, terrstr(), terrno,
@@ -2364,13 +2998,40 @@ static int32_t mndTransExecuteUndoActions(SMnode *pMnode, STrans *pTrans, bool t
   return code;
 }
 
-static int32_t mndTransExecuteCommitActions(SMnode *pMnode, STrans *pTrans, bool topHalf) {
-  int32_t code = mndTransExecuteActions(pMnode, pTrans, pTrans->commitActions, topHalf, true);
-  if (code != 0 && code != TSDB_CODE_ACTION_IN_PROGRESS && code != TSDB_CODE_MND_TRANS_CTX_SWITCH) {
-    mError("trans:%d, failed to execute commitActions since %s. in %s", pTrans->id, terrstr(),
-           mndStrExecutionContext(topHalf));
+static int32_t mndTransExecuteCommitActions(SMnode *pMnode, STrans *pTrans, bool topHalf, bool hasPostCommit) {
+  if (!hasPostCommit) return mndTransExecuteActions(pMnode, pTrans, pTrans->commitActions, topHalf, true);
+
+  // Raft apply writes the catalog on every replica. The leader then dispatches the durable RPCs
+  // from POST_COMMIT_ACTION without reapplying the raw writes, including after snapshot restore.
+  int32_t numOfActions = taosArrayGetSize(pTrans->commitActions);
+  for (int32_t i = 0; i < numOfActions; ++i) {
+    STransAction *pAction = taosArrayGet(pTrans->commitActions, i);
+    if (pAction->actionType != TRANS_ACTION_RAW) continue;
+    int32_t code = mndTransWriteSingleLog(pMnode, pTrans, pAction, topHalf);
+    if (code != TSDB_CODE_SUCCESS) return code;
   }
-  return code;
+  return TSDB_CODE_SUCCESS;
+}
+
+// Zero is the legacy default for a complete batch. Keep it distinct from
+// cancellation before the first dispatch without changing the persisted layout.
+#define RELOAD_BATCH_NONE_DISPATCHED (-1)
+
+// A leader can disappear after replicating a cursor but before writing its result log.
+// Re-emit the last durable receipt on takeover, without resubmitting that stream.
+static void mndTransLogReloadProgress(STrans *trans) {
+  int32_t pos = trans->appliedReloadStep;
+  int32_t total = taosArrayGetSize(trans->redoActions);
+  if (pos <= 0 || pos > total || pos == trans->loggedReloadStep) return;
+  int32_t accounted = pos;
+  if (pos == total && trans->reloadBatchAccounted != 0) {
+    accounted = trans->reloadBatchAccounted == RELOAD_BATCH_NONE_DISPATCHED ? 0 : trans->reloadBatchAccounted;
+  }
+  if (accounted < 0 || accounted > pos) return;
+  if (accounted > trans->loggedReloadStep)
+    mndLogReloadStepResult(trans, taosArrayGet(trans->redoActions, accounted - 1));
+  if (pos == total) mndLogReloadBatchSummary(trans, accounted);
+  trans->loggedReloadStep = pos;
 }
 
 static int32_t mndTransExecuteActionsSerial(SMnode *pMnode, STrans *pTrans, SArray *pActions, bool topHalf) {
@@ -2382,18 +3043,20 @@ static int32_t mndTransExecuteActionsSerial(SMnode *pMnode, STrans *pTrans, SArr
     return code;
   }
 
-  mInfo("trans:%d, execute %d actions serial, begin at action:%d, stage:%s", pTrans->id, numOfActions,
+  mDebug("trans:%d, execute %d actions serial, begin at action:%d, stage:%s", pTrans->id, numOfActions,
         pTrans->actionPos, mndTransStr(pTrans->stage));
 
   for (int32_t action = pTrans->actionPos; action < numOfActions; ++action) {
     STransAction *pAction = taosArrayGet(pActions, action);
+    if (pAction->stage == TRN_STAGE_REDO_ACTION && mndTransIsOnlineReload(pTrans) &&
+        atomic_load_8(&pTrans->reloadCancelRequested)) return TSDB_CODE_STREAM_EXEC_CANCELLED;
 
     if (pTrans->exec == TRN_EXEC_GROUP_PARALLEL && pAction->groupId > 0) {
       code = TSDB_CODE_ACTION_IN_PROGRESS;
       break;
     }
 
-    mInfo("trans:%d, current action:%d, stage:%s, actionType(1:msg,2:log):%d, msgSent:%d, msgReceived:%d", pTrans->id,
+    mDebug("trans:%d, current action:%d, stage:%s, actionType(1:msg,2:log):%d, msgSent:%d, msgReceived:%d", pTrans->id,
           pTrans->actionPos, mndTransStr(pAction->stage), pAction->actionType, pAction->msgSent, pAction->msgReceived);
 
     code = mndTransExecSingleAction(pMnode, pTrans, pAction, topHalf, false);
@@ -2401,15 +3064,26 @@ static int32_t mndTransExecuteActionsSerial(SMnode *pMnode, STrans *pTrans, SArr
       if (pAction->msgSent) {
         bool reset = false;
         if (pAction->msgReceived) {
+          if (mndCanStopReloadRecovery(pTrans) && atomic_load_8(&pTrans->reloadStopRequested) &&
+              !atomic_load_8(&pTrans->reloadSafeStopped))
+            pAction->errCode = TSDB_CODE_MND_TRANS_CONFLICT;
           if (pAction->errCode != 0 && pAction->errCode != pAction->acceptableCode) {
             code = pAction->errCode;
             reset = true;
           } else {
-            mInfo("trans:%d, %s:%d execute successfully", pTrans->id, mndTransStr(pAction->stage), pAction->id);
+            mDebug("trans:%d, %s:%d execute successfully", pTrans->id, mndTransStr(pAction->stage), pAction->id);
           }
         } else {
           int64_t timestamp = taosGetTimestampMs();
-          if (timestamp - pAction->startTime > TRANS_ACTION_TIMEOUT) reset = true;
+          // Retry the same idempotent undo or batch step on a lost reply. Never advance its cursor here.
+          bool undo = pAction->msgType == TDMT_MND_STREAM_HANDOFF_UNDO;
+          bool retryReload = undo || pAction->msgType == TDMT_MND_RELOAD_STREAM_STEP;
+          int64_t timeout = retryReload ? MND_RELOAD_ACTION_RETRY_MS : TRANS_ACTION_TIMEOUT;
+          // The local worker can spend longer than the retry interval draining a Trigger.
+          // Give its reply a full delivery interval without queuing duplicate probes.
+          int64_t since = undo ? TMAX(pAction->startTime, pAction->endTime) : pAction->startTime;
+          if (timestamp - since > timeout && (!undo || !mndReloadUndoPending(pMnode, pTrans->reloadUndoMsgId)))
+            reset = true;
           code = TSDB_CODE_ACTION_IN_PROGRESS;
         }
         if (reset) {
@@ -2458,27 +3132,48 @@ static int32_t mndTransExecuteActionsSerial(SMnode *pMnode, STrans *pTrans, SArr
 
     if (code == 0) {
       pTrans->code = 0;
-      pTrans->actionPos++;
-      mInfo("trans:%d, %s:%d is executed and need sync to other mnodes", pTrans->id, mndTransStr(pAction->stage),
+      // An absent freeze receipt preserves the running original. Replicate the chosen next action
+      // with the receipt so a new leader makes the same rollback decision.
+      bool skipHandoffStop = pAction->stage == TRN_STAGE_UNDO_ACTION &&
+                             pAction->msgType == TDMT_MND_STREAM_HANDOFF_UNDO &&
+                             pAction->acceptableCode == TSDB_CODE_NOT_FOUND && pAction->errCode == TSDB_CODE_NOT_FOUND;
+      bool cancelBatch = pTrans->conflict == TRN_CONFLICT_RELOAD_BATCH && atomic_load_8(&pTrans->reloadCancelRequested);
+      int32_t accounted = action + 1;
+      if (cancelBatch) {
+        if (mndReloadStepWasSkipped(pAction)) accounted = action;
+        pTrans->reloadBatchAccounted = accounted ? accounted : RELOAD_BATCH_NONE_DISPATCHED;
+      }
+      pTrans->actionPos = cancelBatch ? numOfActions : action + (skipHandoffStop ? 2 : 1);
+      mDebug("trans:%d, %s:%d is executed and need sync to other mnodes", pTrans->id, mndTransStr(pAction->stage),
             pAction->id);
       (void)taosThreadMutexUnlock(&pTrans->mutex);
       code = mndTransSync(pMnode, pTrans, NULL);
       (void)taosThreadMutexLock(&pTrans->mutex);
       if (code != 0) {
-        pTrans->actionPos--;
+        pTrans->actionPos = action;
         pTrans->code = terrno;
         mError("trans:%d, %s:%d is executed and failed to sync to other mnodes since %s", pTrans->id,
                mndTransStr(pAction->stage), pAction->id, terrstr());
         break;
       }
+      if (pTrans->conflict == TRN_CONFLICT_RELOAD_BATCH) mndTransLogReloadProgress(pTrans);
+      if (cancelBatch) {
+        mInfo("trans:%d, reload batch cancelled, accounted:%d skipped:%d", pTrans->id, accounted,
+              numOfActions - accounted);
+        break;
+      }
+      if (skipHandoffStop) ++action;
     } else if (code == TSDB_CODE_ACTION_IN_PROGRESS) {
-      mInfo("trans:%d, %s:%d is in progress and wait it finish", pTrans->id, mndTransStr(pAction->stage), pAction->id);
+      mDebug("trans:%d, %s:%d is in progress and wait it finish", pTrans->id, mndTransStr(pAction->stage), pAction->id);
       break;
     } else if (code == pAction->retryCode || code == TSDB_CODE_SYN_PROPOSE_NOT_READY ||
                code == TSDB_CODE_SYN_RESTORING || code == TSDB_CODE_SYN_NOT_LEADER) {
       mInfo("trans:%d, %s:%d receive code:0x%x(%s) and retry", pTrans->id, mndTransStr(pAction->stage), pAction->id,
             code, tstrerror(code));
       pTrans->lastErrorNo = code;
+      // Release the mnode write worker and transaction mutex between reload attempts.
+      // The transaction timer resumes the saved cursor.
+      if (mndTransIsReload(pTrans)) return TSDB_CODE_ACTION_IN_PROGRESS;
       taosMsleep(300);
       action--;
       continue;
@@ -2514,7 +3209,7 @@ static int32_t mndTransExecuteActionsSerialGroup(SMnode *pMnode, STrans *pTrans,
   }
 
   if (*actionPos >= numOfActions) {
-    mInfo("trans:%d, this serial group is finished, actionPos:%d >= numOfActions:%d at group %d", pTrans->id,
+    mDebug("trans:%d, this serial group is finished, actionPos:%d >= numOfActions:%d at group %d", pTrans->id,
           *actionPos, numOfActions, groupId);
     return TSDB_CODE_MND_TRANS_GROUP_FINISHED;
   }
@@ -2533,7 +3228,7 @@ static int32_t mndTransExecuteActionsSerialGroup(SMnode *pMnode, STrans *pTrans,
       break;
     }
 
-    mInfo(
+    mDebug(
         "trans:%d, %s:%d (%d/%d at group %d) begin to execute, current state(actionType(1:msg,2:log):%d, "
         "msgSent:%d, msgReceived:%d), transaction(action pos:%d)",
         pTrans->id, mndTransStr(pTrans->stage), pAction->id, action, numOfActions, groupId, pAction->actionType,
@@ -2547,7 +3242,7 @@ static int32_t mndTransExecuteActionsSerialGroup(SMnode *pMnode, STrans *pTrans,
             code = pAction->errCode;
             mndTransResetAction(pMnode, pTrans, pAction);
           } else {
-            mInfo("trans:%d, %s:%d (%d/%d at group %d) successfully executed", pTrans->id, mndTransStr(pAction->stage),
+            mDebug("trans:%d, %s:%d (%d/%d at group %d) successfully executed", pTrans->id, mndTransStr(pAction->stage),
                   pAction->id, action, numOfActions, groupId);
           }
         } else {
@@ -2556,7 +3251,7 @@ static int32_t mndTransExecuteActionsSerialGroup(SMnode *pMnode, STrans *pTrans,
         int8_t *msgSent = taosHashGet(pHash, &pAction->id, sizeof(int32_t));
         if (msgSent != NULL) {
           *msgSent = pAction->msgSent;
-          mInfo("trans:%d, action:%d, set tmp msgSent:%d", pTrans->id, pAction->id, pAction->msgSent);
+          mDebug("trans:%d, action:%d, set tmp msgSent:%d", pTrans->id, pAction->id, pAction->msgSent);
         } else {
           mWarn("trans:%d, action:%d, failed set tmp msgSent:%d", pTrans->id, pAction->id, pAction->msgSent);
         }
@@ -2603,18 +3298,18 @@ static int32_t mndTransExecuteActionsSerialGroup(SMnode *pMnode, STrans *pTrans,
       pTrans->code = 0;
       pTrans->actionPos++;
       (*actionPos)++;
-      mInfo("trans:%d, %s:%d is finished and need sync to other mnodes", pTrans->id, mndTransStr(pAction->stage),
+      mDebug("trans:%d, %s:%d is finished and need sync to other mnodes", pTrans->id, mndTransStr(pAction->stage),
             pAction->id);
       (void)taosThreadMutexUnlock(&pTrans->mutex);
       code = mndTransSync(pMnode, pTrans, NULL);
       (void)taosThreadMutexLock(&pTrans->mutex);
-      mInfo("trans:%d, try to reset all action msgSent except:%d", pTrans->id, pAction->id);
+      mDebug("trans:%d, try to reset all action msgSent except:%d", pTrans->id, pAction->id);
       for (int32_t i = 0; i < taosArrayGetSize(pTrans->redoActions); ++i) {
         STransAction *pTmpAction = taosArrayGet(pTrans->redoActions, i);
         int8_t       *msgSent = taosHashGet(pHash, &pTmpAction->id, sizeof(int32_t));
         if (pTmpAction->id != pAction->id && pTmpAction->msgSent != *msgSent) {
           pTmpAction->msgSent = *msgSent;
-          mInfo("trans:%d, action:%d, reset msgSent:%d", pTrans->id, pTmpAction->id, *msgSent);
+          mDebug("trans:%d, action:%d, reset msgSent:%d", pTrans->id, pTmpAction->id, *msgSent);
         }
       }
       if (code != 0) {
@@ -2626,7 +3321,7 @@ static int32_t mndTransExecuteActionsSerialGroup(SMnode *pMnode, STrans *pTrans,
         break;
       }
     } else if (code == TSDB_CODE_ACTION_IN_PROGRESS) {
-      mInfo("trans:%d, %s:%d is executed and still in progress and wait it finish", pTrans->id,
+      mDebug("trans:%d, %s:%d is executed and still in progress and wait it finish", pTrans->id,
             mndTransStr(pAction->stage), pAction->id);
       break;
     } else if (code == pAction->retryCode || code == TSDB_CODE_SYN_PROPOSE_NOT_READY ||
@@ -2654,6 +3349,8 @@ static int32_t mndTransExecuteRedoActionsSerial(SMnode *pMnode, STrans *pTrans, 
   int32_t code = TSDB_CODE_ACTION_IN_PROGRESS;
   (void)taosThreadMutexLock(&pTrans->mutex);
   if (pTrans->stage == TRN_STAGE_REDO_ACTION) {
+    if (pTrans->conflict == TRN_CONFLICT_RELOAD_BATCH && topHalf && mndIsLeader(pMnode))
+      mndTransLogReloadProgress(pTrans);
     code = mndTransExecuteActionsSerial(pMnode, pTrans, pTrans->redoActions, topHalf);
   }
   (void)taosThreadMutexUnlock(&pTrans->mutex);
@@ -2707,7 +3404,7 @@ static int32_t mndTransExecuteRedoActionGroup(SMnode *pMnode, STrans *pTrans, bo
     //       activeCount);
   }
 
-  mInfo("trans:%d, redo action group begin to execute, total group count:%d, group parallel limit:%d, active groups:%d",
+  mDebug("trans:%d, redo action group begin to execute, total group count:%d, group parallel limit:%d, active groups:%d",
         pTrans->id, groupCount, parallelNum, activeCount);
   void   *pIter = taosHashIterate(pTrans->redoGroupActions, NULL);
   int32_t currentGroup = 1;
@@ -2732,13 +3429,13 @@ static int32_t mndTransExecuteRedoActionGroup(SMnode *pMnode, STrans *pTrans, bo
             continue;
           }
           // About to start a new group, count it as active
-          mInfo("trans:%d, About to start a new group, activeCount:%d", pTrans->id, activeCount);
+          mDebug("trans:%d, About to start a new group, activeCount:%d", pTrans->id, activeCount);
           activeCount++;
         }
       }
     }
 
-    mInfo("trans:%d, group:%d/%d(%d) begin to execute, current group(action count:%d) transaction(action pos:%d)",
+    mDebug("trans:%d, group:%d/%d(%d) begin to execute, current group(action count:%d) transaction(action pos:%d)",
           pTrans->id, currentGroup, groupCount, *key, actionCount, pTrans->actionPos);
     code = mndTransExecuteActionsSerialGroup(pMnode, pTrans, *redoActions, topHalf, *key, currentGroup, groupCount,
                                              notSend, pHash);
@@ -2746,10 +3443,10 @@ static int32_t mndTransExecuteRedoActionGroup(SMnode *pMnode, STrans *pTrans, bo
       mInfo("trans:%d, group:%d/%d(%d) not able to execute, code:%s", pTrans->id, currentGroup, groupCount, *key,
             tstrerror(code));
     } else if (code == TSDB_CODE_ACTION_IN_PROGRESS) {
-      mInfo("trans:%d, group:%d/%d(%d) is executed and still in progress", pTrans->id, currentGroup, groupCount, *key);
+      mDebug("trans:%d, group:%d/%d(%d) is executed and still in progress", pTrans->id, currentGroup, groupCount, *key);
     } else if (code == TSDB_CODE_MND_TRANS_GROUP_FINISHED) {
       successCount++;
-      mInfo("trans:%d, group:%d/%d(%d) is finished, successCount:%d, activeCount:%d", pTrans->id, currentGroup,
+      mDebug("trans:%d, group:%d/%d(%d) is finished, successCount:%d, activeCount:%d", pTrans->id, currentGroup,
             groupCount, *key, successCount, activeCount);
       // if (parallelNum > 0 && activeCount > 0) activeCount--;
     } else if (code != 0) {
@@ -2787,7 +3484,7 @@ static int32_t mndTransExecuteRedoActionGroup(SMnode *pMnode, STrans *pTrans, bo
         }
         pCountIter = taosHashIterate(pTrans->redoGroupActions, pCountIter);
       }
-      mInfo("trans:%d, group parallel limit:%d, active groups:%d", pTrans->id, parallelNum, activeCount);
+      mDebug("trans:%d, group parallel limit:%d, active groups:%d", pTrans->id, parallelNum, activeCount);
     }
   }
 
@@ -2796,13 +3493,13 @@ static int32_t mndTransExecuteRedoActionGroup(SMnode *pMnode, STrans *pTrans, bo
   if (successCount == groupCount) {
     total_code = 0;
   } else {
-    mInfo("trans:%d, redo action group is executed, %d of %d groups are executed", pTrans->id, successCount, groupCount);
+    mDebug("trans:%d, redo action group is executed, %d of %d groups are executed", pTrans->id, successCount, groupCount);
   }
 
   return total_code;
 }
 
-static int32_t mndTransExecuteRedoActionsParallel(SMnode *pMnode, STrans *pTrans, bool topHalf, bool notSend) {
+static int32_t mndTransExecuteRedoActionsGroupParallel(SMnode *pMnode, STrans *pTrans, bool topHalf, bool notSend) {
   int32_t code = TSDB_CODE_ACTION_IN_PROGRESS;
   (void)taosThreadMutexLock(&pTrans->mutex);
 
@@ -2848,7 +3545,7 @@ bool mndTransPerformPrepareStage(SMnode *pMnode, STrans *pTrans, bool topHalf) {
   int32_t numOfActions = taosArrayGetSize(pTrans->prepareActions);
   if (numOfActions == 0) goto _OVER;
 
-  mInfo("trans:%d, execute %d prepare actions.", pTrans->id, numOfActions);
+  mDebug("trans:%d, execute %d prepare actions.", pTrans->id, numOfActions);
 
   for (int32_t action = 0; action < numOfActions; ++action) {
     STransAction *pAction = taosArrayGet(pTrans->prepareActions, action);
@@ -2875,11 +3572,23 @@ static bool mndTransPerformRedoActionStage(SMnode *pMnode, STrans *pTrans, bool 
   if (pTrans->exec == TRN_EXEC_SERIAL) {
     code = mndTransExecuteRedoActionsSerial(pMnode, pTrans, topHalf);
   } else if (pTrans->exec == TRN_EXEC_PARALLEL) {
-    code = mndTransExecuteRedoActions(pMnode, pTrans, topHalf, notSend);
-  } else if (pTrans->exec == TRN_EXEC_GROUP_PARALLEL) {
     code = mndTransExecuteRedoActionsParallel(pMnode, pTrans, topHalf, notSend);
+  } else if (pTrans->exec == TRN_EXEC_GROUP_PARALLEL) {
+    code = mndTransExecuteRedoActionsGroupParallel(pMnode, pTrans, topHalf, notSend);
   } else {
     code = TSDB_CODE_INTERNAL_ERROR;
+  }
+
+  bool onlineReload = mndTransIsOnlineReload(pTrans);
+  // A new leader can resume after the final redo cursor was replicated but before COMMIT.
+  if (!code && onlineReload && atomic_load_8(&pTrans->reloadCancelRequested)) code = TSDB_CODE_STREAM_EXEC_CANCELLED;
+  if (code == TSDB_CODE_STREAM_EXEC_CANCELLED && onlineReload && mndTransIsInSyncContext(topHalf)) return false;
+
+  // The handoff handler normally enforces the same deadline on negative replies.
+  // Also time out a forward RPC that never replied, then resolve its outcome in undo.
+  if (onlineReload && topHalf && code == TSDB_CODE_ACTION_IN_PROGRESS && pTrans->createdTime > 0 &&
+      taosGetTimestampMs() - pTrans->createdTime > MND_RELOAD_FORWARD_WAIT_MS) {
+    code = TSDB_CODE_TIMEOUT_ERROR;
   }
 
   if (code != 0 && code != TSDB_CODE_MND_TRANS_CTX_SWITCH && code != TSDB_CODE_ACTION_IN_PROGRESS &&
@@ -2913,7 +3622,8 @@ static bool mndTransPerformRedoActionStage(SMnode *pMnode, STrans *pTrans, bool 
     pTrans->failedTimes++;
     pTrans->code = terrno;
     if (pTrans->policy == TRN_POLICY_ROLLBACK) {
-      if (pTrans->lastAction != 0) {
+      // Reload retries already yield to the timer. A stale probe error must not delay cancellation or timeout.
+      if (!onlineReload && pTrans->lastAction != 0) {
         STransAction *pAction = taosArrayGet(pTrans->redoActions, pTrans->lastAction);
         if (pAction->retryCode != 0 && pAction->retryCode == pAction->errCode) {
           if (pTrans->failedTimes < 6) {
@@ -2926,6 +3636,15 @@ static bool mndTransPerformRedoActionStage(SMnode *pMnode, STrans *pTrans, bool 
         }
       }
 
+      if (mndTransIsOnlineReload(pTrans)) {
+        // Syncing the next action position can fail after the remote action returned success.
+        // Undo clears the transient transaction code; keep the reason in the replicated redo log.
+        int32_t pos = pTrans->actionPos;
+        if (pos > 0 && pos == taosArrayGetSize(pTrans->redoActions)) --pos;
+        STransAction *failed = taosArrayGet(pTrans->redoActions, pos);
+        if (failed) failed->errCode = code;
+        atomic_store_64(&pTrans->reloadRollbackAt, taosGetTimestampMs());
+      }
       pTrans->stage = TRN_STAGE_ROLLBACK;
       pTrans->actionPos = 0;
       mError("trans:%d, stage from redoAction to rollback since %s, and set actionPos to %d", pTrans->id, terrstr(),
@@ -2948,8 +3667,10 @@ static bool mndTransPerformCommitStage(SMnode *pMnode, STrans *pTrans, bool topH
   int32_t code = mndTransCommit(pMnode, pTrans);
 
   if (code == 0) {
+    // Raft may have applied a cancellation before this commit proposal and redirected it to undo.
+    if (mndTransIsOnlineReload(pTrans) && pTrans->stage == TRN_STAGE_UNDO_ACTION) return true;
     pTrans->code = 0;
-    pTrans->stage = TRN_STAGE_COMMIT_ACTION;
+    if (pTrans->stage == TRN_STAGE_COMMIT) pTrans->stage = TRN_STAGE_COMMIT_ACTION;
     mInfo("trans:%d, stage from commit to commitAction", pTrans->id);
     continueExec = true;
   } else {
@@ -2962,14 +3683,38 @@ static bool mndTransPerformCommitStage(SMnode *pMnode, STrans *pTrans, bool topH
   return continueExec;
 }
 
+static bool mndTransHasPostCommitActions(const STrans *pTrans) {
+  for (int32_t i = 0; i < taosArrayGetSize(pTrans->commitActions); ++i) {
+    STransAction *pAction = taosArrayGet(pTrans->commitActions, i);
+    if (pAction->actionType == TRANS_ACTION_MSG) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static bool mndTransWaitsForVnodeCommit(const STrans *pTrans) {
+  for (int32_t i = 0; i < taosArrayGetSize(pTrans->commitActions); ++i) {
+    const STransAction *pAction = taosArrayGet(pTrans->commitActions, i);
+    if (pAction->actionType == TRANS_ACTION_MSG && pAction->msgType == TDMT_VND_TXN_COMMIT) return true;
+  }
+  return false;
+}
+
 static bool mndTransPerformCommitActionStage(SMnode *pMnode, STrans *pTrans, bool topHalf) {
-  bool    continueExec = true;
-  int32_t code = mndTransExecuteCommitActions(pMnode, pTrans, topHalf);
+  if (mndTransWaitsForVnodeCommit(pTrans)) {
+    pTrans->stage = TRN_STAGE_POST_COMMIT_ACTION;
+    mDebug("trans:%d defers catalog publication until vnode commit", pTrans->id);
+    return true;
+  }
+  bool hasPostCommit = mndTransHasPostCommitActions(pTrans);
+  bool continueExec = true;
+  int32_t code = mndTransExecuteCommitActions(pMnode, pTrans, topHalf, hasPostCommit);
 
   if (code == 0) {
     pTrans->code = 0;
-    pTrans->stage = TRN_STAGE_FINISH;  // TRN_STAGE_PRE_FINISH is not necessary
-    mInfo("trans:%d, stage from commitAction to finished", pTrans->id);
+    pTrans->stage = hasPostCommit ? TRN_STAGE_POST_COMMIT_ACTION : TRN_STAGE_FINISH;
+    mInfo("trans:%d, stage from commitAction to %s", pTrans->id, mndTransStr(pTrans->stage));
     continueExec = true;
   } else if (code == TSDB_CODE_MND_TRANS_CTX_SWITCH && topHalf) {
     pTrans->code = 0;
@@ -3000,6 +3745,8 @@ static bool mndTransPerformUndoActionStage(SMnode *pMnode, STrans *pTrans, bool 
   terrno = code;
 
   if (code == 0) {
+    // A lost RPC handle must not erase the only durable copy of a failed batch step.
+    if (pTrans->originRpcType == TDMT_MND_RELOAD_STREAM_STEP && mndReloadStepNeedsReceipt(pMnode, pTrans)) return false;
     pTrans->stage = TRN_STAGE_PRE_FINISH;
     mInfo("trans:%d, stage from undoAction to pre-finish", pTrans->id);
     continueExec = true;
@@ -3013,6 +3760,30 @@ static bool mndTransPerformUndoActionStage(SMnode *pMnode, STrans *pTrans, bool 
   }
 
   return continueExec;
+}
+
+static bool mndTransPerformPostCommitActionStage(SMnode *pMnode, STrans *pTrans, bool topHalf, bool notSend) {
+  if (mndCannotExecuteTrans(pMnode, topHalf)) return false;
+
+  bool waitsForVnodeCommit = mndTransWaitsForVnodeCommit(pTrans);
+  if (waitsForVnodeCommit && notSend) return false;
+  if (!notSend && !waitsForVnodeCommit && pTrans->stopFunc == TRANS_STOP_FUNC_STREAM_DROP_BATCH) {
+    mndTransPublishStreamBeforeRsp(pMnode->pSdb, pTrans);
+  }
+  int32_t code = mndTransExecuteActions(pMnode, pTrans, pTrans->commitActions, topHalf, notSend);
+  if (code != TSDB_CODE_SUCCESS) {
+    if (code != TSDB_CODE_ACTION_IN_PROGRESS && code != TSDB_CODE_MND_TRANS_CTX_SWITCH) {
+      pTrans->failedTimes++;
+      mWarn("trans:%d, retrying post-commit actions after %s", pTrans->id, tstrerror(code));
+    }
+    return false;
+  }
+
+  pTrans->code = 0;
+  pTrans->postCommitDone = waitsForVnodeCommit;
+  pTrans->stage = TRN_STAGE_PRE_FINISH;
+  mInfo("trans:%d, stage from postCommitAction to pre-finish", pTrans->id);
+  return true;
 }
 
 // in trans context
@@ -3054,22 +3825,25 @@ static bool mndTransPerformPreFinishStage(SMnode *pMnode, STrans *pTrans, bool t
   return continueExec;
 }
 
-static bool mndTransPerformFinishStage(SMnode *pMnode, STrans *pTrans, bool topHalf) {
-  bool continueExec = false;
-  if (topHalf) return continueExec;
-
+static int32_t mndTransRemoveFinished(SMnode *pMnode, STrans *pTrans) {
   SSdbRaw *pRaw = mndTransEncode(pTrans);
   if (pRaw == NULL) {
     mError("trans:%d, failed to encode while finish trans since %s", pTrans->id, terrstr());
-    return false;
+    return terrno != 0 ? terrno : TSDB_CODE_MND_RETURN_VALUE_NULL;
   }
-  TAOS_CHECK_RETURN(sdbSetRawStatus(pRaw, SDB_STATUS_DROPPED));
+  int32_t code = sdbSetRawStatus(pRaw, SDB_STATUS_DROPPED);
+  if (code != 0) {
+    sdbFreeRaw(pRaw);
+    return code;
+  }
 
-  int32_t code = sdbWrite(pMnode->pSdb, pRaw);
+  code = sdbWrite(pMnode->pSdb, pRaw);
   if (code != 0) {
     mError("trans:%d, failed to write sdb since %s", pTrans->id, terrstr());
-  } else {
+  } else if (mndTransIsStreamStopCallback(pTrans->stopFunc)) {
     mndTransPublishStreamBeforeRsp(pMnode->pSdb, pTrans);
+  } else if (mndTransIsXnode(pTrans) && pTrans->code == 0) {
+    mndXnodeCommitted(pMnode, pTrans->commitActions);
   }
 
   mInfo("trans:%d, execute finished, code:0x%x, failedTimes:%d createTime:%" PRId64, pTrans->id, pTrans->code,
@@ -3082,14 +3856,19 @@ static bool mndTransPerformFinishStage(SMnode *pMnode, STrans *pTrans, bool topH
           pTrans->id, keyOpCategory, pTrans->code, pTrans->failedTimes);
   }
 
-  return continueExec;
+  return code;
 }
 
-void mndTransExecuteImp(SMnode *pMnode, STrans *pTrans, bool topHalf, bool notSend) {
+static bool mndTransPerformFinishStage(SMnode *pMnode, STrans *pTrans, bool topHalf) {
+  if (!topHalf) (void)mndTransRemoveFinished(pMnode, pTrans);
+  return false;
+}
+
+static void mndTransExecuteImp(SMnode *pMnode, STrans *pTrans, bool topHalf, bool notSend) {
   bool continueExec = true;
 
   while (continueExec) {
-    mInfo("trans:%d, continue to execute stage:%s in %s, createTime:%" PRId64, pTrans->id,
+    mDebug("trans:%d, continue to execute stage:%s in %s, createTime:%" PRId64, pTrans->id,
           mndTransStr(pTrans->stage), mndStrExecutionContext(topHalf), pTrans->createdTime);
     pTrans->lastExecTime = taosGetTimestampMs();
     switch (pTrans->stage) {
@@ -3104,6 +3883,9 @@ void mndTransExecuteImp(SMnode *pMnode, STrans *pTrans, bool topHalf, bool notSe
         break;
       case TRN_STAGE_COMMIT_ACTION:
         continueExec = mndTransPerformCommitActionStage(pMnode, pTrans, topHalf);
+        break;
+      case TRN_STAGE_POST_COMMIT_ACTION:
+        continueExec = mndTransPerformPostCommitActionStage(pMnode, pTrans, topHalf, notSend);
         break;
       case TRN_STAGE_ROLLBACK:
         continueExec = mndTransPerformRollbackStage(pMnode, pTrans, topHalf);
@@ -3128,14 +3910,72 @@ void mndTransExecuteImp(SMnode *pMnode, STrans *pTrans, bool topHalf, bool notSe
 
 // start trans, pullup, receive rsp, kill
 void mndTransExecute(SMnode *pMnode, STrans *pTrans, bool notSend) {
-  bool topHalf = true;
-  mndTransExecuteImp(pMnode, pTrans, topHalf, notSend);
+  if (pTrans == NULL || mndTransRequireWriteContext(pTrans) != 0) return;
+  mndTransExecuteImp(pMnode, pTrans, true, notSend);
 }
 
-// update trans
 void mndTransRefresh(SMnode *pMnode, STrans *pTrans) {
-  bool topHalf = false;
-  mndTransExecuteImp(pMnode, pTrans, topHalf, false);
+  if (pTrans == NULL || mndTransIsXnode(pTrans)) return;
+  mndTransExecuteImp(pMnode, pTrans, false, false);
+}
+
+// The committed actionPos selects exactly one serial action. Only the
+// writer can advance it by proposing the next position. Prepare and commit
+// logs, in contrast, are applied together even for serial transactions.
+static int32_t mndTransApplyXnodeLogs(SMnode *pMnode, STrans *pTrans, SArray *logs, bool serial) {
+  int32_t first = serial ? pTrans->actionPos : 0;
+  int32_t end = taosArrayGetSize(logs);
+  if (first < 0 || first > end) return TSDB_CODE_MND_TRANS_INVALID_STAGE;
+  if (serial && first < end) end = first + 1;
+  for (int32_t pos = first; pos < end; ++pos) {
+    STransAction *action = taosArrayGet(logs, pos);
+    if (action == NULL || action->actionType != TRANS_ACTION_RAW || action->pRaw == NULL) {
+      return TSDB_CODE_MND_TRANS_INVALID_STAGE;
+    }
+    TAOS_CHECK_RETURN(mndTransWriteSingleLog(pMnode, pTrans, action, false));
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t mndTransApplyXnode(SMnode *pMnode, STrans *pTrans) {
+  bool serial = pTrans->exec == TRN_EXEC_SERIAL;
+  if (!serial && pTrans->exec != TRN_EXEC_PARALLEL) return TSDB_CODE_MND_TRANS_INVALID_STAGE;
+  if (pTrans->stage == TRN_STAGE_PREPARE) {
+    TAOS_CHECK_RETURN(mndTransApplyXnodeLogs(pMnode, pTrans, pTrans->prepareActions, false));
+    pTrans->stage = TRN_STAGE_REDO_ACTION;
+  }
+  // SDB insert/update maps committed COMMIT, ROLLBACK and PRE_FINISH
+  // records to COMMIT_ACTION, UNDO_ACTION and FINISH respectively.
+  switch (pTrans->stage) {
+    case TRN_STAGE_REDO_ACTION:
+      return mndTransApplyXnodeLogs(pMnode, pTrans, pTrans->redoActions, serial);
+    case TRN_STAGE_UNDO_ACTION:
+      return mndTransApplyXnodeLogs(pMnode, pTrans, pTrans->undoActions, serial);
+    case TRN_STAGE_COMMIT_ACTION:
+      TAOS_CHECK_RETURN(mndTransApplyXnodeLogs(pMnode, pTrans, pTrans->commitActions, false));
+      break;
+    case TRN_STAGE_FINISH:
+      break;
+    default:
+      return TSDB_CODE_MND_TRANS_INVALID_STAGE;
+  }
+
+  ETrnStage retry = pTrans->stage == TRN_STAGE_FINISH ? TRN_STAGE_PRE_FINISH : TRN_STAGE_COMMIT;
+  pTrans->stage = TRN_STAGE_FINISH;
+  int32_t code = mndTransRemoveFinished(pMnode, pTrans);
+  if (code != 0) pTrans->stage = retry;
+  return code;
+}
+
+int32_t mndTransApplySync(SMnode *pMnode, STrans *pTrans) {
+  if (pTrans == NULL) return TSDB_CODE_INVALID_PARA;
+  if (mndTransIsXnode(pTrans)) return mndTransApplyXnode(pMnode, pTrans);
+
+  if (pTrans->stage == TRN_STAGE_PREPARE && !mndTransPerformPrepareStage(pMnode, pTrans, false)) {
+    return terrno != 0 ? terrno : TSDB_CODE_MND_TRANS_INVALID_STAGE;
+  }
+  mndTransRefresh(pMnode, pTrans);
+  return TSDB_CODE_SUCCESS;
 }
 
 static int32_t mndProcessTransTimer(SRpcMsg *pReq) {
@@ -3145,7 +3985,32 @@ static int32_t mndProcessTransTimer(SRpcMsg *pReq) {
   return 0;
 }
 
+int32_t mndPersistReloadRecoveryStop(SMnode *mnode, const STrans *trans) {
+  STrans intent = {.id = trans->id, .createdTime = trans->createdTime, .stage = TRN_STAGE_REDO_ACTION,
+                   .originRpcType = TDMT_MND_STREAM_HANDOFF, .reloadApplyStop = 1};
+  return mndTransSync(mnode, &intent, NULL);
+}
+
+int32_t mndRequestReloadCancel(SMnode *pMnode, STrans *pTrans) {
+  if (!mndTransCanCancelReload(pTrans)) return TSDB_CODE_MND_TRANS_INVALID_STAGE;
+  if (atomic_load_8(&pTrans->reloadCancelRequested)) return 0;
+  STrans intent = {.id = pTrans->id, .createdTime = pTrans->createdTime,
+                   .stage = TRN_STAGE_REDO_ACTION, .originRpcType = TDMT_MND_STREAM_HANDOFF,
+                   .reloadCancelRequested = 1, .reloadRollbackAt = taosGetTimestampMs()};
+  return mndTransSync(pMnode, &intent, NULL);
+}
+
 int32_t mndKillTrans(SMnode *pMnode, STrans *pTrans) {
+  TAOS_CHECK_RETURN(mndTransRequireWriteContext(pTrans));
+  if (mndTransIsReload(pTrans)) {
+    if (pTrans->stage != TRN_STAGE_UNDO_ACTION && pTrans->stage != TRN_STAGE_ROLLBACK)
+      return mndRequestReloadCancel(pMnode, pTrans);
+    TAOS_CHECK_RETURN(mndCheckReloadRecoveryStop(pMnode, pTrans));
+    if (atomic_load_8(&pTrans->reloadStopRequested)) return 0;
+    STrans intent = {.id = pTrans->id, .createdTime = pTrans->createdTime, .stage = TRN_STAGE_REDO_ACTION,
+                     .originRpcType = TDMT_MND_STREAM_HANDOFF, .reloadStopRequested = 1};
+    return mndTransSync(pMnode, &intent, NULL);
+  }
   SArray *pArray = NULL;
   if (pTrans->stage == TRN_STAGE_REDO_ACTION) {
     pArray = pTrans->redoActions;
@@ -3155,11 +4020,12 @@ int32_t mndKillTrans(SMnode *pMnode, STrans *pTrans) {
     TAOS_RETURN(TSDB_CODE_MND_TRANS_INVALID_STAGE);
   }
 
-  if(!tsForceKillTrans){
-    if(pTrans->ableToBeKilled == false){
-      return TSDB_CODE_MND_TRANS_NOT_ABLE_TO_kILLED;
-    }
+  if (mndTransIsImplicitNotify(pMnode, pTrans)) {
+    mDebug("trans:%d cannot be killed while coordinating notification objects", pTrans->id);
+    return TSDB_CODE_MND_TRANS_NOT_ABLE_TO_kILLED;
   }
+
+  if (!tsForceKillTrans && !pTrans->ableToBeKilled) return TSDB_CODE_MND_TRANS_NOT_ABLE_TO_kILLED;
   
   if(pTrans->killMode == TRN_KILL_MODE_SKIP){
     for (int32_t i = 0; i < taosArrayGetSize(pArray); ++i) {
@@ -3221,6 +4087,10 @@ static int32_t mndProcessKillTransReq(SRpcMsg *pReq) {
     }
   
   code = mndKillTrans(pMnode, pTrans);
+  if (!code && mndTransIsReload(pTrans)) {
+    if (pTrans->conflict == TRN_CONFLICT_RELOAD_BATCH) mndCancelReloadBatchChild(pMnode, pTrans);
+    mndTransExecute(pMnode, pTrans, true);
+  }
 
 _OVER:
   if (code != 0) {
@@ -3232,6 +4102,31 @@ _OVER:
 }
 
 static int32_t mndCompareTransId(int32_t *pTransId1, int32_t *pTransId2) { return *pTransId1 >= *pTransId2 ? 1 : 0; }
+
+static void mndTransResumeHandoffRaw(SMnode *pMnode, STrans *pTrans) {
+  if (!mndTransIsOnlineReload(pTrans) || pTrans->exec != TRN_EXEC_SERIAL || !mndIsLeader(pMnode)) return;
+
+  // Serial execution changes rawWritten under the mutex. Replicated updates replace the cursor
+  // and action flags under the SDB lock. Release both before the proposal waits for its apply.
+  (void)taosThreadMutexLock(&pTrans->mutex);
+  sdbReadLock(pMnode->pSdb, SDB_TRANS);
+  SArray *actions = NULL;
+  if (pTrans->stage == TRN_STAGE_REDO_ACTION) actions = pTrans->redoActions;
+  if (pTrans->stage == TRN_STAGE_UNDO_ACTION) actions = pTrans->undoActions;
+  int32_t pos = pTrans->actionPos;
+  STransAction *action = pos >= 0 && pos < taosArrayGetSize(actions) ? taosArrayGet(actions, pos) : NULL;
+  bool resume = action && action->actionType == TRANS_ACTION_RAW && !action->rawWritten;
+  sdbUnLock(pMnode->pSdb, SDB_TRANS);
+  (void)taosThreadMutexUnlock(&pTrans->mutex);
+  if (!resume) return;
+
+  // The stream row may already have been replayed when this proposal is committed. Send only
+  // the transaction identity so a delayed proposal never reinstalls stale actions or progress.
+  STrans wakeup = {.id = pTrans->id, .stage = TRN_STAGE_REDO_ACTION, .originRpcType = TDMT_MND_STREAM_HANDOFF,
+                   .createdTime = pTrans->createdTime};
+  int32_t code = mndTransSync(pMnode, &wakeup, NULL);
+  if (code) mWarn("trans:%d, failed to resume handoff raw action:%d since %s", pTrans->id, pos, tstrerror(code));
+}
 
 void mndTransPullup(SMnode *pMnode) {
   SSdb   *pSdb = pMnode->pSdb;
@@ -3254,9 +4149,24 @@ void mndTransPullup(SMnode *pMnode) {
   for (int32_t i = 0; i < taosArrayGetSize(pArray); ++i) {
     int32_t *pTransId = taosArrayGet(pArray, i);
     STrans  *pTrans = mndAcquireTrans(pMnode, *pTransId);
-    if (pTrans != NULL) {
-      mInfo("trans:%d, execute transaction in trans pullup", pTrans->id);
-      mndTransExecute(pMnode, pTrans, false);
+    if (pTrans != NULL && mndTransRequireWriteContext(pTrans) == TSDB_CODE_SUCCESS) {
+      mDebug("trans:%d, execute transaction in trans pullup", pTrans->id);
+      if (pTrans->conflict == TRN_CONFLICT_RELOAD_BATCH) mndCancelReloadBatchChild(pMnode, pTrans);
+      // Snapshots omit CREATING rows and rawWritten. Rebuild the local
+      // effect at the durable cursor before the writer advances it; a
+      // normal in-memory action is already marked and is not reapplied.
+      int32_t code = 0;
+      if (mndTransIsXnode(pTrans) &&
+          (pTrans->stage == TRN_STAGE_REDO_ACTION || pTrans->stage == TRN_STAGE_UNDO_ACTION)) {
+        code = mndTransApplyXnode(pMnode, pTrans);
+      }
+      if (code == 0) {
+        mndTransExecute(pMnode, pTrans, false);
+        mndTransResumeHandoffRaw(pMnode, pTrans);
+      } else {
+        mError("trans:%d, failed to restore xnode action:%d since %s",
+               pTrans->id, pTrans->actionPos, tstrerror(code));
+      }
     }
     mndReleaseTrans(pMnode, pTrans);
   }
@@ -3348,9 +4258,14 @@ static void mndTransLogAction(STrans *pTrans) {
     for (int32_t i = 0; i < taosArrayGetSize(pTrans->commitActions); ++i, ++index) {
       len = 0;
       STransAction *pAction = taosArrayGet(pTrans->commitActions, i);
-      len += snprintf(detail + len, sizeof(detail) - len, "action:%d, %s:%d sdbType:%s, sdbStatus:%s\n", index,
-                      mndTransStr(pAction->stage), i, sdbTableName(pAction->pRaw->type),
-                      sdbStatusName(pAction->pRaw->status));
+      if (pAction->actionType == TRANS_ACTION_MSG) {
+        len += snprintf(detail + len, sizeof(detail) - len, "action:%d, %s:%d msgType:%s\n", index,
+                        mndTransStr(pAction->stage), i, TMSG_INFO(pAction->msgType));
+      } else {
+        len += snprintf(detail + len, sizeof(detail) - len, "action:%d, %s:%d sdbType:%s, sdbStatus:%s\n", index,
+                        mndTransStr(pAction->stage), i, sdbTableName(pAction->pRaw->type),
+                        sdbStatusName(pAction->pRaw->status));
+      }
       mDebug("trans:%d, show tran action, detail:%s", pTrans->id, detail);
     }
 
@@ -3371,7 +4286,15 @@ static void mndTransLogAction(STrans *pTrans) {
   }
 }
 
-static int32_t mndRetrieveTxns(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBlock, int32_t rows, int32_t startRow) {
+typedef struct {
+  void *pTransIter;  // SDB_TRANS cursor, occupied by the trans segment
+  void *pTxnIter;    // SDB_TXN cursor, occupied by the user-transaction tail
+  bool  transDone;   // true once the SDB_TRANS segment has been fully consumed
+  bool  txnDone;     // true once the SDB_TXN tail has been fully consumed
+} STransShowIter;
+
+static int32_t mndRetrieveTxns(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBlock, int32_t rows, int32_t startRow,
+                               STransShowIter *pIter) {
   SMnode  *pMnode = pReq->info.node;
   SSdb    *pSdb = pMnode->pSdb;
   int32_t  numOfRows = startRow;
@@ -3382,14 +4305,16 @@ static int32_t mndRetrieveTxns(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBlo
   char     buf[128] = {0};
   char    *pBuf = &buf[0];
 
-  // Use a local iterator instead of pShow->pIter to avoid cross-SDB-type
-  // contamination  -  mndRetrieveTrans() already occupies pShow->pIter for SDB_TRANS.
-  // TXN entries are typically few, so full iteration without paging is acceptable.
-  void *pTxnIter = NULL;
-
+  // The user-transaction tail keeps its own cursor in the show iterator so it
+  // resumes across pages instead of restarting from NULL on every page.
   while (numOfRows < startRow + rows) {
-    pTxnIter = sdbFetch(pSdb, SDB_TXN, pTxnIter, (void **)&pObj);
-    if (pTxnIter == NULL) break;
+    if (pIter->txnDone) break;
+
+    pIter->pTxnIter = sdbFetch(pSdb, SDB_TXN, pIter->pTxnIter, (void **)&pObj);
+    if (pIter->pTxnIter == NULL) {
+      pIter->txnDone = true;
+      break;
+    }
 
     cols = 0;
 
@@ -3426,16 +4351,32 @@ static int32_t mndRetrieveTxns(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBlo
   }
 
 _exit:
-  if(pTxnIter) {
-    sdbCancelFetch(pSdb, pTxnIter);
-    pTxnIter = NULL;
-  }
   if (code != 0) {
+    if (pIter->pTxnIter != NULL) {
+      sdbCancelFetch(pSdb, pIter->pTxnIter);
+      pIter->pTxnIter = NULL;
+    }
     mError("failed to retrieve txns at line:%d, since %s", lino, tstrerror(code));
     return code;
   }
   return numOfRows - startRow;
 }
+
+/* Error path helper for mndRetrieveTrans: pShow->pIter is the STransShowIter
+ * cursor, not a plain sdb iterator, so the shared RETRIEVE_CHECK_GOTO macro
+ * cannot be used here. The free handle cleans up the cursor when the show is
+ * destroyed after an error return. */
+#define TRANS_RETRIEVE_CHECK_GOTO(CMD, pObj, LINO, LABEL) \
+  do {                                                    \
+    code = (CMD);                                         \
+    if (code != TSDB_CODE_SUCCESS) {                      \
+      if (LINO) {                                         \
+        *((int32_t *)(LINO)) = __LINE__;                  \
+      }                                                   \
+      if (pObj) sdbRelease(pSdb, (pObj));                 \
+      goto LABEL;                                         \
+    }                                                     \
+  } while (0)
 
 static int32_t mndRetrieveTrans(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBlock, int32_t rows) {
   SMnode *pMnode = pReq->info.node;
@@ -3446,85 +4387,121 @@ static int32_t mndRetrieveTrans(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBl
   int32_t code = 0;
   int32_t lino = 0;
   char     buf[128] = {0};
+  // last_action_info: transSchema position of the expensive formatted column.
+  bool     needLastActionInfo = mndShowColRequested(pShow, 9);
+
+  STransShowIter *pIter = (STransShowIter *)pShow->pIter;
+  if (pIter == NULL) {
+    pIter = taosMemoryCalloc(1, sizeof(STransShowIter));
+    if (pIter == NULL) return TSDB_CODE_OUT_OF_MEMORY;
+    pShow->pIter = pIter;
+  }
 
   while (numOfRows < rows) {
-    pShow->pIter = sdbFetch(pSdb, SDB_TRANS, pShow->pIter, (void **)&pTrans);
-    if (pShow->pIter == NULL) break;
+    if (pIter->transDone) break;
+
+    pIter->pTransIter = sdbFetch(pSdb, SDB_TRANS, pIter->pTransIter, (void **)&pTrans);
+    if (pIter->pTransIter == NULL) {
+      pIter->transDone = true;
+      break;
+    }
 
     cols = 0;
 
     SColumnInfoData *pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
     int64_t          transId = (int64_t)pTrans->id;
-    RETRIEVE_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, (const char *)&transId, false), pTrans, &lino, _OVER);
+    TRANS_RETRIEVE_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, (const char *)&transId, false), pTrans, &lino, _OVER);
 
     pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
-    RETRIEVE_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, (const char *)&pTrans->createdTime, false), pTrans, &lino,
+    TRANS_RETRIEVE_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, (const char *)&pTrans->createdTime, false), pTrans, &lino,
                         _OVER);
 
     char stage[TSDB_TRANS_STAGE_LEN + VARSTR_HEADER_SIZE] = {0};
     STR_WITH_MAXSIZE_TO_VARSTR(stage, mndTransStr(pTrans->stage), pShow->pMeta->pSchemas[cols].bytes);
     pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
-    RETRIEVE_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, (const char *)stage, false), pTrans, &lino, _OVER);
+    TRANS_RETRIEVE_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, (const char *)stage, false), pTrans, &lino, _OVER);
 
     char opername[TSDB_USER_LEN + VARSTR_HEADER_SIZE] = {0};
     STR_WITH_MAXSIZE_TO_VARSTR(opername, pTrans->opername, pShow->pMeta->pSchemas[cols].bytes);
     pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
-    RETRIEVE_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, (const char *)opername, false), pTrans, &lino, _OVER);
+    TRANS_RETRIEVE_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, (const char *)opername, false), pTrans, &lino, _OVER);
 
     char dbname[TSDB_DB_NAME_LEN + VARSTR_HEADER_SIZE] = {0};
     STR_WITH_MAXSIZE_TO_VARSTR(dbname, mndGetDbStr(pTrans->dbname), pShow->pMeta->pSchemas[cols].bytes);
     pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
-    RETRIEVE_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, (const char *)dbname, false), pTrans, &lino, _OVER);
+    TRANS_RETRIEVE_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, (const char *)dbname, false), pTrans, &lino, _OVER);
 
     char stbname[TSDB_TABLE_NAME_LEN + VARSTR_HEADER_SIZE] = {0};
     STR_WITH_MAXSIZE_TO_VARSTR(stbname, mndGetDbStr(pTrans->stbname), pShow->pMeta->pSchemas[cols].bytes);
     pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
-    RETRIEVE_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, (const char *)stbname, false), pTrans, &lino, _OVER);
+    TRANS_RETRIEVE_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, (const char *)stbname, false), pTrans, &lino, _OVER);
 
-    const char *killableStr = pTrans->ableToBeKilled ? "yes" : "no";
+    bool killable = pTrans->ableToBeKilled;
+    if (mndTransIsReload(pTrans)) {
+      killable = mndTransCanCancelReload(pTrans) ||
+                 (mndCanStopReloadRecovery(pTrans) && !mndCheckReloadRecoveryStop(pMnode, pTrans));
+    }
+    const char *killableStr = killable ? "yes" : "no";
     char        killableVstr[10 + VARSTR_HEADER_SIZE] = {0};
     STR_WITH_MAXSIZE_TO_VARSTR(killableVstr, killableStr, 10 + VARSTR_HEADER_SIZE);
     pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
-    RETRIEVE_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, (const char *)killableVstr, false), pTrans, &lino, _OVER);
+    TRANS_RETRIEVE_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, (const char *)killableVstr, false), pTrans, &lino, _OVER);
 
     /*
     const char *killModeStr = pTrans->killMode == TRN_KILL_MODE_SKIP ? "skip" : "interrupt";
     char        killModeVstr[10 + VARSTR_HEADER_SIZE] = {0};
     STR_WITH_MAXSIZE_TO_VARSTR(killModeVstr, killModeStr, 24);
     pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
-    RETRIEVE_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, (const char *)killModeVstr, false), pTrans, &lino, _OVER);
+    TRANS_RETRIEVE_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, (const char *)killModeVstr, false), pTrans, &lino, _OVER);
     */
 
     pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
-    RETRIEVE_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, (const char *)&pTrans->failedTimes, false), pTrans, &lino,
+    TRANS_RETRIEVE_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, (const char *)&pTrans->failedTimes, false), pTrans, &lino,
                         _OVER);
 
     pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
-    RETRIEVE_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, (const char *)&pTrans->lastExecTime, false), pTrans, &lino,
+    TRANS_RETRIEVE_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, (const char *)&pTrans->lastExecTime, false), pTrans, &lino,
                         _OVER);
 
-    char    lastInfo[TSDB_TRANS_ERROR_LEN + VARSTR_HEADER_SIZE] = {0};
-    char    detail[TSDB_TRANS_ERROR_LEN + 1] = {0};
-    int32_t len = snprintf(detail, sizeof(detail), "action:%d code:0x%x(%s) ", pTrans->lastAction,
-                           pTrans->lastErrorNo & 0xFFFF, tstrerror(pTrans->lastErrorNo));
-    SEpSet  epset = pTrans->lastEpset;
-    if (epset.numOfEps > 0) {
-      len += snprintf(detail + len, sizeof(detail) - len, "msgType:%s numOfEps:%d inUse:%d ",
-                      TMSG_INFO(pTrans->lastMsgType), epset.numOfEps, epset.inUse);
-      for (int32_t i = 0; i < pTrans->lastEpset.numOfEps; ++i) {
-        len += snprintf(detail + len, sizeof(detail) - len, "ep:%d-%s:%u ", i, epset.eps[i].fqdn, epset.eps[i].port);
+    int32_t lastInfoIdx = cols;
+    pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
+    if (needLastActionInfo) {
+      char    lastInfo[TSDB_TRANS_ERROR_LEN + VARSTR_HEADER_SIZE] = {0};
+      char    detail[TSDB_TRANS_ERROR_LEN + 1] = {0};
+      int32_t len = snprintf(detail, sizeof(detail), "action:%d code:0x%x(%s) ", pTrans->lastAction,
+                             pTrans->lastErrorNo & 0xFFFF, tstrerror(pTrans->lastErrorNo));
+      char reloadInfo[420] = {0};
+      if (mndTransIsReload(pTrans) && !taosThreadMutexTryLock(&pTrans->mutex)) {
+        mndFormatReloadAction(pTrans, reloadInfo, sizeof(reloadInfo));
+        (void)taosThreadMutexUnlock(&pTrans->mutex);
       }
+      // The serial dispatcher switches queues between steps. This describes the coordinator,
+      // not a failed stream. Keep all other errors visible alongside the current batch step.
+      if (reloadInfo[0] && pTrans->conflict == TRN_CONFLICT_RELOAD_BATCH &&
+          pTrans->lastErrorNo == TSDB_CODE_MND_TRANS_CTX_SWITCH)
+        len = snprintf(detail, sizeof(detail), "action:%d %s ", pTrans->lastAction, reloadInfo);
+      else if (reloadInfo[0] && len >= 0 && (size_t)len < sizeof(detail))
+        len += snprintf(detail + len, sizeof(detail) - len, "%s ", reloadInfo);
+      SEpSet epset = pTrans->lastEpset;
+      if (epset.numOfEps > 0 && len >= 0 && (size_t)len < sizeof(detail)) {
+        len += snprintf(detail + len, sizeof(detail) - len, "msgType:%s numOfEps:%d inUse:%d ",
+                        TMSG_INFO(pTrans->lastMsgType), epset.numOfEps, epset.inUse);
+        for (int32_t i = 0; i < epset.numOfEps && len >= 0 && (size_t)len < sizeof(detail); ++i) {
+          len += snprintf(detail + len, sizeof(detail) - len, "ep:%d-%s:%u ", i, epset.eps[i].fqdn, epset.eps[i].port);
+        }
+      }
+      STR_WITH_MAXSIZE_TO_VARSTR(lastInfo, detail, pShow->pMeta->pSchemas[lastInfoIdx].bytes);
+      TRANS_RETRIEVE_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, (const char *)lastInfo, false), pTrans, &lino, _OVER);
+    } else {
+      colDataSetNULL(pColInfo, numOfRows);
     }
-    STR_WITH_MAXSIZE_TO_VARSTR(lastInfo, detail, pShow->pMeta->pSchemas[cols].bytes);
-    pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
-    RETRIEVE_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, (const char *)lastInfo, false), pTrans, &lino, _OVER);
 
     mndTransLogAction(pTrans);
 
     pColInfo = taosArrayGet(pBlock->pDataBlock, cols);
     if (pColInfo) {
       STR_WITH_MAXSIZE_TO_VARSTR(buf, "sys", pShow->pMeta->pSchemas[cols].bytes);
-      RETRIEVE_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, (const char *)buf, false), pTrans, &lino, _OVER);
+      TRANS_RETRIEVE_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, (const char *)buf, false), pTrans, &lino, _OVER);
     }
     cols++;
 
@@ -3532,12 +4509,20 @@ static int32_t mndRetrieveTrans(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBl
     sdbRelease(pSdb, pTrans);
   }
 
-  int32_t ret = mndRetrieveTxns(pReq, pShow, pBlock, rows - numOfRows, numOfRows);
-  if(ret < 0) {
+  int32_t ret = mndRetrieveTxns(pReq, pShow, pBlock, rows - numOfRows, numOfRows, pIter);
+  if (ret < 0) {
     code = ret;
     goto _OVER;
   }
   numOfRows += ret;
+
+  // Both segments are drained: release the cross-page cursor so the show is
+  // marked complete. If one segment is exhausted but the other has not been
+  // attempted yet, keep the cursor for the next page.
+  if (pIter->transDone && pIter->txnDone) {
+    taosMemoryFree(pIter);
+    pShow->pIter = NULL;
+  }
 
 _OVER:
   if (code != 0) {
@@ -3547,6 +4532,8 @@ _OVER:
   pShow->numOfRows += numOfRows;
   return numOfRows;
 }
+
+#undef TRANS_RETRIEVE_CHECK_GOTO
 
 static int32_t mndShowTransCommonColumns(SShowObj *pShow, SSDataBlock *pBlock, STransAction *pAction,
                                          int32_t transactionId, int32_t curActionId, int32_t numOfRows, int32_t *cols) {
@@ -3685,7 +4672,7 @@ static SArray *mndTransGetAction(STrans *pTrans, ETrnStage stage) {
   if (stage == TRN_STAGE_REDO_ACTION) {
     return pTrans->redoActions;
   }
-  if (stage == TRN_STAGE_COMMIT_ACTION) {
+  if (stage == TRN_STAGE_COMMIT_ACTION || stage == TRN_STAGE_POST_COMMIT_ACTION) {
     return pTrans->commitActions;
   }
   if (stage == TRN_STAGE_UNDO_ACTION) {
@@ -3702,36 +4689,41 @@ typedef struct STransDetailIter {
 } STransDetailIter;
 
 static void mndTransShowActions(SSdb *pSdb, STransDetailIter *pShowIter, SShowObj *pShow, SSDataBlock *pBlock,
-                                int32_t rows, int32_t *numOfRows, SArray *pActions, int32_t end, int32_t start) {
+                                int32_t rows, int32_t *numOfRows, SArray *pActions, int32_t start) {
   int32_t actionNum = taosArrayGetSize(pActions);
-  mInfo("stage:%s, Actions num:%d", mndTransStr(pShowIter->stage), actionNum);
+  mDebug("stage:%s, Actions num:%d", mndTransStr(pShowIter->stage), actionNum);
 
-  for (int32_t i = start; i < actionNum; ++i) {
+  // Track the next action index explicitly so completion does not depend on the
+  // page-global row count: several transactions may share one page now.
+  int32_t next = start;
+  for (; next < actionNum; ++next) {
     // FIX (entry 191): fetch the action from the same stage-selected array `pActions`
     // that bounds this loop, NOT from `pTrans->redoActions`. Indexing `redoActions`
     // here was a NULL-pointer-dereference (CWE-476): when the current stage array
     // (prepareActions / commitActions / undoActions) was longer than redoActions,
     // taosArrayGet(redoActions, i) returned NULL for i >= redoActions->size, and that
     // NULL was dereferenced without a check in mndShowTransCommonColumns.
-    STransAction *pAction = taosArrayGet(pActions, i);
+    STransAction *pAction = taosArrayGet(pActions, next);
     if (pAction == NULL) {
-      mError("failed to retrieve transaction action, action is NULL at index:%d, transactionId:%d, stage:%s", i,
+      mError("failed to retrieve transaction action, action is NULL at index:%d, transactionId:%d, stage:%s", next,
              pShowIter->pTrans->id, mndTransStr(pShowIter->stage));
       continue;
     }
     mndShowTransAction(pShow, pBlock, pAction, pShowIter->pTrans->id, pShowIter->pTrans->lastAction, rows, *numOfRows);
     (*numOfRows)++;
-    if (*numOfRows >= rows) break;
+    if (*numOfRows >= rows) {
+      ++next;  // resume from the next action on the following page
+      break;
+    }
   }
 
-  if (*numOfRows == end) {
+  if (next >= actionNum) {
     sdbRelease(pSdb, pShowIter->pTrans);
     pShowIter->pTrans = NULL;
     pShowIter->num = 0;
   } else {
-    pShowIter->pTrans = pShowIter->pTrans;
     pShowIter->stage = pShowIter->pTrans->stage;
-    pShowIter->num += (*numOfRows);
+    pShowIter->num = next;
   }
 }
 
@@ -3743,7 +4735,7 @@ static int32_t mndRetrieveTransDetail(SRpcMsg *pReq, SShowObj *pShow, SSDataBloc
   int32_t code = 0;
   int32_t lino = 0;
 
-  mInfo("start to mndRetrieveTransDetail, rows:%d, pShow->numOfRows:%d, pShow->pIter:%p", rows, pShow->numOfRows,
+  mDebug("start to mndRetrieveTransDetail, rows:%d, pShow->numOfRows:%d, pShow->pIter:%p", rows, pShow->numOfRows,
         pShow->pIter);
 
   if (pShow->pIter == NULL) {
@@ -3762,22 +4754,33 @@ static int32_t mndRetrieveTransDetail(SRpcMsg *pReq, SShowObj *pShow, SSDataBloc
       pShowIter->pIter = sdbFetch(pSdb, SDB_TRANS, pShowIter->pIter, (void **)&(pShowIter->pTrans));
       mDebug("retrieve trans detail from fetch, pShow->pIter:%p, pTrans:%p", pShowIter->pIter, pShowIter->pTrans);
       if (pShowIter->pIter == NULL) break;
+      pShowIter->stage = pShowIter->pTrans->stage;
+      pShowIter->num = 0;
       mInfo("retrieve trans detail from fetch, id:%d, trans stage:%d, IterNum:%d", pShowIter->pTrans->id,
             pShowIter->pTrans->stage, pShowIter->num);
 
       SArray *pActions = mndTransGetAction(pShowIter->pTrans, pShowIter->pTrans->stage);
 
-      mndTransShowActions(pSdb, pShowIter, pShow, pBlock, rows, &numOfRows, pActions, taosArrayGetSize(pActions), 0);
-      break;
+      mndTransShowActions(pSdb, pShowIter, pShow, pBlock, rows, &numOfRows, pActions, 0);
     } else {
-      mInfo("retrieve trans detail from iter, id:%d, iterStage:%d, IterNum:%d", pShowIter->pTrans->id, pShowIter->stage,
+      mDebug("retrieve trans detail from iter, id:%d, iterStage:%d, IterNum:%d", pShowIter->pTrans->id, pShowIter->stage,
             pShowIter->num);
       SArray *pActions = mndTransGetAction(pShowIter->pTrans, pShowIter->stage);
 
-      mndTransShowActions(pSdb, pShowIter, pShow, pBlock, rows, &numOfRows, pActions,
-                          taosArrayGetSize(pActions) - pShowIter->num, pShowIter->num);
+      mndTransShowActions(pSdb, pShowIter, pShow, pBlock, rows, &numOfRows, pActions, pShowIter->num);
+    }
+
+    // If the transaction was completed and the page still has room, keep fetching
+    // the next transaction so a page is filled instead of ending after one
+    // transaction. Only stop when no row was produced for an unfinished
+    // transaction (the next page resumes it) or the transaction list is drained.
+    if (numOfRows == 0 && pShowIter->pTrans != NULL) {
       break;
     }
+
+    // A transaction with an empty action set produces a zero-row page and is
+    // released by mndTransShowActions(). Continue with the next transaction
+    // instead of treating the empty page as the end of the retrieve.
   }
 
 _OVER:
@@ -3786,16 +4789,39 @@ _OVER:
   if (code != 0) {
     mError("failed to retrieve at line:%d, since %s", lino, tstrerror(code));
   } else {
-    mInfo("retrieve trans detail, numOfRows:%d, pShow->numOfRows:%d", numOfRows, pShow->numOfRows)
+    mDebug("retrieve trans detail, numOfRows:%d, pShow->numOfRows:%d", numOfRows, pShow->numOfRows)
   }
-  if (numOfRows == 0) {
+  if (pShowIter->pIter == NULL) {
+    // Iteration exhausted: release the cursor and mark the show complete.
+    if (pShowIter->pTrans != NULL) {
+      sdbRelease(pSdb, pShowIter->pTrans);
+      pShowIter->pTrans = NULL;
+    }
     taosMemoryFree(pShow->pIter);
     pShow->pIter = NULL;
   }
   return numOfRows;
 }
 
-static void mndCancelGetNextTrans(SMnode *pMnode, void *pIter) {
+static void mndCancelGetNextTransDetail(SMnode *pMnode, void *pIter) {
+  STransDetailIter *pShowIter = (STransDetailIter *)pIter;
+  if (pShowIter == NULL) return;
+
   SSdb *pSdb = pMnode->pSdb;
-  sdbCancelFetchByType(pSdb, pIter, SDB_TRANS);
+  if (pShowIter->pTrans != NULL) {
+    sdbRelease(pSdb, pShowIter->pTrans);
+    pShowIter->pTrans = NULL;
+  }
+  if (pShowIter->pIter != NULL) sdbCancelFetchByType(pSdb, pShowIter->pIter, SDB_TRANS);
+  taosMemoryFree(pShowIter);
+}
+
+static void mndCancelGetNextTrans(SMnode *pMnode, void *pIter) {
+  STransShowIter *pCursor = (STransShowIter *)pIter;
+  if (pCursor == NULL) return;
+
+  SSdb *pSdb = pMnode->pSdb;
+  if (pCursor->pTransIter != NULL) sdbCancelFetchByType(pSdb, pCursor->pTransIter, SDB_TRANS);
+  if (pCursor->pTxnIter != NULL) sdbCancelFetchByType(pSdb, pCursor->pTxnIter, SDB_TXN);
+  taosMemoryFree(pCursor);
 }

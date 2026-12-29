@@ -38,7 +38,10 @@ typedef struct SMnodeMgmt {
   SSingleWorker  readWorker;
   SSingleWorker  statusWorker;
   SSingleWorker  writeWorker;
-  SSingleWorker  xnodeCreateWorker;
+  SSingleWorker  handoffWorker;
+  STaosQueue    *xnodeWriteQueue;
+  SSingleWorker  xnodeCallWorker;
+  SSingleWorker  xnodeTaskCheckWorker;
   SSingleWorker  arbWorker;
   SSingleWorker  syncWorker;
   SSingleWorker  syncRdWorker;
@@ -65,7 +68,14 @@ int32_t mmProcessDropReq(const SMgmtInputOpt *pInput, SRpcMsg *pMsg);
 int32_t mmStartWorker(SMnodeMgmt *pMgmt);
 void    mmStopWorker(SMnodeMgmt *pMgmt);
 int32_t mmPutMsgToWriteQueue(SMnodeMgmt *pMgmt, SRpcMsg *pMsg);
-int32_t mmPutMsgToXnodeCreateQueue(SMnodeMgmt *pMgmt, SRpcMsg *pMsg);
+int32_t mmPutMsgToXnodeCallQueue(SMnodeMgmt *pMgmt, SRpcMsg *pMsg);
+int32_t mmRunXnodeWrite(void *mgmt, FMndXnodeWrite writeFp, void *arg);
+// Set only while an item is being consumed by the single mnode-write worker.
+// The implementation lives with mnode transaction code; these declarations
+// keep the management worker independent from the mnode-private include path.
+bool    mndWriteContextEnter(void);
+void    mndWriteContextLeave(bool previous);
+bool    mndWriteContextActive(void);
 int32_t mmPutMsgToArbQueue(SMnodeMgmt *pMgmt, SRpcMsg *pMsg);
 int32_t mmPutMsgToSyncQueue(SMnodeMgmt *pMgmt, SRpcMsg *pMsg);
 int32_t mmPutMsgToSyncRdQueue(SMnodeMgmt *pMgmt, SRpcMsg *pMsg);

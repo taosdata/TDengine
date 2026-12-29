@@ -142,6 +142,114 @@ class TestWindowOverFunction:
         self.execMatrixCase()
         self.rmoveSqlTmpFiles()
 
+    def test_lag_lead_numeric_defaults(self):
+        """LAG/LEAD accept numeric defaults for floating-point inputs.
+
+        Check numeric conversion, missing-row defaults, NULL preservation,
+        partition boundaries, invalid types, and mixed ranking functions.
+
+        Since: v3.4.4.2
+
+        Labels: common,ci
+
+        Feishu: None
+
+        Jira: None
+
+        History:
+            - 2026-12-22 wpan Cover floating-point LAG/LEAD defaults
+        """
+        self.do_lag_lead_numeric_defaults()
+
+    def do_lag_lead_numeric_defaults(self):
+        dbname = f"{self.dbname}_lag_lead_defaults"
+        tdSql.execute(f"drop database if exists {dbname}")
+        tdSql.execute(f"create database {dbname} vgroups 1 buffer 16")
+        tdSql.execute(f"use {dbname}")
+        tdSql.execute("create table run_1(ts timestamp, power double, vf float, vi int, grp int)")
+        values = [30, 10, 30, 40, 20]
+        for i, value in enumerate(values):
+            tdSql.execute(
+                f"insert into run_1 values('2026-01-01 08:0{i}:00', "
+                f"{value}, {value}, {value}, {i // 3})"
+            )
+
+        tdSql.query(
+            "select ts, power, lag(power, 1, 0) over(order by ts), "
+            "lead(power, 2) over(order by ts), percent_rank() over(order by power), "
+            "cume_dist() over(order by power), dense_rank() over(order by power desc) "
+            "from run_1 order by ts"
+        )
+        expected = [
+            (30, 0, 30, 0.5, 0.8, 2),
+            (10, 30, 40, 0, 0.2, 4),
+            (30, 10, 20, 0.5, 0.8, 2),
+            (40, 30, None, 1, 1, 1),
+            (20, 40, None, 0.25, 0.4, 3),
+        ]
+        tdSql.checkRows(len(expected))
+        for row, result in enumerate(expected):
+            for col, value in enumerate(result, 1):
+                tdSql.checkData(row, col, value)
+
+        for func in ("lag", "lead"):
+            for column in ("power", "vf"):
+                for default in (0, -7, 0.5, 9223372036854775808):
+                    for offset in (0, 1, 10):
+                        tdSql.query(
+                            f"select {func}({column}, {offset}, {default}) over(order by ts) "
+                            "from run_1 order by ts"
+                        )
+                        tdSql.checkRows(len(values))
+                        tdSql.checkEqual(tdSql.checkDataType(0, 0, "DOUBLE" if column == "power" else "FLOAT"), True)
+                        for row in range(len(values)):
+                            target = row - offset if func == "lag" else row + offset
+                            value = values[target] if 0 <= target < len(values) else default
+                            tdSql.checkData(row, 0, value)
+
+                tdSql.query(
+                    f"select {func}({column}, 1, 0) over(partition by grp order by ts) "
+                    "from run_1 order by ts"
+                )
+                partitioned = [0, 30, 10, 0, 40] if func == "lag" else [10, 30, 0, 20, 0]
+                tdSql.checkRows(len(partitioned))
+                for row, value in enumerate(partitioned):
+                    tdSql.checkData(row, 0, value)
+
+                tdSql.query(f"select {func}({column}, 1, 0) from run_1")
+                unpartitioned = [0, 30, 10, 30, 40] if func == "lag" else [10, 30, 40, 20, 0]
+                tdSql.checkRows(len(unpartitioned))
+                for row, value in enumerate(unpartitioned):
+                    tdSql.checkData(row, 0, value)
+
+                tdSql.error(
+                    f"select {func}({column}, 1, 'bad-number') over(order by ts) from run_1",
+                    expectErrInfo=f"Invalid parameter data type : {func}",
+                    fullMatched=False,
+                )
+
+        tdSql.execute("insert into run_1 values('2026-01-01 08:05:00', null, null, null, 1)")
+        tdSql.execute("insert into run_1 values('2026-01-01 08:06:00', 50, 50, 50, 1)")
+        for func, expected in (("lag", [0, 30, 10, 30, 40, 20, None]), ("lead", [10, 30, 40, 20, None, 50, 0])):
+            tdSql.query(f"select {func}(power, 1, 0) over(order by ts) from run_1 order by ts")
+            tdSql.checkRows(len(expected))
+            for row, value in enumerate(expected):
+                tdSql.checkData(row, 0, value)
+            tdSql.query(f"select {func}(power, 10, null) over(order by ts) from run_1 order by ts")
+            tdSql.checkRows(len(expected))
+            for row in range(len(expected)):
+                tdSql.checkData(row, 0, None)
+            tdSql.error(
+                f"select {func}(vi, 1, 'bad-number') over(order by ts) from run_1",
+                expectErrInfo=f"Invalid parameter data type : {func}",
+                fullMatched=False,
+            )
+            tdSql.query(f"select {func}(power, 1, 0) over(order by ts) from run_1 where vi < 0")
+            tdSql.checkRows(0)
+
+        tdSql.execute(f"drop database {dbname}")
+        print("LAG/LEAD numeric defaults ......................... [ passed ]")
+
     def prepareData(self):
         tdLog.info("prepare data for OVER/WINDOW function test")
         tdSql.execute_ignore_error("create snode on dnode 1")

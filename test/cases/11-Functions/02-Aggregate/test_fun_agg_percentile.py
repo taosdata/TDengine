@@ -37,7 +37,8 @@ class TestFunPercentile:
     def init1(self):    
         tdLog.printNoPrefix("==========step1:create table")
 
-        tdSql.execute(f'create database if not exists td32506')
+        tdSql.execute(f'drop database if exists td32506')
+        tdSql.execute(f'create database td32506 keep 36500')
         tdSql.execute(f'use td32506')
         tdSql.execute(f'CREATE STABLE fs_table (ts TIMESTAMP, speed INT, color VARCHAR(16), tinyint_type_col_name TINYINT, smallint_type_col_name SMALLINT, bigint_type_col_name BIGINT, '
                       f'utinyint_type_col_name TINYINT, usmallint_type_col_name SMALLINT, uint_type_col_name INT, ubigint_type_col_name BIGINT, float_type_col_name FLOAT, '
@@ -383,7 +384,7 @@ class TestFunPercentile:
         tdSql.checkEqual(tdSql.queryResult[0][0], value)
 
     def function_check_ntb(self):
-        tdSql.execute(f'create database {self.dbname}')
+        tdSql.execute(f'create database {self.dbname} keep 36500')
         tdSql.execute(self.setsql.set_create_normaltable_sql(self.ntbname,self.column_dict))
         intData,floatData = self.insert_data(self.column_dict,self.ntbname,self.rowNum)
         for k,v in self.column_dict.items():
@@ -416,7 +417,7 @@ class TestFunPercentile:
         tdSql.execute(f'drop database {self.dbname}')
 
     def function_check_ctb(self):
-        tdSql.execute(f'create database {self.dbname}')
+        tdSql.execute(f'create database {self.dbname} keep 36500')
         tdSql.execute(self.setsql.set_create_stable_sql(self.stbname,self.column_dict,self.tag_dict))
         for i in range(self.tbnum):
             tdSql.execute(f"create table {self.stbname}_{i} using {self.stbname} tags({self.tag_values[0]})")
@@ -471,7 +472,7 @@ class TestFunPercentile:
         print("do percentile ......................... [passed]\n")
 
     def do_percentile_with_count_on_empty_table(self):
-        tdSql.execute("create database if not exists percentile_empty_regression")
+        tdSql.execute("create database if not exists percentile_empty_regression keep 36500")
         tdSql.execute("create table percentile_empty_regression.t_empty (ts timestamp, v int)")
         tdSql.query("select count(*), percentile(v, 50) from percentile_empty_regression.t_empty")
         tdSql.checkRows(1)
@@ -515,6 +516,7 @@ class TestFunPercentile:
             - 2025-4-28 Simon Guan Migrated from tsim/compute/percentile.sim
             - 2025-5-08 Huo Hong Migrated to new test framework
             - 2025-9-24 Alex  Duan Migrated from uncatalog/system-test/2-query/test_percentile.py
+            - 2026-12-14 xsRen Keep fixed historical test data beyond the default retention period
 
         """
         self.do_sim_percentile()

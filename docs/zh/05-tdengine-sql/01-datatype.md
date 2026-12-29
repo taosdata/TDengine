@@ -75,7 +75,7 @@ TDengine SQL 中凡需要指定时间长度的场合（时间运算、INTERVAL�
 - 时间戳也可以写成长整数，表示从 UTC 时间 `1970-01-01 00:00:00` 开始经过的时间。长整数的单位由数据库时间精度决定：毫秒精度表示毫秒数，微秒精度表示微秒数，纳秒精度表示纳秒数。
 - 时间表达式支持加减运算，例如 `NOW - 2h` 表示当前时间向前推 2 小时。时间单位参见 [时间单位](#时间单位)。
 
-TDengine 默认时间戳精度为毫秒。创建数据库时，可以通过 `PRECISION` 参数设置为微秒或纳秒。
+TDengine 默认时间戳精度为毫秒。创建数据库时，可以通过 `PRECISION` 参数设置为微秒或纳秒。不同数据库可以设置不同的时间戳精度；虚拟表和联邦查询支持引用不同精度数据库中的时间列。
 
 ```sql
 CREATE DATABASE db_name
@@ -96,9 +96,19 @@ CREATE DATABASE db_name
 
 `NCHAR` 用于存储包含多字节字符的字符串，例如中文字符。每个 `NCHAR` 字符占用 4 字节存储空间。使用时需要指定字符长度，例如 `NCHAR(10)` 表示最多存储 10 个 `NCHAR` 字符。如果写入字符串长度超过声明长度，将返回错误。
 
+### 字符集优先级
+
+字符集决定字符串常量、`NCHAR` 与 `VARCHAR` 的比较、函数处理以及 `CAST` 转换所使用的编码。字符集按以下优先级生效：
+
+1. 连接级（会话级）字符集：通过 C API `taos_options_connection` 的 `TSDB_OPTION_CONNECTION_CHARSET` 或连接器对应的连接参数设置，只影响当前连接。
+2. 客户端全局字符集：客户端 `taos.cfg` 中的 `charset` 配置，或 C API `taos_options` 的 `TSDB_OPTION_CHARSET` 设置，作为连接未设置字符集时的默认值。
+3. 系统默认字符集：客户端未配置时从操作系统检测。
+
+连接级设置优先于客户端全局设置；连接级设置缺失时使用客户端全局设置，仍未配置时使用系统默认字符集。
+
 ### VARBINARY
 
-`VARBINARY` 用于存储可变长二进制数据。可以通过 SQL 或无模式写入（schemaless）方式写入，此时需要转换为 `\x` 开头的字符串；也可以通过 `STMT` 方式直接绑定二进制数据。查询显示时，结果以 `\x` 开头的十六进制形式返回。
+`VARBINARY` 用于存储可变长二进制数据。SQL 写入可使用二进制或十六进制字面量，也可使用 `\x` 开头的字符串；无模式写入（schemaless）使用 `\x` 开头的字符串，`STMT` 可直接绑定二进制数据。`taos` 中查询结果以 `\x` 开头的十六进制形式显示。
 
 ### GEOMETRY
 
@@ -126,7 +136,7 @@ CREATE DATABASE db_name
 
 ## 大对象类型 BLOB
 
-`BLOB` 用于存储较大的二进制数据，最大长度为 16,777,212 字节（16 MB 减去 4 字节长度前缀）。可以通过 SQL 或 `STMT2` 写入二进制数据，也可以转换为 `\x` 开头的字符串写入。
+`BLOB` 用于存储较大的二进制数据，字段总长度上限为 16 MiB，其中 4 字节是长度头，最大载荷为 16,777,212 字节。SQL 写入可使用二进制或十六进制字面量，也可使用 `\x` 开头的字符串；`STMT2` 可绑定二进制数据。
 
 通过 shell 查询 `BLOB` 数据时，显示为以 `\x` 开头的十六进制字符串。
 
@@ -178,7 +188,7 @@ CREATE DATABASE db_name
 
 ### 支持的操作
 
-- 在 `WHERE` 条件中，支持 `MATCH`、`NMATCH`、`BETWEEN ... AND`、`LIKE`、`AND`、`OR`、`IS NULL`、`IS NOT NULL`，不支持 `IN`。
+- 在 `WHERE` 条件中，支持 `MATCH`、`NMATCH`、`BETWEEN ... AND`、`LIKE`、`IN`、`AND`、`OR`、`IS NULL`、`IS NOT NULL`。
 
   ```sql
   SELECT *
@@ -196,10 +206,30 @@ CREATE DATABASE db_name
 
   SELECT *
   FROM s1
+  WHERE info->'k1' IN ('v1', 'v2');
+
+  SELECT *
+  FROM s1
   WHERE info->'k1' IS NOT NULL;
   ```
 
-- 支持 JSON 标签放在 `GROUP BY`、`ORDER BY`、`JOIN` 子句、`UNION ALL` 以及子查询中，例如 `GROUP BY info->'key'`。
+- 支持 JSON 标签放在 `GROUP BY`、`ORDER BY`、`JOIN` 子句、`UNION ALL` 以及子查询中，例如 `GROUP BY info->'key'`。子查询返回 JSON 标签时，外层查询可以继续使用 `->` 提取键值，并在 `WHERE` 中筛选。
+
+  ```sql
+  SELECT info->'k1'
+  FROM (
+    SELECT ts, info
+    FROM s1
+  ) t;
+
+  SELECT info->'k1'
+  FROM (
+    SELECT ts, info
+    FROM s1
+  ) t
+  WHERE info->'k1' = 'v1';
+  ```
+
 - 支持 `DISTINCT` 操作。
 - 支持全量覆盖 JSON 标签值。
 - 支持修改 JSON 标签名。
@@ -214,24 +244,6 @@ CREATE DATABASE db_name
 5. 如果 JSON 字符串中出现两个相同的 key，则第一个生效。
 6. JSON 字符串暂不支持转义。
 7. 查询 JSON 中不存在的 key 时，返回 NULL。
-8. 当 JSON 标签作为子查询结果时，不再支持上层查询继续对子查询中的 JSON 串做解析查询。
-
-例如暂不支持以下写法：
-
-```sql
-SELECT jtag->'key'
-FROM (
-  SELECT jtag
-  FROM STABLE
-);
-
-SELECT jtag->'key'
-FROM (
-  SELECT jtag
-  FROM STABLE
-)
-WHERE jtag->'key' > 0;
-```
 
 ## 常量
 
@@ -244,5 +256,10 @@ TDengine 支持以下常量写法。
 - 时间戳字面量：例如 `TIMESTAMP '2017-08-12 18:25:58.128'`，类型为 `TIMESTAMP`。字符串需要满足 `YYYY-MM-DD HH24:MI:SS.MS` 格式，时间分辨率为当前数据库的时间分辨率。
 - 布尔字面量：`TRUE` 或 `FALSE`，类型为 `BOOL`。
 - 空值字面量：空字符串、制表符、空格或 `NULL`，可以用于任意类型。
+- 二进制和十六进制字面量：`b'101'`、`0b101`、`X'01AF'`、`0x1AF`，默认类型为 `VARBINARY`，内容是原始字节。引导符和前缀也支持大写。`b'...'` 只能包含 `0` 和 `1`，不足整字节时在左侧补零；`X'...'` 必须包含偶数个十六进制位，`0x` 的奇数位数在左侧补零。`b''` 和 `X''` 是零长度值，而 `0b` 和 `0x` 后必须有数字。
 
 SQL 语句中的数值类型会依据是否存在小数点或是否使用科学计数法来判断为整型或浮点型。使用时需要注意类型越界。例如，`9999999999999999999` 会被认为超过长整型上边界而溢出，而 `9999999999999999999.0` 会被认为是有效的浮点数。
+
+二进制和十六进制字面量在算术、位运算和数值比较等数值上下文中按大端无符号整数解释，例如 `0x1AF + 0` 为 431。与字符或二进制值比较时按字节比较：`VARCHAR` 使用原始字节，`NCHAR` 使用 UCS-4LE 字节。将字面量显式 `CAST` 为 `VARCHAR` 或 `NCHAR` 后使用字符类型的比较语义。
+
+向字符列或标签写入这些字面量时写入的是原始字节，而不是字面量的文本形式；字节序列必须符合连接字符集。
