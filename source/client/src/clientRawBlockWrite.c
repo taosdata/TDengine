@@ -724,11 +724,9 @@ static int32_t taosCreateTable(TAOS* taos, void* meta, uint32_t metaLen) {
       toName(pTscObj->acctId, pRequest->pDb, pCreateReq->ctb.stbName, &sName);
       code = catalogGetTableMeta(pCatalog, &conn, &sName, &pTableMeta);
       if (code == TSDB_CODE_PAR_TABLE_NOT_EXIST) {
-        uInfo(LOG_ID_TAG " super table %s does not exist, ignore create child table %s", LOG_ID_VALUE,
+        SET_ERROR_MSG("tmq-stable:%zu:%s", strlen(sName.tname), sName.tname);
+        uWarn(LOG_ID_TAG " super table %s is missing while creating child table %s", LOG_ID_VALUE,
               pCreateReq->ctb.stbName, pCreateReq->name);
-        code = TSDB_CODE_SUCCESS;
-        taosMemoryFreeClear(pTableMeta);
-        continue;
       }
 
       RAW_RETURN_CHECK(code);
@@ -1841,6 +1839,15 @@ static int32_t buildNormalTableMetaFromCreateReq(const SVCreateTbReq* pCreateReq
   return TSDB_CODE_SUCCESS;
 }
 
+static int32_t getRawTableMeta(SCatalog* pCatalog, SRequestConnInfo* conn, SName* pName, bool lookupStable,
+                               STableMeta** pTableMeta) {
+  int32_t code = catalogGetTableMeta(pCatalog, conn, pName, pTableMeta);
+  if (code == TSDB_CODE_PAR_TABLE_NOT_EXIST) {
+    SET_ERROR_MSG("tmq-%s:%zu:%s", lookupStable ? "stable" : "table", strlen(pName->tname), pName->tname);
+  }
+  return code;
+}
+
 static int32_t processCacheMeta(SHashObj* pVgHash, SHashObj* pNameHash, SHashObj* pMetaHash,
                                 SVCreateTbReq* pCreateReqDst, SCatalog* pCatalog, SRequestConnInfo* conn, SName* pName,
                                 STableMeta** pMeta, SSchemaWrapper* pSW, void* rawData, int32_t retry) {
@@ -1858,6 +1865,7 @@ static int32_t processCacheMeta(SHashObj* pVgHash, SHashObj* pNameHash, SHashObj
   // catalogGetDBCfg hands over an owned pRetensions array, released at end
   SDbCfgInfo  dbCfg = {0};
   tbInfo*     tmpInfo = (tbInfo*)taosHashGet(pNameHash, pName->tname, strlen(pName->tname));
+  bool        lookupStable = isChildCreateReq && tmpInfo == NULL;
   uDebug("%s tname:%s, cacheHit:%d, retry:%d, hasCreateReq:%d", __func__,
          pName->tname, tmpInfo != NULL, retry, pCreateReqDst != NULL);
   if (tmpInfo == NULL || retry > 0) {
@@ -1869,11 +1877,11 @@ static int32_t processCacheMeta(SHashObj* pVgHash, SHashObj* pNameHash, SHashObj
       RAW_RETURN_CHECK(tNameGetFullDbName(pName, dbFName));
       RAW_RETURN_CHECK(catalogGetDBCfg(pCatalog, conn, dbFName, &dbCfg));
       RAW_RETURN_CHECK(buildNormalTableMetaFromCreateReq(pCreateReqDst, &info.vgInfo, dbCfg.precision, &pTableMeta));
-    } else if (isChildCreateReq && tmpInfo == NULL) {  // change stable name to get meta
-      tstrncpy(pName->tname, pCreateReqDst->ctb.stbName, TSDB_TABLE_NAME_LEN);
-      RAW_RETURN_CHECK(catalogGetTableMeta(pCatalog, conn, pName, &pTableMeta));
     } else {
-      RAW_RETURN_CHECK(catalogGetTableMeta(pCatalog, conn, pName, &pTableMeta));
+      if (lookupStable) {
+        tstrncpy(pName->tname, pCreateReqDst->ctb.stbName, TSDB_TABLE_NAME_LEN);
+      }
+      RAW_RETURN_CHECK(getRawTableMeta(pCatalog, conn, pName, lookupStable, &pTableMeta));
     }
     info.uid = pTableMeta->uid;
     if (pTableMeta->tableType == TSDB_CHILD_TABLE) {
@@ -1904,7 +1912,7 @@ static int32_t processCacheMeta(SHashObj* pVgHash, SHashObj* pNameHash, SHashObj
   if (pTableMeta == NULL || retry > 0) {
     STableMeta** pTableMetaTmp = (STableMeta**)taosHashGet(pMetaHash, &tmpInfo->suid, LONG_BYTES);
     if (pTableMetaTmp == NULL || retry > 0 || needRefreshMeta(rawData, *pTableMetaTmp, pSW)) {
-      RAW_RETURN_CHECK(catalogGetTableMeta(pCatalog, conn, pName, &pTableMeta));
+      RAW_RETURN_CHECK(getRawTableMeta(pCatalog, conn, pName, lookupStable, &pTableMeta));
       code = taosHashPut(pMetaHash, &tmpInfo->suid, LONG_BYTES, &pTableMeta, POINTER_BYTES);
       RAW_RETURN_CHECK(code);
       uDebug("put table meta to hash2, suid:%" PRId64 ", metaHashSIze:%d, nameHashSize:%d, vgHashSize:%d",
