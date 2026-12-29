@@ -565,7 +565,7 @@ You can set the taosAdapter log output detail level by setting the --log.level p
 
 - **`node_exporter.insecureSkipVerify`**
 
-  Skip SSL verification (Default: `true`)
+  Skip SSL verification (Default: `false`; set to `true` explicitly only when necessary — insecure, disables certificate verification)
 
 - **`node_exporter.certFile`**
 

@@ -561,7 +561,7 @@ taosAdapter 提供了参数 `restfulRowLimit`，用于控制 HTTP 接口返回�
 
 - **`node_exporter.insecureSkipVerify`**
 
-  是否跳过 SSL 证书验证（默认值：`true`）。
+  是否跳过 SSL 证书验证（默认值：`false`；仅在确有需要时显式设为 `true`，会关闭证书校验，存在中间人风险）。
 
 - **`node_exporter.certFile`**
 
