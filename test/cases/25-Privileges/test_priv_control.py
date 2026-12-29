@@ -2739,6 +2739,53 @@ class TestPrivControl:
         
         print("System Variable Privileges ........... [ passed ] ")
     
+    def do_encrypt_algr_management_privileges(self):
+        # Test CREATE/DROP ENCRYPT_ALGR privilege
+        tdLog.info("=== Testing Encryption Algorithm Management Privileges ===")
+        self.login()  # Login as root
+
+        test_user = "test_user"
+        algr = "TD-TEST-ALGR"
+        create_algr_sql = (
+            f"CREATE ENCRYPT_ALGR '{algr}' ALGR_NAME '{algr}' DESC 'priv test' "
+            f"ALGR_TYPE 'Symmetric_Ciphers_CBC_mode' OSSL_ALGR_NAME '{algr}'"
+        )
+        algr_query_sql = f"SELECT * FROM information_schema.ins_encrypt_algorithms WHERE algorithm_id = '{algr}'"
+
+        # Drop the algorithm left behind by an interrupted previous run
+        tdSql.query(algr_query_sql)
+        if tdSql.queryRows > 0:
+            tdSql.execute(f"DROP ENCRYPT_ALGR '{algr}'")
+
+        self.create_user(test_user, pwd)
+
+        # Test: a normal user cannot register a custom encryption algorithm
+        self.login(test_user, pwd)
+        self.exec_sql_failed(create_algr_sql, TSDB_CODE_MND_NO_RIGHTS)
+        self.login()
+        self.query_expect_rows(algr_query_sql, 0)
+
+        # Test: root registers it, the normal user cannot drop it
+        self.exec_sql(create_algr_sql)
+        self.query_expect_rows(algr_query_sql, 1)
+        self.login(test_user, pwd)
+        self.exec_sql_failed(f"DROP ENCRYPT_ALGR '{algr}'", TSDB_CODE_MND_NO_RIGHTS)
+        self.login()
+        self.query_expect_rows(algr_query_sql, 1)
+
+        # Test: root can drop it
+        self.exec_sql(f"DROP ENCRYPT_ALGR '{algr}'")
+        self.query_expect_rows(algr_query_sql, 0)
+
+        # Cleanup
+        self.login()
+        tdSql.query(algr_query_sql)
+        if tdSql.queryRows > 0:
+            tdSql.execute(f"DROP ENCRYPT_ALGR '{algr}'")
+        self.drop_user(test_user)
+
+        print("Encryption Algorithm Privileges ...... [ passed ] ")
+    
     def do_information_schema_privileges(self):
         # Test information_schema access privileges
         tdLog.info("=== Testing Information Schema Privileges ===")
@@ -4514,6 +4561,7 @@ class TestPrivControl:
           - Node Management (CREATE/DROP NODE, SHOW NODES)
           - Mount Management (CREATE/DROP MOUNT, SHOW MOUNTS)
           - System Variable Management (ALTER/SHOW SYSTEM/SECURITY/AUDIT/DEBUG VARIABLES)
+          - Encryption Algorithm Management (CREATE/DROP ENCRYPT_ALGR)
           - Information Schema Access (READ INFORMATION_SCHEMA BASIC/PRIVILEGED/SECURITY/AUDIT)
           - System Monitoring (SHOW/KILL TRANSACTIONS/CONNECTIONS/QUERIES)
           - Cluster Information (SHOW GRANTS/CLUSTER/APPS)
@@ -4559,6 +4607,7 @@ class TestPrivControl:
             - 2026-02-02 Alex Duan Added 3.4.0.0+ view/topic/stream privilege tests
             - 2026-02-27 Alex Duan Added three-power separation tests (SYSDBA/SYSSEC/SYSAUDIT)
             - 2026-02-27 Alex Duan Added database/object owner privilege tests and permission query tests
+            - 2026-12-28 Alex Duan Added CREATE/DROP ENCRYPT_ALGR privilege tests
 
         """
         
@@ -4636,6 +4685,7 @@ class TestPrivControl:
         self.do_node_management_privileges()
         self.do_mount_management_privileges()
         self.do_system_variable_privileges()
+        self.do_encrypt_algr_management_privileges()
         self.do_information_schema_privileges()
         self.do_system_monitoring_privileges()
         self.do_show_grants_cluster_apps_privileges()
