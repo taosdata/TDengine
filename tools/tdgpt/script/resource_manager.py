@@ -396,6 +396,61 @@ class DynamicResourceManager:
                 f"expected {expected_size}, got {path.stat().st_size}"
             )
 
+    def load_update_release(self, release: str, base_url: str) -> Dict[str, Any]:
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", release or ""):
+            raise ResourceImportError("a concrete release or latest is required")
+        if release == "latest":
+            release = self.load_release(release, base_url).get("release")
+            if (not isinstance(release, str) or release == "latest"
+                    or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", release)):
+                raise ResourceImportError("latest manifest must identify a concrete release")
+        manifest = self.load_release(release, base_url)
+        if manifest.get("release") != release:
+            raise ResourceImportError("release manifest does not match the requested version")
+        return manifest
+
+    @staticmethod
+    def _runtime_version(runtime):
+        if runtime.get("version"):
+            return runtime["version"]
+        runtime_id = runtime.get("runtime_id")
+        if isinstance(runtime_id, str) and runtime_id.startswith("tsfm-runtime-"):
+            return runtime_id.removeprefix("tsfm-runtime-") or None
+        return None
+
+    def check_updates(self, release: str, base_url: str) -> Dict[str, Any]:
+        manifest = self.load_update_release(release, base_url)
+        inventory = self.list_resources()
+        local = {("model", model["name"]): (model["install_status"], model["version"], model["digest"])
+                 for model in inventory["models"]}
+        runtime = inventory["runtime"]
+        if runtime:
+            local[("runtime", SHARED_RUNTIME_NAME)] = ("installed", self._runtime_version(runtime), inventory.get("runtime_digest"))
+        elif inventory.get("runtime_invalid"):
+            local[("runtime", SHARED_RUNTIME_NAME)] = ("invalid", None, None)
+        targets = {}
+        for item in self._select_resources(manifest, "all"):
+            key = (item.get("kind", "model"), item["name"])
+            digest = item.get("sha256")
+            if isinstance(digest, str):
+                digest = digest.lower()
+            if key in targets or not isinstance(digest, str) or not SHA256_PATTERN.fullmatch(digest):
+                raise ResourceImportError(f"invalid or duplicate target resource: {key[1]}")
+            targets[key] = {"version": item.get("version"), "sha256": digest}
+            if item.get("required_runtime"):
+                targets[key]["required_runtime"] = item["required_runtime"]
+        resources = []
+        for kind, name in dict.fromkeys((*targets, *local)):
+            state, version, digest = local.get((kind, name), ("missing", None, None))
+            target = targets.get((kind, name))
+            digest = digest.removeprefix("sha256:").lower() if isinstance(digest, str) else ""
+            comparison = "unknown"
+            if state == "installed" and target and SHA256_PATTERN.fullmatch(digest):
+                comparison = "same" if digest == target["sha256"] else "different"
+            resources.append({"kind": kind, "name": name, "installed": {"state": state, "version": version},
+                              "target": target, "comparison": comparison})
+        return {"release": manifest["release"], "resources": resources}
+
     def check_release(self, release: str, base_url: str, target: str = "all") -> Dict[str, Any]:
         manifest = self.load_release(release, base_url)
         result = []
@@ -480,10 +535,15 @@ class DynamicResourceManager:
         archive = self._download(item, source_url)
         return self.import_package(str(archive), str(item["sha256"]), replace, item)
 
-    def apply_release(self, release: str, base_url: str, target: str = "all", replace: bool = False) -> List[Dict[str, Any]]:
+    def apply_release(self, release: str, base_url: str, target: str = "all", replace: bool = False,
+                      expected_sha256: str = "") -> List[Dict[str, Any]]:
         manifest = self.load_release(release, base_url)
         source_url = manifest["_source_url"]
         items = self._select_resources(manifest, target)
+        if expected_sha256 and (not replace or target == "all" or release == "latest" or manifest.get("release") != release
+                                or len(items) != 1 or items[0].get("kind", "model") != "model"
+                                or str(items[0].get("sha256", "")).lower() != expected_sha256.lower()):
+            raise ResourceImportError("target package changed or release is not fixed; check updates again")
         runtime_items = [item for item in items if item.get("kind", "model") == "runtime"]
         model_items = [item for item in items if item.get("kind", "model") != "runtime"]
         self._acquire_lock()
@@ -497,6 +557,13 @@ class DynamicResourceManager:
                 blocker = self.runtime_readiness()
                 if blocker:
                     raise ResourceImportError(f"shared TSFM runtime is not ready: {blocker}")
+                if expected_sha256 and (minimum := model_items[0].get("required_runtime")):
+                    runtime = load_manifest(self.runtime_root / "manifest.json")
+                    version = self._runtime_version(runtime)
+                    comparable = all(isinstance(v, str) and re.fullmatch(r"[0-9]+[.][0-9]+[.][0-9]+", v)
+                                     for v in (version, minimum))
+                    if version != minimum and (not comparable or tuple(map(int, version.split("."))) < tuple(map(int, minimum.split(".")))):
+                        raise ResourceImportError(f"model requires TSFM runtime {minimum}; installed version is {version or 'unknown'}")
                 results.extend(self._apply_item(item, source_url, replace) for item in model_items)
             return results
         finally:
@@ -775,17 +842,23 @@ class DynamicResourceManager:
             temporary = Path(file_obj.name)
         os.replace(temporary, path)
 
-    def _activate(self, staging: Path, target: Path) -> None:
+    def _activate(self, staging: Path, target: Path, record=None) -> None:
         backup = target.parent / f".{target.name}.tdgpt-backup-{uuid.uuid4().hex}"
         had_target = target.exists()
         if had_target and target.is_dir() and not any(target.iterdir()):
             target.rmdir()
             had_target = False
+        activated = False
         try:
             if had_target:
                 os.replace(target, backup)
             os.replace(staging, target)
-        except OSError:
+            activated = True
+            if record is not None:
+                record()
+        except Exception:
+            if activated:
+                os.replace(target, staging)
             if had_target and backup.exists() and not target.exists():
                 os.replace(backup, target)
             raise
@@ -843,6 +916,8 @@ class DynamicResourceManager:
         if expected_sha256 and archive_hash.lower() != expected_sha256.lower():
             raise ResourceImportError("resource archive SHA-256 does not match the expected value")
         kind, name = self._classify(package)
+        if metadata and (kind, name) != (metadata.get("kind", "model"), metadata.get("name")):
+            raise ResourceImportError("resource archive does not match the selected resource")
         return self._import_classified(package, archive_hash, kind, name, replace, metadata)
 
     def _import_classified(
@@ -895,17 +970,16 @@ class DynamicResourceManager:
                 self._runtime_complete(staging, archive_hash)
             else:
                 validate_tsfm_model(staging, name, {})
-            self._activate(staging, target)
             if kind == "model":
-                self._record_model_state(
-                    metadata or {
-                        "name": name,
-                        "size": package.stat().st_size,
-                    },
-                    target,
-                    archive_hash,
-                    datetime.now(timezone.utc).isoformat(),
-                )
+                def record():
+                    self._record_model_state(
+                        metadata or {"name": name, "size": package_size}, target,
+                        archive_hash, datetime.now(timezone.utc).isoformat(),
+                    )
+
+                self._activate(staging, target, record)
+            else:
+                self._activate(staging, target)
             self._cleanup_cached_archive(package)
             self._update_task(task_path, task_item, "completed", package_size, package_size)
             return {"status": "imported", "kind": kind, "name": name, "path": str(target)}
@@ -1019,8 +1093,14 @@ class DynamicResourceManager:
         try:
             manifest, _ = validate_tsfm_runtime(self.runtime_root)
             result["runtime"] = manifest
-        except (OSError, ValueError, json.JSONDecodeError):
-            pass
+        except (OSError, ValueError):
+            if self.runtime_root.exists():
+                result["runtime_invalid"] = True
+        if result["runtime"] is not None:
+            try:
+                result["runtime_digest"] = load_manifest(self.runtime_root / COMPLETION_FILE).get("archive_sha256")
+            except (OSError, ValueError):
+                pass
         if self.model_root.is_dir():
             names = sorted(path.name for path in self.model_root.iterdir() if path.is_dir())
             if target != "all":
@@ -1057,6 +1137,8 @@ class DynamicResourceManager:
                         "bytes_done": task.get("bytes_done"),
                         "bytes_total": task.get("bytes_total"),
                     })
+                if task.get("status") == "failed" and task.get("error"):
+                    model_entry["error"] = task["error"]
                 result["models"].append(model_entry)
         known = {item["name"] for item in result["models"]}
         for task in result["tasks"]:
@@ -1075,6 +1157,7 @@ class DynamicResourceManager:
                     "bytes_done": task.get("bytes_done"),
                     "bytes_total": task.get("bytes_total"),
                     "note": task.get("error", ""),
+                    **({"error": task["error"]} if task.get("status") == "failed" and task.get("error") else {}),
                     "path": str(self.model_root / name),
                 })
         return result

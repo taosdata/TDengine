@@ -849,6 +849,117 @@ If the local inventory also fails, the original check error is returned. Queries
 explicit `release` or `resource_base_url` report catalog errors directly.
 See the [TSFM upgrade and compatibility guide (Chinese)](../packaging/TDGPT-TSFM-UPGRADE-CN.md).
 
+### IDMP update queries
+
+The [integration guide](../packaging/TDGPT-TSFM-UPGRADE-CN.md#6-idmp-更新接口) describes two queries. IDMP calls them through the `/tdgpt/api/v1` proxy prefix.
+
+| Query | Client use |
+| --- | --- |
+| `GET /api/v1/foundation-models?catalog=bundled` | Load local runtime and model state plus bundled candidates when the page opens. |
+| `GET /api/v1/foundation-models/updates?release=latest` | Check for updates on demand. TDgpt resolves the release once and returns `installed`, `target`, and `comparison` for each runtime or model. |
+
+The `taosanodectl resource updates --release latest --format json` command uses the same comparison as the update query. IDMP uses the returned fields to display versions and changes. For a confirmed replacement, use the resolved `data.release` and the selected `target.sha256` as `release` and `expected_sha256`. Model replacement accepts this digest parameter on the existing download route with an explicit release and replace=true. A changed digest returns HTTP 409 during submission or fails the task before applying the replacement if it changes after submission. Update checks return 502 for an unreadable catalog and 504 when the query subprocess times out.
+
+### IDMP update query responses
+
+These HTTP 200 examples show selected resources and fields.
+
+#### Bundled list
+
+`GET /api/v1/foundation-models?catalog=bundled`
+
+```json
+{
+  "status": "success",
+  "data": {
+    "release": "1.0.1",
+    "catalog_available": true,
+    "resources": [
+      {
+        "kind": "runtime",
+        "name": "tsfm_runtime",
+        "state": "installed",
+        "version": "1.0.0",
+        "bundled_version": "1.0.1",
+        "model_state": "idle",
+        "size": null,
+        "digest": null
+      },
+      {
+        "kind": "model",
+        "name": "chronos",
+        "state": "installed",
+        "version": "1.0.0",
+        "bundled_version": "1.0.0",
+        "model_state": "idle",
+        "service_status": "stopped"
+      },
+      {
+        "kind": "model",
+        "name": "moirai",
+        "state": "missing",
+        "version": null,
+        "bundled_version": "1.0.0",
+        "model_state": "missing"
+      }
+    ]
+  }
+}
+```
+
+If the bundled catalog cannot be read and the local inventory is available, the response can still return HTTP 200 with `catalog_available=false` and `release=null`.
+
+#### Combined update check
+
+`GET /api/v1/foundation-models/updates?release=latest`
+
+```json
+{
+  "status": "success",
+  "data": {
+    "release": "1.0.1",
+    "resources": [
+      {
+        "kind": "runtime",
+        "name": "tsfm_runtime",
+        "installed": {
+          "state": "installed",
+          "version": "1.0.0"
+        },
+        "target": {
+          "version": "1.0.1",
+          "sha256": "556f49759847b5f80ef7381ec269be79b29269638c92250a5c33f70878765609"
+        },
+        "comparison": "different"
+      },
+      {
+        "kind": "model",
+        "name": "chronos",
+        "installed": {
+          "state": "installed",
+          "version": "1.0.0"
+        },
+        "target": {
+          "version": "1.0.0",
+          "sha256": "1e831352cb335315bfb61d72b3c79bd9d0034b8799bc221370683f7726ace028",
+          "required_runtime": "1.0.0"
+        },
+        "comparison": "same"
+      }
+    ]
+  }
+}
+```
+
+If the update query times out, HTTP 504 returns the following body. Keep displaying the previously loaded local view.
+
+```json
+{
+  "status": "error",
+  "message": "Update check timed out"
+}
+```
+
 ### Download
 
 `download` and `download-start` take the same body:
@@ -877,6 +988,30 @@ See the [TSFM upgrade and compatibility guide (Chinese)](../packaging/TDGPT-TSFM
 ```
 
 A missing `model_name` returns HTTP 400. A model or release that is not in the repository returns HTTP 404 with a `message`.
+
+### Confirming a model replacement
+
+Submit requests with `expected_sha256` to `/download`. The `/download-start` route returns HTTP 400 for this field.
+
+Example request body for `POST /api/v1/foundation-models/download`. Use the release and digest from the update result.
+
+```json
+{
+  "model_name": "chronos",
+  "release": "1.0.1",
+  "replace": true,
+  "expected_sha256": "1e831352cb335315bfb61d72b3c79bd9d0034b8799bc221370683f7726ace028"
+}
+```
+
+If the target digest changed before submission, HTTP 409 returns this body.
+
+```json
+{
+  "status": "error",
+  "message": "Target package changed; check updates again"
+}
+```
 
 ### Start, stop and delete
 

@@ -164,8 +164,8 @@ def _download_in_flight_reason(model_name):
     return None
 
 
-def _download_task_is_queued(dao, task_id):
-    """Whether a download may still run: its row exists and is still queued.
+def _queued_download(dao, task_id):
+    """Return the row when a download is still queued.
 
     The read is strict (see FoundationModelsDAO.require_async_operation). The
     error-swallowing getter answers None for a failed read as well as for a
@@ -178,7 +178,7 @@ def _download_task_is_queued(dao, task_id):
         Exception: The row could not be read, which is not evidence of anything.
     """
     op = dao.require_async_operation(task_id)
-    return op is not None and op.status == TaskStatus.QUEUED.value
+    return op if op is not None and op.status == TaskStatus.QUEUED.value else None
 
 
 def _run_download_task(task_id, model_name, release, resource_base_url, replace):
@@ -217,7 +217,7 @@ def _run_download_task(task_id, model_name, release, resource_base_url, replace)
     # `missing` over work that is only waiting. This worker was claimed, so a
     # state it cannot read is a wait for the retry scheduler, not a verdict.
     try:
-        still_queued = _download_task_is_queued(dao, task_id)
+        queued = _queued_download(dao, task_id)
     except Exception as exc:
         AppLogger.warning(
             "Cannot read the download's state (%s); deferring: task_id=%s, model=%s",
@@ -229,7 +229,7 @@ def _run_download_task(task_id, model_name, release, resource_base_url, replace)
             dao, task_id, model_name, reason=f"cannot read the task state ({exc})"
         )
 
-    if not still_queued:
+    if queued is None:
         AppLogger.info(
             "Download task no longer active, aborting: task_id=%s, model=%s",
             task_id,
@@ -316,6 +316,9 @@ def _run_download_task(task_id, model_name, release, resource_base_url, replace)
 
         if replace:
             cmd.append("--replace")
+        expected = queued.data.get("expected_sha256") if isinstance(queued.data, dict) else None
+        if expected:
+            cmd.extend(["--expected-sha256", expected])
 
         foundation_util.log_invocation(
             "resource apply",
@@ -656,7 +659,7 @@ def _runtime_model_state(resource, latest_op, cli_inflight):
     # The default listing has already reconciled a validated local runtime.
     # Remaining failed or outdated entries have no confirmed usable installation or
     # describe an explicitly requested release that is absent on this host.
-    if state in ("missing", "failed", "outdated"):
+    if state in ("missing", "failed", "outdated", "invalid", "unknown"):
         return "missing"
 
     if state != "installed":
@@ -696,7 +699,7 @@ def _check_resource_catalog(cmd, timeout):
     return payload, None
 
 
-def _populate_resource_listing(resources, local_only):
+def _populate_resource_listing(resources, local_only, *, preserve_install_state=False):
     """Register discovered models and overlay the operation state for both sources."""
     dao = get_dao()
     for resource in resources:
@@ -742,9 +745,15 @@ def _populate_resource_listing(resources, local_only):
         latest_op = dao.get_latest_operation(model_name)
         if latest_op and not (resource.get("state") == "missing" and latest_op.status == "completed"):
             resource["operation_status"] = latest_op.status
+            if preserve_install_state:
+                if latest_op.status != TaskStatus.FAILED.value:
+                    resource.pop("error", None)
+                elif latest_op.error:
+                    resource["error"] = latest_op.error
 
         # A queued download is already in progress from the client's perspective.
-        if resource.get("state") == "missing" and resource.get("operation_status") == TaskStatus.QUEUED.value:
+        if (not preserve_install_state and resource.get("state") == "missing"
+                and resource.get("operation_status") == TaskStatus.QUEUED.value):
             resource["state"] = "downloading"
 
         # The shared runtime has no row in the models table, so
@@ -756,11 +765,57 @@ def _populate_resource_listing(resources, local_only):
         else:
             db_model = dao.get_model(model_name)
             state = db_model.model_state if db_model else "missing"
-            if (local_only and db_model and resource.get("service_status") in ("running", "stopped")
+            if (local_only and db_model and resource.get("state") == "installed"
+                    and resource.get("service_status") in ("running", "stopped")
                     and model_name not in cli_inflight and not (latest_op and latest_op.status in foundation_state.INFLIGHT_STATUSES)):
                 running = resource["service_status"] == "running"
                 state = foundation_state.settled_state_from_workers(db_model, running, downloaded=True) or state
             resource["model_state"] = state
+
+
+def _bundled_resource_listing(timeout):
+    inventory = _local_inventory(timeout)
+    if inventory is None:
+        return {"status": "error", "message": "Cannot read the local resource view"}, 500
+    command = foundation_util.get_taosanodectl_cmd() + ["resource", "check", "--format", "json"]
+    catalog, error = _check_resource_catalog(command, timeout)
+    resources = {}
+    for item in (catalog or {}).get("resources", []):
+        kind, name = item.get("kind", "model"), item["name"]
+        resources[kind, name] = {**item, "state": "missing", "bundled_version": item.get("version"),
+                                 "version": None, "digest": None}
+        for field in ("task_status", "error", "bytes_done", "bytes_total"):
+            resources[kind, name].pop(field, None)
+    fields = ("model_id", "model_version", "version", "digest", "size", "note", "service_status",
+              "deployed_at", "operation_status", "bytes_done", "bytes_total", "error")
+    for local in inventory["models"]:
+        name = local["name"]
+        entry = resources.setdefault(("model", name), {"kind": "model", "name": name})
+        state = local["install_status"]
+        for key in fields:
+            if key in local and (state != "missing" or key in ("operation_status", "bytes_done", "bytes_total", "error")):
+                entry[key] = local[key]
+        entry["state"] = state
+    key = ("runtime", RUNTIME_RESOURCE_NAME)
+    runtime = _installed_runtime(inventory)
+    if runtime:
+        resources.setdefault(key, {}).update(runtime)
+    elif inventory.get("runtime_invalid"):
+        resources.setdefault(key, {"kind": "runtime", "name": RUNTIME_RESOURCE_NAME})["state"] = "invalid"
+    for task in reversed(inventory.get("tasks", [])):
+        if task.get("kind") == "runtime" and task.get("status") in {"downloading", "verifying", "importing", "failed"}:
+            entry = resources.setdefault(key, {"kind": "runtime", "name": RUNTIME_RESOURCE_NAME, "state": "missing"})
+            entry["operation_status"] = task["status"]
+            for field in ("bytes_done", "bytes_total", "error"):
+                if field in task:
+                    entry[field] = task[field]
+            break
+    for entry in resources.values():
+        entry.setdefault("bundled_version", None)
+    entries = list(resources.values())
+    _populate_resource_listing(entries, local_only=True, preserve_install_state=True)
+    return {"status": "success", "data": {"release": (catalog or {}).get("release"),
+            "catalog_available": error is None, "resources": entries}}, 200
 
 
 def list_all_tsfm(request):
@@ -814,6 +869,13 @@ def list_all_tsfm(request):
             release=release,
             ip=request.remote_addr,
         )
+
+        if "catalog" in request.args:
+            if request.args.get("catalog") != "bundled":
+                return {"status": "error", "message": "catalog must be bundled"}, 400
+            if "release" in request.args or "resource_base_url" in request.args:
+                return {"status": "error", "message": "catalog=bundled cannot be combined with release or resource_base_url"}, 400
+            return _bundled_resource_listing(min(exec_timeout, 20))
 
         # Construct taosanodectl command
         try:
@@ -1112,7 +1174,7 @@ def _reuse_download_response(active_op, model_name):
     }, 200
 
 
-def _reuse_resumed_download(active_op, model_name):
+def _reuse_resumed_download(active_op, model_name, *, pinned=None):
     """Reuse an in-flight download's task, re-arming it if its retry was lost.
 
     "In flight" also covers a queued download nobody is running any more: its
@@ -1125,6 +1187,9 @@ def _reuse_resumed_download(active_op, model_name):
     The resume is aimed at this task: the global sweep claims the earliest due
     download, which need not be the one being reused.
     """
+    if pinned and (not isinstance(active_op.data, dict)
+                   or any(active_op.data.get(key) != value for key, value in pinned.items())):
+        return {"status": "error", "message": "Another download is in flight for this model"}, 409
     try:
         resume_due_downloads(task_id=active_op.task_id)
     except Exception as exc:
@@ -1163,7 +1228,10 @@ def _claim_download_operation(dao, operation, model_name):
         # The task is still in flight, but "in flight" also covers a queued
         # download nobody is running any more: the helper re-arms exactly this
         # task before handing it back as in progress.
-        return _reuse_resumed_download(active_op, model_name)
+        data = operation.data or {}
+        pinned = ({key: data.get(key) for key in ("release", "resource_base_url", "expected_sha256")}
+                  if data.get("expected_sha256") else None)
+        return _reuse_resumed_download(active_op, model_name, **({"pinned": pinned} if pinned else {}))
 
     return {
         "status": "error",
@@ -1299,12 +1367,14 @@ def _runtime_upgrade_cli(action, target=None, options=None):
         if config_path and Path(config_path).is_file():
             command.extend(["--config", str(config_path)])
         _, timeout = foundation_util.resolve_resource_settings()
+        if action == "updates":
+            timeout = min(timeout, 50)
         result = subprocess.run(command, capture_output=True, text=True, timeout=timeout)
         if result.returncode:
             message = (result.stderr.strip() or result.stdout.strip() or
                        f"Runtime operation failed (exit {result.returncode})")
             return {"status": "error", "message": message}, (
-                409 if result.returncode in {3, 75} else 500
+                502 if action == "updates" else (409 if result.returncode in {3, 75} else 500)
             )
         try:
             data = json.loads(result.stdout)
@@ -1314,9 +1384,19 @@ def _runtime_upgrade_cli(action, target=None, options=None):
             return {"status": "error", "message": "Invalid runtime control response schema"}, 502
         return {"status": "success", "data": data}, 200
     except subprocess.TimeoutExpired:
-        return {"status": "error", "message": "Runtime control command timed out; query runtime status before retrying"}, 504
+        message = ("Update check timed out" if action == "updates"
+                   else "Runtime control command timed out; query runtime status before retrying")
+        return {"status": "error", "message": message}, 504
     except (OSError, ValueError) as exc:
         return {"status": "error", "message": str(exc)}, 500
+
+
+def get_foundation_updates(request):
+    release = request.args.get("release") or ""
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", release):
+        return {"status": "error", "message": "A concrete release or latest is required"}, 400
+    base_url, _ = foundation_util.resolve_resource_settings(request=request)
+    return _runtime_upgrade_cli("updates", options=["--release", release, "--resource-base-url", base_url, "--format", "json"])
 
 
 def get_foundation_runtime(request):
@@ -1441,6 +1521,16 @@ def download_foundation_model(request):
     release = payload.get("release", DEFAULT_RESOURCE_RELEASE)
     replace = payload.get("replace", False)
 
+    expected = payload.get("expected_sha256")
+    pinned = None
+    if "expected_sha256" in payload and (
+        not isinstance(expected, str) or not re.fullmatch(r"[0-9a-f]{64}", expected)
+        or replace is not True or not isinstance(payload.get("release"), str) or release == "latest"
+        or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", release)
+        or model_name in ("all", RUNTIME_RESOURCE_NAME)
+    ):
+        return {"status": "error", "message": "A SHA-256, concrete release and single model replacement are required"}, 400
+
     # Use provided resource_base_url or fall back to configured default
     resource_base_url, _ = foundation_util.resolve_resource_settings(payload=payload)
 
@@ -1479,6 +1569,11 @@ def download_foundation_model(request):
         )
         return { "status": "error", "message": error_msg, }, 404
 
+    if expected:
+        if (model_info.get("digest") or "").lower() != f"sha256:{expected}":
+            return {"status": "error", "message": "Target package changed; check updates again"}, 409
+        pinned = {"release": release, "resource_base_url": resource_base_url, "expected_sha256": expected}
+
     # Check if already downloaded
     dao = get_dao()
     model = dao.get_model(model_name)
@@ -1502,7 +1597,7 @@ def download_foundation_model(request):
     # system-wide anyway). The helper re-arms that task's retry if it was lost.
     active_op = foundation_util.get_active_download_op(model_name)
     if active_op:
-        return _reuse_resumed_download(active_op, model_name)
+        return _reuse_resumed_download(active_op, model_name, **({"pinned": pinned} if pinned else {}))
 
     # The flags below are also only written when an operation completes, so a
     # crashed worker leaves them describing a lifecycle that is over. Correct
@@ -1570,6 +1665,7 @@ def download_foundation_model(request):
             "release": release,
             "resource_base_url": resource_base_url,
             "replace": replace,
+            **(pinned or {}),
         }
     )
     rejection = _claim_download_operation(dao, operation, model_name)
@@ -3135,6 +3231,8 @@ def download_and_start_foundation_model(request):
     AppLogger.debug("Received foundation model download-and-start request, ip:%s", request.remote_addr)
 
     payload = request.get_json(silent=True) or {}
+    if "expected_sha256" in payload:
+        return {"status": "error", "message": "Use /foundation-models/download for replacements with expected_sha256"}, 400
     model_name = payload.get("model_name")
     release = payload.get("release", DEFAULT_RESOURCE_RELEASE)
 

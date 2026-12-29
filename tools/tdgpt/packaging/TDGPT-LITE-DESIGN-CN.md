@@ -402,60 +402,11 @@ TSDB 仓库负责构建制品、资源协议、下载与安装；正式发布的
 
 共享模型文件名是不可变的制品标识：同名文件不得替换成不同 SHA-256 的内容，权重变化必须使用新文件名并更新新清单。发布端应校验已有与新上传对象的真实大小和 SHA-256，并串行发布共享模型，避免并发覆盖。runtime 版本变化、权重不变时继续复用同一个模型文件，不重新打模型 ZIP，也不将模型版本改成 runtime 版本。具体发布命令、重试和门禁配置由 platform-group 发布文档维护。
 
-#### 7.2.1 在线与离线发布清单发现（规划）
+#### 7.2.1 在线与离线发布清单发现
 
-默认 `resource check` 从随包 `share/tsfm/tsfm-release.json` 读取发布清单，与本地安装状态比较，不联网；显式指定远端版本或 URL 时才请求远端清单。页面打开先显示本地信息，检查更新使用显式 `release=latest`。
+默认 `resource check` 读取随包清单。IDMP 使用 `GET /api/v1/foundation-models?catalog=bundled` 读取本机状态与随包候选，点击检查时使用 `GET /api/v1/foundation-models/updates?release=latest`。TDgpt 解析 `latest` 后一次读取固定版清单，对照 runtime 和模型权重。联调步骤和返回字段见[升级手册](TDGPT-TSFM-UPGRADE-CN.md#6-idmp-更新接口)。
 
-新增统一配置 `resource_release`，允许发布通道或固定版本：
-
-```python
-# taosanode.config.py
-resource_release = "stable"
-```
-
-```yaml
-environment:
-  TDGPT_RESOURCE_RELEASE: "${TDGPT_RESOURCE_RELEASE:-stable}"
-```
-
-在需要选择远端通道或固定版本的显式查询中，读取优先级为：API 显式 `release`、`TDGPT_RESOURCE_RELEASE`、`taosanode.config.py` 的 `resource_release`、默认 `stable`。固定为 `1.0.0` 时不得自动切换到新版本，便于验收和回滚；普通 `resource check` 不传版本时仍以随包清单为准，不读取该远端通道。
-
-发布站点使用不可变版本清单和一个稳定通道指针：
-
-```text
-tsfm/stable.json
-tsfm/1.0.0/tdengine-tdgpt-tsfm-release-1.0.0.json
-tsfm/1.0.1/tdengine-tdgpt-tsfm-release-1.0.1.json
-```
-
-`stable.json` 只记录当前稳定版本。发布时先上传全部资源包，再上传并验证不可变的版本清单，最后原子更新 `stable.json`。正式发布后不得覆盖同版本清单；资源内容或 SHA-256 变化必须发布新版本。
-
-在线 `check` 按以下顺序处理：
-
-1. 解析配置的通道或固定版本；
-2. 依次尝试配置的主地址和公共备用地址；
-3. 校验成功后，将通道指针和版本清单原子保存到 `resource/releases/<version>/`；
-4. 两个远端地址均失败时，读取同版本的本地缓存；
-5. 将清单与本地目录、状态文件和必要文件校验结果比较后返回，不自动下载或升级。
-
-首次离线部署必须携带版本清单、当前平台 runtime 和所需模型包。导入命令应支持显式 `--release-manifest`，校验并保存清单后再导入多个包。以后离线升级只需携带新版本清单和发生变化的资源包。既无网络又无本地清单时，`check` 明确失败；仅凭已解压目录无法得知完整的可部署模型目录。
-
-`check` 成功响应应包含 `configured_release`、`resolved_release`、 `manifest_source`（`remote` 或 `local_cache`）和 `repository_available`。页面始终正常展示资源目录；`repository_available=false` 时禁用在线下载，但已安装模型仍可启动、停止和删除。
-
-资源状态与服务状态必须分开。资源状态规划如下：
-
-| 状态 | 定义 | 页面含义 |
-| --- | --- | --- |
-| `installed` | 目录完整，状态文件 digest 与清单一致 | 已安装 |
-| `missing` | 清单中存在，本机目录不存在 | 未安装 |
-| `outdated` | 目录完整且已纳管，但状态文件版本或 digest 与清单不同 | 有更新，旧版本仍可运行 |
-| `unmanaged` | 目录存在，但没有有效安装状态，来源无法确认 | 未纳管，需明确替换导入 |
-| `invalid` | 已纳管资源缺少必要文件或完整性校验失败 | 资源损坏，禁止启动 |
-| `unavailable` | 清单中存在，但没有当前平台匹配的资源 | 当前平台不可用 |
-
-`downloading`、`verifying`、`importing` 和 `failed` 属于任务状态，不应覆盖资源状态；`running` 和 `stopped` 属于服务状态。`outdated` 是正常业务结果，不返回 HTTP 错误，也不触发自动升级。手工保留目录但缺少状态文件应显示 `unmanaged`，手工删除已纳管目录中的必要文件应显示 `invalid`，两者都不能误报为 `outdated`。
-
-以上通道指针、清单缓存、`--release-manifest` 和细分状态为后续实现范围；当前版本仍支持通过 `--release <本地-json路径>` 手工执行离线 `check`。
+通道配置、持久化清单缓存和离线导入时的 --release-manifest 参数仍属后续规划。当前可通过 --release 指定本地 JSON 执行离线比较。
 
 ### 7.2.2 当前可执行的升级操作
 
@@ -506,7 +457,7 @@ sudo /usr/bin/taosanodectl resource verify all
 
 Windows 使用 `taosanodectl.bat`，参数相同；Docker 在新容器内执行同一入口。离线升级按第 7.2.2 节导入带正确 SHA-256 的新 runtime 包；权重未变时不需再导入模型 ZIP。若清单对模型的运行时要求发生变化，在线需刷新模型发布元数据，离线需随介质提供相同清单并以本地清单执行模型 `apply`，复用已安装的相同 digest。
 
-现有 `resource_manager.py` 的单模型 `apply` 只选择该模型，不隐式更新 runtime； `runtime_readiness` 检查 runtime 的完整性，但当前没有强制校验清单中的 `required_runtime`。新发布不能只把该字段改成新版本便宣称已完成兼容保护：实施时须补充运行时版本要求的校验、已有模型状态更新和对应回归。共享 runtime 升级必须验证全部已安装官方模型；同一目标目录只有一个激活 runtime，无法让部分模型继续使用旧共享环境。版本要求采用明确的兼容规则，避免新 runtime 错误拒绝经验证兼容的旧模型权重。
+单模型 `apply` 只选择该模型。带 `expected_sha256` 的替换在下载前检查 runtime 完整性及目标模型的 `required_runtime`。版本相等时通过。两个版本都是三段数字时，允许已装版本大于等于要求。普通下载和离线导入沿用已有的完整性校验。共享 runtime 升级仍需验收全部已安装模型。
 
 任何模型验证失败时停止受影响 worker，以旧清单/归档显式替换旧 TSFM runtime，必要时同时还原程序、主 venv、配置和资源状态，再恢复原运行集合。当前不能依赖整组自动回滚；回滚旧 runtime 也意味着回到旧依赖，须记录修复尚未完成。
 
@@ -777,14 +728,14 @@ taosanodectl resource check --format json
 
 正式发布统一由 platform-group !526 编排，客户端不维护上传实现。发布端应在制品验收完成且所有制品与固定版本清单上传成功后，才显式更新 latest 并刷新对应 CDN；latest 发布能力仍须在 platform-group 接入并验收，不能把 schema 2 资源上传完成等同于 latest 已可用。发布时不得把旧版本重新提升为 latest，也不能将尚未完成平台验收的制品加入该入口。普通重传旧包不更新 latest；程序安装和升级不会发布资源或修改远端 latest。
 
-查询失败、latest 尚未发布或没有当前平台的制品时，保留 `data.installed` 和 `data.task`，同时返回 `data.target=null` 和 `data.target_error`；页面显示“最新版本查询失败”及原因，不得将其显示为“已是最新”。`upgrade_available` 表示当前有效环境与查询目标的归档摘要不同；显式查询旧版本时也可能为 true，因此不能仅据此宣称目标一定比当前更新。页面展示 latest 返回的实际版本，用户确认后提交这一个具体 release 和摘要；升级请求不接受浮动的 `latest`，避免查询后发布渠道变化导致安装目标漂移。查询不下载制品，也不停止模型。
+单独查询 `/foundation-models/runtime` 时，如果 latest 尚未发布、查询失败或没有当前平台的制品，保留 `data.installed` 和 `data.task`，同时返回 `data.target=null` 和 `data.target_error`；页面显示“最新版本查询失败”及原因，不得将其显示为“已是最新”。`upgrade_available` 表示当前有效环境与查询目标的归档摘要不同；显式查询旧版本时也可能为 true，因此不能仅据此宣称目标一定比当前更新。页面展示 latest 返回的实际版本，用户确认后提交这一个具体 release 和摘要；升级请求不接受浮动的 `latest`，避免查询后发布渠道变化导致安装目标漂移。查询不下载制品，也不停止模型。
 
 #### 10.4.2 页面调用和升级编排
 
 | 步骤 | 接口 | 页面处理 |
 | --- | --- | --- |
 | 查询当前状态与随包推荐版本 | `GET /api/v1/foundation-models/runtime` | 本地读取；显示 `data.installed`、`data.target`、`data.target_error` 和 `data.task` |
-| 检查更新 | `GET /api/v1/foundation-models/runtime?release=latest` | 访问远端；保存目标的具体 `release`、`sha256`，网络失败不改变本地安装状态 |
+| 检查更新 | `GET /api/v1/foundation-models/updates?release=latest` | 同时比较 runtime 和模型，保存 `data.release` 及所选资源的 `target.sha256` |
 | 查询指定版本（可选） | `GET /api/v1/foundation-models/runtime?release=<release>` | 展示明确指定的发布版本；普通页面不需要使用此入口 |
 | 发起升级 | `POST /api/v1/foundation-models/runtime/upgrade` | 请求体为 `{"release":"1.0.1","expected_sha256":"<目标 sha256>"}`；HTTP 202 仅表示已受理，保存返回的 `task_id`；重复请求已完成的相同 digest 可返回 HTTP 200，复用原任务和回滚快照 |
 | 查询进度 | `GET /api/v1/foundation-models/runtime/upgrades/<task_id>` | 轮询 `data.status`、`data.phase`、`data.progress`、`data.error` 和 `data.rollback_error` |

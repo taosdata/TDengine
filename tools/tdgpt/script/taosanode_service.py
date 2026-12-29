@@ -2383,7 +2383,7 @@ Examples:
     parser.add_argument(
         "command",
         choices=["start", "stop", "status", "model-start", "model-stop", "model-status", "wait-ready",
-                 "resource-import", "resource-check", "resource-apply",
+                 "resource-import", "resource-check", "resource-updates", "resource-apply",
                  "resource-list", "resource-verify", "resource-delete", "install-service",
                  "uninstall-service", "start-service", "stop-service", "runtime-status",
                  "runtime-upgrade", "runtime-upgrade-status", "runtime-upgrade-recover", "runtime-upgrade-run",
@@ -2618,6 +2618,17 @@ def execute_command(args, config):
         else:
             print_resource_table(result)
 
+    elif args.command == "resource-updates":
+        result = DynamicResourceManager(config).check_updates(args.release, args.resource_base_url or config.resource_base_url)
+        if args.format == "json":
+            print(json.dumps(result, indent=2))
+        else:
+            print(f"Release: {result['release']}")
+            print("RESOURCE  LOCAL_STATE  LOCAL_VERSION  TARGET_VERSION  COMPARISON")
+            for item in result["resources"]:
+                local, target = item["installed"], item["target"] or {}
+                print(item["name"], local["state"], local["version"] or "-", target.get("version") or "-", item["comparison"], sep="  ")
+
     elif args.command == "resource-check":
         try:
             result = DynamicResourceManager(config).check_release(
@@ -2641,13 +2652,14 @@ def execute_command(args, config):
             if args.replace:
                 running = {item["model"] for item in models.status() if item["running"]}
                 base_url = args.resource_base_url or config.resource_base_url
-                runtime_replace = manager.requires_runtime_replacement(release, base_url, target)
+                runtime_replace = not args.expected_sha256 and manager.requires_runtime_replacement(release, base_url, target)
                 blocked = running if runtime_replace or target == "all" else running.intersection({target})
                 if blocked:
                     scope = "all" if runtime_replace or target == "all" else ", ".join(sorted(blocked))
                     raise ResourceImportError(f"resource replacement requires stopped model workers: {scope}")
-            result = DynamicResourceManager(config).apply_release(
-                release, args.resource_base_url or config.resource_base_url, target, args.replace
+            result = manager.apply_release(
+                release, args.resource_base_url or config.resource_base_url, target, args.replace,
+                **({"expected_sha256": args.expected_sha256} if args.expected_sha256 else {}),
             )
             print(json.dumps(result, indent=2))
         except ResourceImportError as exc:

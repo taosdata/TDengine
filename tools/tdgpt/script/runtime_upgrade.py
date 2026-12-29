@@ -115,15 +115,9 @@ class RuntimeUpgrade:
         target_error = None
         if release is not None:
             try:
-                if release == "latest":
-                    channel = self.manager.load_release("latest", base_url)
-                    release = channel.get("release")
-                    if not isinstance(release, str) or release == "latest" or not re.fullmatch(
-                        r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", release
-                    ):
-                        raise ResourceImportError("latest manifest must identify a concrete release")
-                manifest = self.manager.load_release(release, base_url)
-                if (release and manifest.get("release") != release and not Path(release).is_file()
+                manifest = (self.manager.load_update_release(release, base_url)
+                            if release == "latest" else self.manager.load_release(release, base_url))
+                if (release and release != "latest" and manifest.get("release") != release and not Path(release).is_file()
                         and not release.startswith(("http://", "https://"))):
                     raise ResourceImportError("release manifest does not match the requested version")
                 items = self.manager._select_resources(manifest, SHARED_RUNTIME_NAME)

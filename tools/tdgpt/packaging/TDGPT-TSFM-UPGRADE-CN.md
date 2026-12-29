@@ -126,6 +126,16 @@ curl -sS -i "$API"
 | `install_status=invalid`、`runtime import is incomplete` 或依赖摘要失败 | 分别核查模型必需文件、完成标记和 lock 文件。用已验证归档修复对应资源后再启服务 |
 | 已安装但启动受阻 | 核对在途操作、`GET .../runtime` 的 `task`、worker PID 和端口。维护期间相关写操作可返回 409，进程状态无法确认时可返回 503 |
 
+### 如何读 `resource check` 的 JSON 和日志
+
+`resource check --release 1.0.1` 的 `resources[].version` 和 `digest` 来自目标清单。本机目录存在时，目标摘要不匹配或本机校验失败都可能返回 `outdated`。先用 `resource runtime-status tsfm_runtime` 看 `installed` 和 `installed_error`，再用 `resource verify tsfm_runtime` 单独核对本机校验结果。若本机是可用的 1.0.0，目标是 1.0.1，诊断查询返回 `outdated` 符合预期。包含 !4706 的默认 HTTP 列表在本机校验通过、目标比较为 `outdated` 时会返回 `state=installed` 和本机版本。
+
+`--format json` 将结果写到 stdout，诊断日志写到 stderr。用 `--log-level debug` 时，匹配目标摘要的 `state/tasks/*.json` 不存在会记录 `ENOENT`，表示该目标暂无任务记录。排查时可以分开保存两路输出。
+
+```sh
+taosanodectl --log-level debug resource check --release 1.0.1 --format json > resource-check.json 2> resource-check.log
+```
+
 ### 在验收环境验证启停与预测
 
 以下以已停止的 Moirai 为例。已有运行中的服务先执行预测，用独立验收实例验证重启。记录初始状态，验收完成后恢复。
@@ -214,3 +224,77 @@ python -m pytest -q -rs tests/foundation_model_test.py tests/foundation_model_ru
 - CLI 参数、清单加载、版本校验和升级状态见 [taosanodectl.py](../script/taosanodectl.py)、[resource_manager.py](../script/resource_manager.py)、[resource_manifest.py](../script/resource_manifest.py)、[runtime_upgrade.py](../script/runtime_upgrade.py)。
 - 打包选版见 [Linux](../script/release.sh)、[Windows](win_release.py)。模型服务与推理见 [taosanode_service.py](../script/taosanode_service.py) 和 [TSFM 预测调用](../lib/taosanalytics/algo/tsfm.py)。
 - 相关操作参见 [HTTP 接口](../doc/api.md)、[离线导入与模型验收](TDGPT-LITE-VALIDATION-CN.md)。
+
+## 6. IDMP 更新接口
+
+本节记录 TDgpt 提供的接口。IDMP 页面接入和发布站 latest 上线需要分别验收。
+
+表中的路径以 `/foundation-models` 开头。直连 TDgpt 时加 `/api/v1`，经 IDMP 代理时使用 `/tdgpt/api/v1/foundation-models`。
+
+| 操作 | 接口 | 返回与兼容性 |
+| --- | --- | --- |
+| 打开页面 | `GET /foundation-models?catalog=bundled` | 在现有列表结构上提供显式离线查询，读取随包清单和本机状态，保留未安装候选。旧客户端不传 `catalog` 时沿用现行行为。`catalog=bundled` 与 `release` 或 `resource_base_url` 同时出现返回 400 |
+| 检查更新 | `GET /foundation-models/updates?release=latest` | 新增只读接口。一次解析 `latest`，用同一份固定清单比较 runtime 和模型。也接受具体 `release` 以核对指定目标 |
+| 更新 runtime | `POST /foundation-models/runtime/upgrade` | 复用现有接口，传 `release` 和 `expected_sha256`，轮询 `GET /foundation-models/runtime/upgrades/{task_id}` |
+| 替换模型 | `POST /foundation-models/download` | 复用现有入口，传 `model_name`、具体 `release` 和 `replace=true`。支持 `expected_sha256`，新页面提交时携带，旧调用可省略。轮询 `GET /foundation-models/{task_id}/status` |
+
+### CLI 与 HTTP 对照
+
+| 操作 | TDgpt 命令 | IDMP 调用 |
+| --- | --- | --- |
+| 核对本机和随包候选 | `taosanodectl resource list --format json` 查看本机，`taosanodectl resource check --format json` 用随包清单比较 | `GET /tdgpt/api/v1/foundation-models?catalog=bundled` 一次读取离线列表 |
+| 检查新版本 | `taosanodectl resource updates --release latest --format json` | `GET /tdgpt/api/v1/foundation-models/updates?release=latest` |
+| 核对固定发布版 | `taosanodectl resource updates --release 1.0.1 --format json` | `GET /tdgpt/api/v1/foundation-models/updates?release=1.0.1` |
+| 单独排查 runtime | `taosanodectl resource runtime-status tsfm_runtime` | `GET /tdgpt/api/v1/foundation-models/runtime` |
+
+`resource updates` 要求显式传 `--release`，与 HTTP 更新查询共用比较逻辑。TDgpt 服务所在机器执行联网查询，目标站可为内网镜像。CLI 查到包差异仍以 0 退出，查询失败以非零退出。JSON 写到 stdout，诊断写到 stderr。
+
+### IDMP 读取哪些字段
+
+IDMP 用离线列表的 `resources[].state` 和 `service_status` 展示本机安装和运行状态。用户点击检查后，按 `kind` 和 `name` 将更新结果关联到页面条目，读取 `installed.version`、`target.version` 和 `comparison` 展示版本与差异。TDgpt 负责读取清单、校验本机资源和比较摘要。用户确认后，IDMP 提交同次查询的 `data.release` 及所选条目的 `target.sha256`，按对应任务接口更新进度。
+
+离线列表中的 `resources[].state` 表示本机状态，取 `installed`、`missing`、`invalid`。已安装条目的 `version` 来自本机，随包候选的版本另见 `bundled_version`。模型运行状态沿用 `service_status`，任务阶段通过 `operation_status` 和进度字段展示。本机状态读取失败时返回查询错误，避免将未知状态显示成未安装。随包清单不可读但本机可读时返回已知本机条目，并通过 `catalog_available=false` 标记候选列表不可用。
+
+TDgpt 每次查询只读取一份本机资源清单和一份目标发布清单。复用 `resource list` 的本机校验逻辑以及 `resource check` 的清单解析和平台筛选逻辑，按 `kind` 和 `name` 汇总 runtime 与模型。点击检查时先解析 `latest` 指针，再读取一次固定版清单。比较时保留各自的本机校验结果、版本和摘要。现有 `resource check` 已将多个原因归入 `outdated`，统一更新查询直接返回目标条目和本机校验结果。
+
+更新查询成功时返回 HTTP 200。下面仅列出运行环境和 Chronos 两项。离线列表、更新检查和超时的 JSON 示例见 [REST API 文档](../doc/api.md#idmp-update-query-responses)。
+
+```json
+{
+  "status": "success",
+  "data": {
+    "release": "1.0.1",
+    "resources": [
+      {
+        "kind": "runtime",
+        "name": "tsfm_runtime",
+        "installed": {"state": "installed", "version": "1.0.0"},
+        "target": {"version": "1.0.1", "sha256": "556f49759847b5f80ef7381ec269be79b29269638c92250a5c33f70878765609"},
+        "comparison": "different"
+      },
+      {
+        "kind": "model",
+        "name": "chronos",
+        "installed": {"state": "installed", "version": "1.0.0"},
+        "target": {"version": "1.0.0", "sha256": "1e831352cb335315bfb61d72b3c79bd9d0034b8799bc221370683f7726ace028", "required_runtime": "1.0.0"},
+        "comparison": "same"
+      }
+    ]
+  }
+}
+```
+
+`comparison` 取 `same`、`different` 或 `unknown`。只有本机校验通过且两边摘要可比较时才返回 `same` 或 `different`。本机缺失、校验失败、摘要未知或目标缺失时返回 `unknown`。目标清单没有该资源时 `target=null`。页面结合本机状态判断是否可安装，结合摘要判断内容是否变化，结合可比较的包版本区分升级与回退。一次检查提供整份发布清单的对照，用户可以分别更新 runtime 或某个模型。带摘要的模型替换会校验本机共享 runtime，并根据目标的 `required_runtime` 检查包版本。三段数字版本按最低版本比较，其他格式要求完全相等。版本不足时，任务会提示所需和当前版本。版本相同但摘要不同可显示「包已变化」。
+
+`latest` 或固定清单不可读时，更新查询返回 502，超时返回 504，错误正文包含可展示的原因。页面保留上一次成功读取的本机状态，清除本次更新结果并提示「暂时无法检查更新」。已有 `GET /foundation-models/runtime` 和 `resource check` 继续用于单项诊断。
+
+更新请求提交查询返回的具体 `data.release` 和该条目的 `target.sha256`，由后端在下载和替换前核对。提交时发现模型摘要变化，返回 409 并要求重新检查。任务开始时再次核对摘要，若目标已变则任务失败，保留本机权重。运行中的模型须先停止并等待任务完成。下载或替换失败时保留旧权重并报告错误，恢复旧模型的启停和预测需作为验收项。
+
+发布端确认固定发布版清单及其引用的包均可下载、摘要一致后，再更新下载站的 `latest` 指针。验收时从下载站回读指针和固定清单。若需回退推荐版本，将指针指回仍可用的固定版。已装资源由用户显式发起更新或回退。
+
+按以下场景联调。
+
+- 禁网打开页面，验证已装资源和随包候选可见，记录页面请求是否触发远端访问。
+- 分别模拟目标包相同、本机可用但目标摘要不同、本机校验失败、目标清单超时或 404，核对页面提示和允许的操作。
+- 模拟模型权重更新成功和替换失败，验证模型启停、真实预测及旧权重恢复。保留旧清单引用的权重包，便于验证回退。
+- 用现有 CLI 和 HTTP 调用方做兼容性检查，确认 JSON 字段、任务状态和诊断查询的原有含义。
