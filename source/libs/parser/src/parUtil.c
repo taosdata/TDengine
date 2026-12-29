@@ -1598,12 +1598,25 @@ static int32_t reserveTableReqInCacheImpl(const char* pTbFName, int32_t len, SHa
 static int32_t reserveTableReqInCache(int32_t acctId, const char* pDb, const char* pTable, SHashObj** pTables) {
   char    fullName[TSDB_TABLE_FNAME_LEN];
   int32_t len = snprintf(fullName, sizeof(fullName), "%d.%s.%s", acctId, pDb, pTable);
+  if (len < 0 || len >= (int32_t)sizeof(fullName)) {
+    // The key holds both names; report the database when its part alone overflows
+    // so an overlong database name is not reported as an overlong table name.
+    char    dbFName[TSDB_DB_FNAME_LEN];
+    int32_t dbLen = snprintf(dbFName, sizeof(dbFName), "%d.%s", acctId, pDb);
+    if (dbLen < 0 || dbLen >= (int32_t)sizeof(dbFName)) {
+      return TSDB_CODE_TSC_INVALID_DB_LENGTH;
+    }
+    return TSDB_CODE_TSC_INVALID_TABLE_ID_LENGTH;
+  }
   return reserveTableReqInCacheImpl(fullName, len, pTables);
 }
 
 static int32_t reserveTableReqInDbCacheImpl(int32_t acctId, const char* pDb, const char* pTable, SHashObj* pDbs) {
   SParseTablesMetaReq req = {0};
   int32_t             len = snprintf(req.dbFName, sizeof(req.dbFName), "%d.%s", acctId, pDb);
+  if (len < 0 || len >= (int32_t)sizeof(req.dbFName)) {
+    return TSDB_CODE_TSC_INVALID_DB_LENGTH;
+  }
   int32_t             code = reserveTableReqInCache(acctId, pDb, pTable, &req.pTables);
   if (TSDB_CODE_SUCCESS == code) {
     code = taosHashPut(pDbs, req.dbFName, len, &req, sizeof(SParseTablesMetaReq));
@@ -1620,6 +1633,9 @@ static int32_t reserveTableReqInDbCache(int32_t acctId, const char* pDb, const c
   }
   char                 fullName[TSDB_DB_FNAME_LEN];
   int32_t              len = snprintf(fullName, sizeof(fullName), "%d.%s", acctId, pDb);
+  if (len < 0 || len >= (int32_t)sizeof(fullName)) {
+    return TSDB_CODE_TSC_INVALID_DB_LENGTH;
+  }
   SParseTablesMetaReq* pReq = taosHashGet(*pDbs, fullName, len);
   if (NULL == pReq) {
     return reserveTableReqInDbCacheImpl(acctId, pDb, pTable, *pDbs);
@@ -1819,8 +1835,11 @@ static int32_t reserveDbReqInCache(int32_t acctId, const char* pDb, SHashObj** p
       return terrno;
     }
   }
-  char    fullName[TSDB_TABLE_FNAME_LEN];
+  char    fullName[TSDB_DB_FNAME_LEN];
   int32_t len = snprintf(fullName, sizeof(fullName), "%d.%s", acctId, pDb);
+  if (len < 0 || len >= (int32_t)sizeof(fullName)) {
+    return TSDB_CODE_TSC_INVALID_DB_LENGTH;
+  }
   return taosHashPut(*pDbs, fullName, len, &nullPointer, POINTER_BYTES);
 }
 
