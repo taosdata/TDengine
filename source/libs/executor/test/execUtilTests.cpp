@@ -4040,6 +4040,9 @@ extern "C" int32_t   extWinTestGetBroadcastPageMeta(SOperatorInfo *pOperator, ui
                                                     SBlockID *pId, STimeWindow *pWindow, int64_t *pVersion,
                                                     int16_t *pDataLoad, uint8_t *pScanFlag);
 extern "C" int32_t   extWinTestGetBroadcastWork(SOperatorInfo *pOperator, int64_t *pCopies, const SSDataBlock **ppWork);
+extern "C" int32_t   extWinTestGetAggPostProjectionStat(SOperatorInfo *pOperator, int64_t *pCalls,
+                                                        int64_t *pColsCopied);
+extern "C" bool      extWinTestExprTreeCanBatch(SNode *pRoot);
 extern "C" int32_t   extWinTestGetBroadcastReplayObservation(SOperatorInfo *pOperator, int32_t observationIndex,
                                                              int32_t *pObservationCount, int32_t *pPageIndex,
                                                              SBlockID *pId, STimeWindow *pWindow, int64_t *pVersion,
@@ -14742,6 +14745,455 @@ _error:
   return code;
 }
 
+// Aggregation result slot + 1, mirroring the planner's agg + fill projection
+// (e.g. sum(v)_col_ref + 1).
+int32_t appendExternalWindowAggAddOneProjection(SExternalWindowPhysiNode *pNode, int32_t inputSlot,
+                                                int32_t outputSlot) {
+  SColumnNode   *pColumn = nullptr;
+  SOperatorNode *pOp = nullptr;
+  STargetNode   *pTarget = nullptr;
+  SNode         *pOne = nullptr;
+  int32_t        code = nodesMakeNode(QUERY_NODE_COLUMN, reinterpret_cast<SNode **>(&pColumn));
+  if (code != TSDB_CODE_SUCCESS) {
+    goto _error;
+  }
+  pColumn->node.resType.type = TSDB_DATA_TYPE_BIGINT;
+  pColumn->node.resType.bytes = sizeof(int64_t);
+  pColumn->dataBlockId = kExtWinFactoryOutputBlockId;
+  pColumn->slotId = inputSlot;
+  pColumn->colId = inputSlot + 1;
+  pColumn->colType = COLUMN_TYPE_COLUMN;
+
+  code = nodesMakeNode(QUERY_NODE_OPERATOR, reinterpret_cast<SNode **>(&pOp));
+  if (code != TSDB_CODE_SUCCESS) {
+    goto _error;
+  }
+  pOp->node.resType.type = TSDB_DATA_TYPE_BIGINT;
+  pOp->node.resType.bytes = sizeof(int64_t);
+  pOp->opType = OP_TYPE_ADD;
+  pOp->pLeft = reinterpret_cast<SNode *>(pColumn);
+  pColumn = nullptr;
+  pOne = makeIntValue(1);
+  if (pOne == nullptr) {
+    code = TSDB_CODE_OUT_OF_MEMORY;
+    goto _error;
+  }
+  pOp->pRight = pOne;
+  pOne = nullptr;
+
+  code = nodesMakeNode(QUERY_NODE_TARGET, reinterpret_cast<SNode **>(&pTarget));
+  if (code != TSDB_CODE_SUCCESS) {
+    goto _error;
+  }
+  pTarget->dataBlockId = kExtWinFactoryOutputBlockId;
+  pTarget->slotId = outputSlot;
+  pTarget->pExpr = reinterpret_cast<SNode *>(pOp);
+  pOp = nullptr;
+  code = nodesListMakeStrictAppend(&pNode->window.pProjs, reinterpret_cast<SNode *>(pTarget));
+  pTarget = nullptr;
+
+_error:
+  nodesDestroyNode(reinterpret_cast<SNode *>(pTarget));
+  nodesDestroyNode(reinterpret_cast<SNode *>(pOp));
+  nodesDestroyNode(reinterpret_cast<SNode *>(pColumn));
+  nodesDestroyNode(pOne);
+  return code;
+}
+
+// Fill value for one output slot, as built by the planner into extFill.pFillExprs /
+// extFill.pFillValues.
+int32_t setExternalWindowValueFill(SExternalWindowPhysiNode *pNode, int32_t slotId, int64_t value) {
+  SColumnNode           *pColumn = nullptr;
+  SNodeListNode         *pValueList = nullptr;
+  SValueNode            *pValue = nullptr;
+  int32_t                code = nodesMakeNode(QUERY_NODE_COLUMN, reinterpret_cast<SNode **>(&pColumn));
+  if (code != TSDB_CODE_SUCCESS) {
+    goto _error;
+  }
+  pColumn->node.resType.type = TSDB_DATA_TYPE_BIGINT;
+  pColumn->node.resType.bytes = sizeof(int64_t);
+  pColumn->dataBlockId = kExtWinFactoryOutputBlockId;
+  pColumn->slotId = slotId;
+  pColumn->colId = slotId + 1;
+  pColumn->colType = COLUMN_TYPE_COLUMN;
+  code = nodesListMakeStrictAppend(&pNode->extFill.pFillExprs, reinterpret_cast<SNode *>(pColumn));
+  pColumn = nullptr;
+  if (code != TSDB_CODE_SUCCESS) {
+    goto _error;
+  }
+
+  code = nodesMakeNode(QUERY_NODE_NODE_LIST, reinterpret_cast<SNode **>(&pValueList));
+  if (code != TSDB_CODE_SUCCESS) {
+    goto _error;
+  }
+  code = nodesMakeNode(QUERY_NODE_VALUE, reinterpret_cast<SNode **>(&pValue));
+  if (code != TSDB_CODE_SUCCESS) {
+    goto _error;
+  }
+  pValue->node.resType.type = TSDB_DATA_TYPE_BIGINT;
+  pValue->node.resType.bytes = sizeof(int64_t);
+  code = nodesSetValueNodeValue(pValue, &value);
+  if (code != TSDB_CODE_SUCCESS) {
+    goto _error;
+  }
+  pValue->translate = true;
+  code = nodesListMakeStrictAppend(&pValueList->pNodeList, reinterpret_cast<SNode *>(pValue));
+  pValue = nullptr;
+  if (code != TSDB_CODE_SUCCESS) {
+    goto _error;
+  }
+  pNode->extFill.pFillValues = reinterpret_cast<SNode *>(pValueList);
+  pValueList = nullptr;
+
+_error:
+  nodesDestroyNode(reinterpret_cast<SNode *>(pValue));
+  nodesDestroyNode(reinterpret_cast<SNode *>(pValueList));
+  nodesDestroyNode(reinterpret_cast<SNode *>(pColumn));
+  return code;
+}
+
+SValueNode *makeExternalWindowBinaryValue(const char *text) {
+  SValueNode *pValue = nullptr;
+  int32_t     code = nodesMakeNode(QUERY_NODE_VALUE, reinterpret_cast<SNode **>(&pValue));
+  if (code != TSDB_CODE_SUCCESS) {
+    return nullptr;
+  }
+  size_t len = strlen(text);
+  pValue->node.resType.type = TSDB_DATA_TYPE_BINARY;
+  pValue->node.resType.bytes = VARSTR_HEADER_SIZE + len;
+  pValue->datum.p = static_cast<char *>(taosMemoryMalloc(pValue->node.resType.bytes));
+  if (pValue->datum.p == nullptr) {
+    nodesDestroyNode(reinterpret_cast<SNode *>(pValue));
+    return nullptr;
+  }
+  varDataSetLen(pValue->datum.p, static_cast<VarDataLenT>(len));
+  memcpy(varDataVal(pValue->datum.p), text, len);
+  pValue->translate = true;
+  return pValue;
+}
+
+int32_t appendExternalWindowBinaryValueProjection(SExternalWindowPhysiNode *pNode, const char *text,
+                                                  int32_t outputSlot) {
+  SValueNode  *pValue = makeExternalWindowBinaryValue(text);
+  STargetNode *pTarget = nullptr;
+  int32_t      code = TSDB_CODE_SUCCESS;
+  if (pValue == nullptr) {
+    return terrno;
+  }
+  code = nodesMakeNode(QUERY_NODE_TARGET, reinterpret_cast<SNode **>(&pTarget));
+  if (code != TSDB_CODE_SUCCESS) {
+    nodesDestroyNode(reinterpret_cast<SNode *>(pValue));
+    return code;
+  }
+  pTarget->dataBlockId = kExtWinFactoryOutputBlockId;
+  pTarget->slotId = outputSlot;
+  pTarget->pExpr = reinterpret_cast<SNode *>(pValue);
+  // nodesListMakeStrictAppend destroys the node on failure.
+  return nodesListMakeStrictAppend(&pNode->window.pProjs, reinterpret_cast<SNode *>(pTarget));
+}
+
+int32_t setExternalWindowBinaryValueFill(SExternalWindowPhysiNode *pNode, int32_t slotId, const char *text) {
+  SColumnNode   *pColumn = nullptr;
+  SNodeListNode *pValueList = nullptr;
+  SValueNode    *pValue = nullptr;
+  int32_t        code = nodesMakeNode(QUERY_NODE_COLUMN, reinterpret_cast<SNode **>(&pColumn));
+  if (code != TSDB_CODE_SUCCESS) {
+    goto _error;
+  }
+  pColumn->node.resType.type = TSDB_DATA_TYPE_BINARY;
+  pColumn->node.resType.bytes = VARSTR_HEADER_SIZE + strlen(text);
+  pColumn->dataBlockId = kExtWinFactoryOutputBlockId;
+  pColumn->slotId = slotId;
+  pColumn->colId = slotId + 1;
+  pColumn->colType = COLUMN_TYPE_COLUMN;
+  code = nodesListMakeStrictAppend(&pNode->extFill.pFillExprs, reinterpret_cast<SNode *>(pColumn));
+  pColumn = nullptr;
+  if (code != TSDB_CODE_SUCCESS) {
+    goto _error;
+  }
+
+  code = nodesMakeNode(QUERY_NODE_NODE_LIST, reinterpret_cast<SNode **>(&pValueList));
+  if (code != TSDB_CODE_SUCCESS) {
+    goto _error;
+  }
+  pValue = makeExternalWindowBinaryValue(text);
+  if (pValue == nullptr) {
+    code = terrno;
+    goto _error;
+  }
+  code = nodesListMakeStrictAppend(&pValueList->pNodeList, reinterpret_cast<SNode *>(pValue));
+  pValue = nullptr;
+  if (code != TSDB_CODE_SUCCESS) {
+    goto _error;
+  }
+  pNode->extFill.pFillValues = reinterpret_cast<SNode *>(pValueList);
+  pValueList = nullptr;
+
+_error:
+  nodesDestroyNode(reinterpret_cast<SNode *>(pValue));
+  nodesDestroyNode(reinterpret_cast<SNode *>(pValueList));
+  nodesDestroyNode(reinterpret_cast<SNode *>(pColumn));
+  return code;
+}
+
+// Double value fill for one output slot, as built by the planner into
+// extFill.pFillExprs / extFill.pFillValues for a DOUBLE projection target.
+int32_t setExternalWindowDoubleValueFill(SExternalWindowPhysiNode *pNode, int32_t slotId, double value) {
+  SColumnNode   *pColumn = nullptr;
+  SNodeListNode *pValueList = nullptr;
+  SValueNode    *pValue = nullptr;
+  int32_t        code = nodesMakeNode(QUERY_NODE_COLUMN, reinterpret_cast<SNode **>(&pColumn));
+  if (code != TSDB_CODE_SUCCESS) {
+    goto _error;
+  }
+  pColumn->node.resType.type = TSDB_DATA_TYPE_DOUBLE;
+  pColumn->node.resType.bytes = sizeof(double);
+  pColumn->dataBlockId = kExtWinFactoryOutputBlockId;
+  pColumn->slotId = slotId;
+  pColumn->colId = slotId + 1;
+  pColumn->colType = COLUMN_TYPE_COLUMN;
+  code = nodesListMakeStrictAppend(&pNode->extFill.pFillExprs, reinterpret_cast<SNode *>(pColumn));
+  pColumn = nullptr;
+  if (code != TSDB_CODE_SUCCESS) {
+    goto _error;
+  }
+
+  code = nodesMakeNode(QUERY_NODE_NODE_LIST, reinterpret_cast<SNode **>(&pValueList));
+  if (code != TSDB_CODE_SUCCESS) {
+    goto _error;
+  }
+  code = nodesMakeNode(QUERY_NODE_VALUE, reinterpret_cast<SNode **>(&pValue));
+  if (code != TSDB_CODE_SUCCESS) {
+    goto _error;
+  }
+  pValue->node.resType.type = TSDB_DATA_TYPE_DOUBLE;
+  pValue->node.resType.bytes = sizeof(double);
+  code = nodesSetValueNodeValue(pValue, &value);
+  if (code != TSDB_CODE_SUCCESS) {
+    goto _error;
+  }
+  pValue->translate = true;
+  code = nodesListMakeStrictAppend(&pValueList->pNodeList, reinterpret_cast<SNode *>(pValue));
+  pValue = nullptr;
+  if (code != TSDB_CODE_SUCCESS) {
+    goto _error;
+  }
+  pNode->extFill.pFillValues = reinterpret_cast<SNode *>(pValueList);
+  pValueList = nullptr;
+
+_error:
+  nodesDestroyNode(reinterpret_cast<SNode *>(pValue));
+  nodesDestroyNode(reinterpret_cast<SNode *>(pValueList));
+  nodesDestroyNode(reinterpret_cast<SNode *>(pColumn));
+  return code;
+}
+
+// Pass-through projection: target slot references the same source slot, like
+// the planner's cloned _wstart output column.
+int32_t appendExternalWindowIdentityProjection(SExternalWindowPhysiNode *pNode, int32_t slotId, int8_t type,
+                                               int32_t bytes) {
+  SColumnNode *pColumn = nullptr;
+  STargetNode *pTarget = nullptr;
+  int32_t      code = nodesMakeNode(QUERY_NODE_COLUMN, reinterpret_cast<SNode **>(&pColumn));
+  if (code != TSDB_CODE_SUCCESS) {
+    goto _error;
+  }
+  pColumn->node.resType.type = type;
+  pColumn->node.resType.bytes = bytes;
+  pColumn->dataBlockId = kExtWinFactoryOutputBlockId;
+  pColumn->slotId = slotId;
+  pColumn->colId = slotId + 1;
+  pColumn->colType = COLUMN_TYPE_COLUMN;
+
+  code = nodesMakeNode(QUERY_NODE_TARGET, reinterpret_cast<SNode **>(&pTarget));
+  if (code != TSDB_CODE_SUCCESS) {
+    goto _error;
+  }
+  pTarget->dataBlockId = kExtWinFactoryOutputBlockId;
+  pTarget->slotId = slotId;
+  pTarget->pExpr = reinterpret_cast<SNode *>(pColumn);
+  pColumn = nullptr;
+  code = nodesListMakeStrictAppend(&pNode->window.pProjs, reinterpret_cast<SNode *>(pTarget));
+  pTarget = nullptr;
+
+_error:
+  nodesDestroyNode(reinterpret_cast<SNode *>(pTarget));
+  nodesDestroyNode(reinterpret_cast<SNode *>(pColumn));
+  return code;
+}
+
+// Extra aggregate output column appended to window.pFuncs (e.g. max(ts) in
+// slot 1 alongside the primary sum(v) in slot 0).
+int32_t appendExternalWindowAggColumnProjection(SExternalWindowPhysiNode *pNode, const char *pFunctionName,
+                                                int32_t inputSlot, int8_t inputType, int32_t inputBytes,
+                                                int32_t outputSlot) {
+  SColumnNode   *pColumn = nullptr;
+  SFunctionNode *pFunction = nullptr;
+  STargetNode   *pTarget = nullptr;
+  int32_t        code = nodesMakeNode(QUERY_NODE_COLUMN, reinterpret_cast<SNode **>(&pColumn));
+  if (code != TSDB_CODE_SUCCESS) {
+    goto _error;
+  }
+  pColumn->node.resType.type = inputType;
+  pColumn->node.resType.bytes = inputBytes;
+  pColumn->dataBlockId = kExtWinFactoryInputBlockId;
+  pColumn->slotId = inputSlot;
+  pColumn->colId = inputSlot + 1;
+  pColumn->colType = COLUMN_TYPE_COLUMN;
+
+  code = nodesMakeNode(QUERY_NODE_FUNCTION, reinterpret_cast<SNode **>(&pFunction));
+  if (code != TSDB_CODE_SUCCESS) {
+    goto _error;
+  }
+  tstrncpy(pFunction->functionName, pFunctionName, TSDB_FUNC_NAME_LEN);
+  code = nodesListMakeStrictAppend(&pFunction->pParameterList, reinterpret_cast<SNode *>(pColumn));
+  pColumn = nullptr;
+  if (code != TSDB_CODE_SUCCESS) {
+    goto _error;
+  }
+  code = fmGetFuncInfo(pFunction, nullptr, 0);
+  if (code != TSDB_CODE_SUCCESS) {
+    goto _error;
+  }
+
+  code = nodesMakeNode(QUERY_NODE_TARGET, reinterpret_cast<SNode **>(&pTarget));
+  if (code != TSDB_CODE_SUCCESS) {
+    goto _error;
+  }
+  pTarget->dataBlockId = kExtWinFactoryOutputBlockId;
+  pTarget->slotId = outputSlot;
+  pTarget->pExpr = reinterpret_cast<SNode *>(pFunction);
+  pFunction = nullptr;
+  code = nodesListMakeStrictAppend(&pNode->window.pFuncs, reinterpret_cast<SNode *>(pTarget));
+  pTarget = nullptr;
+
+_error:
+  nodesDestroyNode(reinterpret_cast<SNode *>(pTarget));
+  nodesDestroyNode(reinterpret_cast<SNode *>(pFunction));
+  nodesDestroyNode(reinterpret_cast<SNode *>(pColumn));
+  return code;
+}
+
+// Projection WEEK(<time slot>, <mode slot>): mirrors the planner's rewritten
+// WEEK(_wstart, MAX(v)) where both arguments are window output columns. The
+// mode argument is a column reference, so the batchability check must keep it
+// on the per-window projection path.
+int32_t appendExternalWindowWeekModeProjection(SExternalWindowPhysiNode *pNode, int32_t timeSlot, int32_t modeSlot,
+                                               int32_t outputSlot) {
+  SColumnNode   *pTime = nullptr;
+  SColumnNode   *pMode = nullptr;
+  SFunctionNode *pWeek = nullptr;
+  STargetNode   *pTarget = nullptr;
+  int32_t        code = nodesMakeNode(QUERY_NODE_COLUMN, reinterpret_cast<SNode **>(&pTime));
+  if (code != TSDB_CODE_SUCCESS) goto _error;
+  pTime->node.resType.type = TSDB_DATA_TYPE_TIMESTAMP;
+  pTime->node.resType.bytes = sizeof(int64_t);
+  pTime->dataBlockId = kExtWinFactoryOutputBlockId;
+  pTime->slotId = timeSlot;
+  pTime->colId = timeSlot + 1;
+  pTime->colType = COLUMN_TYPE_COLUMN;
+
+  code = nodesMakeNode(QUERY_NODE_COLUMN, reinterpret_cast<SNode **>(&pMode));
+  if (code != TSDB_CODE_SUCCESS) goto _error;
+  pMode->node.resType.type = TSDB_DATA_TYPE_BIGINT;
+  pMode->node.resType.bytes = sizeof(int64_t);
+  pMode->dataBlockId = kExtWinFactoryOutputBlockId;
+  pMode->slotId = modeSlot;
+  pMode->colId = modeSlot + 1;
+  pMode->colType = COLUMN_TYPE_COLUMN;
+
+  code = nodesMakeNode(QUERY_NODE_FUNCTION, reinterpret_cast<SNode **>(&pWeek));
+  if (code != TSDB_CODE_SUCCESS) goto _error;
+  tstrncpy(pWeek->functionName, "week", TSDB_FUNC_NAME_LEN);
+  code = nodesListMakeStrictAppend(&pWeek->pParameterList, reinterpret_cast<SNode *>(pTime));
+  pTime = nullptr;
+  if (code != TSDB_CODE_SUCCESS) goto _error;
+  code = nodesListMakeStrictAppend(&pWeek->pParameterList, reinterpret_cast<SNode *>(pMode));
+  pMode = nullptr;
+  if (code != TSDB_CODE_SUCCESS) goto _error;
+  code = fmGetFuncInfo(pWeek, nullptr, 0);
+  if (code != TSDB_CODE_SUCCESS) goto _error;
+
+  code = nodesMakeNode(QUERY_NODE_TARGET, reinterpret_cast<SNode **>(&pTarget));
+  if (code != TSDB_CODE_SUCCESS) goto _error;
+  pTarget->dataBlockId = kExtWinFactoryOutputBlockId;
+  pTarget->slotId = outputSlot;
+  pTarget->pExpr = reinterpret_cast<SNode *>(pWeek);
+  pWeek = nullptr;
+  code = nodesListMakeStrictAppend(&pNode->window.pProjs, reinterpret_cast<SNode *>(pTarget));
+  pTarget = nullptr;
+
+_error:
+  nodesDestroyNode(reinterpret_cast<SNode *>(pTarget));
+  nodesDestroyNode(reinterpret_cast<SNode *>(pWeek));
+  nodesDestroyNode(reinterpret_cast<SNode *>(pTime));
+  nodesDestroyNode(reinterpret_cast<SNode *>(pMode));
+  return code;
+}
+
+// Projection sum_col + rand(seed): the RAND sits inside an operator, so the
+// batchability check must walk the expression tree to find it.
+int32_t appendExternalWindowAggAddRandProjection(SExternalWindowPhysiNode *pNode, int32_t inputSlot,
+                                                 int32_t outputSlot, int32_t seed) {
+  SColumnNode   *pColumn = nullptr;
+  SValueNode    *pSeed = nullptr;
+  SFunctionNode *pRand = nullptr;
+  SOperatorNode *pOp = nullptr;
+  STargetNode   *pTarget = nullptr;
+  int32_t        code = nodesMakeNode(QUERY_NODE_COLUMN, reinterpret_cast<SNode **>(&pColumn));
+  if (code != TSDB_CODE_SUCCESS) goto _error;
+  pColumn->node.resType.type = TSDB_DATA_TYPE_BIGINT;
+  pColumn->node.resType.bytes = sizeof(int64_t);
+  pColumn->dataBlockId = kExtWinFactoryOutputBlockId;
+  pColumn->slotId = inputSlot;
+  pColumn->colId = inputSlot + 1;
+  pColumn->colType = COLUMN_TYPE_COLUMN;
+
+  code = nodesMakeNode(QUERY_NODE_VALUE, reinterpret_cast<SNode **>(&pSeed));
+  if (code != TSDB_CODE_SUCCESS) goto _error;
+  pSeed->node.resType.type = TSDB_DATA_TYPE_INT;
+  pSeed->node.resType.bytes = sizeof(int32_t);
+  code = nodesSetValueNodeValue(pSeed, &seed);
+  if (code != TSDB_CODE_SUCCESS) goto _error;
+  pSeed->translate = true;
+
+  code = nodesMakeNode(QUERY_NODE_FUNCTION, reinterpret_cast<SNode **>(&pRand));
+  if (code != TSDB_CODE_SUCCESS) goto _error;
+  tstrncpy(pRand->functionName, "rand", sizeof(pRand->functionName));
+  code = nodesListMakeStrictAppend(&pRand->pParameterList, reinterpret_cast<SNode *>(pSeed));
+  pSeed = nullptr;
+  if (code != TSDB_CODE_SUCCESS) goto _error;
+  code = fmGetFuncInfo(pRand, nullptr, 0);
+  if (code != TSDB_CODE_SUCCESS) goto _error;
+
+  code = nodesMakeNode(QUERY_NODE_OPERATOR, reinterpret_cast<SNode **>(&pOp));
+  if (code != TSDB_CODE_SUCCESS) goto _error;
+  pOp->node.resType.type = TSDB_DATA_TYPE_DOUBLE;
+  pOp->node.resType.bytes = sizeof(double);
+  pOp->opType = OP_TYPE_ADD;
+  pOp->pLeft = reinterpret_cast<SNode *>(pColumn);
+  pColumn = nullptr;
+  pOp->pRight = reinterpret_cast<SNode *>(pRand);
+  pRand = nullptr;
+
+  code = nodesMakeNode(QUERY_NODE_TARGET, reinterpret_cast<SNode **>(&pTarget));
+  if (code != TSDB_CODE_SUCCESS) goto _error;
+  pTarget->dataBlockId = kExtWinFactoryOutputBlockId;
+  pTarget->slotId = outputSlot;
+  pTarget->pExpr = reinterpret_cast<SNode *>(pOp);
+  pOp = nullptr;
+  code = nodesListMakeStrictAppend(&pNode->window.pProjs, reinterpret_cast<SNode *>(pTarget));
+  pTarget = nullptr;
+
+_error:
+  nodesDestroyNode(reinterpret_cast<SNode *>(pTarget));
+  nodesDestroyNode(reinterpret_cast<SNode *>(pOp));
+  nodesDestroyNode(reinterpret_cast<SNode *>(pRand));
+  nodesDestroyNode(reinterpret_cast<SNode *>(pSeed));
+  nodesDestroyNode(reinterpret_cast<SNode *>(pColumn));
+  return code;
+}
+
 int32_t makeExternalWindowPseudoFunction(const char *pFunctionName, int32_t layerIndex, SFunctionNode **ppFunction) {
   SFunctionNode *pFunction = nullptr;
   SValueNode    *pValue = nullptr;
@@ -15267,7 +15719,11 @@ struct ExternalWindowFactoryOwner {
                bool projectAllWindowMetadata = false, int32_t ncharBytes = 0, bool projectNchar = false,
                const std::vector<ExternalWindowInputBlockSpec> &explicitBlocks = {}, bool isSingleTable = true,
                bool inputHasOrder = true, bool broadcastInputReusable = false, bool deferMultiGroupRuntime = false,
-               const std::vector<std::pair<const char *, int32_t>> &extraPlaceholders = {}) {
+               const std::vector<std::pair<const char *, int32_t>> &extraPlaceholders = {},
+               bool projectAggAddOne = false, bool configureValueFill = false, int64_t fillValue = 0,
+               bool projectBinaryValue = false, const char *binaryProjectValue = nullptr,
+               const char *binaryFillValue = nullptr, bool projectAggAddRand = false, int32_t randSeed = 1,
+               bool projectIdentityColumn = false, bool projectWeekMode = false) {
     int32_t code = fmFuncMgtInit();
     if (code != TSDB_CODE_SUCCESS) {
       return code;
@@ -15380,6 +15836,22 @@ struct ExternalWindowFactoryOwner {
     pNode->inputHasOrder = inputHasOrder;
     pNode->broadcastInputReusable = broadcastInputReusable;
     int32_t nextOutputSlot = 1;
+    if (projectWeekMode) {
+      // Slot 0: sum(v) (mode source). Slot 1: max(ts) (time source).
+      // Slot 2: WEEK(slot1, slot0) with value fill, mirroring
+      // WEEK(_wstart, MAX(v)) + FILL(VALUE, 9).
+      code = appendExternalWindowAggColumnProjection(pNode, "max", 0, TSDB_DATA_TYPE_TIMESTAMP, sizeof(int64_t), 1);
+      if (code != TSDB_CODE_SUCCESS) return code;
+      code = appendExternalWindowOutputSlot(pNode, 1, TSDB_DATA_TYPE_TIMESTAMP, sizeof(int64_t));
+      if (code != TSDB_CODE_SUCCESS) return code;
+      code = appendExternalWindowWeekModeProjection(pNode, 1, 0, 2);
+      if (code != TSDB_CODE_SUCCESS) return code;
+      code = appendExternalWindowOutputSlot(pNode, 2, TSDB_DATA_TYPE_BIGINT, sizeof(int64_t));
+      if (code != TSDB_CODE_SUCCESS) return code;
+      code = setExternalWindowValueFill(pNode, 2, fillValue);
+      if (code != TSDB_CODE_SUCCESS) return code;
+      nextOutputSlot = 3;
+    }
     if (projectBinary) {
       code = appendExternalWindowProjectionColumn(pNode, 2, TSDB_DATA_TYPE_BINARY, binaryBytes + VARSTR_HEADER_SIZE,
                                                   nextOutputSlot);
@@ -15435,6 +15907,48 @@ struct ExternalWindowFactoryOwner {
           return code;
         }
       }
+    }
+    if (projectIdentityColumn) {
+      code = appendExternalWindowIdentityProjection(pNode, 0, TSDB_DATA_TYPE_BIGINT, sizeof(int64_t));
+      if (code != TSDB_CODE_SUCCESS) return code;
+    }
+    int32_t aggProjectionSlot = -1;
+    if (projectAggAddOne) {
+      aggProjectionSlot = nextOutputSlot;
+      code = appendExternalWindowAggAddOneProjection(pNode, 0, nextOutputSlot);
+      if (code != TSDB_CODE_SUCCESS) return code;
+      code = appendExternalWindowOutputSlot(pNode, nextOutputSlot++, TSDB_DATA_TYPE_BIGINT, sizeof(int64_t));
+      if (code != TSDB_CODE_SUCCESS) return code;
+    }
+    if (projectBinaryValue) {
+      int32_t binaryValueSlot = nextOutputSlot;
+      code = appendExternalWindowBinaryValueProjection(pNode, binaryProjectValue, nextOutputSlot);
+      if (code != TSDB_CODE_SUCCESS) return code;
+      code = appendExternalWindowOutputSlot(pNode, nextOutputSlot++, TSDB_DATA_TYPE_BINARY,
+                                            VARSTR_HEADER_SIZE + strlen(binaryProjectValue));
+      if (code != TSDB_CODE_SUCCESS) return code;
+      if (binaryFillValue != nullptr) {
+        code = setExternalWindowBinaryValueFill(pNode, binaryValueSlot, binaryFillValue);
+        if (code != TSDB_CODE_SUCCESS) return code;
+      }
+    }
+    int32_t randProjectionSlot = -1;
+    if (projectAggAddRand) {
+      randProjectionSlot = nextOutputSlot;
+      code = appendExternalWindowAggAddRandProjection(pNode, 0, nextOutputSlot, randSeed);
+      if (code != TSDB_CODE_SUCCESS) return code;
+      code = appendExternalWindowOutputSlot(pNode, nextOutputSlot++, TSDB_DATA_TYPE_DOUBLE, sizeof(double));
+      if (code != TSDB_CODE_SUCCESS) return code;
+    }
+    if (configureValueFill) {
+      if (aggProjectionSlot >= 0) {
+        code = setExternalWindowValueFill(pNode, aggProjectionSlot, fillValue);
+      } else if (randProjectionSlot >= 0) {
+        code = setExternalWindowDoubleValueFill(pNode, randProjectionSlot, static_cast<double>(fillValue));
+      } else {
+        code = setExternalWindowValueFill(pNode, 0, fillValue);
+      }
+      if (code != TSDB_CODE_SUCCESS) return code;
     }
     for (const auto &placeholder : extraPlaceholders) {
       code = appendExternalWindowPseudoProjection(pNode, placeholder.first, nextOutputSlot, placeholder.second);
@@ -15496,6 +16010,39 @@ struct ExternalWindowFactoryOwner {
       pTaskInfo->pStreamRuntimeInfo->funcInfo.isMultiGroupCalc = true;
     }
     return code;
+  }
+
+  int32_t initAggFillProjection(const std::vector<ExternalWindowInputBlockSpec> &blocks, EFillMode fillMode,
+                                int32_t numWindows, bool valueFill, int64_t fillValue) {
+    return init({}, QUERY_NODE_PHYSICAL_PLAN_HASH_EXTERNAL, "sum", false, false, numWindows, false, false, false, {},
+                false, {}, false, false, fillMode, {}, OPTR_EXEC_MODEL_STREAM, false, {}, {},
+                EXT_WIN_INPUT_WINDOW_BOUND, 0, false, false, {}, {}, false, 0, false, blocks, true, true, false,
+                false, {}, true, valueFill, fillValue);
+  }
+
+  int32_t initAggVarLenFillProjection(const std::vector<ExternalWindowInputBlockSpec> &blocks, EFillMode fillMode,
+                                      int32_t numWindows, const char *projectValue, const char *fillValue) {
+    return init({}, QUERY_NODE_PHYSICAL_PLAN_HASH_EXTERNAL, "sum", false, false, numWindows, false, false, false, {},
+                false, {}, false, false, fillMode, {}, OPTR_EXEC_MODEL_STREAM, false, {}, {},
+                EXT_WIN_INPUT_WINDOW_BOUND, 0, false, false, {}, {}, false, 0, false, blocks, true, true, false,
+                false, {}, false, false, 0, true, projectValue, fillValue);
+  }
+
+  int32_t initAggAddRandProjection(const std::vector<ExternalWindowInputBlockSpec> &blocks, EFillMode fillMode,
+                                   int32_t numWindows, int32_t seed, int64_t fillValue) {
+    return init({}, QUERY_NODE_PHYSICAL_PLAN_HASH_EXTERNAL, "sum", false, false, numWindows, false, false, false, {},
+                false, {}, false, false, fillMode, {}, OPTR_EXEC_MODEL_STREAM, false, {}, {},
+                EXT_WIN_INPUT_WINDOW_BOUND, 0, false, false, {}, {}, false, 0, false, blocks, true, true, false,
+                false, {}, false, true, fillValue, false, nullptr, nullptr, true, seed, true, false);
+  }
+
+  int32_t initAggWeekModeProjection(const std::vector<ExternalWindowInputBlockSpec> &blocks, EFillMode fillMode,
+                                    int32_t numWindows, const std::vector<SSTriggerCalcParam> &windowParams,
+                                    int64_t fillValue) {
+    return init({}, QUERY_NODE_PHYSICAL_PLAN_HASH_EXTERNAL, "sum", false, false, numWindows, false, false, false, {},
+                false, {}, false, false, fillMode, {}, OPTR_EXEC_MODEL_STREAM, false, {}, {},
+                EXT_WIN_INPUT_WINDOW_BOUND, 0, false, false, {}, windowParams, false, 0, false, blocks, true, true,
+                false, false, {}, false, false, fillValue, false, nullptr, nullptr, false, 1, false, true);
   }
 
   int32_t initExplicit(const std::vector<ExternalWindowInputBlockSpec> &blocks, const char *pFunctionName, bool scalar,
@@ -20979,6 +21526,303 @@ TEST_F(ExternalWindowOperatorTest, FalseWindowKeepsEmptyAggregateFillAndForceOut
     EXPECT_EQ(publications[0].nullRows, 1);
     EXPECT_EQ(publications[0].observerValues, (std::vector<int64_t>{0}));
     EXPECT_EQ(publications[0].windowIndexes, (std::vector<int32_t>{0}));
+  }
+}
+
+TEST_F(ExternalWindowOperatorTest, AggregateFillBatchesPostProjectionAcrossWindows) {
+  ExternalWindowInputBlockSpec input;
+  input.timestamps = {kExtWinFactoryInputTs, kExtWinFactoryInputTs + 5};
+  input.values = {10, 20};
+
+  auto drainTwoColumns = [](ExternalWindowFactoryOwner &owner, std::vector<std::pair<bool, int64_t>> *pCol0,
+                            std::vector<std::pair<bool, int64_t>> *pCol1) {
+    pCol0->clear();
+    pCol1->clear();
+    bool finished = false;
+    for (int32_t attempt = 0; attempt < 16 && !finished; ++attempt) {
+      SSDataBlock *pBlock = nullptr;
+      EXPECT_EQ(streamExecuteTask(owner.pTaskInfo, &pBlock, &finished), TSDB_CODE_SUCCESS);
+      if (pBlock == nullptr || qIsMultiGroupEogBlock(pBlock)) {
+        continue;
+      }
+      auto *c0 = static_cast<SColumnInfoData *>(taosArrayGet(pBlock->pDataBlock, 0));
+      auto *c1 = static_cast<SColumnInfoData *>(taosArrayGet(pBlock->pDataBlock, 1));
+      EXPECT_NE(c0, nullptr);
+      EXPECT_NE(c1, nullptr);
+      if (c0 == nullptr || c1 == nullptr) {
+        return;
+      }
+      for (int32_t row = 0; row < pBlock->info.rows; ++row) {
+        bool null0 = colDataIsNull_s(c0, row);
+        bool null1 = colDataIsNull_s(c1, row);
+        pCol0->emplace_back(null0, null0 ? 0 : GET_INT64_VAL(colDataGetData(c0, row)));
+        pCol1->emplace_back(null1, null1 ? 0 : GET_INT64_VAL(colDataGetData(c1, row)));
+      }
+    }
+    EXPECT_TRUE(finished);
+  };
+
+  {
+    ExternalWindowFactoryOwner owner;
+    ASSERT_EQ(owner.initAggFillProjection({input}, FILL_MODE_PREV, 6, false, 0), TSDB_CODE_SUCCESS);
+    std::vector<std::pair<bool, int64_t>> col0;
+    std::vector<std::pair<bool, int64_t>> col1;
+    drainTwoColumns(owner, &col0, &col1);
+    ASSERT_EQ(col0.size(), 6u);
+    ASSERT_EQ(col1.size(), 6u);
+    const int64_t expected0[] = {10, 10, 10, 10, 10, 20};
+    const int64_t expected1[] = {11, 11, 11, 11, 11, 21};
+    for (int32_t i = 0; i < 6; ++i) {
+      SCOPED_TRACE(i);
+      EXPECT_FALSE(col0[i].first);
+      EXPECT_EQ(col0[i].second, expected0[i]);
+      EXPECT_FALSE(col1[i].first);
+      EXPECT_EQ(col1[i].second, expected1[i]);
+    }
+
+    int64_t calls = 0;
+    int64_t colsCopied = 0;
+    ASSERT_EQ(extWinTestGetAggPostProjectionStat(owner.pTaskInfo->pRoot, &calls, &colsCopied), TSDB_CODE_SUCCESS);
+    EXPECT_EQ(calls, 1);
+    EXPECT_EQ(colsCopied, 0);
+  }
+
+  {
+    ExternalWindowFactoryOwner owner;
+    ASSERT_EQ(owner.initAggFillProjection({input}, FILL_MODE_VALUE_F, 6, true, 777), TSDB_CODE_SUCCESS);
+    std::vector<std::pair<bool, int64_t>> col0;
+    std::vector<std::pair<bool, int64_t>> col1;
+    drainTwoColumns(owner, &col0, &col1);
+    ASSERT_EQ(col0.size(), 6u);
+    ASSERT_EQ(col1.size(), 6u);
+    EXPECT_FALSE(col0[0].first);
+    EXPECT_EQ(col0[0].second, 10);
+    EXPECT_FALSE(col1[0].first);
+    EXPECT_EQ(col1[0].second, 11);
+    for (int32_t i = 1; i < 5; ++i) {
+      SCOPED_TRACE(i);
+      EXPECT_TRUE(col0[i].first);
+      EXPECT_FALSE(col1[i].first);
+      EXPECT_EQ(col1[i].second, 777);
+    }
+    EXPECT_FALSE(col0[5].first);
+    EXPECT_EQ(col0[5].second, 20);
+    EXPECT_FALSE(col1[5].first);
+    EXPECT_EQ(col1[5].second, 21);
+
+    int64_t calls = 0;
+    int64_t colsCopied = 0;
+    ASSERT_EQ(extWinTestGetAggPostProjectionStat(owner.pTaskInfo->pRoot, &calls, &colsCopied), TSDB_CODE_SUCCESS);
+    EXPECT_EQ(calls, 1);
+    EXPECT_EQ(colsCopied, 0);
+  }
+}
+
+TEST_F(ExternalWindowOperatorTest, AggregateFillVarLenValueKeepsLaterRows) {
+  ExternalWindowInputBlockSpec input;
+  input.timestamps = {kExtWinFactoryInputTs + 2};
+  input.values = {20};
+
+  ExternalWindowFactoryOwner owner;
+  ASSERT_EQ(owner.initAggVarLenFillProjection({input}, FILL_MODE_VALUE_F, 3, "x", "F"), TSDB_CODE_SUCCESS);
+
+  std::vector<std::string> values;
+  bool finished = false;
+  for (int32_t attempt = 0; attempt < 16 && !finished; ++attempt) {
+    SSDataBlock *pBlock = nullptr;
+    ASSERT_EQ(streamExecuteTask(owner.pTaskInfo, &pBlock, &finished), TSDB_CODE_SUCCESS);
+    if (pBlock == nullptr || qIsMultiGroupEogBlock(pBlock)) {
+      continue;
+    }
+    ASSERT_EQ(blockDataCheck(pBlock), TSDB_CODE_SUCCESS);
+    auto *col = static_cast<SColumnInfoData *>(taosArrayGet(pBlock->pDataBlock, 1));
+    ASSERT_NE(col, nullptr);
+    for (int32_t row = 0; row < pBlock->info.rows; ++row) {
+      ASSERT_FALSE(colDataIsNull_s(col, row));
+      const char *pVar = colDataGetVarData(col, row);
+      values.emplace_back(varDataVal(pVar), varDataLen(pVar));
+    }
+  }
+  EXPECT_TRUE(finished);
+  EXPECT_EQ(values, (std::vector<std::string>{"F", "F", "x"}));
+}
+
+TEST_F(ExternalWindowOperatorTest, AggregateFillNestedRandKeepsPerWindowProjection) {
+  ExternalWindowInputBlockSpec input;
+  input.timestamps = {kExtWinFactoryInputTs, kExtWinFactoryInputTs + 2};
+  input.values = {10, 20};
+
+  ExternalWindowFactoryOwner owner;
+  ASSERT_EQ(owner.initAggAddRandProjection({input}, FILL_MODE_VALUE_F, 3, 1, 777), TSDB_CODE_SUCCESS);
+
+  std::vector<std::pair<bool, double>> values;
+  bool finished = false;
+  for (int32_t attempt = 0; attempt < 16 && !finished; ++attempt) {
+    SSDataBlock *pBlock = nullptr;
+    ASSERT_EQ(streamExecuteTask(owner.pTaskInfo, &pBlock, &finished), TSDB_CODE_SUCCESS);
+    if (pBlock == nullptr || qIsMultiGroupEogBlock(pBlock)) {
+      continue;
+    }
+    ASSERT_EQ(blockDataCheck(pBlock), TSDB_CODE_SUCCESS);
+    auto *col = static_cast<SColumnInfoData *>(taosArrayGet(pBlock->pDataBlock, 1));
+    ASSERT_NE(col, nullptr);
+    for (int32_t row = 0; row < pBlock->info.rows; ++row) {
+      bool isNull = colDataIsNull_s(col, row);
+      values.emplace_back(isNull, isNull ? 0.0 : GET_DOUBLE_VAL(colDataGetData(col, row)));
+    }
+  }
+  EXPECT_TRUE(finished);
+  ASSERT_EQ(values.size(), 3u);
+  EXPECT_FALSE(values[0].first);
+  EXPECT_FALSE(values[1].first);
+  EXPECT_DOUBLE_EQ(values[1].second, 777.0);
+  EXPECT_FALSE(values[2].first);
+  // The constant seed resets per projection call, so the two real windows use
+  // the same random value and differ by their aggregate sums (20 - 10).
+  EXPECT_NEAR(values[2].second - values[0].second, 10.0, 1e-9);
+
+  int64_t calls = 0;
+  int64_t colsCopied = 0;
+  ASSERT_EQ(extWinTestGetAggPostProjectionStat(owner.pTaskInfo->pRoot, &calls, &colsCopied), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(calls, 3);
+  // The slice copy-back skips the same-slot pass-through column (slot 0) and
+  // writes back only the RAND projection slot on the two slice projections.
+  EXPECT_EQ(colsCopied, 2);
+}
+
+TEST_F(ExternalWindowOperatorTest, AggregateFillWeekModeColumnKeepsPerWindowProjection) {
+  const int64_t win0 = 1577836800000;  // 2020-01-01 00:00:00 GMT (Wednesday)
+  const int64_t win1 = win0 + 3600000;
+  const int64_t win2 = win0 + 2 * 3600000;
+  ExternalWindowInputBlockSpec input;
+  input.timestamps = {win0, win2};
+  input.values = {0, 1};  // sum(v) = 0 in window 0, 1 in window 2, empty in window 1
+
+  ExternalWindowFactoryOwner owner;
+  ASSERT_EQ(owner.initAggWeekModeProjection({input}, FILL_MODE_VALUE_F, 3,
+                                           {makeExternalWindowParam(win0, win0, 0, 0),
+                                            makeExternalWindowParam(win1, win1, 0, 0),
+                                            makeExternalWindowParam(win2, win2, 0, 0)},
+                                           9),
+            TSDB_CODE_SUCCESS);
+
+  std::vector<std::pair<bool, int64_t>> values;
+  bool finished = false;
+  for (int32_t attempt = 0; attempt < 16 && !finished; ++attempt) {
+    SSDataBlock *pBlock = nullptr;
+    ASSERT_EQ(streamExecuteTask(owner.pTaskInfo, &pBlock, &finished), TSDB_CODE_SUCCESS);
+    if (pBlock == nullptr || qIsMultiGroupEogBlock(pBlock)) {
+      continue;
+    }
+    ASSERT_EQ(blockDataCheck(pBlock), TSDB_CODE_SUCCESS);
+    auto *col = static_cast<SColumnInfoData *>(taosArrayGet(pBlock->pDataBlock, 2));
+    ASSERT_NE(col, nullptr);
+    for (int32_t row = 0; row < pBlock->info.rows; ++row) {
+      bool isNull = colDataIsNull_s(col, row);
+      values.emplace_back(isNull, isNull ? 0 : GET_INT64_VAL(colDataGetData(col, row)));
+    }
+  }
+  EXPECT_TRUE(finished);
+  ASSERT_EQ(values.size(), 3u);
+  // WEEK(time, mode) with mode 0 in window 0 and mode 1 in window 2:
+  // 2020-01-01 is week 0 for mode 0 and week 1 for mode 1. A batched
+  // projection would apply window 0's mode to window 2 and produce 0 there.
+  EXPECT_FALSE(values[0].first);
+  EXPECT_EQ(values[0].second, 0);
+  EXPECT_FALSE(values[1].first);
+  EXPECT_EQ(values[1].second, 9);
+  EXPECT_FALSE(values[2].first);
+  EXPECT_EQ(values[2].second, 1);
+
+  int64_t calls = 0;
+  int64_t colsCopied = 0;
+  ASSERT_EQ(extWinTestGetAggPostProjectionStat(owner.pTaskInfo->pRoot, &calls, &colsCopied), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(calls, 3);
+}
+
+TEST_F(ExternalWindowOperatorTest, BatchabilityChecksRowVaryingWeekModeAndMaskLengths) {
+  auto makeColumn = [](int32_t type, int32_t bytes, int32_t slotId) {
+    SColumnNode *pColumn = nullptr;
+    EXPECT_EQ(nodesMakeNode(QUERY_NODE_COLUMN, reinterpret_cast<SNode **>(&pColumn)), TSDB_CODE_SUCCESS);
+    pColumn->node.resType.type = type;
+    pColumn->node.resType.bytes = bytes;
+    pColumn->dataBlockId = kExtWinFactoryOutputBlockId;
+    pColumn->slotId = slotId;
+    pColumn->colId = slotId + 1;
+    pColumn->colType = COLUMN_TYPE_COLUMN;
+    return pColumn;
+  };
+  auto makeValue = [](int32_t type, int32_t bytes, int64_t value) {
+    SValueNode *pValue = nullptr;
+    EXPECT_EQ(nodesMakeNode(QUERY_NODE_VALUE, reinterpret_cast<SNode **>(&pValue)), TSDB_CODE_SUCCESS);
+    pValue->node.resType.type = type;
+    pValue->node.resType.bytes = bytes;
+    if (type == TSDB_DATA_TYPE_BIGINT) {
+      EXPECT_EQ(nodesSetValueNodeValue(pValue, &value), TSDB_CODE_SUCCESS);
+    } else {
+      int32_t value32 = static_cast<int32_t>(value);
+      EXPECT_EQ(nodesSetValueNodeValue(pValue, &value32), TSDB_CODE_SUCCESS);
+    }
+    pValue->translate = true;
+    return pValue;
+  };
+  auto makeFunction = [](const char *name, int32_t funcId, int32_t funcType) {
+    SFunctionNode *pFunc = nullptr;
+    EXPECT_EQ(nodesMakeNode(QUERY_NODE_FUNCTION, reinterpret_cast<SNode **>(&pFunc)), TSDB_CODE_SUCCESS);
+    tstrncpy(pFunc->functionName, name, TSDB_FUNC_NAME_LEN);
+    pFunc->funcId = funcId;
+    pFunc->funcType = funcType;
+    return pFunc;
+  };
+  auto makeBinaryValue = [](const char *text) {
+    SValueNode *pValue = makeExternalWindowBinaryValue(text);
+    EXPECT_NE(pValue, nullptr);
+    return pValue;
+  };
+  auto appendParam = [](SFunctionNode *pFunc, SNode *pNode) {
+    EXPECT_EQ(nodesListMakeStrictAppend(&pFunc->pParameterList, pNode), TSDB_CODE_SUCCESS);
+  };
+
+  const int32_t weekFuncId = fmGetFuncId("week");
+  const int32_t maskFuncId = fmGetFuncId("mask_partial");
+  ASSERT_GE(weekFuncId, 0);
+  ASSERT_GE(maskFuncId, 0);
+
+  {
+    // WEEK(<time column>, <mode column>): mode varies per row.
+    SFunctionNode *pWeek = makeFunction("week", weekFuncId, fmGetFuncTypeFromId(weekFuncId));
+    appendParam(pWeek, reinterpret_cast<SNode *>(makeColumn(TSDB_DATA_TYPE_TIMESTAMP, sizeof(int64_t), 1)));
+    appendParam(pWeek, reinterpret_cast<SNode *>(makeColumn(TSDB_DATA_TYPE_BIGINT, sizeof(int64_t), 0)));
+    EXPECT_FALSE(extWinTestExprTreeCanBatch(reinterpret_cast<SNode *>(pWeek)));
+    nodesDestroyNode(reinterpret_cast<SNode *>(pWeek));
+  }
+  {
+    // WEEK(<time column>, 1): constant mode keeps the batched path.
+    SFunctionNode *pWeek = makeFunction("week", weekFuncId, fmGetFuncTypeFromId(weekFuncId));
+    appendParam(pWeek, reinterpret_cast<SNode *>(makeColumn(TSDB_DATA_TYPE_TIMESTAMP, sizeof(int64_t), 1)));
+    appendParam(pWeek, reinterpret_cast<SNode *>(makeValue(TSDB_DATA_TYPE_INT, sizeof(int32_t), 1)));
+    EXPECT_TRUE(extWinTestExprTreeCanBatch(reinterpret_cast<SNode *>(pWeek)));
+    nodesDestroyNode(reinterpret_cast<SNode *>(pWeek));
+  }
+  {
+    // MASK_PARTIAL(org, <initial length column>, 0, mask): length varies per row.
+    SFunctionNode *pFunc = makeFunction("mask_partial", maskFuncId, fmGetFuncTypeFromId(maskFuncId));
+    appendParam(pFunc, reinterpret_cast<SNode *>(makeBinaryValue("ab")));
+    appendParam(pFunc, reinterpret_cast<SNode *>(makeColumn(TSDB_DATA_TYPE_BIGINT, sizeof(int64_t), 0)));
+    appendParam(pFunc, reinterpret_cast<SNode *>(makeValue(TSDB_DATA_TYPE_INT, sizeof(int32_t), 0)));
+    appendParam(pFunc, reinterpret_cast<SNode *>(makeBinaryValue("*")));
+    EXPECT_FALSE(extWinTestExprTreeCanBatch(reinterpret_cast<SNode *>(pFunc)));
+    nodesDestroyNode(reinterpret_cast<SNode *>(pFunc));
+  }
+  {
+    // MASK_PARTIAL(org, 1, 0, mask): constant lengths keep the batched path.
+    SFunctionNode *pFunc = makeFunction("mask_partial", maskFuncId, fmGetFuncTypeFromId(maskFuncId));
+    appendParam(pFunc, reinterpret_cast<SNode *>(makeBinaryValue("ab")));
+    appendParam(pFunc, reinterpret_cast<SNode *>(makeValue(TSDB_DATA_TYPE_INT, sizeof(int32_t), 1)));
+    appendParam(pFunc, reinterpret_cast<SNode *>(makeValue(TSDB_DATA_TYPE_INT, sizeof(int32_t), 0)));
+    appendParam(pFunc, reinterpret_cast<SNode *>(makeBinaryValue("*")));
+    EXPECT_TRUE(extWinTestExprTreeCanBatch(reinterpret_cast<SNode *>(pFunc)));
+    nodesDestroyNode(reinterpret_cast<SNode *>(pFunc));
   }
 }
 
