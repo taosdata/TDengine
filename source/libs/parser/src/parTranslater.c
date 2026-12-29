@@ -17995,31 +17995,35 @@ static int32_t createStreamReqSetDefaultOutCols(STranslateContext* pCxt, SCreate
     // auto-derived output row over TSDB_MAX_BYTES_PER_ROW and get the stream rejected (#34504).
     // Clamp such columns to what the output row can actually hold; a real value that still exceeds
     // the (clamped) output column is rejected at write time instead of failing the stream creation.
-    int32_t rowSize = 0;
-    SNode*  pTmp = NULL;
+    int32_t    rowSize = 0;
+    SNode*     pTmp = NULL;
+    SListCell* pOutCell = pStmt->pCols->pHead;
     FOREACH(pTmp, pStmt->pCols) { rowSize += ((SColumnDefNode*)pTmp)->dataType.bytes; }
     if (rowSize > TSDB_MAX_BYTES_PER_ROW) {
       int32_t idx = 0;
       FOREACH(pTmp, pCalcProjection) {
-        if (idx >= bound || rowSize <= TSDB_MAX_BYTES_PER_ROW) {
+        if (NULL == pOutCell || idx >= bound || rowSize <= TSDB_MAX_BYTES_PER_ROW) {
           break;
         }
+        SColumnDefNode* pColDef = (SColumnDefNode*)pOutCell->pNode;
+        pOutCell = pOutCell->pNext;
         if (nodeType(pTmp) == QUERY_NODE_FUNCTION &&
-            ((SFunctionNode*)pTmp)->funcType == FUNCTION_TYPE_GROUP_CONCAT) {
-          SColumnDefNode* pColDef = (SColumnDefNode*)nodesListGetNode(pStmt->pCols, idx);
-          if (NULL == pColDef) {
-            break;
+            ((SFunctionNode*)pTmp)->funcType == FUNCTION_TYPE_GROUP_CONCAT &&
+            (TSDB_DATA_TYPE_VARCHAR == pColDef->dataType.type || TSDB_DATA_TYPE_NCHAR == pColDef->dataType.type)) {
+          // keep at least one character of payload; an NCHAR width must stay a whole number of
+          // TSDB_NCHAR_SIZE bytes, so round the reduction up to that unit and never cut a character
+          int32_t reducible = pColDef->dataType.bytes - VARSTR_HEADER_SIZE - 1;
+          int32_t reduce = rowSize - TSDB_MAX_BYTES_PER_ROW;
+          if (TSDB_DATA_TYPE_NCHAR == pColDef->dataType.type) {
+            reducible = pColDef->dataType.bytes - VARSTR_HEADER_SIZE - TSDB_NCHAR_SIZE;
+            reduce = ((reduce + TSDB_NCHAR_SIZE - 1) / TSDB_NCHAR_SIZE) * TSDB_NCHAR_SIZE;
           }
-          if (TSDB_DATA_TYPE_VARCHAR == pColDef->dataType.type || TSDB_DATA_TYPE_NCHAR == pColDef->dataType.type) {
-            int32_t reducible = pColDef->dataType.bytes - (VARSTR_HEADER_SIZE + 1);
-            int32_t reduce = rowSize - TSDB_MAX_BYTES_PER_ROW;
-            if (reduce > reducible) {
-              reduce = reducible;
-            }
-            if (reduce > 0) {
-              pColDef->dataType.bytes -= reduce;
-              rowSize -= reduce;
-            }
+          if (reduce > reducible) {
+            reduce = reducible;
+          }
+          if (reduce > 0) {
+            pColDef->dataType.bytes -= reduce;
+            rowSize -= reduce;
           }
         }
         idx++;
