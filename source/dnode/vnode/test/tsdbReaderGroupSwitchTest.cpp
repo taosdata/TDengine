@@ -2207,6 +2207,46 @@ TEST_F(TsdbReaderBoundaryTest, MainFirstSidesKeepExclusiveExtremeSeeds) {
   }
 }
 
+class TsdbReaderDeferredTombTest : public TsdbReaderGroupSwitchTest {};
+
+TEST_F(TsdbReaderDeferredTombTest, EmptyMemSnapshotIgnoresOutOfRangeSttTomb) {
+  const int64_t filesetSpan = 60000;
+  // The first fileset has no delete data. With an empty in-memory snapshot the
+  // reader marks the scan state initialized without allocating pMemDelData.
+  seed(Stt, false, 0, 0);
+  // The second fileset carries an STT tombstone whose version is outside the
+  // query version range. Loading it sets the reader-wide hasDelData flag while
+  // the queried table still has no effective file delete data.
+  seed(Stt, true, 1, filesetSpan);
+
+  auto c = cond(TSDB_ORDER_ASC);
+  c.twindows = {0, filesetSpan * 2 - 1};
+  c.endVersion = 3;  // exclude the version-4 tombstone
+
+  STableKeyInfo table = {};
+  table.uid = 7;
+  ASSERT_EQ(0, tsdbReaderOpen2(&vnode_, &c, &table, 1, nullptr, &reader_,
+                              "out-of-range-stt-tomb", nullptr));
+
+  std::vector<Row> expected;
+  for (int64_t shift : {int64_t{0}, filesetSpan}) {
+    for (int64_t ts = 9 + shift; ts <= 20 + shift; ++ts) {
+      for (int64_t pk : {1, 2}) {
+        const int64_t version3 = shift != 0 && ts == 12 + shift && pk == 1 ? 3000 : 0;
+        expected.emplace_back(7, ts, pk, ts * 10 + pk + version3);
+      }
+    }
+  }
+  expectRows(read(), expected);
+
+  auto* reader = static_cast<STsdbReader*>(reader_);
+  STableBlockScanInfo* info = nullptr;
+  ASSERT_EQ(0, getTableBlockScanInfo(reader->status.pTableMap, 7, &info,
+                                     "out-of-range-stt-tomb"));
+  EXPECT_EQ(nullptr, info->pMemDelData);
+  EXPECT_EQ(nullptr, info->delSkyline);
+}
+
 class TsdbSttPreparationTest : public TsdbReaderGroupSwitchTest {
  protected:
   void TearDown() override {
