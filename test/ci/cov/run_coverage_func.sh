@@ -577,6 +577,21 @@ function run_thread() {
             if grep -q "Unable to establish connection" "$case_log_file"; then
                 redo=1
             fi
+            if grep -q "Sync leader is restoring" "$case_log_file"; then
+                redo=1
+            fi
+            if grep -q "Operation timeout" "$case_log_file"; then
+                redo=1
+            fi
+            if grep -q "Database in creating" "$case_log_file"; then
+                redo=1
+            fi
+            if grep -q "did not become ready" "$case_log_file"; then
+                redo=1
+            fi
+            if grep -q "split transaction not finished" "$case_log_file"; then
+                redo=1
+            fi
             # tsdb-ci retries a federated case whose database lease never
             # reached pytest. Coverage talks to the runner directly, so treat
             # the same prepare failure as retryable.

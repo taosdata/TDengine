@@ -187,7 +187,22 @@ class TestBenchmarkCommandline:
         )
         tdLog.info("%s" % cmd)
         os.system("%s" % cmd)
-        time.sleep(2)
+        # Coverage sanitizer builds can take longer than 2s to finish CREATE
+        # DATABASE. Poll until the requested vgroup count is visible.
+        vgroups = None
+        for _ in range(60):
+            time.sleep(1)
+            try:
+                tdSql.query(
+                    "select `vgroups` from information_schema.ins_databases where name='test'",
+                    queryTimes=1,
+                )
+            except Exception:
+                continue
+            if tdSql.queryRows > 0:
+                vgroups = tdSql.getData(0, 0)
+                if int(vgroups) == 3:
+                    break
 
         tdSql.query("select `vgroups` from information_schema.ins_databases where name='test'")
         tdSql.checkData(0, 0, 3)

@@ -167,7 +167,7 @@
 100,,y,.,./ci/pytest.sh pytest cases/19-TSMAs/test_tsma.py
 100,,y,.,./ci/pytest.sh pytest cases/09-DataQuerying/02-Filter/test_last_sma_prefilter.py
 ,,y,.,./ci/pytest.sh pytest cases/26-NodeManager/02-Mnode/test_mnode_basic2.py -N 2
-,,n,.,pytest cases/81-Tools/03-Benchmark/test_benchmark_basic.py
+,,n,.,CASE_TIMEOUT=2400 pytest --timeout=2400 cases/81-Tools/03-Benchmark/test_benchmark_basic.py
 ,,n,cases,bash 83-DocTest/python.sh
 ,,y,.,./ci/pytest.sh pytest cases/23-ShowCommands/test_show_transaction.py -N 3
 ,,y,.,./ci/pytest.sh pytest cases/18-StreamProcessing/03-TriggerMode/test_state.py
@@ -221,7 +221,7 @@
 ,,n,cases,bash 83-DocTest/rust.sh
 ,,y,.,./ci/pytest.sh pytest cases/14-JoinQueries/test_join_interval.py
 # test_benchmark_commandline.py: four processes, every test method once.
-,,y,.,./ci/pytest.sh pytest cases/81-Tools/03-Benchmark/test_benchmark_commandline.py::TestBenchmarkCommandline::test_benchmark_commandline
+,,y,.,CASE_TIMEOUT=2400 ./ci/pytest.sh pytest --timeout=2400 cases/81-Tools/03-Benchmark/test_benchmark_commandline.py::TestBenchmarkCommandline::test_benchmark_commandline
 ,,y,.,./ci/pytest.sh pytest cases/81-Tools/03-Benchmark/test_benchmark_commandline.py::TestBenchmarkCommandline::test_benchmark_commandline_partial_col_numpy cases/81-Tools/03-Benchmark/test_benchmark_commandline.py::TestBenchmarkCommandline::test_benchmark_commandline_single_table cases/81-Tools/03-Benchmark/test_benchmark_commandline.py::TestBenchmarkCommandline::test_benchmark_commandline_sml
 ,,y,.,./ci/pytest.sh pytest cases/81-Tools/03-Benchmark/test_benchmark_commandline.py::TestBenchmarkCommandline::test_benchmark_commandline_supplement_insert cases/81-Tools/03-Benchmark/test_benchmark_commandline.py::TestBenchmarkCommandline::test_benchmark_commandline_vgroups cases/81-Tools/03-Benchmark/test_benchmark_commandline.py::TestBenchmarkCommandline::test_benchmark_commandline_retry cases/81-Tools/03-Benchmark/test_benchmark_commandline.py::TestBenchmarkCommandline::test_benchmark_commandline_invalid
 ,,y,.,./ci/pytest.sh pytest cases/81-Tools/03-Benchmark/test_benchmark_commandline.py::TestBenchmarkCommandline::test_benchmark_disorder

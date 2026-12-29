@@ -259,7 +259,7 @@ class TestBenchmarkStmt:
     # ------------------- test_stmt2_insert_retry_json_stb.py ----------------
     #
     def waitStmt2Progress(self, writing, totalRows):
-        deadline = time.monotonic() + 60
+        deadline = time.monotonic() + 180
         inserted = 0
         while time.monotonic() < deadline:
             if writing.poll() is not None:

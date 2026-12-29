@@ -99,14 +99,52 @@ fi
 
 if [ "$ent" -ne 0 ]; then
     LIBTAOSWS_SCRIPT="${REP_DIR}/community/test/ci/build_libtaosws.sh"
+    LIBTAOSADAPTER_SCRIPT="${REP_DIR}/community/test/ci/build_taosadapter.sh"
+    ADAPTER_SRC_DIR="${REP_REAL_PATH}/community/tools/taosadapter"
+    ADAPTER_CONTAINER_DIR="${REP_DIR}/community/tools/taosadapter"
 else
     LIBTAOSWS_SCRIPT="${REP_DIR}/test/ci/build_libtaosws.sh"
+    LIBTAOSADAPTER_SCRIPT="${REP_DIR}/test/ci/build_taosadapter.sh"
+    ADAPTER_SRC_DIR="${REP_REAL_PATH}/tools/taosadapter"
+    ADAPTER_CONTAINER_DIR="${REP_DIR}/tools/taosadapter"
 fi
 
 if [ "$build_taosadapter" = "true" ]; then
     BUILD_HTTP_OPT="-DBUILD_HTTP=tdinternal -DTAOSADAPTER_GIT_TAG:STRING=${branch_taosadapter}"
 else
     BUILD_HTTP_OPT="-DBUILD_HTTP=true"
+fi
+
+# Coverage CMake ignores BUILD_HTTP, so the engine build never produces
+# taosadapter. Keep a current checkout on the host; the container mounts it
+# and build_taosadapter.sh installs the binary into debug/build/bin.
+prepare_taosadapter_source() {
+    local dest="$1"
+    local want="$2"
+    local url="https://github.com/taosdata/taosadapter.git"
+    local branch="${want}"
+
+    if ! git ls-remote --exit-code --heads "${url}" "refs/heads/${branch}" >/dev/null 2>&1; then
+        echo "taosadapter branch ${branch} not found; using main"
+        branch=main
+    fi
+
+    if [ ! -d "${dest}/.git" ]; then
+        echo "cloning taosadapter ${branch} into ${dest}"
+        rm -rf "${dest}"
+        git clone --depth 1 --branch "${branch}" "${url}" "${dest}"
+        return 0
+    fi
+
+    echo "updating taosadapter ${branch} in ${dest}"
+    git -C "${dest}" fetch --depth 1 origin "refs/heads/${branch}"
+    git -C "${dest}" checkout -f FETCH_HEAD
+}
+
+ADAPTER_BUILD_CMD=""
+if [ "$build_taosadapter" = "true" ]; then
+    prepare_taosadapter_source "${ADAPTER_SRC_DIR}" "${branch_taosadapter}"
+    ADAPTER_BUILD_CMD=" && bash ${LIBTAOSADAPTER_SCRIPT} ${REP_DIR} ${REP_DIR}/debug"
 fi
 
 # Bundle provider dependencies for enterprise tests, including versioned libs
@@ -142,11 +180,11 @@ if [ "$build_no_asan" = "true" ]; then
         -v $REP_MOUNT_PARAM \
         -v /root/.cos-local.1:/root/.cos-local.2 \
         -v ${REP_REAL_PATH}/enterprise/contrib/grant-lib:${REP_DIR}/enterprise/contrib/grant-lib \
-        -v ${REP_REAL_PATH}/community/tools/taosadapter:${REP_DIR}/community/tools/taosadapter \
+        -v ${ADAPTER_SRC_DIR}:${ADAPTER_CONTAINER_DIR} \
         -v ${REP_REAL_PATH}/community/tools/taosws-rs:${REP_DIR}/community/tools/taosws-rs \
         -v ${REP_REAL_PATH}/community/tools/taosws-rs/target:${REP_DIR}/community/tools/taosws-rs/target \
         -v ${WORKDIR}/security:/security:ro \
-        --rm --ulimit core=-1 ${DOCKER_IMAGE_NAME:-harbor.tdengine.net/tsdb-ci/tdengine-ci:0.5} sh -c ". /security/salt_env.sh || exit 1;cd $REP_DIR;apt update -y && apt install groff patchelf libltdl7 -y || exit 1;rm -rf debug;mkdir -p debug;cd debug;cmake .. $BUILD_HTTP_OPT $BUILD_FQ_RUNTIME_OPT $ORACLE_19C_CMAKE -DBUILD_COVERAGE=ON -DBUILD_TOOLS=true -DBUILD_TEST=true -DWEBSOCKET=true -DBUILD_TAOSX=false -DJEMALLOC_ENABLED=0 -DCMAKE_EXPORT_COMPILE_COMMANDS=1 -DCMAKE_BUILD_TYPE=Release -DBUILD_CONTRIB=false -DBUILD_PYUDF=OFF && make build_externals -j\$(nproc) && make -j && bash ${LIBTAOSWS_SCRIPT} ${REP_DIR} ${REP_DIR}/debug || exit 1"
+        --rm --ulimit core=-1 ${DOCKER_IMAGE_NAME:-harbor.tdengine.net/tsdb-ci/tdengine-ci:0.5} sh -c ". /security/salt_env.sh || exit 1;cd $REP_DIR;apt update -y && apt install groff patchelf libltdl7 -y || exit 1;rm -rf debug;mkdir -p debug;cd debug;cmake .. $BUILD_HTTP_OPT $BUILD_FQ_RUNTIME_OPT $ORACLE_19C_CMAKE -DBUILD_COVERAGE=ON -DBUILD_TOOLS=true -DBUILD_TEST=true -DWEBSOCKET=true -DBUILD_TAOSX=false -DJEMALLOC_ENABLED=0 -DCMAKE_EXPORT_COMPILE_COMMANDS=1 -DCMAKE_BUILD_TYPE=Release -DBUILD_CONTRIB=false -DBUILD_PYUDF=OFF && make build_externals -j\$(nproc) && make -j && bash ${LIBTAOSWS_SCRIPT} ${REP_DIR} ${REP_DIR}/debug${ADAPTER_BUILD_CMD} || exit 1"
     # -v ${REP_REAL_PATH}/community/contrib/jemalloc/:${REP_DIR}/community/contrib/jemalloc \
 
 
@@ -164,11 +202,11 @@ docker run \
     -v $REP_MOUNT_PARAM \
     -v /root/.cos-local.1:/root/.cos-local.2 \
     -v ${REP_REAL_PATH}/enterprise/contrib/grant-lib:${REP_DIR}/enterprise/contrib/grant-lib \
-    -v ${REP_REAL_PATH}/community/tools/taosadapter:${REP_DIR}/community/tools/taosadapter \
+    -v ${ADAPTER_SRC_DIR}:${ADAPTER_CONTAINER_DIR} \
     -v ${REP_REAL_PATH}/community/tools/taosws-rs:${REP_DIR}/community/tools/taosws-rs \
     -v ${REP_REAL_PATH}/community/tools/taosws-rs/target:${REP_DIR}/community/tools/taosws-rs/target \
     -v ${WORKDIR}/security:/security:ro \
-    --rm --ulimit core=-1 ${DOCKER_IMAGE_NAME:-harbor.tdengine.net/tsdb-ci/tdengine-ci:0.5} sh -c ". /security/salt_env.sh || exit 1;cd $REP_DIR;apt update -y && apt install groff patchelf libltdl7 -y || exit 1;rm -rf debug;mkdir -p debug;cd debug;cmake ..  $BUILD_HTTP_OPT $BUILD_FQ_RUNTIME_OPT $ORACLE_19C_CMAKE -DBUILD_COVERAGE=ON -DBUILD_TOOLS=true -DBUILD_TEST=true -DWEBSOCKET=true   -DBUILD_SANITIZER=1  -DTOOLS_SANITIZE=true -DCMAKE_BUILD_TYPE=Debug -DTOOLS_BUILD_TYPE=Debug -DBUILD_TAOSX=false -DJEMALLOC_ENABLED=0 -DBUILD_CONTRIB=false -DBUILD_PYUDF=OFF && make build_externals -j\$(nproc) && make -j && bash ${LIBTAOSWS_SCRIPT} ${REP_DIR} ${REP_DIR}/debug || exit 1 "
+    --rm --ulimit core=-1 ${DOCKER_IMAGE_NAME:-harbor.tdengine.net/tsdb-ci/tdengine-ci:0.5} sh -c ". /security/salt_env.sh || exit 1;cd $REP_DIR;apt update -y && apt install groff patchelf libltdl7 -y || exit 1;rm -rf debug;mkdir -p debug;cd debug;cmake ..  $BUILD_HTTP_OPT $BUILD_FQ_RUNTIME_OPT $ORACLE_19C_CMAKE -DBUILD_COVERAGE=ON -DBUILD_TOOLS=true -DBUILD_TEST=true -DWEBSOCKET=true   -DBUILD_SANITIZER=1  -DTOOLS_SANITIZE=true -DCMAKE_BUILD_TYPE=Debug -DTOOLS_BUILD_TYPE=Debug -DBUILD_TAOSX=false -DJEMALLOC_ENABLED=0 -DBUILD_CONTRIB=false -DBUILD_PYUDF=OFF && make build_externals -j\$(nproc) && make -j && bash ${LIBTAOSWS_SCRIPT} ${REP_DIR} ${REP_DIR}/debug${ADAPTER_BUILD_CMD} || exit 1 "
 
 mv  ${REP_REAL_PATH}/debug  ${WORKDIR}/debugSan
 date

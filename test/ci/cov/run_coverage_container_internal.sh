@@ -426,10 +426,11 @@ if fq_ci_needs_databases "$cmd" && [[ "${FQ_CI_CONTAINER_ENV:-1}" == "1" ]]; the
         echo "ERROR: FQ cert dir missing: ${fq_cert_dir}" >&2
         exit 1
     fi
-    # Tasks that omit FQ_REQUIRED_SERVICES still talk to MySQL, PostgreSQL,
-    # Influx and SQL Server. Leave Oracle off unless the task asks for it.
+    # Tasks that omit FQ_REQUIRED_SERVICES still walk every provider, including
+    # Oracle. Match tsdb-ci and ExtSrcEnv: default to all five services. Leaving
+    # Oracle off makes type-mapping and other multi-source cases skip entirely.
     if [[ "$cmd" != *FQ_REQUIRED_SERVICES=* ]]; then
-        fq_default_services=(-e FQ_REQUIRED_SERVICES=mysql,pg,influx,sqlserver)
+        fq_default_services=(-e FQ_REQUIRED_SERVICES=mysql,pg,influx,sqlserver,oracle)
     fi
     export FQ_CI_PLACEMENT="${FQ_CI_PLACEMENT:-local-first}"
     # Do not share /tmp/tsdb-fq-ci-slots. That directory also holds the tsdb
