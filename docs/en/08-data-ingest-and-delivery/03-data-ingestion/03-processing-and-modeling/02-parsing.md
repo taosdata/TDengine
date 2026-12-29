@@ -15,7 +15,7 @@ import Link from '@docusaurus/Link';
 
 :::note
 
-For data ingestion tasks, JSON row parsing errors and supported mapping type conversion errors are handled by **Parse Error** under **Error Handling Policy**. The default is Archive; Skip and Break are also available. Some UDT evaluation failures or inputs not reported through row-error handling may still be logged or produce no output. A successful preview does not prove that runtime policies or every input are valid.
+For data ingestion tasks, JSON row parsing errors and supported mapping type conversion errors are handled by **Parse Error** under **Error Handling Policy**. The default is Archive; Skip and Break are also available. Except for the primary timestamp column, unparsable values in mapping type conversions are written as NULL and keep the record; they are not counted as row errors. Only true conversion errors are rejected. Some UDT evaluation failures or inputs not reported through row-error handling may still be logged or produce no output. A successful preview does not prove that runtime policies or every input are valid.
 
 :::
 
