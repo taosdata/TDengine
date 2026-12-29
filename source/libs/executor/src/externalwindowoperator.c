@@ -41,6 +41,11 @@ typedef struct SBlockList {
   int32_t            blockRowNumThreshold;
 } SBlockList;
 
+typedef struct SExtWinRowRange {
+  int32_t start;
+  int32_t rows;
+} SExtWinRowRange;
+
 
 typedef int32_t (*extWinGetWinFp)(SOperatorInfo*, int64_t*, int32_t*, SDataBlockInfo*, SExtWinTimeWindow**, int32_t*);
 
@@ -72,6 +77,8 @@ typedef struct SExtWindowStat {
   int64_t windowConditionEvals;
   int64_t broadcastPreparationCopies;
   int64_t broadcastStageCapacityPeak;
+  int64_t aggPostProjectionCalls;
+  int64_t aggPostProjectionColsCopied;
 #endif
 } SExtWindowStat;
 
@@ -215,6 +222,9 @@ typedef struct SExternalWindowOperator {
   SOptrBasicInfo     binfo;
   SExprSupp          scalarSupp;
   SExprSupp          projSupp;
+  bool               projSuppBatchable;  // projSupp has no row/lineage-dependent functions
+  int32_t*           pProjWriteSlots;    // unique output slots written by projSupp in slice copy-back
+  int32_t            numOfProjWriteSlots;
   int32_t            primaryTsIndex;
   EExtWinMode        mode;
   EFillMode          fillMode;
@@ -1291,6 +1301,7 @@ static void destroyExternalWindowOperatorInfo(void* param) {
   blockDataDestroy(pInfo->pTmpBlock);
   blockDataDestroy(pInfo->pProjTmpBlock);
   blockDataDestroy(pInfo->pEmptyInputBlock);
+  taosMemoryFreeClear(pInfo->pProjWriteSlots);
 
   extWinDestroyBlkNode(pInfo, pInfo->pLastBlkNode);
   if (pInfo->pFreeBlocks) {
@@ -3179,10 +3190,135 @@ static int32_t extWinInitExprSupp(SExprSupp* pExprSupp, SNodeList* pNodeList, SE
   return initExprSupp(pExprSupp, pExprInfo, num, &pTaskInfo->storageAPI.functionStore);
 }
 
+static bool extWinFuncParamIsConstant(const SFunctionNode* pFunc, int32_t paramIdx) {
+  if (pFunc == NULL || pFunc->pParameterList == NULL) {
+    return false;
+  }
+  SListCell* pCell = pFunc->pParameterList->pHead;
+  for (int32_t i = 0; pCell != NULL && i < paramIdx; ++i) {
+    pCell = pCell->pNext;
+  }
+  if (pCell == NULL || pCell->pNode == NULL) {
+    return false;
+  }
+  ENodeType type = nodeType(pCell->pNode);
+  return type == QUERY_NODE_VALUE || type == QUERY_NODE_REMOTE_VALUE;
+}
+
+static EDealRes extWinCheckBatchableExprNode(SNode* pNode, void* pContext) {
+  if (QUERY_NODE_FUNCTION == nodeType(pNode)) {
+    const SFunctionNode* pFunc = (const SFunctionNode*)pNode;
+    int32_t functionId = pFunc->funcId;
+    // Placeholder, row/lineage dependent and per-call stateful functions
+    // (e.g. RAND with a constant seed resets per invocation) resolve their
+    // context per call, so they must keep the single-range projection path.
+    if (fmIsPlaceHolderFunc(functionId) || fmIsIndefiniteRowsFunc(functionId) ||
+        fmIsProcessByRowFunc(functionId) || FUNCTION_TYPE_RAND == pFunc->funcType ||
+        fmIsVolatileFunc(functionId) || fmIsUserDefinedFunc(functionId)) {
+      *(bool*)pContext = false;
+      return DEAL_RES_END;
+    }
+    // weekFunction and maskPartialFunction read their mode/length arguments
+    // from row 0 of the materialized parameter column. Batching rows from
+    // different windows would apply the first window's argument to every row,
+    // so only allow batching when those arguments are constant literals.
+    if (FUNCTION_TYPE_WEEK == pFunc->funcType) {
+      if (LIST_LENGTH(pFunc->pParameterList) >= 2 && !extWinFuncParamIsConstant(pFunc, 1)) {
+        *(bool*)pContext = false;
+        return DEAL_RES_END;
+      }
+    } else if (FUNCTION_TYPE_MASK_PARTIAL == pFunc->funcType) {
+      if (!extWinFuncParamIsConstant(pFunc, 1) || !extWinFuncParamIsConstant(pFunc, 2)) {
+        *(bool*)pContext = false;
+        return DEAL_RES_END;
+      }
+    }
+  }
+  return DEAL_RES_CONTINUE;
+}
+
+static bool extWinProjSuppCanBatch(const SExprSupp* pSupp) {
+  bool batchable = true;
+  for (int32_t i = 0; i < pSupp->numOfExprs && batchable; ++i) {
+    const SExprInfo* pExpr = &pSupp->pExprInfo[i];
+    if (pExpr->pExpr == NULL) {
+      continue;
+    }
+
+    SNode* pRoot = NULL;
+    if (QUERY_NODE_OPERATOR == pExpr->pExpr->nodeType) {
+      pRoot = pExpr->pExpr->_optrRoot.pRootNode;
+    } else if (QUERY_NODE_FUNCTION == pExpr->pExpr->nodeType) {
+      pRoot = (SNode*)pExpr->pExpr->_function.pFunctNode;
+    }
+    if (pRoot != NULL) {
+      nodesWalkExpr(pRoot, extWinCheckBatchableExprNode, &batchable);
+    }
+  }
+  return batchable;
+}
+
+// A column reference whose source slot equals its target slot is a pass-through
+// column (e.g. _wstart): the slice already holds the same data, so it does not
+// need to be copied back to the output block.
+static bool extWinIsPassThroughColumnExpr(const SExprInfo* pExpr) {
+  if (pExpr == NULL || pExpr->pExpr == NULL || pExpr->pExpr->nodeType != QUERY_NODE_COLUMN ||
+      pExpr->base.numOfParams < 1 || pExpr->base.pParam == NULL) {
+    return false;
+  }
+  const SFunctParam* pParam = &pExpr->base.pParam[0];
+  if (pParam->type != FUNC_PARAM_TYPE_COLUMN || pParam->pCol == NULL) {
+    return false;
+  }
+  return pParam->pCol->slotId == pExpr->base.resSchema.slotId;
+}
+
+static int32_t extWinPrepareProjSupp(SExternalWindowOperator* pExtW) {
+  taosMemoryFreeClear(pExtW->pProjWriteSlots);
+  pExtW->numOfProjWriteSlots = 0;
+  pExtW->projSuppBatchable = pExtW->projSupp.pExprInfo == NULL || extWinProjSuppCanBatch(&pExtW->projSupp);
+
+  int32_t    numOfExprs = pExtW->projSupp.numOfExprs;
+  SExprInfo* pExprInfo = pExtW->projSupp.pExprInfo;
+  if (pExprInfo == NULL || numOfExprs <= 0) {
+    return TSDB_CODE_SUCCESS;
+  }
+
+  int32_t* pWriteSlots = taosMemoryCalloc(numOfExprs, sizeof(int32_t));
+  if (pWriteSlots == NULL) {
+    return terrno;
+  }
+  int32_t numOfWriteSlots = 0;
+  for (int32_t k = 0; k < numOfExprs; ++k) {
+    int32_t slotId = pExprInfo[k].base.resSchema.slotId;
+    if (slotId < 0 || extWinIsPassThroughColumnExpr(&pExprInfo[k])) {
+      continue;
+    }
+    bool duplicated = false;
+    for (int32_t prev = 0; prev < numOfWriteSlots; ++prev) {
+      if (pWriteSlots[prev] == slotId) {
+        duplicated = true;
+        break;
+      }
+    }
+    if (!duplicated) {
+      pWriteSlots[numOfWriteSlots++] = slotId;
+    }
+  }
+  if (numOfWriteSlots == 0) {
+    taosMemoryFree(pWriteSlots);
+  } else {
+    pExtW->pProjWriteSlots = pWriteSlots;
+    pExtW->numOfProjWriteSlots = numOfWriteSlots;
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
 static int32_t resetExternalWindowExprSupp(SExternalWindowOperator* pExtW, SExecTaskInfo* pTaskInfo,
                                            SExternalWindowPhysiNode* pPhynode) {
   int32_t code = 0, lino = 0;
   SNodeList* pNodeList = NULL;
+  pExtW->projSuppBatchable = true;
   if (pExtW->mode == EEXT_MODE_SCALAR) {
     pNodeList = pPhynode->window.pProjs;
   } else {
@@ -3195,6 +3331,13 @@ static int32_t resetExternalWindowExprSupp(SExternalWindowOperator* pExtW, SExec
     code =
         resetExprSupp(&pExtW->projSupp, pTaskInfo, pPhynode->window.pProjs, NULL, &pTaskInfo->storageAPI.functionStore);
     QUERY_CHECK_CODE(code, lino, _error);
+  }
+  if (pExtW->mode == EEXT_MODE_AGG || pExtW->mode == EEXT_MODE_INDEFR_FUNC) {
+    code = extWinPrepareProjSupp(pExtW);
+    QUERY_CHECK_CODE(code, lino, _error);
+  } else {
+    taosMemoryFreeClear(pExtW->pProjWriteSlots);
+    pExtW->numOfProjWriteSlots = 0;
   }
   QUERY_CHECK_CODE(code, lino, _error);
   pExtW->lastGrpIdx = INT32_MAX;
@@ -3229,6 +3372,8 @@ static void extWinLogAndResetRequestStat(SExternalWindowOperator* pExtW, const c
   pExtW->stat.windowConditionEvals = 0;
   pExtW->stat.broadcastPreparationCopies = 0;
   pExtW->stat.broadcastStageCapacityPeak = 0;
+  pExtW->stat.aggPostProjectionCalls = 0;
+  pExtW->stat.aggPostProjectionColsCopied = 0;
 #endif
 }
 
@@ -4077,6 +4222,29 @@ static SResultRow* extWinFindAdjacentFillRow(SExternalWindowOperator* pExtW, SEx
   return NULL;
 }
 
+// Overwriting a var-length row that is not the last row resets the column
+// payload length to that row's offset (colDataSetValOrCover), which truncates
+// every row written after it. Keep var-length value-fill targets on the
+// per-row path so each fill row is rewritten as soon as it is appended.
+static bool extWinHasVarLenValueFillTarget(const SExternalWindowOperator* pExtW) {
+  if (!extWinUsesValueFillMode(pExtW->fillMode) || pExtW->pFillValues == NULL ||
+      pExtW->fillMatchInfo.pList == NULL) {
+    return false;
+  }
+
+  int32_t matchNum = (int32_t)taosArrayGetSize(pExtW->fillMatchInfo.pList);
+  for (int32_t i = 0; i < matchNum; ++i) {
+    const SColMatchItem* pItem = taosArrayGet(pExtW->fillMatchInfo.pList, i);
+    if (pItem == NULL || !pItem->needOutput || pItem->dstSlotId < 0) {
+      continue;
+    }
+    if (IS_VAR_DATA_TYPE(pItem->dataType.type)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 static int32_t extWinApplyValueFill(SExternalWindowOperator* pExtW, SSDataBlock* pBlock, int32_t startRow,
                                     int32_t numOfRows) {
   if (pExtW->pFillValues == NULL || pExtW->fillMatchInfo.pList == NULL) {
@@ -4128,8 +4296,24 @@ static int32_t extWinApplyAggPostProjection(SOperatorInfo* pOperator, SExternalW
     return TSDB_CODE_INVALID_PARA;
   }
 
+  SExprInfo* pExprInfo = pExtW->projSupp.pExprInfo;
+  int32_t    numOfExprs = pExtW->projSupp.numOfExprs;
+#if defined(BUILD_TEST)
+  ++pExtW->stat.aggPostProjectionCalls;
+#endif
+
+  // Fast path: the requested range is the whole block, which is the common case
+  // for a freshly assembled output block (including batched fill rows). Project
+  // in place; the scratch block copy and the per-column copy-back are both
+  // unnecessary because pBlock holds exactly the rows being projected.
+  if (startRow == 0 && numOfRows == pBlock->info.rows) {
+    TAOS_CHECK_EXIT(projectApplyFunctions(pExprInfo, pBlock, pBlock, pExtW->projSupp.pCtx, numOfExprs, NULL,
+                                          GET_STM_RTINFO(pOperator->pTaskInfo), pOperator->pTaskInfo));
+    goto _exit;
+  }
+
   // Lazy-init a reusable block with the same schema as pBlock to avoid
-  // allocating a new block on every call (which happens once per filled row).
+  // allocating a new block on every call.
   if (pExtW->pProjTmpBlock == NULL) {
     TAOS_CHECK_EXIT(createOneDataBlock(pBlock, false, &pExtW->pProjTmpBlock));
   }
@@ -4138,22 +4322,25 @@ static int32_t extWinApplyAggPostProjection(SOperatorInfo* pOperator, SExternalW
   TAOS_CHECK_EXIT(blockDataMergeNRows(pExtW->pProjTmpBlock, pBlock, startRow, numOfRows));
 
   SSDataBlock* pSlice = pExtW->pProjTmpBlock;
-  TAOS_CHECK_EXIT(projectApplyFunctions(pExtW->projSupp.pExprInfo, pSlice, pSlice, pExtW->projSupp.pCtx,
-                                        pExtW->projSupp.numOfExprs, NULL,
+  TAOS_CHECK_EXIT(projectApplyFunctions(pExprInfo, pSlice, pSlice, pExtW->projSupp.pCtx, numOfExprs, NULL,
                                         GET_STM_RTINFO(pOperator->pTaskInfo), pOperator->pTaskInfo));
 
-  int32_t numOfCols = taosArrayGetSize(pBlock->pDataBlock);
-  // TODO(perf): only copy back the slots actually written by projSupp, not all columns.
-  // Passthrough columns (_wstart, group keys, etc.) are unchanged in pSlice and
-  // do not need to be re-written to pBlock.
-  for (int32_t i = 0; i < numOfCols; ++i) {
-    SColumnInfoData* pDstCol = taosArrayGet(pBlock->pDataBlock, i);
-    SColumnInfoData* pSrcCol = taosArrayGet(pSlice->pDataBlock, i);
+  // Only copy back the slots actually written by projSupp. Passthrough columns
+  // (_wstart, group keys, etc.) are unchanged in pSlice and do not need to be
+  // re-written to pBlock; the unique write-slot list is prepared once per
+  // projection setup so each slice does a linear walk.
+  for (int32_t k = 0; k < pExtW->numOfProjWriteSlots; ++k) {
+    int32_t slotId = pExtW->pProjWriteSlots[k];
+    SColumnInfoData* pDstCol = taosArrayGet(pBlock->pDataBlock, slotId);
+    SColumnInfoData* pSrcCol = taosArrayGet(pSlice->pDataBlock, slotId);
     if (pDstCol == NULL || pSrcCol == NULL) {
       continue;
     }
 
     TAOS_CHECK_EXIT(colDataAssignNRows(pDstCol, startRow, pSrcCol, 0, numOfRows));
+#if defined(BUILD_TEST)
+    ++pExtW->stat.aggPostProjectionColsCopied;
+#endif
   }
 
 _exit:
@@ -4161,7 +4348,8 @@ _exit:
 }
 
 static int32_t extWinAppendAggFilledRow(SOperatorInfo* pOperator, SExternalWindowOperator* pExtW,
-                                        SExtWinCalcGrpCtx* pCCtx, SExtWinTimeWindow* pWin, SResultRow* pSrcRow) {
+                                        SExtWinCalcGrpCtx* pCCtx, SExtWinTimeWindow* pWin, SResultRow* pSrcRow,
+                                        bool applyPostProcess) {
   int32_t         code = TSDB_CODE_SUCCESS;
   int32_t         lino = 0;
   SSDataBlock*    pBlock = pExtW->binfo.pRes;
@@ -4287,9 +4475,11 @@ static int32_t extWinAppendAggFilledRow(SOperatorInfo* pOperator, SExternalWindo
     }
 
     pBlock->info.rows += 1;
-    TAOS_CHECK_EXIT(extWinApplyAggPostProjection(pOperator, pExtW, pBlock, startRow, 1));
-    if (extWinUsesValueFillMode(pExtW->fillMode)) {
-      TAOS_CHECK_EXIT(extWinApplyValueFill(pExtW, pBlock, startRow, 1));
+    if (applyPostProcess) {
+      TAOS_CHECK_EXIT(extWinApplyAggPostProjection(pOperator, pExtW, pBlock, startRow, 1));
+      if (extWinUsesValueFillMode(pExtW->fillMode)) {
+        TAOS_CHECK_EXIT(extWinApplyValueFill(pExtW, pBlock, startRow, 1));
+      }
     }
     TAOS_CHECK_EXIT(extWinAppendWinIdx(pTaskInfo, pExtW->pWinRowIdx, pBlock, pCCtx->outWinIdx, 1));
     return code;
@@ -4361,9 +4551,11 @@ static int32_t extWinAppendAggFilledRow(SOperatorInfo* pOperator, SExternalWindo
     }
   }
 
-  TAOS_CHECK_EXIT(extWinApplyAggPostProjection(pOperator, pExtW, pBlock, startRow, pSrcRow->numOfRows));
-  if (extWinUsesValueFillMode(pExtW->fillMode)) {
-    TAOS_CHECK_EXIT(extWinApplyValueFill(pExtW, pBlock, startRow, pSrcRow->numOfRows));
+  if (applyPostProcess) {
+    TAOS_CHECK_EXIT(extWinApplyAggPostProjection(pOperator, pExtW, pBlock, startRow, pSrcRow->numOfRows));
+    if (extWinUsesValueFillMode(pExtW->fillMode)) {
+      TAOS_CHECK_EXIT(extWinApplyValueFill(pExtW, pBlock, startRow, pSrcRow->numOfRows));
+    }
   }
 
   TAOS_CHECK_EXIT(extWinAppendWinIdx(pTaskInfo, pExtW->pWinRowIdx, pBlock, pCCtx->outWinIdx, pSrcRow->numOfRows));
@@ -5595,7 +5787,7 @@ static int32_t extWinNonAggOutputSingleGrpRes(SOperatorInfo* pOperator, SExterna
         SArray* pSavedIdx = pExtW->pWinRowIdx;
         pExtW->binfo.pRes = pFillBlock;
         pExtW->pWinRowIdx = pFillIdx;
-        code = extWinAppendAggFilledRow(pOperator, pExtW, pCCtx, pWin, NULL);
+        code = extWinAppendAggFilledRow(pOperator, pExtW, pCCtx, pWin, NULL, true);
         pExtW->binfo.pRes = pSavedBlock;
         pExtW->pWinRowIdx = pSavedIdx;
         TAOS_CHECK_EXIT(code);
@@ -6248,6 +6440,7 @@ static int32_t extWinAggOutputSingleCGrpRes(SOperatorInfo* pOperator, SExternalW
   }
   SExtWinCalcGrpCtx* pCCtx = pTGrpCtx->pCCtx;
   int32_t            numOfWin = taosArrayGetSize(pCCtx->pWins);
+  SArray*            pFillRanges = NULL;
 
   if (pExtW->fillMode == FILL_MODE_NONE) {
     for (; pCCtx->outWinIdx < numOfWin && (pExtW->isDynWindow || pCCtx->outWinNum < pCCtx->outWinTotalNum);
@@ -6326,6 +6519,13 @@ static int32_t extWinAggOutputSingleCGrpRes(SOperatorInfo* pOperator, SExternalW
   }
 
   bool               emitAllWins = extWinShouldEmitAllWindows(pExtW, pCCtx);
+  // Batch post-projection over all rows appended to this output block instead of
+  // projecting each filled row separately. Filled rows keep their value fill
+  // ranges so value fill still applies after projection, and only to fill rows.
+  bool               deferPostProc = pExtW->projSuppBatchable && pExtW->projSupp.pExprInfo != NULL &&
+                       !extWinHasVarLenValueFillTarget(pExtW);
+  bool               collectFillRanges = deferPostProc && extWinUsesValueFillMode(pExtW->fillMode);
+  int32_t            rowsBeforePostProc = (int32_t)pBlock->info.rows;
 
   // For vtable COLS merge (isDynWindow), iterate all windows including empty ones to output NULL placeholder rows;
   // for normal queries, stop at outWinTotalNum (windows with actual results).
@@ -6355,7 +6555,25 @@ static int32_t extWinAggOutputSingleCGrpRes(SOperatorInfo* pOperator, SExternalW
       } else if (pExtW->fillMode == FILL_MODE_NEXT) {
         pFillRow = extWinFindAdjacentFillRow(pExtW, pCCtx, pCCtx->outWinIdx, true);
       }
-      TAOS_CHECK_EXIT(extWinAppendAggFilledRow(pOperator, pExtW, pCCtx, pWin, pFillRow));
+      int32_t fillStartRow = (int32_t)pBlock->info.rows;
+      TAOS_CHECK_EXIT(extWinAppendAggFilledRow(pOperator, pExtW, pCCtx, pWin, pFillRow, !deferPostProc));
+      if (collectFillRanges) {
+        int32_t fillRows = (int32_t)pBlock->info.rows - fillStartRow;
+        if (fillRows > 0) {
+          if (pFillRanges == NULL) {
+            pFillRanges = taosArrayInit(8, sizeof(SExtWinRowRange));
+            TSDB_CHECK_NULL(pFillRanges, code, lino, _exit, terrno);
+          }
+          int32_t          numRanges = (int32_t)taosArrayGetSize(pFillRanges);
+          SExtWinRowRange* pLast = numRanges > 0 ? taosArrayGet(pFillRanges, numRanges - 1) : NULL;
+          if (pLast != NULL && pLast->start + pLast->rows == fillStartRow) {
+            pLast->rows += fillRows;
+          } else {
+            SExtWinRowRange range = {.start = fillStartRow, .rows = fillRows};
+            TAOS_CHECK_EXIT(taosArrayPush(pFillRanges, &range) == NULL ? terrno : TSDB_CODE_SUCCESS);
+          }
+        }
+      }
       pCCtx->outWinNum++;
 
       if (pBlock->info.rows >= pOperator->resultInfo.threshold) {
@@ -6379,13 +6597,30 @@ static int32_t extWinAggOutputSingleCGrpRes(SOperatorInfo* pOperator, SExternalW
 
     int32_t startRow = pBlock->info.rows;
     pBlock->info.rows += pRow->numOfRows;
-    TAOS_CHECK_EXIT(extWinApplyAggPostProjection(pOperator, pExtW, pBlock, startRow, pRow->numOfRows));
+    if (!deferPostProc) {
+      TAOS_CHECK_EXIT(extWinApplyAggPostProjection(pOperator, pExtW, pBlock, startRow, pRow->numOfRows));
+    }
 
     TAOS_CHECK_EXIT(extWinAppendWinIdx(pOperator->pTaskInfo, pExtW->pWinRowIdx, pBlock, pRow->winIdx, pRow->numOfRows));
 
     if (pBlock->info.rows >= pOperator->resultInfo.threshold) {
       ++pCCtx->outWinIdx;
       break;
+    }
+  }
+
+  if (deferPostProc) {
+    int32_t rowsEnd = (int32_t)pBlock->info.rows;
+    if (rowsEnd > rowsBeforePostProc) {
+      TAOS_CHECK_EXIT(extWinApplyAggPostProjection(pOperator, pExtW, pBlock, rowsBeforePostProc,
+                                                   rowsEnd - rowsBeforePostProc));
+      if (pFillRanges != NULL) {
+        int32_t numRanges = (int32_t)taosArrayGetSize(pFillRanges);
+        for (int32_t i = 0; i < numRanges; ++i) {
+          SExtWinRowRange* pRange = taosArrayGet(pFillRanges, i);
+          TAOS_CHECK_EXIT(extWinApplyValueFill(pExtW, pBlock, pRange->start, pRange->rows));
+        }
+      }
     }
   }
 
@@ -6396,6 +6631,7 @@ static int32_t extWinAggOutputSingleCGrpRes(SOperatorInfo* pOperator, SExternalW
   }
 
 _exit:
+  taosArrayDestroy(pFillRanges);
 
   if (code != TSDB_CODE_SUCCESS) {
     qError("%s failed at line %d since %s", __func__, lino, tstrerror(code));
@@ -9112,6 +9348,22 @@ int32_t extWinTestGetBroadcastWork(SOperatorInfo* pOperator, int64_t* pCopies, c
   return TSDB_CODE_SUCCESS;
 }
 
+int32_t extWinTestGetAggPostProjectionStat(SOperatorInfo* pOperator, int64_t* pCalls, int64_t* pColsCopied) {
+  SExternalWindowOperator* pExtW = extWinGetCoreInfo(pOperator);
+  if (pExtW == NULL || pCalls == NULL || pColsCopied == NULL) return TSDB_CODE_INVALID_PARA;
+  *pCalls = pExtW->stat.aggPostProjectionCalls;
+  *pColsCopied = pExtW->stat.aggPostProjectionColsCopied;
+  return TSDB_CODE_SUCCESS;
+}
+
+bool extWinTestExprTreeCanBatch(SNode* pRoot) {
+  bool batchable = true;
+  if (pRoot != NULL) {
+    nodesWalkExpr(pRoot, extWinCheckBatchableExprNode, &batchable);
+  }
+  return batchable;
+}
+
 int32_t extWinTestGetBroadcastKeyIndex(SOperatorInfo* pOperator, bool* pAttempted, int64_t* pBytes,
                                        int32_t* pPositions) {
   SExternalWindowOperator* pExtW = extWinGetCoreInfo(pOperator);
@@ -9533,7 +9785,9 @@ int32_t createExternalWindowOperator(SOperatorInfo* pDownstream, SPhysiNode* pNo
       code = extWinInitExprSupp(&pExtW->projSupp, pPhynode->window.pProjs, pTaskInfo);
       QUERY_CHECK_CODE(code, lino, _error);
     }
-    
+    code = extWinPrepareProjSupp(pExtW);
+    QUERY_CHECK_CODE(code, lino, _error);
+
     size_t keyBufSize = sizeof(int64_t) * 2 + POINTER_BYTES;
     initResultSizeInfo(&pOperator->resultInfo, 4096);
     //code = blockDataEnsureCapacity(pExtW->binfo.pRes, pOperator->resultInfo.capacity);
@@ -9606,6 +9860,8 @@ int32_t createExternalWindowOperator(SOperatorInfo* pDownstream, SPhysiNode* pNo
       code = extWinInitExprSupp(&pExtW->projSupp, pPhynode->window.pProjs, pTaskInfo);
       QUERY_CHECK_CODE(code, lino, _error);
     }
+    code = extWinPrepareProjSupp(pExtW);
+    QUERY_CHECK_CODE(code, lino, _error);
     pOperator->exprSupp.hasWindowOrGroup = false;
     for (int32_t i = 0; i < numOfExpr; ++i) {
       EFunctionType type = fmGetFuncTypeFromId(pOperator->exprSupp.pCtx[i].functionId);
