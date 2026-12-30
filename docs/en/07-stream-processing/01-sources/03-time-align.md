@@ -23,7 +23,7 @@ For each virtual subtable, the stream merges timestamps and fills values before 
 
 **Specify alignment separately in the calculation query.** When you group by `tbname`, `%%tbname` refers to the underlying table for the group. Repeat `TIME_ALIGN` and the relevant `WHERE` conditions in `AS SELECT` if the report needs the same alignment and filtering.
 
-- Both the trigger and the calculation query in a stream support only `PREV` and `PREV(duration)`. [Ordinary TIME_ALIGN queries](../../05-tdengine-sql/04-data-query/03-function.md#time_align) also support `NEXT`, `LINEAR` and `LINEAR(duration)`.
+- Both the trigger and the calculation query in a stream support only `PREV` and `PREV(duration)`. [Ordinary TIME_ALIGN queries](../../05-tdengine-sql/04-data-query/03-function/11-table.md#time_align) also support `NEXT`, `LINEAR` and `LINEAR(duration)`.
 - An aligned trigger rejects `%%trows` and the combination of `PERIOD` with `PRE_FILTER`. With `PERIOD` alone, the selected sources determine whether input arrived.
 - Columns that supply values, timestamps, grouping keys, or filters must resolve to local sources. You can recreate the stream if the source table or database of an unused column has been dropped.
 

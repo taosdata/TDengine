@@ -20,7 +20,7 @@ TDengine 在标准 SQL 之上，针对时序与物联网场景扩展了标签过
   算术、比较、逻辑、位运算、JSON 与集合运算等。详见 [运算符](../05-tdengine-sql/04-data-query/02-operators.md)。
 
 - **聚合与函数**
-  `COUNT` / `AVG` / `MAX` 等统计聚合，选择、数学、时间、时序专用等内置函数，以及表函数。详见 [内置函数](../05-tdengine-sql/04-data-query/03-function.md)。
+  `COUNT` / `AVG` / `MAX` 等统计聚合，选择、数学、时间、时序专用等内置函数，以及表函数。详见 [内置函数](../05-tdengine-sql/04-data-query/03-function/index.mdx)。
 
 - **标签与分片**
   按标签过滤；`GROUP BY` / `PARTITION BY` / `tbname` / `SLIMIT` 按设备或标签聚合与限流。详见 [基础查询](../05-tdengine-sql/04-data-query/01-query.md)。
@@ -560,7 +560,7 @@ WHERE ts >= "2017-07-14 10:40:00"
 
 - [基础查询](../05-tdengine-sql/04-data-query/01-query.md)：`SELECT` 语句语法、常用子句与查询示例
 - [运算符](../05-tdengine-sql/04-data-query/02-operators.md)：算术、位运算、比较、逻辑等运算符
-- [内置函数](../05-tdengine-sql/04-data-query/03-function.md)：内置函数分类、语法与使用说明
+- [内置函数](../05-tdengine-sql/04-data-query/03-function/index.mdx)：内置函数分类、语法与使用说明
 - [特色查询](../05-tdengine-sql/04-data-query/04-distinguished.md)：时序数据特有的查询功能（多种窗口等）
 - [关联查询](../05-tdengine-sql/04-data-query/05-join.md)：关联查询（JOIN）概念、类型、语法与限制
 - [联邦查询](../05-tdengine-sql/04-data-query/06-federated-query.md)：跨数据源查询、外部数据源管理与虚拟表外部列引用

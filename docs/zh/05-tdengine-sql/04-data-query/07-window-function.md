@@ -147,7 +147,7 @@ ORDER BY ts;
 | --- | --- |
 | `CSUM(expr)` | 按窗口排序，在分区内从第一行到当前行计算累加和 |
 
-`CSUM` 仅支持 `ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW` 帧；省略帧时自动使用该帧。更多说明见 [CSUM](./03-function.md#csum)。
+`CSUM` 仅支持 `ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW` 帧；省略帧时自动使用该帧。更多说明见 [CSUM](./03-function/09-time-series.md#csum)。
 
 ### 序号类窗口函数
 
@@ -187,7 +187,7 @@ ORDER BY ts;
 - `NTH_VALUE` 的 `n` 必须 ≥ `1`；当第 `n` 行不存在时返回 `NULL`。
 
 :::note
-`LAG` / `LEAD` 也可以 **不带** `OVER` 子句使用，此时按输入结果集的行序计算，详见 [LAG](./03-function.md#lag)。两种用法的参数规则略有差异：不带 `OVER` 时 `offset` 必须为大于 `0` 的整数，带 `OVER` 时 `offset` 可以为 `0`。
+`LAG` / `LEAD` 也可以 **不带** `OVER` 子句使用，此时按输入结果集的行序计算，详见 [LAG](./03-function/09-time-series.md#lag)。两种用法的参数规则略有差异：不带 `OVER` 时 `offset` 必须为大于 `0` 的整数，带 `OVER` 时 `offset` 可以为 `0`。
 :::
 
 ## 与其他分组/窗口方式的对比

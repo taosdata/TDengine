@@ -23,7 +23,7 @@ FROM TABLE(TIME_ALIGN(TABLE [db_name.]virtual_table [, output_raw] [, 'column_li
 
 **计算查询需要单独指定对齐规则。** 按 `tbname` 分组后，`%%tbname` 指向实际表。若报表也需要对齐和过滤，在 `AS SELECT` 中再写一次 `TIME_ALIGN` 和对应的 `WHERE` 条件。
 
-- 流的触发源和计算查询都只支持 `PREV` 和 `PREV(duration)`。在[普通 TIME_ALIGN 查询](../../05-tdengine-sql/04-data-query/03-function.md#time_align)中还可用 `NEXT`、`LINEAR` 和 `LINEAR(duration)`。
+- 流的触发源和计算查询都只支持 `PREV` 和 `PREV(duration)`。在[普通 TIME_ALIGN 查询](../../05-tdengine-sql/04-data-query/03-function/11-table.md#time_align)中还可用 `NEXT`、`LINEAR` 和 `LINEAR(duration)`。
 - 对齐触发源不支持 `%%trows`，也不支持同时使用 `PERIOD` 和 `PRE_FILTER`。单用 `PERIOD` 时，选中的来源决定是否有输入。
 - 对齐、贡献时间戳、分组或过滤所需的列必须引用本地来源。未使用的虚拟列所引用的表或数据库已删除时，仍可重建流。
 

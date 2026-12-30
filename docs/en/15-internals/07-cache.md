@@ -56,7 +56,7 @@ By setting `CACHEMODEL`, users can cache the latest row, the latest non-NULL val
 
 `CACHESIZE` and `CACHESHARDBITS` are still accepted for compatibility, but they no longer allocate read-cache memory. The `sLastCache*` parameters are deprecated and have no effect. The [`INS_LAST_CACHE_STATS`](../05-tdengine-sql/09-system-info/01-meta.md#ins_last_cache_stats) system table is retained, but its legacy statistics fields are fixed at zero.
 
-For configuration steps and verification examples, see [Read Cache](../05-tdengine-sql/04-data-query/09-cache-query.md). For `LAST` / `LAST_ROW` semantics, see [LAST](../05-tdengine-sql/04-data-query/03-function.md#last) and [LAST_ROW](../05-tdengine-sql/04-data-query/03-function.md#last_row). For implementation details, see [Architecture: last/last_row Cache](./01-arch.md#lastlast_row-cache).
+For configuration steps and verification examples, see [Read Cache](../05-tdengine-sql/04-data-query/09-cache-query.md). For `LAST` / `LAST_ROW` semantics, see [LAST](../05-tdengine-sql/04-data-query/03-function/08-selection.md#last) and [LAST_ROW](../05-tdengine-sql/04-data-query/03-function/08-selection.md#last_row). For implementation details, see [Architecture: last/last_row Cache](./01-arch.md#lastlast_row-cache).
 
 ### Rebuild the Read Cache After an Upgrade
 

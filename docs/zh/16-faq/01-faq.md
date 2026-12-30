@@ -398,7 +398,7 @@ TDengine 中的所有名称（包括数据库名、表名等）均区分大小�
 
 ### 4.4 如何统计前后两条写入记录之间的时间差值？
 
-使用 `DIFF` 函数可查看时间列或数值列前后两条记录的差值，详见 [DIFF](../05-tdengine-sql/04-data-query/03-function.md#diff)。
+使用 `DIFF` 函数可查看时间列或数值列前后两条记录的差值，详见 [DIFF](../05-tdengine-sql/04-data-query/03-function/09-time-series.md#diff)。
 
 ### 4.5 超级表带 TAG 过滤查询子表数据与直接查子表哪个更快？
 

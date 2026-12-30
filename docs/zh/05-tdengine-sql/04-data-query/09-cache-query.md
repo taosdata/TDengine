@@ -15,8 +15,8 @@ toc_max_heading_level: 4
 
 | 函数 | 语义 | 完整说明 |
 | --- | --- | --- |
-| `LAST` | 指定列最后写入的**非 NULL** 值（可按列分别取） | [LAST](./03-function.md#last) |
-| `LAST_ROW` | 表 / 超级表的最后一条记录（该行上的列值可为 NULL） | [LAST_ROW](./03-function.md#last_row) |
+| `LAST` | 指定列最后写入的**非 NULL** 值（可按列分别取） | [LAST](./03-function/08-selection.md#last) |
+| `LAST_ROW` | 表 / 超级表的最后一条记录（该行上的列值可为 NULL） | [LAST_ROW](./03-function/08-selection.md#last_row) |
 
 两者的区别体现在 NULL 处理上：
 
@@ -196,7 +196,7 @@ PARTITION BY tbname;
 
 ## 相关文档
 
-- [LAST](./03-function.md#last) / [LAST_ROW](./03-function.md#last_row)：函数语义
+- [LAST](./03-function/08-selection.md#last) / [LAST_ROW](./03-function/08-selection.md#last_row)：函数语义
 - [CACHEMODEL](../02-ddl/01-database.md#cachemodel)：参数说明
 - [REBUILD DATABASE](../02-ddl/01-database.md#重建-last-缓存)：重建命令与参数
 - [SHOW REBUILDS](../09-system-info/03-show.md#show-rebuilds)：重建任务进度

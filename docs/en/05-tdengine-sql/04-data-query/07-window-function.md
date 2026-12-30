@@ -146,7 +146,7 @@ Cumulative functions depend on the ordering result and **require** `ORDER BY`. A
 | --- | --- |
 | `csum(expr)` | Running sum from the first row in the partition through the current row, in window order |
 
-`CSUM` supports only the `ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW` frame; this frame is applied automatically when omitted. For more information, see [CSUM](./03-function.md#csum).
+`CSUM` supports only the `ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW` frame; this frame is applied automatically when omitted. For more information, see [CSUM](./03-function/09-time-series.md#csum).
 
 ### Ranking Window Functions
 
@@ -186,7 +186,7 @@ Parameter notes for `lag`/`lead`:
 - For `nth_value`, `n` must be `>= 1`; when the `n`-th row does not exist, `NULL` is returned.
 
 :::note
-`lag`/`lead` can also be used **without** an `OVER` clause, in which case they are evaluated on the row order of the input result set. See [Sequential Analysis Functions](./03-function.md#lag). The parameter rules differ slightly: without `OVER`, `offset` must be an integer greater than 0; with `OVER`, `offset` may be 0.
+`lag`/`lead` can also be used **without** an `OVER` clause, in which case they are evaluated on the row order of the input result set. See [Sequential Analysis Functions](./03-function/09-time-series.md#lag). The parameter rules differ slightly: without `OVER`, `offset` must be an integer greater than 0; with `OVER`, `offset` may be 0.
 :::
 
 ## Comparison with Other Grouping and Window Methods
