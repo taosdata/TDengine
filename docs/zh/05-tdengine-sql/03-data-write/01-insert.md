@@ -447,7 +447,7 @@ INSERT INTO meters (tbname, location, groupId, ts, current, voltage, phase) FILE
 
 ### 时间戳
 
-插入的每一行都必须包含时间戳，且时间戳不能为 `NULL`。
+插入的每一行都必须包含时间戳，且时间戳不能为 `NULL`。同一子表的数据应尽量按时间戳升序写入，查找乱序数据的方法见 [乱序数据分析与排查](../../12-operations-and-tooling/02-operations/13-analysis-and-debug/07-disorder-analysis.md)。
 
 同一张表中主键相同的行只保留一行：没有复合主键时按时间戳判断，有复合主键时按时间戳和第二主键列共同判断。复合主键的定义见 [数据表](../02-ddl/02-table.md#创建表)。
 

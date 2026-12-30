@@ -256,7 +256,7 @@ SHOW CREATE TABLE dev_status;
 SELECT ts, status, _recv_time FROM dev_status;
 ```
 
-When enabled, every written row records the time when the server received it, which can be queried through the `_recv_time` pseudo column. The receive time is unrelated to the data timestamp `ts`: they are close for real-time writes but may differ greatly for backfilled historical data, so do not treat `_recv_time - ts` as the link latency. Rows written before the option was enabled read `NULL`. This option is usually enabled only for troubleshooting and should be turned off when no longer needed.
+When enabled, every written row records the time when the server received it, which can be queried through the `_recv_time` pseudo column. The receive time is unrelated to the data timestamp `ts`: they are close for real-time writes but may differ greatly for backfilled historical data, so do not treat `_recv_time - ts` as the link latency. Rows written before the option was enabled read `NULL`. This option is usually enabled only for troubleshooting and should be turned off when no longer needed. For the troubleshooting steps, see [Analyzing Out-of-Order Writes](../../12-operations-and-tooling/02-operations/13-analysis-and-debug/07-disorder-analysis.md).
 
 ## Modify Subtable
 

@@ -339,7 +339,7 @@ SELECT tbname, ts, _recv_time FROM meters
   WHERE _recv_time >= '2026-11-20 00:00:00' AND _recv_time < '2026-11-20 01:00:00';
 ```
 
-When enabled, every row written to the super table and all its child tables records the time when the server received it, which can be queried through the `_recv_time` pseudo column. The receive time is unrelated to the data timestamp `ts`, and `_recv_time - ts` for backfilled historical data is not the link latency. Rows written before the option was enabled read `NULL`. When the option is changed on a super table, the change takes effect on each vgroup in turn; wait until it completes before querying or comparing data.
+When enabled, every row written to the super table and all its child tables records the time when the server received it, which can be queried through the `_recv_time` pseudo column. The receive time is unrelated to the data timestamp `ts`, and `_recv_time - ts` for backfilled historical data is not the link latency. Rows written before the option was enabled read `NULL`. When the option is changed on a super table, the change takes effect on each vgroup in turn; wait until it completes before querying or comparing data. To use receive times to investigate out-of-order writes, see [Analyzing Out-of-Order Writes](../../12-operations-and-tooling/02-operations/13-analysis-and-debug/07-disorder-analysis.md).
 
 ### Querying Supertables
 

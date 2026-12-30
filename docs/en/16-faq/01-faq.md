@@ -326,7 +326,7 @@ Connection = DriverManager.getConnection(url, properties);
 
 ### 3.3 Why is querying very fast when using the taosBenchmark testing tool to write data, but very slow when I write data?
 
-Severe out-of-order writes in TDengine can significantly hurt query performance, so eliminate out-of-order data before writing. If the business consumes from Kafka and writes, design consumers carefully so that data for one subtable is written by the same consumer whenever possible, and avoid designs that introduce disorder.
+Severe out-of-order writes in TDengine can significantly hurt query performance, so eliminate out-of-order data before writing. If the business consumes from Kafka and writes, design consumers carefully so that data for one subtable is written by the same consumer whenever possible, and avoid designs that introduce disorder. To find out-of-order data, see [Analyzing Out-of-Order Writes](../12-operations-and-tooling/02-operations/13-analysis-and-debug/07-disorder-analysis.md).
 
 ### 3.4 When upgrading a database from `v2.6` to `v3.3`, if migration runs while the business continues writing, will severe out-of-order issues occur?
 

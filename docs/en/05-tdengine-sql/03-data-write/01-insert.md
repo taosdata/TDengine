@@ -446,7 +446,7 @@ INSERT INTO meters (tbname, location, groupId, ts, current, voltage, phase) FILE
 
 ### Timestamps
 
-Every inserted row must contain a timestamp, and the timestamp cannot be `NULL`.
+Every inserted row must contain a timestamp, and the timestamp cannot be `NULL`. Write rows of the same subtable in ascending timestamp order whenever possible. To find out-of-order data, see [Analyzing Out-of-Order Writes](../../12-operations-and-tooling/02-operations/13-analysis-and-debug/07-disorder-analysis.md).
 
 A table keeps one row for each primary key. Without a composite primary key, the timestamp alone identifies the row. With a composite primary key, the timestamp and the second key column identify the row together. See [Tables](../02-ddl/02-table.md#create-table) for the composite primary key.
 

@@ -326,7 +326,7 @@ Connection = DriverManager.getConnection(url, properties);
 
 ### 3.3 使用 taosBenchmark 测试工具写入数据查询很快，为什么我写入的数据查询非常慢？
 
-TDengine 在写入时若存在严重乱序，会显著影响查询性能，因此须在写入前消除乱序。若业务从 Kafka 消费写入，请合理设计消费者，尽量保证一个子表的数据由同一消费者写入，避免设计引入乱序。
+TDengine 在写入时若存在严重乱序，会显著影响查询性能，因此须在写入前消除乱序。若业务从 Kafka 消费写入，请合理设计消费者，尽量保证一个子表的数据由同一消费者写入，避免设计引入乱序。查找乱序数据的方法见 [乱序数据分析与排查](../12-operations-and-tooling/02-operations/13-analysis-and-debug/07-disorder-analysis.md)。
 
 ### 3.4 数据库从 `v2.6` 升级到 `v3.3`，迁移同时业务仍在写入，会产生严重乱序吗？
 

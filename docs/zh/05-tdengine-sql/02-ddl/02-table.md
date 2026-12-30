@@ -258,7 +258,7 @@ SHOW CREATE TABLE dev_status;
 SELECT ts, status, _recv_time FROM dev_status;
 ```
 
-开启后，写入的每一行都会记录一个服务端接收时间，可通过伪列 `_recv_time` 查询。接收时间与数据自身的时间戳 `ts` 无关：实时写入时二者接近，历史数据补录时可能相差很大，因此不要直接把 `_recv_time - ts` 当作链路延迟。开启之前写入的历史行读出 `NULL`。该选项通常只用于问题排查，排查结束后应及时关闭。
+开启后，写入的每一行都会记录一个服务端接收时间，可通过伪列 `_recv_time` 查询。接收时间与数据自身的时间戳 `ts` 无关：实时写入时二者接近，历史数据补录时可能相差很大，因此不要直接把 `_recv_time - ts` 当作链路延迟。开启之前写入的历史行读出 `NULL`。该选项通常只用于问题排查，排查结束后应及时关闭。排查步骤见 [乱序数据分析与排查](../../12-operations-and-tooling/02-operations/13-analysis-and-debug/07-disorder-analysis.md)。
 
 ### 修改子表
 
