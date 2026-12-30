@@ -6231,7 +6231,12 @@ int32_t ctgLaunchGetTSMATask(SCtgTask* pTask) {
     CTG_ERR_RET(TSDB_CODE_CTG_INTERNAL_ERROR);
   }
 
-  CTG_ERR_RET(ctgGetTSMAFromCache(pCtg, pCtx, pTsmaName));
+  // Recursive creation requests both the TSMA and its output table. Fetch
+  // the TSMA from the mnode so two stale cache entries cannot agree on a
+  // dropped table UID. A standalone TSMA lookup can still use the cache.
+  if (pTask->pJob->tbMetaNum == 0) {
+    CTG_ERR_RET(ctgGetTSMAFromCache(pCtg, pCtx, pTsmaName));
+  }
 
   if (pCtx->pResList->size == 0) {
     SCtgMsgCtx* pMsgCtx = &pTask->msgCtx;

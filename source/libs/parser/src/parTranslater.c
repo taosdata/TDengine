@@ -39840,6 +39840,14 @@ static int32_t buildCreateTSMAReq(STranslateContext* pCxt, SCreateTSMAStmt* pStm
     pCols = pRecursiveTsma->pUsedCols->pData;
     pTags = pRecursiveTsma->pTags ? pRecursiveTsma->pTags->pData : NULL;
     PAR_ERR_JRET(getTableMeta(pCxt, pStmt->dbName, pRecursiveTsma->targetTb, &pTableMeta));
+    // Another client may have recreated the base TSMA. Retry with fresh
+    // table metadata before embedding the trigger and calculation plans.
+    if (pTableMeta->uid != pRecursiveTsma->destTbUid) {
+      parserWarn("QID:0x%" PRIx64 ", TSMA output %s.%s uid:%" PRIu64 " differs from expected uid:%" PRIu64,
+                 pCxt->pParseCxt->requestId, pStmt->dbName, pRecursiveTsma->targetTb, pTableMeta->uid,
+                 pRecursiveTsma->destTbUid);
+      PAR_ERR_JRET(TSDB_CODE_TDB_INVALID_TABLE_ID);
+    }
   } else {
     PAR_ERR_JRET(getTableMeta(pCxt, pStmt->dbName, pStmt->tableName, &pTableMeta));
     if (pTableMeta->tableType == TSDB_CHILD_TABLE) {
@@ -39918,6 +39926,9 @@ static int32_t translateDropTSMA(STranslateContext* pCxt, SDropTSMAStmt* pStmt) 
   }
   PAR_ERR_JRET(code);
   toName(pCxt->pParseCxt->acctId, pStmt->dbName, pTsma->tb, &name);
+  PAR_ERR_JRET(collectUseTable(&name, pCxt->pTargetTables));
+  // Recursive TSMAs use the dropped output stable as their trigger table.
+  toName(pCxt->pParseCxt->acctId, pStmt->dbName, pTsma->targetTb, &name);
   PAR_ERR_JRET(collectUseTable(&name, pCxt->pTargetTables));
 
   dropStreamReq.igNotExists = false;
