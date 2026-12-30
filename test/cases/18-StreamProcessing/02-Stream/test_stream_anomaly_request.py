@@ -474,3 +474,154 @@ class TestStreamAnomalyRequest:
 
         """
         self.do_anomaly_request()
+
+    def test_anode_background_refresh(self):
+        """Anode: verify the background algorithm refresh is asynchronous and skips busy ticks.
+
+        1. Create a local anode and verify SHOW ANODES FULL reports READY.
+        2. Make /list slower than the refresh period and wait for a background refresh.
+        3. Verify SHOW ANODES FULL stays responsive while /list is in flight.
+        4. Verify the overlapping refresh tick is skipped instead of starting another /list.
+        5. Verify the next tick starts a new refresh after the slow /list has finished.
+
+        Catalog:
+            - MetaData:Anode
+
+        Since: v3.5.0.0
+
+        Labels: common,ci
+
+        Jira: None
+        """
+        lock = threading.Lock()
+        # refresh period is 10s; use a 12s /list so the next tick overlaps the probe.
+        slow_delay = 12.0
+        wait_begin_s = 20.0
+        state = {"delay": 0.0, "active": 0, "max_active": 0, "cancel": False, "events": []}
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def reply(self, status, payload):
+                body = json.dumps(payload, allow_nan=False).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self):
+                if self.path == "/status":
+                    self.reply(200, {"protocol": 1.0, "status": "ready"})
+                elif self.path == "/list":
+                    with lock:
+                        delay = state["delay"]
+                        state["active"] += 1
+                        state["max_active"] = max(state["max_active"], state["active"])
+                        state["events"].append(("begin", time.monotonic(), delay))
+                    if delay > 0:
+                        end_at = time.monotonic() + delay
+                        while time.monotonic() < end_at:
+                            with lock:
+                                if state["cancel"]:
+                                    break
+                            time.sleep(0.05)
+                    with lock:
+                        state["active"] -= 1
+                        state["events"].append(("end", time.monotonic(), delay))
+                    self.reply(200, {"protocol": 1.0, "version": 1.0, "details": [{
+                        "type": "anomaly-detection",
+                        "algo": [{"name": "iqr", "status": "READY"}]}]})
+                else:
+                    self.reply(404, {})
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        url = f"http://127.0.0.1:{server.server_port}"
+        anode_id = None
+
+        def shows_ready(rows):
+            return any(len(row) >= 4 and str(row[2]) == "iqr" and str(row[3]) == "READY" for row in rows)
+
+        try:
+            tdSql.execute(f"create anode '{url}'")
+            rows = self.query("show anodes")
+            anode_id = next(row[0] for row in rows if row[1] == url)
+
+            started = time.monotonic()
+            rows = self.query("show anodes full")
+            elapsed = time.monotonic() - started
+            assert elapsed < 5, elapsed
+            assert shows_ready(rows), rows
+
+            # Let any short probe finish, then arm a slow /list and only track probes started after.
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                with lock:
+                    if state["active"] == 0:
+                        break
+                time.sleep(0.05)
+            with lock:
+                state["events"].clear()
+                state["max_active"] = 0
+                state["delay"] = slow_delay
+
+            deadline = time.monotonic() + wait_begin_s
+            first_begin = None
+            while time.monotonic() < deadline:
+                with lock:
+                    begins = [e for e in state["events"] if e[0] == "begin"]
+                    if begins:
+                        first_begin = begins[0][1]
+                        break
+                time.sleep(0.05)
+            assert first_begin is not None, "background anode refresh did not start"
+
+            time.sleep(1.0)
+            started = time.monotonic()
+            rows = self.query("show anodes full")
+            elapsed = time.monotonic() - started
+            assert elapsed < 5, f"SHOW ANODES FULL waited for the slow /list: {elapsed:.3f}s"
+            assert shows_ready(rows), rows
+
+            # One refresh period after the slow probe started, its tick must be skipped.
+            wait_s = first_begin + 11.5 - time.monotonic()
+            if wait_s > 0:
+                time.sleep(wait_s)
+            with lock:
+                assert state["max_active"] == 1, state
+                begins = [e for e in state["events"] if e[0] == "begin"]
+                assert len(begins) == 1, state["events"]
+
+            # The slow probe completes after 12s; the following tick must start a new refresh.
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                with lock:
+                    if any(e[0] == "end" for e in state["events"]):
+                        break
+                time.sleep(0.05)
+            with lock:
+                assert any(e[0] == "end" for e in state["events"]), state["events"]
+
+            deadline = time.monotonic() + wait_begin_s
+            while time.monotonic() < deadline:
+                with lock:
+                    begins = [e for e in state["events"] if e[0] == "begin"]
+                    if len(begins) >= 2:
+                        break
+                time.sleep(0.05)
+            with lock:
+                assert len(begins) >= 2, "background refresh did not resume after the slow probe"
+        finally:
+            with lock:
+                state["delay"] = 0.0
+                state["cancel"] = True
+            try:
+                if anode_id is not None:
+                    tdSql.execute(f"drop anode {anode_id}")
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=5)

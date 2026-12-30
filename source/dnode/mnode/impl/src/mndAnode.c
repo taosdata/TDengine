@@ -27,6 +27,7 @@
 #include "mndShow.h"
 #include "mndSync.h"
 #include "mndTrans.h"
+#include "thttp.h"
 #include "ttimer.h"
 
 #ifdef USE_ANALYTICS
@@ -35,7 +36,8 @@
 #define TSDB_ANODE_RESERVE_SIZE 64
 
 #define MND_ANODE_STATUS_CACHE_TTL_MS    1000
-#define MND_ANODE_FULL_REFRESH_PERIOD_MS 1000
+#define MND_ANODE_FULL_REFRESH_PERIOD_MS 10000
+#define MND_ANODE_ALGO_HTTP_TIMEOUT_MS   20000
 #define MND_ANODES_STATUS_COL_IDX        2
 #define MND_ANODES_FULL_STATUS_COL_IDX   3
 #define MND_ANODES_FULL_NOTE_COL_IDX     4
@@ -50,8 +52,11 @@ typedef struct {
 } SAnodeStatusCacheEntry;
 
 // ins_anodes_full used to refresh the algorithm list (an HTTP call) on the read path. The
-// list is now refreshed by a 1-second background timer; SHOW only reads the in-memory algo
-// list under the anode read latch.
+// list is now refreshed asynchronously every MND_ANODE_FULL_REFRESH_PERIOD_MS: the timer
+// only submits non-blocking HTTP GET requests through the transport HTTP event thread and
+// the response is applied there. If the previous round is still in progress, the tick is
+// skipped instead of queuing another refresh. SHOW only reads the in-memory algo list
+// under the anode read latch.
 typedef struct {
   SHashObj     *pStatusHash;
   TdThreadMutex mutex;
@@ -62,11 +67,22 @@ typedef struct {
   tmr_h         fullTimer;
   int8_t        stopping;
   int32_t       activeCallbacks;  // timer callbacks currently touching pMnode
+  bool          refreshInFlight;  // a refresh round is in flight; protected by mutex
+  bool          refreshBuilding;  // the timer callback is still issuing requests
+  int32_t       pendingRequests;  // async HTTP requests awaiting a response
 } SAnodeShowMgmt;
 
 static SAnodeShowMgmt gAnodeShowMgmt = {0};
 
+typedef struct {
+  SMnode *pMnode;
+  int32_t anodeId;
+} SAnodeAlgoRefreshReq;
+
 static void mndAnodeFullTimerCb(void *param, void *tmrId);
+static void mndAnodeApplyModelStatus(SAnodeObj *pAnode, int32_t code, SAnodeObj *pAnodeObj);
+static int32_t mndDecodeAlgoList(SJson *pJson, SAnodeObj *pObj);
+static void mndFreeAnode(SAnodeObj *pObj);
 static int32_t mndGetAnodeStatus(SAnodeObj *pObj, char *status, int32_t statusLen);
 int32_t updateModelStatus(SAnodeObj *pAnode);
 
@@ -89,6 +105,9 @@ static int32_t mndAnodeShowCacheInit(void) {
 
   (void)taosThreadMutexLock(&gAnodeShowMgmt.mutex);
   gAnodeShowMgmt.stopping = 0;
+  gAnodeShowMgmt.refreshInFlight = false;
+  gAnodeShowMgmt.refreshBuilding = false;
+  gAnodeShowMgmt.pendingRequests = 0;
   gAnodeShowMgmt.pStatusHash = pHash;
   gAnodeShowMgmt.inited = true;
   (void)taosThreadMutexUnlock(&gAnodeShowMgmt.mutex);
@@ -117,9 +136,10 @@ static void mndAnodeShowCacheCleanup(void) {
   if (handle != NULL) taosTmrCleanUp(handle);
 
   (void)taosThreadMutexLock(&gAnodeShowMgmt.mutex);
-  // taosTmrStop/CleanUp do not wait for an already-running callback, and that
-  // callback would otherwise keep using pMnode while the mnode is torn down.
-  while (gAnodeShowMgmt.activeCallbacks > 0) {
+  // taosTmrStop/CleanUp do not wait for an already-running callback, and in-flight HTTP
+  // responses would otherwise keep using pMnode while the mnode is torn down. Callbacks
+  // that observe stopping skip pMnode and only release their request bookkeeping.
+  while (gAnodeShowMgmt.activeCallbacks > 0 || gAnodeShowMgmt.pendingRequests > 0) {
     (void)taosThreadCondWait(&gAnodeShowMgmt.cond, &gAnodeShowMgmt.mutex);
   }
   if (gAnodeShowMgmt.pStatusHash != NULL) {
@@ -172,9 +192,77 @@ static int32_t mndGetAnodeStatusCached(SAnodeObj *pObj, char *status, int32_t st
   return code;
 }
 
-// Refresh every anode's algorithm list off the read path. updateModelStatus takes the anode
-// write latch internally and never touches the sdb, so a failed probe cannot abort anything.
-static void mndAnodeFullRefreshAll(SMnode *pMnode) {
+// Mark one async algorithm-list refresh as finished and release the round when no request
+// is left. Runs on the transport HTTP event thread (or from channel teardown).
+static void mndAnodeRefreshDone(void) {
+  (void)taosThreadMutexLock(&gAnodeShowMgmt.mutex);
+  if (gAnodeShowMgmt.pendingRequests > 0) {
+    gAnodeShowMgmt.pendingRequests--;
+  }
+  if (gAnodeShowMgmt.pendingRequests == 0 && !gAnodeShowMgmt.refreshBuilding) {
+    gAnodeShowMgmt.refreshInFlight = false;
+    (void)taosThreadCondSignal(&gAnodeShowMgmt.cond);
+  }
+  (void)taosThreadMutexUnlock(&gAnodeShowMgmt.mutex);
+}
+
+// Apply one asynchronous /list response, called on the transport HTTP event thread.
+static void mndAnodeAlgoHttpGetCb(int32_t code, const char *pRsp, int32_t rspLen, void *param) {
+  SAnodeAlgoRefreshReq *pReq = (SAnodeAlgoRefreshReq *)param;
+  SMnode *pMnode = pReq != NULL ? pReq->pMnode : NULL;
+  int32_t anodeId = pReq != NULL ? pReq->anodeId : 0;
+  taosMemoryFree(pReq);
+
+  SAnodeObj anodeObj = {.id = anodeId, .updateTime = taosGetTimestampMs()};
+  if (code != 0) {
+    // Keep the same error code the synchronous curl path reports so failed probes clear
+    // the algorithm status the same way.
+    code = TSDB_CODE_ANA_URL_CANT_ACCESS;
+  } else if (pRsp == NULL || rspLen <= 0) {
+    code = TSDB_CODE_ANA_URL_RSP_IS_NULL;
+  } else {
+    char *body = taosMemoryMalloc((size_t)rspLen + 1);
+    if (body == NULL) {
+      code = terrno != 0 ? terrno : TSDB_CODE_OUT_OF_MEMORY;
+    } else {
+      (void)memcpy(body, pRsp, (size_t)rspLen);
+      body[rspLen] = '\0';
+      SJson *pJson = tjsonParse(body);
+      taosMemoryFree(body);
+      if (pJson == NULL) {
+        code = TSDB_CODE_INVALID_JSON_FORMAT;
+      } else {
+        code = mndDecodeAlgoList(pJson, &anodeObj);
+        tjsonDelete(pJson);
+      }
+    }
+  }
+
+  (void)taosThreadMutexLock(&gAnodeShowMgmt.mutex);
+  bool stopping = (gAnodeShowMgmt.stopping != 0);
+  (void)taosThreadMutexUnlock(&gAnodeShowMgmt.mutex);
+
+  if (!stopping && pMnode != NULL && pMnode->pSdb != NULL) {
+    int32_t key = anodeId;
+    SAnodeObj *pAnode = sdbAcquire(pMnode->pSdb, SDB_ANODE, &key);
+    if (pAnode != NULL) {
+      mndAnodeApplyModelStatus(pAnode, code, &anodeObj);
+      sdbRelease(pMnode->pSdb, pAnode);
+    } else {
+      mDebug("anode:%d, background algorithm refresh skipped since anode no longer exists", anodeId);
+    }
+  }
+  if (code != 0) {
+    mDebug("anode:%d, background algorithm refresh failed since %s", anodeId, tstrerror(code));
+  }
+
+  mndFreeAnode(&anodeObj);
+  mndAnodeRefreshDone();
+}
+
+// Submit one non-blocking HTTP GET per anode. Runs on the timer callback thread; the
+// responses are applied later on the transport HTTP event thread.
+static void mndAnodeAsyncRefreshAll(SMnode *pMnode) {
   SSdb      *pSdb = pMnode->pSdb;
   void      *pIter = NULL;
   SAnodeObj *pObj = NULL;
@@ -183,12 +271,40 @@ static void mndAnodeFullRefreshAll(SMnode *pMnode) {
     pIter = sdbFetch(pSdb, SDB_ANODE, pIter, (void **)&pObj);
     if (pIter == NULL) break;
 
-    int32_t code = updateModelStatus(pObj);
-    if (code != 0) {
-      mDebug("anode:%d, background algorithm refresh failed since %s", pObj->id, tstrerror(code));
+    int32_t anodeId = pObj->id;
+    char    anodeUrl[TSDB_ANALYTIC_ANODE_URL_LEN + 1] = {0};
+    int32_t urlLen = (pObj->url != NULL) ? snprintf(anodeUrl, sizeof(anodeUrl), "%s/list", pObj->url) : -1;
+    sdbRelease(pSdb, pObj);
+    pObj = NULL;
+
+    if (urlLen <= 0 || urlLen >= (int32_t)sizeof(anodeUrl)) {
+      mDebug("anode:%d, background algorithm refresh skipped since url is invalid", anodeId);
+      continue;
     }
 
-    sdbRelease(pSdb, pObj);
+    SAnodeAlgoRefreshReq *pReq = taosMemoryCalloc(1, sizeof(SAnodeAlgoRefreshReq));
+    if (pReq == NULL) {
+      mDebug("anode:%d, failed to allocate algorithm refresh request since %s", anodeId, tstrerror(terrno));
+      continue;
+    }
+    pReq->pMnode = pMnode;
+    pReq->anodeId = anodeId;
+
+    (void)taosThreadMutexLock(&gAnodeShowMgmt.mutex);
+    gAnodeShowMgmt.pendingRequests++;
+    (void)taosThreadMutexUnlock(&gAnodeShowMgmt.mutex);
+
+    int32_t code = taosSendAsyncHttpGet(anodeUrl, MND_ANODE_ALGO_HTTP_TIMEOUT_MS, tsAnodeAllowInternalUrl,
+                                        mndAnodeAlgoHttpGetCb, pReq);
+    if (code != 0) {
+      mDebug("anode:%d, failed to send algorithm refresh request since %s", anodeId, tstrerror(code));
+      taosMemoryFree(pReq);
+      (void)taosThreadMutexLock(&gAnodeShowMgmt.mutex);
+      if (gAnodeShowMgmt.pendingRequests > 0) {
+        gAnodeShowMgmt.pendingRequests--;
+      }
+      (void)taosThreadMutexUnlock(&gAnodeShowMgmt.mutex);
+    }
   }
 }
 
@@ -206,8 +322,34 @@ static void mndAnodeFullTimerCb(void *param, void *tmrId) {
   (void)taosThreadMutexUnlock(&gAnodeShowMgmt.mutex);
 
   // Only the leader serves SHOW ANODES FULL; followers must not probe the anodes.
-  if (mndIsLeader(pMnode)) {
-    mndAnodeFullRefreshAll(pMnode);
+  bool leader = mndIsLeader(pMnode);
+  bool start = false;
+  bool skip = false;
+
+  (void)taosThreadMutexLock(&gAnodeShowMgmt.mutex);
+  if (!gAnodeShowMgmt.stopping && leader) {
+    if (gAnodeShowMgmt.refreshInFlight) {
+      skip = true;
+    } else {
+      gAnodeShowMgmt.refreshInFlight = true;
+      gAnodeShowMgmt.refreshBuilding = true;
+      start = true;
+    }
+  }
+  (void)taosThreadMutexUnlock(&gAnodeShowMgmt.mutex);
+
+  if (skip) {
+    mDebug("anode algorithm background refresh still in progress, skip this round");
+  }
+  if (start) {
+    mndAnodeAsyncRefreshAll(pMnode);
+    (void)taosThreadMutexLock(&gAnodeShowMgmt.mutex);
+    gAnodeShowMgmt.refreshBuilding = false;
+    if (gAnodeShowMgmt.pendingRequests == 0) {
+      gAnodeShowMgmt.refreshInFlight = false;
+    }
+    (void)taosThreadCondSignal(&gAnodeShowMgmt.cond);
+    (void)taosThreadMutexUnlock(&gAnodeShowMgmt.mutex);
   }
 
   (void)taosThreadMutexLock(&gAnodeShowMgmt.mutex);
@@ -934,10 +1076,9 @@ void mndRetrieveAlgoList(SMnode* pMnode, SArray* pFc, SArray* pAd) {
   }
 }
 
-int32_t updateModelStatus(SAnodeObj *pAnode) {
-  SAnodeObj anodeObj = {.id = pAnode->id, .updateTime = taosGetTimestampMs()};
-  int32_t   code = mndGetAnodeAlgoList(pAnode->url, &anodeObj);
-
+// Apply a probed algorithm list to an anode. Shared by the synchronous read-path fallback
+// and the asynchronous background refresh callback.
+static void mndAnodeApplyModelStatus(SAnodeObj *pAnode, int32_t code, SAnodeObj *pAnodeObj) {
   taosWLockLatch(&pAnode->lock);
 
   if (code == TSDB_CODE_ANA_URL_CANT_ACCESS) {
@@ -958,8 +1099,8 @@ int32_t updateModelStatus(SAnodeObj *pAnode) {
   }
 
   // update the model status according to the retrieved info
-  for (int32_t i = 0; i < anodeObj.numOfAlgos; ++i) {
-    SArray *algos = anodeObj.algos[i];
+  for (int32_t i = 0; i < pAnodeObj->numOfAlgos; ++i) {
+    SArray *algos = pAnodeObj->algos[i];
 
     for (int32_t j = 0; j < (int32_t)taosArrayGetSize(algos); ++j) {
       SAnodeAlgo *pNewAlgo = taosArrayGet(algos, j);
@@ -986,15 +1127,22 @@ int32_t updateModelStatus(SAnodeObj *pAnode) {
   }
 
   taosWUnLockLatch(&pAnode->lock);
+}
 
+int32_t updateModelStatus(SAnodeObj *pAnode) {
+  SAnodeObj anodeObj = {.id = pAnode->id, .updateTime = taosGetTimestampMs()};
+  int32_t   code = mndGetAnodeAlgoList(pAnode->url, &anodeObj);
+
+  mndAnodeApplyModelStatus(pAnode, code, &anodeObj);
   mndFreeAnode(&anodeObj);
   return code;
 }
 
 // Algorithm names are persisted, but their status/note are not: they are filled from the
-// anode's /list endpoint. The background timer normally fills them within one second, so a
-// SHOW that arrives earlier (right after CREATE ANODE, or after an mnode restart) must
-// refresh synchronously instead of reporting the persisted-but-empty status as UNAVAIL.
+// anode's /list endpoint. The background refresh normally fills them within one refresh
+// period, so a SHOW that arrives earlier (right after CREATE ANODE, or after an mnode
+// restart) must refresh synchronously instead of reporting the persisted-but-empty status
+// as UNAVAIL.
 static bool mndAnodeAlgoStatusReady(SAnodeObj *pObj) {
   bool    ready = true;
   int32_t total = 0;
