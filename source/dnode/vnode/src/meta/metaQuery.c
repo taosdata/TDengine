@@ -3228,20 +3228,13 @@ int32_t metaGetInfo(SMeta *pMeta, int64_t uid, SMetaInfo *pInfo, SMetaReader *pR
     metaULock(pReader->pMeta);
     // metaReaderReleaseLock(pReader);
   }
-  // Refill the cache opportunistically: never block the read path on the write
-  // lock. If another writer holds it, skip this refill; the write path or a
-  // later reader that misses the cache will fill it in.
-  int32_t savedTerrno = terrno;
-  if (taosThreadRwlockTryWrlock(&pMeta->lock) == 0) {
-    int32_t ret = metaCacheUpsert(pMeta, pInfo);
-    if (ret != 0) {
-      metaError("vgId:%d, failed to upsert cache, uid:%" PRId64, TD_VID(pMeta->pVnode), uid);
-    }
-    metaULock(pMeta);
-  } else {
-    // A contended try-lock is a normal skip, not an error for this read.
-    terrno = savedTerrno;
+  // upsert the cache
+  metaWLock(pMeta);
+  int32_t ret = metaCacheUpsert(pMeta, pInfo);
+  if (ret != 0) {
+    metaError("vgId:%d, failed to upsert cache, uid:%" PRId64, TD_VID(pMeta->pVnode), uid);
   }
+  metaULock(pMeta);
 
   if (lock) {
     metaRLock(pReader->pMeta);
