@@ -356,11 +356,18 @@ class TestStreamSubquerySession:
         )
         self.streams.append(stream)
 
+        # t2 advances the unpartitioned stream to 00:20 before t1 supplies 00:06.
+        # Recalculation extends the 00:05 session. Keep its key stable while checking the revised end.
         stream = StreamItem(
             id=22,
-            stream="create stream rdb.s22 session(ts, 2m) from tdb.triggers into rdb.r22 as select _twend + 4m tw, sum(cint) c1, _tgrpid tg, _tlocaltime tl from qdb.meters where cts >= _twstart and cts < _twstart + 5m",
-            res_query="select tw, c1 from rdb.r22 limit 3;",
-            exp_query="select _wend, sum(cint) from qdb.meters where cts >= '2025-01-01 00:00:00.000' and cts < '2025-01-01 00:15:00.000' interval(5m);",
+            stream="create stream rdb.s22 session(ts, 2m) from tdb.triggers into rdb.r22 "
+                   "as select _twstart ts, _twend + 4m tw, sum(cint) c1, _tgrpid tg, _tlocaltime tl "
+                   "from qdb.meters where cts >= _twstart and cts < _twstart + 5m",
+            res_query="select ts, tw, c1 from rdb.r22 "
+                      "where ts >= '2025-01-01 00:00:00.000' and ts < '2025-01-01 00:15:00.000' order by ts;",
+            exp_query="select _wstart, _wend, sum(cint) from qdb.meters "
+                      "where cts >= '2025-01-01 00:00:00.000' and cts < '2025-01-01 00:15:00.000' "
+                      "interval(5m) order by _wstart;",
         )
         self.streams.append(stream)
 
