@@ -732,7 +732,7 @@ FACTORIAL(expr)
 
 **Function Description**: Returns the factorial of `expr`. For non-negative inputs whose value truncated toward zero is in `[0, 20]`, it returns the factorial, where `0! = 1` and `20! = 2432902008176640000`. It returns `NULL` for `NULL`, negative values, values greater than `20` after truncation, and `NaN`/`±Inf`.
 
-**Version**: v3.5.0.0
+**Version**: v3.4.5.0
 
 **Return Result Type**: BIGINT.
 
@@ -4978,7 +4978,7 @@ LAST_DAY(date)
 
 **Function Description**: Returns the last day of the month for the input date.
 
-**Version**: `v3.5.0.0`
+**Version**: `v3.4.5.0`
 
 **Return Type**: `VARCHAR`, always in the `YYYY-MM-DD` format.
 
@@ -5443,7 +5443,7 @@ TIMESTAMP(expr1, expr2)
 
 **Function Description**: With a single argument, returns the date or datetime expression `expr` as a datetime value. With two arguments, adds the time expression `expr2` to the date or datetime expression `expr1` and returns the result as a datetime value. Compatible with MySQL 8.0 `TIMESTAMP(expr)` / `TIMESTAMP(expr1,expr2)`.
 
-**Version**: `v3.5.0.0`
+**Version**: `v3.4.5.0`
 
 **Return Type**: `VARCHAR` text in `YYYY-MM-DD HH:MM:SS[.ffffff]` format, with trailing fractional zeros trimmed. TDengine has no separate `DATETIME` type, so the result cannot be used directly as a `TIMESTAMP`.
 
@@ -5843,7 +5843,7 @@ CONVERT_TZ(dt, from_tz, to_tz)
 
 **Function Description**: Converts the datetime argument `dt` from time zone `from_tz` to time zone `to_tz` and returns the result as a text string.
 
-**Version**: `v3.5.0.0`
+**Version**: `v3.4.5.0`
 
 **Return Type**: `VARCHAR`, in the format `YYYY-MM-DD HH:MM:SS[.ffffff]`.
 
