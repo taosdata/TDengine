@@ -2092,7 +2092,7 @@ class TestWindowsCaseUtils(unittest.TestCase):
         self.assertEqual(parse_case_line(line), ("pytest cases/a.py", 5400))
         self.assertEqual(parse_case_line(",,n,.,./ci/pytest.sh pytest cases/a.py,7200"), ("pytest cases/a.py", 7200))
         self.assertEqual(parse_case_line(",,n,.,pytest cases/a.py -k 'first,second'"),
-                         ("pytest cases/a.py -k 'first,second'", 1800))
+                         ("pytest cases/a.py -k 'first,second'", 3600))
 
     def test_influx_versions_keep_distinct_case_logs(self):
         command = "pytest cases/example.py"
@@ -2159,7 +2159,7 @@ class TestWindowsCaseUtils(unittest.TestCase):
 
     def test_direct_pytest_with_priority(self):
         self.assertEqual(parse_case_line("100,,n,.,pytest cases/a.py -N 3"),
-                         ("pytest cases/a.py -N 3", 1800))
+                         ("pytest cases/a.py -N 3", 3600))
 
     def test_windows_benchmark_timeout_and_explicit_override(self):
         command = "pytest cases/81-Tools/03-Benchmark/test_benchmark_query_rest.py -B"
@@ -2213,6 +2213,8 @@ class TestWindowsCaseUtils(unittest.TestCase):
         self.assertIsNone(match_pytest_log_name({"other.py-0123.log"}, command))
 
     def test_windows_deadline_overrides_pytest_ini_default(self):
+        command, deadline = parse_case_line(",,y,.,./ci/pytest.sh pytest cases/a.py")
+        self.assertIn("--timeout=3600", pytest_command_args(command, timeout=deadline))
         for timeout in (1800, 7200):
             with self.subTest(timeout=timeout):
                 command, deadline = parse_case_line(
@@ -2221,12 +2223,12 @@ class TestWindowsCaseUtils(unittest.TestCase):
                 self.assertIn(f"--timeout={timeout}", arguments)
 
     def test_outer_deadline_honors_long_pytest_timeout(self):
-        for option in ("--timeout=3600", "--timeout 3600"):
+        for option in ("--timeout=5400", "--timeout 5400"):
             command = f"pytest cases/a.py {option}"
-            self.assertEqual(parse_case_line(",,y,.," + command), (command, 3600))
+            self.assertEqual(parse_case_line(",,y,.," + command), (command, 5400))
         for option in ("--timeout=60", "--timeout=0"):
             command = f"pytest cases/a.py {option}"
-            self.assertEqual(parse_case_line(",,y,.," + command), (command, 1800))
+            self.assertEqual(parse_case_line(",,y,.," + command), (command, 3600))
         command = "pytest cases/a.py --timeout=3600"
         self.assertEqual(parse_case_line(",,y,.,CASE_TIMEOUT=2400 " + command),
                          (command, 2400))

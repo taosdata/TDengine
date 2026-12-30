@@ -215,9 +215,10 @@ def parse_case_line(line):
         pytest_cmd = re.sub(r"^CASE_TIMEOUT=[0-9]+\s+", "", command)
     if not pytest_cmd.startswith("pytest "):
         raise ValueError(f"Unsupported Windows task command: {command}")
-    timeout = 1800
+    # Allow for Windows runtime variation: scalar_sub4a1 took 1699s in job 1319332.
+    timeout = 3600
     # This command runs several native/REST workloads, including 100 SQLs
-    # across multiple consumers. Windows can keep making progress past 30 min.
+    # across multiple consumers, and has exceeded one hour on Windows.
     if "cases/81-Tools/03-Benchmark/test_benchmark_query_rest.py" in shlex.split(pytest_cmd):
         timeout = 7200
     explicit_case_timeout = legacy_timeout is not None
