@@ -6552,12 +6552,14 @@ HISTOGRAM(expr, bin_type, bin_description, normalized)
        User specifies the exact values for bins.
 
   - "linear_bin": "\{"start": 0.0, "width": 5.0, "count": 5, "infinity": true}"
-       "start" indicates the starting point of data, "width" indicates the offset for each bin, "count" is the total number of bins, "infinity" indicates whether to add (-inf, inf) as the interval start and end points,
-       generating intervals as [-inf, 0.0, 5.0, 10.0, 15.0, 20.0, +inf].
+       "start" indicates the starting point of data, "width" indicates the offset for each bin, "count" is the number of regular bins, "infinity" indicates whether to add (-inf, inf) as the interval start and end points,
+       generating intervals as [-inf, 0.0, 5.0, 10.0, 15.0, 20.0, 25.0, +inf], that is, 5 regular bins plus the two extra bins added by "infinity": true, 7 bins in total.
 
   - "log_bin": "\{"start":1.0, "factor": 2.0, "count": 5, "infinity": true}"
-       "start" indicates the starting point of data, "factor" indicates the exponential growth factor, "count" is the total number of bins, "infinity" indicates whether to add (-inf, inf) as the interval start and end points,
-       generating intervals as [-inf, 1.0, 2.0, 4.0, 8.0, 16.0, +inf].
+       "start" indicates the starting point of data, "factor" indicates the exponential growth factor, "count" is the number of regular bins, "infinity" indicates whether to add (-inf, inf) as the interval start and end points,
+       generating intervals as [-inf, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0, +inf], that is, 5 regular bins plus the two extra bins added by "infinity": true, 7 bins in total.
+
+  - Bin limit: the total number of generated bins must not exceed 1000. "infinity": true adds two extra bins (one at each end), so "count" must be in [1, 998] when "infinity" is true, and in [1, 1000] when "infinity" is false or omitted.
 - normalized: Whether to normalize the results to between 0 and 1. Valid inputs are 0 and 1.
 
 ## Comparison Functions

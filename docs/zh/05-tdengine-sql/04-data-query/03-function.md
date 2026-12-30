@@ -7637,12 +7637,14 @@ HISTOGRAM(expr，bin_type, bin_description, normalized)
        用户指定 bin 的具体数值。
 
   - "linear_bin": "\{"start": 0.0, "width": 5.0, "count": 5, "infinity": true}"
-       "start" 表示数据起始点，"width" 表示每次 bin 偏移量，"count" 为 bin 的总数，"infinity" 表示是否添加（-inf, inf）作为区间起点和终点，
-       生成区间为[-inf, 0.0, 5.0, 10.0, 15.0, 20.0, +inf]。
+       "start" 表示数据起始点，"width" 表示每次 bin 偏移量，"count" 为常规 bin 的数量，"infinity" 表示是否添加（-inf, inf）作为区间起点和终点，
+       生成区间为[-inf, 0.0, 5.0, 10.0, 15.0, 20.0, 25.0, +inf]，即 5 个常规 bin 加上 "infinity": true 额外增加的两个边界 bin，共 7 个 bin。
 
   - "log_bin": "\{"start":1.0, "factor": 2.0, "count": 5, "infinity": true}"
-       "start" 表示数据起始点，"factor" 表示按指数递增的因子，"count" 为 bin 的总数，"infinity" 表示是否添加（-inf, inf）作为区间起点和终点，
-       生成区间为[-inf, 1.0, 2.0, 4.0, 8.0, 16.0, +inf]。
+       "start" 表示数据起始点，"factor" 表示按指数递增的因子，"count" 为常规 bin 的数量，"infinity" 表示是否添加（-inf, inf）作为区间起点和终点，
+       生成区间为[-inf, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0, +inf]，即 5 个常规 bin 加上 "infinity": true 额外增加的两个边界 bin，共 7 个 bin。
+
+  - bin 数量限制：生成的 bin 总数不能超过 1000。"infinity": true 时额外增加两个 bin，此时 "count" 取值范围为 1~998；"infinity" 为 false 或缺省时，"count" 取值范围为 1~1000。
 - normalized 是否将返回结果归一化到 0~1 之间。有效输入为 0 和 1。
 
 **示例**
