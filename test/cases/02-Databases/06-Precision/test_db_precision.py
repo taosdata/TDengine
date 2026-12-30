@@ -23,6 +23,7 @@ from new_test_framework.utils.log import tdLog
 from new_test_framework.utils.sql import tdSql
 import random
 import platform
+from datetime import datetime, timedelta
 from new_test_framework.utils import tdLog, tdSql, sc, clusterComCheck, clusterComCheck
 from new_test_framework.utils import tdLog, tdSql, sc, clusterComCheck
 from random import randint
@@ -625,11 +626,13 @@ class TestDatabasePrecision:
         tdSql.prepare(dbname=db)
         tdSql.execute(f"use {db}")
 
+        # Default KEEP is 3650 days, so a fixed 2017 timestamp eventually falls out of range.
+        ms_ts = (datetime.now() - timedelta(days=1)).strftime("%Y-%m-%d 08:00:00.001")
         tdSql.execute(f"create table {tb} (ts timestamp, speed int)")
-        tdSql.execute(f"insert into {tb} values ('2017-01-01 08:00:00.001', 1)")
+        tdSql.execute(f"insert into {tb} values ('{ms_ts}', 1)")
         tdSql.query(f"select ts from {tb}")
         tdSql.checkRows(1)
-        tdSql.checkData(0, 0, "2017-01-01 08:00:00.001")
+        tdSql.checkData(0, 0, ms_ts)
 
         tdLog.info(f"=============== step2 ms db")
         tdSql.error(f"insert into {tb} values ('2017-08-28 00:23:46.429+ 1a', 2)")
@@ -1089,6 +1092,7 @@ class TestDatabasePrecision:
         History:
             - 2025-9-22 Alex Duan Migrated from uncatalog/system-test/1-insert/test_precisionUS.py
             - 2026-11-20 Alex Merged into 06-Precision/test_db_precision.py so the methods share one taosd deployment (CI deploys once per test class)
+            - 2026-12-30 Shengliang Guan Use a KEEP-safe millisecond timestamp on the default-KEEP database
         """
         self._setup_us()
 

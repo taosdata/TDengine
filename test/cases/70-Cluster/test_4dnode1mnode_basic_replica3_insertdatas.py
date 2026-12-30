@@ -16,6 +16,7 @@
 # author : wenzhouwww
 from new_test_framework.utils import tdLog, tdSql
 import sys
+import time
 import os
 sys.path.append(os.path.dirname(__file__))
 
@@ -24,12 +25,13 @@ class Test4dnode1mnodeBasicReplica3Insertdatas:
         tdLog.debug(f"start to excute {__file__}")
         cls.mnode_list = {}
         cls.dnode_list = {}
-        cls.ts = 1483200000000
         cls.db_name ='testdb'
         cls.replica = 3
         cls.vgroups = 2
         cls.tb_nums = 10
         cls.row_nums = 100
+        # Keep all rows in the recent past within the default KEEP window.
+        cls.ts = int(time.time() * 1000) - cls.row_nums * 1000
 
 
     def check_setup_cluster_status(self):
@@ -171,6 +173,7 @@ class Test4dnode1mnodeBasicReplica3Insertdatas:
 
         History:
             - 2025-11-01 Alex Duan Migrated from uncatalog/system-test/6-cluster/test_4dnode1mnode_basic_replica3_insertdatas.py
+            - 2026-12-30 Shengliang Guan Use a runtime timestamp baseline so inserts stay inside the default KEEP window
 
         """
         self.check_setup_cluster_status()
