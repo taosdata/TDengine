@@ -71,6 +71,24 @@ def test_base_images_validate_all_five_pyod_algorithms():
         assert validation > requirements_install
 
 
+def test_full_image_uses_the_torch_version_that_models_are_trained_with():
+    text = DOCKERFILE.read_text(encoding="utf-8")
+
+    assert "torch==2.3.1" not in text
+    assert text.count('TORCH_PKG="torch==2.4.1+cpu";') == 2
+    assert text.count('TORCH_PKG="torch==2.4.1";') == 2
+    assert 'TORCH_PKG="torch";' not in text
+
+
+def test_full_image_validates_the_torch_pyod_detectors():
+    text = DOCKERFILE.read_text(encoding="utf-8")
+    requirements_install = text.index("-r /tmp/requirements_docker.txt")
+    validation = text.index("from pyod.models.ae1svm import AE1SVM; from pyod.models.alad import ALAD; from pyod.models.deep_svdd import DeepSVDD")
+
+    assert validation > requirements_install
+    assert "AE1SVM" not in LITE_DOCKERFILE.read_text(encoding="utf-8")
+
+
 def test_lite_target_uses_the_model_free_entrypoint():
     text = IMAGE_DOCKERFILE.read_text(encoding="utf-8")
 

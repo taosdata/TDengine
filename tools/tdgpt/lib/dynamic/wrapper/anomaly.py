@@ -17,6 +17,9 @@
 
 from lib.base import AbstractAnomalyDetectionService
 from lib.dynamic.algo.detector import (
+    AE1SVMModelDetector,
+    ALADModelDetector,
+    DeepSVDDModelDetector,
     IsolationForestModelDetector,
     SVMModelDetector,
 )
@@ -25,6 +28,9 @@ from lib.log import AppLogger
 _DETECTOR_CLASSES = {
     "iforest": IsolationForestModelDetector,
     "svm": SVMModelDetector,
+    "ae1svm": AE1SVMModelDetector,
+    "alad": ALADModelDetector,
+    "deep_svdd": DeepSVDDModelDetector,
 }
 
 

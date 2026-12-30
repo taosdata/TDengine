@@ -66,7 +66,7 @@ class ServiceRegistry:
     """Singleton register for multiple anomaly detection algorithms and forecast algorithms"""
 
     _forecast_models = ["arima", "prophet", "deepar"]
-    _anomaly_models = ["iforest", "svm"]
+    _anomaly_models = ["iforest", "svm", "ae1svm", "alad", "deep_svdd"]
     _regression_models = [
         "linear_regression",
         "lasso",

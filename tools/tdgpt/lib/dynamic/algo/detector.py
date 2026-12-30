@@ -477,3 +477,89 @@ class SVMModelDetector(BaseModelAnomalyDetector):
         info = self.model_info or {}
         pipeline_state = info.get("_pipeline_state", {})
         return dict(pipeline_state)
+
+
+class PyODWindowDetector(BaseModelAnomalyDetector):
+    """Window-scored PyOD detector (ae1svm, alad, deep_svdd) loaded from a pickle.
+
+    Expected config layout (the deploy request, with ``model_path`` set on save)::
+
+        {"algo": "alad", "model_path": ".../model.pkl", "window_size": 30,
+         "stride": 1, "feature_columns": ["a", "b"], "threshold": 0.12,
+         "engine_versions": {"pyod": "2.0.5", "torch": "2.4.1"}}
+
+    The pickle holds ``{"model": <detector>, "pipeline": {...}}``. A window is
+    anomalous when its outlier score is strictly greater than ``threshold``.
+    A point is anomalous when any window covering it is. See
+    ``doc/pyod-window-detectors-design.md``.
+    """
+
+    def _build_model(self):
+        from lib.dynamic import pyod_support
+
+        model_path = self.model_info.get("model_path")
+        if not model_path:
+            AppLogger.error("%s models require model_path (pkl file)", self.target_algo)
+            return None
+
+        # The versions were checked when the model was deployed. Check again on
+        # every build: the node may have been upgraded since.
+        reason = pyod_support.check_deploy_config(self.model_info)
+        if reason:
+            raise pyod_support.PyODModelError(reason)
+
+        try:
+            model, pipeline = pyod_support.model_cache.get(model_path)
+        except Exception as e:
+            AppLogger.error("failed to load %s model from %s: %s", self.target_algo, model_path, e)
+            return None
+        self.model_info["_pipeline_state"] = pipeline
+        return model
+
+    def _window_params(self) -> tuple[int, int, list, float]:
+        from lib.dynamic import pyod_support
+
+        return pyod_support.window_params(self.model_info)
+
+    def _predict(self, model) -> list:
+        from lib.dynamic import pyod_support
+
+        window_size, stride, features, threshold = self._window_params()
+        n = len(self.input_list)
+
+        if len(self.input_data_lists) != len(features):
+            raise ValueError(
+                "model expects %d input columns (%s), got %d" % (len(features), features, len(self.input_data_lists))
+            )
+        if n < window_size:
+            AppLogger.warning(
+                "input length %d is shorter than window_size %d; all points marked valid",
+                n,
+                window_size,
+            )
+            return [self.valid_code] * n
+
+        matrix = pyod_support.preprocess(self.input_data_lists, self.model_info.get("_pipeline_state") or {}, features)
+        starts = pyod_support.window_starts(n, window_size, stride)
+        X = pyod_support.build_windows(matrix, starts, window_size)
+        scores = pyod_support.score(model, X)
+        return pyod_support.window_codes(starts, scores > threshold, n, window_size, self.valid_code)
+
+    def get_param(self) -> dict:
+        info = self.model_info or {}
+        return {
+            key: info.get(key)
+            for key in ("window_size", "stride", "feature_columns", "threshold", "engine_versions")
+        }
+
+
+class AE1SVMModelDetector(PyODWindowDetector):
+    target_algo = "AE1SVM"
+
+
+class ALADModelDetector(PyODWindowDetector):
+    target_algo = "ALAD"
+
+
+class DeepSVDDModelDetector(PyODWindowDetector):
+    target_algo = "DEEP_SVDD"
