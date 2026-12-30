@@ -208,6 +208,7 @@ void    tRowKeyAssign(SRowKey *pDst, SRowKey *pSrc);
 int32_t tRowSortWithBlob(SArray *aRowP, STSchema *pTSchema, SBlobSet *pBlobSet);
 int32_t tRowMergeWithBlob(SArray *pRow, STSchema *pTSchema, SBlobSet *pBlobSet, int8_t flag,
                           STdMemArena *pArena);
+int32_t tRowTransferBlobSet(SArray *aRowP, STSchema *pTSchema, SBlobSet *pSrc, SBlobSet *pDst);
 
 // SRowIter ================================
 int32_t  tRowIterOpen(SRow *pRow, STSchema *pTSchema, SRowIter **ppIter);

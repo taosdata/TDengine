@@ -1044,6 +1044,7 @@ static void vnodeSnapWriterDestroyTsdbRanges(SVSnapWriter *pWriter) {
 
 int32_t vnodeSnapWriterClose(SVSnapWriter *pWriter, int8_t rollback, SSnapshot *pSnapshot) {
   int32_t code = 0;
+  int32_t bseCloseCode = 0;
   SVnode *pVnode = pWriter->pVnode;
 
   vnodeSnapWriterDestroyTsdbRanges(pWriter);
@@ -1143,7 +1144,16 @@ int32_t vnodeSnapWriterClose(SVSnapWriter *pWriter, int8_t rollback, SSnapshot *
 #endif
 
   if (pWriter->pBseSnapWriter) {
-    bseSnapWriterClose(&pWriter->pBseSnapWriter, rollback);
+    bseCloseCode = bseSnapWriterClose(&pWriter->pBseSnapWriter, rollback);
+    if (bseCloseCode) {
+      // Do NOT skip the reload below: the snapshot blocks were written directly into the BSE dir
+      // under their live file names (CURRENT included), so the on-disk state has already been
+      // replaced by the snapshot. Leaving the in-memory tables on the pre-snapshot state would
+      // make the next commit serialize the stale file list into CURRENT, dropping the snapshot
+      // data. The close/fsync failure is only logged (durability warning) and applying continues.
+      vError("vgId:%d, failed to close bse snapshot writer since %s, continue applying the snapshot",
+             TD_VID(pVnode), tstrerror(bseCloseCode));
+    }
     if (!rollback) {
       // The BSE files were replaced by the snapshot, so the in-memory tables must be rebuilt from
       // them; a failure here leaves BSE only partially recovered.
@@ -1178,10 +1188,17 @@ int32_t vnodeSnapWriterClose(SVSnapWriter *pWriter, int8_t rollback, SSnapshot *
   pVnode->disableWrite = false;
   (void)taosThreadMutexUnlock(&pVnode->mutex);
 
+  // bse snapshot writer close/fsync failure was logged above and is not returned: the
+  // snapshot files are in place and the vnode is recovered, and returning an error would make
+  // the sync receiver close pWriter a second time in rollback mode (vnodeRollback + vnodeBegin
+  // on the already applied snapshot).
+
 _exit:
   if (code) {
     vError("vgId:%d, vnode snapshot writer close failed since %s", TD_VID(pWriter->pVnode), tstrerror(code));
-    // disableWrite stays set (as before), so no meta compact can be running: enabling the tasks here is safe
+    // disableWrite stays set unless the failure happened after the BSE/files were already
+    // replaced and the recovery above succeeded, so no meta compact can be running: enabling
+    // the tasks here is safe
     if (vnodeEnableBgTask(pVnode) != 0) {
       tsdbError("vgId:%d, failed to enable bg task", TD_VID(pVnode));
     }

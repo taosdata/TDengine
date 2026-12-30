@@ -1114,28 +1114,63 @@ static int32_t inline vnodeSubmitSubRowBlobData(SVnode *pVnode, SSubmitTbData *p
 
   int64_t   st = taosGetTimestampUs();
   SBlobSet *pBlobSet = pSubmitTbData->pBlobSet;
-  int32_t   sz = taosArrayGetSize(pBlobSet->pSeqTable);
-
+  // initialized before any validation can jump to _exit, which reads both
   SBseBatch *pBatch = NULL;
   bool       batchHandedOff = false;
+
+  // flags carry SUBMIT_REQ_WITH_BLOB but the decoder only reads the blob set when the
+  // message has trailing bytes left (tDecodeSSubmitTbData): a crafted message without the
+  // trailing set reaches here with a NULL pBlobSet
+  if (pBlobSet == NULL || pBlobSet->pSeqTable == NULL) {
+    code = TSDB_CODE_INVALID_MSG;
+    TSDB_CHECK_CODE(code, lino, _exit);
+  }
+
+  int32_t sz = taosArrayGetSize(pBlobSet->pSeqTable);
+
+  // the blob set must carry exactly one entry per row (the encoder pairs them by
+  // position): fewer entries would leave the remaining rows' blob cells holding their raw
+  // wire bytes as the bse seq
+  if (taosArrayGetSize(pSubmitTbData->aRowP) != sz) {
+    code = TSDB_CODE_INVALID_MSG;
+    TSDB_CHECK_CODE(code, lino, _exit);
+  }
 
   code = bseBatchInit(pVnode->pBse, &pBatch, sz);
   TSDB_CHECK_CODE(code, lino, _exit);
 
-  SRow  **pRow = (SRow **)TARRAY_DATA(pSubmitTbData->aRowP);
-  int32_t rowIdx = -1;
   for (int32_t i = 0; i < sz; i++) {
     int64_t     seq = 0;
     SBlobValue *p = taosArrayGet(pBlobSet->pSeqTable, i);
+    if (p == NULL) {
+      code = TSDB_CODE_INVALID_MSG;
+      TSDB_CHECK_CODE(code, lino, _exit);
+    }
     if (p->type == TSDB_DATA_BLOB_EMPTY_VALUE || p->type == TSDB_DATA_BLOB_NULL_VALUE) {
       // skip empty or null blob
       continue;
     }
 
+    // the submit message is decoded from the wire: never trust the blob entry's offset/len,
+    // a crafted pair would turn bseBatchPut into an arbitrary out-of-bounds read whose
+    // bytes get persisted and served back through queries
+    // p->offset is uint64_t and pBlobSet->len is int64_t: mixing them lets a
+    // negative length wrap to a huge unsigned value and pass the check. Validate
+    // the length first, then do the whole range check in unsigned arithmetic.
+    int64_t blobLen = pBlobSet->len;
+    if (blobLen < 0 || pBlobSet->data == NULL || p->offset > (uint64_t)blobLen ||
+        (uint64_t)p->len > (uint64_t)blobLen - p->offset) {
+      vError("vgId:%d %s invalid blob entry %d: offset:%" PRIu64 " len:%" PRIu32 " blobLen:%" PRId64,
+             TD_VID(pVnode), __func__, i, p->offset, p->len, blobLen);
+      code = TSDB_CODE_INVALID_MSG;
+      TSDB_CHECK_CODE(code, lino, _exit);
+    }
+
+    // validate the row and its seq slot BEFORE allocating a bse seq, so a malformed
+    // message does not write entries that are immediately recycled
     SRow *row = taosArrayGetP(pSubmitTbData->aRowP, i);
-    if (row == NULL) {
-      int32_t tlen = taosArrayGetSize(pBlobSet->pSeqTable);
-      vError("vgId:%d, blob invalid row index:%d, sz:%d, pBlobSet size:%d", TD_VID(pVnode), rowIdx, sz, tlen);
+    if (row == NULL || row->len < (int32_t)sizeof(SRow)) {
+      // a value entry without a valid row is a malformed message, not a partial-drop case
       code = TSDB_CODE_INVALID_MSG;
       TSDB_CHECK_CODE(code, lino, _exit);
     }
@@ -1179,14 +1214,24 @@ static int32_t inline vnodeSubmitSubColBlobData(SVnode *pVnode, SSubmitTbData *p
   SColData *pBlobCol = NULL;
   int64_t   st = taosGetTimestampUs();
   SBlobSet *pBlobSet = pSubmitTbData->pBlobSet;
-  int32_t   sz = taosArrayGetSize(pBlobSet->pSeqTable);
-
+  // initialized before any validation can jump to _exit, which reads both
   SBseBatch *pBatch = NULL;
   bool       batchHandedOff = false;
 
-  code = bseBatchInit(pVnode->pBse, &pBatch, sz);
-  TSDB_CHECK_CODE(code, lino, _exit);
+  // flags carry SUBMIT_REQ_WITH_BLOB but the decoder only reads the blob set when the
+  // message has trailing bytes left (tDecodeSSubmitTbData): a crafted message without the
+  // trailing set reaches here with a NULL pBlobSet
+  if (pBlobSet == NULL || pBlobSet->pSeqTable == NULL) {
+    code = TSDB_CODE_INVALID_MSG;
+    TSDB_CHECK_CODE(code, lino, _exit);
+  }
 
+  int32_t sz = taosArrayGetSize(pBlobSet->pSeqTable);
+
+  if (pSubmitTbData->aCol == NULL) {
+    code = TSDB_CODE_INVALID_MSG;
+    TSDB_CHECK_CODE(code, lino, _exit);
+  }
   SColData *p = (SColData *)TARRAY_DATA(pSubmitTbData->aCol);
   for (int32_t i = 0; i < TARRAY_SIZE(pSubmitTbData->aCol); i++) {
     if (IS_STR_DATA_BLOB(p[i].type)) {
@@ -1200,15 +1245,43 @@ static int32_t inline vnodeSubmitSubColBlobData(SVnode *pVnode, SSubmitTbData *p
     goto _exit;
   }
 
+  // the blob set must carry exactly one entry per value cell of the blob column (the
+  // encoder pairs them by position): fewer entries would leave the trailing cells holding
+  // their raw wire bytes as the bse seq, more would overflow pBlobCol->pData
+  if (pBlobCol->nVal != sz) {
+    code = TSDB_CODE_INVALID_MSG;
+    TSDB_CHECK_CODE(code, lino, _exit);
+  }
+
+  code = bseBatchInit(pVnode->pBse, &pBatch, sz);
+  TSDB_CHECK_CODE(code, lino, _exit);
+
   int32_t offset = 0;
-  // int32_t   rowIdx = -1;
   for (int32_t i = 0; i < sz; i++) {
     int64_t     seq = 0;
     SBlobValue *p = taosArrayGet(pBlobSet->pSeqTable, i);
+    if (p == NULL) {
+      code = TSDB_CODE_INVALID_MSG;
+      TSDB_CHECK_CODE(code, lino, _exit);
+    }
     if (p->type == TSDB_DATA_BLOB_EMPTY_VALUE || p->type == TSDB_DATA_BLOB_NULL_VALUE) {
       // skip empty or null blob
       continue;
     }
+
+    // decoded from the wire: an unchecked offset/len pair is an out-of-bounds read into bse
+    int64_t blobLen = pBlobSet->len;
+    if (blobLen < 0 || pBlobSet->data == NULL || p->offset > (uint64_t)blobLen ||
+        (uint64_t)p->len > (uint64_t)blobLen - p->offset) {
+      vError("vgId:%d %s invalid blob entry %d: offset:%" PRIu64 " len:%" PRIu32 " blobLen:%" PRId64,
+             TD_VID(pVnode), __func__, i, p->offset, p->len, blobLen);
+      code = TSDB_CODE_INVALID_MSG;
+      TSDB_CHECK_CODE(code, lino, _exit);
+    }
+
+    // the submit message is decoded from the wire: more value entries than the blob column
+    // holds would write past the end of pBlobCol->pData; validate the slot BEFORE
+    // allocating a bse seq for the value
     code = vnodeCheckBlobSeqSlot(pBlobCol->nData, (uint64_t)offset);
     TSDB_CHECK_CODE(code, lino, _exit);
 

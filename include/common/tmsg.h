@@ -8977,7 +8977,6 @@ typedef struct {
 
 typedef struct {
   SArray* aSubmitTbData;  // SArray<SSubmitTbData>
-  SArray* aSubmitBlobData;
   bool    raw;
 } SSubmitReq2;
 

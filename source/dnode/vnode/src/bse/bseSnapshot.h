@@ -67,6 +67,11 @@ typedef struct {
   void *pTableIter;
   uint8_t *pCurrentBuf;
 
+  // raw bytes of the CURRENT file captured at open; the iteration restarts if a commit
+  // rewrites CURRENT while the snapshot is being read
+  uint8_t *pCurrentRaw;
+  int64_t  currentRawLen;
+  int32_t  retries;
 } SBseIter;
 
 typedef struct {

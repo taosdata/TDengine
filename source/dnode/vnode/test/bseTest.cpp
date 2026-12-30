@@ -38,6 +38,7 @@
 #pragma GCC diagnostic ignored "-Wsign-compare"
 
 #include "bse.h"
+#include "bseSnapshot.h"
 #include "bseTableMgt.h"
 #endif
 
@@ -595,6 +596,200 @@ TEST(bseCase, smallData) {
   bseCommit(bse);
 
   getData(bse, &data, 10);
+
+  bseClose(bse);
+#endif
+}
+
+TEST(bseCase, commitWithoutNewData) {
+#ifdef LINUX
+  initLog();
+  SBse   *bse = NULL;
+  SBseCfg cfg = {}; cfg.vgId = 2;
+  taosRemoveDir("/tmp/bse_commit_no_new_data");
+
+  int32_t code = bseOpen("/tmp/bse_commit_no_new_data", &cfg, &bse);
+  ASSERT_EQ(code, 0);
+
+  // the first commit consumes the active memtable
+  std::vector<int64_t> data;
+  putData(bse, 10, 10, &data);
+  ASSERT_EQ(bseCommit(bse), 0);
+  getData(bse, &data, 10);
+
+  // a following commit with no new blob batch must be a no-op instead of trying
+  // to flush a NULL memtable
+  ASSERT_EQ(bseCommit(bse), 0);
+  getData(bse, &data, 10);
+
+  bseClose(bse);
+#endif
+}
+
+TEST(bseCase, emptyBatchCommitTest) {
+#ifdef LINUX
+  initLog();
+  SBse   *bse = NULL;
+  SBseCfg cfg = {};
+  cfg.vgId = 4;
+  taosRemoveDir("/tmp/bseEmpty");
+
+  int32_t code = bseOpen("/tmp/bseEmpty", &cfg, &bse);
+  ASSERT_EQ(code, 0);
+
+  // empty batch: init but never put
+  SBseBatch *pBatch = NULL;
+  code = bseBatchInit(bse, &pBatch, 4);
+  ASSERT_EQ(code, 0);
+  code = bseCommitBatch(bse, pBatch);
+  ASSERT_EQ(code, 0);
+  code = bseCommit(bse);
+  ASSERT_EQ(code, 0);
+
+  // real batch right after
+  code = bseBatchInit(bse, &pBatch, 4);
+  ASSERT_EQ(code, 0);
+  int64_t seqs[4] = {0};
+  for (int32_t i = 0; i < 4; i++) {
+    char buf[16];
+    memset(buf, 'e', sizeof(buf));
+    code = bseBatchPut(pBatch, &seqs[i], (uint8_t *)buf, sizeof(buf));
+    ASSERT_EQ(code, 0);
+  }
+  code = bseCommitBatch(bse, pBatch);
+  ASSERT_EQ(code, 0);
+
+  // the second commit must not hit the leftover-immutable guard
+  code = bseCommit(bse);
+  ASSERT_EQ(code, 0);
+
+  for (int32_t i = 0; i < 4; i++) {
+    uint8_t *value = NULL;
+    int32_t  len = 0;
+    code = bseGet(bse, seqs[i], &value, &len);
+    ASSERT_EQ(code, 0);
+    ASSERT_EQ(len, 16);
+    if (value != NULL) {
+      ASSERT_EQ(value[0], 'e');
+      taosMemoryFree(value);
+    }
+  }
+
+  bseClose(bse);
+#endif
+}
+
+TEST(bseCase, snapshotHeaderOnlyCurrentTest) {
+#ifdef LINUX
+  initLog();
+  SBse   *bse = NULL;
+  SBseCfg cfg = {};
+  cfg.vgId = 5;
+  taosRemoveDir("/tmp/bseSnapEmptyCur");
+
+  int32_t code = bseOpen("/tmp/bseSnapEmptyCur", &cfg, &bse);
+  ASSERT_EQ(code, 0);
+
+  SBseSnapWriter *pWriter = NULL;
+  code = bseSnapWriterOpen(bse, 0, 0, &pWriter);
+  ASSERT_EQ(code, 0);
+
+  int32_t  len = sizeof(SSnapDataHdr) + sizeof(SBseSnapMeta);
+  uint8_t *buf = (uint8_t *)taosMemoryCalloc(1, len);
+  ASSERT_NE(buf, nullptr);
+  SSnapDataHdr *pHdr = (SSnapDataHdr *)buf;
+  pHdr->type = SNAP_DATA_BSE;
+  pHdr->size = sizeof(SBseSnapMeta);
+  SBseSnapMeta *pMeta = (SBseSnapMeta *)pHdr->data;
+  pMeta->fileType = BSE_CURRENT_SNAP;
+
+  // a header-only CURRENT block carries no config bytes and must be dropped: writing it
+  // would leave a 0-byte CURRENT file on disk that bseReload rejects as corrupted
+  code = bseSnapWriterWrite(pWriter, buf, len);
+  ASSERT_EQ(code, 0);
+  taosMemoryFree(buf);
+
+  code = bseSnapWriterClose(&pWriter, 0);
+  ASSERT_EQ(code, 0);
+
+  // the BSE dir must still be the valid empty state
+  code = bseReload(bse);
+  ASSERT_EQ(code, 0);
+
+  // and reading a snapshot of the empty BSE must end immediately without emitting any block
+  SBseSnapReader *pReader = NULL;
+  code = bseSnapReaderOpen(bse, 0, 0, &pReader);
+  ASSERT_EQ(code, 0);
+  uint8_t *data = NULL;
+  int32_t  ndata = 0;
+  code = bseSnapReaderRead2(pReader, &data, &ndata);
+  ASSERT_EQ(code, 0);
+  ASSERT_EQ(data, nullptr);
+  taosMemoryFree(data);
+
+  bseSnapReaderClose(&pReader);
+  bseClose(bse);
+#endif
+}
+
+TEST(bseCase, tableRotationAppendTest) {
+#ifdef LINUX
+  initLog();
+  SBse   *bse = NULL;
+  SBseCfg cfg = {};
+  cfg.vgId = 3;
+  cfg.keepDays = 1;  // rotate as soon as the current table is older than one day
+  taosRemoveDir("/tmp/bseRotate");
+
+  int32_t code = bseOpen("/tmp/bseRotate", &cfg, &bse);
+  ASSERT_EQ(code, 0);
+
+  // force the current sub table 10 days into the past: the first append must rotate it.
+  // White-box by design: rotation timing is internal and cannot be triggered black-box.
+  // bseOpen leaves pCurrTableMgt NULL until the first append; destroy any existing one
+  // first so this never silently leaks a live sub mgt
+  STableMgt *pMgt = (STableMgt *)bse->pTableMgt;
+  int64_t    staleTs = taosGetTimestampMs() - 10 * 24 * 3600 * 1000LL;
+  if (pMgt->pCurrTableMgt != nullptr) {
+    destroySubTableMgt(pMgt->pCurrTableMgt);
+    pMgt->pCurrTableMgt = nullptr;
+  }
+  code = createSubTableMgt(staleTs, 0, pMgt, &pMgt->pCurrTableMgt);
+  ASSERT_EQ(code, 0);
+  ASSERT_NE(pMgt->pCurrTableMgt, nullptr);
+
+  SBseBatch *pBatch = NULL;
+  code = bseBatchInit(bse, &pBatch, 4);
+  ASSERT_EQ(code, 0);
+
+  int64_t seqs[4] = {0};
+  for (int32_t i = 0; i < 4; i++) {
+    char buf[32];
+    memset(buf, 'r' + i, sizeof(buf));
+    code = bseBatchPut(pBatch, &seqs[i], (uint8_t *)buf, sizeof(buf));
+    ASSERT_EQ(code, 0);
+  }
+
+  // used to deadlock here: bseCommitBatch -> rotation -> bseCommit -> pBse->mutex re-lock
+  code = bseCommitBatch(bse, pBatch);
+  ASSERT_EQ(code, 0);
+
+  // rotation must have replaced the stale table with a fresh one and kept the batch
+  // readable through the new table's memtable
+  ASSERT_NE(pMgt->pCurrTableMgt, nullptr);
+  ASSERT_NE(pMgt->pCurrTableMgt->pBuilderMgt->timestamp, staleTs);
+  for (int32_t i = 0; i < 4; i++) {
+    uint8_t *value = NULL;
+    int32_t  len = 0;
+    code = bseGet(bse, seqs[i], &value, &len);
+    ASSERT_EQ(code, 0);
+    ASSERT_EQ(len, 32);
+    ASSERT_NE(value, nullptr);
+    if (value != NULL) {
+      ASSERT_EQ(value[0], 'r' + i);
+      taosMemoryFree(value);
+    }
+  }
 
   bseClose(bse);
 #endif

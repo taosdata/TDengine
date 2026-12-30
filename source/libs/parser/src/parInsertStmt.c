@@ -1427,7 +1427,16 @@ int32_t qBindStmt2RowValue(void* pBlock, SArray* pCols, SSHashObj* parsedCols, T
     code = tRowBuildFromBind2(pBindInfos, boundInfo->numOfBound, parsedCols, colInOrder, *pTSchema, pSchemaExt, pCols,
                               &pDataBlock->ordered, &pDataBlock->duplicateTs);
   } else {
-    code = TSDB_CODE_BLOB_NOT_SUPPORT;
+    if (NULL == pDataBlock->pData->pBlobSet) {
+      code = tBlobSetCreate(1024, 1, &pDataBlock->pData->pBlobSet);
+      if (code) {
+        parserError("stmt2 failed to create blob set, ErrCode: 0x%x", code);
+        goto _return;
+      }
+    }
+    code = tRowBuildFromBind2WithBlob(pBindInfos, boundInfo->numOfBound, parsedCols, colInOrder, *pTSchema, pSchemaExt,
+                                      pCols, &pDataBlock->ordered, &pDataBlock->duplicateTs,
+                                      pDataBlock->pData->pBlobSet);
   }
   qDebug("stmt2 all %d columns bind %d rows data as row format", boundInfo->numOfBound, rowNum);
 

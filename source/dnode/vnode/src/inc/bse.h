@@ -59,13 +59,39 @@ typedef struct SBseSnapReader    SBseSnapReader;
 typedef struct SBseCommitInfo    SBseCommitInfo;
 typedef struct SBlockItemInfo    SBlockItemInfo;
 
+// ---------------------------------------------------------------------------
+// Threading contract
+//
+// - WRITE path (bseBatchInit/bseBatchPut/bseCommitBatch/bseRecycleBatch): exactly ONE
+//   serialized writer thread per SBse. The calls are individually mutex-protected, but
+//   seq ranges handed out by bseBatchInit MUST be committed in allocation order: the
+//   in-memory range index assumes seqs enter a memtable non-decreasing, and interleaved
+//   commits from several threads would invert the ranges. Production wiring already
+//   guarantees this: each vnode's write path runs on a single worker (vmAllocQueue
+//   creates the "vnode-write"/"vnode-apply" queues with max = 1 thread each) - in
+//   multi-node mode submits are applied on the apply worker, in single-node mode they
+//   are applied inline on the write worker (vnodeSync.c skips FpCommitCb); one mode at
+//   a time, so exactly one thread ever executes the write path.
+// - READ path (bseGet): thread-safe, any number of concurrent query readers, and may run
+//   concurrently with the writer and with bseCommit. Reads of not-yet-committed data
+//   share the builder's data file, so positioned reads (pread) are used internally.
+// - bseCommit: thread-safe, typically the vnode commit thread, concurrent with the writer
+//   and readers.
+// - bseClose / bseReload: quiescent / writer-serialized only - no concurrent reader of
+//   any kind may remain while they run (bseReload excludes readers with the rwlock).
+// ---------------------------------------------------------------------------
+
 // batch func
 int32_t bseBatchInit(SBse *pBse, SBseBatch **pBatch, int32_t nKey);
 int32_t bseBatchPut(SBseBatch *pBatch, int64_t *seq, uint8_t *value, int32_t len);
 int32_t bseBatchGetSize(SBseBatch *pBatch, int32_t *size);
 int32_t bseBatchExccedLimit(SBseBatch *pBatch);
 void    bseBatchDestroy(SBseBatch *pBatch);
+// consumes pBatch in all cases (recycled on success, destroyed on failure): the caller
+// must not touch it afterwards
 int32_t bseCommitBatch(SBse *pBse, SBseBatch *pBatch);
+// return an uncommitted batch to the engine batch pool (error paths before bseCommitBatch).
+// consumes pBatch in all cases (queued on success, destroyed on failure)
 int32_t bseRecycleBatch(SBse *pBse, SBseBatch *pBatch);
 
 int32_t bseUpdateCfg(SBse *pBse, SBseCfg *pCfg);
@@ -78,7 +104,7 @@ int32_t bseSetKeepDays(SBse *pBse, int32_t keepDays);
 
 int32_t bseSnapWriterOpen(SBse *pBse, int64_t sver, int64_t ever, SBseSnapWriter **writer);
 int32_t bseSnapWriterWrite(SBseSnapWriter *writer, uint8_t *data, int32_t len);
-void    bseSnapWriterClose(SBseSnapWriter **writer, int8_t rollback);
+int32_t bseSnapWriterClose(SBseSnapWriter **writer, int8_t rollback);
 
 int32_t bseSnapReaderOpen(SBse *pBse, int64_t sver, int64_t ever, SBseSnapReader **reader);
 int32_t bseSnapReaderRead(SBseSnapReader *reader, uint8_t **data);

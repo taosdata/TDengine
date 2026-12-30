@@ -86,6 +86,9 @@ struct STableMgt {
   int64_t       timestamp;
   SHashObj     *pHashObj;
   SCacheMgt    *pCacheMgt;
+  // table meta with a prepared (temp file written+fsynced) but not yet published commit;
+  // guarded by pBse->commitMetaMutex
+  SBTableMeta  *pPendingMeta;
 };
 
 int32_t bseTableMgtCreate(SBse *pBse, void **pMgt);
@@ -95,7 +98,18 @@ int32_t bseTableMgtGet(STableMgt *p, int64_t seq, uint8_t **pValue, int32_t *len
 
 void bseTableMgtCleanup(void *p);
 
-int32_t bseTableMgtCommit(STableMgt *pMgt, SBseLiveFileInfo *pInfo);
+// Prepare one memtable's meta commit. *pMoreData is set to 1 only when a pending
+// immutable memtable was drained while an active memtable was also present: the caller must
+// publish + finish this batch and then call again for the active memtable. On any error
+// *pMoreData stays 0 and the caller must stop (failed attempts leave the immu for retry).
+int32_t bseTableMgtCommit(STableMgt *pMgt, SBseLiveFileInfo *pInfo, int8_t *pMoreData);
+// publish the prepared meta (rename + readerEpoch bump + dir fsync) and return its live
+// file info; caller must hold pBse->rwlock write and pBse->commitMetaMutex
+int32_t bseTableMgtPublishPendingMeta(STableMgt *pMgt, SBseLiveFileInfo *pInfo, int8_t *pHasPending);
+int8_t  bseTableMgtHasPendingMeta(STableMgt *pMgt);
+// phase 3: consume the immutable memtable after the prepared meta was published (or when
+// no meta was prepared). Caller must hold pBse->rwlock write and commitMetaMutex.
+int32_t bseTableMgtCommitFinish(STableMgt *pMgt);
 
 int32_t bseTableMgtUpdateLiveFileSet(STableMgt *pMgt, SArray *pLiveFileList);
 

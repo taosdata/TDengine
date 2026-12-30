@@ -53,16 +53,16 @@ int32_t lruCacheCreate(int32_t cap, int32_t keySize, SCacheFreeElemFn freeElemFu
 
   SLruCache *p = taosMemoryCalloc(1, sizeof(SLruCache));
   if (p == NULL) {
-    return terrno;
+    return (terrno != 0 ? terrno : TSDB_CODE_OUT_OF_MEMORY);
   }
   p->cap = cap;
   p->lruList = tdListNew(sizeof(SCacheItem *));
   if (p->lruList == NULL) {
-    TSDB_CHECK_CODE(terrno, lino, _error);
+    TSDB_CHECK_CODE(code = (terrno != 0 ? terrno : TSDB_CODE_OUT_OF_MEMORY), lino, _error);
   }
   p->pCache = taosHashInit(16, MurmurHash3_32, true, HASH_NO_LOCK);
   if (p->pCache == NULL) {
-    TSDB_CHECK_CODE(terrno, lino, _error);
+    TSDB_CHECK_CODE(code = (terrno != 0 ? terrno : TSDB_CODE_OUT_OF_MEMORY), lino, _error);
   }
 
   p->freeElemFunc = freeElemFunc;
@@ -70,12 +70,17 @@ int32_t lruCacheCreate(int32_t cap, int32_t keySize, SCacheFreeElemFn freeElemFu
   code = taosThreadMutexInit(&p->mutex, NULL);
   TSDB_CHECK_CODE(code, lino, _error);
   *pCache = p;
+  return code;
 
 _error:
-  if (code != 0) {
-    lruCacheFree(p);
-    bseError("failed to create cache lru at line %d since %s", lino, tstrerror(code));
+  // lruCacheFree() assumes a fully initialized cache (non-NULL list/hash and an initialized
+  // mutex), so tear down only what was actually created here
+  if (p != NULL) {
+    if (p->pCache != NULL) taosHashCleanup(p->pCache);
+    if (p->lruList != NULL) tdListFree(p->lruList);
+    taosMemoryFree(p);
   }
+  bseError("failed to create cache lru at line %d since %s", lino, tstrerror(code));
   return code;
 }
 
@@ -143,14 +148,15 @@ int32_t cacheLRUPut(SLruCache *pCache, SSeqRange *key, int32_t keyLen, void *pEl
 
   pListNode = tdListAdd(pCache->lruList, &pItem);
   if (pListNode == NULL) {
-    TSDB_CHECK_CODE(terrno, lino, _error);
+    TSDB_CHECK_CODE(code = (terrno != 0 ? terrno : TSDB_CODE_OUT_OF_MEMORY), lino, _error);
   }
   pItem->pNode = pListNode;
 
   code = taosHashPut(pCache->pCache, key, keyLen, &pItem, sizeof(SCacheItem *));
-  if (code != 0) {
-    TSDB_CHECK_CODE(code, lino, _error);
-  }
+  // on failure the cleanup below unlinks pListNode again (otherwise the item is list-linked
+  // but hash-absent and every later eviction misses it in the hash, failing all subsequent
+  // puts on this cache) and frees both the node and pItem
+  TSDB_CHECK_CODE(code, lino, _error);
   bseCacheRefItem(pItem);  // reference owned by the cache
   if (ppRef != NULL) {
     bseCacheRefItem(pItem);  // reference owned by the caller, keeps the block alive against eviction
@@ -185,6 +191,8 @@ int32_t lruCacheRemoveNolock(SLruCache *pCache, SSeqRange *key, int32_t keyLen) 
   code = taosHashRemove(pCache->pCache, key, keyLen);
   TSDB_CHECK_CODE(code, lino, _error);
 
+  // the popped node is owned by pItem (pItem->pNode) and released by freeCacheItem
+  // when the last reference drops; do not free it here
   if (tdListPopNode(pCache->lruList, pItem->pNode) == NULL) {
     bseWarn("node does not exist in lru list");
   }
@@ -231,6 +239,9 @@ int32_t lruCacheRemove(SLruCache *pCache, SSeqRange *key, int32_t keyLen) {
 }
 
 void lruCacheFree(SLruCache *pCache) {
+  if (pCache == NULL) {
+    return;
+  }
   taosHashCleanup(pCache->pCache);
 
   while (!isListEmpty(pCache->lruList)) {
@@ -254,7 +265,9 @@ void lruCacheClear(SLruCache *pCache) {
   (void)taosThreadMutexLock(&pCache->mutex);
   while (!isListEmpty(pCache->lruList)) {
     SListNode *pNode = tdListPopTail(pCache->lruList);
-
+    if (pNode == NULL) {
+      break;
+    }
     SCacheItem *pCacheItem = *(SCacheItem **)pNode->data;
     bseCacheUnrefItem(pCacheItem);
   }
@@ -283,6 +296,10 @@ int32_t tableCacheOpen(int32_t cap, CacheFreeFn fn, STableCache **p) {
   *p = pCache;
 _error:
   if (code != 0) {
+    if (p != NULL) {
+      *p = NULL;
+    }
+    tableCacheClose(pCache);
     bseError("failed to create table cache at line %d since %s", line, tstrerror(code));
   }
   return code;

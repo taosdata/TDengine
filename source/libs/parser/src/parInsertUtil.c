@@ -373,29 +373,32 @@ static int32_t rebuildTableData(SSubmitTbData* pSrc, SSubmitTbData** pDst, int8_
         pTmp->aCol = taosArrayInit(128, sizeof(SColData));
         if (NULL == pTmp->aCol) {
           code = terrno;
-          taosMemoryFree(pTmp);
         }
       } else {
         pTmp->aRowP = taosArrayInit(128, POINTER_BYTES);
         if (NULL == pTmp->aRowP) {
           code = terrno;
-          taosMemoryFree(pTmp);
-        }
-
-        if (code != 0) {
-          taosArrayDestroy(pTmp->aRowP);
-          taosMemoryFree(pTmp);
         }
       }
-
-    } else {
-      taosMemoryFree(pTmp);
     }
   }
 
+  // the old shell owns nothing: aRowP/aCol, the blob set AND the create-tb req all moved
+  // into the by-value copy that was pushed into aSubmitTbData by the caller (shallow copy -
+  // the copy's tDestroySubmitTbData releases them), so only free the shell itself
   taosMemoryFree(pSrc);
+
   if (TSDB_CODE_SUCCESS == code) {
     *pDst = pTmp;
+  } else {
+    // hand the caller NULL, never a dangling shell: the caller must treat pTableCxt->pData as
+    // destroyed after this failure (insDestroyTableDataCxt tolerates NULL). pTmp was never
+    // pushed into aSubmitTbData, so it is safe to destroy it here.
+    if (pTmp != NULL) {
+      tDestroySubmitTbData(pTmp, TSDB_MSG_FLG_ENCODE);
+      taosMemoryFree(pTmp);
+    }
+    *pDst = NULL;
   }
 
   return code;
@@ -558,12 +561,6 @@ static int32_t fillVgroupDataCxt(STableDataCxt* pTableCxt, SVgroupDataCxt* pVgCx
     if (pVgCxt->pData->aSubmitTbData == NULL) {
       return terrno;
     }
-    if (pTableCxt->hasBlob) {
-      pVgCxt->pData->aSubmitBlobData = taosArrayInit(128, sizeof(SBlobSet*));
-      if (NULL == pVgCxt->pData->aSubmitBlobData) {
-        return terrno;
-      }
-    }
   }
 
   // push data to submit, rebuild empty data for next submit
@@ -579,11 +576,10 @@ static int32_t fillVgroupDataCxt(STableDataCxt* pTableCxt, SVgroupDataCxt* pVgCx
 
   if (pTableCxt->hasBlob) {
     parserDebug("blob row transfer %p, pData %p, %s", pTableCxt->pData->pBlobSet, pTableCxt->pData, __func__);
-    if (NULL == taosArrayPush(pVgCxt->pData->aSubmitBlobData, &pTableCxt->pData->pBlobSet)) {
-      return terrno;
-    }
-    pTableCxt->pData->pBlobSet = NULL;  // reset blob row to NULL, so that it will not be freed in destroy
   }
+  // the by-value copy in aSubmitTbData now solely owns the blob set; clear the
+  // cxt's own pointer so a later destroy of the table cxt will not free it again
+  pTableCxt->pData->pBlobSet = NULL;
 
   if (isRebuild) {
     code = rebuildTableData(pTableCxt->pData, &pTableCxt->pData, pTableCxt->hasBlob);
@@ -808,6 +804,14 @@ int32_t qBuildStmtFinOutput1(SQuery* pQuery, SHashObj* pAllVgHash, SArray* pVgDa
   return code;
 }
 
+// what the tbname hash remembers about the first sub-batch of an auto-create table: the
+// row array its tbdata owns (rows of later same-tbname sub-batches get appended to it) and
+// the blob set that array's rows resolve against
+typedef struct {
+  SArray*   aRowP;
+  SBlobSet* pBlobSet;
+} STbnameMergeEntry;
+
 int32_t checkAndMergeSVgroupDataCxtByTbname(STableDataCxt* pTbCtx, SVgroupDataCxt* pVgCxt, SSHashObj* pTableNameHash,
                                             char* tbname) {
   if (NULL == pVgCxt->pData->aSubmitTbData) {
@@ -815,51 +819,85 @@ int32_t checkAndMergeSVgroupDataCxtByTbname(STableDataCxt* pTbCtx, SVgroupDataCx
     if (NULL == pVgCxt->pData->aSubmitTbData) {
       return terrno;
     }
-    if (pTbCtx->hasBlob) {
-      pVgCxt->pData->aSubmitBlobData = taosArrayInit(128, sizeof(SBlobSet*));
-      if (pVgCxt->pData->aSubmitBlobData == NULL) {
-        return terrno;
-      }
-    }
   }
 
-  int32_t  code = TSDB_CODE_SUCCESS;
-  SArray** rowP = NULL;
+  int32_t            code = TSDB_CODE_SUCCESS;
+  STbnameMergeEntry* pEntry = (STbnameMergeEntry*)tSimpleHashGet(pTableNameHash, tbname, strlen(tbname));
 
-  rowP = (SArray**)tSimpleHashGet(pTableNameHash, tbname, strlen(tbname));
+  if (pEntry != NULL && pEntry->aRowP != NULL) {
+    SBlobSet* pSrcSet = (pTbCtx->hasBlob != 0) ? pTbCtx->pData->pBlobSet : NULL;
 
-  if (rowP != NULL && *rowP != NULL) {
-    // Blob sorting needs the source rows before their ownership is transferred.
-    if (pTbCtx->hasBlob) {
-      code = tRowSortWithBlob(pTbCtx->pData->aRowP, pTbCtx->pSchema, pTbCtx->pData->pBlobSet);
+    if (pTbCtx->hasBlob != 0 || pEntry->pBlobSet != NULL) {
+      // blob-aware merge: the first sub-batch's tbdata owns THE blob set of the merged
+      // array. Move this batch's entries into it (re-patching this batch's inline seqs)
+      // BEFORE appending, then sort/merge the merged array - sorting this batch's own
+      // array instead would leave the merged array unsorted and its rows unresolvable.
+      if (pEntry->pBlobSet == NULL) {
+        // first sub-batch carried only placeholder blobs (no set): create one now and
+        // attach it to the tbdata copy that was already pushed into aSubmitTbData
+        code = tBlobSetCreate(1024, 1, &pEntry->pBlobSet);
+        TAOS_CHECK_RETURN(code);
+
+        int32_t nTb = taosArrayGetSize(pVgCxt->pData->aSubmitTbData);
+        bool    attached = false;
+        for (int32_t i = nTb - 1; i >= 0; --i) {
+          SSubmitTbData* pTbData = (SSubmitTbData*)taosArrayGet(pVgCxt->pData->aSubmitTbData, i);
+          if (pTbData->aRowP == pEntry->aRowP) {
+            pTbData->pBlobSet = pEntry->pBlobSet;
+            attached = true;
+            break;
+          }
+        }
+        if (!attached) {
+          // invariant broken: the tbdata owning pEntry->aRowP must already sit in
+          // aSubmitTbData; a freshly created set nobody owns would leak and its
+          // rows would lose their blob entries
+          tBlobSetDestroy(pEntry->pBlobSet);
+          pEntry->pBlobSet = NULL;
+          return TSDB_CODE_INVALID_PARA;
+        }
+      }
+
+      code = tRowTransferBlobSet(pTbCtx->pData->aRowP, pTbCtx->pSchema, pSrcSet, pEntry->pBlobSet);
       TAOS_CHECK_RETURN(code);
 
-      code = tRowMergeWithBlob(pTbCtx->pData->aRowP, pTbCtx->pSchema, pTbCtx->pData->pBlobSet, 0,
-                               pTbCtx->pData->pRowArena);
-      TAOS_CHECK_RETURN(code);
+      // the transfer copies entries, it does not move ownership: the batch's own set is
+      // fully consumed now. The shared interlace cxt will be handed a fresh set by the
+      // next sub-batch, so leaving the pointer set leaks this whole SBlobSet per merge.
+      if (pSrcSet != NULL) {
+        tBlobSetDestroy(pSrcSet);
+        pTbCtx->pData->pBlobSet = NULL;
+      }
     }
+
     int32_t aRowPSize = taosArrayGetSize(pTbCtx->pData->aRowP);
     for (int32_t j = 0; j < aRowPSize; ++j) {
       SRow** ppRow = (SRow**)taosArrayGet(pTbCtx->pData->aRowP, j);
       if (*ppRow) {
-        if (NULL == taosArrayPush(*rowP, ppRow)) {
+        if (NULL == taosArrayPush(pEntry->aRowP, ppRow)) {
           return terrno;
         }
         *ppRow = NULL;
       }
     }
 
-    if (pTbCtx->hasBlob == 0) {
-      code = tRowSort(*rowP);
+    if (pTbCtx->hasBlob == 0 && pEntry->pBlobSet == NULL) {
+      code = tRowSort(pEntry->aRowP);
       TAOS_CHECK_RETURN(code);
 
-      // *rowP belongs to the batch submitted the first time this table was seen, so its rows are
+      // pEntry->aRowP belongs to the batch submitted the first time this table was seen, so its rows are
       // not owned by pTbCtx: pass no arena and let the replaced duplicates be freed individually.
       // This is only the stmt2 path, which never builds rows in an arena.
-      code = tRowMerge(*rowP, pTbCtx->pSchema, 0, NULL);
+      code = tRowMerge(pEntry->aRowP, pTbCtx->pSchema, 0, NULL);
+      TAOS_CHECK_RETURN(code);
+    } else {
+      code = tRowSortWithBlob(pEntry->aRowP, pTbCtx->pSchema, pEntry->pBlobSet);
+      TAOS_CHECK_RETURN(code);
+
+      code = tRowMergeWithBlob(pEntry->aRowP, pTbCtx->pSchema, pEntry->pBlobSet, 0, NULL);
       TAOS_CHECK_RETURN(code);
     }
-  
+
     parserDebug("merge same uid data: %" PRId64 ", vgId:%d", pTbCtx->pData->uid, pVgCxt->vgId);
 
     taosArrayDestroy(pTbCtx->pData->aRowP);
@@ -889,14 +927,15 @@ int32_t checkAndMergeSVgroupDataCxtByTbname(STableDataCxt* pTbCtx, SVgroupDataCx
 
   if (pTbCtx->hasBlob) {
     parserDebug("blob row transfer %p, pData %p, %s", pTbCtx->pData->pBlobSet, pTbCtx->pData, __func__);
-    SBlobSet* pBlobSet = pTbCtx->pData->pBlobSet;
-    pTbCtx->pData->pBlobSet = NULL;
-    if (NULL == taosArrayPush(pVgCxt->pData->aSubmitBlobData, &pBlobSet)) {
-      return terrno;
-    }
   }
 
-  code = tSimpleHashPut(pTableNameHash, tbname, strlen(tbname), &pRows, sizeof(SArray*));
+  STbnameMergeEntry entry = {.aRowP = pRows, .pBlobSet = pTbCtx->pData->pBlobSet};
+  // the by-value copy in aSubmitTbData solely owns the row array and the blob set from the
+  // push above, whatever the hash put does - clear the cxt's blob pointer now so a later
+  // destroy of the table cxt cannot double-free it if the put fails
+  pTbCtx->pData->pBlobSet = NULL;
+
+  code = tSimpleHashPut(pTableNameHash, tbname, strlen(tbname), &entry, sizeof(entry));
 
   if (code != TSDB_CODE_SUCCESS) {
     return code;
@@ -959,6 +998,12 @@ int32_t insAppendStmtTableDataCxt(SHashObj* pAllVgHash, STableColsData* pTbData,
     code = qBuildStmtFinOutput1((SQuery*)pBuildInfo->pQuery, pAllVgHash, pBuildInfo->pVgroupList);
     // taosArrayClear(pVgCxt->pData->aSubmitTbData);
     tDestroySubmitReq(pVgCxt->pData, TSDB_MSG_FLG_ENCODE);
+    // the row arrays and blob sets referenced by pTableRowDataHash were just destroyed with
+    // the submit req: drop the entries so a later same-tbname sub-batch re-registers instead
+    // of merging into freed memory
+    if (pBuildInfo->pTableRowDataHash != NULL) {
+      tSimpleHashClear(pBuildInfo->pTableRowDataHash);
+    }
     // insDestroyVgroupDataCxt(pVgCxt);
   }
 
@@ -1031,6 +1076,7 @@ int32_t insAppendStmt2TableDataCxt(SHashObj* pAllVgHash, STableColsData* pTbData
     }
   }
 
+  bool createdLocalBlobSet = false;
   if (pTbCtx->hasBlob == 0) {
     if (!pTbData->isOrdered) {
       code = tRowSort(pTbCtx->pData->aRowP);
@@ -1039,6 +1085,13 @@ int32_t insAppendStmt2TableDataCxt(SHashObj* pAllVgHash, STableColsData* pTbData
       code = tRowMerge(pTbCtx->pData->aRowP, pTbCtx->pSchema, PREFER_NON_NULL, pTbCtx->pData->pRowArena);
     }
   } else {
+    // hasBlob comes from the SCHEMA, but a sub-batch may bind no blob column at all and
+    // leave pBlobSet NULL - tRowMergeWithBlob would deref it in tRowRebuildBlob
+    if (pTbCtx->pData->pBlobSet == NULL) {
+      code = tBlobSetCreate(1024, 1, &pTbCtx->pData->pBlobSet);
+      TAOS_CHECK_RETURN(code);
+      createdLocalBlobSet = true;  // the next sub-batch overwrites the pointer
+    }
     if (!pTbData->isOrdered) {
       code = tRowSortWithBlob(pTbCtx->pData->aRowP, pTbCtx->pSchema, pTbCtx->pData->pBlobSet);
     }
@@ -1049,6 +1102,12 @@ int32_t insAppendStmt2TableDataCxt(SHashObj* pAllVgHash, STableColsData* pTbData
   }
 
   if (TSDB_CODE_SUCCESS != code) {
+    if (createdLocalBlobSet) {
+      // the set was created for this sub-batch only; pData is reused across
+      // sub-batches, so leaving it set would leak it on the next overwrite
+      tBlobSetDestroy(pTbCtx->pData->pBlobSet);
+      pTbCtx->pData->pBlobSet = NULL;
+    }
     return code;
   }
 
@@ -1145,12 +1204,6 @@ int32_t tbNum) { SHashObj* pVgroupHash = taosHashInit(128, taosGetDefaultHashFun
 }
 */
 
-static int8_t colDataHasBlob(SColData* pCol) {
-  if (IS_STR_DATA_BLOB(pCol->type)) {
-    return 1;
-  }
-  return 0;
-}
 int32_t insMergeTableDataCxt(SHashObj* pTableHash, SArray** pVgDataBlocks, bool isRebuild) {
   SHashObj* pVgroupHash = taosHashInit(128, taosGetDefaultHashFunction(TSDB_DATA_TYPE_INT), true, HASH_NO_LOCK);
   SArray*   pVgroupList = taosArrayInit(8, POINTER_BYTES);
@@ -1181,7 +1234,9 @@ int32_t insMergeTableDataCxt(SHashObj* pTableHash, SArray** pVgDataBlocks, bool 
       if (pTableCxt->pData->pCreateTbReq) {
         pTableCxt->pData->flags |= SUBMIT_REQ_AUTO_CREATE_TABLE;
       }
-      int8_t isBlob = IS_STR_DATA_BLOB(pCol->type) ? 1 : 0;
+      // pCol is the first bound column (always the timestamp), so it can never
+      // tell whether the table has blob columns; use the schema-level flag
+      int8_t isBlob = pTableCxt->hasBlob;
       if (isBlob == 0) {
         taosArraySort(pTableCxt->pData->aCol, insColDataComp);
         code = tColDataSortMerge(&pTableCxt->pData->aCol);
@@ -1279,35 +1334,9 @@ static void destroyVgDataBlocks(void* p) {
   taosMemoryFree(pVg);
 }
 
-int32_t insResetBlob(SSubmitReq2* p) {
-  int32_t code = 0;
-  if (p->raw) {
-    return TSDB_CODE_SUCCESS;  // no blob data in raw mode
-  }
-
-  if (p->aSubmitBlobData != NULL) {
-    for (int32_t i = 0; i < taosArrayGetSize(p->aSubmitTbData); i++) {
-      SSubmitTbData* pSubmitTbData = taosArrayGet(p->aSubmitTbData, i);
-      SBlobSet**     ppBlob = taosArrayGet(p->aSubmitBlobData, i);
-      SBlobSet*      pBlob = ppBlob ? *ppBlob : NULL;
-      int32_t        nrow = taosArrayGetSize(pSubmitTbData->aRowP);
-      int32_t        nblob = 0;
-      if (nrow > 0 && pBlob) {
-        nblob = taosArrayGetSize(pBlob->pSeqTable);
-      }
-      uTrace("blob %p row size %d, pData size %d", pBlob, nblob, nrow);
-      pSubmitTbData->pBlobSet = pBlob;
-      if (ppBlob != NULL) *ppBlob = NULL;  // reset blob row to NULL, so that it will not be freed in destroy
-    }
-  } else {
-    for (int32_t i = 0; i < taosArrayGetSize(p->aSubmitTbData); i++) {
-      SSubmitTbData* pSubmitTbData = taosArrayGet(p->aSubmitTbData, i);
-      pSubmitTbData->pBlobSet = NULL;  // reset blob row to NULL, so that it will not be freed in destroy
-    }
-  }
-
-  return code;
-}
+// the old aSubmitBlobData registry -> tbdata re-attachment step (the old insResetBlob) is not
+// needed anymore: each SSubmitTbData is the sole owner of its pBlobSet, set when the table
+// data context was pushed into aSubmitTbData
 int32_t insBuildVgDataBlocks(SHashObj* pVgroupsHashObj, SArray* pVgDataCxtList, SArray** pVgDataBlocks, bool append) {
   size_t  numOfVg = taosArrayGetSize(pVgDataCxtList);
   SArray* pDataBlocks = (append && *pVgDataBlocks) ? *pVgDataBlocks : taosArrayInit(numOfVg, POINTER_BYTES);
@@ -1329,9 +1358,6 @@ int32_t insBuildVgDataBlocks(SHashObj* pVgroupsHashObj, SArray* pVgDataCxtList, 
     if (TSDB_CODE_SUCCESS == code) {
       dst->numOfTables = taosArrayGetSize(src->pData->aSubmitTbData);
       code = taosHashGetDup(pVgroupsHashObj, (const char*)&src->vgId, sizeof(src->vgId), &dst->vg);
-    }
-    if (TSDB_CODE_SUCCESS == code) {
-      code = insResetBlob(src->pData);
     }
 
     if (TSDB_CODE_SUCCESS == code) {

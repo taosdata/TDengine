@@ -62,6 +62,17 @@ struct SBse {
   SBseCfg        cfg;
   TdThreadRwlock rwlock;
   TdThreadMutex  mutex;
+  // serializes the commit prepare -> publish sequence (bseCommit and table rotation) so
+  // a prepared meta temp file is not overwritten by another commit before it is renamed
+  // into place; the publish rename and the CURRENT rewrite stay atomic wrt snapshots
+  // because both run under the pBse->rwlock write lock
+  TdThreadMutex  commitMetaMutex;
+  // set when commitInfo.pFileList was updated but writing CURRENT failed, or when
+  // bseReload left pFileList NULL (engine unusable); the next commit (or a snapshot
+  // capture self-heal) rewrites CURRENT before doing any new prepare (serialized by
+  // commitMetaMutex). Writes happen under pBse->rwlock write; snapshots read it under
+  // rwlock read and refuse to capture state while it is still set.
+  int8_t         commitInfoDirty;
 
   SBatchMgt      batchMgt[1];
   void          *pTableMgt;
@@ -135,7 +146,12 @@ int32_t bseMemTablePush(STableMemTable *pMemTable, void *pHandle);
 
 int32_t bseMemTablGetMetaBlock(STableMemTable *pMetaTable, SArray **pMetaBlock);
 
+// lock != 0: takes pBse->rwlock read lock internally; lock == 0: caller must hold
+// pBse->rwlock (read or write) across the call
 int32_t bseGetAliveFileList(SBse *pBse, SArray **pFileList, int8_t lock);
+// caller must hold pBse->rwlock (write) and pBse->commitMetaMutex: rewrite CURRENT from
+// the in-memory commit file list if a previous CURRENT write failed
+int32_t bseCommitInfoFlushDirty(SBse *pBse);
 #ifdef __cplusplus
 }
 #endif

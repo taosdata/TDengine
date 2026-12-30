@@ -240,15 +240,84 @@ int32_t tableBuilderSetBlockInfo(STableMemTable *pMemTable) {
 _error:
   return code;
 }
+// encrypt the data part of a block (everything before BLOCK_TAIL_LEN) into a new buffer,
+// keeping the tail (raw size, compress type, checksum slot) in the clear so the reader can
+// size its buffers before decrypting. When padMark is set, the pad region carries its own
+// length in every pad byte (PKCS7-like, always 1..16 bytes) so the reader can recover the
+// exact plaintext length - decompressors reject the trailing bytes that plain zero padding
+// would leave behind. On success *ppEncrypted holds the new buffer (caller frees it) and
+// *pEncryptedLen the new total length; both stay untouched when encryption is off
+static int32_t tableBlockEncrypt(SBse *pBse, uint8_t *pWrite, int32_t len, int8_t padMark, uint8_t **ppEncrypted,
+                                 int32_t *pEncryptedLen) {
+  int32_t code = 0;
+  int32_t lino = 0;
+
+  if (pBse == NULL || pBse->cfg.encryptKey[0] == '\0') {
+    return 0;
+  }
+
+  // len must cover the unencrypted tail; a short len would make plainDataLen negative
+  // and the memcpy below read out of bounds
+  if (len <= BLOCK_TAIL_LEN || pWrite == NULL || ppEncrypted == NULL || pEncryptedLen == NULL) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+
+  int32_t plainDataLen = len - BLOCK_TAIL_LEN;
+  // padMark forces at least one pad byte, otherwise the pad length could not be recorded.
+  // Note the double parentheses: ENCRYPTED_LEN does not parenthesize its argument
+  int32_t cryptedLen = padMark ? ENCRYPTED_LEN((plainDataLen + 1)) : ENCRYPTED_LEN(plainDataLen);
+  int32_t padLen = cryptedLen - plainDataLen;
+
+  uint8_t *encryptBuf = taosMemoryMalloc(cryptedLen + BLOCK_TAIL_LEN);
+  if (encryptBuf == NULL) {
+    TSDB_CHECK_CODE(code = terrno, lino, _error);
+  }
+
+  (void)memset(encryptBuf, padMark ? padLen : 0, cryptedLen);
+  (void)memcpy(encryptBuf, pWrite, plainDataLen);
+
+  // Encrypt using CBC
+  SCryptOpts opts = {0};
+  opts.len = cryptedLen;
+  opts.source = (char *)encryptBuf;
+  opts.result = (char *)encryptBuf;  // Encrypt in place
+  opts.unitLen = 16;
+  opts.pOsslAlgrName = pBse->cfg.encryptAlgrName;
+  tstrncpy((char *)opts.key, pBse->cfg.encryptKey, ENCRYPT_KEY_LEN + 1);
+
+  int32_t count = CBC_Encrypt(&opts);
+  if (count != opts.len) {
+    taosMemoryFree(encryptBuf);
+    // CBC_Encrypt does not guarantee terrno on short counts: with terrno left 0 the
+    // function would return success with ppEncrypted unset and the caller would flush
+    // the PLAINTEXT block to disk while the read side expects ciphertext. Default to
+    // a corruption error explicitly.
+    code = (terrno != 0) ? terrno : TSDB_CODE_FILE_CORRUPTED;
+    TSDB_CHECK_CODE(code, lino, _error);
+  }
+
+  // Copy BLOCK_TAIL_LEN (compression info) unencrypted
+  (void)memcpy(encryptBuf + cryptedLen, pWrite + plainDataLen, BLOCK_TAIL_LEN);
+
+  *ppEncrypted = encryptBuf;
+  *pEncryptedLen = cryptedLen + BLOCK_TAIL_LEN;
+
+_error:
+  return code;
+}
+
 int32_t tableBuilderFlush(STableBuilder *p, int8_t type, int8_t immutable) {
   int32_t code = 0;
   int32_t lino = 0;
   int8_t  inLock = 0;
 
-  STableMemTable *pMemTable = immutable ? p->pImmuMemTable : p->pMemTable;
   if (p == NULL) return code;
+  STableMemTable *pMemTable = immutable ? p->pImmuMemTable : p->pMemTable;
+  int32_t         valueLen = 0;
+  int8_t          indexAppended = 0;
 
   SBlockWrapper wrapper = {0};
+  uint8_t      *encryptBuf = NULL;
   code = bseMemTableRef(pMemTable);
   TSDB_CHECK_CODE(code, lino, _error);
 
@@ -257,8 +326,15 @@ int32_t tableBuilderFlush(STableBuilder *p, int8_t type, int8_t immutable) {
     inLock = 1;
   }
 
+  // tableBuilderSetBlockInfo appends the meta index (kvBuffer) right after the values and
+  // grows pBlock->len by kvSize. An immutable flush that fails keeps the block wrapper so
+  // the next retry re-flushes the same data, so remember the values-only length and roll
+  // back the index append on failure - otherwise the retry appends the index a second time
+  // and the block carries a duplicate, stale index
+  valueLen = ((SBlock *)pMemTable->pBlockWrapper.data)->len;
   code = tableBuilderSetBlockInfo(pMemTable);
   TSDB_CHECK_CODE(code, lino, _error);
+  indexAppended = 1;
 
   SBlock *pBlk = pMemTable->pBlockWrapper.data;
   if (pBlk->len == 0) {
@@ -296,6 +372,18 @@ int32_t tableBuilderFlush(STableBuilder *p, int8_t type, int8_t immutable) {
     }
   }
 
+  // encrypt the data part when at-rest encryption is on (before the checksum so the reader
+  // can verify the encrypted bytes first): the builder read path (tableBuilderLoadBlock)
+  // always decrypts with the cfg key, and writing plaintext here would both leave blob data
+  // unencrypted on disk and make reads of uncommitted data fail with FILE_CORRUPTED.
+  // padMark=1: data blocks may be compressed, and the reader needs the exact compressed
+  // length to decompress, which zero padding would not preserve
+  code = tableBlockEncrypt(p->pBse, pWrite, len, 1, &encryptBuf, &len);
+  TSDB_CHECK_CODE(code, lino, _error);
+  if (encryptBuf != NULL) {
+    pWrite = encryptBuf;
+  }
+
   code = taosCalcChecksumAppend(0, (uint8_t *)pWrite, len);
   TSDB_CHECK_CODE(code, lino, _error);
 
@@ -304,6 +392,10 @@ int32_t tableBuilderFlush(STableBuilder *p, int8_t type, int8_t immutable) {
   bseDebug("bse flush at offset %" PRId64 " len: %d, block range sseq:%" PRId64 ", eseq:%" PRId64 "", p->offset, len,
            handle.range.sseq, handle.range.eseq);
 
+  // writer side stays lseek+write: puts (apply worker) and commits (commit thread) both
+  // take the builder-mgt rwlock in write mode for their whole flush (see
+  // tableBuilderMgtPutBatch / tableBuilderMgtCommit), which serializes access to p->offset
+  // and this fd - the single-writer contract alone would not cover the commit thread
   int64_t n = taosLSeekFile(p->pDataFile, handle.offset, SEEK_SET);
   if (n < 0) {
     TSDB_CHECK_CODE(code = terrno, lino, _error);
@@ -324,13 +416,23 @@ _error:
   }
 
   if (pMemTable != NULL) {
-    if (!immutable) blockWrapperClear(&pMemTable->pBlockWrapper);
+    // clear after a successful immutable flush as well: a commit that fails AFTER the flush
+    // (fsync or meta) is retried by tableBuilderMgtCommit, and a leftover block here would
+    // be merged with its kv buffer a second time and rewritten as a duplicate block with a
+    // duplicate handle. On failure keep it so the retry can re-flush the same data, but
+    // drop the index append done above so the retry starts from the values-only block
+    if (!immutable || code == 0) {
+      blockWrapperClear(&pMemTable->pBlockWrapper);
+    } else if (indexAppended && pMemTable->pBlockWrapper.data != NULL) {
+      ((SBlock *)pMemTable->pBlockWrapper.data)->len = valueLen;
+    }
     if (inLock) {
       taosWUnLockLatch(&pMemTable->latch);
     }
     bseMemTableUnRef(pMemTable);
   }
   blockWrapperCleanup(&wrapper);
+  taosMemoryFree(encryptBuf);
   return code;
 }
 
@@ -444,6 +546,10 @@ int32_t tableBuilderTruncFile(STableBuilder *p, int64_t size) {
   }
   code = taosFtruncateFile(p->pDataFile, size);
   TSDB_CHECK_CODE(code, lino, _error);
+  // keep the write cursor consistent with the truncated file: handles are recorded at
+  // p->offset, and leaving it at the pre-truncate size would point future writes and
+  // lookups past the end of the file
+  p->offset = size;
 
 _error:
   if (code != 0) {
@@ -471,7 +577,6 @@ int32_t findInMemtable(STableMemTable *p, int64_t seq, uint8_t **value, int32_t 
   int32_t code = 0;
   int8_t  inBuf = 1;
   int32_t lino = 0;
-  int8_t  inLock = 0;
   if (p == NULL) {
     return TSDB_CODE_NOT_FOUND;
   }
@@ -481,11 +586,22 @@ int32_t findInMemtable(STableMemTable *p, int64_t seq, uint8_t **value, int32_t 
     return code;
   }
 
+  // under the latch do only the range checks and copy the target handle out; the pread in
+  // tableBuilderSeek runs AFTER the latch is released so disk IO never blocks writers or
+  // other readers. The handle is a stack copy (the array may be reallocated by a flush once
+  // the latch is dropped), the block bytes it points to never move, and the builder is kept
+  // alive by the caller's bse rwlock
+  SBlkHandle handle = {0};
+
   taosRLockLatch(&p->latch);
-  inLock = 1;
 
   if (!seqRangeContains(&p->tableRange, seq)) {
-    TSDB_CHECK_CODE(TSDB_CODE_NOT_FOUND, lino, _error);
+    // NOTE the assignment: TSDB_CHECK_CODE without `code =` only jumps, and returning the
+    // untouched 0 turned "not found" into a FAKE SUCCESS with untouched out-params
+    // (NULL value, len 0) - callers then skip the fallback lookup and hand empties up
+    code = TSDB_CODE_NOT_FOUND;
+    lino = __LINE__;
+    goto _unlock;
   }
 
   if (taosArrayGetSize(p->pMetaHandle) > 0) {
@@ -494,25 +610,32 @@ int32_t findInMemtable(STableMemTable *p, int64_t seq, uint8_t **value, int32_t 
       inBuf = 0;
       int32_t idx = findTargetBlock(p->pMetaHandle, seq);
       if (idx < 0) {
-        TSDB_CHECK_CODE(code = TSDB_CODE_OUT_OF_RANGE, lino, _error);
+        code = TSDB_CODE_OUT_OF_RANGE;
+        lino = __LINE__;
+        goto _unlock;
       }
-      pHandle = taosArrayGet(p->pMetaHandle, idx);
-      code = tableBuilderSeek(p->pTableBuilder, pHandle, seq, value, len);
-      TSDB_CHECK_CODE(code, lino, _error);
+      handle = *(SBlkHandle *)taosArrayGet(p->pMetaHandle, idx);
     }
   }
 
   if (inBuf == 1) {
     code = blockWrapperSeek(&p->pBlockWrapper, seq, value, len);
     if (code != 0) {
+      lino = __LINE__;
       bseInfo("mem table range [%" PRId64 ", %" PRId64 "]", p->tableRange.sseq, p->tableRange.eseq);
     }
-    TSDB_CHECK_CODE(code, lino, _error);
   }
-_error:
-  if (inLock) {
-    taosRUnLockLatch(&p->latch);
+
+_unlock:
+  taosRUnLockLatch(&p->latch);
+
+  if (code == 0 && inBuf == 0) {
+    code = tableBuilderSeek(p->pTableBuilder, &handle, seq, value, len);
+    if (code != 0) {
+      lino = __LINE__;
+    }
   }
+
   bseMemTableUnRef(p);
   if (code != 0) {
     bseInfo("failed to find seq %" PRId64 " in memtable %p at line %d since %s", seq, p, lino, tstrerror(code));
@@ -542,56 +665,91 @@ static void updateTableRange(SBTableMeta *pTableMeta, SArray *pMetaBlock) {
     seqRangeUpdate(&pTableMeta->range, &pMeta->range);
   }
 }
-static int32_t tableBuilderClearImmuMemTable(STableBuilder *p) {
-  int32_t           code = 0;
-  STableBuilderMgt *pMgt = p->pBuilderMgt;
-  (void)taosThreadRwlockWrlock(&pMgt->mutex);
+// caller must hold pBuilder->pBuilderMgt->mutex (write): it mutates the builder's memtable
+// pair, and taking the rwlock here would self-deadlock when the caller already holds it
+int32_t tableBuilderClearImmuMemTable(STableBuilder *p) {
+  int32_t code = 0;
   atomic_store_8(&p->hasImmuMemTable, 0);
   bseMemTableUnRef(p->pImmuMemTable);
   p->pImmuMemTable = NULL;
-
-  (void)taosThreadRwlockUnlock(&pMgt->mutex);
-  return code;
-}
-static int32_t tableBuildeSwapMemTable(STableBuilder *p) {
-  int32_t code = 0;
-  (void)taosThreadRwlockWrlock(&p->pBse->rwlock);
-  p->pImmuMemTable = p->pMemTable;
-  p->pMemTable = NULL;
-
-  atomic_store_8(&p->hasImmuMemTable, 1);
-
-  (void)taosThreadRwlockUnlock(&p->pBse->rwlock);
   return code;
 }
 
-int32_t tableBuilderCommit(STableBuilder *p, SBseLiveFileInfo *pInfo) {
+// commit phase 1 (caller holds the builder-mgt write lock): flush the immutable memtable to
+// the data file and capture the committed size. Once this succeeds the flushed blocks are
+// visible to readers through the immutable memtable handles, so the slow phase 2 can run
+// without the builder lock
+int32_t tableBuilderCommitFlush(STableBuilder *p, int64_t *pCommitSize) {
+  int32_t code = tableBuilderFlush(p, BSE_TABLE_DATA_TYPE, 1);
+  if (code == 0) {
+    *pCommitSize = p->offset;
+  }
+  return code;
+}
+
+// take ownership of the SMetaBlock array built from the immutable memtable's meta handles.
+// The caller must pass *ppMetaBlock == NULL and is responsible for destroying the returned
+// array; the handles are copied out so the immutable memtable can be consumed (cleared)
+// without losing what this commit has to append to the table meta file.
+int32_t tableBuilderCollectMeta(STableBuilder *p, SArray **ppMetaBlock) {
   int32_t code = 0;
   int32_t lino = 0;
+  SArray *pBlock = NULL;
 
-  STableCommitInfo commitInfo = {0};
-  SArray          *pMetaBlock = NULL;
-  if (p == NULL) {
+  if (p == NULL || ppMetaBlock == NULL) {
     return TSDB_CODE_INVALID_PARA;
   }
 
-  code = tableBuilderFlush(p, BSE_TABLE_DATA_TYPE, 1);
+  code = tableBuilderGetMetaBlock(p, &pBlock);
   TSDB_CHECK_CODE(code, lino, _error);
+
+  if (*ppMetaBlock != NULL) {
+    bseError("collect meta blocks called with a non-empty destination");
+    TSDB_CHECK_CODE(code = TSDB_CODE_INVALID_PARA, lino, _error);
+  }
+  *ppMetaBlock = pBlock;
+  pBlock = NULL;
+
+_error:
+  if (code != 0) {
+    bseError("failed to collect table builder meta blocks at line %d since %s", lino, tstrerror(code));
+  }
+  taosArrayDestroy(pBlock);
+  return code;
+}
+
+// commit phase 2 (no builder lock): fsync the data file and prepare the new meta file.
+// Concurrent puts on the fresh active memtable are safe here: they append through the same
+// data fd (positioned writes never disturb fsync, and committed block bytes never move) and
+// never touch the immutable memtable or the live meta file (only a temp meta is written).
+// commitSize was captured in phase 1, so a concurrent flush advancing p->offset can not leak
+// uncommitted bytes into the committed size recorded in the live file info. The prepared
+// temp meta is NOT renamed here: publishing (rename) runs under pBse->rwlock write together
+// with the CURRENT rewrite so a snapshot iterator can never observe the new meta with the
+// old CURRENT (and vice versa)
+int32_t tableBuilderCommitPrepareMeta(STableBuilder *p, SArray *pMetaBlock, int64_t commitSize,
+                                      SBseLiveFileInfo *pInfo) {
+  int32_t code = 0;
+  int32_t lino = 0;
+
+  if (p == NULL || pInfo == NULL) {
+    return TSDB_CODE_INVALID_PARA;
+  }
 
   code = taosFsyncFile(p->pDataFile);
   TSDB_CHECK_CODE(code, lino, _error);
 
-  code = tableBuilderGetMetaBlock(p, &pMetaBlock);
-  TSDB_CHECK_CODE(code, lino, _error);
-
-  if (taosArrayGetSize(pMetaBlock) == 0) {
+  if (pMetaBlock == NULL || taosArrayGetSize(pMetaBlock) == 0) {
     bseDebug("no meta block to commit for table %s", p->name);
-    taosArrayDestroy(pMetaBlock);
-    pMetaBlock = NULL;
-    return code;
+    return 0;  // nothing to commit, phase 3 still consumes the immu memtable
   }
 
-  code = tableMetaCommit(p->pTableMeta, pMetaBlock);
+  if (p->pTableMeta->pendingMeta) {
+    bseError("table %s already has an unpublished meta commit", p->name);
+    return TSDB_CODE_INVALID_CFG;
+  }
+
+  code = tableMetaCommitPrepare(p->pTableMeta, pMetaBlock);
   TSDB_CHECK_CODE(code, lino, _error);
 
   updateTableRange(p->pTableMeta, pMetaBlock);
@@ -599,18 +757,14 @@ int32_t tableBuilderCommit(STableBuilder *p, SBseLiveFileInfo *pInfo) {
   pInfo->level = 0;
   pInfo->range = p->pTableMeta->range;
   pInfo->timestamp = p->timestamp;
-  pInfo->size = p->offset;
-
-  code = tableBuilderClearImmuMemTable(p);
-  TSDB_CHECK_CODE(code, lino, _error);
+  pInfo->size = commitSize;
+  p->pTableMeta->pendingInfo = *pInfo;
+  ((STableMgt *)p->pBse->pTableMgt)->pPendingMeta = p->pTableMeta;
 
 _error:
   if (code != 0) {
-    bseError("failed to commit table builder at line %d since %s ", lino, tstrerror(code));
-  } else {
-    bseDebug("succ to commit table %s", p->name);
+    bseError("failed to prepare table builder meta at line %d since %s", lino, tstrerror(code));
   }
-  taosArrayDestroy(pMetaBlock);
   return code;
 }
 
@@ -1146,7 +1300,6 @@ int32_t tableFlushBlock(TdFilePtr pFile, SBlkHandle *pHandle, SBlockWrapper *pBl
 
   uint8_t *pWrite = (uint8_t *)pBlk;
   int32_t  len = BLOCK_TOTAL_SIZE(pBlk);
-  int32_t  plainLen = len;
 
   BLOCK_SET_COMPRESS_TYPE(pBlk, compressType);
   BLOCK_SET_ROW_SIZE(pBlk, BLOCK_ROW_SIZE(pBlk));
@@ -1169,47 +1322,15 @@ int32_t tableFlushBlock(TdFilePtr pFile, SBlkHandle *pHandle, SBlockWrapper *pBl
       len = compressSize + BLOCK_TAIL_LEN;
 
       pWrite = (uint8_t *)wrapper.data;
-      plainLen = len;
     }
   }
 
-  // Encrypt data if encryption is enabled (before checksum)
-  SBse *pBse = (SBse *)pBlkW->pBse;
-  if (pBse != NULL && pBse->cfg.encryptKey[0] != '\0') {
-    // Encrypt data excluding BLOCK_TAIL_LEN (to keep compression info readable)
-    // plainLen includes checksum, subtract BLOCK_TAIL_LEN
-    int32_t plainDataLen = plainLen - BLOCK_TAIL_LEN;
-    int32_t cryptedLen = ENCRYPTED_LEN(plainDataLen);
-
-    // Allocate buffer for encrypted data + BLOCK_TAIL_LEN
-    encryptBuf = taosMemoryMalloc(cryptedLen + BLOCK_TAIL_LEN);
-    if (encryptBuf == NULL) {
-      TSDB_CHECK_CODE(code = terrno, lino, _error);
-    }
-
-    // Pad and encrypt data part only
-    (void)memset(encryptBuf, 0, cryptedLen);
-    (void)memcpy(encryptBuf, pWrite, plainDataLen);
-
-    // Encrypt using CBC
-    SCryptOpts opts = {0};
-    opts.len = cryptedLen;
-    opts.source = (char *)encryptBuf;
-    opts.result = (char *)encryptBuf;  // Encrypt in place
-    opts.unitLen = 16;
-    opts.pOsslAlgrName = pBse->cfg.encryptAlgrName;
-    tstrncpy((char *)opts.key, pBse->cfg.encryptKey, ENCRYPT_KEY_LEN + 1);
-
-    int32_t count = CBC_Encrypt(&opts);
-    if (count != opts.len) {
-      TSDB_CHECK_CODE(code = terrno, lino, _error);
-    }
-
-    // Copy BLOCK_TAIL_LEN (compression info) unencrypted
-    (void)memcpy(encryptBuf + cryptedLen, pWrite + plainDataLen, BLOCK_TAIL_LEN);
-
+  // Encrypt data if encryption is enabled (before checksum). padMark=0: meta blocks are
+  // never compressed, so the reader never needs the exact plaintext length back
+  code = tableBlockEncrypt((SBse *)pBlkW->pBse, pWrite, len, 0, &encryptBuf, &len);
+  TSDB_CHECK_CODE(code, lino, _error);
+  if (encryptBuf != NULL) {
     pWrite = encryptBuf;
-    len = cryptedLen + BLOCK_TAIL_LEN;
   }
 
   code = taosCalcChecksumAppend(0, (uint8_t *)pWrite, len);
@@ -1226,14 +1347,16 @@ int32_t tableFlushBlock(TdFilePtr pFile, SBlkHandle *pHandle, SBlockWrapper *pBl
     TSDB_CHECK_CODE(code, lino, _error);
   }
   *nWrite = nwrite;
-  blockWrapperCleanup(&wrapper);
-  taosMemoryFree(encryptBuf);
 _error:
   if (code != 0) {
     bseError("failed to flush table builder at line %d since %s", lino, tstrerror(code));
   } else {
     bseDebug("flush at offset %" PRId64 ", size %d", pHandle->offset, len);
   }
+  // single cleanup point for every path (success falls through the label too):
+  // checksum / seek / write failures after tableBlockEncrypt must not leak encryptBuf
+  blockWrapperCleanup(&wrapper);
+  taosMemoryFree(encryptBuf);
   return code;
 }
 int32_t tableLoadBlock(TdFilePtr pFile, SBlkHandle *pHandle, SBlockWrapper *pBlkW) {
@@ -1249,13 +1372,18 @@ int32_t tableLoadBlock(TdFilePtr pFile, SBlkHandle *pHandle, SBlockWrapper *pBlk
   SBlockWrapper pHelp = {0};
   uint8_t      *decryptBuf = NULL;
 
-  int64_t n = taosLSeekFile(pFile, pHandle->offset, SEEK_SET);
-  if (n < 0) {
-    TSDB_CHECK_CODE(code = terrno, lino, _error);
+  // a block handle must at least cover the unencrypted tail; a torn/corrupt handle whose
+  // size does not would make the length arithmetic below underflow
+  if (pHandle->size <= (uint64_t)BLOCK_TAIL_LEN) {
+    TSDB_CHECK_CODE(code = TSDB_CODE_FILE_CORRUPTED, lino, _error);
   }
 
-  int32_t nr = taosReadFile(pFile, pRead, pHandle->size);
-  if (nr != pHandle->size) {
+  // pread: the builder variant of this helper reads the builder's data file, which is
+  // shared by ALL concurrent bseGet readers of uncommitted data (multiple query threads);
+  // a lseek+read pair from two readers can interleave their seeks and read from the wrong
+  // offset, pread makes each read self-positioned
+  int64_t nr = taosPReadFile(pFile, pRead, pHandle->size, pHandle->offset);
+  if (nr != (int64_t)pHandle->size) {
     TSDB_CHECK_CODE(code = TSDB_CODE_FILE_CORRUPTED, lino, _error);
   }
 
@@ -1303,8 +1431,26 @@ int32_t tableLoadBlock(TdFilePtr pFile, SBlkHandle *pHandle, SBlockWrapper *pBlk
     code = blockWrapperInit(&pHelp, rawSize);
     TSDB_CHECK_CODE(code, lino, _error);
 
+    int32_t srcLen = dataLen - BLOCK_TAIL_LEN;
+    if (decryptBuf != NULL) {
+      // encrypted data blocks carry the pad length in every pad byte (see tableBlockEncrypt
+      // with padMark=1) so the exact compressed size survives the 16-byte encryption
+      // alignment; decompressors reject the trailing pad bytes. Only data blocks are ever
+      // compressed (meta blocks force kNoCompres), so this never touches a meta block
+      if (srcLen <= 0) {
+        // a torn/corrupt handle whose size does not even cover the unencrypted tail would
+        // read before the wrapper buffer below
+        TSDB_CHECK_CODE(code = TSDB_CODE_FILE_CORRUPTED, lino, _error);
+      }
+      int32_t padLen = pRead[srcLen - 1];
+      if (padLen < 1 || padLen > 16) {
+        TSDB_CHECK_CODE(code = TSDB_CODE_FILE_CORRUPTED, lino, _error);
+      }
+      srcLen -= padLen;
+    }
+
     int32_t unCompressSize = pHelp.cap;
-    code = bseDecompressData(compressType, pRead, dataLen - BLOCK_TAIL_LEN, pHelp.data, &unCompressSize);
+    code = bseDecompressData(compressType, pRead, srcLen, pHelp.data, &unCompressSize);
     if (code != 0) {
       TSDB_CHECK_CODE(code = TSDB_CODE_FILE_CORRUPTED, lino, _error);
     }
@@ -1825,7 +1971,9 @@ _error:
   return code;
 }
 
-int32_t tableMetaCommit(SBTableMeta *pMeta, SArray *pBlock) {
+// write the new meta file (old meta blocks copied + new block appended) to the temp path
+// and fsync it; the live meta file is untouched until tableMetaCommitPublish renames it
+int32_t tableMetaCommitPrepare(SBTableMeta *pMeta, SArray *pBlock) {
   int32_t                code = 0;
   int32_t                lino = 0;
   SBtableMetaWriter     *pWriter = NULL;
@@ -1834,9 +1982,6 @@ int32_t tableMetaCommit(SBTableMeta *pMeta, SArray *pBlock) {
 
   char tempMetaName[TSDB_FILENAME_LEN] = {0};
   char metaName[TSDB_FILENAME_LEN] = {0};
-
-  char tempMetaPath[TSDB_FILENAME_LEN] = {0};
-  char metaPath[TSDB_FILENAME_LEN] = {0};
 
   bseBuildTempMetaName(pMeta->timestamp, tempMetaName);
   bseBuildMetaName(pMeta->timestamp, metaName);
@@ -1875,12 +2020,45 @@ int32_t tableMetaCommit(SBTableMeta *pMeta, SArray *pBlock) {
   code = tableMetaWriterCommit(pWriter);
   TSDB_CHECK_CODE(code, lino, _error);
 
+  // fsync the temp meta file before it is renamed over the live one: a crash between
+  // rename and flush would otherwise leave a corrupt/empty meta file as the committed one
+  code = taosFsyncFile(pWriter->pFile);
+  TSDB_CHECK_CODE(code, lino, _error);
+
+  pMeta->pendingMeta = 1;
+
+_error:
+  if (code != 0) {
+    bseError("failed to prepare table meta %s at line %d since %s", pMeta->name, lino, tstrerror(code));
+  }
+  tableMetaReaderIterClose(pIter);
   tableMetaWriterClose(pWriter);
   tableMetaReaderClose(pReader);
 
-  pWriter = NULL;
-  pReader = NULL;
+  return code;
+}
 
+// publish a prepared temp meta: rename it over the live meta file and bump readerEpoch so
+// cached readers reopen. Must run under pBse->rwlock write, in the same critical section as
+// the CURRENT rewrite (see bseCommit / rotation), so snapshots see either the old pair or
+// the new pair. On failure pendingMeta stays set and the caller may retry the publish.
+int32_t tableMetaCommitPublish(SBTableMeta *pMeta) {
+  int32_t code = 0;
+  int32_t lino = 0;
+  char    tempMetaName[TSDB_FILENAME_LEN] = {0};
+  char    metaName[TSDB_FILENAME_LEN] = {0};
+  char    tempMetaPath[TSDB_FILENAME_LEN] = {0};
+  char    metaPath[TSDB_FILENAME_LEN] = {0};
+
+  if (pMeta == NULL) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  if (!pMeta->pendingMeta) {
+    return 0;
+  }
+
+  bseBuildTempMetaName(pMeta->timestamp, tempMetaName);
+  bseBuildMetaName(pMeta->timestamp, metaName);
   bseBuildFullName(pMeta->pBse, tempMetaName, tempMetaPath);
   bseBuildFullName(pMeta->pBse, metaName, metaPath);
 
@@ -1888,14 +2066,21 @@ int32_t tableMetaCommit(SBTableMeta *pMeta, SArray *pBlock) {
   TSDB_CHECK_CODE(code, lino, _error);
   (void)atomic_add_fetch_64(&pMeta->pBse->readerEpoch, 1);
 
+  // make the rename itself durable, otherwise a crash may roll the directory back and the
+  // CURRENT file would reference a meta file that no longer exists after restart. The
+  // rename already took effect, so a dir-fsync failure is a durability concern only: warn
+  // instead of failing, which would make the commit retry append the same handles twice
+  int32_t fsyncCode = taosFsyncDirectory(pMeta->pBse->path);
+  if (fsyncCode != 0 && fsyncCode != TSDB_CODE_OPS_NOT_SUPPORT) {
+    bseWarn("failed to fsync dir after table meta rename since %s", tstrerror(fsyncCode));
+  }
+
+  pMeta->pendingMeta = 0;
+
 _error:
   if (code != 0) {
-    bseError("failed to commit table meta %s at line %d since %s", pMeta->name, lino, tstrerror(code));
+    bseError("failed to publish table meta %s at line %d since %s", pMeta->name, lino, tstrerror(code));
   }
-  tableMetaReaderIterClose(pIter);
-  tableMetaWriterClose(pWriter);
-  tableMetaReaderClose(pReader);
-
   return code;
 }
 int32_t tableMetaWriterAppendBlock(SBtableMetaWriter *pMeta, SArray *pBlock) {
@@ -2057,7 +2242,7 @@ int32_t tableMetaWriterCommit(SBtableMetaWriter *pMeta) {
 _error:
   if (code != 0) {
     bseError("failed to commit table meta %s at line %d since %s", pMeta->name, lino, tstrerror(code));
-    // Intentionally no tableMetaWriterClose here: lifetime is owned by the caller (tableMetaCommit).
+    // Intentionally no tableMetaWriterClose here: lifetime is owned by the caller (tableMetaCommitPrepare).
   }
   return code;
 }
@@ -2154,11 +2339,25 @@ _error:
 }
 int32_t tableMetaOpenFile(SBtableMetaWriter *pMeta, int8_t read, char *name) {
   int32_t code = 0;
-  int64_t size = 0;
   int32_t lino = 0;
 
-  code = tableOpenFile(name, read, &pMeta->pFile, &size);
-  TSDB_CHECK_CODE(code, lino, _error);
+  // the write path only ever opens the temp meta file, which is rewritten from scratch on
+  // every commit: a leftover from a previously failed commit must be truncated away,
+  // otherwise the new blocks, index and footer land behind stale bytes and every recorded
+  // handle offset points into garbage
+  int32_t opt = read ? TD_FILE_READ : (TD_FILE_READ | TD_FILE_WRITE | TD_FILE_CREATE | TD_FILE_TRUNC);
+
+  TdFilePtr pFile = taosOpenFile(name, opt);
+  if (pFile == NULL) {
+    code = terrno;
+    // a missing meta file is not an error on the read path: the first commit of a table
+    // has no previous meta to merge in
+    if (read && errorIsFileNotExist(code)) {
+      return 0;
+    }
+    TSDB_CHECK_CODE(code, lino, _error);
+  }
+  pMeta->pFile = pFile;
 
 _error:
   if (code != 0) {
@@ -2578,7 +2777,8 @@ int32_t bseMemTablGetMetaBlock(STableMemTable *p, SArray **pMetaBlock) {
 
   SArray *pBlock = taosArrayInit(8, sizeof(SMetaBlock));
   if (pBlock == NULL) {
-    TSDB_CHECK_CODE(code = terrno, lino, _error);
+    // taosArrayInit returns NULL without setting terrno on allocation failure
+    TSDB_CHECK_CODE(code = (terrno != 0 ? terrno : TSDB_CODE_OUT_OF_MEMORY), lino, _error);
   }
   taosRLockLatch(&p->latch);
   inLock = 1;
