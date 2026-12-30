@@ -614,7 +614,7 @@ void mndDoArbTimerPullupTask(SMnode *pMnode, int64_t ms) {
 void mndDoTimerCheckStatus(SMnode *pMnode, int64_t ms) {
   if (ms % (tsStatusTimeoutMs) == 0) {
     mndCheckDnodeOffline(pMnode);
-    mndCqExpirePendingOps(pMnode);
+    mndCqQueueExpiredOps(pMnode);
   }
 }
 
@@ -1274,7 +1274,8 @@ _OVER:
       pMsg->msgType == TDMT_MND_UPDATE_SSMIGRATE_PROGRESS_TIMER || pMsg->msgType == TDMT_MND_SCAN_TIMER ||
       pMsg->msgType == TDMT_MND_LAST_CACHE_TIMER ||
       pMsg->msgType == TDMT_MND_QUERY_TRIM_TIMER || pMsg->msgType == TDMT_MND_AUTH_HB_TIMER ||
-      pMsg->msgType == TDMT_MND_CLS_HB_TIMER || pMsg->msgType == TDMT_MND_CLS_APPLY) {
+      pMsg->msgType == TDMT_MND_CLS_HB_TIMER || pMsg->msgType == TDMT_MND_CLS_APPLY ||
+      pMsg->msgType == TDMT_MND_CQ_EXPIRE_TIMER) {
     mTrace("timer not process since mnode restored:%d stopped:%d, sync restored:%d role:%s ", pMnode->restored,
            pMnode->stopped, state.restored, syncStr(state.state));
     TAOS_RETURN(code);
@@ -1347,7 +1348,11 @@ int32_t mndProcessRpcMsg(SRpcMsg *pMsg, SQueueInfo *pQueueInfo) {
     }
   }
 
-  TAOS_CHECK_RETURN(mndCheckMnodeState(pMsg));
+  code = mndCheckMnodeState(pMsg);
+  if (code != 0) {
+    if (pMsg->msgType == TDMT_MND_CQ_EXPIRE_TIMER) atomic_store_8(&pMnode->cqExpiryQueued, 0);
+    TAOS_RETURN(code);
+  }
 
   mGTrace("msg:%p, start to process in mnode, app:%p type:%s", pMsg, pMsg->info.ahandle, TMSG_INFO(pMsg->msgType));
   if (fp)
