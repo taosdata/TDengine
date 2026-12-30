@@ -1436,6 +1436,54 @@ class TestTsma:
         """
         self.do_tsma_calendar_intervals()
 
+    def do_tsma_recreate_base(self):
+        db = "tsma_recreate"
+        created_snode = not tdSql.getResult("show snodes")
+        if created_snode:
+            tdSql.execute("create snode on dnode 1")
+        try:
+            self.create_database(tdSql, db)
+            tdSql.execute(f"use {db}")
+            tdSql.execute("create stable meters(ts timestamp, c1 int) tags(device_id int)")
+            tdSql.execute("create table meter_1 using meters tags(1)")
+            tdSql.execute("insert into meter_1 values ('2025-06-15 12:01:00', 1) ('2025-06-15 12:06:00', 3)")
+
+            self.create_tsma("base_5m", db, "meters", ["avg(c1)"], "5m", check_tsma_calculation=False)
+            # Cache the old output table in the same client that will build the recursive stream.
+            tdSql.query(f"describe base_5m{UsedTsma.TSMA_RES_STB_POSTFIX}")
+            self.drop_tsma("base_5m", db)
+            self.create_tsma("base_5m", db, "meters", ["avg(c1)"], "5m", check_tsma_calculation=False)
+            tdSql.execute("create recursive tsma rollup_15m on base_5m interval(15m)", queryTimes=1)
+
+            sql = f"select `_twstart` = '2025-06-15 12:00:00' from rollup_15m{UsedTsma.TSMA_RES_STB_POSTFIX}"
+            self.wait_query(sql, 1, wait_query_seconds)
+            tdSql.checkData(0, 0, True)
+            print("TSMA recreate base ......................... [ passed ]")
+        finally:
+            tdSql.execute(f"drop database if exists {db}")
+            if created_snode:
+                tdSql.execute("drop snode on dnode 1")
+
+    def test_tsma_recreate_base(self):
+        """Recursive TSMA after recreating the base TSMA
+
+        1. Cache the base output table and recreate the base TSMA under the same name.
+        2. Verify that the recursive stream reads the new output and produces a 15-minute window.
+
+        Catalog:
+            - TSMA
+
+        Since: v3.4.5.0
+
+        Labels: common,ci
+
+        Jira: None
+
+        History:
+            - 2026-12-30 Joey Sima Added regression coverage for 7272179056
+        """
+        self.do_tsma_recreate_base()
+
     def test_tsma(self):
         """TSMAs basic
 
