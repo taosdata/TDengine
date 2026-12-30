@@ -6620,6 +6620,9 @@ void msmHandleTaskAbnormalStatus(SStmGrpCtx* pCtx, SStmTaskStatusMsg* pMsg, SStm
         // Reader tasks report only a code; keep the external source detail recorded by the schema
         // fetch instead of clearing it with an absent task-level message.
         const char* extra = pMsg->extraErrMsg;
+        if (pMsg->errorCode == TSDB_CODE_STREAM_TRIGGER_TABLE_DROPPED && pStatus->pCreate) {
+          extra = pStatus->pCreate->triggerTblName;
+        }
         if ((NULL == extra || extra[0] == '\0') && pStatus->schemaErrMsg[0] != '\0') {
           extra = pStatus->schemaErrMsg;
         }
@@ -10790,8 +10793,9 @@ void msmCheckLoopStreamMap(SMnode *pMnode) {
     }
 
     if (MST_IS_ERROR_STOPPED(stopped)) {
-      // Restart after the user repairs the reference and stops the stream.
-      if (pStatus->fatalError == TSDB_CODE_STREAM_VTB_PRECISION_MISMATCH) {
+      // Redeploying the same plan cannot repair a precision mismatch or restore a dropped UID.
+      if (pStatus->fatalError == TSDB_CODE_STREAM_VTB_PRECISION_MISMATCH ||
+          pStatus->fatalError == TSDB_CODE_STREAM_TRIGGER_TABLE_DROPPED) {
         continue;
       }
       if (mStreamMgmt.hCtx.currentTs < pStatus->fatalRetryTs) {

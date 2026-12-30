@@ -14187,6 +14187,21 @@ TEST_F(MndStreamDeployOwnershipTest, PrecisionFailureWaitsForManualRestart) {
   mStreamMgmt.hCtx = saved;
 }
 
+TEST_F(MndStreamDeployOwnershipTest, DroppedTriggerDoesNotRetryAfterBackoff) {
+  StreamFailureStubGuard guard;
+  auto *status = AddStatus(kStreamA);
+  ASSERT_NE(nullptr, status);
+  stub_.set(sdbCheckExists, reportStreamExists);
+  const auto saved = mStreamMgmt.hCtx;
+  msmStopStreamByError(kStreamA, status, TSDB_CODE_STREAM_TRIGGER_TABLE_DROPPED, taosGetTimestampMs());
+  mStreamMgmt.hCtx.currentTs = status->fatalRetryTs + MST_MAX_RETRY_DURATION;
+  msmCheckLoopStreamMap(&mnode_);
+  EXPECT_TRUE(MST_IS_ERROR_STOPPED(status->stopped));
+  EXPECT_FALSE(status->retryQueued);
+  EXPECT_EQ(0u, actionQueue_.qRemainNum);
+  mStreamMgmt.hCtx = saved;
+}
+
 TEST_F(MndStreamDeployOwnershipTest, RetryIsClaimedOnceAcrossSuccessAndBackoff) {
   auto *status = AddStatus(kStreamA);
   ASSERT_NE(nullptr, status);

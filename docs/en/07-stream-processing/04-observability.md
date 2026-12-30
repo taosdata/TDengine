@@ -34,6 +34,12 @@ Find the current page for each topic below, or browse the full [Stream Processin
 
 [Runtime Metrics](operations/metrics.md#understand-null-and-zero-values)
 
+## Dropped Trigger Table
+
+If `SHOW STREAMS` or `information_schema.ins_streams` shows `Failed` in `status` and `Stream trigger table was dropped` in `message`, compare the reported table name with the trigger table in the stream definition. If you drop the table while the stream is stopped, the stream stays `Stopped` without a new error. After `START STREAM`, check `status` and `message` again once the stream resumes reading and checks the original table.
+
+A table recreated under the same name has a new UID. The original stream does not bind to it automatically. Save the definition with `SHOW CREATE STREAM`, verify the new schema, output table, and history backfill range, then use `DROP STREAM` to remove the old stream and recreate it from the saved definition.
+
 ## Recommended Troubleshooting Sequence
 
 [Troubleshooting](operations/troubleshooting.md)

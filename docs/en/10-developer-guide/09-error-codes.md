@@ -887,6 +887,7 @@ Below are the business error codes for each module.
 | 0x80004121 | Stream has no notification URL for historical recalculation | The stream has no WebSocket notification address | Recalculate a stream with a configured notification address |
 | 0x80004122 | Invalid notification persist database in create stream clause | `NOTIFY_PERSIST` is missing a valid database name, or the target database was dropped or recreated while the stream was running | If stream creation fails, specify a valid existing database in `NOTIFY_PERSIST` and retry. If the target becomes invalid while the stream is running, identify the notification data to retain and save the stream definition. Then drop the affected stream and recreate it with a valid target database |
 | 0x80004123 | Notification persist super table schema is incompatible with the running stream | The target database contains a `stream_notifications` virtual super table, a super table with `KEEP` set, or a super table whose columns or tags differ from the required notification schema | Check the existing super table, or create the stream using an eligible target database without a conflicting table |
+| 0x80004124 | Stream trigger table was dropped | The original trigger table was dropped. A replacement with the same name has a different UID | Verify that the trigger table is available, save the definition with `SHOW CREATE STREAM`, then drop and recreate the stream |
 
 #### xnode
 

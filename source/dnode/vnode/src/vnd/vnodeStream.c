@@ -9934,6 +9934,43 @@ int32_t vnodeTestProcessStreamFetchMsg(int32_t vgId, SRpcMsg* pMsg) {
 }
 #endif
 
+static int32_t checkStreamTriggerTable(SVnode* vnode, SStreamTriggerReaderInfo* reader) {
+  SMeta* meta = vnode->pMeta;
+  if (!meta || reader->uid == 0) return TSDB_CODE_SUCCESS;
+
+  int64_t checked = atomic_load_64(&reader->triggerMetaGeneration);
+  if (checked < 0) return TSDB_CODE_SUCCESS;
+  // A virtual stream also deploys readers for its sources, potentially in other databases.
+  if (!checked && reader->isVtableStream && reader->triggerAst && reader->triggerAst->pNode) {
+    const SName* name = &((const STableScanPhysiNode*)reader->triggerAst->pNode)->scan.tableName;
+    // The scan name does not include the account prefix in the vnode's database name.
+    const char* dot = strchr(vnode->config.dbname, TS_PATH_DELIMITER[0]);
+    if (strcmp(name->dbname, dot ? dot + 1 : vnode->config.dbname) != 0 ||
+        (reader->tableType != TD_SUPER_TABLE && !vnodeTbNameInHashRange(vnode, name->tname))) {
+      atomic_store_64(&reader->triggerMetaGeneration, -1);
+      return TSDB_CODE_SUCCESS;
+    }
+  }
+
+  // A transaction can commit a pending DROP without changing the UID index.
+  int64_t generation = atomic_load_64(&meta->tableEntryGen) + 1;
+  if (checked == generation && !metaHasPendingTxnEntries(meta)) return TSDB_CODE_SUCCESS;
+
+  metaRLock(meta);
+  int32_t code = tdbTbGet(meta->pUidIdx, &reader->uid, sizeof(reader->uid), NULL, NULL);
+  if (code == TSDB_CODE_NOT_FOUND) {
+    code = TSDB_CODE_STREAM_TRIGGER_TABLE_DROPPED;
+  } else if (code == TSDB_CODE_SUCCESS) {
+    code = validateStreamTableMember(meta, reader->uid, reader->suid);
+    if (code == TSDB_CODE_PAR_TABLE_NOT_EXIST) code = TSDB_CODE_STREAM_TRIGGER_TABLE_DROPPED;
+  }
+  // An inconclusive read must not suppress the next poll, even at the same generation.
+  bool verified = code == TSDB_CODE_SUCCESS && !metaHasPendingTxnEntries(meta);
+  metaULock(meta);
+  atomic_store_64(&reader->triggerMetaGeneration, verified ? generation : 0);
+  return code;
+}
+
 static int32_t initTableList(SStreamTriggerReaderInfo* sStreamReaderInfo, SVnode* pVnode) {
   int32_t code = 0;
   void*   pTask = sStreamReaderInfo->pTask;
@@ -10022,6 +10059,10 @@ int32_t vnodeProcessStreamReaderMsg(SVnode* pVnode, SRpcMsg* pMsg, SQueueInfo *p
           STREAM_CHECK_RET_GOTO(req.base.supportsTaskNotReady ? TSDB_CODE_STREAM_TASK_NOT_READY
                                                              : TSDB_CODE_STREAM_TASK_NOT_EXIST);
       }
+    }
+    // Cleanup must finish even if the trigger disappeared after the last read.
+    if (req.base.type != STRIGGER_PULL_TIME_ALIGN_RELEASE && req.base.type != STRIGGER_PULL_TIME_ALIGN_DATA_CLOSE) {
+      STREAM_CHECK_RET_GOTO(checkStreamTriggerTable(pVnode, sStreamReaderInfo));
     }
     STREAM_CHECK_RET_GOTO(initTableList(sStreamReaderInfo, pVnode));
     if (req.base.timeAlignWalRound) STREAM_CHECK_RET_GOTO(beginTimeAlignWalRead(sStreamReaderInfo, &req.base));

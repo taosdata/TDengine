@@ -27,9 +27,10 @@ class TestStreamDropTable:
         tdLog.debug(f"start to execute {__file__}")
 
     def test_snode_mgmt(self):
-        """Stream table rename
+        """Stream trigger table deletion
         
-        1. Check stream if drop table
+        1. Resume a supertable stream after dropping one child table.
+        2. Drop direct trigger tables and verify the failure message without further writes.
         
         Since: v3.3.8.0
 
@@ -50,6 +51,7 @@ class TestStreamDropTable:
         self.insertCheckData2()
         self.insertCheckData3()
         self.insertCheckData4()
+        self.checkDroppedTriggers()
 
     def prepareData(self):
         tdLog.info(f"prepare data")
@@ -165,3 +167,42 @@ class TestStreamDropTable:
             time.sleep(1)
 
         tdLog.info(f"check data 3 rows successfully.")
+
+    def checkDroppedTriggers(self):
+        def check_status(stream, status, table=None):
+            tdSql.checkResultsByFunc(
+                "select status, message from information_schema.ins_streams "
+                f"where db_name='db' and stream_name='{stream}'",
+                lambda: tdSql.getRows() == 1 and tdSql.compareData(0, 0, status)
+                and (table is None or f"Stream trigger table was dropped, {table}," in tdSql.getData(0, 1)),
+                retry=60,
+            )
+
+        tdSql.execute("create table db.raw (ts timestamp, c0 int)")
+        tdSql.execute("create vtable db.virt (ts timestamp, c0 int from db.t4.c0)")
+        sources = (("s_raw", "raw"), ("s_child", "t1"), ("s_virt", "virt"), ("s_stopped", "raw"))
+        for stream, table in sources:
+            tdSql.execute(
+                f"create stream db.{stream} count_window(1) from db.{table} "
+                f"into db.{stream}_out as select _twstart as ts, count(*) as cnt from %%trows"
+            )
+        for stream, _ in sources:
+            check_status(stream, "Running")
+
+        tdSql.execute("stop stream db.s_stopped")
+        check_status("s_stopped", "Stopped")
+        tdSql.execute("drop vtable db.virt")
+        tdSql.execute("drop table db.t1")
+        tdSql.execute("drop table db.raw")
+        check_status("s_child", "Failed", "t1")
+        check_status("s_raw", "Failed", "raw")
+        check_status("s_virt", "Failed", "virt")
+        check_status("stream0", "Running")
+        check_status("s_stopped", "Stopped")
+        tdSql.checkData(0, 1, "")
+        tdSql.execute("start stream db.s_stopped")
+        check_status("s_stopped", "Failed", "raw")
+
+        tdSql.execute("drop stable db.stb")
+        tdSql.execute("create stable db.stb (ts timestamp, c0 int) tags(t1 int, t2 int)")
+        check_status("stream0", "Failed", "stb")

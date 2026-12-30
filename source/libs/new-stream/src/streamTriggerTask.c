@@ -6723,6 +6723,9 @@ int32_t stTriggerTaskValidateResult(SStreamTask *base, const SStreamResultAdmiss
       claim->sessionId != STREAM_TRIGGER_HISTORY_SESSIONID && !task->pRealtimeContext->boundDetermined;
   if (!stResultDispatchIsLive(task, claim, requireCreateOnly)) return TSDB_CODE_STREAM_EXEC_CANCELLED;
   if (!*owner) {
+    // An in-flight submit can reach the Trigger after the dropped round was cleared.
+    if (atomic_load_32(&base->errorCode) == TSDB_CODE_STREAM_TRIGGER_TABLE_DROPPED)
+      return TSDB_CODE_STREAM_EXEC_CANCELLED;
     *owner = taosMemoryCalloc(1, sizeof(**owner));
     if (!*owner) return terrno;
     (*owner)->byOperation = tSimpleHashInit(4, taosGetDefaultHashFunction(TSDB_DATA_TYPE_UBIGINT));
@@ -6776,7 +6779,7 @@ int32_t stTriggerTaskValidateResult(SStreamTask *base, const SStreamResultAdmiss
 static int32_t stResultReaderReply(SStreamTriggerTask *task, const SSTriggerAHandle *route, int32_t code) {
   SSHashObj             *readers = NULL;
   STriggerResultChecks **owner = stFindResultRound(task, route->sessionId, route->timeAlignRound, &readers);
-  if (!owner) return 0;
+  if (!owner || !*owner) return 0;
   if (code == TSDB_CODE_STREAM_EXEC_CANCELLED || code == TSDB_CODE_STREAM_NO_CONTEXT) {
     // A late negative still proves that this same immutable input round has ended.
     return route->sessionId == STREAM_TRIGGER_HISTORY_SESSIONID
@@ -6784,13 +6787,17 @@ static int32_t stResultReaderReply(SStreamTriggerTask *task, const SSTriggerAHan
                : stCancelRealtimeTimeAlignRound(task->pRealtimeContext);
   }
   const uint64_t      *op = route->param;
-  STriggerResultCheck *check = *owner ? tSimpleHashGet((*owner)->byOperation, op, sizeof(*op)) : NULL;
+  STriggerResultCheck *check = tSimpleHashGet((*owner)->byOperation, op, sizeof(*op));
   if (!check || tSimpleHashRemove(check->pendingReaders, &route->requestGid, sizeof(route->requestGid))) return 0;
   if (!code && tSimpleHashGetSize(check->pendingReaders)) return 0;
   if (!stResultDispatchIsLive(task, &check->claim, false)) {
     stFinishResultCheck(*owner, check, TSDB_CODE_STREAM_EXEC_CANCELLED);
   } else if (check->deadlineNs <= taosGetMonoTimestampNs()) {
     stFinishResultCheck(*owner, check, TSDB_CODE_NEED_RETRY);
+  } else if (code == TSDB_CODE_STREAM_TRIGGER_TABLE_DROPPED) {
+    // A dropped trigger invalidates every write in this round. Late replies must not replace the drop error.
+    stClearResultChecks(owner);
+    return code;
   } else if (code == TSDB_CODE_STREAM_TASK_NOT_EXIST || code == TSDB_CODE_STREAM_TASK_NOT_READY) {
     TAOS_CHECK_RETURN(stTriggerTaskRebindOnNotReady(task, route->sessionId, route->requestGid, code));
     stFinishResultCheck(*owner, check, TSDB_CODE_STREAM_EXEC_CANCELLED);
@@ -24448,9 +24455,10 @@ int32_t stTriggerTaskProcessRsp(SStreamTask *pStreamTask, SRpcMsg *pRsp, int64_t
       QUERY_CHECK_CONDITION(history->manualBatchReaderCount > 0, code, lino, _end, TSDB_CODE_INVALID_STATE);
       --history->manualBatchReaderCount;
     }
-    // A retry cannot change a bound database's precision. Report the
-    // failure on the trigger, including when a manual scan discovered it.
-    if (pRsp->code == TSDB_CODE_STREAM_VTB_PRECISION_MISMATCH &&
+    // A retry cannot change a bound database's precision or restore a dropped trigger UID.
+    // Report the failure on the trigger, including when a manual scan discovered it.
+    if ((pRsp->code == TSDB_CODE_STREAM_VTB_PRECISION_MISMATCH ||
+         pRsp->code == TSDB_CODE_STREAM_TRIGGER_TABLE_DROPPED) &&
         (!pAhandle->manualAttempt.chainId ||
          stTriggerTaskIsCurrentManualResponse(pTask, pAhandle))) {
       localFailure = true;
@@ -24806,6 +24814,13 @@ int32_t stTriggerTaskProcessRsp(SStreamTask *pStreamTask, SRpcMsg *pRsp, int64_t
     }
     debugSessionId = pReq->sessionId;
     const int32_t responseCode = pRsp->code;
+    // Result validation already failed the Trigger. Drain the cancelled write without replacing the drop error.
+    if (responseCode == TSDB_CODE_STREAM_EXEC_CANCELLED && pReq->resultAdmission.roundId &&
+        atomic_load_32((int32_t *)&pStreamTask->status) == STREAM_STATUS_FAILED &&
+        atomic_load_32(&pStreamTask->errorCode) == TSDB_CODE_STREAM_TRIGGER_TABLE_DROPPED) {
+      TAOS_UNUSED(stTriggerTaskReleaseRequest(pTask, &pReq, false));
+      goto _end;
+    }
     if (responseCode == TSDB_CODE_STREAM_VTABLE_NEED_REDEPLOY && pRsp->pCont != NULL && pRsp->contLen > 0) {
       SSTriggerCalcResponse calcRsp = {0};
       int32_t decodeCode = tDeserializeSTriggerCalcResponse(pRsp->pCont, pRsp->contLen, &calcRsp);
@@ -25144,7 +25159,7 @@ _end:
                            (missingHistoryIndexReader || pAhandle->paramType == STRIGGER_AHANDLE_PARAM_TIME_ALIGN_SEED ||
                             pAhandle->paramType == STRIGGER_AHANDLE_PARAM_TIME_ALIGN_BODY ||
                             pAhandle->paramType == STRIGGER_AHANDLE_PARAM_RESULT_VALIDATE);
-      if (code != TSDB_CODE_STREAM_VTB_PRECISION_MISMATCH &&
+      if (code != TSDB_CODE_STREAM_VTB_PRECISION_MISMATCH && code != TSDB_CODE_STREAM_TRIGGER_TABLE_DROPPED &&
           pAhandle != NULL && pAhandle->manualAttempt.chainId != 0 &&
           !missingReader &&
           pAhandle->paramType != STRIGGER_AHANDLE_PARAM_TIME_ALIGN_BOUND &&
@@ -56423,6 +56438,7 @@ static int32_t stRealtimePeriodProcRsp(SSTriggerRealtimeContext *pContext, SSTri
       case TSDB_CODE_STREAM_VTB_REF_TABLE_NOT_EXIST:
       case TSDB_CODE_STREAM_VTB_REF_COL_NOT_EXIST:
       case TSDB_CODE_STREAM_VTB_REF_TOO_DEEP:
+      case TSDB_CODE_STREAM_TRIGGER_TABLE_DROPPED:
       case TSDB_CODE_STREAM_VTB_PRECISION_MISMATCH:
       case TSDB_CODE_STREAM_VTABLE_NEED_REDEPLOY:
         return pRsp->code;
