@@ -193,7 +193,7 @@ SELECT location FROM power.meters WHERE groupId = 2;
 | 22 | `IS [NOT] UNKNOWN`      | 除 `BLOB`、`MEDIUMBLOB`、`JSON` 外的所有类型 | 布尔测试：仅 NULL 为真，结果永不为 NULL |
 | 23 | `<=>`                   | 除 `BLOB`、`MEDIUMBLOB`、`JSON` 外的所有类型 | NULL 安全等于：两边都是 NULL 返回 1，只有一边是 NULL 返回 0，其余情况与 `=` 相同；结果永不为 NULL |
 
-`<=>` 的结果永远不为 NULL：`NULL <=> NULL` 为 1，`NULL <=> 表达式` 与 `表达式 <=> NULL` 为 0；非 NULL 操作时与 `=` 使用相同的类型转换规则。该运算符从 `v3.5.0.0` 起支持。
+`<=>` 的结果永远不为 NULL：`NULL <=> NULL` 为 1，`NULL <=> 表达式` 与 `表达式 <=> NULL` 为 0；非 NULL 操作时与 `=` 使用相同的类型转换规则。该运算符从 `v3.4.5.0` 起支持。
 
 ```sql
 SELECT NULL <=> NULL;  -- 1

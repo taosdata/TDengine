@@ -81,7 +81,7 @@ TDengine supports `UNION ALL` and `UNION` operators. UNION ALL combines the resu
 | 21  |   IS [NOT] UNKNOWN  | All types except BLOB, MEDIUMBLOB, and JSON                              | Boolean test: true only for NULL values; never returns NULL |
 | 22  |    \<=>             | All types except BLOB, MEDIUMBLOB, and JSON                              | NULL-safe equal: 1 when both operands are NULL, 0 when only one is NULL, same as `=` otherwise; never returns NULL |
 
-`<=>` never returns NULL: `NULL <=> NULL` is 1, while `NULL <=> expr` and `expr <=> NULL` are 0. For non-NULL operands it uses the same type conversion rules as `=`. It is supported from v3.5.0.0.
+`<=>` never returns NULL: `NULL <=> NULL` is 1, while `NULL <=> expr` and `expr <=> NULL` are 0. For non-NULL operands it uses the same type conversion rules as `=`. It is supported from v3.4.5.0.
 
 ```sql
 SELECT NULL <=> NULL;  -- 1
