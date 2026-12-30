@@ -1,4 +1,20 @@
+# Copyright (c) 2025 TAOS Data, Inc. <jhtao@taosdata.com>
+#
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# This program is free software: you can use, redistribute, and/or modify
+# it under the terms of the GNU Affero General Public License, version 3
+# or later ("AGPL"), as published by the Free Software Foundation.
+#
+# This program is distributed in the hope that it will be useful, but WITHOUT
+# ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+# FITNESS FOR A PARTICULAR PURPOSE.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program. If not, see <http://www.gnu.org/licenses/>.
+
 import os
+import shlex
 import subprocess
 import time
 import shutil
@@ -8,6 +24,12 @@ import sys
 import zipfile
 import signal
 from datetime import datetime
+from pathlib import Path
+
+from windows_case_utils import (
+    is_excluded_command, parse_case_line, pytest_command_args, pytest_log_name,
+    pytest_case_environment, is_pytest_only_skip, xnode_mock_mode,
+)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -65,7 +87,35 @@ def load_exclusion_list(exclusion_file):
     return exclusion_list
 
 
+def _remove_xnode_mock_binary(target, source):
+    """Remove a copied Xnode mock without touching a real product binary."""
+    if target is None or source is None or not target.exists():
+        return
+    try:
+        if target.read_bytes() == source.read_bytes():
+            target.unlink()
+    except OSError as error:
+        logger.warning("Unable to remove staged Xnode mock %s: %s", target, error)
+
+
+def _stage_xnode_mock_binary(target, source):
+    """Install the test stand-in without replacing an existing product binary."""
+    if target is None or source is None or not source.is_file():
+        raise RuntimeError("Xnode mock xnoded.exe is required but was not staged")
+    try:
+        if target.exists() and target.read_bytes() != source.read_bytes():
+            raise RuntimeError(
+                f"Refusing to replace existing xnoded executable {target} with the test mock"
+            )
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source, target)
+    except OSError as error:
+        raise RuntimeError(f"Unable to stage Xnode mock {target}: {error}") from error
+
+
 def get_work_dir():
+    if os.environ.get("WORK_DIR"):
+        return os.path.abspath(os.environ["WORK_DIR"])
     self_path = os.path.dirname(os.path.realpath(__file__))
     norm_path = self_path.replace("\\", "/")
 
@@ -78,7 +128,7 @@ def get_work_dir():
     else:
         repo_root = os.path.dirname(self_path)
 
-    return os.path.join(os.path.normpath(repo_root), "debug", "sim")
+    return os.path.join(os.path.normpath(repo_root), "sim")
 
 
 def clean_taos_process(keywords=None):
@@ -91,6 +141,7 @@ def clean_taos_process(keywords=None):
         keywords = [
             "taos",
             "taosd",
+            "xnoded",
             "taosadapter",
             "taoskeeper",
             "taos-explorer",
@@ -244,20 +295,84 @@ def _force_kill_process(pid, proc_name=None):
 
 
 def zip_dir(dir_path, zip_path):
+    def raise_scan_error(error):
+        raise error
+
     with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zipf:
-        for root, dirs, files in os.walk(dir_path):
+        for root, dirs, files in os.walk(dir_path, onerror=raise_scan_error):
             for file in files:
                 abs_path = os.path.join(root, file)
                 rel_path = os.path.relpath(abs_path, dir_path)
                 zipf.write(abs_path, rel_path)
 
 
-def safe_rmtree(path, retries=10, delay=2):
+def publish_logs(log_dir, partial_result):
+    archive = log_dir.with_suffix(".zip")
+    partial = archive.with_suffix(".zip.part")
+    zip_dir(log_dir, partial)
+    partial.replace(archive)
+    partial_result.replace(partial_result.with_suffix(""))
+    try:
+        shutil.rmtree(log_dir)
+    except OSError as error:
+        logger.warning("Cannot remove archived logs in %s: %s", log_dir, error)
+
+
+def preserve_case_server_logs(work_dir, destination):
+    """Keep failed-case diagnostics before the owned sim directory is removed."""
+    source_root = os.path.normcase(os.path.realpath(work_dir))
+    if not os.path.isdir(source_root):
+        return
+    for node in os.listdir(source_root):
+        if node != "psim" and not (node.startswith("dnode") and node[5:].isdigit()):
+            continue
+        for section in ("cfg", "log"):
+            source = os.path.join(source_root, node, section)
+            if os.path.normcase(os.path.realpath(source)) != os.path.normcase(os.path.abspath(source)):
+                continue
+            for directory, dirs, files in os.walk(source, followlinks=False):
+                dirs[:] = [name for name in dirs if
+                           os.path.normcase(os.path.realpath(os.path.join(directory, name))) ==
+                           os.path.normcase(os.path.abspath(os.path.join(directory, name)))]
+                for name in files:
+                    path = os.path.join(directory, name)
+                    resolved = os.path.normcase(os.path.realpath(path))
+                    if resolved != os.path.normcase(os.path.abspath(path)):
+                        continue
+                    target = os.path.join(destination, os.path.relpath(path, source_root))
+                    try:
+                        os.makedirs(os.path.dirname(target), exist_ok=True)
+                        shutil.copy2(path, target)
+                    except OSError as error:
+                        logger.warning("Cannot preserve failed-case diagnostic %s: %s", path, error)
+
+
+def _terminate_work_dir_taos_processes(work_dir):
+    """Reap late TAOS children only when they hold files in this test directory."""
+    prefix = os.path.normcase(os.path.abspath(work_dir)).rstrip(os.sep) + os.sep
+    for proc in psutil.process_iter(["pid", "name"]):
+        try:
+            name = (proc.info.get("name") or "").lower()
+            if proc.pid == os.getpid() or not name.startswith("taos"):
+                continue
+            held = [
+                item.path for item in proc.open_files()
+                if os.path.normcase(os.path.abspath(item.path)).startswith(prefix)
+            ]
+            if held:
+                logger.info(f"Terminating late process {proc.pid} holding test files: {held}")
+                kill_process_tree(proc)
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            continue
+
+
+def safe_rmtree(path, retries=10, delay=2, on_retry=None):
     """
     安全删除目录，支持重试机制。
     :param path: 要删除的目录路径。
     :param retries: 重试次数。
     :param delay: 每次重试之间的延迟时间（秒）。
+    :param on_retry: 删除失败后调用的清理函数。
     """
     import sys
 
@@ -273,6 +388,8 @@ def safe_rmtree(path, retries=10, delay=2):
             logger.warning(
                 f"Retry {i + 1}/{retries}: Failed to remove {path}. Error: {e}"
             )
+            if on_retry is not None:
+                on_retry()
             time.sleep(delay)
     raise Exception(f"Failed to remove {path} after {retries} retries.")
 
@@ -295,21 +412,32 @@ def process_pytest_file(
     commit_id = get_git_commit_id()
     start_time_str = datetime.now().strftime("%Y%m%d_%H%M%S")
     log_prefix = f"log_{commit_id}_{start_time_str}"
-    result_file = f"result_{commit_id}_{start_time_str}.txt"
+    log_path = Path(log_path).resolve()
+    log_path.mkdir(parents=True, exist_ok=True)
+    result_file = log_path / f"result_{commit_id}_{start_time_str}.txt.part"
 
     # 创建日志目录
-    log_dir = log_prefix
-    if os.path.exists(log_dir):
-        shutil.rmtree(log_dir)
-    os.makedirs(log_dir, exist_ok=True)
+    log_dir = log_path / log_prefix
+    log_dir.mkdir()
+    test_root = Path(__file__).resolve().parents[1]
+    mock_source_text = os.environ.get("WIN_XNODED_MOCK_BINARY", "").strip()
+    mock_source = Path(mock_source_text) if mock_source_text else None
+    debug_bin_text = os.environ.get("WIN_DEBUG_BIN_DIR", "").strip()
+    mock_target = Path(debug_bin_text) / "xnoded.exe" if debug_bin_text else None
 
     # 定义清理函数（失败时抛出异常，终止测试）
-    def cleanup_environment(phase=""):
+    def cleanup_environment(phase="", evidence_dir=None):
         """清理进程和目录，失败则抛出异常终止测试"""
         logger.info(f"Cleaning up environment ({phase})...")
 
         # 1. 结束残留进程
         clean_taos_process()
+
+        if evidence_dir is not None:
+            try:
+                preserve_case_server_logs(work_dir, evidence_dir)
+            except OSError as error:
+                logger.warning("Cannot preserve failed-case server logs: %s", error)
 
         # 2. 等待句柄释放（Windows 需要更长时间）
         time.sleep(3)
@@ -317,7 +445,11 @@ def process_pytest_file(
         # 3. 删除 sim 目录，使用 safe_rmtree 带重试机制
         if os.path.exists(work_dir):
             try:
-                safe_rmtree(work_dir, retries=15, delay=2)
+                safe_rmtree(
+                    work_dir, retries=15, delay=2,
+                    on_retry=(lambda: _terminate_work_dir_taos_processes(work_dir))
+                    if sys.platform == "win32" else None,
+                )
                 logger.info(f"Removed {work_dir}")
             except Exception as e:
                 logger.error(f"CRITICAL: Failed to remove {work_dir}: {e}")
@@ -341,6 +473,7 @@ def process_pytest_file(
                         logger.error(f"Failed to diagnose handle holders: {diag_e}")
                 raise RuntimeError("Cleanup failed: cannot remove work_dir") from e
 
+    seen_commands = set()
     with open(input_file, "r", encoding="utf-8", errors="ignore") as f:
         for line in f:
             line = line.strip()
@@ -349,56 +482,30 @@ def process_pytest_file(
 
             # 先用 win_ignore_cases 匹配，统一处理需要跳过的 case
             # 提取第五列 command，检查其路径部分是否在排除列表中
-            should_skip = False
-            if len(exclusion_list) > 0:
-                parts = line.split(",")
-                if len(parts) >= 5:
-                    command = parts[4].strip()
-                    # 提取 command 中的路径部分进行匹配
-                    # 如 "pytest cases/xx/test.py" -> "cases/xx/test.py"
-                    # 如 "bash 82-UnitTest/test.sh" -> "82-UnitTest/test.sh"
-                    if command:
-                        cmd_parts = command.split(" ")
-                        for i in range(1, len(cmd_parts)):
-                            if cmd_parts[i] in exclusion_list:
-                                should_skip = True
-                                break
+            parts = line.split(",", 4)
+            if len(parts) != 5:
+                raise ValueError(f"Invalid task row: {line}")
+            command = parts[4].strip()
+            should_skip = is_excluded_command(command, exclusion_list, os.environ.get("WIN_TEST_SUITE", "full"))
 
             if should_skip:
                 skipped_cases += 1
                 logger.info(f"Case in win_ignore_cases, skip: {line}")
-                result_str = f"Skip\t{line}\t\t\t\n"
+                result_str = f"Skip\t{line}\t\t\t\tlisted in win_ignore_cases\n"
                 with open(result_file, "a", encoding="utf-8") as rf:
                     rf.write(result_str)
                 continue
 
-            # 解析 pytest 命令 - 格式: priority,rerunTimes,sanitizer(y/n),path,command
-            # 检查格式: 第三列是 y/n，第五列决定使用 ./ci/pytest.sh 还是 pytest
-            parts = line.split(",")
-            if len(parts) < 5:
-                logger.error(f"格式错误: 列数不足(应有5列,实际{len(parts)}列): {line}")
+            pytest_cmd, case_timeout = parse_case_line(line)
+            case_variables = pytest_case_environment(command)
+            command_key = (pytest_cmd, tuple(sorted(case_variables.items())))
+            if command_key in seen_commands:
+                logger.info(f"Duplicate task, skip: {pytest_cmd}")
                 continue
+            seen_commands.add(command_key)
 
-            sanitizer = parts[2].strip()  # 第三列: y 或 n
-            if sanitizer not in ("y", "n"):
-                logger.error(
-                    f"格式错误: 第三列必须是 y 或 n, 实际为 '{sanitizer}': {line}"
-                )
-                continue
-
-            # 根据原逻辑解析 pytest 命令
-            if "ci/pytest.sh " in line:
-                pytest_cmd = line.split("ci/pytest.sh ")[1]
-            else:
-                pytest_cmd = line.split(",,n,.,")[1]
-
-            if not pytest_cmd.startswith("pytest"):
-                logger.warning(f"异常pytest命令: {pytest_cmd}")
-                continue
-
-            case_name = pytest_cmd.split("/")[-1].replace(" ", "_")  # 获取用例名称
             total_cases += 1
-            log_file = os.path.join(log_dir, f"{case_name}.log")
+            log_file = os.path.join(log_dir, pytest_log_name(pytest_cmd, case_variables))
 
             logger.info(f"Running case {pytest_cmd}")
             case_start = time.time()
@@ -409,6 +516,8 @@ def process_pytest_file(
                 cleanup_environment("pre-case")
             except RuntimeError as e:
                 logger.error(f"Pre-case cleanup failed, stopping test suite: {e}")
+                failed_cases += 1
+                failed_case_list.append(pytest_cmd)
                 result_str = (
                     f"ERROR\t{pytest_cmd}\t\t\t0.00s\tPre-case cleanup failed: {e}\n"
                 )
@@ -416,27 +525,59 @@ def process_pytest_file(
                     rf.write(result_str)
                 break  # 清理失败，终止整个测试
 
+            if mock_target is not None and mock_source is not None:
+                _remove_xnode_mock_binary(mock_target, mock_source)
+
             # ========== 执行用例 ==========
+            mock_mode = xnode_mock_mode(pytest_cmd, test_root)
+            mock_delay_file = None
             try:
                 if exit_flag:
                     logger.info("检测到退出标志，终止测试")
                     break
 
                 global current_process
-                pytest_cmd_clean = f"{pytest_cmd} --clean"
+                pytest_cmd_clean = pytest_command_args(pytest_cmd, timeout=case_timeout)
 
                 with open(log_file, "w", buffering=1) as log:
+                    case_environment = os.environ.copy()
+                    case_environment["PYTHONIOENCODING"] = "utf-8"
+                    case_environment.update(case_variables)
+                    if mock_mode:
+                        _stage_xnode_mock_binary(mock_target, mock_source)
+                        mock_delay_file = os.path.join(
+                            log_dir,
+                            f"{os.path.splitext(os.path.basename(log_file))[0]}.listen-delay",
+                        )
+                        try:
+                            os.remove(mock_delay_file)
+                        except FileNotFoundError:
+                            pass
+                        case_environment["XNODED_TEST_MOCK_MODE"] = mock_mode
+                        case_environment["XNODED_TEST_MOCK_DELAY_FILE"] = (
+                            mock_delay_file
+                        )
+                    backup_evidence = None
+                    if "/06-TaosBackup/" in pytest_cmd:
+                        backup_evidence = os.path.abspath(os.path.join(log_dir, f"{os.path.splitext(os.path.basename(log_file))[0]}-evidence"))
+                        try:
+                            os.makedirs(backup_evidence, exist_ok=True)
+                            case_environment["TAOSBACKUP_DIAGNOSTICS_DIR"] = backup_evidence
+                        except OSError as error:
+                            logger.warning("Cannot create backup evidence directory: %s", error)
+                            backup_evidence = None
                     current_process = subprocess.Popen(
                         pytest_cmd_clean,
-                        shell=True,
+                        shell=False,
                         stdout=log,
                         stderr=subprocess.STDOUT,
                         text=True,
+                        env=case_environment,
                     )
 
                     # 轮询等待
                     waited = 0
-                    while waited < 1200:
+                    while waited < case_timeout:
                         ret = current_process.poll()
                         if ret is not None:
                             return_code = ret
@@ -455,6 +596,16 @@ def process_pytest_file(
                             f"Case {pytest_cmd} running timeout, killed process."
                         )
                     current_process = None
+
+                # Preserve the mirror before another case clears tmp/. Chinese
+                # restore uses subprocess directly; its output is in log_file.
+                if backup_evidence:
+                    for mirror in ("tmp/backup.log", "restore.log"):
+                        if os.path.isfile(mirror) and os.path.getmtime(mirror) >= case_start:
+                            try:
+                                shutil.copyfile(mirror, os.path.join(backup_evidence, os.path.basename(mirror)))
+                            except OSError as error:
+                                logger.warning("Cannot preserve %s: %s", mirror, error)
 
                 # 确保日志刷盘
                 if os.path.exists(log_file):
@@ -476,17 +627,30 @@ def process_pytest_file(
 
             # ========== 用例后清理（失败则终止） ==========
             try:
-                cleanup_environment("post-case")
+                evidence_dir = None
+                if return_code != 0:
+                    evidence_dir = os.path.join(
+                        log_dir, os.path.splitext(os.path.basename(log_file))[0] + "-evidence", "sim")
+                cleanup_environment("post-case", evidence_dir)
+                if mock_target is not None and mock_source is not None:
+                    _remove_xnode_mock_binary(mock_target, mock_source)
+                if mock_delay_file and os.path.exists(mock_delay_file):
+                    try:
+                        os.remove(mock_delay_file)
+                    except OSError as error:
+                        logger.warning(
+                            "Unable to remove Xnode mock delay file %s: %s",
+                            mock_delay_file,
+                            error,
+                        )
             except RuntimeError as e:
                 logger.error(f"Post-case cleanup failed, stopping test suite: {e}")
-                # 记录当前用例结果（如果执行过）
-                if return_code is not None:
-                    if return_code == 0:
-                        result_str = f"SUCCESS\t{pytest_cmd}\t\t\t{time.time() - case_start:.2f}s\n"
-                    else:
-                        result_str = f"FAILED\t{pytest_cmd}\t\t\t{time.time() - case_start:.2f}s\n"
-                else:
-                    result_str = f"ERROR\t{pytest_cmd}\t\t\t{time.time() - case_start:.2f}s\tExecution error\n"
+                failed_cases += 1
+                failed_case_list.append(pytest_cmd)
+                result_str = (
+                    f"ERROR\t{pytest_cmd}\t\t\t{time.time() - case_start:.2f}s"
+                    f"\tPost-case cleanup failed: {e}; pytest return code: {return_code}\n"
+                )
                 with open(result_file, "a", encoding="utf-8") as rf:
                     rf.write(result_str)
                 break  # 清理失败，终止整个测试
@@ -494,10 +658,21 @@ def process_pytest_file(
             # ========== 记录用例结果 ==========
             case_end = time.time()
             execution_time = case_end - case_start
+            all_skipped = False
+            if return_code in {0, 5}:
+                with open(log_file, encoding='utf-8', errors='replace') as output:
+                    all_skipped = is_pytest_only_skip(return_code, output.read())
 
-            if return_code == 0:
+            if all_skipped:
+                skipped_cases += 1
+                logger.info(
+                    f"Case {pytest_cmd} Skipped (no tests ran). Time cost: {execution_time:.2f}s"
+                )
+                result_str = f"Skip\t{pytest_cmd}\t\t\t{execution_time:.2f}s\tall pytest tests skipped\n"
+            elif return_code == 0:
                 success_cases += 1
-                os.remove(log_file)
+                if os.environ.get("WIN_KEEP_SUCCESS_LOGS", "").lower() not in {"1", "true", "yes"}:
+                    os.remove(log_file)
                 logger.info(
                     f"Case {pytest_cmd}: Success. Time cost: {execution_time:.2f}s"
                 )
@@ -531,6 +706,18 @@ def process_pytest_file(
             with open(result_file, "a", encoding="utf-8") as rf:
                 rf.write(result_str)
 
+            # Surface the failure in the CI trace immediately, so a failing
+            # round can be diagnosed without waiting for the job artifacts.
+            if return_code != 0 and os.path.exists(log_file):
+                logger.info(f"---- tail of {log_file} ----")
+                try:
+                    with open(log_file, "r", encoding="utf-8", errors="replace") as failed_log:
+                        for line in failed_log.readlines()[-60:]:
+                            logger.info(line.rstrip())
+                except Exception as read_error:
+                    logger.info(f"unable to read {log_file}: {read_error}")
+                logger.info("---- end of case log ----")
+
     # ========== 收尾 ==========
     end_time = time.time()
     total_execution_time = end_time - start_time
@@ -558,11 +745,7 @@ def process_pytest_file(
             for cmd in failed_case_list:
                 rf.write(f"{cmd}\n")
 
-    if not os.path.exists(log_path):
-        os.makedirs(log_path, exist_ok=True)
-    zip_dir(log_dir, f"{log_prefix}.zip")
-    shutil.move(f"{log_prefix}.zip", os.path.join(log_path, f"{log_prefix}.zip"))
-    shutil.move(result_file, os.path.join(log_path, result_file))
+    publish_logs(log_dir, result_file)
 
 
 if __name__ == "__main__":

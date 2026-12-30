@@ -1,16 +1,20 @@
 /*
  * Copyright (c) 2019 TAOS Data, Inc. <jhtao@taosdata.com>
  *
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
  * This program is free software: you can use, redistribute, and/or modify
  * it under the terms of the GNU Affero General Public License, version 3
  * or later ("AGPL"), as published by the Free Software Foundation.
  *
  * This program is distributed in the hope that it will be useful, but WITHOUT
  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
- * FITNESS FOR A PARTICULAR PURPOSE.  *
+ * FITNESS FOR A PARTICULAR PURPOSE.
+ *
  * You should have received a copy of the GNU Affero General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  */
+
 #ifndef _TD_TRANSPORT_COMM_H
 #define _TD_TRANSPORT_COMM_H
 
@@ -119,11 +123,6 @@ typedef SRpcCtxVal     STransCtxVal;
 typedef SRpcInfo       STrans;
 typedef SRpcConnInfo   STransHandleInfo;
 
-typedef struct {
-  tsem_t*   sem;
-  STransMsg pMsg;
-} STransReqWithSem;
-
 // ref mgt handle
 typedef struct SExHandle {
   void*    handle;
@@ -142,6 +141,11 @@ typedef struct {
   tsem2_t*   pSem;
   int8_t     inited;
   SRWLatch   latch;
+#ifdef TD_ASTRA_RPC
+  int64_t    seq;
+  tmsg_t     requestType;
+  int8_t     completed;
+#endif
 } STransSyncMsg;
 
 /*convet from fqdn to ip */
@@ -226,8 +230,11 @@ typedef struct {
   int32_t retryCode;
   int8_t  retryInit;
   int8_t  epsetRetryCnt;
+
+  int64_t overloadRetryStartTs;   // timestamp when overload retry first started
+  int32_t overloadRetryLastInterval;  // last retry interval for exponential backoff
 } SReqCtx;
-typedef enum { Normal, Quit, Release, Register, Update, FreeById, ReloadTLS } STransMsgType;
+typedef enum { Normal, Quit, Release, Register, Update, FreeById, ReloadTLS, CloseConn } STransMsgType;
 typedef enum { ConnNormal, ConnAcquire, ConnRelease, ConnBroken, ConnInPool } ConnStatus;
 
 #define container_of(ptr, type, member) ((type*)((char*)(ptr)-offsetof(type, member)))
@@ -244,6 +251,11 @@ typedef enum { ConnNormal, ConnAcquire, ConnRelease, ConnBroken, ConnInPool } Co
 #define transContLenFromMsg(msgLen)  (msgLen - sizeof(STransMsgHead));
 #define transIsReq(type)             (type & 1U)
 
+static inline bool transFrameLenValid(int32_t msgLen) {
+  return msgLen >= (int32_t)sizeof(STransMsgHead) &&
+         msgLen < (int32_t)TRANS_MSG_LIMIT;
+}
+
 #define transLabel(trans) ((STrans*)trans)->label
 #ifdef TD_ASTRA_RPC
 typedef struct SConnBuffer {
@@ -253,6 +265,7 @@ typedef struct SConnBuffer {
   int   left;
   int   total;
   int   invalid;
+  int   smallMsgStreak;
 } SConnBuffer;
 
 int32_t transInitBuffer(SConnBuffer* buf);
@@ -270,6 +283,7 @@ typedef struct SConnBuffer {
   int   left;
   int   total;
   int   invalid;
+  int   smallMsgStreak;
 } SConnBuffer;
 
 typedef void (*AsyncCB)(uv_async_t* handle);
@@ -285,19 +299,41 @@ typedef struct {
   int         index;
   int         nAsync;
   uv_async_t* asyncs;
+  uv_loop_t*  loop;
   int8_t      stop;
 } SAsyncPool;
 
 int32_t transAsyncPoolCreate(uv_loop_t* loop, int sz, void* arg, AsyncCB cb, SAsyncPool** pPool);
 void    transAsyncPoolDestroy(SAsyncPool* pool);
 int     transAsyncSend(SAsyncPool* pool, queue* mq);
+int     transAsyncSendWithIdx(SAsyncPool* pool, queue* mq, int32_t* pIdx);
+int     transAsyncSendToIdx(SAsyncPool* pool, int32_t idx, queue* mq);
+/* Dispatch into a slot chosen by key instead of round-robin: everything that must reach the
+ * wire in order (all responses of one connection) has to share one FIFO. The chosen slot is
+ * reported through pIdx so callers can keep related messages (e.g. the task release that
+ * follows a response) in the same slot. */
+int     transAsyncSendByKey(SAsyncPool* pool, queue* mq, uint64_t key, int32_t* pIdx);
 bool    transAsyncPoolIsEmpty(SAsyncPool* pool);
+
+#ifdef BUILD_TEST_SEAM
+typedef enum {
+  TRANS_ASYNC_POOL_FAULT_NONE = 0,
+  TRANS_ASYNC_POOL_FAULT_ITEM_ALLOC = 1,
+  TRANS_ASYNC_POOL_FAULT_MUTEX_INIT = 2,
+  TRANS_ASYNC_POOL_FAULT_UV_ASYNC_INIT = 3,
+} ETransAsyncPoolFault;
+
+// One-shot fault injection for transAsyncPoolCreate: fail once on failSlot with failKind.
+// failSlot < 0 (or TRANS_ASYNC_POOL_FAULT_NONE) disables it.
+void transAsyncPoolSetFaultForTest(int32_t failSlot, ETransAsyncPoolFault fault);
+#endif
 
 #define TRANS_DESTROY_ASYNC_POOL_MSG(pool, msgType, freeFunc, param) \
   do {                                                               \
     for (int i = 0; i < pool->nAsync; i++) {                         \
       uv_async_t* async = &(pool->asyncs[i]);                        \
       SAsyncItem* item = async->data;                                \
+      if (item == NULL) continue;                                    \
       while (!QUEUE_IS_EMPTY(&item->qmsg)) {                         \
         tTrace("destroy msg in async pool ");                        \
         queue* h = QUEUE_HEAD(&item->qmsg);                          \
@@ -310,12 +346,29 @@ bool    transAsyncPoolIsEmpty(SAsyncPool* pool);
     }                                                                \
   } while (0)
 
+/*
+ * Validate a server handle before the caller uses it.
+ *
+ * _return1 releases the reference taken by the transAcquireExHandle() below, so it
+ * is only correct when that acquire actually succeeded. Once a ref node is marked
+ * removed (uvDestroyConn -> transRemoveExHandle) while other holders still keep its
+ * count above zero, transAcquireExHandle() returns NULL and takes no reference at
+ * all. Jumping to _return1 in that case drops a reference that was never acquired
+ * and frees the SExHandle under the feet of a legitimate holder, which is the
+ * heap-use-after-free on exh->handle reported by defect 7184497985. A failed
+ * acquire must therefore leave through _return2, which releases nothing.
+ */
 #define ASYNC_CHECK_HANDLE(idMgt, id, exh1)                                              \
   do {                                                                                   \
     if (id > 0) {                                                                        \
       SExHandle* exh2 = transAcquireExHandle(idMgt, id);                                 \
-      if (exh2 == NULL || exh1 != exh2 || (exh2 != NULL && exh2->refId != id)) {         \
-        tDebug("handle not match, exh1:%p, exh2:%p, refId:%" PRId64 "", exh1, exh2, id); \
+      if (exh2 == NULL) {                                                                \
+        tDebug("handle does not exist, exh1:%p, refId:%" PRId64 "", exh1, id);           \
+        code = TSDB_CODE_INVALID_MSG;                                                    \
+        goto _return2;                                                                   \
+      }                                                                                  \
+      if (exh1 != exh2 || exh2->refId != id) {                                           \
+        tDebug("handle does not match, exh1:%p, exh2:%p, refId:%" PRId64 "", exh1, exh2, id); \
         code = TSDB_CODE_INVALID_MSG;                                                    \
         goto _return1;                                                                   \
       }                                                                                  \
@@ -333,14 +386,20 @@ bool    transReadComplete(SConnBuffer* connBuf);
 int32_t transResetBuffer(SConnBuffer* connBuf, int8_t resetBuf);
 int32_t transConnBufferAppend(SConnBuffer* connBuf, char* buf, int32_t len);
 int32_t transDumpFromBuffer(SConnBuffer* connBuf, char** buf, int8_t resetBuf, int32_t* len);
+/* Same as above, but when deferCrc is not NULL and CRC is enabled the message is returned WITHOUT
+ * verifying its checksum and *deferCrc is set: the caller verifies it off the connection thread so
+ * that reading never stops for a checksum. */
+int32_t transDumpFromBufferEx(SConnBuffer* connBuf, char** buf, int8_t resetBuf, int32_t* len, bool* deferCrc);
 
 int32_t transSetConnOption(uv_tcp_t* stream, int keepalive);
 
 int32_t transDoCrc(char* buf, int32_t len);
+bool    transCrcDisabledByEnv(void);
 int32_t transDoCrcCheck(char* buf, int32_t len);
 #endif
 
 #ifdef TD_ASTRA_RPC
+void    transAstraReleaseTaskContext(STrans* inst, int64_t qid);
 int32_t transSendRequest(void* pInit, const SEpSet* pEpSet, STransMsg* pReq, STransCtx* pCtx);
 int32_t transSendRecv(void* pInit, const SEpSet* pEpSet, STransMsg* pReq, STransMsg* pRsp);
 int32_t transSendRecvWithTimeout(void* pInit, SEpSet* pEpSet, STransMsg* pReq, STransMsg* pRsp, int8_t* epUpdated,
@@ -361,6 +420,19 @@ int32_t transGetRefCount(void* handle);
 
 int32_t transReleaseCliHandle(void* handle, int32_t status);
 int32_t transReleaseSrvHandle(void* handle, int32_t status);
+
+/**
+ * Synchronously close the underlying physical connection referenced by the RPC handle info.
+ *
+ * The connection is marked broken so that no further message can be queued on it, the real
+ * socket is closed in the transport loop thread and (when called from another thread) this
+ * function waits until the connection has been destroyed. This guarantees that a client
+ * waiting for a response either receives it or observes a broken link.
+ *
+ * @param handle SRpcHandleInfo* of the connection.
+ * @return 0 on success, otherwise an error code.
+ */
+int32_t transCloseConnSync(void* handle);
 
 int32_t transSendRequest2(void* pInit, const SEpSet* pEpSet, STransMsg* pReq, STransCtx* pCtx);
 int32_t transSendRecv2(void* pInit, const SEpSet* pEpSet, STransMsg* pReq, STransMsg* pRsp);
@@ -404,6 +476,19 @@ int32_t transGetRefCount(void* handle);
 
 int32_t transReleaseCliHandle(void* handle, int32_t status);
 int32_t transReleaseSrvHandle(void* handle, int32_t status);
+
+/**
+ * Synchronously close the underlying physical connection referenced by the RPC handle info.
+ *
+ * The connection is marked broken so that no further message can be queued on it, the real
+ * socket is closed in the transport loop thread and (when called from another thread) this
+ * function waits until the connection has been destroyed. This guarantees that a client
+ * waiting for a response either receives it or observes a broken link.
+ *
+ * @param handle SRpcHandleInfo* of the connection.
+ * @return 0 on success, otherwise an error code.
+ */
+int32_t transCloseConnSync(void* handle);
 
 int32_t transReloadTlsConfig(void* handle, int8_t type);
 
@@ -546,8 +631,18 @@ void    transCleanup();
 void    transPrintEpSet(SEpSet* pEpSet);
 
 void    transFreeMsg(void* msg);
+/* Release a message head returned by transDumpFromBuffer[Ex]; the receive fast path may hand over
+ * the connection read buffer, so pool-owned blocks must return to the pool instead of libc. */
+void    transFreeMsgHead(void* pHead);
 int32_t transCompressMsg(char* msg, int32_t len);
+/* `len` must be the exact length of one framed packet, including the head; the
+ * header's declared msgLen has to match it (TD-SEC-2026-045). Uncompressed
+ * input is returned as is and stays owned by the caller; a compressed input is
+ * freed on success and *msg is replaced by the decompressed packet. */
 int32_t transDecompressMsg(char** msg, int32_t* len);
+/* Same length contract as transDecompressMsg, but the frame must be compressed
+ * (uncompressed input is rejected) and the caller keeps ownership of `msg`;
+ * the decompressed packet is returned through `out`. */
 int32_t transDecompressMsgExt(char const* msg, int32_t len, char** out, int32_t* outLen);
 
 int32_t transOpenRefMgt(int size, void (*func)(void*));
@@ -556,6 +651,8 @@ int64_t transAddExHandle(int32_t refMgt, void* p);
 void    transRemoveExHandle(int32_t refMgt, int64_t refId);
 void*   transAcquireExHandle(int32_t refMgt, int64_t refId);
 void    transReleaseExHandle(int32_t refMgt, int64_t refId);
+// Diagnostic hook: records client ref-set operations for a qid rid (TD_DIAG_QID_STATE=1).
+void    transDiagRefEvent(int32_t refMgt, int64_t refId, int32_t op);
 void    transDestroyExHandle(void* handle);
 
 int32_t transGetRefMgt();
@@ -589,8 +686,13 @@ bool transUtilCheckDualIp(SIpRange* range, SIpRange* ip);
   do {                                                                                   \
     if (id > 0) {                                                                        \
       SExHandle* exh2 = transAcquireExHandle(idMgt, id);                                 \
-      if (exh2 == NULL || exh1 != exh2 || (exh2 != NULL && exh2->refId != id)) {         \
-        tDebug("handle not match, exh1:%p, exh2:%p, refId:%" PRId64 "", exh1, exh2, id); \
+      if (exh2 == NULL) {                                                                \
+        tDebug("handle does not exist, exh1:%p, refId:%" PRId64 "", exh1, id);           \
+        code = TSDB_CODE_INVALID_MSG;                                                    \
+        goto _return2;                                                                   \
+      }                                                                                  \
+      if (exh1 != exh2 || exh2->refId != id) {                                           \
+        tDebug("handle does not match, exh1:%p, exh2:%p, refId:%" PRId64 "", exh1, exh2, id); \
         code = TSDB_CODE_INVALID_MSG;                                                    \
         goto _return1;                                                                   \
       }                                                                                  \
@@ -609,8 +711,8 @@ int32_t transSendResp(const SRpcMsg* pMsg);
 enum { REQ_STATUS_INIT = 0, REQ_STATUS_PROCESSING };
 
 #if defined(WINDOWS) || defined(DARWIN)
-#define BUFFER_LIMIT       1
-#define STATE_BUFFER_LIMIT 1
+#define BUFFER_LIMIT       16
+#define STATE_BUFFER_LIMIT 16
 #else
 #define BUFFER_LIMIT       4
 #define STATE_BUFFER_LIMIT 8

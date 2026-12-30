@@ -1,6 +1,8 @@
 /*
  * Copyright (c) 2019 TAOS Data, Inc. <jhtao@taosdata.com>
  *
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
  * This program is free software: you can use, redistribute, and/or modify
  * it under the terms of the GNU Affero General Public License, version 3
  * or later ("AGPL"), as published by the Free Software Foundation.
@@ -52,7 +54,10 @@ extern "C" {
         *((int32_t *)(LINO)) = __LINE__;            \
       }                                             \
       if (pObj) sdbRelease(pSdb, (pObj));           \
-      if (pObj) sdbCancelFetch(pSdb, (pObj));       \
+      if (pShow->pIter) {                           \
+        sdbCancelFetch(pSdb, pShow->pIter);         \
+        pShow->pIter = NULL;                        \
+      }                                             \
       goto LABEL;                                   \
     }                                               \
   } while (0)
@@ -104,6 +109,7 @@ int32_t mndInitShow(SMnode *pMnode);
 void    mndCleanupShow(SMnode *pMnode);
 void    mndAddShowRetrieveHandle(SMnode *pMnode, EShowType showType, ShowRetrieveFp fp);
 void    mndAddShowFreeIterHandle(SMnode *pMnode, EShowType msgType, ShowFreeIterFp fp);
+bool    mndShowColRequested(const SShowObj *pShow, int32_t colIdx);
 
 #ifdef __cplusplus
 }

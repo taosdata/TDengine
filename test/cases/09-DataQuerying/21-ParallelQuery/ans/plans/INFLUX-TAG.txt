@@ -1,0 +1,226 @@
+===== INFLUX-TAG-AGG_external =====
+-- SQL: SELECT /*+ PARA_CONTROL(true, 8, tag, range, false, none, concurrent, false, "aggregate(all, 8, tag, range)") */ COUNT(*), SUM(usage) FROM pq_influx_tag_src.pq_influx_tag.cpu WHERE time >= 1735689600000000000 AND time < 1735704000000000000
+-- EXPLAIN VERBOSE TRUE
+-> Aggregate (functions=2 width=16 input_order=unknown)
+      Output: columns=2 width=16 blocking=1
+      Merge ResBlocks: True
+      Parallel: maxExecutors=8 inputMethod=hash outputMode=none outputDim=none
+   -> Data Exchange 1:1 (width=16)
+         Output: columns=2 width=16
+      -> Aggregate (functions=2 width=16 input_order=unknown)
+            Output: columns=2 width=16 blocking=1
+            Merge ResBlocks: False
+            Parallel: maxExecutors=8 inputMethod=range outputMode=keep_input outputDim=tag
+         -> Federated Scan on pq_influx_tag_src.cpu (influxdb) (width=16)
+               Output: columns=2 width=16
+               Source: 127.0.0.1:18086 user=u
+               Remote SQL: SELECT "time", "usage" FROM "cpu"
+               Filter: conditions=((`cpu`.`time` >= 1735689600000000000) AND (`cpu`.`time` < 1735704000000000000))
+-- EXPLAIN ANALYZE VERBOSE TRUE
+-> Aggregate (cost=<C> rows=1 functions=2 width=16 input_order=unknown)
+      Output: columns=2 width=16 blocking=1
+      Merge ResBlocks: True
+      Exec cost: compute=<T> create=<T> start=<T> times=2 input_wait=<T> output_wait=<T> input_rows=8  output_rows=1
+      Parallel: maxExecutors=8 executors=1.0(1) inputDim=exchange inputMethod=hash outputMode=none outputDim=none
+   -> Data Exchange 1:1 (cost=<C> rows=8 width=16)
+         Output: columns=2 width=16
+         Network: mode=concurrent fetch_times=1 fetch_rows=1 fetch_cost=<C>
+         Exec cost: compute=<T> create=<T> start=<T> times=9 input_wait=<T> output_wait=<T> input_rows=0  output_rows=8
+      -> Aggregate (cost=<C> rows=1 functions=2 width=16 input_order=unknown)
+            Output: columns=2 width=16 blocking=1
+            Merge ResBlocks: False
+            Exec cost: compute=<T> create=<T> start=<T> times=2.0(2) input_wait=<T> output_wait=<T> input_rows=33.0(33)  output_rows=8.0(8)
+            Parallel: maxExecutors=8 executors=8.0(8) inputDim=group inputMethod=range outputMode=keep_input outputDim=tag
+         -> Federated Scan on pq_influx_tag_src.cpu (influxdb) (cost=<C> rows=1 width=16)
+               Output: columns=2 width=16
+               Source: 127.0.0.1:18086 user=u
+               Remote SQL: SELECT "time", "usage" FROM "cpu" WHERE "host" IN (<SHARD_VALUES>)
+               Remote rows=1, blocks=1, elapsed=<T>ms
+               Filter: conditions=((`cpu`.`time` >= 1735689600000000000) AND (`cpu`.`time` < 1735704000000000000)) efficiency=100.0%
+               Exec cost: compute=<T> create=<T> start=<T> times=4.6(5) input_wait=<T> output_wait=<T> input_rows=0.0(0)  output_rows=33.0(33)
+         Block Handoff: handoff=copy:0
+Planning Time: <T> ms
+Execution Time: <T> ms
+
+===== INFLUX-TAG-GRP_external =====
+-- SQL: SELECT /*+ PARA_CONTROL(true, 8, tag, range, false, none, concurrent, false, "aggregate(all, 8, tag, range)") */ host, COUNT(*), SUM(usage) FROM pq_influx_tag_src.pq_influx_tag.cpu WHERE time >= 1735689600000000000 AND time < 1735704000000000000 GROUP BY host
+-- EXPLAIN VERBOSE TRUE
+-> GroupAggregate (functions=2 width=65535 groups=1 input_order=unknown)
+      Output: columns=3 width=65535 blocking=1
+      Merge ResBlocks: True
+      Parallel: maxExecutors=8 inputMethod=hash outputMode=hash_group outputDim=none
+   -> Data Exchange 1:8 (width=65535)
+         Output: columns=3 width=65535
+         Data Shards: mode=hash_group producerTasks=1 outputShards=8 routing=groupId % 8
+      -> GroupAggregate (functions=2 width=65535 groups=1 input_order=unknown)
+            Output: columns=3 width=65535 blocking=1
+            Merge ResBlocks: False
+            Parallel: maxExecutors=8 inputMethod=range outputMode=hash_group outputDim=column
+         -> Federated Scan on pq_influx_tag_src.cpu (influxdb) (width=65535)
+               Output: columns=3 width=65535
+               Source: 127.0.0.1:18086 user=u
+               Remote SQL: SELECT "time", "host", "usage" FROM "cpu"
+               Filter: conditions=((`cpu`.`time` >= 1735689600000000000) AND (`cpu`.`time` < 1735704000000000000))
+-- EXPLAIN ANALYZE VERBOSE TRUE
+-> GroupAggregate (cost=<C> rows=9 functions=2 width=65535 groups=1 input_order=unknown)
+      Output: columns=3 width=65535 blocking=1
+      Merge ResBlocks: True
+      Exec cost: compute=<T> create=<T> start=<T> times=1.1(2) input_wait=<T> output_wait=<T> input_rows=9.0(9)  output_rows=9.0(9)
+      Parallel: maxExecutors=8 executors=8.0(8) inputDim=exchange inputMethod=hash outputMode=hash_group outputDim=none
+   -> Data Exchange 1:8 (cost=<C> rows=9 width=65535)
+         Output: columns=3 width=65535
+         Data Shards: mode=hash_group producerTasks=1 outputShards=8 routing=groupId % 8
+         Network: mode=concurrent fetch_times=1 fetch_rows=9 fetch_cost=<C>
+         Exec cost: compute=<T> create=<T> start=<T> times=9 input_wait=<T> output_wait=<T> input_rows=0  output_rows=9
+      -> GroupAggregate (cost=<C> rows=1 functions=2 width=65535 groups=1 input_order=unknown)
+            Output: columns=3 width=65535 blocking=1
+            Merge ResBlocks: False
+            Exec cost: compute=<T> create=<T> start=<T> times=2.0(2) input_wait=<T> output_wait=<T> input_rows=33.0(33)  output_rows=9.0(9)
+            Parallel: maxExecutors=8 executors=8.0(8) inputDim=group inputMethod=range outputMode=hash_group outputDim=column
+         -> Federated Scan on pq_influx_tag_src.cpu (influxdb) (cost=<C> rows=4 width=65535)
+               Output: columns=3 width=65535
+               Source: 127.0.0.1:18086 user=u
+               Remote SQL: SELECT "time", "host", "usage" FROM "cpu" WHERE "host" IN (<SHARD_VALUES>)
+               Remote rows=4, blocks=4, elapsed=<T>ms
+               Filter: conditions=((`cpu`.`time` >= 1735689600000000000) AND (`cpu`.`time` < 1735704000000000000)) efficiency=100.0%
+               Exec cost: compute=<T> create=<T> start=<T> times=4.6(5) input_wait=<T> output_wait=<T> input_rows=0.0(0)  output_rows=33.0(33)
+         Block Handoff: handoff=copy:0
+Planning Time: <T> ms
+Execution Time: <T> ms
+
+===== INFLUX-TAG-SCAN_external =====
+-- SQL: SELECT /*+ PARA_CONTROL(true, 8, tag, range, false, none, concurrent, false, "scan(all, 8, tag, range)") */ time, host, usage FROM pq_influx_tag_src.pq_influx_tag.cpu WHERE time >= 1735689600000000000 AND time < 1735704000000000000
+-- EXPLAIN VERBOSE TRUE
+-> Projection (columns=3 width=65535 input_order=unknown)
+      Output: columns=3 width=65535
+      Output: Ignore Group Id: true
+      Merge ResBlocks: True
+      Parallel: maxExecutors=8 inputMethod=range outputMode=none outputDim=tag
+   -> Federated Scan on pq_influx_tag_src.cpu (influxdb) (width=65535)
+         Output: columns=3 width=65535
+         Source: 127.0.0.1:18086 user=u
+         Remote SQL: SELECT "time", "host", "usage" FROM "cpu"
+         Filter: conditions=((`cpu`.`time` >= 1735689600000000000) AND (`cpu`.`time` < 1735704000000000000))
+-- EXPLAIN ANALYZE VERBOSE TRUE
+-> Projection (cost=<C> rows=4 columns=3 width=65535 input_order=unknown)
+      Output: columns=3 width=65535
+      Output: Ignore Group Id: true
+      Merge ResBlocks: True
+      Exec cost: compute=<T> create=<T> start=<T> times=2.0(2) input_wait=<T> output_wait=<T> input_rows=33.0(33)  output_rows=33.0(33)
+      Parallel: maxExecutors=8 executors=8.0(8) inputDim=group inputMethod=range outputMode=none outputDim=tag
+   -> Federated Scan on pq_influx_tag_src.cpu (influxdb) (cost=<C> rows=4 width=65535)
+         Output: columns=3 width=65535
+         Source: 127.0.0.1:18086 user=u
+         Remote SQL: SELECT "time", "host", "usage" FROM "cpu" WHERE "host" IN (<SHARD_VALUES>)
+         Remote rows=4, blocks=4, elapsed=<T>ms
+         Filter: conditions=((`cpu`.`time` >= 1735689600000000000) AND (`cpu`.`time` < 1735704000000000000)) efficiency=100.0%
+         Exec cost: compute=<T> create=<T> start=<T> times=4.6(5) input_wait=<T> output_wait=<T> input_rows=0.0(0)  output_rows=33.0(33)
+Planning Time: <T> ms
+Execution Time: <T> ms
+
+===== INFLUX-TAG-HASH_external =====
+-- SQL: SELECT /*+ PARA_CONTROL(true, 8, tag, hash, false, none, concurrent, false, "aggregate(all, 8, tag, hash)") */ COUNT(*), SUM(usage) FROM pq_influx_tag_src.pq_influx_tag.cpu WHERE time >= 1735689600000000000 AND time < 1735704000000000000
+-- EXPLAIN VERBOSE TRUE
+-> Aggregate (functions=2 width=16 input_order=unknown)
+      Output: columns=2 width=16 blocking=1
+      Merge ResBlocks: True
+      Parallel: maxExecutors=8 inputMethod=hash outputMode=none outputDim=none
+   -> Data Exchange 1:1 (width=16)
+         Output: columns=2 width=16
+      -> Aggregate (functions=2 width=16 input_order=unknown)
+            Output: columns=2 width=16 blocking=1
+            Merge ResBlocks: False
+            Parallel: maxExecutors=8 inputMethod=hash outputMode=keep_input outputDim=tag
+         -> Federated Scan on pq_influx_tag_src.cpu (influxdb) (width=16)
+               Output: columns=2 width=16
+               Source: 127.0.0.1:18086 user=u
+               Remote SQL: SELECT "time", "usage" FROM "cpu"
+               Filter: conditions=((`cpu`.`time` >= 1735689600000000000) AND (`cpu`.`time` < 1735704000000000000))
+-- EXPLAIN ANALYZE VERBOSE TRUE
+-> Aggregate (cost=<C> rows=1 functions=2 width=16 input_order=unknown)
+      Output: columns=2 width=16 blocking=1
+      Merge ResBlocks: True
+      Exec cost: compute=<T> create=<T> start=<T> times=2 input_wait=<T> output_wait=<T> input_rows=8  output_rows=1
+      Parallel: maxExecutors=8 executors=1.0(1) inputDim=exchange inputMethod=hash outputMode=none outputDim=none
+   -> Data Exchange 1:1 (cost=<C> rows=8 width=16)
+         Output: columns=2 width=16
+         Network: mode=concurrent fetch_times=1 fetch_rows=1 fetch_cost=<C>
+         Exec cost: compute=<T> create=<T> start=<T> times=9 input_wait=<T> output_wait=<T> input_rows=0  output_rows=8
+      -> Aggregate (cost=<C> rows=1 functions=2 width=16 input_order=unknown)
+            Output: columns=2 width=16 blocking=1
+            Merge ResBlocks: False
+            Exec cost: compute=<T> create=<T> start=<T> times=2.0(2) input_wait=<T> output_wait=<T> input_rows=33.0(33)  output_rows=8.0(8)
+            Parallel: maxExecutors=8 executors=8.0(8) inputDim=group inputMethod=hash outputMode=keep_input outputDim=tag
+         -> Federated Scan on pq_influx_tag_src.cpu (influxdb) (cost=<C> rows=0 width=16)
+               Output: columns=2 width=16
+               Source: 127.0.0.1:18086 user=u
+               Remote SQL: SELECT "time", "usage" FROM "cpu" WHERE <TAG_HASH_SHARD>
+               Remote rows=0, blocks=0, elapsed=<T>ms
+               Filter: conditions=((`cpu`.`time` >= 1735689600000000000) AND (`cpu`.`time` < 1735704000000000000)) efficiency=100.0%
+               Exec cost: compute=<T> create=<T> start=<T> times=3.9(5) input_wait=<T> output_wait=<T> input_rows=0.0(0)  output_rows=33.0(33)
+         Block Handoff: handoff=copy:0
+Planning Time: <T> ms
+Execution Time: <T> ms
+
+===== INFLUX-TAG-OVERFLOW_external =====
+-- SQL: SELECT /*+ PARA_CONTROL(true, 8, tag, range, false, none, concurrent, false, "aggregate(all, 8, tag, range)") */ COUNT(*), SUM(usage) FROM pq_influx_tag_src.pq_influx_tag.cpu_big WHERE time >= 1735689600000000000 AND time < 1735704000000000000
+-- EXPLAIN VERBOSE TRUE
+-> Aggregate (functions=2 width=16 input_order=unknown)
+      Output: columns=2 width=16 blocking=1
+      Merge ResBlocks: True
+      Parallel: maxExecutors=8 inputMethod=hash outputMode=none outputDim=none
+   -> Data Exchange 1:1 (width=16)
+         Output: columns=2 width=16
+      -> Aggregate (functions=2 width=16 input_order=unknown)
+            Output: columns=2 width=16 blocking=1
+            Merge ResBlocks: False
+            Parallel: maxExecutors=8 inputMethod=range outputMode=keep_input outputDim=tag
+         -> Federated Scan on pq_influx_tag_src.cpu_big (influxdb) (width=16)
+               Output: columns=2 width=16
+               Source: 127.0.0.1:18086 user=u
+               Remote SQL: SELECT "time", "usage" FROM "cpu_big"
+               Filter: conditions=((`cpu_big`.`time` >= 1735689600000000000) AND (`cpu_big`.`time` < 1735704000000000000))
+-- EXPLAIN ANALYZE VERBOSE TRUE
+-> Aggregate (cost=<C> rows=1 functions=2 width=16 input_order=unknown)
+      Output: columns=2 width=16 blocking=1
+      Merge ResBlocks: True
+      Exec cost: compute=<T> create=<T> start=<T> times=2 input_wait=<T> output_wait=<T> input_rows=8  output_rows=1
+      Parallel: maxExecutors=8 executors=1.0(1) inputDim=exchange inputMethod=hash outputMode=none outputDim=none
+   -> Data Exchange 1:1 (cost=<C> rows=8 width=16)
+         Output: columns=2 width=16
+         Network: mode=concurrent fetch_times=1 fetch_rows=1 fetch_cost=<C>
+         Exec cost: compute=<T> create=<T> start=<T> times=9 input_wait=<T> output_wait=<T> input_rows=0  output_rows=8
+      -> Aggregate (cost=<C> rows=1 functions=2 width=16 input_order=unknown)
+            Output: columns=2 width=16 blocking=1
+            Merge ResBlocks: False
+            Exec cost: compute=<T> create=<T> start=<T> times=2.0(2) input_wait=<T> output_wait=<T> input_rows=4200.0(4200)  output_rows=8.0(8)
+            Parallel: maxExecutors=8 executors=8.0(8) inputDim=group inputMethod=range outputMode=keep_input outputDim=tag
+         -> Federated Scan on pq_influx_tag_src.cpu_big (influxdb) (cost=<C> rows=497 width=16)
+               Output: columns=2 width=16
+               Source: 127.0.0.1:18086 user=u
+               Remote SQL: SELECT "time", "usage" FROM "cpu_big" WHERE <TAG_HASH_SHARD>
+               Remote rows=497, blocks=1, elapsed=<T>ms
+               Filter: conditions=((`cpu_big`.`time` >= 1735689600000000000) AND (`cpu_big`.`time` < 1735704000000000000)) efficiency=100.0%
+               Exec cost: compute=<T> create=<T> start=<T> times=2.0(2) input_wait=<T> output_wait=<T> input_rows=0.0(0)  output_rows=4200.0(4200)
+         Block Handoff: handoff=copy:0
+Planning Time: <T> ms
+Execution Time: <T> ms
+
+===== INFLUX-TAG-SORT-SERIAL_external =====
+-- SQL: SELECT /*+ PARA_CONTROL(true, 8, tag, range, false, none, concurrent, false, "sort(all, 8, tag, range)") */ host, usage FROM pq_influx_tag_src.pq_influx_tag.cpu WHERE time >= 1735689600000000000 AND time < 1735704000000000000 ORDER BY time
+-- EXPLAIN VERBOSE TRUE
+-> Federated Scan on pq_influx_tag_src.cpu (influxdb) (width=65527)
+      Output: columns=2 width=65527
+      Source: 127.0.0.1:18086 user=u
+      Remote SQL: SELECT "host", "usage" FROM "cpu" WHERE (("time" >= CAST('2025-01-01 00:00:00.000000000' AS TIMESTAMP)) AND ("time" < CAST('2025-01-01 04:00:00.000000000' AS TIMESTAMP))) ORDER BY "time" ASC NULLS FIRST
+-- EXPLAIN ANALYZE VERBOSE TRUE
+-> Federated Scan on pq_influx_tag_src.cpu (influxdb) (cost=<C> rows=33 width=65527)
+      Output: columns=2 width=65527
+      Source: 127.0.0.1:18086 user=u
+      Remote SQL: SELECT "host", "usage" FROM "cpu" WHERE (("time" >= CAST('2025-01-01 00:00:00.000000000' AS TIMESTAMP)) AND ("time" < CAST('2025-01-01 04:00:00.000000000' AS TIMESTAMP))) ORDER BY "time" ASC NULLS FIRST
+      Remote rows=33, blocks=1, elapsed=<T>ms
+      Exec cost: compute=<T> create=<T> start=<T> times=2 input_wait=<T> output_wait=<T> input_rows=0  output_rows=33
+      Block Handoff: handoff=copy:0
+Planning Time: <T> ms
+Execution Time: <T> ms
+

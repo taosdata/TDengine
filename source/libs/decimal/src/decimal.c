@@ -1,6 +1,7 @@
 /*
- *
  * Copyright (c) 2019 TAOS Data, Inc. <jhtao@taosdata.com>
+ *
+ * SPDX-License-Identifier: AGPL-3.0-or-later
  *
  * This program is free software: you can use, redistribute, and/or modify
  * it under the terms of the GNU Affero General Public License, version 3
@@ -78,6 +79,26 @@ static uint8_t maxPrecision(DecimalInternalType type) {
   }
 }
 
+// precision/scale come from SQL text or a query plan. Table lookups below
+// (SCALE_MULTIPLIER_*, bitsForNumDigits) are sized to the type maximum.
+static int32_t decimalCheckPrecScale(uint8_t prec, uint8_t scale, uint8_t maxPrec) {
+  if (prec < TSDB_DECIMAL_MIN_PRECISION || prec > maxPrec || scale > prec) {
+    return TSDB_CODE_DECIMAL_OVERFLOW;
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t decimalCheckDataType(const SDataType* pType) {
+  if (pType == NULL) return TSDB_CODE_SUCCESS;
+  if (IS_DECIMAL_TYPE(pType->type)) {
+    uint8_t maxPrec = (pType->type == TSDB_DATA_TYPE_DECIMAL64) ? TSDB_DECIMAL64_MAX_PRECISION
+                                                                : TSDB_DECIMAL128_MAX_PRECISION;
+    return decimalCheckPrecScale(pType->precision, pType->scale, maxPrec);
+  }
+  if (pType->scale > TSDB_DECIMAL_MAX_SCALE) return TSDB_CODE_DECIMAL_OVERFLOW;
+  return TSDB_CODE_SUCCESS;
+}
+
 static const uint8_t typeConvertDecimalPrec[] = {
     0, 1, 3, 5, 10, 19, TSDB_DECIMAL128_MAX_PRECISION, TSDB_DECIMAL_MAX_PRECISION, 0, 19, 10, 3, 5, 10, 20, 0,
     0, 0, 0, 0, 0,  0};
@@ -146,23 +167,27 @@ int32_t decimalGetRetType(const SDataType* pLeftT, const SDataType* pRightT, EOp
   return 0;
 }
 
+// exp may be saturated to +/-INT32_MAX, so these sums are done in int64.
+static int32_t decimalClampInt32(int64_t v) { return (int32_t)TMIN(TMAX(v, (int64_t)INT32_MIN), (int64_t)INT32_MAX); }
+
 int32_t calcCurPrec(int32_t prec, int32_t places, int32_t exp, int32_t weight, int32_t firstValidScale) {
-  if (exp == 0) return prec + places;
+  int64_t base = (int64_t)prec + places;
+  if (exp == 0) return decimalClampInt32(base);
   if (exp < 0) {
-    if (weight + exp >= 0) return prec + places;
-    return prec + places - exp - weight;
+    if ((int64_t)weight + exp >= 0) return decimalClampInt32(base);
+    return decimalClampInt32(base - exp - weight);
   }
-  if (weight > 0) return prec + places;
-  return prec + places - TMIN(firstValidScale - 1, exp);
+  if (weight > 0) return decimalClampInt32(base);
+  return decimalClampInt32(base - TMIN(firstValidScale - 1, exp));
 }
 
 int32_t calcActualWeight(int32_t prec, int32_t scale, int32_t exp, int32_t weight, int32_t firstValidScale) {
   if (exp == 0) return prec - scale;
   if (exp < 0) {
-    if (weight + exp >= 0) return weight + exp;
+    if ((int64_t)weight + exp >= 0) return weight + exp;
     return 0;
   }
-  if (weight > 0) return weight + exp;
+  if (weight > 0) return decimalClampInt32((int64_t)weight + exp);
   if (firstValidScale == 0) return 0;
   return TMAX(0, exp - firstValidScale);
 }
@@ -248,7 +273,7 @@ static int32_t decimalVarFromStr(const char* str, int32_t len, DecimalVar* resul
         Decimal64 delta = {0};
         if (curPrec > maxPrecision(result->type)) {
           if (!afterPoint) return TSDB_CODE_DECIMAL_OVERFLOW;
-          int32_t curScale = result->scale - result->exponent + places;
+          int64_t curScale = (int64_t)result->scale - result->exponent + places;
           if (rounded || curScale > expectScale + 1 /*scale already overflowed, no need do rounding*/ ||
               curPrec - 1 != maxPrecision(result->type) /* not the maxPrecision + 1 digit, no need do rounding*/ ||
               str[pos] < '5')
@@ -284,7 +309,18 @@ static int32_t decimalVarFromStr(const char* str, int32_t len, DecimalVar* resul
     }
   }
   result->weight = calcActualWeight(result->precision, result->scale, result->exponent, weight, firstValidScale);
-  if (result->precision + result->scale > 0) result->scale -= result->exponent;
+  // Fold the exponent outside int8_t scale: "1e200" would wrap and later index
+  // SCALE_MULTIPLIER_* out of range. A negative scale is valid ("1e2" -> -2), but
+  // a non-zero mantissa times 10^-newScale needs more than -newScale integer
+  // digits, so newScale below -(precision - scale) always overflows.
+  {
+    int64_t newScale = result->scale;
+    if (result->precision + result->scale > 0) newScale = (int64_t)result->scale - result->exponent;
+    if (newScale > maxPrecision(result->type) || newScale < -(int64_t)(expectPrecision - expectScale)) {
+      return TSDB_CODE_DECIMAL_OVERFLOW;
+    }
+    result->scale = (int8_t)newScale;
+  }
   if (result->sign < 0) {
     pOps->negate(result->pDec);
   }
@@ -463,7 +499,7 @@ bool decimal64Eq(const DecimalType* pLeft, const DecimalType* pRight, uint8_t ri
   return DECIMAL64_GET_VALUE((Decimal64*)pLeft) == DECIMAL64_GET_VALUE(((Decimal64*)pRight));
 }
 int32_t decimal64ToStr(const DecimalType* pInt, uint8_t scale, char* pBuf, int32_t bufLen) {
-  if (!pBuf) return TSDB_CODE_INVALID_PARA;
+  if (!pBuf || scale > TSDB_DECIMAL64_MAX_PRECISION) return TSDB_CODE_INVALID_PARA;
   Decimal whole = {0}, frac = {0};
   int32_t pos = 0;
   char    buf[64] = {0};
@@ -472,16 +508,15 @@ int32_t decimal64ToStr(const DecimalType* pInt, uint8_t scale, char* pBuf, int32
     pos = snprintf(buf, sizeof(buf), "-");
   }
   decimal64GetWhole(pInt, scale, &whole);
-  pos += snprintf(buf + pos, bufLen - pos, "%" PRId64, DECIMAL64_GET_VALUE(&whole));
+  // bufLen describes pBuf, not this fixed-size formatting buffer.
+  pos += snprintf(buf + pos, sizeof(buf) - pos, "%" PRId64, DECIMAL64_GET_VALUE(&whole));
   if (scale > 0) {
     decimal64GetFrac(pInt, scale, &frac);
-    if (DECIMAL64_GET_VALUE(&frac) != 0 || DECIMAL64_GET_VALUE(&whole) != 0) {
-      TAOS_STRCAT(buf + pos, ".");
-      pos += 1;
-      // NOTE: never generate format string dynamically
-      //       decimalTest has been passed.
-      snprintf(buf + pos, bufLen - pos, "%0*" PRIu64, scale, DECIMAL64_GET_VALUE(&frac));
-    }
+    TAOS_STRCAT(buf + pos, ".");
+    pos += 1;
+    // NOTE: never generate format string dynamically
+    //       decimalTest has been passed.
+    snprintf(buf + pos, sizeof(buf) - pos, "%0*" PRIu64, scale, DECIMAL64_GET_VALUE(&frac));
   }
   TAOS_STRNCPY(pBuf, buf, bufLen);
   return 0;
@@ -533,6 +568,7 @@ static const Decimal128 SCALE_MULTIPLIER_128[TSDB_DECIMAL128_MAX_PRECISION + 1] 
 };
 
 static double getDoubleScaleMultiplier(uint8_t scale) {
+  if (scale > TSDB_DECIMAL_MAX_PRECISION) return 0;
   static double SCALE_MULTIPLIER_DOUBLE[TSDB_DECIMAL_MAX_PRECISION + 1] = {0};
   static bool   initialized = false;
   if (!initialized) {
@@ -718,7 +754,8 @@ static void extractDecimal128Digits(const Decimal128* pDec, uint64_t* digits, in
 }
 
 int32_t decimal128ToStr(const DecimalType* pInt, uint8_t scale, char* pBuf, int32_t bufLen) {
-  if (!pBuf) return TSDB_CODE_INVALID_PARA;
+  // buf2 holds sign, "0.", up to 40 padding zeros and 39 digits only when scale <= 38.
+  if (!pBuf || scale > TSDB_DECIMAL128_MAX_PRECISION) return TSDB_CODE_INVALID_PARA;
   const Decimal128* pDec = (const Decimal128*)pInt;
   bool              negative = DECIMAL128_SIGN(pDec) == -1;
   uint64_t          segments[3] = {0};
@@ -735,8 +772,7 @@ int32_t decimal128ToStr(const DecimalType* pInt, uint8_t scale, char* pBuf, int3
     extractDecimal128Digits(pDec, segments, &digitNum);
   }
   if (digitNum == 0) {
-    TAOS_STRNCPY(pBuf, "0", bufLen);
-    return 0;
+    digitNum = 1;
   }
   for (int32_t i = digitNum - 1; i >= 0; --i) {
     len += snprintf(buf + len, 64 - len, i == digitNum - 1 ? "%" PRIu64 : "%018" PRIu64, segments[i]);
@@ -872,6 +908,16 @@ static void makeInt256FromDecimal128(Int256* pTarget, const Decimal128* pDec) {
 
 static Int256 int256ScaleBy(const Int256* pX, int32_t scale) {
   Int256 result = *pX;
+  // SCALE_MULTIPLIER_128 has TSDB_DECIMAL_MAX_PRECISION + 1 entries. A scale
+  // delta can be larger than that (e.g. 38+38) or attacker-controlled.
+  if (scale > TSDB_DECIMAL_MAX_PRECISION) {
+    result = int256ScaleBy(&result, TSDB_DECIMAL_MAX_PRECISION);
+    return int256ScaleBy(&result, scale - TSDB_DECIMAL_MAX_PRECISION);
+  }
+  if (scale < -TSDB_DECIMAL_MAX_PRECISION) {
+    result = int256ScaleBy(&result, -TSDB_DECIMAL_MAX_PRECISION);
+    return int256ScaleBy(&result, scale + TSDB_DECIMAL_MAX_PRECISION);
+  }
   if (scale > 0) {
     Int256 multiplier = {0};
     makeInt256FromDecimal128(&multiplier, &SCALE_MULTIPLIER_128[scale]);
@@ -974,12 +1020,13 @@ static int32_t decimalDivide(Decimal* pX, const SDataType* pXT, const Decimal* p
     return TSDB_CODE_DIVISION_BY_ZERO;
   }
 
-  int8_t deltaScale = pOT->scale + pYT->scale - pXT->scale;
+  int32_t deltaScale = (int32_t)pOT->scale + (int32_t)pYT->scale - (int32_t)pXT->scale;
 
   Decimal xTmp = *pX;
   decimal128Abs(&xTmp);
   int32_t bitsOccupied = 128 - decimal128CountLeadingBinaryZeros(&xTmp);
-  if (bitsOccupied + bitsForNumDigits[deltaScale] <= 127) {
+  if (deltaScale >= 0 && deltaScale <= TSDB_DECIMAL_MAX_PRECISION &&
+      bitsOccupied + bitsForNumDigits[deltaScale] <= 127) {
     xTmp = *pX;
     decimal128ScaleUp(&xTmp, deltaScale);
     Decimal remainder = {0};
@@ -1062,6 +1109,13 @@ int32_t decimalOp(EOperatorType op, const SDataType* pLeftT, const SDataType* pR
                   const void* pLeftData, const void* pRightData, void* pOutputData) {
   int32_t code = 0;
 
+  code = decimalCheckDataType(pLeftT);
+  if (code != TSDB_CODE_SUCCESS) return code;
+  code = decimalCheckDataType(pRightT);
+  if (code != TSDB_CODE_SUCCESS) return code;
+  code = decimalCheckDataType(pOutT);
+  if (code != TSDB_CODE_SUCCESS) return code;
+
   Decimal   left = {0}, right = {0};
   SDataType lt = {.type = TSDB_DATA_TYPE_DECIMAL,
                   .precision = TSDB_DECIMAL_MAX_PRECISION,
@@ -1072,6 +1126,38 @@ int32_t decimalOp(EOperatorType op, const SDataType* pLeftT, const SDataType* pR
                   .bytes = tDataTypes[TSDB_DATA_TYPE_DECIMAL].bytes,
                   .scale = 0};
   if (pRightT) rt.scale = pRightT->scale;
+  if (op == OP_TYPE_INT_DIV && pRightT != NULL && pRightData != NULL &&
+      ((pRightT->type == TSDB_DATA_TYPE_DECIMAL &&
+        decimal128Eq((const Decimal*)pRightData, &DECIMAL128_ZERO, DECIMAL_WORD_NUM(Decimal))) ||
+       (pRightT->type == TSDB_DATA_TYPE_DECIMAL64 && *(const int64_t*)pRightData == 0) ||
+       (pRightT->type == TSDB_DATA_TYPE_FLOAT && *(const float*)pRightData == 0) ||
+       (pRightT->type == TSDB_DATA_TYPE_DOUBLE && *(const double*)pRightData == 0))) {
+    return TSDB_CODE_DIVISION_BY_ZERO;
+  }
+  if (op == OP_TYPE_INT_DIV && IS_FLOAT_TYPE(pLeftT->type) && IS_FLOAT_TYPE(pRightT->type)) {
+    double lhs = pLeftT->type == TSDB_DATA_TYPE_FLOAT ? *(const float*)pLeftData : *(const double*)pLeftData;
+    double rhs = pRightT->type == TSDB_DATA_TYPE_FLOAT ? *(const float*)pRightData : *(const double*)pRightData;
+    int32_t status = wideIntegerDivideFloat(lhs, rhs, (int64_t*)pOutputData);
+    return status == -2 ? TSDB_CODE_DIVISION_BY_ZERO : status == 0 ? TSDB_CODE_SUCCESS : TSDB_CODE_DECIMAL_OVERFLOW;
+  }
+  if (op == OP_TYPE_INT_DIV && (IS_FLOAT_TYPE(pLeftT->type) || IS_FLOAT_TYPE(pRightT->type))) {
+    bool leftFloat = IS_FLOAT_TYPE(pLeftT->type);
+    const SDataType* decimalType = leftFloat ? pRightT : pLeftT;
+    const SDataType* floatType = leftFloat ? pLeftT : pRightT;
+    const void* decimalData = leftFloat ? pRightData : pLeftData;
+    const void* floatData = leftFloat ? pLeftData : pRightData;
+    SDataType convertedType = leftFloat ? rt : lt;
+    Decimal converted = {0};
+    if (decimalType->type == TSDB_DATA_TYPE_DECIMAL) converted = *(const Decimal*)decimalData;
+    else {
+      code = convertToDecimal(decimalData, decimalType, &converted, &convertedType);
+      if (code != TSDB_CODE_SUCCESS) return code;
+    }
+    double value = floatType->type == TSDB_DATA_TYPE_FLOAT ? *(const float*)floatData : *(const double*)floatData;
+    int32_t status = wideIntegerDivideMixed(DECIMAL128_LOW_WORD(&converted), DECIMAL128_HIGH_WORD(&converted),
+                                            convertedType.scale, value, !leftFloat, (int64_t*)pOutputData);
+    return status == -2 ? TSDB_CODE_DIVISION_BY_ZERO : status == 0 ? TSDB_CODE_SUCCESS : TSDB_CODE_DECIMAL_OVERFLOW;
+  }
   if (TSDB_DATA_TYPE_DECIMAL != pLeftT->type) {
     code = convertToDecimal(pLeftData, pLeftT, &left, &lt);
     if (TSDB_CODE_SUCCESS != code) return code;
@@ -1090,6 +1176,32 @@ int32_t decimalOp(EOperatorType op, const SDataType* pLeftT, const SDataType* pR
   decimal128ToStr(&left, lt.scale, left_var, 64);
   decimal128ToStr(&right, rt.scale, right_var, 64);
 #endif
+
+  if (op == OP_TYPE_INT_DIV) {
+    if (decimal128Eq(&right, &DECIMAL128_ZERO, DECIMAL_WORD_NUM(Decimal))) return TSDB_CODE_DIVISION_BY_ZERO;
+    // intx normalization requires a nonzero numerator.
+    if (decimal128Eq(&left, &DECIMAL128_ZERO, DECIMAL_WORD_NUM(Decimal))) {
+      *(int64_t*)pOutputData = 0;
+      return TSDB_CODE_SUCCESS;
+    }
+    Int256 numerator = {0}, denominator = {0};
+    makeInt256FromDecimal128(&numerator, &left);
+    makeInt256FromDecimal128(&denominator, &right);
+    if (rt.scale > lt.scale) {
+      numerator = int256ScaleBy(&numerator, rt.scale - lt.scale);
+    } else if (lt.scale > rt.scale) {
+      denominator = int256ScaleBy(&denominator, lt.scale - rt.scale);
+    }
+    Int256 quotient = int256Divide(&numerator, &denominator);
+    Decimal result = {0}, maximum = {0}, minimum = {0};
+    if (convertInt256ToDecimal128(&quotient, &result)) return TSDB_CODE_DECIMAL_OVERFLOW;
+    (void)decimal128FromInt64(&maximum, TSDB_DECIMAL_MAX_PRECISION, 0, INT64_MAX);
+    (void)decimal128FromInt64(&minimum, TSDB_DECIMAL_MAX_PRECISION, 0, INT64_MIN);
+    if (decimal128Gt(&result, &maximum, DECIMAL_WORD_NUM(Decimal)) ||
+        decimal128Lt(&result, &minimum, DECIMAL_WORD_NUM(Decimal))) return TSDB_CODE_DECIMAL_OVERFLOW;
+    *(int64_t*)pOutputData = (int64_t)DECIMAL128_LOW_WORD(&result);
+    return TSDB_CODE_SUCCESS;
+  }
 
   switch (op) {
     case OP_TYPE_ADD:
@@ -1161,6 +1273,11 @@ bool decimal64Compare(EOperatorType op, const SDecimalCompareCtx* pLeft, const S
       Decimal128 dec128L = {0}, dec128R = {0};
       makeDecimal128FromDecimal64(&dec128L, leftDec);
       makeDecimal128FromDecimal64(&dec128R, rightDec);
+      if (deltaScale < 0) {
+        decimal128ScaleUp(&dec128L, -deltaScale);
+      } else {
+        decimal128ScaleUp(&dec128R, deltaScale);
+      }
       return doCompareDecimal128(op, &dec128L, &dec128R);
     } else {
       if (deltaScale < 0) {
@@ -1575,6 +1692,11 @@ static int32_t decimal128FromDecimal128(DecimalType* pDec, uint8_t prec, uint8_t
 int32_t convertToDecimal(const void* pData, const SDataType* pInputType, void* pOut, const SDataType* pOutType) {
   int32_t code = 0;
 
+  code = decimalCheckDataType(pInputType);
+  if (code != TSDB_CODE_SUCCESS) return code;
+  code = decimalCheckDataType(pOutType);
+  if (code != TSDB_CODE_SUCCESS) return code;
+
   switch (pOutType->type) {
     case TSDB_DATA_TYPE_DECIMAL64: {
       CONVERT_TO_DECIMAL(pData, pInputType, pOut, pOutType, decimal64);
@@ -1590,6 +1712,7 @@ int32_t convertToDecimal(const void* pData, const SDataType* pInputType, void* p
 }
 
 void decimal64ScaleDown(Decimal64* pDec, uint8_t scaleDown, bool round) {
+  if (scaleDown > TSDB_DECIMAL64_MAX_PRECISION) return;
   if (scaleDown > 0) {
     Decimal64 divisor = SCALE_MULTIPLIER_64[scaleDown], remainder = {0};
     decimal64divide(pDec, &divisor, DECIMAL_WORD_NUM(Decimal64), &remainder);
@@ -1606,6 +1729,7 @@ void decimal64ScaleDown(Decimal64* pDec, uint8_t scaleDown, bool round) {
 }
 
 void decimal64ScaleUp(Decimal64* pDec, uint8_t scaleUp) {
+  if (scaleUp > TSDB_DECIMAL64_MAX_PRECISION) return;
   if (scaleUp > 0) {
     Decimal64 multiplier = SCALE_MULTIPLIER_64[scaleUp];
     decimal64Multiply(pDec, &multiplier, DECIMAL_WORD_NUM(Decimal64));
@@ -1714,7 +1838,8 @@ static void decimal64RoundWithPositiveScale(Decimal64* pDec, uint8_t prec, int8_
 }
 
 int32_t decimal64FromStr(const char* str, int32_t len, uint8_t expectPrecision, uint8_t expectScale, Decimal64* pRes) {
-  int32_t    code = 0;
+  int32_t    code = decimalCheckPrecScale(expectPrecision, expectScale, TSDB_DECIMAL64_MAX_PRECISION);
+  if (code != TSDB_CODE_SUCCESS) return code;
   DecimalVar var = {.type = DECIMAL_64, .pDec = pRes->words, .precision = expectPrecision, .scale = expectScale};
   DECIMAL64_SET_VALUE(pRes, 0);
   code = decimalVarFromStr(str, len, &var);
@@ -1732,6 +1857,7 @@ int32_t decimal64FromStr(const char* str, int32_t len, uint8_t expectPrecision, 
 }
 
 static void decimal128ScaleDown(Decimal128* pDec, uint8_t scaleDown, bool round) {
+  if (scaleDown > TSDB_DECIMAL128_MAX_PRECISION) return;
   if (scaleDown > 0) {
     Decimal128 divisor = SCALE_MULTIPLIER_128[scaleDown], remainder = {0};
     decimal128Divide(pDec, &divisor, 2, &remainder);
@@ -1748,6 +1874,7 @@ static void decimal128ScaleDown(Decimal128* pDec, uint8_t scaleDown, bool round)
 }
 
 static void decimal128ScaleUp(Decimal128* pDec, uint8_t scaleUp) {
+  if (scaleUp > TSDB_DECIMAL128_MAX_PRECISION) return;
   if (scaleUp > 0) {
     Decimal128 multiplier = SCALE_MULTIPLIER_128[scaleUp];
     decimal128Multiply(pDec, &multiplier, DECIMAL_WORD_NUM(Decimal128));
@@ -1763,7 +1890,8 @@ static void decimal128ScaleTo(Decimal128* pDec, uint8_t oldScale, uint8_t newSca
 
 int32_t decimal128FromStr(const char* str, int32_t len, uint8_t expectPrecision, uint8_t expectScale,
                           Decimal128* pRes) {
-  int32_t    code = 0;
+  int32_t    code = decimalCheckPrecScale(expectPrecision, expectScale, TSDB_DECIMAL128_MAX_PRECISION);
+  if (code != TSDB_CODE_SUCCESS) return code;
   DecimalVar var = {.type = DECIMAL_128, .pDec = pRes->words, .precision = expectPrecision, .scale = expectScale};
   DECIMAL128_SET_HIGH_WORD(pRes, 0);
   DECIMAL128_SET_LOW_WORD(pRes, 0);
@@ -1899,6 +2027,106 @@ static void decimal128RoundWithPositiveScale(Decimal128* pDec, uint8_t prec, uin
   *(Decimal128*)pDec = scaled;
 }
 
+// Scale up a positive unscaled value while keeping the final value within
+// outPrecision digits. Checking the bound before the multiplication also keeps
+// decimal128Multiply in range: the pre-scale bound is at most 10^38. This
+// avoids relying on decimal128ScaleUp, which silently ignores scaleUp > 38.
+static bool decimalRoundScaleUpChecked(Decimal128* pValue, int32_t scaleUp, uint8_t outPrecision) {
+  if (scaleUp <= 0) {
+    return true;
+  }
+  if (scaleUp > TSDB_DECIMAL128_MAX_PRECISION) {
+    return false;
+  }
+  // The unscaled value must be at most 10^(outPrecision - scaleUp) - 1 before
+  // scaling; otherwise the scaled value needs more than outPrecision digits.
+  int32_t    allowedPrecision = (int32_t)outPrecision - scaleUp;
+  Decimal128 max = DECIMAL128_ZERO;
+  if (allowedPrecision > 0) {
+    DECIMAL128_GET_MAX((uint8_t)allowedPrecision, &max);
+  }
+  if (decimal128Gt(pValue, &max, DECIMAL_WORD_NUM(Decimal128))) {
+    return false;
+  }
+  decimal128ScaleUp(pValue, (uint8_t)scaleUp);
+  return true;
+}
+
+int32_t decimalRound(const void* pInput, int8_t inputType, uint8_t scale, int32_t targetScale,
+                     uint8_t outPrecision, uint8_t outScale, Decimal128* pResult) {
+  if (pInput == NULL || pResult == NULL || outPrecision == 0 ||
+      outPrecision > TSDB_DECIMAL_MAX_PRECISION || outScale > outPrecision ||
+      scale > TSDB_DECIMAL_MAX_PRECISION || targetScale > 30 || targetScale < -30) {
+    return TSDB_CODE_TSC_INVALID_OPERATION;
+  }
+  // Callers keep the input value when targetScale >= scale. The rounded value
+  // is produced at max(targetScale, 0) and then scaled up to outScale, which
+  // is needed when a non-constant D cannot change the declared result scale.
+  int32_t resultScale = targetScale >= 0 ? targetScale : 0;
+  if (targetScale >= scale || outScale < (uint8_t)resultScale) {
+    return TSDB_CODE_TSC_INVALID_OPERATION;
+  }
+
+  Decimal128 value = DECIMAL128_ZERO;
+  if (inputType == TSDB_DATA_TYPE_DECIMAL64) {
+    // Widen Decimal64 to Decimal128 with the help of the local static helper.
+    makeDecimal128FromDecimal64(&value, *(const Decimal64*)pInput);
+  } else if (inputType == TSDB_DATA_TYPE_DECIMAL) {
+    DECIMAL128_CLONE(&value, (const Decimal128*)pInput);
+  } else {
+    return TSDB_CODE_TSC_INVALID_OPERATION;
+  }
+
+  // Work on the absolute value and restore the sign at the end. MySQL rounds
+  // exact values half away from zero, so the sign never affects the decision.
+  bool negative = (DECIMAL128_SIGN(&value) == -1);
+  decimal128Abs(&value);
+
+  // Number of stored fractional digits to discard. A negative targetScale
+  // also discards digits to the left of the point; the rounded quotient is
+  // scaled back up below. Keeping this digit-by-digit avoids indexing
+  // SCALE_MULTIPLIER_128 beyond 38 when scale + |targetScale| is large.
+  int32_t    discard = (int32_t)scale - targetScale;
+  Decimal128 ten = DECIMAL128_TEN;
+  Decimal128 remainder = DECIMAL128_ZERO;
+  int32_t    lastDiscardedDigit = 0;
+  for (int32_t i = 0; i < discard; ++i) {
+    decimal128Divide(&value, &ten, DECIMAL_WORD_NUM(Decimal128), &remainder);
+    lastDiscardedDigit = (int32_t)DECIMAL128_LOW_WORD(&remainder);
+  }
+  if (lastDiscardedDigit >= 5) {
+    // 5 exactly is a tie; more than 5 is above the tie. Both round away.
+    Decimal128 one = DECIMAL128_ONE;
+    decimal128Add(&value, &one, DECIMAL_WORD_NUM(Decimal128));
+  }
+
+  if (targetScale < 0) {
+    // ROUND(99.999, -1) = 100: scale the rounded quotient back up by 10^|D|.
+    if (!decimalRoundScaleUpChecked(&value, -targetScale, outPrecision)) {
+      return TSDB_CODE_DECIMAL_OVERFLOW;
+    }
+  }
+  if (outScale > (uint8_t)resultScale) {
+    // Keep the padded fractional digits declared by the result type.
+    if (!decimalRoundScaleUpChecked(&value, outScale - (uint8_t)resultScale, outPrecision)) {
+      return TSDB_CODE_DECIMAL_OVERFLOW;
+    }
+  }
+
+  // A DECIMAL(p, s) holds an unscaled integer in [0, 10^p - 1]. The final
+  // check below is kept as a cheap guard after the checked scale-ups.
+  Decimal128 max = DECIMAL128_ZERO;
+  DECIMAL128_GET_MAX(outPrecision, &max);
+  if (decimal128Gt(&value, &max, DECIMAL_WORD_NUM(Decimal128))) {
+    return TSDB_CODE_DECIMAL_OVERFLOW;
+  }
+  if (negative) {
+    decimal128Negate(&value);
+  }
+  *pResult = value;
+  return TSDB_CODE_SUCCESS;
+}
+
 static void decimal128ModifyScaleAndPrecision(Decimal128* pDec, uint8_t scale, uint8_t toPrec, int8_t toScale,
                                               bool* overflow) {
   int8_t deltaScale = toScale - scale;
@@ -2008,6 +2236,29 @@ int32_t TEST_decimal128FromDecimal64(const Decimal64* pInput, uint8_t inputPrec,
 int32_t TEST_decimal128FromDecimal128(const Decimal128* pDec, uint8_t prec, uint8_t scale, Decimal128* pOutput,
                                       uint8_t outputPrec, uint8_t outputScale) {
   return decimal128FromDecimal128(pOutput, outputPrec, outputScale, pDec, prec, scale);
+}
+
+int64_t decimalToInt64(const void* pDec, int8_t type, uint8_t prec, uint8_t scale) {
+  if (TSDB_DATA_TYPE_DECIMAL64 == type) {
+    // Decimal64 tops out below INT64_MAX, so rounding cannot leave the range.
+    return int64FromDecimal64(pDec, prec, scale);
+  }
+
+  Decimal128 rounded = *(const Decimal128*)pDec;
+  // Round half away from zero: dropping the fraction must not truncate, because
+  // MySQL converts exact values (DECIMAL) by rounding, e.g. 1.5 -> 2, -1.5 -> -2.
+  decimal128ScaleDown(&rounded, scale, true);
+
+  Decimal128 max = {0}, min = {0};
+  (void)decimal128FromInt64(&max, TSDB_DECIMAL128_MAX_PRECISION, 0, INT64_MAX);
+  (void)decimal128FromInt64(&min, TSDB_DECIMAL128_MAX_PRECISION, 0, INT64_MIN);
+  if (decimal128Gt(&rounded, &max, DECIMAL_WORD_NUM(Decimal128))) {
+    return INT64_MAX;
+  }
+  if (decimal128Lt(&rounded, &min, DECIMAL_WORD_NUM(Decimal128))) {
+    return INT64_MIN;
+  }
+  return (int64_t)DECIMAL128_LOW_WORD(&rounded);
 }
 
 void encodeDecimal(const DecimalType* pDec, int8_t type, void* pBuf) {

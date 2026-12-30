@@ -1,3 +1,18 @@
+# Copyright (c) 2025 TAOS Data, Inc. <jhtao@taosdata.com>
+#
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# This program is free software: you can use, redistribute, and/or modify
+# it under the terms of the GNU Affero General Public License, version 3
+# or later ("AGPL"), as published by the Free Software Foundation.
+#
+# This program is distributed in the hope that it will be useful, but WITHOUT
+# ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+# FITNESS FOR A PARTICULAR PURPOSE.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program. If not, see <http://www.gnu.org/licenses/>.
+
 import subprocess
 import time
 from new_test_framework.utils import tdLog, tdSql, clusterComCheck, tdStream, StreamItem
@@ -78,7 +93,7 @@ class TestStreamRecalcCombinedOptions:
 
         Since: v3.3.7.0
 
-        Labels: common,ci
+        Labels: common,ci,integration,functional
 
         Jira: None
 
@@ -104,10 +119,12 @@ class TestStreamRecalcCombinedOptions:
         tdLog.info("create database")
         tdSql.prepare(dbname="qdb", vgroups=1)
         tdSql.prepare(dbname="tdb", vgroups=1) 
+        tdSql.prepare(dbname="rdb_ns", vgroups=1, precision="ns")
         tdSql.prepare(dbname="rdb", vgroups=1)
         clusterComCheck.checkDbReady("qdb")
         clusterComCheck.checkDbReady("tdb") 
         clusterComCheck.checkDbReady("rdb")
+        clusterComCheck.checkDbReady("rdb_ns")
 
     def prepareQueryData(self):
         tdLog.info("prepare child tables for query")
@@ -285,7 +302,13 @@ class TestStreamRecalcCombinedOptions:
         # Test 5: PERIOD with EXPIRED_TIME + WATERMARK - test option interaction
         stream = StreamItem(
             id=5,
-            stream="create stream rdb.s_period_combined period(30s) from tdb.trigger_period_combined partition by tbname stream_options(expired_time(1h) |  watermark(45s)) into rdb.r_period_combined as select _tlocaltime ts, count(*) cnt, avg(cint) avg_val from qdb.meters;",
+            stream=(
+                "create stream rdb.s_period_combined period(30s) "
+                "from tdb.trigger_period_combined partition by tbname "
+                "stream_options(expired_time(1h) | watermark(45s)) "
+                "into rdb_ns.r_period_combined as select _tlocaltime ts, "
+                "count(*) cnt, avg(cint) avg_val from qdb.meters;"
+            ),
             check_func=self.check05,
         )
         self.streams.append(stream)
@@ -488,11 +511,12 @@ class TestStreamRecalcCombinedOptions:
     def check05(self):
         # Test period with EXPIRED_TIME + WATERMARK - test option interaction
         tdLog.info("Check 5: PERIOD with EXPIRED_TIME + WATERMARK tests option interaction")
-        tdSql.checkTableType(dbname="rdb", stbname="r_period_combined", columns=3, tags=1)
+        tdSql.checkTableType(dbname="rdb_ns", stbname="r_period_combined",
+                             columns=3, tags=1)
 
         # Check initial results from period trigger
         tdSql.checkResultsByFunc(
-                sql=f"select count(*) from rdb.r_period_combined",
+                sql="select count(*) from rdb_ns.r_period_combined",
                 func=lambda: (
                     tdSql.getRows() == 1
                     and tdSql.getData(0, 0) >= 0
@@ -506,7 +530,7 @@ class TestStreamRecalcCombinedOptions:
         # Verify expired data doesn't trigger period computation
         result_count_after_expired = 0
         for retry in range(3):
-            tdSql.query("select count(*) from rdb.r_period_combined;")
+            tdSql.query("select count(*) from rdb_ns.r_period_combined;")
             result_count_after_expired = tdSql.getData(0, 0)
             if result_count_after_expired > 0:
                 break

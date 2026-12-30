@@ -1,6 +1,8 @@
 /*
  * Copyright (c) 2019 TAOS Data, Inc. <jhtao@taosdata.com>
  *
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
  * This program is free software: you can use, redistribute, and/or modify
  * it under the terms of the GNU Affero General Public License, version 3
  * or later ("AGPL"), as published by the Free Software Foundation.
@@ -85,7 +87,6 @@ int32_t mndInitSma(SMnode *pMnode) {
       .deleteFp = (SdbDeleteFp)mndSmaActionDelete,
   };
 
-//  mndSetMsgHandle(pMnode, TDMT_MND_CREATE_SMA, mndProcessCreateSmaReq);
   mndSetMsgHandle(pMnode, TDMT_MND_DROP_SMA, mndProcessDropIdxReq);
   mndSetMsgHandle(pMnode, TDMT_MND_GET_INDEX, mndProcessGetSmaReq);
   mndSetMsgHandle(pMnode, TDMT_MND_GET_TABLE_INDEX, mndProcessGetTbSmaReq);
@@ -95,6 +96,7 @@ int32_t mndInitSma(SMnode *pMnode) {
 
   mndSetMsgHandle(pMnode, TDMT_MND_CREATE_TSMA, mndProcessCreateTSMAReq);
   mndSetMsgHandle(pMnode, TDMT_MND_CREATE_STREAM_RSP, mndTransProcessRsp);
+  mndSetMsgHandle(pMnode, TDMT_MND_CREATE_STREAM_NOTIFY_PERSIST_RSP, mndTransProcessRsp);
   mndSetMsgHandle(pMnode, TDMT_MND_DROP_STREAM_RSP, mndTransProcessRsp);
   mndSetMsgHandle(pMnode, TDMT_MND_DROP_STB_RSP, mndTransProcessRsp);
   mndSetMsgHandle(pMnode, TDMT_MND_DROP_TSMA, mndProcessDropTSMAReq);
@@ -369,6 +371,75 @@ static int32_t mndSetUpdateSmaStbCommitLogs(SMnode *pMnode, STrans *pTrans, SStb
   TAOS_RETURN(code);
 }
 
+// @brief Shared predicate: is pNode a well-formed TSMA function entry?
+//        A valid TSMA function is a SFunctionNode whose funcId is TSMA-supported and whose
+//        first parameter is a column node. This is the SINGLE source of truth for what a
+//        TSMA function entry must look like; it is used by both the run-time consumers
+//        (dumpTSMAInfoFromSmaObj / mndRetrieveTSMA skip non-matching entries) and referenced
+//        by the creation-time validator, so the two can never drift apart (see review note on
+//        strictness consistency for item 164).
+static bool mndIsValidTsmaFuncNode(SNode *pNode) {
+  if (nodeType(pNode) != QUERY_NODE_FUNCTION) return false;
+  SFunctionNode *pFuncNode = (SFunctionNode *)pNode;
+  if (!fmIsTSMASupportedFunc(pFuncNode->funcId)) return false;
+  if (pFuncNode->pParameterList == NULL || pFuncNode->pParameterList->pHead == NULL) return false;
+  if (nodeType(pFuncNode->pParameterList->pHead->pNode) != QUERY_NODE_COLUMN) return false;
+  return true;
+}
+
+// @brief Validate the client-supplied TSMA AST JSON before it is persisted into sdb.
+//        The mnode previously stored the AST verbatim and only the consumers parsed it,
+//        which allowed a crafted AST to crash the mnode later (see security finding "item 164").
+//
+//        Strictness is intentionally kept in SYNC with the run-time consumers: per-projection
+//        entries that are not TSMA-supported functions (non-function nodes, unsupported
+//        functions, or functions without a column first-parameter) are SKIPPED rather than
+//        rejected. The original code and the consumers (dumpTSMAInfoFromSmaObj /
+//        mndRetrieveTSMA) have always silently ignored such entries, and legitimate TSMA ASTs
+//        produced by older SDKs/clients may legitimately contain them (e.g. extra pseudo-column
+//        projection items). Rejecting them at creation would break backward compatibility for
+//        ASTs the read path already tolerates, while still leaving the mnode crashable.
+//
+//        The only root-level rejections are structures the consumers CANNOT recover from:
+//        a non-SELECT root node, or a NULL projection list. Both would otherwise cause the
+//        consumers to perform type-confused / out-of-bounds reads when cast to SSelectStmt.
+//        All per-entry crash scenarios are instead neutralised in the consumers via
+//        mndIsValidTsmaFuncNode (which makes them skip malformed entries safely).
+// @return TSDB_CODE_SUCCESS if the AST is structurally acceptable, otherwise an error code.
+static int32_t mndValidateSmaAst(const char *ast) {
+  SNode *pNode = NULL;
+  // nodesStringToNode instantiates whatever NodeType the JSON names; reject parse failures.
+  if (TSDB_CODE_SUCCESS != nodesStringToNode(ast, &pNode)) {
+    mError("tsma: failed to parse AST json, reject create tsma");
+    return TSDB_CODE_MND_INVALID_SMA_OPTION;
+  }
+
+  int32_t code = TSDB_CODE_SUCCESS;
+
+  // The persisted AST must be a SELECT statement; otherwise consumers that cast it to
+  // SSelectStmt and read pProjectionList would perform type-confused out-of-bounds reads.
+  if (nodeType(pNode) != QUERY_NODE_SELECT_STMT) {
+    mError("tsma: AST root node is not a SELECT statement, reject create tsma");
+    code = TSDB_CODE_MND_INVALID_SMA_OPTION;
+    goto _OVER;
+  }
+
+  // A NULL projection list is invalid and not something the consumers can skip.
+  if (((SSelectStmt *)pNode)->pProjectionList == NULL) {
+    mError("tsma: AST projection list is NULL, reject create tsma");
+    code = TSDB_CODE_MND_INVALID_SMA_OPTION;
+    goto _OVER;
+  }
+
+  // Per-entry validation is deliberately NOT performed here: entries that are not valid TSMA
+  // functions are skipped (not rejected) consistently with the consumers, preserving backward
+  // compatibility. See mndIsValidTsmaFuncNode and the consumers for the shared definition.
+
+_OVER:
+  if (pNode) nodesDestroyNode(pNode);
+  return code;
+}
+
 static int32_t mndCheckCreateSmaReq(SMCreateSmaReq *pCreate) {
   int32_t code = TSDB_CODE_MND_INVALID_SMA_OPTION;
   if (pCreate->name[0] == 0) TAOS_RETURN(code);
@@ -388,6 +459,12 @@ static int32_t mndCheckCreateSmaReq(SMCreateSmaReq *pCreate) {
   if (pCreate->tagsFilterLen != 0 && strlen(pCreate->tagsFilter) + 1 != pCreate->tagsFilterLen) TAOS_RETURN(code);
   if (pCreate->sqlLen != 0 && strlen(pCreate->sql) + 1 != pCreate->sqlLen) TAOS_RETURN(code);
   if (pCreate->astLen != 0 && strlen(pCreate->ast) + 1 != pCreate->astLen) TAOS_RETURN(code);
+
+  // @fix(item164): validate the persisted AST JSON structure before it is committed to sdb,
+  // so that a crafted/non-conforming AST cannot later crash the mnode consumers.
+  if (pCreate->astLen != 0) {
+    if (TSDB_CODE_SUCCESS != (code = mndValidateSmaAst(pCreate->ast))) TAOS_RETURN(code);
+  }
 
   SName smaName = {0};
   if (tNameFromString(&smaName, pCreate->name, T_NAME_ACCT | T_NAME_DB | T_NAME_TABLE) < 0) return -1;
@@ -587,7 +664,7 @@ static int32_t mndProcessDropSmaReq(SRpcMsg *pReq) {
   }
   if (pSma == NULL) {
     if (dropReq.igNotExists) {
-      mInfo("sma:%s, not exist, ignore not exist is set", dropReq.name);
+      mInfo("sma:%s, does not exist, ignore-not-exist is set", dropReq.name);
       code = 0;
       goto _OVER;
     } else {
@@ -849,6 +926,14 @@ static int32_t mndRetrieveSma(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBloc
   }
 
   SSmaAndTagIter *pIter = pShow->pIter;
+  if (pIter->smaDone) {
+    // The SMA segment was fully consumed on an earlier page. Do not restart the
+    // iteration from NULL, otherwise its rows would be emitted again on every
+    // page while the tag-index segment is still being paged.
+    mndReleaseDb(pMnode, pDb);
+    return 0;
+  }
+
   while (numOfRows < rows) {
     pIter->pSmaIter = sdbFetch(pSdb, SDB_SMA, pIter->pSmaIter, (void **)&pSma);
     if (pIter->pSmaIter == NULL) break;
@@ -915,12 +1000,20 @@ static int32_t mndRetrieveSma(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBloc
     sdbRelease(pSdb, pSma);
     if (TSDB_CODE_SUCCESS != code) {
       sdbCancelFetch(pMnode->pSdb, pIter->pSmaIter);
-      numOfRows = -1;
+      pIter->pSmaIter = NULL;
+      pIter->smaDone = true;
       break;
     }
   }
 
   mndReleaseDb(pMnode, pDb);
+  if (code != TSDB_CODE_SUCCESS) {
+    mError("failed to retrieve sma index at line:%d since %s", __LINE__, tstrerror(code));
+    return code;
+  }
+  if (pIter->pSmaIter == NULL) {
+    pIter->smaDone = true;
+  }
   pShow->numOfRows += numOfRows;
   return numOfRows;
 }
@@ -943,8 +1036,15 @@ static int32_t mndRetrieveIdx(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBloc
     return terrno;
   }
   int32_t read = mndRetrieveSma(pReq, pShow, pBlock, rows);
+  if (read < 0) {
+    return read;
+  }
   if (read < rows) {
-    read += mndRetrieveTagIdx(pReq, pShow, pBlock, rows - read);
+    int32_t tagRead = mndRetrieveTagIdx(pReq, pShow, pBlock, rows - read);
+    if (tagRead < 0) {
+      return tagRead;
+    }
+    read += tagRead;
   }
   // no more to read
   if (read < rows) {
@@ -1133,14 +1233,12 @@ static int32_t mndTSMAGenerateOutputName(const char *tsmaName, char *streamName,
 }
 
 static int32_t mndProcessCreateTSMAReq(SRpcMsg *pReq) {
-#ifdef WINDOWS
-  TAOS_RETURN(TSDB_CODE_MND_INVALID_PLATFORM);
-#endif
   SMnode        *pMnode = pReq->info.node;
   int32_t        code = -1;
   SDbObj        *pDb = NULL;
   SStbObj       *pStb = NULL;
   SSmaObj       *pSma = NULL;
+  SIdxObj       *pIdx = NULL;
   SSmaObj       *pBaseTsma = NULL;
   SStreamObj    *pStream = NULL;
   SUserObj      *pOperUser = NULL;
@@ -1164,7 +1262,7 @@ static int32_t mndProcessCreateTSMAReq(SRpcMsg *pReq) {
   if (createReq.normSourceTbUid == 0) {
     pStb = mndAcquireStb(pMnode, createReq.stb);
     if (!pStb && !createReq.recursiveTsma) {
-      mError("tsma:%s, failed to create since stb:%s not exist", createReq.name, createReq.stb);
+      mError("tsma:%s, failed to create since stb:%s does not exist", createReq.name, createReq.stb);
       code = TSDB_CODE_MND_STB_NOT_EXIST;
       goto _OVER;
     }
@@ -1174,7 +1272,14 @@ static int32_t mndProcessCreateTSMAReq(SRpcMsg *pReq) {
   char streamTargetStbFullName[TSDB_TABLE_FNAME_LEN] = {0};
   code = mndTSMAGenerateOutputName(createReq.name, streamName, streamTargetStbFullName);
   if (TSDB_CODE_SUCCESS != code) {
-    mInfo("tsma:%s, faield to generate name", createReq.name);
+    mInfo("tsma:%s, failed to generate name", createReq.name);
+    goto _OVER;
+  }
+
+  pIdx = sdbAcquire(pMnode->pSdb, SDB_IDX, createReq.name);
+  if (pIdx) {
+    mError("tsma:%s, failed to create since tag index with the same name already exists", createReq.name);
+    code = TSDB_CODE_MND_TAG_INDEX_ALREADY_EXIST;
     goto _OVER;
   }
 
@@ -1263,6 +1368,7 @@ _OVER:
 
   if (pStb) mndReleaseStb(pMnode, pStb);
   if (pBaseTsma) mndReleaseSma(pMnode, pBaseTsma);
+  if (pIdx) mndReleaseIdx(pMnode, pIdx);
   mndReleaseSma(pMnode, pSma);
   mndReleaseStream(pMnode, pStream);
   mndReleaseDb(pMnode, pDb);
@@ -1428,6 +1534,10 @@ _OVER:
   TAOS_RETURN(code);
 }
 
+// Positions of the expensive columns in tsmaSchema.
+#define MND_TSMA_CREATE_SQL_COL_IDX 8
+#define MND_TSMA_FUNC_LIST_COL_IDX  9
+
 static int32_t mndRetrieveTSMA(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBlock, int32_t rows) {
   SDbObj          *pDb = NULL;
   int32_t          numOfRows = 0;
@@ -1440,6 +1550,11 @@ static int32_t mndRetrieveTSMA(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBlo
   bool             showAll = false;
   int64_t          dbUid = 0;
   SColumnInfoData *pColInfo;
+  bool             needCreateSql = mndShowColRequested(pShow, MND_TSMA_CREATE_SQL_COL_IDX);
+  bool             needFuncList = mndShowColRequested(pShow, MND_TSMA_FUNC_LIST_COL_IDX);
+  // Source db is only needed for the time precision. Cache dbUid -> precision
+  // for the lifetime of this page instead of acquiring the db once per row.
+  SHashObj *pPagePrec = NULL;
 
   if (pShow->pIter == NULL) {
     pShow->pIter = taosMemoryCalloc(1, sizeof(SSmaAndTagIter));
@@ -1469,12 +1584,38 @@ static int32_t mndRetrieveTSMA(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBlo
   while (numOfRows < rows) {
     pIter->pSmaIter = sdbFetch(pMnode->pSdb, SDB_SMA, pIter->pSmaIter, (void **)&pSma);
     if (pIter->pSmaIter == NULL) break;
-    SDbObj *pSrcDb = mndAcquireDb(pMnode, pSma->db);
 
-    if ((pDb && pSma->dbUid != pDb->uid) || !pSrcDb) {
+    // Apply the db-name filter before acquiring the db object.
+    if (pDb && pSma->dbUid != pDb->uid) {
       sdbRelease(pMnode->pSdb, pSma);
-      if (pSrcDb) mndReleaseDb(pMnode, pSrcDb);
       continue;
+    }
+
+    int8_t  precision = 0;
+    int8_t *pCachedPrec = pPagePrec != NULL
+                              ? (int8_t *)taosHashGet(pPagePrec, &pSma->dbUid, sizeof(pSma->dbUid))
+                              : NULL;
+    if (pCachedPrec != NULL) {
+      precision = *pCachedPrec;
+    } else {
+      SDbObj *pSrcDb = mndAcquireDb(pMnode, pSma->db);
+      if (pSrcDb == NULL) {
+        sdbRelease(pMnode->pSdb, pSma);
+        continue;
+      }
+      precision = pSrcDb->cfg.precision;
+      mndReleaseDb(pMnode, pSrcDb);
+      if (pPagePrec == NULL) {
+        pPagePrec = taosHashInit(8, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT), true, HASH_NO_LOCK);
+      }
+      if (pPagePrec != NULL) {
+        // Page-local precision cache: a failed insert only costs a repeat db
+        // acquire for the following rows of this page.
+        int32_t cacheCode = taosHashPut(pPagePrec, &pSma->dbUid, sizeof(pSma->dbUid), &precision, sizeof(precision));
+        if (cacheCode != 0) {
+          mDebug("failed to cache precision for dbUid:%" PRIu64 " since %s", pSma->dbUid, tstrerror(cacheCode));
+        }
+      }
     }
 
     int32_t cols = 0;
@@ -1484,7 +1625,6 @@ static int32_t mndRetrieveTSMA(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBlo
 
     if (TSDB_CODE_SUCCESS != code) {
       sdbRelease(pSdb, pSma);
-      if (pSrcDb) mndReleaseDb(pMnode, pSrcDb);
       break;
     }
 
@@ -1493,7 +1633,6 @@ static int32_t mndRetrieveTSMA(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBlo
       if (mndCheckObjPrivilegeRecF(pMnode, pUser, PRIV_CM_SHOW, PRIV_OBJ_TSMA, pSma->ownerId, objFName,
                                    objLevel == 0 ? NULL : n.tname)) {  // 1.db1.tsma1
         sdbRelease(pSdb, pSma);
-        if (pSrcDb) mndReleaseDb(pMnode, pSrcDb);
         continue;
       }
     }
@@ -1555,7 +1694,7 @@ static int32_t mndRetrieveTSMA(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBlo
     if (TSDB_CODE_SUCCESS == code) {
       if (!IS_CALENDAR_TIME_DURATION(pSma->intervalUnit)) {
         len = snprintf(interval + VARSTR_HEADER_SIZE, 64, "%" PRId64 "%c", pSma->interval,
-                       getPrecisionUnit(pSrcDb->cfg.precision));
+                       getPrecisionUnit(precision));
       } else {
         len = snprintf(interval + VARSTR_HEADER_SIZE, 64, "%" PRId64 "%c", pSma->interval, pSma->intervalUnit);
       }
@@ -1564,50 +1703,77 @@ static int32_t mndRetrieveTSMA(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBlo
       code = colDataSetVal(pColInfo, numOfRows, interval, false);
     }
 
-    char buf[TSDB_MAX_SAVED_SQL_LEN + VARSTR_HEADER_SIZE] = {0};
     if (TSDB_CODE_SUCCESS == code) {
-      // create sql
+      // create sql: size the buffer by the actual statement instead of a fixed 2MB scratch.
       pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
-      len = snprintf(buf + VARSTR_HEADER_SIZE, TSDB_MAX_SAVED_SQL_LEN, "%s", pSma->sql);
-      varDataSetLen(buf, TMIN(len, TSDB_MAX_SAVED_SQL_LEN));
-      code = colDataSetVal(pColInfo, numOfRows, buf, false);
+      if (needCreateSql) {
+        const char *sqlText = pSma->sql != NULL ? pSma->sql : "";
+        int32_t     cap = (int32_t)TMIN(strlen(sqlText), (size_t)(TSDB_MAX_SAVED_SQL_LEN - 1));
+        char       *sqlBuf = taosMemoryMalloc(cap + 1 + VARSTR_HEADER_SIZE);
+        if (sqlBuf == NULL) {
+          code = terrno;
+        } else {
+          len = snprintf(sqlBuf + VARSTR_HEADER_SIZE, cap + 1, "%s", sqlText);
+          varDataSetLen(sqlBuf, TMIN(len, TSDB_MAX_SAVED_SQL_LEN));
+          code = colDataSetVal(pColInfo, numOfRows, sqlBuf, false);
+          taosMemoryFree(sqlBuf);
+        }
+      } else {
+        colDataSetNULL(pColInfo, numOfRows);
+      }
     }
 
     // func list
-    len = 0;
-    SNode *pNode = NULL, *pFunc = NULL;
     if (TSDB_CODE_SUCCESS == code) {
-      code = nodesStringToNode(pSma->ast, &pNode);
-    }
-    if (TSDB_CODE_SUCCESS == code) {
-      char *start = buf + VARSTR_HEADER_SIZE;
-      FOREACH(pFunc, ((SSelectStmt *)pNode)->pProjectionList) {
-        if (nodeType(pFunc) == QUERY_NODE_FUNCTION) {
-          SFunctionNode *pFuncNode = (SFunctionNode *)pFunc;
-          if (!fmIsTSMASupportedFunc(pFuncNode->funcId)) continue;
-          len += snprintf(start, TSDB_MAX_SAVED_SQL_LEN - len, "%s%s", start != buf + VARSTR_HEADER_SIZE ? "," : "",
-                          ((SExprNode *)pFunc)->userAlias);
-          if (len >= TSDB_MAX_SAVED_SQL_LEN) {
-            len = TSDB_MAX_SAVED_SQL_LEN;
-            break;
-          }
-          start = buf + VARSTR_HEADER_SIZE + len;
-        }
-      }
-      nodesDestroyNode(pNode);
-    }
-
-    if (TSDB_CODE_SUCCESS == code) {
-      varDataSetLen(buf, len);
       pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
-      code = colDataSetVal(pColInfo, numOfRows, buf, false);
+      if (needFuncList) {
+        int32_t funcLen = 0;
+        SNode  *pNode = NULL, *pFunc = NULL;
+        char   *funcBuf = taosMemoryMalloc(TSDB_MAX_SAVED_SQL_LEN + VARSTR_HEADER_SIZE);
+        if (funcBuf == NULL) {
+          code = terrno;
+        } else {
+          code = nodesStringToNode(pSma->ast, &pNode);
+          if (TSDB_CODE_SUCCESS == code) {
+            char *start = funcBuf + VARSTR_HEADER_SIZE;
+            // @fix(item164): only walk the projection list if the persisted AST is actually a
+            // SELECT statement. A legacy/corrupt AST with a non-SELECT root node would otherwise
+            // read pProjectionList at a wrong offset and crash the mnode.
+            if (nodeType(pNode) == QUERY_NODE_SELECT_STMT && ((SSelectStmt *)pNode)->pProjectionList != NULL) {
+              FOREACH(pFunc, ((SSelectStmt *)pNode)->pProjectionList) {
+                // @fix(item164): use the same predicate as the creation-time validator
+                // (mndIsValidTsmaFuncNode) so the two stay in sync.
+                if (!mndIsValidTsmaFuncNode(pFunc)) continue;
+                funcLen += snprintf(start, TSDB_MAX_SAVED_SQL_LEN - funcLen, "%s%s",
+                                    start != funcBuf + VARSTR_HEADER_SIZE ? "," : "",
+                                    ((SExprNode *)pFunc)->userAlias);
+                if (funcLen >= TSDB_MAX_SAVED_SQL_LEN) {
+                  funcLen = TSDB_MAX_SAVED_SQL_LEN;
+                  break;
+                }
+                start = funcBuf + VARSTR_HEADER_SIZE + funcLen;
+              }
+            } else {
+              mWarn("tsma: SHOW TSMAS encountered an invalid (non-SELECT) AST, skip func list for safety");
+            }
+            nodesDestroyNode(pNode);
+          }
+          if (TSDB_CODE_SUCCESS == code) {
+            varDataSetLen(funcBuf, funcLen);
+            code = colDataSetVal(pColInfo, numOfRows, funcBuf, false);
+          }
+          taosMemoryFree(funcBuf);
+        }
+      } else {
+        colDataSetNULL(pColInfo, numOfRows);
+      }
     }
 
     numOfRows++;
     mndReleaseSma(pMnode, pSma);
-    mndReleaseDb(pMnode, pSrcDb);
     if (TSDB_CODE_SUCCESS != code) {
       sdbCancelFetch(pMnode->pSdb, pIter->pSmaIter);
+      pIter->pSmaIter = NULL;
       numOfRows = code;
       break;
     }
@@ -1616,6 +1782,7 @@ _exit:
   if (code != 0) {
     numOfRows = code;
   }
+  if (pPagePrec != NULL) taosHashCleanup(pPagePrec);
   mndReleaseDb(pMnode, pDb);
   mndReleaseUser(pMnode, pUser);
   pShow->numOfRows += numOfRows;
@@ -1669,14 +1836,36 @@ int32_t dumpTSMAInfoFromSmaObj(const SSmaObj *pSma, const SStbObj *pDestStb, STa
   if (TSDB_CODE_SUCCESS != nodesStringToNode(pBaseTsma ? pBaseTsma->ast : pSma->ast, &pNode)) {
     taosArrayDestroy(pInfo->pFuncs);
     pInfo->pFuncs = NULL;
-    return TSDB_CODE_TSMA_INVALID_STAT;
+    // @fix(review): must set terrno so callers (mndGetTSMA / mndGetSomeTsmas) that gate on
+    // `if (terrno)` actually take the error branch. A bare `return` leaves terrno == 0, which
+    // would let the half-initialized pTsma (pFuncs == NULL) be pushed into the response and
+    // later dereferenced during serialization.
+    TAOS_RETURN(TSDB_CODE_TSMA_INVALID_STAT);
   }
   if (pNode) {
+    // @fix(item164): a non-SELECT root node (or a NULL projection list) is invalid; fail
+    // gracefully (TSDB_CODE_TSMA_INVALID_STAT) instead of type-confusing pProjectionList and
+    // crashing the mnode. Valid TSMAs produced after the creation-time validation always pass.
+    if (nodeType(pNode) != QUERY_NODE_SELECT_STMT || ((SSelectStmt *)pNode)->pProjectionList == NULL) {
+      mError("tsma: persisted AST is not a valid SELECT statement, reject tsma info");
+      taosArrayDestroy(pInfo->pFuncs);
+      pInfo->pFuncs = NULL;
+      nodesDestroyNode(pNode);
+      // @fix(review): set terrno (via TAOS_RETURN) so the caller's `if (terrno)` guard catches
+      // this failure and frees pTsma instead of returning a success with NULL pFuncs.
+      TAOS_RETURN(TSDB_CODE_TSMA_INVALID_STAT);
+    }
+
     SSelectStmt *pSelect = (SSelectStmt *)pNode;
     FOREACH(pFunc, pSelect->pProjectionList) {
+      // @fix(item164): skip any entry that is not a well-formed TSMA function node, using the
+      // SAME predicate as the creation-time validator (mndIsValidTsmaFuncNode) so the two stay
+      // in sync. This avoids the NULL dereference / type confusion of the original
+      // unconditional cast + pParameterList->pHead->pNode dereference.
+      if (!mndIsValidTsmaFuncNode(pFunc)) continue;
+
+      SFunctionNode *pFuncNode = (SFunctionNode *)pFunc;
       STableTSMAFuncInfo funcInfo = {0};
-      SFunctionNode     *pFuncNode = (SFunctionNode *)pFunc;
-      if (!fmIsTSMASupportedFunc(pFuncNode->funcId)) continue;
       funcInfo.funcId = pFuncNode->funcId;
       funcInfo.colId = ((SColumnNode *)pFuncNode->pParameterList->pHead->pNode)->colId;
       if (!taosArrayPush(pInfo->pFuncs, &funcInfo)) {

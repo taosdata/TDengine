@@ -1,6 +1,8 @@
 /*
  * Copyright (c) 2019 TAOS Data, Inc. <jhtao@taosdata.com>
  *
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
  * This program is free software: you can use, redistribute, and/or modify
  * it under the terms of the GNU Affero General Public License, version 3
  * or later ("AGPL"), as published by the Free Software Foundation.
@@ -241,6 +243,7 @@ struct SLRUCacheShard {
   size_t         capacity;
   size_t         highPriPoolUsage;
   bool           strictCapacity;
+  bool           disabled;
   double         highPriPoolRatio;
   double         highPriPoolCapacity;
   SLRUEntry      lru;
@@ -347,6 +350,7 @@ static int taosLRUCacheShardInit(SLRUCacheShard *shard, size_t capacity, bool st
   shard->capacity = 0;
   shard->highPriPoolUsage = 0;
   shard->strictCapacity = strict;
+  shard->disabled = false;
   shard->highPriPoolRatio = highPriPoolRatio;
   shard->highPriPoolCapacity = 0;
 
@@ -374,15 +378,13 @@ static LRUStatus taosLRUCacheShardInsertEntry(SLRUCacheShard *shard, SLRUEntry *
   LRUStatus  status = TAOS_LRU_STATUS_OK;
   SLRUEntry *toFree = NULL;
   SArray    *lastReferenceList = NULL;
-  if (shard->usage + e->totalCharge > shard->capacity) {
-    lastReferenceList = taosArrayInit(16, POINTER_BYTES);
-    if (!lastReferenceList) {
-      taosLRUEntryFree(e);
-      return TAOS_LRU_STATUS_FAIL;
-    }
-  }
-
   (void)taosThreadMutexLock(&shard->mutex);
+  if (shard->disabled) {
+    if (handle != NULL) *handle = NULL;
+    if (freeOnFail || handle == NULL) toFree = e;
+    status = TAOS_LRU_STATUS_INCOMPLETE;
+    goto _exit;
+  }
 
   if (shard->usage + e->totalCharge > shard->capacity && shard->lru.next != &shard->lru) {
     if (!lastReferenceList) {
@@ -490,7 +492,9 @@ static LRUHandle *taosLRUCacheShardLookup(SLRUCacheShard *shard, const void *key
   SLRUEntry *e = NULL;
 
   (void)taosThreadMutexLock(&shard->mutex);
-  e = taosLRUEntryTableLookup(&shard->table, key, keyLen, hash);
+  if (!shard->disabled) {
+    e = taosLRUEntryTableLookup(&shard->table, key, keyLen, hash);
+  }
   if (e != NULL) {
     if (!TAOS_LRU_ENTRY_HAS_REFS(e)) {
       taosLRUCacheShardLRURemove(shard, e);
@@ -538,10 +542,11 @@ static int taosLRUCacheShardApply(SLRUCacheShard *shard, _taos_lru_functor_t fun
   return ret;
 }
 
-static void taosLRUCacheShardEraseUnrefEntries(SLRUCacheShard *shard) {
-  SArray *lastReferenceList = taosArrayInit(16, POINTER_BYTES);
+static void taosLRUCacheShardEraseUnrefEntries(SLRUCacheShard *shard, bool disable) {
+  SLRUEntry *removed = NULL;
 
   (void)taosThreadMutexLock(&shard->mutex);
+  if (disable) shard->disabled = true;
 
   while (shard->lru.next != &shard->lru) {
     SLRUEntry *old = shard->lru.next;
@@ -550,21 +555,17 @@ static void taosLRUCacheShardEraseUnrefEntries(SLRUCacheShard *shard) {
     TAOS_LRU_ENTRY_SET_IN_CACHE(old, false);
     shard->usage -= old->totalCharge;
 
-    if (!taosArrayPush(lastReferenceList, &old)) {
-      taosLRUEntryFree(old);
-      return;
-    }
+    old->next = removed;
+    removed = old;
   }
 
   (void)taosThreadMutexUnlock(&shard->mutex);
 
-  for (int i = 0; i < taosArrayGetSize(lastReferenceList); ++i) {
-    SLRUEntry *entry = taosArrayGetP(lastReferenceList, i);
-
+  while (removed != NULL) {
+    SLRUEntry *entry = removed;
+    removed = entry->next;
     taosLRUEntryFree(entry);
   }
-
-  taosArrayDestroy(lastReferenceList);
 }
 
 static bool taosLRUCacheShardRef(SLRUCacheShard *shard, LRUHandle *handle) {
@@ -590,7 +591,7 @@ static bool taosLRUCacheShardRelease(SLRUCacheShard *shard, LRUHandle *handle, b
 
   lastReference = taosLRUEntryUnref(e);
   if (lastReference && TAOS_LRU_ENTRY_IN_CACHE(e)) {
-    if (shard->usage > shard->capacity || eraseIfLastRef) {
+    if (shard->disabled || shard->usage > shard->capacity || eraseIfLastRef) {
       SLRUEntry *tentry = taosLRUEntryTableRemove(&shard->table, e->keyData, e->keyLength, e->hash);
       TAOS_LRU_ENTRY_SET_IN_CACHE(e, false);
     } else {
@@ -779,7 +780,13 @@ void taosLRUCacheApply(SLRUCache *cache, _taos_lru_functor_t functor, void *ud) 
 void taosLRUCacheEraseUnrefEntries(SLRUCache *cache) {
   int numShards = cache->numShards;
   for (int i = 0; i < numShards; ++i) {
-    taosLRUCacheShardEraseUnrefEntries(&cache->shards[i]);
+    taosLRUCacheShardEraseUnrefEntries(&cache->shards[i], false);
+  }
+}
+
+void taosLRUCacheDisable(SLRUCache *cache) {
+  for (int i = 0; i < cache->numShards; ++i) {
+    taosLRUCacheShardEraseUnrefEntries(&cache->shards[i], true);
   }
 }
 

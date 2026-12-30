@@ -1,6 +1,8 @@
 /*
  * Copyright (c) 2019 TAOS Data, Inc. <jhtao@taosdata.com>
  *
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
  * This program is free software: you can use, redistribute, and/or modify
  * it under the terms of the GNU Affero General Public License, version 3
  * or later ("AGPL"), as published by the Free Software Foundation.
@@ -16,8 +18,18 @@
 #define _DEFAULT_SOURCE
 #include "tname.h"
 #include "tcommon.h"
+#include "tutil.h"
 
 #define VALID_NAME_TYPE(x) ((x) == TSDB_DB_NAME_T || (x) == TSDB_TABLE_NAME_T)
+
+static int32_t formatAcctId(int32_t acctId, char* dst) {
+  int32_t len = 0;
+  if (acctId < 0) {
+    dst[len++] = '-';
+  }
+  uint64_t magnitude = acctId < 0 ? (uint64_t)(-(int64_t)acctId) : (uint64_t)acctId;
+  return len + titoa(magnitude, 10, dst + len);
+}
 
 void toName(int32_t acctId, const char* pDbName, const char* pTableName, SName* pName) {
   if (pName == NULL){
@@ -35,14 +47,18 @@ int32_t tNameExtractFullName(const SName* name, char* dst) {
     return TSDB_CODE_INVALID_PARA;
   }
 
-  int32_t len = snprintf(dst, TSDB_DB_FNAME_LEN, "%d.%s", name->acctId, name->dbname);
+  int32_t len = formatAcctId(name->acctId, dst);
+  dst[len++] = '.';
+  size_t dbLen = strlen(name->dbname);
+  memcpy(dst + len, name->dbname, dbLen);
+  len += (int32_t)dbLen;
+  dst[len] = '\0';
 
-  size_t tnameLen = strlen(name->tname);
-  if (tnameLen > 0) {
+  if (name->tname[0] != 0) {
+    // Copy the terminator too, so dst stays a valid string without relying on an unbounded copy.
+    size_t tnameLen = strlen(name->tname);
     dst[len] = TS_PATH_DELIMITER[0];
-
-    memcpy(dst + len + 1, name->tname, tnameLen);
-    dst[len + tnameLen + 1] = 0;
+    memcpy(dst + len + 1, name->tname, tnameLen + 1);
   }
 
   return 0;
@@ -50,7 +66,7 @@ int32_t tNameExtractFullName(const SName* name, char* dst) {
 
 int32_t tNameLen(const SName* name) {
   char    tmp[12] = {0};
-  int32_t len = snprintf(tmp, sizeof(tmp), "%d", name->acctId);
+  int32_t len = formatAcctId(name->acctId, tmp);
   int32_t len1 = (int32_t)strlen(name->dbname);
   int32_t len2 = (int32_t)strlen(name->tname);
 

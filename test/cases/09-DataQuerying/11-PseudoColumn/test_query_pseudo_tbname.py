@@ -1,3 +1,18 @@
+# Copyright (c) 2025 TAOS Data, Inc. <jhtao@taosdata.com>
+#
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# This program is free software: you can use, redistribute, and/or modify
+# it under the terms of the GNU Affero General Public License, version 3
+# or later ("AGPL"), as published by the Free Software Foundation.
+#
+# This program is distributed in the hope that it will be useful, but WITHOUT
+# ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+# FITNESS FOR A PARTICULAR PURPOSE.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program. If not, see <http://www.gnu.org/licenses/>.
+
 from new_test_framework.utils import tdLog, tdSql, sc, clusterComCheck,tdDnodes
 import datetime
 from math import inf
@@ -706,7 +721,7 @@ class TestTbname:
         tdSql.query("show create table ```s``t```")
         tdSql.checkRows(1)
         tdSql.checkData(0, 0, "`s`t`")
-        tdSql.checkData(0, 1, "CREATE STABLE ```s``t``` (`ts` TIMESTAMP ENCODE 'delta-i' COMPRESS 'lz4' LEVEL 'medium', ```v1``` INT ENCODE 'simple8b' COMPRESS 'lz4' LEVEL 'medium') TAGS (```t``1``` INT) SECURITY_LEVEL 0 SECURE_DELETE 0")
+        tdSql.checkData(0, 1, "CREATE STABLE ```s``t``` (`ts` TIMESTAMP ENCODE 'delta-i' COMPRESS 'lz4' LEVEL 'medium', ```v1``` INT ENCODE 'simple8b' COMPRESS 'lz4' LEVEL 'medium') TAGS (```t``1``` INT) SECURITY_LEVEL 0 SECURE_DELETE 0 RECORD_RECV_TIME 0")
         showCreateResult = tdSql.getData(0, 1)
         tdSql.query("show stables like '`s`t`'")
         tdSql.checkRows(1)
@@ -938,7 +953,7 @@ class TestTbname:
 
         Since: v3.0.0.0
 
-        Labels: common,ci
+        Labels: common,ci,integration,functional
 
         Jira: None
 

@@ -1,3 +1,18 @@
+# Copyright (c) 2025 TAOS Data, Inc. <jhtao@taosdata.com>
+#
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# This program is free software: you can use, redistribute, and/or modify
+# it under the terms of the GNU Affero General Public License, version 3
+# or later ("AGPL"), as published by the Free Software Foundation.
+#
+# This program is distributed in the hope that it will be useful, but WITHOUT
+# ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+# FITNESS FOR A PARTICULAR PURPOSE.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program. If not, see <http://www.gnu.org/licenses/>.
+
 import random
 import os
 import sys
@@ -5,7 +20,7 @@ import string
 from random import randrange
 import time
 import secrets
-from new_test_framework.utils import tdLog, tdSql, tdCom, List
+from new_test_framework.utils import etool, tdLog, tdSql, tdCom, List
 
 
 ROUND = 1000
@@ -202,6 +217,14 @@ class TSMATester:
                 else:
                     deduplicated_tsmas.append(tsma)
             query_ctx.used_tsmas = deduplicated_tsmas
+
+        if query_ctx.has_tsma():
+            for row in explain_res:
+                plan = str(row).lower()
+                if 'data_load=sma' in plan:
+                    tdLog.exit('tsma query must not use block SMA: %s, plan: %s' % (sql, str(row)))
+                if 'interval on column' in plan and 'mode=fast' in plan and 'fast_interval()' not in sql.lower():
+                    tdLog.exit('tsma query must not use fast interval: %s, plan: %s' % (sql, str(row)))
 
         return query_ctx
 
@@ -603,7 +626,7 @@ class TSMATestSQLGenerator:
 
 
 class TestTsma:
-    updatecfgDict = {'asynclog': 0, 'ttlUnit': 1, 'ttlPushInterval': 5, 'ratioOfVnodeStreamThrea': 4, 'maxTsmaNum': 10, 'debugFlag': 143}
+    updatecfgDict = {'asynclog': 0, 'ttlUnit': 1, 'ttlPushInterval': 5, 'ratioOfVnodeStreamThrea': 4, 'maxTsmaNum': 10, 'debugFlag': 135}
 
     def setup_class(cls):
         cls.vgroups = 4
@@ -862,7 +885,8 @@ class TestTsma:
     def tsma_union(self):
         ctxs = []
         sql = 'select avg(c1) from test.meters union select avg(c1) from test.norm_tb'
-        ctx = TSMAQCBuilder().with_sql(sql).should_query_with_tsma('tsma2').should_query_with_tsma_ctb('test', 'tsma5', 'norm_tb').get_qc()
+        ctx = (TSMAQCBuilder().with_sql(sql).should_query_with_tsma('tsma2')
+               .should_query_with_tsma_ctb('test', 'tsma5', 'norm_tb').ignore_res_order(True).get_qc())
         ctxs.append(ctx)
         sql = 'select avg(c1), avg(c2) from test.meters where ts between "2018-09-17 09:00:00.000" and "2018-09-17 10:00:00.000" union select avg(c1), avg(c2) from  test.meters where ts between "2018-09-17 09:00:00.200" and "2018-09-17 10:23:19.800"'
         ctxs.append(TSMAQCBuilder().with_sql(sql)
@@ -870,7 +894,8 @@ class TestTsma:
                     .should_query_with_table("meters", '2018-09-17 10:00:00', '2018-09-17 10:00:00')
                     .should_query_with_table('meters', '2018-09-17 09:00:00.200', '2018-09-17 09:29:59:999')
                     .should_query_with_tsma('tsma2', '2018-09-17 09:30:00', '2018-09-17 09:59:59.999')
-                    .should_query_with_table('meters', '2018-09-17 10:00:00.000', '2018-09-17 10:23:19.800').get_qc())
+                    .should_query_with_table('meters', '2018-09-17 10:00:00.000', '2018-09-17 10:23:19.800')
+                    .ignore_res_order(True).get_qc())
         tdSql.query('show create table test.meters')
         self.check(ctxs)
         if not ignore_some_tests:
@@ -1046,6 +1071,9 @@ class TestTsma:
     def tsma_query_with_tsma_interval_possibly_partition(self,db_name: str = 'test'):
         ctxs: List[TSMAQueryContext] = []
         sql = f'select avg(c1), avg(c2) from {db_name}.meters interval(5m)'
+        ctxs.append(TSMAQCBuilder().with_sql(sql)
+                    .should_query_with_tsma('tsma1', UsedTsma.TS_MIN, UsedTsma.TS_MAX).get_qc())
+        sql = f'select /*+ fast_interval() */ avg(c1), avg(c2) from {db_name}.meters interval(5m)'
         ctxs.append(TSMAQCBuilder().with_sql(sql)
                     .should_query_with_tsma('tsma1', UsedTsma.TS_MIN, UsedTsma.TS_MAX).get_qc())
 
@@ -1226,6 +1254,188 @@ class TestTsma:
         #self.tsma_tb_ddl_with_created_tsma()
     
 
+    def do_tsma_partial_fast(self):
+        db = "tsma_partial_fast"
+        start = 1704067200000
+        step = 600000
+        windows = 18
+        created_snode = not tdSql.getResult("show snodes")
+        if created_snode:
+            tdSql.execute("create snode on dnode 1")
+        try:
+            tdSql.execute(f"drop database if exists {db}")
+            tdSql.execute(f"create database {db} vgroups 2")
+            tdSql.execute(f"create stable {db}.readings(ts timestamp, v double) tags(name varchar(16), fleet nchar(16))")
+            groups = {}
+            for table in range(24):
+                name = "NULL" if table % 4 == 3 else f"'truck{table % 3}'"
+                fleet = "NULL" if table % 5 == 4 else "'fleet'"
+                tdSql.execute(f"create table {db}.ct{table} using {db}.readings tags({name}, {fleet})")
+                tdSql.query(
+                    "select vgroup_id from information_schema.ins_tables "
+                    f"where db_name = '{db}' and table_name = 'ct{table}'"
+                )
+                groups.setdefault(name, set()).add(tdSql.getData(0, 0))
+                values = []
+                for window in range(windows):
+                    for row in range(table % 3 + 1):
+                        value = "NULL" if window == 2 else str((window % 2) * 10 + table + row)
+                        values.append(f"({start + window * step + row * 1000}, {value})")
+                tdSql.execute(f"insert into {db}.ct{table} values " + " ".join(values))
+            tdSql.checkAssert(any(len(vgroups) > 1 for vgroups in groups.values()))
+            self.create_tsma("velocity_10m", db, "readings",
+                             ["avg(v)", "sum(v)", "count(v)", "min(v)", "max(v)"], "10m")
+            projection = "select _wstart, name, avg(v), sum(v), count(v), min(v), max(v) "
+            ranges = [
+                f"ts > {start} and ts < {start + windows * step}",
+                f"ts > {start + 1000} and ts < {start + (windows - 1) * step + 1000}",
+                f"ts >= {start} and ts < {start + (windows - 1) * step + 1000}",
+                f"ts >= {start} and ts < {start + windows * step}",
+            ]
+            queries = [
+                f"{projection}from {db}.readings where {bounds} partition by name interval(10m)"
+                for bounds in ranges
+            ]
+            queries.append(queries[0].replace("_wstart, name", "_wstart, name, fleet")
+                           .replace("partition by name", "partition by name, fleet"))
+            for bounds in (ranges[1], ranges[3]):
+                queries.append(f"{projection}from {db}.readings where {bounds} interval(10m)"
+                               .replace("_wstart, name", "_wstart"))
+            # Larger windows need a complete interior window to use TSMA.
+            # Keep both raw boundary branches in the cross-source merge.
+            for interval in ("30m", "1h"):
+                queries.append(f"{projection}from {db}.readings where {ranges[1]} "
+                               f"partition by name interval({interval})")
+                queries.append(queries[-1].replace("_wstart, name", "_wstart")
+                               .replace("partition by name ", ""))
+            queries.append(queries[0] + " having count(v) > 0")
+            queries.append(queries[0].replace("where ", "where name is null and ", 1))
+            for sql in queries:
+                self.check_tsma_partial_fast(sql, False)
+                hinted = sql.replace("select", "select /*+ FAST_INTERVAL() */", 1)
+                self.check_tsma_partial_fast(hinted, True)
+                self.tsma_tester.check_result(hinted, skip_order=True)
+                self.tsma_tester.check_result(sql, skip_order=True)
+            inner = (
+                "select _wstart as ts, name, cast(cast(floor(avg(v) / 5) as bool) as int) as mv "
+                f"from {db}.readings where name is not null and {ranges[0]} "
+                "partition by name interval(10m)"
+            )
+            nested = f"select ts, name, diff(mv) from ({inner}) partition by name"
+            hinted = nested.replace("select _wstart", "select /*+ FAST_INTERVAL() */ _wstart", 1)
+            self.check_tsma_partial_fast(hinted, True)
+            outer_hint = nested.replace("select", "select /*+ FAST_INTERVAL() */", 1)
+            self.check_tsma_partial_fast(outer_hint, False)
+            self.tsma_tester.check_result(hinted, skip_order=True)
+            self.tsma_tester.check_result(nested, skip_order=True)
+            for sql in (queries[0].replace("interval(10m)", "interval(1d)"),
+                        queries[0].replace(f"where {ranges[0]} ", "")):
+                hinted = sql.replace("select", "select /*+ FAST_INTERVAL() */", 1)
+                self.check_tsma_partial_fast(hinted, False, require_tsma=False)
+                self.tsma_tester.check_result(hinted, skip_order=True)
+            print("TSMA partial and merge FAST results . [ passed ]")
+        finally:
+            tdSql.execute("alter local 'querySmaOptimize' '0'")
+            tdSql.execute(f"drop database if exists {db}")
+            if created_snode:
+                tdSql.execute("drop snode on dnode 1")
+
+    def check_tsma_partial_fast(self, sql, expected_fast, require_tsma=True):
+        ctx = self.tsma_tester.get_tsma_query_ctx(sql)
+        if require_tsma:
+            tdSql.checkAssert(ctx.has_tsma())
+        plan = [str(row[0]) for row in tdSql.queryResult]
+        tsma_fast = 0
+        for index, line in enumerate(plan):
+            if "Interval on Column" in line and "mode=fast" in line:
+                scan = next((row for row in plan[index + 1:] if "Table Scan on" in row), "")
+                if "velocity_10m_tsma_res_stb_" in scan:
+                    tsma_fast += 1
+        tdSql.checkAssert((tsma_fast > 0) == expected_fast)
+        merge_lines = [row for row in plan if "Merge Aligned Interval" in row]
+        tdSql.checkAssert(all(("mode=fast" in row) == expected_fast for row in merge_lines))
+        if not expected_fast:
+            tdSql.checkAssert(all("mode=fast" not in row for row in plan))
+
+    def test_tsma_partial_fast(self):
+        """TSMA partial and merge interval with FAST
+
+        1. Verify raw boundary and TSMA partial branches with shared tags across vgroups
+        2. Verify weighted AVG, SUM, COUNT, MIN, MAX, NULL groups and nested AVG-to-DIFF results
+        3. Merge raw head, TSMA middle and raw tail with larger windows and optional tag groups
+        4. Keep calendar and unbounded windows on the ordinary interval path
+
+        Catalog:
+            - TSMA
+
+        Since: v3.4.3.0
+
+        Labels: common,ci
+
+        Jira: None
+
+        History:
+            - 2026-10-14 Codex Added TSMA partial FAST regression coverage
+            - 2026-10-15 Codex Added TSMA merge FAST and multi-source window coverage
+
+        """
+        self.do_tsma_partial_fast()
+
+    def do_tsma_calendar_intervals(self):
+        db = "tsma_calendar"
+        created_snode = not tdSql.getResult("show snodes")
+        if created_snode:
+            tdSql.execute("create snode on dnode 1")
+        try:
+            self.create_database(tdSql, db)
+            tdSql.execute(f"use {db}")
+            tdSql.execute("create stable meters(ts timestamp, val double) tags(device_id int)")
+            tdSql.execute("create table meter_1 using meters tags(1)")
+            tdSql.execute("insert into meter_1 values ('2025-06-15 12:00:00', 1)")
+            self.create_tsma("agg_day", db, "meters", ["avg(val)"], "1d", check_tsma_calculation=False)
+
+            windows = (
+                ("agg_month", "1n", "2025-06-01", "2025-07-01"),
+                ("agg_year", "1y", "2025-01-01", "2026-01-01"),
+            )
+            for name, interval, _, _ in windows:
+                self.create_tsma(name, db, "meters", ["avg(val)"], interval, check_tsma_calculation=False)
+                tdSql.execute(f"create recursive tsma {name}_rec on agg_day interval({interval})", queryTimes=1)
+
+            # Compare in SQL to avoid client-side DST conversion of timestamps.
+            for name, _, start, end in windows:
+                for tsma in (name, f"{name}_rec"):
+                    sql = (f"select `_twstart` = '{start} 00:00:00', `_twend` = '{end} 00:00:00' "
+                           f"from {tsma}{UsedTsma.TSMA_RES_STB_POSTFIX}")
+                    self.wait_query(sql, 1, wait_query_seconds)
+                    tdSql.checkData(0, 0, True)
+                    tdSql.checkData(0, 1, True)
+            print("TSMA calendar intervals ......................... [ passed ]")
+        finally:
+            tdSql.execute(f"drop database if exists {db}")
+            if created_snode:
+                tdSql.execute("drop snode on dnode 1")
+
+    def test_tsma_calendar_intervals(self):
+        """Calendar intervals for ordinary and recursive TSMAs
+
+        1. Create monthly and yearly TSMAs on a stable and on a daily TSMA.
+        2. Check that each result window starts and ends on calendar boundaries.
+
+        Catalog:
+            - TSMA
+
+        Since: v3.4.3.0
+
+        Labels: common,ci
+
+        Jira: None
+
+        History:
+            - 2026-12-14 Joey Sima Added regression coverage for 7211077615
+        """
+        self.do_tsma_calendar_intervals()
+
     def test_tsma(self):
         """TSMAs basic
 
@@ -1241,6 +1451,8 @@ class TestTsma:
         
 
         Since: v3.0.0.0
+
+        Labels: common,ci,integration,functional
 
         History:
             - 2024-4-14 chenhaoran Created
@@ -1584,7 +1796,7 @@ class TestTsma:
         tdLog.info(f'-----{function_name}------')
         json_file = os.path.join(os.path.dirname(__file__), "compa4096_tsma.json")
         tdCom.update_json_file_replica(json_file, self.replicaVar)
-        os.system(f"taosBenchmark -f {json_file} -y ")
+        etool.benchmark_write(f"taosBenchmark -f {json_file} -y ")
         # max number of list is 4093: 4096 - 3 - 2(原始表tag个数) - 1(tbname)
         tdSql.execute('use db4096')
 
@@ -1676,7 +1888,16 @@ class TestTsma:
         tdSql.error('create tsma tsma_illegal on test.meters function(last(c1),last_row(c1)) interval(5m)',-2147471095) 
 
         #  Invalid function para type 
-        tdSql.error('create tsma tsma_illegal on test.meters function(avg(c8)) interval(5m)',-2147473406)  
+        tdSql.error('create tsma tsma_illegal on test.meters function(avg(c8)) interval(5m)',-2147473406)
+
+        # the hidden RECORD_RECV_TIME column is not a user column, so a tsma can never aggregate it
+        tdSql.execute('create stable test.meters_rt (ts timestamp, c1 int) tags (t1 int) record_recv_time 1')
+        tdSql.execute('create table test.norm_rt (ts timestamp, c1 int) record_recv_time 1')
+        tdSql.error('create tsma tsma_illegal on test.meters_rt function(count(_recv_time)) interval(5m)', -2147471096)
+        tdSql.error('create tsma tsma_illegal on test.meters_rt function(avg(c1), max(_recv_time)) interval(5m)', -2147471096)
+        tdSql.error('create tsma tsma_illegal on test.norm_rt function(last(_recv_time)) interval(5m)', -2147471096)
+        tdSql.execute('drop table test.norm_rt')
+        tdSql.execute('drop stable test.meters_rt')  
 
     def tsma_flush_query(self):
         tdSql.execute('insert into test.norm_tb (ts,c1,c2) values (now,1,2)(now+1s,2,3)(now+2s,2,3)(now+3s,2,3) (now+4s,1,2)(now+5s,2,3)(now+6s,2,3)(now+7s,2,3); select  /*+ skip_tsma()*/  avg(c1),avg(c2) from  test.norm_tb interval(10m);select  avg(c1),avg(c2) from  test.norm_tb interval(10m);select * from information_schema.ins_stream_tasks;', queryTimes=1)

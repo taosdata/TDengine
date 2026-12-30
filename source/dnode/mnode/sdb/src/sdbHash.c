@@ -1,6 +1,8 @@
 /*
  * Copyright (c) 2019 TAOS Data, Inc. <jhtao@taosdata.com>
  *
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
  * This program is free software: you can use, redistribute, and/or modify
  * it under the terms of the GNU Affero General Public License, version 3
  * or later ("AGPL"), as published by the Free Software Foundation.
@@ -118,6 +120,14 @@ const char *sdbTableName(ESdbType type) {
       return "security_policy";
     case SDB_GRANT_CLS:
       return "grant_cls";
+    case SDB_TXN:
+      return "txn";
+    case SDB_TXN_LOG:
+      return "txn_log";
+    case SDB_TXN_SEQ:
+      return "txn_seq";
+    case SDB_EXT_SOURCE:
+      return "ext_source";
     default:
       return "undefine";
   }
@@ -251,6 +261,7 @@ static int32_t sdbUpdateRow(SSdb *pSdb, SHashObj *hash, SSdbRaw *pRaw, SSdbRow *
   }
 
   SSdbRow *pOldRow = *ppOldRow;
+  int32_t  oldStatus = pOldRow->status;
   pOldRow->status = pRaw->status;
   sdbPrintOper(pSdb, pOldRow, "update");
 
@@ -259,12 +270,25 @@ static int32_t sdbUpdateRow(SSdb *pSdb, SHashObj *hash, SSdbRaw *pRaw, SSdbRow *
   if (updateFp != NULL) {
     code = (*updateFp)(pSdb, pOldRow->pObj, pNewRow->pObj);
   }
-  sdbUnLock(pSdb, type);
-
-  // sdbUnLock(pSdb, type);
-  sdbFreeRow(pSdb, pNewRow, false);
-
-  pSdb->tableVer[pOldRow->type]++;
+  if (code == SDB_UPDATE_NOOP_ROW) {
+    pOldRow->status = oldStatus;
+    code = TSDB_CODE_SUCCESS;
+    sdbUnLock(pSdb, type);
+    sdbFreeRow(pSdb, pNewRow, false);
+  } else if (code == SDB_UPDATE_REPLACE_ROW) {
+    code = TSDB_CODE_SUCCESS;
+    // Readers with an SDB reference keep their immutable definition until they release it.
+    pNewRow->status = pRaw->status;
+    *ppOldRow = pNewRow;
+    pOldRow->status = SDB_STATUS_DROPPED;
+    (void)atomic_add_fetch_32(&pOldRow->refCount, 1);
+    sdbUnLock(pSdb, type);
+    sdbCheckRow(pSdb, pOldRow);
+  } else {
+    sdbUnLock(pSdb, type);
+    sdbFreeRow(pSdb, pNewRow, false);
+  }
+  pSdb->tableVer[type]++;
   return code;
 }
 
@@ -293,6 +317,14 @@ static int32_t sdbDeleteRow(SSdb *pSdb, SHashObj *hash, SSdbRaw *pRaw, SSdbRow *
   }
   pSdb->tableVer[pOldRow->type]++;
   sdbUnLock(pSdb, type);
+
+  SdbDropFp dropFp = pSdb->dropFps[type];
+  if (dropFp != NULL) {
+    int32_t code = (*dropFp)(pSdb, pOldRow->pObj);
+    if (code != 0) {
+      mError("row:%p, failed to apply logical drop for type:%s since %s", pOldRow, sdbTableName(type), tstrerror(code));
+    }
+  }
 
   sdbFreeRow(pSdb, pRow, false);
 
@@ -327,6 +359,11 @@ int32_t sdbWriteWithoutFree(SSdb *pSdb, SSdbRaw *pRaw) {
       break;
     case SDB_STATUS_DROPPED:
       code = sdbDeleteRow(pSdb, hash, pRaw, pRow, keySize);
+      break;
+    default:
+      // the decoded row is owned here until one of the branches above takes it over
+      sdbFreeRow(pSdb, pRow, false);
+      terrno = code;
       break;
   }
 
@@ -604,5 +641,3 @@ bool sdbCheckExists(SSdb *pSdb, ESdbType type, const void *pKey) {
 
   return (NULL != p);
 }
-
-

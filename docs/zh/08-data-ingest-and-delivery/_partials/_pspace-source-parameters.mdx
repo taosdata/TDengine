@@ -1,0 +1,71 @@
+import Link from '@docusaurus/Link';
+
+## 16. pSpace 读取参数 {#pspace-读取参数}
+
+下面 31 个名称包含八个公共高级键和下载控制；配置能被接受，不代表每一项都会影响源查询。它们不是同名的 CLI 参数，也不包含全部 CSV 字段或任务公共配置；原有操作、截图和专用点表规则见 [pSpace](../03-data-ingestion/06-industrial/06-pspace.md)。
+
+源地址为 `pspace://USER:PASSWORD@host:PORT`，主机和凭据必填，只使用第一个地址。直接 DSN 不写端口时会补 5678，这与界面提示的 8889 不同；要明确填写实际的源服务端口。完整 DSN 要加 shell 引号，路径、LongName、模板和日期偏移等仍要按 URL 规则编码。还需要匹配的 Java 插件和厂商 SDK；地址可达或配置能解析，不能代替源数据和写入的验收。
+
+### 16.1 连接与枚举 {#连接与枚举}
+
+| 参数与类型 | 未设置时与单位 | 必填性及生效条件 | 使用说明 |
+| --- | --- | --- | --- |
+| <Link id="pspace-source-connect-timeout" /> `connect_timeout`<br />非负时长，使用插件可用整数范围 | 30s<br />单位：显式时长；裸数字为秒，小数秒截断 | 否；插件连接源端时 | 等待源连接完成的超时，不是整个历史任务或每段查询的超时。零或不足 1 秒的值不代表无限等待；建议使用明确的正秒数，超时后检查地址、端口、身份和网络，不要直接增加并发。 |
+| <Link id="pspace-source-pspace-mode" /> `pspace_mode`<br />nodes 或 points，严格区分大小写 | 无默认<br />单位：无 | 枚举入口必填；浏览节点或点位 | nodes 列举节点，points 列举数据点；它不是正式任务的采集模式。正式采集使用 pspace_task_mode，不要用本键把历史读取切成订阅。 |
+| <Link id="pspace-source-root" /> `root`<br />非负整数节点 ID，须在插件有符号 64 位整数范围内 | 无默认<br />单位：节点 ID | 按浏览/点位选择路径提供有效根节点；节点及点位枚举、选择模式的采集对象解析 | 本项不是显示用的节点名称。解析端接受的无符号范围比插件的有符号范围大，不能因为解析成功就使用超范围的 ID；由源管理员提供获准的根节点，并检查实际的点列表，CSV 中显式的点 ID 不能靠 root 代替逐项审核。 |
+| <Link id="pspace-source-point-name-pattern" /> `point_name_pattern`<br />源 SDK 接受的 LongName 名称模式 | 不增加名称过滤<br />单位：无 | 否；点位枚举与选择模式 | 例如按源端的 LongName 路径匹配获准的点位，不是 Java/Rhai 正则或 SQL。下载后检查点 ID 和完整路径；CSV 正式采集按显式 ID 解析，不再用这个模式替 CSV 筛点。反斜杠和保留字符必须正确 URL 编码。 |
+| <Link id="pspace-source-include-data-type" /> `include_data_type`<br />true 或 false | 直接 DSN 未设置时插件按 false<br />单位：无 | 需要源类型属性时显式设 true；点属性获取，包括正式读取的类型解析 | true 请求 DATA_TYPE，需要源端的属性权限；未知类型回退为 DOUBLE。CSV 的 type 只控制后续映射，不会反向指定插件的输出，也不能修复已经损失的整数精度或字符串转换。下载列表和正式读取要分别验证类型，不要据此默认界面一定传入或不传入 true。 |
+
+### 16.2 采集与窗口 {#采集与窗口}
+
+| 参数与类型 | 未设置时与单位 | 必填性及生效条件 | 使用说明 |
+| --- | --- | --- | --- |
+| <Link id="pspace-source-pspace-task-mode" /> `pspace_task_mode`<br />query、subscribe、querysync 或 query_sync，不区分大小写 | 无默认<br />单位：无 | 正式采集必填；选择有界历史、实时订阅或历史加持续查询 | querysync 和 query_sync 是同一模式的两个取值。query 只读有限范围；subscribe 不补历史；持续查询先补历史，再轮询新的时间段。不要把枚举用的 pspace_mode 或界面初选当作本键的缺省值，切换模式后要重新验收。 |
+| <Link id="pspace-source-start-time" /> `start_time`<br />RFC 3339 时间点或 now，now 不区分大小写 | 无默认<br />单位：时间点 | query/querysync 必填；历史或持续查询的起点 | 使用 Z 或明确的时区偏移，解析为绝对时间后传给插件；日志按 JVM 时区显示。起点必须早于历史终点，反向范围可能没有数据，但会正常结束。持续查询的未来起点不代表预约执行；首次使用已知的过去短窗口。subscribe 不使用本键。 |
+| <Link id="pspace-source-end-time" /> `end_time`<br />RFC 3339 时间点或 now | query 未设置时取插件本次确定的当前时间<br />单位：时间点 | query 首次建议显式填写；只限制 query 的历史终点 | querysync 虽然接受并解析这个值，但不以它限定运行终点，必须通过任务管理停止；subscribe 不使用。要按源端和目标端的实际端点验收，不要把到达结束时刻或进程退出成功当作历史已经完整写入。 |
+| <Link id="pspace-source-time-window" /> `time_window`<br />正时长，整秒至少为 1，使用可安全换算为毫秒的值 | 1d<br />单位：显式时长；裸数字为秒，小数秒截断 | 否；query 及 querysync 最初的历史补读阶段 | 控制每段历史的时间跨度，不是行数或并发。零或不足 1 秒可能使历史循环的起点不推进；首次缩短窗口，并检查日志中的分段边界。querysync 后续每轮查询不会按这个值固定分段。 |
+| <Link id="pspace-source-time-excursion" /> `time_excursion`<br />非负时长，使用可安全换算为毫秒的值 | 0s<br />单位：显式时长；裸数字为秒，小数秒截断 | 否；仅 querysync 后续轮询 | 每轮从上次的分界向前回扫这段时间，直到当前时间；最初的历史阶段不加回扫。它不是 AVEVA 的延后上界，不是持久位点，也不保证无限接受迟到数据；非零会重读相同的主键，要评估覆盖情况和源端负载。query 和 subscribe 不使用。 |
+| <Link id="pspace-source-query-interval" /> `query_interval`<br />非负时长，建议整秒至少为 1 | 10s<br />单位：显式时长；裸数字为秒，小数秒截断 | 否；仅 querysync 后续轮询前等待 | 实际轮次间隔还包含查询处理时间，不是严格等间隔的采样。零或不足 1 秒会形成零等待，可能增加源端压力；本项不控制历史初始阶段，也不是订阅推送频率。 |
+
+### 16.3 点表与映射 {#点表与映射}
+
+| 参数与类型 | 未设置时与单位 | 必填性及生效条件 | 使用说明 |
+| --- | --- | --- | --- |
+| <Link id="pspace-source-point-config-mode" /> `point_config_mode`<br />select_all_points 或 csv_config_file，严格区分大小写 | select_all_points<br />单位：无 | 否；选择点位规则或上传 CSV 映射 | 选择模式按枚举结果和规则生成模型；CSV 模式使用点表内的显式点 ID 和逐行映射。规则参数不能覆盖 CSV 的行；从选择模式改成 CSV 后，要重新检查点数、主键和目标子表，不能只改模式名称。 |
+| <Link id="pspace-source-csv-config-file" /> `csv_config_file`<br />实际采集主机可见的 UTF-8 CSV 文件路径，可带一个前导 @ | 无默认<br />单位：无 | csv_config_file 模式必填；CSV 点表模式 | 与 KingHistorian 不同，这里的文件不是 Base64 内容。文件必须存在且服务身份可读，相对路径相对于执行进程的工作目录；上传到浏览器不代表已经复制到所有执行节点。要使用本源的完整映射模板，检查 point_id、stable、tbname、类型和时间列；preview 下载不能代替这一步。 |
+| <Link id="pspace-source-super-table-expression" /> `super_table_expression`<br />超级表名称模板 | pspace_&#123;type&#125;<br />单位：无 | 否；仅选择模式 | 按实际的点类型展开，不覆盖 CSV 的 stable 列。检查展开后超级表的字段类型；不能靠统一的名称把不兼容的字符串、布尔和数值强行放进同一个值列。 |
+| <Link id="pspace-source-child-table-expression" /> `child_table_expression`<br />子表名称模板 | t_&#123;point_id&#125;<br />单位：无 | 否；仅选择模式 | 按点 ID 或名称展开；名称中的点和反引号会被替换，可能形成重名，不能只从原名称推断一一对应。先检查所有测试点的展开结果和目标端的唯一子表，不覆盖 CSV 的 tbname 列。 |
+| <Link id="pspace-source-table-primary-key" /> `table_primary_key`<br />original_ts、request_ts 或 received_ts | original_ts<br />单位：时间来源 | 否；仅选择模式 | 三者依次表示源记录时间、请求时间或接收时间。主键决定同点、同时间数据的覆盖行为；历史批量如果共用请求时刻，可能被压成同一个主键。回填时优先检查源时间，不要把更换主键当作修复时区问题或丢数问题。CSV 的时间列由点表本身定义。 |
+| <Link id="pspace-source-table-primary-key-alias" /> `table_primary_key_alias`<br />目标时间列名 | 依次随 original_ts/request_ts/received_ts 为 ts/qts/rts<br />单位：无 | 否；仅选择模式 | 它不固定全部为 ts，也不改变时间的来源。填写符合目标命名规则的列名，验收 SQL 要使用实际的列名；不能把界面的 ts 初值当作直接 DSN 的全部默认值。CSV 点表不使用这个规则覆盖时间列。 |
+| <Link id="pspace-source-value-col" /> `value_col`<br />目标值列名 | val<br />单位：无 | 否；仅选择模式 | 配置目标值列的名称，不指定源端的 DATA_TYPE，也不修复插件的上游转换；CSV 模式按逐行的 value_col 处理。改名后要更新验收 SQL，并检查目标端已有的结构。 |
+| <Link id="pspace-source-value-transform" /> `value_transform`<br />值转换表达式 | 不额外转换<br />单位：按业务表达式 | 否；仅选择模式的值列映射 | 转换作用于插件已经输出的值，不能恢复之前丢失的精度。先用已知的原值验证转换结果、类型和错误分支，再扩大范围；CSV 使用自身的 value_transform，不会被本键覆盖。 |
+| <Link id="pspace-source-quality-col" /> `quality_col`<br />目标质量列名 | quality<br />单位：无 | 否；仅选择模式 | 保存质量码，不是只保留合格质量的过滤开关。源端质量和值要分别检查，CSV 使用逐行的 quality_col；不要因为数值列有值就判断源端质量正常。 |
+| <Link id="pspace-source-custom-tags" /> `custom_tags`<br />类型::名称::模式，多项用英文分号分隔 | Name、LongName、Description，都为 VARCHAR(1024)<br />单位：无 | 否；仅选择模式 | 指定后按这个规则生成，不保证自动保留缺省的三个标签。名称、大小写、长度和路径转义要逐项验收；模板可以使用源端属性，不能直接套用 CSV 的 tag 列规则或其他源的 tags 语法。 |
+| <Link id="pspace-source-split-long-name" /> `split_long_name`<br />true 或 false | false<br />单位：无 | 否；选择模式及 full 模板下载 | 把 LongName 路径拆成 c0 等层级标签，按所选点的最大深度生成；同名的自定义标签优先，不会自动覆盖。CSV 采集使用点表本身的标签，不会因为这个键重新生成；点位范围变化后，要检查新的模板和目标结构。 |
+
+### 16.4 公共高级 {#公共高级}
+
+| 参数与类型 | 未设置时与单位 | 必填性及生效条件 | 使用说明 |
+| --- | --- | --- | --- |
+| <Link id="pspace-source-log-level" /> `log_level`<br />error、warn、info、debug 或 trace，小写 | 未设置时沿用插件日志配置<br />单位：无 | 否；插件启动并应用配置时 | 覆盖插件的日志级别，不是自动更改全部 taosX、代理或源服务器的日志。排障时只临时提高级别，检查实际输出和磁盘，结束后恢复；不要因为日志打印成功就认定源查询和目标写入完整。 |
+| <Link id="pspace-source-read-concurrency" /> `read_concurrency`<br />可解析非负整数 | 不设置<br />单位：并发候选 | 否；接受并转发配置，插件不用于源查询调度 | 不能用本键承诺提高历史读取并发、限制 SDK 请求或控制点位订阅。需要降低源端压力时，调整获准的点位、time_window 和 query_interval，并检查真实的源端负载；不要把表单的并发初值当作生效保证。 |
+| <Link id="pspace-source-write-concurrency" /> `write_concurrency`<br />可解析非负整数 | 不设置<br />单位：并发候选 | 否；接受并转发配置，插件不用于源查询调度 | 它不是本源的读写线程数，也不保证源端吞吐，不能代替目标写入侧的独立配置和验收。不要因为同名参数在其他连接器上有效，就给本任务增加并发。 |
+| <Link id="pspace-source-batch-size" /> `batch_size`<br />正整数，使用不超过 2147483647 的实际可分配值 | 1000<br />单位：插件输出记录数 | 否；插件向 taosX 输出数据的缓冲批次 | 控制插件的输出批次，不限制源 SDK 每次历史查询的最大行数，也不决定目标一次落盘或一个事务的行数。过大的值会增加内存压力；零或超范围的值不会因为能解析就可用。首次保留默认值，再按输出和主机负载比较。 |
+| <Link id="pspace-source-batch-timeout" /> `batch_timeout`<br />可解析非负整数 | 不设置<br />单位：解析定义为毫秒 | 否；接受并转发配置，插件不用于定时刷新输出或源查询控制 | 不能用这个值承诺低流量下定时发出一批，也不控制源查询超时或持续轮询的间隔。轮询等待使用 query_interval；历史和订阅的结果要分别验收，不要套用 Kafka 的批次超时。 |
+| <Link id="pspace-source-keep-raw-data" /> `keep_raw_data`<br />true 或 false | false<br />单位：无 | 否；正式采集插件的原始留存 | 启用后在实际读取主机上追加 TSV，保留源记录的时间、点 ID、名称、值和质量，用于受控排障。它不是所有失败行的归档、缓存、备份，也不能证明数据已经入库；要评估敏感数据和磁盘占用，停止排障后恢复配置，目录查看见运维说明。 |
+| <Link id="pspace-source-keep-raw-data-days" /> `keep_raw_data_days`<br />可解析非负整数 | 配置未设；插件辅助默认为 30，但未用于文件清理<br />单位：名称为天数，不能作为实际保留期限 | 否；接受并转发配置，未落实到留存清理路径 | 不保证按天自动删除旧文件，0 也不表示关闭留存或立即删除。要按独立的容量告警和批准的清理流程管理，不要套用 MQTT 按日删除或 AVEVA 按文件数量轮转的行为。 |
+| <Link id="pspace-source-keep-raw-data-dir" /> `keep_raw_data_dir`<br />实际采集主机目录路径 | 插件工作目录下 ./rawdata<br />单位：无 | 否；启用留存时建议显式指定；keep_raw_data=true 时 | 不会自动按任务隔离，建议每个任务使用独立的受控绝对目录，并授予服务身份必要的权限。文件按插件运行的当天追加为 rawdata-YYYY-MM-DD.tsv，不按每条业务数据的日期拆分；修改路径不会自动搬移旧数据，也不会创建备份或恢复位点。 |
+
+### 16.5 下载控制 {#下载控制}
+
+| 参数与类型 | 未设置时与单位 | 必填性及生效条件 | 使用说明 |
+| --- | --- | --- | --- |
+| <Link id="pspace-source-csv-format" /> `csv_format`<br />full 或 preview，严格区分大小写 | full<br />单位：无 | 否；服务端下载点表入口，不是正式采集模式 | full 生成完整的映射 CSV，preview 只生成点位元数据列表，不能直接代替 full 用于上传采集。下载后检查表头和点 ID，再按本源的规则编辑；这个键不会改变已经上传的点表或正在运行的任务。 |
+
+### 16.6 入口、留存与恢复 {#入口留存与恢复}
+
+`pspace_mode` 是枚举用的模式，`pspace_task_mode` 才选择正式采集。`csv_format=preview` 只下载元数据列表，不能代替完整的映射；CSV 路径不是 Base64 内容。CSV 中的 `type` 不会反向指定插件的输出类型，也不能恢复上游转换已经丢失的精度。要按指南分别检查源类型、实际输出、目标值和映射主键。
+
+历史和持续查询的窗口必须至少 1 秒，小数秒会被截断；持续模式不会因 `end_time` 停止。运行中的窗口边界不是持久断点，保存配置也不代表能从中断处恢复。保留原任务，先检查缺口，再用独立的短窗口补读；历史完整性和持续新值要分别验收。
+
+`keep_raw_data_days` 不保证按天自动清理；原始留存不是异常归档、备份，也不能证明数据已经写入。要在实际采集主机上查看文件、检查时区并设置容量告警，操作见 [查看 pSpace 原始留存](../08-operations/05-tuning-and-resources.md#查看-pspace-原始留存)。

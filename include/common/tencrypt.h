@@ -1,6 +1,8 @@
 /*
  * Copyright (c) 2019 TAOS Data, Inc. <jhtao@taosdata.com>
  *
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
  * This program is free software: you can use, redistribute, and/or modify
  * it under the terms of the GNU Affero General Public License, version 3
  * or later ("AGPL"), as published by the Free Software Foundation.
@@ -182,9 +184,20 @@ int32_t taosEncryptExistingCfgFiles(const char *dataDir);
  */
 int32_t taosWaitCfgKeyLoaded(void);
 
+/**
+ * taosk cluster key helpers: fingerprint, confirmed marker and backup.
+ * out buffers hold KEY_FINGERPRINT_HEX_LEN + 1 bytes.
+ */
+void    taosCalcKeyFingerprintEx(const char *svrKey, const char *dbKey, const char *cfgKey, const char *metaKey,
+                                 const char *dataKey, int32_t algorithm, int32_t keyVersion, char *out);
+void    taosCalcKeyFingerprint(char *out);  // fingerprint of the keys held in the global variables
+int32_t taosReadKeyConfirmed(char *fp);
+int32_t taosWriteKeyConfirmed(const char *fp);
+int32_t taosBackupKeyFiles(void);
+int32_t taosEnsureKeyConfirmed(void);  // write the marker if it is missing or stale
+
 #ifdef __cplusplus
 }
 #endif
 
 #endif /*_TD_COMMON_TENCRYPT_H_*/
-

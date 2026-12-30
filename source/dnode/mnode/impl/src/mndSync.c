@@ -1,6 +1,8 @@
 /*
  * Copyright (c) 2019 TAOS Data, Inc. <jhtao@taosdata.com>
  *
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
  * This program is free software: you can use, redistribute, and/or modify
  * it under the terms of the GNU Affero General Public License, version 3
  * or later ("AGPL"), as published by the Free Software Foundation.
@@ -15,12 +17,16 @@
 
 #define _DEFAULT_SOURCE
 #include "mndCluster.h"
+#include "mndMnode.h"
 #include "mndStream.h"
 #include "mndSync.h"
 #include "mndTrans.h"
+#include "mndTxn.h"
+#include "mndTxnSeq.h"
 #include "mndUser.h"
 #include "mndXnode.h"
 #include "mndToken.h"
+#include "tlogKeyOp.h"
 
 static int32_t mndSyncEqCtrlMsg(const SMsgCb *msgcb, SRpcMsg *pMsg) {
   if (pMsg == NULL || pMsg->pCont == NULL) {
@@ -103,7 +109,7 @@ static int32_t mndTransValidatePrepareStage(SMnode *pMnode, STrans *pTrans) {
     goto _OUT;
   }
 
-  mInfo("trans:%d, validate %d prepare actions.", pTrans->id, numOfActions);
+  mDebug("trans:%d, validate %d prepare actions.", pTrans->id, numOfActions);
 
   for (action = 0; action < numOfActions; ++action) {
     STransAction *pAction = taosArrayGet(pTrans->prepareActions, action);
@@ -165,12 +171,72 @@ _OUT:
   TAOS_RETURN(code);
 }
 
+// [Security fix for finding item 268] Validate the SSdbRaw header of a committed raft
+// entry against the frame that carries it. mndProcessWriteMsg is the mnode FSM apply
+// callback, i.e. the last gate before untrusted bytes reach the sdb decoders: an entry can
+// be appended by any peer that reaches the mnode listener (TDMT_SYNC_CLIENT_REQUEST) or
+// delivered by a node presenting a configured replica's SRaftId (AppendEntries), and every
+// replica applies it. The header was therefore never produced by this node and must be
+// checked before use:
+// 1. the 8-byte header must be fully present in the frame, otherwise reading type/dataLen
+//    is itself an over-read of the RPC buffer;
+// 2. the raw must describe a transaction. mndSyncPropose() is the only producer of mnode
+//    raft entries and it always proposes mndTransEncode() output (type SDB_TRANS), so any
+//    other type is either forged or a producer bug. Rejecting it here is what stops a raw
+//    of type SDB_VGROUP/SDB_DNODE/... from being handed to sdbWriteWithoutFree, which
+//    would dispatch on that type and insert/update/delete rows in the INT32-keyed metadata
+//    tables directly, bypassing the transaction machinery;
+// 3. dataLen must not claim more bytes than the frame actually carries. Every sdbGetRaw*
+//    getter bounds its reads by pRaw->dataLen alone, so an oversized dataLen makes
+//    mndTransDecode (and mndTransUpdateActions downstream) read past the RPC buffer.
+// The bound is "<=" rather than "==" so that a future producer appending padding cannot
+// wedge the apply loop on every replica; trailing bytes are harmless because all reads are
+// bounded by dataLen.
+static int32_t mndValidateApplyRaw(const SRpcMsg *pMsg) {
+  if (pMsg == NULL || pMsg->pCont == NULL) {
+    mError("vgId:1, invalid sync apply msg since the content is empty, apply msg:%p", pMsg);
+    return TSDB_CODE_INVALID_MSG;
+  }
+
+  if (pMsg->contLen < (int32_t)sizeof(SSdbRaw)) {
+    mError("vgId:1, invalid sync apply msg since contLen:%d is shorter than a raw header:%d", pMsg->contLen,
+           (int32_t)sizeof(SSdbRaw));
+    return TSDB_CODE_INVALID_MSG;
+  }
+
+  const SSdbRaw *pRaw = (const SSdbRaw *)pMsg->pCont;
+  if (pRaw->type != SDB_TRANS) {
+    mError("vgId:1, invalid sync apply msg since raw type:%s(%d) is not %s(%d)", sdbTableName(pRaw->type), pRaw->type,
+           sdbTableName(SDB_TRANS), SDB_TRANS);
+    return TSDB_CODE_INVALID_MSG;
+  }
+
+  int32_t maxDataLen = pMsg->contLen - (int32_t)sizeof(SSdbRaw);
+  if (pRaw->dataLen < 0 || pRaw->dataLen > maxDataLen) {
+    mError("vgId:1, invalid sync apply msg since raw dataLen:%d is out of range [0, %d]", pRaw->dataLen, maxDataLen);
+    return TSDB_CODE_INVALID_MSG;
+  }
+
+  return 0;
+}
+
 int32_t mndProcessWriteMsg(SMnode *pMnode, SRpcMsg *pMsg, SFsmCbMeta *pMeta) {
   SSyncMgmt *pMgmt = &pMnode->syncMgmt;
   SSdbRaw   *pRaw = pMsg->pCont;
   STrans    *pTrans = NULL;
   int32_t    code = -1;
-  int32_t    transId = sdbGetIdFromRaw(pMnode->pSdb, pRaw);
+  int32_t    transId = 0;
+
+  // [Security fix for finding item 268] Validate the untrusted raw header before it is
+  // dereferenced by sdbGetIdFromRaw or decoded by mndTransValidate. A raw failing any
+  // check is rejected: nothing is written to sdb and pMeta->code reports the failure.
+  code = mndValidateApplyRaw(pMsg);
+  if (code != 0) {
+    pMeta->code = code;
+    goto _OUT;
+  }
+
+  transId = sdbGetIdFromRaw(pMnode->pSdb, pRaw);
 
   if (transId <= 0) {
     mError("trans:%d, invalid commit msg, cache transId:%d seq:%" PRId64, transId, pMgmt->transId, pMgmt->transSeq);
@@ -179,9 +245,9 @@ int32_t mndProcessWriteMsg(SMnode *pMnode, SRpcMsg *pMsg, SFsmCbMeta *pMeta) {
   }
 
   mInfo("trans:%d, process sync proposal, saved:%d code:0x%x, apply index:%" PRId64 " term:%" PRIu64 " config:%" PRId64
-        " role:%s raw:%p sec:%d seq:%" PRId64,
+        " role:%s raw:%p contLen:%d dataLen:%d sec:%d seq:%" PRId64,
         transId, pMgmt->transId, pMeta->code, pMeta->index, pMeta->term, pMeta->lastConfigIndex, syncStr(pMeta->state),
-        pRaw, pMgmt->transSec, pMgmt->transSeq);
+        pRaw, pMsg->contLen, pRaw->dataLen, pMgmt->transSec, pMgmt->transSeq);
 
   code = mndTransValidate(pMnode, pRaw);
   if (code != 0) {
@@ -210,17 +276,13 @@ int32_t mndProcessWriteMsg(SMnode *pMnode, SRpcMsg *pMsg, SFsmCbMeta *pMeta) {
     goto _OUT;
   }
 
-  if (pTrans->stage == TRN_STAGE_PREPARE) {
-    bool continueExec = mndTransPerformPrepareStage(pMnode, pTrans, false);
-    if (!continueExec) {
-      if (terrno != 0) code = terrno;
-      goto _OUT;
-    }
+  code = mndTransApplySync(pMnode, pTrans);
+  if (code != 0) {
+    pMeta->code = code;
+    mError("trans:%d, failed to apply stage:%d at index:%" PRId64 " since %s",
+           transId, pTrans->stage, pMeta->index, tstrerror(code));
+    goto _OUT;
   }
-
-  mInfo("trans:%d, refresh transaction in process write msg", transId);
-  mndTransRefresh(pMnode, pTrans);
-  mInfo("trans:%d, refresh transaction in process write msg finished", transId);
 
   sdbSetApplyInfo(pMnode->pSdb, pMeta->index, pMeta->term, pMeta->lastConfigIndex);
   code = sdbWriteFile(pMnode->pSdb, tsMndSdbWriteDelta);
@@ -249,7 +311,7 @@ static int32_t mndPostMgmtCode(SMnode *pMnode, int32_t code) {
   if (pMgmt->errCode != 0) {
     mError("trans:%d, failed to propose since %s, post sem", transId, tstrerror(pMgmt->errCode));
   } else {
-    mInfo("trans:%d, is proposed and post sem, seq:%" PRId64, transId, pMgmt->transSeq);
+    mDebug("trans:%d, is proposed and post sem, seq:%" PRId64, transId, pMgmt->transSeq);
   }
 
 _OUT:
@@ -302,21 +364,35 @@ static int32_t mndSyncGetSnapshotInfo(const SSyncFSM *pFsm, SSnapshot *pSnapshot
   return 0;
 }
 
-void mndRestoreFinish(const SSyncFSM *pFsm, const SyncIndex commitIdx) {
-  SMnode *pMnode = pFsm->data;
-
+static void mndRestoreOnlineState(SMnode *pMnode) {
   if (!pMnode->deploy) {
     if (!pMnode->restored) {
       mInfo("vgId:1, sync restore finished, and will handle outstanding transactions");
-      mndTransPullup(pMnode);
       mndSetRestored(pMnode, true);
+      // Restore-finish runs on the Raft FSM thread.  Pulling up a pending
+      // transaction there would execute XNode commit/rollback logic outside
+      // mnode-write (and can recursively wait for the same sync thread).
+      // Post the existing transaction-timer message instead; its handler is
+      // consumed by the single write worker after restore has become visible.
+      SRpcMsg pullupMsg = {.msgType = TDMT_MND_TRANS_TIMER, .info.notFreeAhandle = 1};
+      int32_t pullupCode = tmsgPutToQueue(&pMnode->msgCb, WRITE_QUEUE, &pullupMsg);
+      if (pullupCode != TSDB_CODE_SUCCESS) {
+        mError("vgId:1, failed to queue transaction pullup after restore since %s", tstrerror(pullupCode));
+      }
     } else {
       mInfo("vgId:1, sync restore finished, repeat call");
     }
   } else {
     mInfo("vgId:1, sync restore finished");
   }
-  int32_t code = mndRefreshUserIpWhiteList(pMnode);
+
+  int32_t code = mndTxnSeqPrepare(pMnode);
+  if (code != 0) {
+    mError("vgId:1, failed to prepare txn seq since %s", tstrerror(code));
+    mndSetRestored(pMnode, false);
+  }
+
+  code = mndRefreshUserIpWhiteList(pMnode);
   if (code != 0) {
     mError("vgId:1, failed to refresh user ip white list since %s", tstrerror(code));
     mndSetRestored(pMnode, false);
@@ -333,6 +409,13 @@ void mndRestoreFinish(const SSyncFSM *pFsm, const SyncIndex commitIdx) {
     mError("vgId:1, failed to rebuild token cache since %s", tstrerror(code));
     mndSetRestored(pMnode, false);
   }
+}
+
+void mndRestoreFinish(const SSyncFSM *pFsm, const SyncIndex commitIdx) {
+  SMnode *pMnode = pFsm->data;
+  if (!pMnode->walReplayOnly) {
+    mndRestoreOnlineState(pMnode);
+  }
 
   SyncIndex fsmIndex = mndSyncAppliedIndex(pFsm);
   if (commitIdx != fsmIndex) {
@@ -342,14 +425,58 @@ void mndRestoreFinish(const SSyncFSM *pFsm, const SyncIndex commitIdx) {
   }
 }
 
+static int32_t mndTriggerEnsureDefault(SMnode *pMnode) {
+  SRpcMsg rpcMsg = {.msgType = TDMT_MND_ENSURE_DEFAULT, .info.ahandle = 0, .info.notFreeAhandle = 1};
+  SEpSet  epSet = {0};
+  mndGetMnodeEpSet(pMnode, &epSet);
+  int32_t code = tmsgSendReq(&epSet, &rpcMsg);
+  if (code != 0) {
+    mError("vgId:1, failed to trigger ensure-default since %s", tstrerror(code));
+  } else {
+    mInfo("vgId:1, ensure-default request posted to write queue");
+  }
+  TAOS_RETURN(code);
+}
+
+int32_t mndProcessEnsureDefaultReq(SRpcMsg *pReq) {
+  SMnode *pMnode = pReq->info.node;
+  int32_t code = sdbEnsureDefaultData(pMnode->pSdb);
+  if (code != 0) {
+    mError("failed to ensure default data since %s", tstrerror(code));
+  } else {
+    mInfo("ensure default data finished");
+  }
+  TAOS_RETURN(code);
+}
+
 void mndAfterRestored(const SSyncFSM *pFsm, const SyncIndex commitIdx) {
   SMnode *pMnode = pFsm->data;
+  if (pMnode->walReplayOnly) return;
 
   if (!pMnode->deploy) {
     if (sdbAfterRestored(pMnode->pSdb) != 0) {
       mError("failed to prepare sdb while start mnode");
     }
     mInfo("vgId:1, sync restore finished and restore sdb success");
+
+    // Ensure default data only for an interrupted first deploy: a lone single-dnode
+    // cluster. Two guards, both required:
+    //   1. raft replicaNum == 1: a single-member group, which never takes the
+    //      "reset sdb -> receive snapshot" join path.
+    //   2. sdbGetSize(SDB_DNODE) <= 1: only one dnode in sdb, so it is a real
+    //      first deploy, not a multi-node cluster scaled down to a single mnode.
+    // Exception path guard 1 blocks: a joining replica resets its sdb and only
+    // gets the snapshot AFTER mndAfterRestored runs, so SDB_DNODE reads 0 here and
+    // (2) alone would falsely fire. Such a replica always joins a >=2 member group
+    // (replicaNum >= 2), so (1) rules it out; within replicaNum == 1 no reset
+    // happens and SDB_DNODE is trustworthy. The ensure pass creates transactions,
+    // so post it to the write worker.
+    if (pMnode->selfDnodeId <= 1 && sdbGetSize(pMnode->pSdb, SDB_DNODE) <= 1) {
+      SSyncCfg cfg = {0};
+      if (syncNodeGetConfig(pMnode->syncMgmt.sync, &cfg) == 0 && cfg.replicaNum == 1) {
+        (void)mndTriggerEnsureDefault(pMnode);
+      }
+    }
   }
 }
 
@@ -390,7 +517,9 @@ int32_t mndSnapshotDoWrite(const SSyncFSM *pFsm, void *pWriter, void *pBuf, int3
 }
 
 static void mndBecomeFollower(const SSyncFSM *pFsm) {
-  SMnode    *pMnode = pFsm->data;
+  SMnode *pMnode = pFsm->data;
+  if (pMnode->walReplayOnly) return;
+
   SSyncMgmt *pMgmt = &pMnode->syncMgmt;
   mInfo("vgId:1, becomefollower callback");
 
@@ -412,7 +541,9 @@ static void mndBecomeFollower(const SSyncFSM *pFsm) {
 }
 
 static void mndBecomeLearner(const SSyncFSM *pFsm) {
-  SMnode    *pMnode = pFsm->data;
+  SMnode *pMnode = pFsm->data;
+  if (pMnode->walReplayOnly) return;
+
   SSyncMgmt *pMgmt = &pMnode->syncMgmt;
   mInfo("vgId:1, become learner");
 
@@ -434,11 +565,15 @@ static void mndBecomeLearner(const SSyncFSM *pFsm) {
 }
 
 static void mndBecomeLeader(const SSyncFSM *pFsm) {
-  mInfo("vgId:1, becomeleader callback");
   SMnode *pMnode = pFsm->data;
+  if (pMnode->walReplayOnly) return;
 
+  mInfo(KEYOP("mnode-leader-elect", "START") "vgId:1, becomeleader callback");
+  mndTxnHandleBecomeLeader(pMnode);
   msmHandleBecomeLeader(pMnode);
   mndXnodeHandleBecomeLeader(pMnode);
+
+  mInfo(KEYOP("mnode-leader-elect", "END") "vgId:1, this node is now leader");
 }
 
 static bool mndApplyQueueEmpty(const SSyncFSM *pFsm) {
@@ -499,6 +634,8 @@ int32_t mndInitSync(SMnode *pMnode) {
   pMgmt->transSec = 0;
   pMgmt->transSeq = 0;
   (void)taosThreadMutexUnlock(&pMgmt->lock);
+
+  mndSetMsgHandle(pMnode, TDMT_MND_ENSURE_DEFAULT, mndProcessEnsureDefaultReq);
 
   SSyncInfo syncInfo = {
       .snapshotStrategy = SYNC_STRATEGY_STANDARD_SNAPSHOT,
@@ -606,20 +743,20 @@ int32_t mndSyncPropose(SMnode *pMnode, SSdbRaw *pRaw, int32_t transId) {
   pMgmt->errCode = 0;
 
   if (pMgmt->transId != 0) {
-    mError("trans:%d, can't be proposed since trans:%d already waiting for confirm", transId, pMgmt->transId);
+    mError("trans:%d, cannot be proposed since trans:%d already waiting for confirm", transId, pMgmt->transId);
     (void)taosThreadMutexUnlock(&pMgmt->lock);
     rpcFreeCont(req.pCont);
     TAOS_RETURN(TSDB_CODE_MND_LAST_TRANS_NOT_FINISHED);
   }
 
-  mInfo("trans:%d, will be proposed", transId);
+  mDebug("trans:%d, will be proposed", transId);
   pMgmt->transId = transId;
   pMgmt->transSec = taosGetTimestampSec();
 
   int64_t seq = 0;
   int32_t code = syncPropose(pMgmt->sync, &req, false, &seq);
   if (code == 0) {
-    mInfo("trans:%d, is proposing and wait sem, seq:%" PRId64, transId, seq);
+    mDebug("trans:%d, is proposing and wait sem, seq:%" PRId64, transId, seq);
     pMgmt->transSeq = seq;
     (void)taosThreadMutexUnlock(&pMgmt->lock);
     code = tsem_wait(&pMgmt->syncSem);

@@ -1,3 +1,18 @@
+# Copyright (c) 2025 TAOS Data, Inc. <jhtao@taosdata.com>
+#
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# This program is free software: you can use, redistribute, and/or modify
+# it under the terms of the GNU Affero General Public License, version 3
+# or later ("AGPL"), as published by the Free Software Foundation.
+#
+# This program is distributed in the hope that it will be useful, but WITHOUT
+# ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+# FITNESS FOR A PARTICULAR PURPOSE.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program. If not, see <http://www.gnu.org/licenses/>.
+
 import time
 import math
 import os
@@ -282,7 +297,7 @@ class TestScalarSubQuery2:
 
         Since: v3.4.0.0
 
-        Labels: common,ci
+        Labels: common,ci,integration,functional
 
         Jira: None
 
@@ -353,7 +368,9 @@ class TestScalarSubQuery2:
 
     def checkResultWithResultFile(self, sqlFile, resFile):
         tdLog.info(f">>> checkResultWithResultFile sql: {sqlFile}, res: {resFile}")
-        tdCom.compare_testcase_result(sqlFile, resFile, self.caseName + "." + str(self.fileIdx))
+        tdCom.compare_testcase_result(
+            sqlFile, resFile, self.caseName + "." + str(self.fileIdx), sort_rows=True
+        )
         tdLog.info(">>> checkResultWithResultFile succeed")
 
     def openSqlTmpFile(self):

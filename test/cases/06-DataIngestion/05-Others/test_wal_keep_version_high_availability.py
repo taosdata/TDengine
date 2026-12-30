@@ -1,10 +1,25 @@
+# Copyright (c) 2025 TAOS Data, Inc. <jhtao@taosdata.com>
+#
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# This program is free software: you can use, redistribute, and/or modify
+# it under the terms of the GNU Affero General Public License, version 3
+# or later ("AGPL"), as published by the Free Software Foundation.
+#
+# This program is distributed in the hope that it will be useful, but WITHOUT
+# ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+# FITNESS FOR A PARTICULAR PURPOSE.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program. If not, see <http://www.gnu.org/licenses/>.
+
 import glob
 import os
 import time
-import json
 import threading
 
 from new_test_framework.utils import tdLog, tdSql, sc, tdDnodes,clusterComCheck
+from new_test_framework.utils.walUtil import read_current_wal_meta
 
 
 class TestWalKeepVersionTrim:
@@ -28,7 +43,7 @@ class TestWalKeepVersionTrim:
 
         Since: v3.3.6.31
 
-        Labels: common,ci
+        Labels: common,ci,integration,functional
 
         Jira: TS-7567
 
@@ -104,22 +119,13 @@ class TestWalKeepVersionTrim:
         
         tdLog.info(f"walPath: {walPath}")
         
-        # Find meta-ver file (exclude .tmp files, match pattern meta-ver or meta-ver*)
-        meta_ver_file = None
-        if os.path.exists(walPath):
-            for filename in os.listdir(walPath):
-                # Match meta-ver or meta-ver<number>, but not meta-ver.tmp
-                if filename.startswith("meta-ver") and not filename.endswith(".tmp"):
-                    meta_ver_file = os.path.join(walPath, filename)
-                    tdLog.info(f"Found meta-ver file: {filename}")
-                    break
-        
-        if not meta_ver_file:
-            tdLog.exit(f"meta-ver file not found in {walPath}")
-        
+        try:
+            filename, meta_data = read_current_wal_meta(walPath)
+        except FileNotFoundError as error:
+            tdLog.exit(str(error))
+            raise
 
-        with open(meta_ver_file, 'r') as f:
-            meta_data = json.load(f)
-            first_ver = int(meta_data['meta']['firstVer'])
-            tdLog.info(f"firstVer from {os.path.basename(meta_ver_file)}: {first_ver}")
-            return first_ver
+        tdLog.info(f"Found meta-ver file: {filename}")
+        first_ver = int(meta_data["meta"]["firstVer"])
+        tdLog.info(f"firstVer from {filename}: {first_ver}")
+        return first_ver

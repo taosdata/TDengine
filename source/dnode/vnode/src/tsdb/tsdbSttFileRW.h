@@ -1,6 +1,8 @@
 /*
  * Copyright (c) 2019 TAOS Data, Inc. <jhtao@taosdata.com>
  *
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
  * This program is free software: you can use, redistribute, and/or modify
  * it under the terms of the GNU Affero General Public License, version 3
  * or later ("AGPL"), as published by the Free Software Foundation.
@@ -41,6 +43,7 @@ typedef TARRAY2(SSttFileReader *) TSttFileReaderArray;
 // SSttFileReader
 int32_t tsdbSttFileReaderOpen(const char *fname, const SSttFileReaderConfig *config, SSttFileReader **reader);
 void    tsdbSttFileReaderClose(SSttFileReader **reader);
+void    tsdbSttFileReaderTrimBuffers(SSttFileReader *reader);
 
 // SSttSegReader
 int32_t tsdbSttFileReadSttBlk(SSttFileReader *reader, const TSttBlkArray **sttBlkArray);
@@ -50,6 +53,17 @@ int32_t tsdbSttFileReadTombBlk(SSttFileReader *reader, const TTombBlkArray **del
 int32_t tsdbSttFileReadBlockData(SSttFileReader *reader, const SSttBlk *sttBlk, SBlockData *bData);
 int32_t tsdbSttFileReadBlockDataByColumn(SSttFileReader *reader, const SSttBlk *sttBlk, SBlockData *bData,
                                          STSchema *pTSchema, int16_t cids[], int32_t ncid);
+int32_t tsdbSttFileLoadScanBlock(SSttFileReader *reader, const SSttBlk *sttBlk, SBlockDataInfo *pSlot,
+                                STSchema *pSchema, int16_t cids[], int32_t ncid, bool shareData, bool *pCacheHit);
+void    tsdbSttFileReleaseScanBlock(SBlockDataInfo *pSlot);
+SBlockData *tsdbScanBlockCacheLookup(STsdb *pTsdb, const void *key, size_t keyLen, LRUHandle **ppHandle);
+SLRUCache *tsdbGetScanBlockCache(STsdb *pTsdb);
+bool    tsdbReservePendingScanCache(STsdb *pTsdb, int64_t bytes);
+void    tsdbReleasePendingScanCache(STsdb *pTsdb, int64_t bytes);
+SBlockData *tsdbScanBlockCacheStore(STsdb *pTsdb, const void *key, size_t keyLen, SBlockData *pData,
+                                   LRUHandle **ppHandle);
+void    tsdbScanBlockCacheRelease(STsdb *pTsdb, LRUHandle *pHandle);
+void    tsdbDisableScanBlockCache(STsdb *pTsdb);
 int32_t tsdbSttFileReadStatisBlock(SSttFileReader *reader, const SStatisBlk *statisBlk, STbStatisBlock *sData);
 int32_t tsdbSttFileReadTombBlock(SSttFileReader *reader, const STombBlk *delBlk, STombBlock *dData);
 
@@ -75,19 +89,22 @@ int32_t tsdbFileWriteSttBlk(STsdbFD *fd, const TSttBlkArray *sttBlkArray, SFData
                             SEncryptData *encryptData);
 int32_t tsdbFileWriteSttFooter(STsdbFD *fd, const SSttFooter *footer, int64_t *fileSize, SEncryptData *encryptData);
 
+struct SThrottle;  // full definition in tsdbDataFileRW.h
+
 struct SSttFileWriterConfig {
-  STsdb    *tsdb;
-  int32_t   maxRow;
-  int32_t   szPage;
-  int8_t    cmprAlg;
-  int64_t   compactVersion;
-  int32_t   expLevel;
-  int32_t   fid;
-  int64_t   cid;
-  int32_t   level;
-  SSkmInfo *skmTb;
-  SSkmInfo *skmRow;
-  SBuffer  *buffers;
+  STsdb           *tsdb;
+  int32_t          maxRow;
+  int32_t          szPage;
+  int8_t           cmprAlg;
+  int64_t          compactVersion;
+  int32_t          expLevel;
+  int32_t          fid;
+  int64_t          cid;
+  int32_t          level;
+  struct SThrottle *throttle;  // write throttle, may be NULL (no limit)
+  SSkmInfo        *skmTb;
+  SSkmInfo        *skmRow;
+  SBuffer         *buffers;
 };
 
 #ifdef __cplusplus

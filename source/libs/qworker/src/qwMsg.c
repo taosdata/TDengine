@@ -1,3 +1,20 @@
+/*
+ * Copyright (c) 2022 TAOS Data, Inc. <jhtao@taosdata.com>
+ *
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
+ * This program is free software: you can use, redistribute, and/or modify
+ * it under the terms of the GNU Affero General Public License, version 3
+ * or later ("AGPL"), as published by the Free Software Foundation.
+ *
+ * This program is distributed in the hope that it will be useful, but WITHOUT
+ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with this program. If not, see <http://www.gnu.org/licenses/>.
+ */
+
 #include "qwMsg.h"
 #include "dataSinkMgt.h"
 #include "executor.h"
@@ -6,6 +23,7 @@
 #include "qwInt.h"
 #include "qworker.h"
 #include "tcommon.h"
+#include "tdatablock.h"
 #include "tmsg.h"
 #include "tname.h"
 #include "tgrant.h"
@@ -43,11 +61,76 @@ void qwBuildFetchRsp(void *msg, SOutputData *input, int32_t len, int32_t rawData
   rsp->numOfBlocks = htonl(input->numOfBlocks);
 }
 
+void qwReleaseFetchRspPayload(SQWTaskCtx *ctx, void *msg) {
+  if (NULL == ctx || NULL == ctx->sinkHandle || NULL == msg || !ctx->localBlockSink) {
+    return;
+  }
+
+  const SRetrieveTableRsp *pRsp = (const SRetrieveTableRsp *)msg;
+  int32_t                  numOfBlocks = (int32_t)ntohl((uint32_t)pRsp->numOfBlocks);
+  if (numOfBlocks <= 0 || pRsp->compressed != 0) {
+    return;
+  }
+
+  /*
+   * Only a local-block sink owns pointers inside a response. Its payload is a sequence of fixed
+   * [compLen, rawLen][SLocalFetchBlock] units. Anything else (an encoded response, an error, or a
+   * malformed frame) is plain bytes owned by the caller and must not be interpreted as pointers.
+   */
+  const int64_t unitLen = PAYLOAD_PREFIX_LEN + (int64_t)sizeof(SLocalFetchBlock);
+  int64_t       total = (int64_t)ntohl((uint32_t)pRsp->payloadLen);
+  if (total != (int64_t)ntohl((uint32_t)pRsp->compLen) || total != unitLen * numOfBlocks) {
+    return;
+  }
+
+  const char *pPayload = pRsp->data;
+  const char *pEnd = pPayload + total;
+  /* Validate every frame before releasing anything so a malformed response cannot partially
+   * release pointers it does not actually own. */
+  const char* pFrame = pPayload;
+  for (int32_t i = 0; i < numOfBlocks; ++i) {
+    if (pEnd - pFrame < unitLen) {
+      qError("%s truncated local block frame, blocks:%d, index:%d", __func__, numOfBlocks, i);
+      return;
+    }
+    int32_t frameLen = 0;
+    int32_t frameRawLen = 0;
+    memcpy(&frameLen, pFrame, sizeof(frameLen));
+    memcpy(&frameRawLen, pFrame + sizeof(frameLen), sizeof(frameRawLen));
+    if (frameLen != (int32_t)sizeof(SLocalFetchBlock) ||
+        frameRawLen != (int32_t)sizeof(SLocalFetchBlock)) {
+      qError("%s unexpected local block frame length, blocks:%d, index:%d, len:%d, raw:%d", __func__,
+             numOfBlocks, i, frameLen, frameRawLen);
+      return;
+    }
+    SLocalFetchBlock local = {0};
+    memcpy(&local, pFrame + PAYLOAD_PREFIX_LEN, sizeof(local));
+    if (local.magic != LOCAL_FETCH_BLOCK_MAGIC || local.pBlock == NULL) {
+      qError("%s local block frame magic mismatch or missing block, blocks:%d, index:%d", __func__,
+             numOfBlocks, i);
+      return;
+    }
+    pFrame += unitLen;
+  }
+  for (int32_t i = 0; i < numOfBlocks; ++i) {
+    SLocalFetchBlock local = {0};
+    memcpy(&local, pPayload + PAYLOAD_PREFIX_LEN, sizeof(local));
+    dsReleaseOutputData(ctx->sinkHandle, &local);
+    pPayload += unitLen;
+  }
+}
+
 void qwFreeFetchRsp(SQWTaskCtx *ctx, void *msg) {
   if (NULL == msg) {
     return;
   }
-  
+
+  // The response is being dropped instead of delivered, so whatever its payload owns has to be let
+  // go of as well. Whether that is anything at all is the sink's business: a payload of encoded bytes
+  // owns nothing, one that carries a handed-over block owns the block. Asking keeps qworker from
+  // having to know which is which.
+  qwReleaseFetchRspPayload(ctx, msg);
+
   if (NULL == ctx || !ctx->localExec) {
     rpcFreeCont(msg);
   }
@@ -66,15 +149,13 @@ int32_t qwCloneSubQRsp(QW_FPARAMS_DEF, SQWTaskCtx *ctx, void** ppRes, int32_t* d
 
   *ppRes = pRsp;
   *dataLen = pItem->dataLen;
-  int32_t code = ctx->subQRes.code;
-  
-  QW_TASK_DLOG("subQ task got res from rspList, rsp:%p, dataLen:%d, code:%d", *ppRes, *dataLen, code);
+  QW_TASK_DLOG("subQ task got res from rspList, rsp:%p, dataLen:%d", *ppRes, *dataLen);
 
   if (toFetch) {
     *toFetch = false;
   }
 
-  return code;
+  return TSDB_CODE_SUCCESS;
 }
 
 int32_t qwSaveSubQueryFetchRsp(QW_FPARAMS_DEF, SQWTaskCtx *ctx, SQWRspItem* pItem, void* rsp, int32_t dataLen, int32_t code) {
@@ -87,7 +168,7 @@ int32_t qwSaveSubQueryFetchRsp(QW_FPARAMS_DEF, SQWTaskCtx *ctx, SQWRspItem* pIte
 
   SRetrieveTableRsp* pRsp = NULL;
   if (rsp && dataLen >= 0) {
-    int32_t tcode = qwMallocFetchRsp(!ctx->localExec, dataLen, &pRsp);
+    int32_t tcode = qwMallocFetchRsp(!ctx->localExec || !QW_IS_SCALAR_SUBQ(ctx), dataLen, &pRsp);
     if (tcode) {
       QW_TASK_ELOG("qwMallocFetchRsp size %d, localExec:%d failed, error:%s", dataLen, ctx->localExec, tstrerror(tcode));
       return tcode;
@@ -115,96 +196,68 @@ int32_t qwChkSaveScalarSubQRsp(QW_FPARAMS_DEF, SQWTaskCtx *ctx, void* rsp, int32
   return code;
 }
 
-int32_t qwSaveAndHandleWailtList(QW_FPARAMS_DEF, SQWTaskCtx *ctx, SQWRspItem* newItem, bool fetchDone) {
-  int32_t code = 0;
-  
-  taosWWaitLockLatch(&ctx->subQRes.lock);
-  if (NULL == taosArrayPush(ctx->subQRes.rspList, newItem)) {
-    qwFreeFetchRsp(ctx, newItem->rsp);
-    QW_TASK_ELOG("taosArrayPush SQWRspItem to list failed, error:%s", tstrerror(terrno));
-    code = terrno;
-    if (TSDB_CODE_SUCCESS == ctx->subQRes.code) {
-      ctx->subQRes.code = code;
-    }
+static int32_t qwCacheSubQBlock(QW_FPARAMS_DEF, SQWTaskCtx* ctx, void* rsp, int32_t dataLen) {
+  SQWRspItem item = {0};
+  SQWSubQRes* pSub = &ctx->subQRes;
+  if (NULL == pSub->rspList) {
+    pSub->rspList = taosArrayInit(32, sizeof(SQWRspItem));
+    if (NULL == pSub->rspList) return terrno;
   }
-
-  ctx->subQRes.fetchDone = fetchDone;
-
-  QW_TASK_DLOG("%s code:%d, fetchDone:%d, rspListSize:%d", __func__, ctx->subQRes.code, fetchDone, (int32_t)taosArrayGetSize(ctx->subQRes.rspList));
-
-  int32_t waitNum = taosArrayGetSize(ctx->subQRes.waitList);
-  if (TSDB_CODE_SUCCESS != ctx->subQRes.code) {
-    for (int32_t i = 0; i < waitNum; ++i) {
-      SQWWaitItem* pWaitItem = taosArrayGet(ctx->subQRes.waitList, i);
-      code = qwBuildAndSendFetchRsp(ctx, pWaitItem->reqMsgType + 1, &pWaitItem->connInfo, NULL, 0, ctx->subQRes.code);
-    }
-
-    taosArrayClear(ctx->subQRes.waitList);
-
-    taosWUnLockLatch(&ctx->subQRes.lock);
-
-    return ctx->subQRes.code;
+  QW_ERR_RET(qwSaveSubQueryFetchRsp(QW_FPARAMS(), ctx, &item, rsp, dataLen, TSDB_CODE_SUCCESS));
+  if (NULL == taosArrayPush(pSub->rspList, &item)) {
+    int32_t code = terrno;
+    rpcFreeCont(item.rsp);
+    return code;
   }
-
-  void* pRsp = NULL;
-  int32_t dataLen = 0;
-  for (int32_t i = 0; i < waitNum; ++i) {
-    SQWWaitItem* pWaitItem = taosArrayGet(ctx->subQRes.waitList, i);
-    SQWRspItem* pRspItem = taosArrayGet(ctx->subQRes.rspList, pWaitItem->blockIdx);
-    if (NULL == pRspItem) {
-      ctx->subQRes.code = TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
-      QW_TASK_ELOG("subQ srcTask 0x%" PRIx64 " with invalid blockIdx %" PRIu64 ", currentBlockNum:%d", 
-        pWaitItem->srcTaskId, pWaitItem->blockIdx, (int32_t)taosArrayGetSize(ctx->subQRes.rspList));
-        
-      code = qwBuildAndSendFetchRsp(ctx, pWaitItem->reqMsgType + 1, &pWaitItem->connInfo, NULL, 0, ctx->subQRes.code);
-      if (TSDB_CODE_SUCCESS != code && TSDB_CODE_SUCCESS == ctx->subQRes.code) {
-        ctx->subQRes.code = code;
-      }
-
-      continue;
-    }
-    
-    code = qwCloneSubQRsp(QW_FPARAMS(), ctx, &pRsp, &dataLen, NULL, pRspItem);
-    if (TSDB_CODE_SUCCESS != code && TSDB_CODE_SUCCESS == ctx->subQRes.code) {
-      ctx->subQRes.code = code;
-    }
-    code = qwBuildAndSendFetchRsp(ctx, pWaitItem->reqMsgType + 1, &pWaitItem->connInfo, (SRetrieveTableRsp*)pRsp, dataLen, ctx->subQRes.code);
-    if (TSDB_CODE_SUCCESS != code && TSDB_CODE_SUCCESS == ctx->subQRes.code) {
-      ctx->subQRes.code = code;
-    }
-  }
-
-  taosArrayClear(ctx->subQRes.waitList);
-
-  taosWUnLockLatch(&ctx->subQRes.lock);
-
-  return ctx->subQRes.code;
+  return TSDB_CODE_SUCCESS;
 }
 
-int32_t qwChkSaveNonScalarSubQRsp(QW_FPARAMS_DEF, SQWTaskCtx *ctx, void* rsp, int32_t dataLen, int32_t code, bool queryEnd) {
-  if (NULL == rsp || TSDB_CODE_SUCCESS != code) {
-    ctx->subQRes.code = code;
-    return code;
+int32_t qwChkSaveNonScalarSubQRsp(QW_FPARAMS_DEF, SQWTaskCtx* ctx, void* rsp, int32_t dataLen, int32_t code,
+                                  bool queryEnd) {
+  if (NULL == rsp && TSDB_CODE_SUCCESS == code) return TSDB_CODE_SUCCESS;
+
+  SQWSubQRes* pSub = &ctx->subQRes;
+  taosWWaitLockLatch(&pSub->lock);
+  if (pSub->code) {
+    code = pSub->code;
+  } else if (TSDB_CODE_SUCCESS == code) {
+    code = qwCacheSubQBlock(QW_FPARAMS(), ctx, rsp, dataLen);
   }
-  
-  if (NULL == ctx->subQRes.rspList) {
-    ctx->subQRes.rspList = taosArrayInit(32, sizeof(SQWRspItem));
-    if (NULL == ctx->subQRes.rspList) {
-      QW_TASK_ELOG("taosArrayInit SQWRspItem list failed, error:%s", tstrerror(terrno));
-      return terrno;
+  pSub->code = code;
+  pSub->fetchPending = false;
+  pSub->fetchDone = queryEnd;
+  SArray* waiters = pSub->waitList;
+  pSub->waitList = NULL;
+  taosWUnLockLatch(&pSub->lock);
+
+  // Waiters requested this block. The publisher owns rsp until it sends its own reply.
+  SQWRspItem source = {.rsp = rsp, .dataLen = dataLen};
+  for (int32_t i = 0; i < taosArrayGetSize(waiters); ++i) {
+    SQWWaitItem* waiter = taosArrayGet(waiters, i);
+    void* copy = NULL;
+    int32_t len = 0;
+    int32_t rspCode = code;
+    if (TSDB_CODE_SUCCESS == rspCode) {
+      rspCode = qwCloneSubQRsp(QW_FPARAMS(), ctx, &copy, &len, NULL, &source);
+    }
+    int32_t sendCode = qwBuildAndSendFetchRsp(ctx, waiter->reqMsgType + 1, &waiter->connInfo, copy, len, rspCode);
+    if (sendCode) {
+      QW_TASK_ELOG("send subQ block:%" PRIu64 " to srcTask:0x%" PRIx64 " failed, error:%s",
+                   waiter->blockIdx, waiter->srcTaskId, tstrerror(sendCode));
     }
   }
-
-  SQWRspItem item = {0};
-  code = qwSaveSubQueryFetchRsp(QW_FPARAMS(), ctx, &item, rsp, dataLen, code);
-  if (code) {
-    return code;
-  }
-
-  return qwSaveAndHandleWailtList(QW_FPARAMS(), ctx, &item, queryEnd);
+  taosArrayDestroy(waiters);
+  return code;
 }
 
 int32_t qwChkSaveSubQFetchRsp(QW_FPARAMS_DEF, SQWTaskCtx *ctx, void* rsp, int32_t dataLen, int32_t code, bool queryEnd) {
+  if (QW_IS_SUBQ(ctx) && ctx->blockTransfer) {
+    // Retaining a response means copying its bytes. A block-transferring producer's response carries
+    // a block pointer, and a copy would make two responses own the same block. Refusing here is what
+    // keeps a response that cannot be duplicated out of the cache.
+    QW_TASK_ELOG("block-transferring task cannot cache its response as a subquery, task:%p", ctx->taskHandle);
+    return TSDB_CODE_QRY_INVALID_INPUT;
+  }
   return QW_IS_SCALAR_SUBQ(ctx) ? qwChkSaveScalarSubQRsp(QW_FPARAMS(), ctx, rsp, dataLen, code, queryEnd) : qwChkSaveNonScalarSubQRsp(QW_FPARAMS(), ctx, rsp, dataLen, code, queryEnd);
 }
 
@@ -223,30 +276,264 @@ int32_t qwBuildAndSendErrorRsp(int32_t rspType, SRpcHandleInfo *pConn, int32_t c
   return TSDB_CODE_SUCCESS;
 }
 
+static int32_t qwBuildOutputShardSourceRangeImpl(const SQWTaskCtx *ctx, int32_t outputShardId, SParaRange *pRange) {
+  if (ctx == NULL || pRange == NULL || outputShardId < 0 || ctx->pParas == NULL) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+
+  bool hashSingleProducer = ctx->paraDesc.outputMode == OUTPUT_SHARD_HASH_GROUP && taosHashGetSize(ctx->pParas) == 1;
+  if (hashSingleProducer) {
+    void* lookup = taosHashIterate(ctx->pParas, NULL);
+    if (NULL == lookup || NULL == *(SQWParaCtx**)lookup) {
+      qError("missing hash-group output shard producer, shard:%d", outputShardId);
+      return TSDB_CODE_QRY_TASK_CTX_NOT_EXIST;
+    }
+
+    *pRange = (*(SQWParaCtx**)lookup)->inputShard.range;
+    return TSDB_CODE_SUCCESS;
+  }
+
+  /*
+   * A value-range output shard is filled by every producer whose rows fall into its value
+   * interval, so -- like a keyed re-shard -- no single producer's input range describes it. Take
+   * the union of the producers' ranges (or a valid placeholder when an input is itself sharded).
+   */
+  bool hashOrStaticRoute = ctx->paraDesc.outputMode == OUTPUT_SHARD_STATIC_ROUTE ||
+                       ctx->paraDesc.outputMode == OUTPUT_SHARD_HASH_GROUP ||
+                       ctx->paraDesc.outputMode == OUTPUT_SHARD_RANGE ||
+                       ctx->paraDesc.outputMode == OUTPUT_SHARD_ROUND_ROBIN;
+  if (hashOrStaticRoute) {
+    void* probe = taosHashIterate(ctx->pParas, NULL);
+    if (NULL != probe && NULL != *(SQWParaCtx**)probe &&
+        ((*(SQWParaCtx**)probe)->inputShard.range.type == PARA_EXEC_EXCHANGE ||
+         (*(SQWParaCtx**)probe)->inputShard.range.type == PARA_EXEC_BLOCK_RANGE)) {
+      taosHashCancelIterate(ctx->pParas, probe);
+      // A keyed re-shard can draw from every input shard, and block-hash shards are not ordered
+      // along any axis an output range could describe; no single input shard range describes one
+      // output shard. The output shard id is the routing key; keep a valid single-shard exchange
+      // range for the response contract.
+      memset(pRange, 0, sizeof(*pRange));
+      pRange->type = PARA_EXEC_EXCHANGE;
+      pRange->range.ordinal.begin = 0;
+      pRange->range.ordinal.end = 1;
+      return TSDB_CODE_SUCCESS;
+    }
+    if (NULL != probe) {
+      taosHashCancelIterate(ctx->pParas, probe);
+    }
+  }
+  if (!hashOrStaticRoute) {
+    SQWParaCtx* matched = NULL;
+    void* lookup = taosHashIterate(ctx->pParas, NULL);
+    while (lookup != NULL) {
+      SQWParaCtx* para = *(SQWParaCtx**)lookup;
+      if (para != NULL && para->inputShard.inputShardId == outputShardId) {
+        matched = para;
+        break;
+      }
+      lookup = taosHashIterate(ctx->pParas, lookup);
+    }
+    if (matched == NULL) {
+      qError("missing output shard producer, shard:%d", outputShardId);
+      return TSDB_CODE_QRY_TASK_CTX_NOT_EXIST;
+    }
+    *pRange = matched->inputShard.range;
+    return TSDB_CODE_SUCCESS;
+  }
+
+  bool initialized = false;
+  // The union may span the whole INT64 axis (INT64_MIN..INT64_MAX is 2^64-1
+  // wide), so accumulate in unsigned 64-bit and compare against the unsigned
+  // span.  The producer ranges are disjoint; this only rejects gaps/overlaps.
+  uint64_t covered = 0;
+  void* iter = taosHashIterate(ctx->pParas, NULL);
+  while (iter != NULL) {
+    SQWParaCtx* para = *(SQWParaCtx**)iter;
+    if (para == NULL) {
+      return TSDB_CODE_QRY_TASK_CTX_NOT_EXIST;
+    }
+    const SParaRange* range = &para->inputShard.range;
+    if (!initialized) {
+      *pRange = *range;
+      initialized = true;
+    } else if (pRange->type != range->type || pRange->tableListVersion != range->tableListVersion) {
+      qError("incompatible static route source range, shard:%d, type:%d/%d, tableListVersion:%" PRIu64 "/%" PRIu64,
+             outputShardId, pRange->type, range->type, pRange->tableListVersion, range->tableListVersion);
+      return TSDB_CODE_QRY_INVALID_INPUT;
+    }
+    if (pRange->type == PARA_EXEC_TIME_RANGE) {
+      if (range->range.timeRange.begin >= range->range.timeRange.endExclusive) {
+        return TSDB_CODE_QRY_INVALID_INPUT;
+      }
+      uint64_t width = (uint64_t)range->range.timeRange.endExclusive - (uint64_t)range->range.timeRange.begin;
+      if (width == 0 || covered > UINT64_MAX - width) {
+        return TSDB_CODE_QRY_INVALID_INPUT;
+      }
+      covered += width;
+      pRange->range.timeRange.begin = TMIN(pRange->range.timeRange.begin, range->range.timeRange.begin);
+      pRange->range.timeRange.endExclusive = TMAX(pRange->range.timeRange.endExclusive, range->range.timeRange.endExclusive);
+    } else {
+      if (range->range.ordinal.begin < 0 || range->range.ordinal.end < range->range.ordinal.begin) {
+        return TSDB_CODE_QRY_INVALID_INPUT;
+      }
+      uint64_t width = (uint64_t)(range->range.ordinal.end - range->range.ordinal.begin);
+      if (covered > UINT64_MAX - width) {
+        return TSDB_CODE_QRY_INVALID_INPUT;
+      }
+      covered += width;
+      pRange->range.ordinal.begin = TMIN(pRange->range.ordinal.begin, range->range.ordinal.begin);
+      pRange->range.ordinal.end = TMAX(pRange->range.ordinal.end, range->range.ordinal.end);
+    }
+    iter = taosHashIterate(ctx->pParas, iter);
+  }
+
+  if (!initialized) {
+    qError("missing static route source producers, shard:%d", outputShardId);
+    return TSDB_CODE_QRY_TASK_CTX_NOT_EXIST;
+  }
+  uint64_t spanUnsigned = 0;
+  if (pRange->type == PARA_EXEC_TIME_RANGE) {
+    if (pRange->range.timeRange.begin >= pRange->range.timeRange.endExclusive) {
+      return TSDB_CODE_QRY_INVALID_INPUT;
+    }
+    spanUnsigned = (uint64_t)pRange->range.timeRange.endExclusive - (uint64_t)pRange->range.timeRange.begin;
+  } else if (pRange->type == PARA_EXEC_TABLE || pRange->type == PARA_EXEC_GROUP ||
+             pRange->type == PARA_EXEC_EXCHANGE) {
+    if (pRange->range.ordinal.begin < 0 || pRange->range.ordinal.end < pRange->range.ordinal.begin) {
+      return TSDB_CODE_QRY_INVALID_INPUT;
+    }
+    spanUnsigned = (uint64_t)pRange->range.ordinal.end - (uint64_t)pRange->range.ordinal.begin;
+  } else {
+    return TSDB_CODE_QRY_INVALID_INPUT;
+  }
+  if (covered != spanUnsigned) {
+    qError("non-contiguous static route source ranges, shard:%d, covered:%" PRIu64 ", span:%" PRIu64, outputShardId,
+           covered, spanUnsigned);
+    return TSDB_CODE_QRY_INVALID_INPUT;
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+int32_t qwBuildOutputShardSourceRange(const SQWTaskCtx *ctx, int32_t outputShardId, SParaRange *pRange) {
+  return qwBuildOutputShardSourceRangeImpl(ctx, outputShardId, pRange);
+}
+
+/*
+ * A dynamic KEEP_INPUT producer publishes its sink catalogue for the plan's capacity, while its
+ * execution shards exist only once the DQC decided them and admission granted them. A shard the
+ * decision never created has no producer and must not be offered to a consumer: nothing will ever
+ * fill it, and the fetch would wait for data that cannot come.
+ */
+static bool qwOutputShardHasProducer(const SQWTaskCtx *ctx, int32_t outputShardId) {
+  if (NULL == ctx || NULL == ctx->pParas) {
+    return false;
+  }
+  bool found = false;
+  void *iter = taosHashIterate(ctx->pParas, NULL);
+  while (iter != NULL) {
+    const SQWParaCtx *para = *(SQWParaCtx **)iter;
+    if (para != NULL && !para->retired && para->inputShard.inputShardId == outputShardId) {
+      found = true;
+      break;
+    }
+    iter = taosHashIterate(ctx->pParas, iter);
+  }
+  if (iter != NULL) {
+    taosHashCancelIterate(ctx->pParas, iter);
+  }
+  return found;
+}
+
 int32_t qwBuildAndSendQueryRsp(int32_t rspType, SRpcHandleInfo *pConn, int32_t code, SQWTaskCtx *ctx) {
   int64_t         affectedRows = ctx ? ctx->affectedRows : 0;
   SQueryTableRsp  rsp = {0};
   rsp.code = code;
   rsp.affectedRows = affectedRows;
   rsp.tbVerInfo = ctx->tbInfo;
+  rsp.paraOutputShardsCapable = ctx != NULL && ctx->paraOutputShardsCapable;
+  SArray* outputShards = NULL;
+  uint64_t outputShardVersion = 0;
+  if (rsp.paraOutputShardsCapable && ctx != NULL && ctx->paraSplitActive &&
+      ctx->paraDesc.outputMode != OUTPUT_SHARD_NONE && ctx->sinkHandle != NULL &&
+      dsGetOutputShardList(ctx->sinkHandle, &outputShards, &outputShardVersion) == TSDB_CODE_SUCCESS &&
+      outputShards != NULL && taosArrayGetSize(outputShards) > 0) {
+    rsp.hasOutputShards = true;
+    rsp.outputShardVersion = outputShardVersion;
+    rsp.pOutputShards = taosArrayInit(taosArrayGetSize(outputShards), sizeof(SOutputShardInfo));
+    if (rsp.pOutputShards == NULL) {
+      taosArrayDestroy(outputShards);
+      QW_RET(terrno);
+    }
+    for (int32_t i = 0; i < (int32_t)taosArrayGetSize(outputShards); ++i) {
+      const SDataSinkOutputShardDesc* src = taosArrayGet(outputShards, i);
+      if (ctx->paraDesc.dynamicShards && ctx->paraDesc.outputMode == OUTPUT_SHARD_KEEP_INPUT &&
+          !qwOutputShardHasProducer(ctx, src->outputShardId)) {
+        qDebug("skip output shard %d in the query response, the dynamic producer never created it",
+               src->outputShardId);
+        continue;
+      }
+      SOutputShardInfo dst = {.outputShardId = src->outputShardId, .routeId = src->outputShardId,
+                              .routeVersion = src->outputShardVersion};
+      int32_t rangeCode = qwBuildOutputShardSourceRangeImpl(ctx, src->outputShardId, &dst.sourceRange);
+      if (rangeCode != TSDB_CODE_SUCCESS) {
+        qError("build output shard source range failed, outputShard:%d, code:%x - %s", src->outputShardId, rangeCode,
+               tstrerror(rangeCode));
+        taosArrayDestroy(outputShards);
+        taosArrayDestroy(rsp.pOutputShards);
+        QW_RET(rangeCode);
+      }
+      if (taosArrayPush(rsp.pOutputShards, &dst) == NULL) {
+        taosArrayDestroy(outputShards);
+        taosArrayDestroy(rsp.pOutputShards);
+        QW_RET(terrno);
+      }
+    }
+  }
+  taosArrayDestroy(outputShards);
+
+  // Propagate the executor's detailed error message when available.
+  // Snapshot under extErrLock (dedicated latch, never nested in ctx->lock);
+  // the serializer runs after unlock on the local copy.
+  char extBuf[TSDB_EXT_ERR_MSG_LEN] = {0};
+  if (ctx) {
+    QW_LOCK(QW_READ, &ctx->extErrLock);
+    const char* extMsg = ctx->taskHandle ? qGetExtErrMsg(ctx->taskHandle) : ctx->extErrMsg;
+    if (extMsg && extMsg[0] != '\0') {
+      tstrncpy(extBuf, extMsg, sizeof(extBuf));
+    }
+    QW_UNLOCK(QW_READ, &ctx->extErrLock);
+    if (extBuf[0] != '\0') {
+      rsp.extErrMsg = extBuf;  // serializer only reads
+    }
+    const SExtPushdownDiagnostic* extDiag = qGetExtPushdownDiagnostic(ctx->taskHandle);
+    if (extDiag != NULL) {
+      rsp.extPushdownDiag = (SExtPushdownDiagnostic*)extDiag;  // serializer only reads
+    }
+  }
 
   int32_t msgSize = tSerializeSQueryTableRsp(NULL, 0, &rsp);
   if (msgSize < 0) {
     qError("tSerializeSQueryTableRsp failed");
+    taosArrayDestroy(rsp.pOutputShards);
     QW_RET(msgSize);
   }
   
   void *pRsp = rpcMallocCont(msgSize);
   if (NULL == pRsp) {
     qError("rpcMallocCont %d failed", msgSize);
+    taosArrayDestroy(rsp.pOutputShards);
     QW_RET(terrno);
   }
 
   msgSize = tSerializeSQueryTableRsp(pRsp, msgSize, &rsp);
   if (msgSize < 0) {
     qError("tSerializeSQueryTableRsp %d failed", msgSize);
+    rpcFreeCont(pRsp);
+    taosArrayDestroy(rsp.pOutputShards);
     QW_RET(msgSize);
   }
+
+  taosArrayDestroy(rsp.pOutputShards);
 
   SRpcMsg rpcRsp = {
       .msgType = rspType,
@@ -256,14 +543,22 @@ int32_t qwBuildAndSendQueryRsp(int32_t rspType, SRpcHandleInfo *pConn, int32_t c
       .info = *pConn,
   };
 
+  /* The transport may deliver the response before tmsgSendRsp() returns on this thread. Record
+   * the response as sent first, or a fetch issued right after the client receives it is rejected
+   * by PRE_FETCH as a message that arrived before the query response. */
+  if (ctx != NULL) {
+    ctx->queryRsped = true;
+  }
   tmsgSendRsp(&rpcRsp);
 
   return TSDB_CODE_SUCCESS;
 }
 
-int32_t qwBuildAndSendExplainRsp(SRpcHandleInfo *pConn, SArray *pExecList) {
+int32_t qwBuildAndSendExplainRsp(SRpcHandleInfo *pConn, SArray *pExecList, SArray* pParaExecList) {
   SExplainExecInfo *pInfo = taosArrayGet(pExecList, 0);
-  SExplainRsp       rsp = {.numOfPlans = taosArrayGetSize(pExecList), .subplanInfo = pInfo};
+  SExplainRsp       rsp = {.numOfPlans = taosArrayGetSize(pExecList), .subplanInfo = pInfo,
+                     .numOfParaExecInfo = (int32_t)taosArrayGetSize(pParaExecList),
+                     .paraExecInfo = taosArrayGet(pParaExecList, 0)};
 
   int32_t contLen = tSerializeSExplainRsp(NULL, 0, &rsp);
   if (contLen < 0) {
@@ -277,6 +572,7 @@ int32_t qwBuildAndSendExplainRsp(SRpcHandleInfo *pConn, SArray *pExecList) {
   contLen = tSerializeSExplainRsp(pRsp, contLen, &rsp);
   if (contLen < 0) {
     qError("tSerializeSExplainRsp second failed, error: %x", terrno);
+    rpcFreeCont(pRsp);
     QW_RET(terrno);
   }
 
@@ -323,26 +619,124 @@ int32_t qwBuildAndSendHbRsp(SRpcHandleInfo *pConn, SSchedulerHbRsp *pStatus, int
   return TSDB_CODE_SUCCESS;
 }
 
-int32_t qwBuildAndSendFetchRsp(SQWTaskCtx *ctx, int32_t rspType, SRpcHandleInfo *pConn, SRetrieveTableRsp *pRsp, int32_t dataLength,
-                               int32_t code) {
+typedef struct {
+  SRpcSeg* pSegs;
+  void*    pOwner;
+  void   (*releaseOwner)(void*);
+} SQWSegOwner;
+
+static void qwReleaseRpcSegs(void* ctx) {
+  SQWSegOwner* o = (SQWSegOwner*)ctx;
+  if (o == NULL) {
+    return;
+  }
+  if (o->releaseOwner != NULL) {
+    o->releaseOwner(o->pOwner);
+  }
+  taosMemoryFree(o->pSegs);
+  taosMemoryFree(o);
+}
+
+int32_t qwBuildAndSendFetchRspEx(SQWTaskCtx *ctx, int32_t rspType, SRpcHandleInfo *pConn, void *pRsp,
+                                 int32_t dataLength, int32_t code, SOutputData *pSegOut) {
+  // Snapshot under extErrLock (dedicated latch, never nested in ctx->lock)
+  char extErrBuf[TSDB_EXT_ERR_MSG_LEN] = {0};
+  if (ctx != NULL && code != TSDB_CODE_SUCCESS) {
+    QW_LOCK(QW_READ, &ctx->extErrLock);
+    if (ctx->extErrMsg[0] != '\0') {
+      tstrncpy(extErrBuf, ctx->extErrMsg, sizeof(extErrBuf));
+    }
+    QW_UNLOCK(QW_READ, &ctx->extErrLock);
+  }
+  const char* extErrMsg = (extErrBuf[0] != '\0') ? extErrBuf : NULL;
+  int32_t     extErrLen = extErrMsg ? (int32_t)strlen(extErrMsg) + 1 : 0;
+
+  if (code != TSDB_CODE_SUCCESS && pRsp != NULL) {
+    // A failed response carries no result, whatever the sink had already produced for it. Dropping
+    // it here also releases what its payload owns, instead of leaving that to a buffer free.
+    qwFreeFetchRsp(ctx, pRsp);
+    pRsp = NULL;
+    dataLength = 0;
+  }
+  if (code != TSDB_CODE_SUCCESS && pSegOut != NULL && pSegOut->pSegs != NULL) {
+    // The fetched block is in pieces and will not be sent; give the sealed block back now.
+    if (pSegOut->releaseSegOwner != NULL) {
+      pSegOut->releaseSegOwner(pSegOut->pSegOwner);
+    }
+    pSegOut->pSegs = NULL;
+    pSegOut->numSegs = 0;
+    pSegOut->pSegOwner = NULL;
+    pSegOut->releaseSegOwner = NULL;
+  }
   if (NULL == pRsp) {
-    pRsp = (SRetrieveTableRsp *)rpcMallocCont(sizeof(SRetrieveTableRsp));
+    // Error fetch responses carry optional NUL-terminated detail text after the fixed header.
+    pRsp = (SRetrieveTableRsp *)rpcMallocCont(sizeof(SRetrieveTableRsp) + extErrLen);
     if (NULL == pRsp) {
       QW_RET(terrno);
     }
     TAOS_MEMSET(pRsp, 0, sizeof(SRetrieveTableRsp));
-    dataLength = 0;
+    if (extErrLen > 0) {
+      memcpy(((SRetrieveTableRsp *)pRsp)->data, extErrMsg, extErrLen);
+    }
+    dataLength = extErrLen;
   }
 
   SRpcMsg rpcRsp = {
       .msgType = rspType,
       .pCont = pRsp,
-      .contLen = sizeof(*pRsp) + dataLength,
+      .contLen = sizeof(SRetrieveTableRsp) + dataLength,
       .code = code,
       .info = *pConn,
   };
 
-  rpcRsp.info.compressed = pRsp->compressed;
+  if (pSegOut != NULL && pSegOut->pSegs != NULL && pSegOut->numSegs > 0) {
+    // The payload lives in several pieces. Only the frame prefix stays in the contiguous message;
+    // the transport appends the pieces on the wire and releases the owner once the write is done.
+    int64_t segTotal = 0;
+    for (int32_t i = 0; i < pSegOut->numSegs; ++i) {
+      segTotal += pSegOut->pSegs[i].len;
+    }
+    rpcRsp.contLen = sizeof(SRetrieveTableRsp) + dataLength - (int32_t)segTotal;
+
+    SRpcSeg*     pSegs = taosMemoryMalloc(sizeof(SRpcSeg) * pSegOut->numSegs);
+    SQWSegOwner* owner = taosMemoryCalloc(1, sizeof(SQWSegOwner));
+    if (pSegs != NULL && owner != NULL) {
+      for (int32_t i = 0; i < pSegOut->numSegs; ++i) {
+        pSegs[i].pData = pSegOut->pSegs[i].pData;
+        pSegs[i].len = pSegOut->pSegs[i].len;
+      }
+      owner->pSegs = pSegs;
+      owner->pOwner = pSegOut->pSegOwner;
+      owner->releaseOwner = pSegOut->releaseSegOwner;
+      rpcRsp.pSegs = pSegs;
+      rpcRsp.numSegs = pSegOut->numSegs;
+      rpcRsp.releaseSegs = qwReleaseRpcSegs;
+      rpcRsp.segsCtx = owner;
+      pSegOut->pSegs = NULL;
+      pSegOut->numSegs = 0;
+      pSegOut->pSegOwner = NULL;
+      pSegOut->releaseSegOwner = NULL;
+    } else {
+      taosMemoryFree(pSegs);
+      taosMemoryFree(owner);
+      if (pSegOut->releaseSegOwner != NULL) {
+        pSegOut->releaseSegOwner(pSegOut->pSegOwner);
+      }
+      pSegOut->pSegs = NULL;
+      pSegOut->numSegs = 0;
+      pSegOut->pSegOwner = NULL;
+      pSegOut->releaseSegOwner = NULL;
+      code = terrno;
+      rpcRsp.code = code;
+    }
+  }
+
+  rpcRsp.info.compressed = ((SRetrieveTableRsp*)pRsp)->compressed;
+  if (getenv("TSDB_FETCH_LAT") != NULL) {
+    qDebug("PSR ts=%" PRId64 " rows=%" PRId64 " msgId=%" PRId64, (int64_t)taosGetTimestampUs(),
+          (int64_t)be64toh(((SRetrieveTableRsp*)pRsp)->numOfRows),
+          (int64_t)rpcRsp.info.traceId.msgId);
+  }
   tmsgSendRsp(&rpcRsp);
 
   if (NULL != ctx) {
@@ -350,6 +744,11 @@ int32_t qwBuildAndSendFetchRsp(SQWTaskCtx *ctx, int32_t rspType, SRpcHandleInfo 
   }
 
   return TSDB_CODE_SUCCESS;
+}
+
+int32_t qwBuildAndSendFetchRsp(SQWTaskCtx *ctx, int32_t rspType, SRpcHandleInfo *pConn, void *pRsp, int32_t dataLength,
+                               int32_t code) {
+  return qwBuildAndSendFetchRspEx(ctx, rspType, pConn, pRsp, dataLength, code, NULL);
 }
 
 #if 0
@@ -442,6 +841,11 @@ int32_t qwBuildAndSendDropMsg(QW_FPARAMS_DEF, SRpcHandleInfo *pConn) {
 }
 
 int32_t qwBuildAndSendCQueryMsg(QW_FPARAMS_DEF, SRpcHandleInfo *pConn, int32_t taskType) {
+  return qwBuildAndSendParaCQueryMsg(QW_FPARAMS(), pConn, taskType, 0, 1);
+}
+
+int32_t qwBuildAndSendParaCQueryMsg(QW_FPARAMS_DEF, SRpcHandleInfo *pConn, int32_t taskType, int32_t paraId,
+                                     uint64_t paraGeneration) {
   SQueryContinueReq *req = (SQueryContinueReq *)rpcMallocCont(sizeof(SQueryContinueReq));
   if (NULL == req) {
     QW_SCH_TASK_ELOG("rpcMallocCont %d failed", (int32_t)sizeof(SQueryContinueReq));
@@ -455,6 +859,8 @@ int32_t qwBuildAndSendCQueryMsg(QW_FPARAMS_DEF, SRpcHandleInfo *pConn, int32_t t
   req->taskId = tId;
   req->execId = eId;
   req->taskType = taskType;
+  req->paraId = paraId;
+  req->paraGeneration = paraGeneration;
 
   SRpcMsg pNewMsg = {
       .msgType = TDMT_SCH_QUERY_CONTINUE,
@@ -463,6 +869,7 @@ int32_t qwBuildAndSendCQueryMsg(QW_FPARAMS_DEF, SRpcHandleInfo *pConn, int32_t t
       .code = 0,
       .info = *pConn,
   };
+  pNewMsg.info.qId = (int64_t)qId;
 
   int32_t code = tmsgPutToQueue(&mgmt->msgCb, QUERY_QUEUE, &pNewMsg);
   if (TSDB_CODE_SUCCESS != code) {
@@ -562,7 +969,11 @@ int32_t qWorkerPreprocessQueryMsg(void *qWorkerMgmt, SRpcMsg *pMsg, bool chkGran
   int32_t       code = 0;
   SQWorker     *mgmt = (SQWorker *)qWorkerMgmt;
   SSubQueryMsg  msg = {0};
-  if (tDeserializeSSubQueryMsg(pMsg->pCont, pMsg->contLen, &msg) < 0) {
+  // The parallel preprocess path (paraPreprocessEnabled) retains the plan for
+  // qwSavePreprocessedPlan; skipping the message here would leave it without a plan.
+  uint32_t skip = TSDB_SUBQ_DEC_SKIP_ENDPOINTS;
+  if (!(qDebugFlag & DEBUG_DEBUG)) skip |= TSDB_SUBQ_DEC_SKIP_SQL;
+  if (tDeserializeSSubQueryMsgExt(pMsg->pCont, pMsg->contLen, &msg, skip) < 0) {
     QW_ELOG("tDeserializeSSubQueryMsg failed, contLen:%d", pMsg->contLen);
     QW_ERR_RET(TSDB_CODE_QRY_INVALID_INPUT);
   }
@@ -598,8 +1009,24 @@ int32_t qWorkerPreprocessQueryMsg(void *qWorkerMgmt, SRpcMsg *pMsg, bool chkGran
 
   SQWMsg qwMsg = {
       .msgType = pMsg->msgType, .msg = msg.msg, .msgLen = msg.msgLen, .connInfo = pMsg->info, .msgMask = msg.msgMask, .subQType = msg.subQType};
+  qwMsg.pCorrelation = &msg.correlation;
+  qwMsg.pCorrelationParamDefs = msg.pCorrelationParamDefs;
+  qwMsg.pCorrelationParamValues = msg.pCorrelationParamValues;
+  qwMsg.pCorrelationTemplates = msg.pCorrelationTemplates;
+  qwMsg.correlationTemplatesLen = msg.correlationTemplatesLen;
+  qwMsg.pCorrelationTimeInit = msg.pCorrelationTimeInit;
+  qwMsg.correlationTimeInitLen = msg.correlationTimeInitLen;
+  qwMsg.pCorrelationNodeList = msg.pCorrelationNodeList;
+  qwMsg.txnId = msg.txnId;
+  qwMsg.firstDayOfWeek = msg.firstDayOfWeek;
+  qwMsg.msgInfo.paraOutputShardsCapable = msg.paraOutputShardsCapable;
+  qwMsg.msgInfo.paraPreprocessEnabled = msg.paraPreprocessEnabled;
+  qwMsg.msgInfo.fetchWindow = msg.fetchWindow;
+  pMsg->info.qId = (int64_t)qId;
 
-  QW_SCH_TASK_DLOG("prerocessQuery start, handle:%p, SQL:%s", pMsg->info.handle, msg.sql);
+  qwMsg.hasSubEndpoints = msg.hasSubEndpoints;
+
+  QW_SCH_TASK_DLOG("prerocessQuery start, handle:%p, SQL:%s", pMsg->info.handle, msg.sql ? msg.sql : "");
   code = qwPreprocessQuery(QW_FPARAMS(), &qwMsg);
   QW_SCH_TASK_DLOG("prerocessQuery end, handle:%p, code:%x", pMsg->info.handle, code);
 
@@ -616,7 +1043,7 @@ int32_t qWorkerAbortPreprocessQueryMsg(void *qWorkerMgmt, SRpcMsg *pMsg) {
   int32_t       code = 0;
   SQWorker     *mgmt = (SQWorker *)qWorkerMgmt;
   SSubQueryMsg msg = {0};
-  if (tDeserializeSSubQueryMsg(pMsg->pCont, pMsg->contLen, &msg) < 0) {
+  if (tDeserializeSSubQueryMsgExt(pMsg->pCont, pMsg->contLen, &msg, TSDB_SUBQ_DEC_SKIP_ALL) < 0) {
     QW_ELOG("tDeserializeSSubQueryMsg failed, contLen:%d", pMsg->contLen);
     QW_ERR_RET(TSDB_CODE_QRY_INVALID_INPUT);
   }
@@ -662,10 +1089,28 @@ int32_t qWorkerProcessQueryMsg(void *node, void *qWorkerMgmt, SRpcMsg *pMsg, int
   int32_t  eId = msg.execId;
 
   SQWMsg qwMsg = {.node = node, .msg = msg.msg, .msgLen = msg.msgLen, .connInfo = pMsg->info, .msgType = pMsg->msgType, .code = pMsg->code, .subEndPoints = &msg.subEndPoints};
+  qwMsg.pCorrelation = &msg.correlation;
+  qwMsg.pCorrelationParamDefs = msg.pCorrelationParamDefs;
+  qwMsg.pCorrelationParamValues = msg.pCorrelationParamValues;
+  qwMsg.pCorrelationTemplates = msg.pCorrelationTemplates;
+  qwMsg.correlationTemplatesLen = msg.correlationTemplatesLen;
+  qwMsg.pCorrelationTimeInit = msg.pCorrelationTimeInit;
+  qwMsg.correlationTimeInitLen = msg.correlationTimeInitLen;
+  qwMsg.pCorrelationNodeList = msg.pCorrelationNodeList;
+  qwMsg.txnId = msg.txnId;
+  qwMsg.firstDayOfWeek = msg.firstDayOfWeek;
   qwMsg.msgInfo.explain = msg.explain;
   qwMsg.msgInfo.taskType = msg.taskType;
   qwMsg.msgInfo.needFetch = msg.needFetch;
   qwMsg.msgInfo.compressMsg = msg.compress;
+  qwMsg.msgInfo.paraOutputShardsCapable = msg.paraOutputShardsCapable;
+  qwMsg.msgInfo.paraPreprocessEnabled = msg.paraPreprocessEnabled;
+  qwMsg.msgInfo.fetchWindow = msg.fetchWindow;
+
+  // batch meta txn: propagate txnId to SReadHandle for same-txn visibility
+  if (node && msg.txnId > 0) {
+    ((SReadHandle *)node)->txnId = msg.txnId;
+  }
 
   QW_SCH_TASK_DLOG("processQuery start, node:%p, type:%s, compress:%d, handle:%p, SQL:%s, code:0x%x, subEndPointsNum:%d", 
     node, TMSG_INFO(pMsg->msgType), msg.compress, pMsg->info.handle, msg.sql, qwMsg.code, (int32_t)taosArrayGetSize(*qwMsg.subEndPoints));
@@ -707,7 +1152,12 @@ int32_t qWorkerProcessCQueryMsg(void *node, void *qWorkerMgmt, SRpcMsg *pMsg, in
   int64_t  rId = 0;
   int32_t  eId = msg->execId;
 
-  SQWMsg qwMsg = {.node = node, .msg = NULL, .msgLen = 0, .connInfo = pMsg->info};
+  SQWMsg qwMsg = {.node = node,
+                  .msg = NULL,
+                  .msgLen = 0,
+                  .connInfo = pMsg->info,
+                  .paraId = msg->paraId,
+                  .paraGeneration = msg->paraGeneration};
 
   QW_SCH_TASK_DLOG("processCQuery start, node:%p, handle:%p", node, pMsg->info.handle);
 
@@ -719,7 +1169,10 @@ int32_t qWorkerProcessCQueryMsg(void *node, void *qWorkerMgmt, SRpcMsg *pMsg, in
 }
 
 int32_t qWorkerProcessFetchMsg(void *node, void *qWorkerMgmt, SRpcMsg *pMsg, int64_t ts) {
-  if (NULL == node || NULL == qWorkerMgmt || NULL == pMsg) {
+  if (NULL == node || NULL == qWorkerMgmt || NULL == pMsg || NULL == pMsg->pCont ||
+      pMsg->contLen < (int32_t)sizeof(SMsgHead)) {
+    qError("%s invalid fetch message, node:%p mgmt:%p msg:%p content:%p len:%d", __func__, node, qWorkerMgmt,
+           pMsg, NULL == pMsg ? NULL : pMsg->pCont, NULL == pMsg ? 0 : pMsg->contLen);
     return TSDB_CODE_QRY_INVALID_INPUT;
   }
 
@@ -742,6 +1195,41 @@ int32_t qWorkerProcessFetchMsg(void *node, void *qWorkerMgmt, SRpcMsg *pMsg, int
   int32_t  eId = req.execId;
 
   SQWMsg qwMsg = {.req = &req, .node = node, .msg = req.pOpParam, .msgLen = 0, .connInfo = pMsg->info, .msgType = pMsg->msgType};
+  req.pOpParam = NULL;
+
+  if (req.phase2Rescan) {
+    SQWTaskCtx *ctx = NULL;
+    int32_t rcode = qwAcquireTaskCtx(QW_FPARAMS(), &ctx);
+    if (rcode != TSDB_CODE_SUCCESS || NULL == ctx) {
+      // Not silently ignored: without this log a lost rescan is undiagnosable.
+      QW_TASK_WLOG("phase2Rescan fetch failed to acquire task ctx since %s, drop the op param",
+                   TSDB_CODE_SUCCESS == rcode ? "ctx is null" : tstrerror(rcode));
+      // qwMsg owns the decoded param; qwProcessFetch skips cleanup once msg is NULL.
+      qDestroyOperatorParam(qwMsg.msg);
+      qwMsg.msg = NULL;
+    } else {
+      // Only two-pass origin tasks (kept alive past phase-1 EOF via noQuickFree) may be
+      // re-armed. Anything else: drop the op param explicitly -- passing it through would
+      // let qwProcessFetch's generic STEP_DONE branch (qwUpdateTaskOperatorParamFromMsg)
+      // apply the two-pass rescan TableScan params to a non-two-pass task.
+      if (NULL == qwMsg.msg) {
+        // The coordinator always builds the flag and the rescan param together; a
+        // param-less phase2Rescan fetch is an invalid combination. Arming the pending
+        // flag here would misroute a later param-carrying fetch on this task into
+        // qwStartTwoPassRescanExec -- leave it disarmed; the fetch falls through to the
+        // normal path.
+        QW_TASK_WLOG_E("phase2Rescan fetch without operator param, not arming the rescan");
+      } else if (atomic_load_8(&ctx->noQuickFree)) {
+        atomic_store_8(&ctx->phase2RescanPending,
+                       true);  // picked up by qwProcessFetch's qwStartTwoPassRescanExec
+      } else {
+        QW_TASK_WLOG_E("phase2Rescan fetch on a task without noQuickFree, drop the op param");
+        qDestroyOperatorParam(qwMsg.msg);
+        qwMsg.msg = NULL;
+      }
+      qwReleaseTaskCtx(mgmt, ctx);
+    }
+  }
 
   QW_SCH_TASK_DLOG("processFetch start, node:%p, handle:%p", node, pMsg->info.handle);
 
@@ -754,14 +1242,14 @@ int32_t qWorkerProcessFetchMsg(void *node, void *qWorkerMgmt, SRpcMsg *pMsg, int
   return TSDB_CODE_SUCCESS;
 }
 
-int32_t qWorkerProcessRspMsg(void *node, void *qWorkerMgmt, SRpcMsg *pMsg, int64_t ts) {
+int32_t qWorkerProcessRspMsg(void *node, void *qWorkerMgmt, SRpcMsg *pMsg, SEpSet *pEpSet, int64_t ts) {
   SQWorker *mgmt = (SQWorker *)qWorkerMgmt;
   if (mgmt) {
     QW_ERR_RET(qwUpdateTimeInQueue(mgmt, ts, FETCH_QUEUE));
     QW_STAT_INC(mgmt->stat.msgStat.rspProcessed, 1);
   }
 
-  qProcessRspMsg(NULL, pMsg, NULL);
+  qProcessRspMsg(NULL, pMsg, pEpSet);
   pMsg->pCont = NULL;
   return TSDB_CODE_SUCCESS;
 }
@@ -874,15 +1362,27 @@ int32_t qWorkerProcessNotifyMsg(void *node, void *qWorkerMgmt, SRpcMsg *pMsg, in
   int64_t  rId = msg.refId;
   int32_t  eId = msg.execId;
 
-  SQWMsg qwMsg = {.node = node, .msg = NULL, .msgLen = 0, .code = pMsg->code, .connInfo = pMsg->info, .msgType = msg.type};
+  SQWMsg qwMsg = {.node = node,
+                  .msg = NULL,
+                  .msgLen = 0,
+                  .code = pMsg->code,
+                  .connInfo = pMsg->info,
+                  .msgType = msg.type,
+                  .paraSetVersion = msg.paraSetVersion,
+                  .pNewInputShards = msg.pNewInputShards,
+                  .pRetireParaIds = msg.pRetireParaIds};
 
   QW_SCH_TASK_DLOG("processNotify start, node:%p, handle:%p", node, pMsg->info.handle);
 
   code = qwProcessNotify(QW_FPARAMS(), &qwMsg);
+  tFreeSTaskNotifyReq(&msg);
 
   QW_SCH_TASK_DLOG("processNotify end, node:%p, code:%x", node, code);
 
-  return TSDB_CODE_SUCCESS;
+  /* A scheduler fence is not best-effort once it reaches the worker.  Return
+   * the actual processing result so the notify RPC is an acknowledgement of
+   * the cancellation request rather than an unconditional success response. */
+  return code;
 }
 
 

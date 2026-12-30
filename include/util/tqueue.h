@@ -1,6 +1,8 @@
 /*
  * Copyright (c) 2019 TAOS Data, Inc. <jhtao@taosdata.com>
  *
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
  * This program is free software: you can use, redistribute, and/or modify
  * it under the terms of the GNU Affero General Public License, version 3
  * or later ("AGPL"), as published by the Free Software Foundation.
@@ -17,6 +19,7 @@
 #define _TD_UTIL_QUEUE_H_
 
 #include "os.h"
+#include "tlockfree.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -42,6 +45,14 @@ shall be used to set up the protection.
 typedef struct STaosQueue STaosQueue;
 typedef struct STaosQset  STaosQset;
 typedef struct STaosQall  STaosQall;
+typedef struct {
+  SRWLatch      lock;
+  uint64_t      lastProcessedQueryId;
+  STaosQueue*   lastQueue;
+  uint64_t      lastQueueMembershipGeneration;
+} SQueryGroupScheduleState;
+
+typedef uint64_t (*FQitemQueryId)(const void* pItem);
 typedef struct {
   void   *ahandle;
   void   *fp;
@@ -82,6 +93,7 @@ void    taosSetQueueFp(STaosQueue *queue, FItem itemFp, FItems itemsFp);
 void    taosQueueSetFreeFp(STaosQueue *queue, FFreeItem fp);
 int32_t taosAllocateQitem(int32_t size, EQItype itype, int64_t dataSize, void **item);
 void    taosFreeQitem(void *pItem);
+void    taosFreeQueueItem(STaosQueue *queue, void *pItem);
 int32_t taosWriteQitem(STaosQueue *queue, void *pItem);
 void    taosReadQitem(STaosQueue *queue, void **ppItem);
 bool    taosQueueEmpty(STaosQueue *queue);
@@ -109,6 +121,8 @@ void    taosRemoveFromQset(STaosQset *qset, STaosQueue *queue);
 int32_t taosGetQueueNumber(STaosQset *qset);
 
 int32_t taosReadQitemFromQset(STaosQset *qset, void **ppItem, SQueueInfo *qinfo);
+int32_t taosReadQitemFromQsetForQuery(STaosQset *qset, void **ppItem, SQueueInfo *qinfo,
+                                      SQueryGroupScheduleState *pState, FQitemQueryId fpGetQueryId);
 int32_t taosReadAllQitemsFromQset(STaosQset *qset, STaosQall *qall, SQueueInfo *qinfo);
 void    taosResetQsetThread(STaosQset *qset, void *pItem);
 void    taosQueueSetThreadId(STaosQueue *pQueue, int64_t threadId);

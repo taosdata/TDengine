@@ -1,3 +1,18 @@
+# Copyright (c) 2026 TAOS Data, Inc. <jhtao@taosdata.com>
+#
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# This program is free software: you can use, redistribute, and/or modify
+# it under the terms of the GNU Affero General Public License, version 3
+# or later ("AGPL"), as published by the Free Software Foundation.
+#
+# This program is distributed in the hope that it will be useful, but WITHOUT
+# ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+# FITNESS FOR A PARTICULAR PURPOSE.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program. If not, see <http://www.gnu.org/licenses/>.
+
 import glob
 import os
 import shutil
@@ -106,8 +121,7 @@ class TestWalCorruptionThreeReplica:
         tdLog.debug(f"start to execute {__file__}")
 
     def test_wal_corruption_three_replica(self):
-        """taosd starts normally and queries succeed after WAL corruption
-           on a follower dnode in a 3-replica database
+        """taosd starts and queries succeed after follower WAL corruption in a 3-replica database
 
         1. Check 3 dnodes are ready
         2. ALTER ALL DNODES 'walDeleteOnCorruption' '1'
@@ -116,12 +130,12 @@ class TestWalCorruptionThreeReplica:
            a. Create 3-replica database, accumulate >=3 WAL segments on dnode 3
            b. Stop dnode 3, corrupt the target WAL file
            c. Restart dnode 3 — assert cluster comes back to 3 ready dnodes
-           d. Assert queries on the database succeed
+           d. Assert row count is preserved and subsequent writes succeed
            e. Drop database, clean up wal.corrupted.* dirs
 
         Since: v3.3.6.x
 
-        Labels: cluster,ci
+        Labels: common,ci,cluster,integration,functional
 
         Jira: None
 
@@ -129,6 +143,9 @@ class TestWalCorruptionThreeReplica:
             - 2026-05-18 GitHub Copilot Created
 
         """
+        self.do_wal_corruption_three_replica()
+
+    def do_wal_corruption_three_replica(self):
         clusterComCheck.checkDnodes(3)
 
         _alter_wal_delete_on_corruption("1")
@@ -144,20 +161,33 @@ class TestWalCorruptionThreeReplica:
                 _setup_db(db)
                 vg_id = _get_vg_id(db)
                 _accumulate_wal_files(db, vg_id)
+                tdSql.query(f"select count(*) from {db}.t1")
+                expected_rows = tdSql.queryResult[0][0]
+                tdSql.query(f"select cast(max(ts) as bigint) from {db}.t1")
+                next_ts = tdSql.queryResult[0][0] + 1
 
                 sc.dnodeStop(TARGET_DNODE)
                 files = _wal_log_files(vg_id)
                 assert len(files) >= 3, f"Expected >=3 WAL files, got {len(files)}"
-                corruption_fn(_pick_target(files, position))
+                target = _pick_target(files, position)
+                if position == "last" and corruption_name == "delete":
+                    # Keep the nonempty paired index to exercise stale-index reuse.
+                    idx_path = os.path.splitext(target)[0] + ".idx"
+                    assert os.path.getsize(idx_path) > 0, idx_path
+                corruption_fn(target)
 
                 sc.dnodeStart(TARGET_DNODE)
                 clusterComCheck.checkDnodes(3)
 
                 time.sleep(5)  # allow raft sync to complete
                 tdSql.query(f"select count(*) from {db}.t1")
-                tdLog.info(f"row count after recovery: {tdSql.queryResult[0][0]}")
+                tdSql.checkData(0, 0, expected_rows)
+                tdSql.execute(f"insert into {db}.t1 values ({next_ts}, 123)")
+                tdSql.query(f"select count(*) from {db}.t1")
+                tdSql.checkData(0, 0, expected_rows + 1)
 
-                tdSql.execute(f"drop database if exists {db}")
+                tdSql.execute(f"drop database if exists {db}", queryTimes=1)
                 _clean_corrupted_dirs(vg_id)
 
         tdLog.info("[3-replica] All sub-scenarios passed")
+        print("three-replica WAL recovery ......................... [ passed ]")

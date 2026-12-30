@@ -1,6 +1,8 @@
 /*
  * Copyright (c) 2019 TAOS Data, Inc. <jhtao@taosdata.com>
  *
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
  * This program is free software: you can use, redistribute, and/or modify
  * it under the terms of the GNU Affero General Public License, version 3
  * or later ("AGPL"), as published by the Free Software Foundation.
@@ -36,6 +38,8 @@ void raftStoreNextTerm(SSyncNode *pNode);
 void raftStoreSetTerm(SSyncNode *pNode, SyncTerm term);
 SyncTerm raftStoreGetTerm(SSyncNode *pNode);
 SyncTerm raftStoreTryGetTerm(SSyncNode *pNode);
+// Non-blocking lock-free read of the cached term. Never returns a contention sentinel.
+SyncTerm raftStoreGetTermFast(SSyncNode *pNode);
 
 #ifdef __cplusplus
 }

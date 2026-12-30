@@ -1,6 +1,8 @@
 /*
  * Copyright (c) 2019 TAOS Data, Inc. <jhtao@taosdata.com>
  *
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
  * This program is free software: you can use, redistribute, and/or modify
  * it under the terms of the GNU Affero General Public License, version 3
  * or later ("AGPL"), as published by the Free Software Foundation.
@@ -12,6 +14,7 @@
  * You should have received a copy of the GNU Affero General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  */
+
 #include "mndRetentionDetail.h"
 #include "mndCompactDetail.h"
 #include "mndDb.h"
@@ -193,7 +196,8 @@ SSdbRow *mndRetentionDetailActionDecode(SSdbRaw *pRaw) {
 OVER:
   taosMemoryFreeClear(buf);
   if (terrno != TSDB_CODE_SUCCESS) {
-    mError("retention detail:%" PRId32 ", failed to decode from raw:%p since %s", pObj->id, pRaw, terrstr());
+    mError("retention detail:%" PRId32 ", failed to decode from raw:%p since %s", pObj != NULL ? pObj->id : -1, pRaw,
+           terrstr());
     taosMemoryFreeClear(pRow);
     return NULL;
   }
@@ -218,6 +222,8 @@ int32_t mndRetentionDetailActionUpdate(SSdb *pSdb, SRetentionDetailObj *pOldObj,
 
   pOldObj->numberFileset = pNewObj->numberFileset;
   pOldObj->finished = pNewObj->finished;
+  pOldObj->progress = pNewObj->progress;
+  pOldObj->remainingTime = pNewObj->remainingTime;
 
   return 0;
 }

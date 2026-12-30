@@ -1,13 +1,17 @@
-###################################################################
-#           Copyright (c) 2023 by TAOS Technologies, Inc.
-#                     All rights reserved.
+# Copyright (c) 2023 TAOS Data, Inc. <jhtao@taosdata.com>
 #
-#  This file is proprietary and confidential to TAOS Technologies.
-#  No part of this file may be reproduced, stored, transmitted,
-#  disclosed or used in any form or by any means other than as
-#  expressly provided by the written permission from Jianhui Tao
+# SPDX-License-Identifier: AGPL-3.0-or-later
 #
-###################################################################
+# This program is free software: you can use, redistribute, and/or modify
+# it under the terms of the GNU Affero General Public License, version 3
+# or later ("AGPL"), as published by the Free Software Foundation.
+#
+# This program is distributed in the hope that it will be useful, but WITHOUT
+# ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+# FITNESS FOR A PARTICULAR PURPOSE.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program. If not, see <http://www.gnu.org/licenses/>.
 
 # -*- coding: utf-8 -*-
 
@@ -21,10 +25,67 @@ import time
 import datetime
 import psutil
 import glob
+import re
+import subprocess
+import signal
+from pathlib import Path
 from .srvCtl import *
 from .eos    import *
 from .log import tdLog
 from .sql import tdSql
+
+def start_test_process(cmd, **kwargs):
+    if os.name == "nt":
+        # Launch the executable directly in a private console for Ctrl-Break.
+        startup = subprocess.STARTUPINFO()
+        startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        startup.wShowWindow = subprocess.SW_HIDE
+        return subprocess.Popen(cmd, creationflags=subprocess.CREATE_NEW_CONSOLE,
+                                startupinfo=startup, **kwargs)
+    return subprocess.Popen(cmd, shell=True, start_new_session=True, **kwargs)
+
+
+def signal_test_process(proc, interrupt=False):
+    if proc.poll() is not None:
+        return
+    if os.name == "nt":
+        if interrupt:
+            # taosdump handles CTRL_BREAK_EVENT with its interruption handler.
+            from new_test_framework.utils.server.win_process import _send_ctrl_break_event
+            _send_ctrl_break_event(proc.pid)
+        else:
+            proc.kill()
+    else:
+        os.killpg(os.getpgid(proc.pid), signal.SIGINT if interrupt else signal.SIGKILL)
+
+
+def find_built_test_program(name, build_dir=None):
+    filename = name + ('.exe' if os.name == 'nt' else '')
+    candidates = []
+    bin_path = os.environ.get('TAOS_BIN_PATH')
+    if bin_path:
+        candidates.append(Path(bin_path) / filename)
+
+    for candidate in candidates:
+        if candidate.is_file():
+            return str(candidate)
+
+    if build_dir is None:
+        from .common import tdCom
+        build_dir = tdCom.getBuildPath()
+    if build_dir:
+        candidate = Path(build_dir) / 'build' / 'bin' / filename
+        candidates.append(candidate)
+        if candidate.is_file():
+            return str(candidate)
+
+    searched = ', '.join(str(candidate) for candidate in candidates)
+    if not searched:
+        searched = 'TAOS_BIN_PATH (unset) and repository-local build/bin'
+    raise RuntimeError(
+        f'{filename} was not found in the BUILD_TEST cmake output; searched: {searched}. '
+        'Set TAOS_BIN_PATH to the directory containing the BUILD_TEST binaries or '
+        'build with -DBUILD_TEST=ON.')
 
 # cpu frequent as random
 def cpuRand(max):
@@ -50,6 +111,26 @@ def findTaosdLog(key, dnodeIdx=1, retry=60):
 # find string in log
 def findLog(logFile, key, retry = 60):
     for i in range(retry):
+        if isWin():
+            try:
+                pattern = re.compile(key)
+                with open(logFile, 'rb') as log:
+                    # Bound each scan: a busy server may append faster than
+                    # Python can search, so reading to EOF can never finish.
+                    remaining = os.fstat(log.fileno()).st_size
+                    cnt = 0
+                    while remaining > 0:
+                        line = log.readline(remaining)
+                        if not line:
+                            break
+                        remaining -= len(line)
+                        cnt += pattern.search(line.decode('utf-8', errors='replace')) is not None
+            except FileNotFoundError:
+                cnt = 0
+            if cnt > 0:
+                return cnt
+            time.sleep(1)
+            continue
         cmd = f"grep '{key}' {logFile} | wc -l"
         output, error = run(cmd)
         try:
@@ -75,6 +156,39 @@ def findTaosdThread(threadName):
         int: Number of matching threads in the first taosd process found, 
              returns 0 if no taosd process is found or no threads match.
     """
+    if isWin():
+        from .server.win_process import _find_taosd_pid
+        config_dir = sc.dnodeCfgPath(1)
+        if os.path.basename(config_dir).lower() == "taos.cfg":
+            config_dir = os.path.dirname(config_dir)
+        pid = _find_taosd_pid(config_dir=config_dir)
+        if pid is None:
+            return 0
+        process = psutil.Process(pid)
+        started = datetime.datetime.fromtimestamp(process.create_time())
+        # Windows does not expose the pthread names through /proc or
+        # GetThreadDescription. Correlate worker startup records with live TIDs.
+        workers = {}
+        pattern = re.compile(r'worker:([^:\s]+):\d+ is running, thread:(\d+)')
+        for log_file in Path(sc.dnodeLogPath(1)).glob('taosdlog.*'):
+            if not log_file.is_file() or log_file.suffix == '.gz':
+                continue
+            with log_file.open(encoding='utf-8', errors='replace') as log:
+                for line in log:
+                    match = pattern.search(line)
+                    if match is None:
+                        continue
+                    logged_at = datetime.datetime.strptime(
+                        line[:21], '%m/%d %H:%M:%S.%f').replace(year=started.year)
+                    if logged_at < started:
+                        continue
+                    name, tid = match.group(1), int(match.group(2))
+                    if tid not in workers or logged_at > workers[tid][0]:
+                        workers[tid] = (logged_at, name)
+        live_tids = {thread.id for thread in process.threads()}
+        return sum(tid in live_tids and threadName in name
+                   for tid, (_, name) in workers.items())
+
     # Step 1: Find all processes named "taosd"
     taosd_pids = []
 

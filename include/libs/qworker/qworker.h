@@ -1,6 +1,8 @@
 /*
  * Copyright (c) 2019 TAOS Data, Inc. <jhtao@taosdata.com>
  *
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
  * This program is free software: you can use, redistribute, and/or modify
  * it under the terms of the GNU Affero General Public License, version 3
  * or later ("AGPL"), as published by the Free Software Foundation.
@@ -21,6 +23,7 @@ extern "C" {
 #endif
 
 #include "executor.h"
+#include "tmsg.h"
 #include "tmsgcb.h"
 #include "trpc.h"
 
@@ -49,6 +52,10 @@ typedef struct {
   uint64_t hbProcessed;
   uint64_t deleteProcessed;
 
+  uint64_t paraFirstOutputReady;
+  uint64_t paraCqueryWakeups;
+  uint64_t paraSinkBackpressure;
+
   uint64_t numOfQueryInQueue;
   uint64_t numOfFetchInQueue;
   uint64_t timeInQueryQueue;
@@ -62,6 +69,9 @@ typedef struct SQWMsgInfo {
   int8_t explain;
   int8_t needFetch;
   int8_t compressMsg;
+  bool   paraOutputShardsCapable;
+  bool   paraPreprocessEnabled;
+  int32_t fetchWindow;  // in-flight fetch depth the client requested (0/1 = legacy)
 } SQWMsgInfo;
 
 typedef struct SQWMsg {
@@ -73,10 +83,30 @@ typedef struct SQWMsg {
   int32_t        msgLen;
   int32_t        msgMask;
   ESubQueryType  subQType;
+  // Borrowed from a stack-local decoded SSubQueryMsg and valid only during the
+  // current message-processing call chain. Do not store these pointers or hand
+  // them to another thread; long-lived users must copy the data.
+  const SCorrelationExecution* pCorrelation;
+  const SArray*                 pCorrelationParamDefs;
+  const SArray*                 pCorrelationParamValues;
+  const char*                   pCorrelationTemplates;
+  uint32_t                      correlationTemplatesLen;
+  const char*                   pCorrelationTimeInit;
+  uint32_t                      correlationTimeInitLen;
+  const SArray*                 pCorrelationNodeList;
+
+  int64_t txnId;
+  int8_t firstDayOfWeek;
   SQWMsgInfo     msgInfo;
   SRpcHandleInfo connInfo;
   SArray       **subEndPoints;
   void          *pWorkerCb;
+  int32_t        paraId;
+  uint64_t       paraGeneration;
+  uint64_t       paraSetVersion;
+  SArray*        pNewInputShards;
+  SArray*        pRetireParaIds;
+  bool           hasSubEndpoints;
 } SQWMsg;
 
 int32_t qWorkerInit(int8_t nodeType, int32_t nodeId, void **qWorkerMgmt, const SMsgCb *pMsgCb);
@@ -91,7 +121,7 @@ int32_t qWorkerProcessCQueryMsg(void *node, void *qWorkerMgmt, SRpcMsg *pMsg, in
 
 int32_t qWorkerProcessFetchMsg(void *node, void *qWorkerMgmt, SRpcMsg *pMsg, int64_t ts);
 
-int32_t qWorkerProcessRspMsg(void *node, void *qWorkerMgmt, SRpcMsg *pMsg, int64_t ts);
+int32_t qWorkerProcessRspMsg(void *node, void *qWorkerMgmt, SRpcMsg *pMsg, SEpSet *pEpSet, int64_t ts);
 
 int32_t qWorkerProcessCancelMsg(void *node, void *qWorkerMgmt, SRpcMsg *pMsg, int64_t ts);
 
@@ -113,14 +143,22 @@ int32_t qWorkerProcessLocalQuery(void *pMgmt, uint64_t sId, uint64_t qId, uint64
                                  int32_t eId, SQWMsg *qwMsg, SArray *explainRes);
 
 int32_t qWorkerProcessLocalFetch(void *pMgmt, uint64_t sId, uint64_t qId, uint64_t cId, uint64_t tId, int64_t rId,
-                                 int32_t eId, void **pRsp, SArray *explainRes);
+                                 int32_t eId, int32_t outputShardId, uint64_t outputShardVersion,
+                                 uint64_t exchangeId, void **pRsp, SArray *explainRes);
+
+/* In-process block handoff: delivers one transferred block through the callback, inline when the
+ * producer's sink holds one and on the next put otherwise. */
+int32_t qWorkerProcessLocalBlockFetch(void *pMgmt, uint64_t sId, uint64_t qId, uint64_t cId, uint64_t tId,
+                                      int64_t rId, int32_t eId, int32_t outputShardId,
+                                      uint64_t outputShardVersion, uint64_t exchangeId,
+                                      struct SOperatorParam *pParam, localFetchDeliveryFp deliverFp,
+                                      void *deliverParam, void (*freeParam)(void *));
 
 int32_t qWorkerDbgEnableDebug(char *option);
 
 void qWorkerRetireJob(uint64_t jobId, uint64_t clientId, int32_t errCode);
 
 void qWorkerRetireJobs(int64_t retireSize, int32_t errCode);
-
 
 #ifdef __cplusplus
 }

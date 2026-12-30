@@ -1,3 +1,18 @@
+# Copyright (c) 2025 TAOS Data, Inc. <jhtao@taosdata.com>
+#
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# This program is free software: you can use, redistribute, and/or modify
+# it under the terms of the GNU Affero General Public License, version 3
+# or later ("AGPL"), as published by the Free Software Foundation.
+#
+# This program is distributed in the hope that it will be useful, but WITHOUT
+# ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+# FITNESS FOR A PARTICULAR PURPOSE.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program. If not, see <http://www.gnu.org/licenses/>.
+
 import time
 import math
 import random
@@ -22,11 +37,9 @@ class Test_IDMP_Meters:
 
         Refer: https://taosdata.feishu.cn/wiki/Zkb2wNkHDihARVkGHYEcbNhmnxb
 
-        Labels: common,ci,skip
-
         Since: v3.3.7.0
 
-        Labels: common,ci
+        Labels: common,ci,integration,functional,security
 
         JIRA: none
 
@@ -39,7 +52,7 @@ class Test_IDMP_Meters:
         #
 
         # env
-        tdStream.createSnode()
+        tdStream.ensureSnode()
 
         # resource like db , table
         self.createResource()
@@ -330,3 +343,124 @@ class Test_IDMP_Meters:
         # mem
         tdSql.checkDataMem(result_sql, data)
         print("verify stream1 ................................. successfully.")
+
+    def test_fill_history_empty_startup(self):
+        """Empty-start fill-history streams preserve uneven WAL batches
+
+        Create interval streams on empty children, then write uneven batches to
+        several groups. Verify both table queries and partition rows produce the
+        exact closed-window counts and sums across subsequent WAL pulls.
+        Startup-close routing is checked separately by the deterministic
+        StartupEmptyWindowUsesQueuedOwnerAfterRealtimeChanges GTest.
+
+        Since: v3.3.7.0
+
+        Labels: common,ci
+
+        Jira: https://project.feishu.cn/taosdata_td/defect/detail/7216626552
+
+        History:
+            - 2026-12-18 TDengine Add empty startup and uneven WAL batch regression
+        """
+        self.do_fill_history_empty_startup()
+
+    def test_fill_history_omitted_start(self):
+        """An empty child must not anchor an omitted fill-history start at epoch
+
+        Create an interval stream with an omitted FILL_HISTORY start on empty
+        children, wait for history progress to reach 100%, and then write six
+        rows into the first five-second window. Verify the stream stays running
+        and emits row count 5 with sum 50 without scanning windows from the
+        Unix epoch.
+
+        Since: v3.3.7.0
+
+        Labels: common,ci
+        """
+        tdStream.ensureSnode()
+        db = "idmp_omitted_history"
+        base = 1752574200000
+        tdSql.execute(f"drop database if exists {db}")
+        tdSql.execute(f"create database {db} vgroups 2 keep 36500")
+        try:
+            tdSql.execute(f"create stable {db}.meters(ts timestamp, power int) tags(gid int)")
+            for group in range(3):
+                tdSql.execute(f"create table {db}.d{group} using {db}.meters tags({group})")
+            tdSql.execute(
+                f"create stream {db}.s interval(5s) sliding(5s) "
+                f"from {db}.meters partition by tbname stream_options(fill_history) "
+                f"into {db}.result as select _twstart as ts, _twrownum as n, sum(power) as total "
+                f"from {db}.meters where ts >= _twstart and ts < _twend"
+            )
+            tdSql.checkResultsByFunc(
+                sql=("select status,history_progress_pct from information_schema.ins_streams "
+                     f"where db_name='{db}' and stream_name='s'"),
+                func=lambda: (tdSql.getRows() == 1 and tdSql.getData(0, 0) == "Running"
+                              and tdSql.getData(0, 1) == 100),
+                retry=60,
+            )
+            rows = " ".join(f"({base + row * 1000},10)" for row in range(6))
+            tdSql.execute(f"insert into {db}.d0 values {rows}")
+            result_sql = f"select * from {db}.result where tag_tbname='d0'"
+            tdSql.checkResultsByFunc(sql=result_sql, func=lambda: tdSql.getRows() == 1, retry=20)
+            tdSql.checkDataMem(result_sql, [[base, 5, 50, "d0"]])
+        finally:
+            tdSql.execute(f"drop database if exists {db}")
+
+    def wait_empty_startup_streams(self, db):
+        for name in ("table_calc", "rows_calc"):
+            tdSql.checkResultsByFunc(
+                sql=("select status,history_progress_pct from information_schema.ins_streams "
+                     f"where db_name='{db}' and stream_name='{name}'"),
+                func=lambda: (tdSql.getRows() == 1 and tdSql.getData(0, 0) == "Running"
+                              and tdSql.getData(0, 1) == 100),
+                retry=60,
+            )
+
+    def do_fill_history_empty_startup(self):
+        tdStream.ensureSnode()
+        db = "idmp_startup_regression"
+        base = 1752574200000
+        tdSql.execute(f"drop database if exists {db}")
+        tdSql.execute(f"create database {db} vgroups 2 keep 36500")
+        try:
+            tdSql.execute(f"create stable {db}.meters(ts timestamp, power int) tags(gid int)")
+            for group in range(3):
+                tdSql.execute(f"create table {db}.d{group} using {db}.meters tags({group})")
+            for name, source in (("table_calc", f"{db}.meters where tbname = %%1 and ts >= _twstart and ts < _twend"),
+                                 ("rows_calc", "%%trows")):
+                tdSql.execute(
+                    f"create stream {db}.{name} interval(5s) sliding(5s) "
+                    f"from {db}.meters partition by tbname stream_options(fill_history({base})) "
+                    f"into {db}.{name}_out as select _twstart as ts, _twrownum as n, "
+                    f"sum(power) as total from {source}"
+                )
+            # Running alone only confirms that the startup request was queued.
+            self.wait_empty_startup_streams(db)
+            for batch, sizes in enumerate(((6, 3, 1), (3, 6, 2))):
+                for group, count in enumerate(sizes):
+                    rows = " ".join(f"({base + batch * 10000 + row * 1000},10)" for row in range(count))
+                    # The last row closes the preceding window, including the one-row group.
+                    tdSql.execute(f"insert into {db}.d{group} values {rows} "
+                                  f"({base + batch * 10000 + 6000},10)")
+                expected = [(f"d{group}", min(count, 5), min(count, 5) * 10)
+                            for group, count in enumerate(sizes)]
+                for name in ("table_calc", "rows_calc"):
+                    sql = (f"select tag_tbname,n,total from {db}.{name}_out "
+                           f"where ts={base + batch * 10000} order by tag_tbname")
+                    tdSql.checkResultsByFunc(sql, lambda: tdSql.getRows() == 3)
+                    for row, values in enumerate(expected):
+                        for col, value in enumerate(values):
+                            tdSql.checkData(row, col, value)
+            next_expected = [("d0", 2, 20), ("d1", 1, 10), ("d2", 1, 10)]
+            for name in ("table_calc", "rows_calc"):
+                sql = (f"select tag_tbname,n,total from {db}.{name}_out "
+                       f"where ts={base + 5000} order by tag_tbname")
+                tdSql.checkResultsByFunc(sql, lambda: tdSql.getRows() == 3)
+                for row, values in enumerate(next_expected):
+                    for col, value in enumerate(values):
+                        tdSql.checkData(row, col, value)
+            self.wait_empty_startup_streams(db)
+        finally:
+            tdSql.execute(f"drop database if exists {db}")
+        print("fill history empty startup ......................... [ passed ]")

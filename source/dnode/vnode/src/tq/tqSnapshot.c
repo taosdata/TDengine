@@ -1,6 +1,8 @@
 /*
  * Copyright (c) 2019 TAOS Data, Inc. <jhtao@taosdata.com>
  *
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
  * This program is free software: you can use, redistribute, and/or modify
  * it under the terms of the GNU Affero General Public License, version 3
  * or later ("AGPL"), as published by the Free Software Foundation.
@@ -96,7 +98,7 @@ int32_t tqSnapRead(STqSnapReader* pReader, uint8_t** ppData) {
   pHdr->type = pReader->type;
   pHdr->size = vLen;
   (void)memcpy(pHdr->data, pVal, vLen);
-  tqInfo("vgId:%d, vnode tq snapshot read data, vLen:%d", TD_VID(pReader->pTq->pVnode), vLen);
+  tqDebug("vgId:%d, vnode tq snapshot read data, vLen:%d", TD_VID(pReader->pTq->pVnode), vLen);
 
 end:
   if (code != 0) {
@@ -194,7 +196,7 @@ int32_t tqSnapHandleWrite(STqSnapWriter* pWriter, uint8_t* pData, uint32_t nData
 
   STQ*      pTq = pWriter->pTq;
   tDecoderInit(pDecoder, pData + sizeof(SSnapDataHdr), nData - sizeof(SSnapDataHdr));
-  code = tDecodeSTqHandle(pDecoder, &handle);
+  code = tqDecodeSTqHandle(pDecoder, &handle);
   TSDB_CHECK_CODE(code, lino, end);
 
   taosWLockLatch(&pTq->lock);
@@ -202,11 +204,11 @@ int32_t tqSnapHandleWrite(STqSnapWriter* pWriter, uint8_t* pData, uint32_t nData
                         nData - sizeof(SSnapDataHdr));
   taosWUnLockLatch(&pTq->lock);
   TSDB_CHECK_CODE(code, lino, end);
-  tqInfo("vgId:%d, vnode tq snapshot write success", TD_VID(pTq->pVnode));
+  tqDebug("vgId:%d, vnode tq snapshot write success", TD_VID(pTq->pVnode));
 
 end:
   tDecoderClear(pDecoder);
-  tqDestroyTqHandle(&handle);
+  tqDestroySTqHandle(&handle);
   if (code != 0){
     tqError("%s failed at %d, vnode tq snapshot write failed since %s", __func__, lino, tstrerror(code));
   }
@@ -230,7 +232,7 @@ int32_t tqSnapOffsetWrite(STqSnapWriter* pWriter, uint8_t* pData, uint32_t nData
   taosWUnLockLatch(&pTq->lock);
   tDeleteSTqOffset(&info);
   TSDB_CHECK_CODE(code, lino, end);
-  tqInfo("vgId:%d, vnode tq offset write success", TD_VID(pTq->pVnode));
+  tqDebug("vgId:%d, vnode tq offset write success", TD_VID(pTq->pVnode));
 
 end:
   if (code != 0){

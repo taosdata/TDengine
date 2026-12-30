@@ -1,6 +1,8 @@
 /*
  * Copyright (c) 2019 TAOS Data, Inc. <jhtao@taosdata.com>
  *
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
  * This program is free software: you can use, redistribute, and/or modify
  * it under the terms of the GNU Affero General Public License, version 3
  * or later ("AGPL"), as published by the Free Software Foundation.
@@ -80,11 +82,38 @@ void vnodeRedirectRpcMsg(SVnode *pVnode, SRpcMsg *pMsg, int32_t code) {
   tmsgSendRsp(&rsp);
 }
 
+// Whether a write rejected with TSDB_CODE_VND_WRITE_DISABLED should get a last try instead of more retries. Only while
+// the vnode is closing, and only once no meta compact is queued or running: vnodePreClose() makes the compact give up
+// and release disableWrite soon, and a write dropped before that would be lost if the close then commits and removes
+// the WAL (vgroup split). Whatever still holds disableWrite after that (a meta compact that lost its storage, a
+// snapshot writer) does not release it before the vnode is reopened, so waiting longer would hang the close.
+// Evaluate it before the try: a try after the compact has finished sees the final state of disableWrite.
+static bool vnodeWriteLastTry(SVnode *pVnode) {
+  return atomic_load_8(&pVnode->closing) && !vnodeATaskValid(&pVnode->metaCompactTask);
+}
+
 static void inline vnodeHandleWriteMsg(SVnode *pVnode, SRpcMsg *pMsg) {
   int32_t code = 0;
   SRpcMsg rsp = {.code = pMsg->code, .info = pMsg->info};
 
-  if (vnodeProcessWriteMsg(pVnode, pMsg, pMsg->info.conn.applyIndex, &rsp) < 0) {
+  int32_t ret = 0;
+  // Writes are disabled while a snapshot is applied or a meta compact swaps the meta. The index of this msg is already
+  // assigned, so it must not be dropped (that leaves a hole and every later write fails with "ver mismatch"): retry,
+  // like vnodeApplyWriteMsg() does.
+  int32_t count = 0;
+  while (true) {
+    bool lastTry = vnodeWriteLastTry(pVnode);
+    ret = vnodeProcessWriteMsg(pVnode, pMsg, pMsg->info.conn.applyIndex, &rsp);
+    if (ret != TSDB_CODE_VND_WRITE_DISABLED || lastTry) break;
+    if (count++ % 100 == 0) {
+      vGError(&pMsg->info.traceId, "vgId:%d, msg:%p, failed to apply since %s, retry after 200ms, retry count:%d",
+              pVnode->config.vgId, pMsg, tstrerror(ret), count - 1);
+    }
+    taosMsleep(200);
+  }
+  // gave up because the vnode is closing: report the write as failed instead of a stale terrno
+  if (ret == TSDB_CODE_VND_WRITE_DISABLED) terrno = ret;
+  if (ret < 0) {
     rsp.code = terrno;
     vGError(&pMsg->info.traceId, "vgId:%d, msg:%p, failed to apply right now since %s", pVnode->config.vgId, pMsg,
             terrstr());
@@ -207,7 +236,10 @@ static int32_t tEncodeSubSubmitAndUpdate(SVnode *pVnode, SEncoder *pEncoder, SSu
 _exit:
   return code;
 }
-static int32_t inline vnodeProposeMsg(SVnode *pVnode, SRpcMsg *pMsg, bool isWeak) {
+// Exposed (declared in vnode.h) so vnodeSvr.c's vnodePreProcessDeleteMsg can propose the N-1 extra
+// point-delete sub-messages a column-filter DELETE splits into, in addition to the one pMsg this
+// same write-queue iteration already proposes via the call below.
+int32_t vnodeProposeMsg(SVnode *pVnode, SRpcMsg *pMsg, bool isWeak) {
   int32_t code = 0;
   int64_t seq = 0;
 
@@ -226,6 +258,17 @@ static int32_t inline vnodeProposeMsg(SVnode *pVnode, SRpcMsg *pMsg, bool isWeak
   (void)taosThreadMutexUnlock(&pVnode->lock);
 
   if (code > 0) {
+    // Single-node optimized path: FpCommitCb (vnodeSyncApplyMsg) is bypassed.
+    // Feed committed entry into the txn WAL cache here before apply.
+    // applyIndex was set by syncNodeOnClientRequest; txnId was set by PreProcess.
+    if (pMsg->info.txnId != 0 && pVnode->pTxnWalMgr != NULL) {
+      int32_t rc = txnMgrProducerPut(pVnode->pTxnWalMgr, pMsg->info.txnId, pMsg->info.conn.applyIndex,
+                                     pMsg->msgType, pMsg->pCont, pMsg->contLen);
+      if (rc != 0) {
+        vError("vnodeProposeMsg optimized: txnMgrProducerPut failed vgId:%d txnId:%" PRId64 " since %s",
+               TD_VID(pVnode), pMsg->info.txnId, tstrerror(rc));
+      }
+    }
     vnodeHandleWriteMsg(pVnode, pMsg);
   } else if (code < 0) {
     if (terrno != 0) code = terrno;
@@ -257,7 +300,7 @@ void vnodeProposeCommitOnNeed(SVnode *pVnode, bool atExit) {
   rpcMsg.pCont = pHead;
   rpcMsg.info.noResp = 1;
 
-  vInfo("vgId:%d, propose vnode commit", pVnode->config.vgId);
+  vDebug("vgId:%d, propose vnode commit", pVnode->config.vgId);
   bool isWeak = false;
 
   if (!atExit) {
@@ -451,6 +494,7 @@ void vnodeApplyWriteMsg(SQueueInfo *pInfo, STaosQall *qall, int32_t numOfMsgs) {
       int32_t ret = 0;
       int32_t count = 0;
       while (1) {
+        bool lastTry = vnodeWriteLastTry(pVnode);
         ret = vnodeProcessWriteMsg(pVnode, pMsg, pMsg->info.conn.applyIndex, &rsp);
         if (ret < 0) {
           rsp.code = ret;
@@ -463,10 +507,13 @@ void vnodeApplyWriteMsg(SQueueInfo *pInfo, STaosQall *qall, int32_t numOfMsgs) {
                     "vgId:%d, msg:%p, failed to apply since %s, retry after 200ms, retry count:%d index:%" PRId64, vgId,
                     pMsg, tstrerror(ret), count, pMsg->info.conn.applyIndex);
           count++;
+          // the close must not hang behind a vnode that keeps disableWrite, e.g. when the meta compact could not
+          // reopen pMeta; the response carries the WRITE_DISABLED code set above (see vnodeWriteLastTry())
+          if (lastTry) break;
           taosMsleep(200);  // wait for a while before retrying
-        } else{
+        } else {
           break;
-        } 
+        }
       }
     }
 
@@ -554,6 +601,17 @@ static int32_t vnodeSyncApplyMsg(const SSyncFSM *pFsm, SRpcMsg *pMsg, const SFsm
   pMsg->info.conn.applyIndex = pMeta->index;
   pMsg->info.conn.applyTerm = pMeta->term;
 
+  // txn WAL cache: feed committed entries before pMsg->pCont may be freed.
+  // FpCommitCb fires after WAL fsync, so pCont is still valid here.
+  if (pMsg->info.txnId != 0) {
+    int32_t rc = txnMgrProducerPut(pVnode->pTxnWalMgr, pMsg->info.txnId, pMeta->index, pMsg->msgType, pMsg->pCont,
+                                   pMsg->contLen);
+    if (rc != 0) {
+      vError("applyMsg: txnMgrProducerPut failed vgId:%d txnId:%" PRId64 " since %s",
+             pVnode->config.vgId, pMsg->info.txnId, tstrerror(rc));
+    }
+  }
+
   vGDebug(&pMsg->info.traceId,
           "vgId:%d, index:%" PRId64 ", execute commit cb, fsm:%p, term:%" PRIu64 ", msg-index:%" PRId64
           ", weak:%d, code:%d, state:%d %s, type:%s code:0x%x",
@@ -614,7 +672,7 @@ static SyncIndex vnodeSyncAppliedIndex(const SSyncFSM *pFSM) {
 static void vnodeSyncRollBackMsg(const SSyncFSM *pFsm, SRpcMsg *pMsg, SFsmCbMeta *pMeta) {
   SVnode *pVnode = pFsm->data;
   vGDebug(&pMsg->info.traceId,
-          "vgId:%d, rollback-cb is excuted, fsm:%p, index:%" PRId64 ", weak:%d, code:%d, state:%d %s, type:%s",
+          "vgId:%d, rollback-cb is executed, fsm:%p, index:%" PRId64 ", weak:%d, code:%d, state:%d %s, type:%s",
           pVnode->config.vgId, pFsm, pMeta->index, pMeta->isWeak, pMeta->code, pMeta->state, syncStr(pMeta->state),
           TMSG_INFO(pMsg->msgType));
 }
@@ -915,7 +973,7 @@ void vnodeSyncCheckTimeout(SVnode *pVnode) {
       if (syncSendTimeoutRsp(pVnode->sync, pVnode->blockSeq) != 0) {
 #if 0
         SRpcMsg rpcMsg = {.code = TSDB_CODE_SYN_TIMEOUT, .info = pVnode->blockInfo};
-        vError("send timeout response since its applyed, seq:%" PRId64 " handle:%p ahandle:%p", pVnode->blockSeq,
+        vError("send timeout response since its applied, seq:%" PRId64 " handle:%p ahandle:%p", pVnode->blockSeq,
               rpcMsg.info.handle, rpcMsg.info.ahandle);
         rpcSendResponse(&rpcMsg);
 #endif

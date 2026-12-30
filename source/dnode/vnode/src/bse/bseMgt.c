@@ -1,6 +1,8 @@
 /*
  * Copyright (c) 2019 TAOS Data, Inc. <jhtao@taosdata.com>
  *
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
  * This program is free software: you can use, redistribute, and/or modify
  * it under the terms of the GNU Affero General Public License, version 3
  * or later ("AGPL"), as published by the Free Software Foundation.
@@ -345,7 +347,7 @@ int32_t bseRecover(SBse *pBse, int8_t rmUnCommited) {
     TSDB_CHECK_CODE(code, lino, _error);
 
     if (pBse->commitInfo.fmtVer != BSE_FMT_VER) {
-      bseError("vgId:%d, current meta file version %d not match with %d", BSE_VGID(pBse), pBse->commitInfo.fmtVer,
+      bseError("vgId:%d, current meta file version %d does not match with %d", BSE_VGID(pBse), pBse->commitInfo.fmtVer,
                BSE_FMT_VER);
       code = TSDB_CODE_FILE_CORRUPTED;
       goto _error;
@@ -467,7 +469,7 @@ int32_t bseOpen(const char *path, SBseCfg *pCfg, SBse **pBse) {
 _err:
   if (code != 0) {
     bseClose(p);
-    bseError("vgId:%d failed to open bse at line %d since %s", BSE_VGID(p), lino, tstrerror(code));
+    bseError("vgId:%d failed to open bse at line %d since %s", pCfg->vgId, lino, tstrerror(code));
   }
   return code;
 }
@@ -982,7 +984,7 @@ _error:
 
 int8_t bseSkipCommit(SBse *pBse, SBseLiveFileInfo *info) {
   if (info->size == 0) {
-    bseInfo("vgId:%d no data to commit", BSE_VGID(pBse));
+    bseDebug("vgId:%d no data to commit", BSE_VGID(pBse));
     return 1;
   }
   return 0;

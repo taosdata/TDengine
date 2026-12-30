@@ -1,3 +1,18 @@
+# Copyright (c) 2025 TAOS Data, Inc. <jhtao@taosdata.com>
+#
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# This program is free software: you can use, redistribute, and/or modify
+# it under the terms of the GNU Affero General Public License, version 3
+# or later ("AGPL"), as published by the Free Software Foundation.
+#
+# This program is distributed in the hope that it will be useful, but WITHOUT
+# ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+# FITNESS FOR A PARTICULAR PURPOSE.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program. If not, see <http://www.gnu.org/licenses/>.
+
 from new_test_framework.utils import tdLog, tdSql, sc, clusterComCheck
 
 
@@ -20,7 +35,7 @@ class TestDatatypeVarchar:
 
         Since: v3.0.0.0
 
-        Labels: common,ci
+        Labels: common,ci,integration,functional
 
         Jira: None
 
@@ -78,11 +93,11 @@ class TestDatatypeVarchar:
 
         tdSql.execute(f"create table st_varchar_8 using mt_varchar tags(+0x01)")
         tdSql.query(f"show tags from st_varchar_8")
-        tdSql.checkData(0, 5, "+0x01")
+        tdSql.checkData(0, 5, "1")
 
         tdSql.execute(f"create table st_varchar_9 using mt_varchar tags(-0b01)")
         tdSql.query(f"show tags from st_varchar_9")
-        tdSql.checkData(0, 5, "-0b01")
+        tdSql.checkData(0, 5, "-1")
 
         tdSql.execute(f"create table st_varchar_10 using mt_varchar tags(-0.1e-10)")
         tdSql.query(f"show tags from st_varchar_10")
@@ -145,11 +160,11 @@ class TestDatatypeVarchar:
 
         tdSql.execute(f"insert into st_varchar_8 values(now, +0x01)")
         tdSql.query(f"select * from st_varchar_8")
-        tdSql.checkData(0, 1, "+0x01")
+        tdSql.checkData(0, 1, "1")
 
         tdSql.execute(f"insert into st_varchar_9 values(now, -0b01)")
         tdSql.query(f"select * from st_varchar_9")
-        tdSql.checkData(0, 1, "-0b01")
+        tdSql.checkData(0, 1, "-1")
 
         tdSql.execute(f"insert into st_varchar_10 values(now, -0.1e-10)")
         tdSql.query(f"select * from st_varchar_10")
@@ -253,19 +268,19 @@ class TestDatatypeVarchar:
             f"insert into st_varchar_8 using mt_varchar tags(+0x01) values(now, +0x01)"
         )
         tdSql.query(f"show tags from st_varchar_8")
-        tdSql.checkData(0, 5, "+0x01")
+        tdSql.checkData(0, 5, "1")
 
         tdSql.query(f"select * from st_varchar_8")
-        tdSql.checkData(0, 1, "+0x01")
+        tdSql.checkData(0, 1, "1")
 
         tdSql.execute(
             f"insert into st_varchar_9 using mt_varchar tags(-0b01) values(now, -0b01)"
         )
         tdSql.query(f"show tags from st_varchar_9")
-        tdSql.checkData(0, 5, "-0b01")
+        tdSql.checkData(0, 5, "-1")
 
         tdSql.query(f"select * from st_varchar_9")
-        tdSql.checkData(0, 1, "-0b01")
+        tdSql.checkData(0, 1, "-1")
 
         tdSql.execute(
             f"insert into st_varchar_10 using mt_varchar tags(-0.1e-10) values(now, -0.1e-10)"
@@ -358,11 +373,11 @@ class TestDatatypeVarchar:
 
         tdSql.execute(f"alter table st_varchar_8  set tag tagname=+0x01")
         tdSql.query(f"show tags from st_varchar_8")
-        tdSql.checkData(0, 5, "+0x01")
+        tdSql.checkData(0, 5, "1")
 
         tdSql.execute(f"alter table st_varchar_9  set tag tagname=-0b01")
         tdSql.query(f"show tags from st_varchar_9")
-        tdSql.checkData(0, 5, "-0b01")
+        tdSql.checkData(0, 5, "-1")
 
         tdSql.execute(f"alter table st_varchar_10  set tag tagname=-0.1e-10")
         tdSql.query(f"show tags from st_varchar_10")

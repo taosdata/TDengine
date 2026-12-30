@@ -1,8 +1,27 @@
+/*
+ * Copyright (c) 2021 TAOS Data, Inc. <jhtao@taosdata.com>
+ *
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
+ * This program is free software: you can use, redistribute, and/or modify
+ * it under the terms of the GNU Affero General Public License, version 3
+ * or later ("AGPL"), as published by the Free Software Foundation.
+ *
+ * This program is distributed in the hope that it will be useful, but WITHOUT
+ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with this program. If not, see <http://www.gnu.org/licenses/>.
+ */
+
 #include <gtest/gtest.h>
 #include <stdlib.h>
+#include <atomic>
 #include <tutil.h>
 #include <random>
 #include <functional>
+#include <vector>
 #include "tglobal.h"
 #include "ttime.h"
 
@@ -10,6 +29,7 @@
 #include "tcompare.h"
 #include "tdatablock.h"
 #include "tworker.h"
+#include "tqueue.h"
 
 namespace {
 }  // namespace
@@ -91,6 +111,314 @@ TEST(utilTest, wchar_pattern_match_test) {
   const TdWchar* str14 = L"6a6 ";
   ret = wcsPatternMatch(reinterpret_cast<const TdUcs4*>(pattern14), 6, reinterpret_cast<const TdUcs4*>(str14), 4, &pInfo);
   ASSERT_EQ(ret, TSDB_PATTERN_NOWILDCARDMATCH);
+}
+
+namespace {
+struct QueryQueueItem {
+  uint64_t queryId;
+  int32_t  value;
+};
+
+uint64_t getQueryQueueItemId(const void *item) {
+  return static_cast<const QueryQueueItem *>(item)->queryId;
+}
+
+void writeQueryQueueItem(STaosQueue *queue, uint64_t queryId, int32_t value) {
+  void *raw = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, taosAllocateQitem(sizeof(QueryQueueItem), DEF_QITEM, 0, &raw));
+  auto *item = static_cast<QueryQueueItem *>(raw);
+  item->queryId = queryId;
+  item->value = value;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, taosWriteQitem(queue, raw));
+}
+
+void readAndFreeQueryQueueItem(STaosQset *qset, SQueryGroupScheduleState *state, uint64_t expectedQueryId,
+                               int32_t expectedValue) {
+  SQueueInfo info = {};
+  void      *item = nullptr;
+  ASSERT_EQ(1, taosReadQitemFromQsetForQuery(qset, &item, &info, state, getQueryQueueItemId));
+  ASSERT_NE(nullptr, item);
+  auto *queryItem = static_cast<QueryQueueItem *>(item);
+  EXPECT_EQ(expectedQueryId, queryItem->queryId);
+  EXPECT_EQ(expectedValue, queryItem->value);
+  taosFreeQitem(item);
+}
+
+struct ConcurrentQueryQueueReader {
+  STaosQset*                 qset;
+  SQueryGroupScheduleState*  state;
+  int32_t                    count;
+  std::atomic<int32_t>*      nextResult;
+  std::atomic<uint32_t>*     seenValues;
+  std::atomic<int32_t>*      readCode;
+  std::vector<uint64_t>*     queryIds;
+};
+
+void* readConcurrentQueryQueueItems(void* param) {
+  auto* reader = static_cast<ConcurrentQueryQueueReader*>(param);
+  for (int32_t i = 0; i < reader->count; ++i) {
+    SQueueInfo info = {};
+    void*      item = nullptr;
+    int32_t    code = taosReadQitemFromQsetForQuery(reader->qset, &item, &info, reader->state, getQueryQueueItemId);
+    if (1 != code || NULL == item) {
+      reader->readCode->store(code);
+      return NULL;
+    }
+    auto* queryItem = static_cast<QueryQueueItem*>(item);
+    int32_t slot = reader->nextResult->fetch_add(1);
+    (*reader->queryIds)[slot] = queryItem->queryId;
+    reader->seenValues->fetch_or(UINT32_C(1) << queryItem->value);
+    taosFreeQitem(item);
+  }
+  return NULL;
+}
+
+struct ClosingQueryQueueReader {
+  STaosQset*                qset;
+  SQueryGroupScheduleState* state;
+  std::atomic<bool>*        entered;
+  std::atomic<int32_t>*     code;
+};
+
+void* readClosingQueryQueueItem(void* param) {
+  auto* reader = static_cast<ClosingQueryQueueReader*>(param);
+  reader->entered->store(true);
+  SQueueInfo info = {};
+  void*      item = nullptr;
+  reader->code->store(taosReadQitemFromQsetForQuery(reader->qset, &item, &info, reader->state,
+                                                     getQueryQueueItemId));
+  if (NULL != item) {
+    taosFreeQitem(item);
+  }
+  return NULL;
+}
+}  // namespace
+
+TEST(utilTest, query_queue_prefers_consecutive_query_id) {
+  STaosQueue *first = nullptr;
+  STaosQueue *second = nullptr;
+  STaosQset *qset = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, taosOpenQueue(&first));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, taosOpenQueue(&second));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, taosOpenQset(&qset));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, taosAddIntoQset(qset, first, nullptr));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, taosAddIntoQset(qset, second, nullptr));
+
+  QueryQueueItem items[] = {{1, 10}, {1, 11}, {2, 20}};
+  void *raw = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, taosAllocateQitem(sizeof(QueryQueueItem), DEF_QITEM, 0, &raw));
+  memcpy(raw, &items[0], sizeof(items[0]));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, taosWriteQitem(first, raw));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, taosAllocateQitem(sizeof(QueryQueueItem), DEF_QITEM, 0, &raw));
+  memcpy(raw, &items[1], sizeof(items[1]));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, taosWriteQitem(first, raw));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, taosAllocateQitem(sizeof(QueryQueueItem), DEF_QITEM, 0, &raw));
+  memcpy(raw, &items[2], sizeof(items[2]));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, taosWriteQitem(second, raw));
+
+  SQueryGroupScheduleState state = {};
+  taosInitRWLatch(&state.lock);
+  SQueueInfo info = {};
+  void *item = nullptr;
+  ASSERT_EQ(1, taosReadQitemFromQsetForQuery(qset, &item, &info, &state, getQueryQueueItemId));
+  EXPECT_EQ(2U, static_cast<QueryQueueItem *>(item)->queryId);
+  taosFreeQitem(item);
+  item = nullptr;
+  ASSERT_EQ(1, taosReadQitemFromQsetForQuery(qset, &item, &info, &state, getQueryQueueItemId));
+  EXPECT_EQ(1U, static_cast<QueryQueueItem *>(item)->queryId);
+  taosFreeQitem(item);
+  item = nullptr;
+  ASSERT_EQ(1, taosReadQitemFromQsetForQuery(qset, &item, &info, &state, getQueryQueueItemId));
+  EXPECT_EQ(1U, static_cast<QueryQueueItem *>(item)->queryId);
+  taosFreeQitem(item);
+
+  taosCloseQset(qset);
+  taosCloseQueue(first);
+  taosCloseQueue(second);
+}
+
+TEST(utilTest, queue_item_count_is_released_after_standard_processing) {
+  STaosQueue *queue = nullptr;
+  STaosQset  *qset = nullptr;
+  SQueueInfo  info = {};
+  void       *item = nullptr;
+
+  ASSERT_EQ(TSDB_CODE_SUCCESS, taosOpenQueue(&queue));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, taosOpenQset(&qset));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, taosAddIntoQset(qset, queue, nullptr));
+  writeQueryQueueItem(queue, 1, 10);
+
+  ASSERT_EQ(1, taosReadQitemFromQset(qset, &item, &info));
+  ASSERT_NE(nullptr, item);
+  EXPECT_EQ(1, taosQueueItemSize(queue));
+  taosFreeQitem(item);
+  taosUpdateItemSize(queue, 1);
+  EXPECT_EQ(0, taosQueueItemSize(queue));
+  EXPECT_TRUE(taosQueueEmpty(queue));
+
+  taosCloseQset(qset);
+  taosCloseQueue(queue);
+}
+
+TEST(utilTest, queue_item_count_is_released_after_continuous_query_processing) {
+  STaosQueue               *queue = nullptr;
+  STaosQset                *qset = nullptr;
+  SQueryGroupScheduleState  state = {};
+  SQueueInfo                info = {};
+  void                     *item = nullptr;
+
+  ASSERT_EQ(TSDB_CODE_SUCCESS, taosOpenQueue(&queue));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, taosOpenQset(&qset));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, taosAddIntoQset(qset, queue, nullptr));
+  taosInitRWLatch(&state.lock);
+  writeQueryQueueItem(queue, 2, 20);
+
+  ASSERT_EQ(1, taosReadQitemFromQsetForQuery(qset, &item, &info, &state, getQueryQueueItemId));
+  ASSERT_NE(nullptr, item);
+  EXPECT_EQ(1, taosQueueItemSize(queue));
+  taosFreeQitem(item);
+  taosUpdateItemSize(queue, 1);
+  EXPECT_EQ(0, taosQueueItemSize(queue));
+  EXPECT_TRUE(taosQueueEmpty(queue));
+
+  taosCloseQset(qset);
+  taosCloseQueue(queue);
+}
+
+TEST(utilTest, query_queue_uses_only_queue_head_for_continuation) {
+  STaosQueue *first = nullptr;
+  STaosQueue *second = nullptr;
+  STaosQset  *qset = nullptr;
+  SQueryGroupScheduleState state = {};
+
+  ASSERT_EQ(TSDB_CODE_SUCCESS, taosOpenQueue(&first));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, taosOpenQueue(&second));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, taosOpenQset(&qset));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, taosAddIntoQset(qset, second, nullptr));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, taosAddIntoQset(qset, first, nullptr));
+  taosInitRWLatch(&state.lock);
+
+  writeQueryQueueItem(first, 7, 1);
+  writeQueryQueueItem(first, 8, 2);
+  writeQueryQueueItem(first, 7, 3);
+  writeQueryQueueItem(second, 7, 4);
+
+  // The final item in first has the previous query id, but its head does
+  // not. The scheduler must pick second instead of scanning past that head.
+  readAndFreeQueryQueueItem(qset, &state, 7, 1);
+  readAndFreeQueryQueueItem(qset, &state, 7, 4);
+  readAndFreeQueryQueueItem(qset, &state, 8, 2);
+  readAndFreeQueryQueueItem(qset, &state, 7, 3);
+
+  // State retains the prior queue pointer, so remove it before the next
+  // read and ensure membership validation falls back to the remaining queue.
+  writeQueryQueueItem(first, 9, 5);
+  taosRemoveFromQset(qset, first);
+  writeQueryQueueItem(second, 10, 6);
+  readAndFreeQueryQueueItem(qset, &state, 10, 6);
+
+  taosCloseQset(qset);
+  taosCloseQueue(first);
+  taosCloseQueue(second);
+}
+
+TEST(utilTest, query_queue_serializes_continuation_priority_across_workers) {
+  STaosQueue* first = nullptr;
+  STaosQueue* second = nullptr;
+  STaosQset*  qset = nullptr;
+  SQueryGroupScheduleState state = {};
+
+  ASSERT_EQ(TSDB_CODE_SUCCESS, taosOpenQueue(&first));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, taosOpenQueue(&second));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, taosOpenQset(&qset));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, taosAddIntoQset(qset, first, nullptr));
+  taosInitRWLatch(&state.lock);
+
+  // Establish first as the saved queue for query 99 before a competing queue
+  // joins the set. Both workers must then consume first's adjacent heads.
+  writeQueryQueueItem(first, 99, 0);
+  readAndFreeQueryQueueItem(qset, &state, 99, 0);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, taosAddIntoQset(qset, second, nullptr));
+  writeQueryQueueItem(first, 99, 1);
+  writeQueryQueueItem(first, 99, 2);
+  writeQueryQueueItem(first, 7, 3);
+  writeQueryQueueItem(second, 8, 4);
+  writeQueryQueueItem(second, 9, 5);
+
+  std::atomic<int32_t> nextResult{0};
+  std::atomic<uint32_t> seenValues{0};
+  std::atomic<int32_t> readCode{TSDB_CODE_SUCCESS};
+  std::vector<uint64_t> queryIds(5, 0);
+  ConcurrentQueryQueueReader reader = {.qset = qset,
+                                        .state = &state,
+                                        .count = 2,
+                                        .nextResult = &nextResult,
+                                        .seenValues = &seenValues,
+                                        .readCode = &readCode,
+                                        .queryIds = &queryIds};
+  ConcurrentQueryQueueReader competingReader = reader;
+  competingReader.count = 3;
+  TdThread readerThread = {0};
+  TdThread competingReaderThread = {0};
+  ASSERT_EQ(0, taosThreadCreate(&readerThread, NULL, readConcurrentQueryQueueItems, &reader));
+  ASSERT_EQ(0, taosThreadCreate(&competingReaderThread, NULL, readConcurrentQueryQueueItems, &competingReader));
+  ASSERT_EQ(0, taosThreadJoin(readerThread, NULL));
+  ASSERT_EQ(0, taosThreadJoin(competingReaderThread, NULL));
+
+  EXPECT_EQ(TSDB_CODE_SUCCESS, readCode.load());
+  EXPECT_EQ(5, nextResult.load());
+  EXPECT_EQ(UINT32_C(0x3e), seenValues.load());
+  EXPECT_EQ(99U, queryIds[0]);
+  EXPECT_EQ(99U, queryIds[1]);
+
+  taosCloseQset(qset);
+  taosCloseQueue(first);
+  taosCloseQueue(second);
+}
+
+TEST(utilTest, query_queue_restores_stale_token_without_reading_closed_qset) {
+  STaosQset* qset = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, taosOpenQset(&qset));
+
+  SQueryGroupScheduleState state = {};
+  taosInitRWLatch(&state.lock);
+  SQueueInfo info = {};
+  void*      item = nullptr;
+
+  // Simulate a stale wake-up token after a queue was removed. The reader must
+  // restore it while the qset remains live and must not retain a qset field
+  // access after releasing its mutex.
+  taosQsetThreadResume(qset);
+  EXPECT_EQ(TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR,
+            taosReadQitemFromQsetForQuery(qset, &item, &info, &state, getQueryQueueItemId));
+  EXPECT_EQ(nullptr, item);
+  EXPECT_EQ(TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR,
+            taosReadQitemFromQsetForQuery(qset, &item, &info, &state, getQueryQueueItemId));
+  EXPECT_EQ(nullptr, item);
+
+  taosCloseQset(qset);
+}
+
+TEST(utilTest, query_queue_close_wakes_blocked_query_reader_without_restoring_token) {
+  STaosQset* qset = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, taosOpenQset(&qset));
+
+  SQueryGroupScheduleState state = {};
+  taosInitRWLatch(&state.lock);
+  std::atomic<bool> entered{false};
+  std::atomic<int32_t> readCode{TSDB_CODE_SUCCESS};
+  ClosingQueryQueueReader reader = {.qset = qset, .state = &state, .entered = &entered, .code = &readCode};
+  TdThread readerThread = {};
+  ASSERT_EQ(TSDB_CODE_SUCCESS, taosThreadCreate(&readerThread, NULL, readClosingQueryQueueItem, &reader));
+  while (!entered.load()) {
+    TAOS_UNUSED(sched_yield());
+  }
+
+  // taosCloseQset() posts its private wake-up token and waits until the
+  // reader leaves the qset before destroying the semaphore and mutex.
+  taosCloseQset(qset);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, taosThreadJoin(readerThread, NULL));
+  EXPECT_EQ(TSDB_CODE_QRY_TASK_CTX_NOT_EXIST, readCode.load());
 }
 
 TEST(utilTest, wchar_pattern_match_no_terminated) {

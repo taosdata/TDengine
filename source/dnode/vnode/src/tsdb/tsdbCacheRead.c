@@ -1,6 +1,8 @@
 /*
  * Copyright (c) 2019 TAOS Data, Inc. <jhtao@taosdata.com>
  *
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
  * This program is free software: you can use, redistribute, and/or modify
  * it under the terms of the GNU Affero General Public License, version 3
  * or later ("AGPL"), as published by the Free Software Foundation.
@@ -211,6 +213,60 @@ _end:
   return code;
 }
 
+static STSchema* cloneCacheSchema(const STSchema* src) {
+  if (!src) return NULL;
+  int32_t len = (int32_t)(sizeof(STSchema) + sizeof(STColumn) * (size_t)src->numOfCols);
+  STSchema* dst = taosMemoryMalloc((size_t)len);
+  if (!dst) return NULL;
+  memcpy(dst, src, (size_t)len);
+  return dst;
+}
+
+static STSchema* schemaCacheLookup(STsdb* pTsdb, tb_uid_t keyUid, int32_t sver) {
+  STSchema* ret = NULL;
+  if (!pTsdb) return NULL;
+  (void)taosThreadRwlockRdlock(&pTsdb->schemaCacheLock);
+  for (int i = 0; i < 32; ++i) {
+    STSchemaCacheEntry* e = &pTsdb->schemaCache[i];
+    if (e->pSchema && e->uid == keyUid && e->sver == sver) {
+      ret = cloneCacheSchema(e->pSchema);
+      break;
+    }
+  }
+  (void)taosThreadRwlockUnlock(&pTsdb->schemaCacheLock);
+  return ret;
+}
+
+static void schemaCacheInsert(STsdb* pTsdb, tb_uid_t keyUid, int32_t sver, const STSchema* schema) {
+  if (!pTsdb || !schema) return;
+  STSchema* copy = cloneCacheSchema(schema);
+  if (!copy) return;
+  (void)taosThreadRwlockWrlock(&pTsdb->schemaCacheLock);
+  int32_t idx = pTsdb->schemaCacheNext & 31;
+  pTsdb->schemaCacheNext++;
+  for (int i = 0; i < 32; ++i) {
+    STSchemaCacheEntry* e = &pTsdb->schemaCache[i];
+    if (e->uid == keyUid && e->sver == sver) {
+      taosMemoryFreeClear(e->pSchema);
+      e->pSchema = copy;
+      copy = NULL;
+      break;
+    }
+    if (!e->pSchema) {
+      idx = i;
+      break;
+    }
+  }
+  if (copy) {
+    STSchemaCacheEntry* e = &pTsdb->schemaCache[idx];
+    taosMemoryFreeClear(e->pSchema);
+    e->uid = keyUid;
+    e->sver = sver;
+    e->pSchema = copy;
+  }
+  (void)taosThreadRwlockUnlock(&pTsdb->schemaCacheLock);
+}
+
 static int32_t setTableSchema(SCacheRowsReader* p, uint64_t suid, const char* idstr) {
   int32_t code = TSDB_CODE_SUCCESS;
   int32_t lino = 0;
@@ -221,24 +277,60 @@ static int32_t setTableSchema(SCacheRowsReader* p, uint64_t suid, const char* id
   numOfTables = p->numOfTables;
 
   if (suid != 0) {
-    code = metaGetTbTSchemaNotNull(p->pVnode->pMeta, suid, -1, 1, &p->pSchema);
-    if (TSDB_CODE_SUCCESS != code) {
-      tsdbWarn("stable:%" PRIu64 " has been dropped, failed to retrieve cached rows, %s", suid, idstr);
-      if (code == TSDB_CODE_NOT_FOUND) {
-        code = TSDB_CODE_PAR_TABLE_NOT_EXIST;
+    SMetaInfo info = {0};
+    bool      cacheOk = false;
+    if (metaGetInfo(p->pVnode->pMeta, suid, &info, NULL) == 0) {
+      STSchema* cached = schemaCacheLookup(p->pTsdb, suid, info.skmVer);
+      if (cached) {
+        p->pSchema = cached;
+        cacheOk = true;
       }
-      TSDB_CHECK_CODE(code, lino, _end);
+    }
+    if (!cacheOk) {
+      code = metaGetTbTSchemaNotNull(p->pVnode->pMeta, suid, -1, 1, &p->pSchema);
+      if (TSDB_CODE_SUCCESS != code) {
+        tsdbWarn("stable:%" PRIu64 " has been dropped, failed to retrieve cached rows, %s", suid, idstr);
+        if (code == TSDB_CODE_NOT_FOUND) {
+          code = TSDB_CODE_PAR_TABLE_NOT_EXIST;
+        }
+        TSDB_CHECK_CODE(code, lino, _end);
+      }
+      schemaCacheInsert(p->pTsdb, suid, info.skmVer, p->pSchema);
     }
   } else {
     for (int32_t i = 0; i < numOfTables; ++i) {
       uint64_t uid = p->pTableList[i].uid;
-      code = metaGetTbTSchemaMaybeNull(p->pVnode->pMeta, uid, -1, 1, &p->pSchema);
-      TSDB_CHECK_CODE(code, lino, _end);
-      if (p->pSchema != NULL) {
+      SMetaInfo info = {0};
+      bool      cacheOk = false;
+      uint64_t  owner = uid;
+      int32_t   sver = -1;
+      if (metaGetInfo(p->pVnode->pMeta, uid, &info, NULL) == 0) {
+        if (info.suid != 0) {
+          owner = info.suid;
+          SMetaInfo oinfo = {0};
+          if (metaGetInfo(p->pVnode->pMeta, owner, &oinfo, NULL) == 0) sver = oinfo.skmVer;
+        } else {
+          sver = info.skmVer;
+        }
+        if (sver >= 0) {
+          STSchema* cached = schemaCacheLookup(p->pTsdb, owner, sver);
+          if (cached) {
+            p->pSchema = cached;
+            cacheOk = true;
+          }
+        }
+      }
+      if (!cacheOk) {
+        code = metaGetTbTSchemaMaybeNull(p->pVnode->pMeta, uid, -1, 1, &p->pSchema);
+        TSDB_CHECK_CODE(code, lino, _end);
+        if (p->pSchema != NULL) {
+          if (sver >= 0) schemaCacheInsert(p->pTsdb, owner, sver, p->pSchema);
+          break;
+        }
+        tsdbWarn("table:%" PRIu64 " has been dropped, failed to retrieve cached rows, %s", uid, idstr);
+      } else {
         break;
       }
-
-      tsdbWarn("table:%" PRIu64 " has been dropped, failed to retrieve cached rows, %s", uid, idstr);
     }
 
     // all queried tables have been dropped already, return immediately.
@@ -269,6 +361,31 @@ int32_t tsdbReuseCacherowsReader(void* reader, void* pTableIdList, int32_t numOf
   destroySttBlockReader(pReader->pLDataIterArray, NULL);
   pReader->pLDataIterArray = taosArrayInit(4, POINTER_BYTES);
   TSDB_CHECK_NULL(pReader->pLDataIterArray, code, lino, _end, terrno);
+  pReader->pSttIterFileSet = NULL;
+  pReader->sttIterSuid = 0;
+  if (pReader->pFileReader) {
+    tsdbDataFileReaderClose(&pReader->pFileReader);
+    pReader->pFileReader = NULL;
+  }
+  pReader->pCurFileSet = NULL;
+  pReader->pBlkArray = NULL;
+
+  // The table list may have changed between reused queries (e.g. per-group
+  // reuse in a PARTITION BY scan), so the cached sorted uid list and the
+  // per-table tombstone cache must be discarded and rebuilt from the new list.
+  if (pReader->uidList) {
+    taosMemoryFree(pReader->uidList);
+    pReader->uidList = NULL;
+  }
+  if (pReader->pTableMap) {
+    void   *pe = NULL;
+    int32_t iter = 0;
+    while ((pe = tSimpleHashIterate(pReader->pTableMap, pe, &iter)) != NULL) {
+      STableLoadInfo *pInfo = *(STableLoadInfo **)pe;
+      taosArrayDestroy(pInfo->pTombData);
+      pInfo->pTombData = NULL;
+    }
+  }
 
 _end:
   if (code != TSDB_CODE_SUCCESS) {
@@ -438,12 +555,37 @@ static int32_t tsdbCacheQueryReseek(void* pQHandle) {
   }
 }
 
+// compute how many bytes may be copied from a cached value into a schema-sized destination buffer
+int32_t tsdbCacheCalcCopyBytes(int8_t type, int32_t dstBytes, int32_t nData, int32_t* pCopyBytes) {
+  if (pCopyBytes == NULL || IS_INVALID_TYPE(type) || dstBytes < 0 || nData < 0) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+
+  int32_t capacity = dstBytes;
+  int32_t copyBytes = nData;
+  if (IS_STR_DATA_BLOB(type)) {
+    // the destination holds the 8-byte seq; the cached source buffer is only nData bytes long
+    capacity = BSE_SEQUECE_SIZE;
+    copyBytes = nData < (int32_t)BSE_SEQUECE_SIZE ? nData : (int32_t)BSE_SEQUECE_SIZE;
+  } else if (IS_VAR_DATA_TYPE(type)) {
+    capacity = dstBytes - (int32_t)VARSTR_HEADER_SIZE;
+  }
+
+  if (capacity < 0 || copyBytes > capacity) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+
+  *pCopyBytes = copyBytes;
+  return TSDB_CODE_SUCCESS;
+}
+
 int32_t tsdbRetrieveCacheRows(void* pReader, SSDataBlock* pResBlock, const int32_t* slotIds, const int32_t* dstSlotIds,
                               SArray* pTableUidList, bool* pGotAll) {
   int32_t           code = TSDB_CODE_SUCCESS;
   int32_t           lino = 0;
   bool              hasRes = false;
   SArray*           pRow = NULL;
+  SArray*           pLastCols = NULL;
   SCacheRowsReader* pr = NULL;
   int32_t           pkBufLen = 0;
 
@@ -460,13 +602,25 @@ int32_t tsdbRetrieveCacheRows(void* pReader, SSDataBlock* pResBlock, const int32
   code = tsdbTakeReadSnap2((STsdbReader*)pr, tsdbCacheQueryReseek, &pr->pReadSnap, pr->idstr);
   TSDB_CHECK_CODE(code, lino, _end);
 
+  pr->memMayHaveData = false;
+  if (pr->pReadSnap != NULL) {
+    if (pr->pReadSnap->pMem != NULL) {
+      taosRLockLatch(&pr->pReadSnap->pMem->latch);
+      pr->memMayHaveData = (pr->pReadSnap->pMem->nRow > 0 || pr->pReadSnap->pMem->nDel > 0);
+      taosRUnLockLatch(&pr->pReadSnap->pMem->latch);
+    }
+    if (!pr->memMayHaveData && pr->pReadSnap->pIMem != NULL) {
+      pr->memMayHaveData = (pr->pReadSnap->pIMem->nRow > 0 || pr->pReadSnap->pIMem->nDel > 0);
+    }
+  }
+
   int8_t ltype = (pr->type & CACHESCAN_RETRIEVE_LAST) >> 3;
 
   STableKeyInfo* pTableList = pr->pTableList;
 
   // retrieve combined last/last_row data of all tables in the uid list.
   if (HASTYPE(pr->type, CACHESCAN_RETRIEVE_TYPE_SINGLE)) {
-    SArray* pLastCols = taosArrayInit(pr->numOfCols, sizeof(SLastCol));
+    pLastCols = taosArrayInit(pr->numOfCols, sizeof(SLastCol));
     TSDB_CHECK_NULL(pLastCols, code, lino, _end, terrno);
 
     for (int32_t i = 0; i < pr->numOfCols; ++i) {
@@ -523,13 +677,12 @@ int32_t tsdbRetrieveCacheRows(void* pReader, SSDataBlock* pResBlock, const int32
         for (int32_t k = 0; k < pr->numOfCols; ++k) {
           if (slotIds[k] == -1) continue;
           SLastCol* p = taosArrayGet(pLastCols, k);
-          if (p == NULL) {
-            return TSDB_CODE_INVALID_PARA;
-          }
-
           SLastCol* pColVal = (SLastCol*)taosArrayGet(pRow, k);
-          if (pColVal == NULL) {
-            return TSDB_CODE_INVALID_PARA;
+          if (p == NULL || pColVal == NULL) {
+            // go through _end: the reader mutex and the read snapshot are held here
+            taosArrayClearEx(pRow, tsdbCacheFreeSLastColItem);
+            code = TSDB_CODE_INVALID_PARA;
+            goto _end;
           }
 
           if (tRowKeyCompare(&pColVal->rowKey, &p->rowKey) > 0) {
@@ -545,9 +698,26 @@ int32_t tsdbRetrieveCacheRows(void* pReader, SSDataBlock* pResBlock, const int32
 
             hasRes = true;
             p->rowKey.ts = pColVal->rowKey.ts;
+            if (p->rowKey.numOfPKs > TD_MAX_PK_COLS || pColVal->rowKey.numOfPKs < p->rowKey.numOfPKs) {
+              taosArrayClearEx(pRow, tsdbCacheFreeSLastColItem);
+              code = TSDB_CODE_INVALID_PARA;
+              goto _end;
+            }
             for (int32_t j = 0; j < p->rowKey.numOfPKs; j++) {
               if (IS_VAR_DATA_TYPE(p->rowKey.pks[j].type)) {
-                memcpy(p->rowKey.pks[j].pData, pColVal->rowKey.pks[j].pData, pColVal->rowKey.pks[j].nData);
+                // an empty var-length pk is deserialized with pData == NULL, which is legitimate
+                if ((pColVal->rowKey.pks[j].nData > 0 && pColVal->rowKey.pks[j].pData == NULL) ||
+                    p->rowKey.pks[j].pData == NULL ||
+                    tsdbCheckPkDataLen(pColVal->rowKey.pks[j].nData, pr->pkColumn.bytes) != TSDB_CODE_SUCCESS) {
+                  tsdbError("last cache pk length invalid, uid:%" PRIu64 ", nData:%u, pk-bytes:%d", uid,
+                            pColVal->rowKey.pks[j].nData, pr->pkColumn.bytes);
+                  taosArrayClearEx(pRow, tsdbCacheFreeSLastColItem);
+                  code = TSDB_CODE_INVALID_PARA;
+                  goto _end;
+                }
+                if (pColVal->rowKey.pks[j].nData > 0) {
+                  memcpy(p->rowKey.pks[j].pData, pColVal->rowKey.pks[j].pData, pColVal->rowKey.pks[j].nData);
+                }
                 p->rowKey.pks[j].nData = pColVal->rowKey.pks[j].nData;
               } else {
                 valueCloneDatum(p->rowKey.pks + j, pColVal->rowKey.pks + j, p->rowKey.pks[j].type);
@@ -583,8 +753,17 @@ int32_t tsdbRetrieveCacheRows(void* pReader, SSDataBlock* pResBlock, const int32
               if (COL_VAL_IS_VALUE(&pColVal->colVal) &&
                   pColVal->colVal.value.nData > 0 &&
                   pColVal->colVal.value.pData != NULL) {
-                int32_t copyBytes = IS_STR_DATA_BLOB(pColVal->colVal.value.type) ?
-                                    BSE_SEQUECE_SIZE : pColVal->colVal.value.nData;
+                int32_t copyBytes = 0;
+                int32_t dstBytes = pr->pSchema->columns[slotIds[k]].bytes;
+                code = tsdbCacheCalcCopyBytes(pColVal->colVal.value.type, dstBytes,
+                                              (int32_t)pColVal->colVal.value.nData, &copyBytes);
+                if (code != TSDB_CODE_SUCCESS) {
+                  tsdbError("last cache value overflows destination, uid:%" PRIu64 ", slotId:%d, nData:%u, bytes:%d",
+                            uid, slotIds[k], pColVal->colVal.value.nData, dstBytes);
+                  taosArrayClearEx(pRow, tsdbCacheFreeSLastColItem);
+                  code = TSDB_CODE_INVALID_PARA;
+                  goto _end;
+                }
                 TAOS_UNUSED(memcpy(p->colVal.value.pData, pColVal->colVal.value.pData, copyBytes));
               }
 
@@ -612,8 +791,12 @@ int32_t tsdbRetrieveCacheRows(void* pReader, SSDataBlock* pResBlock, const int32
     }
 
     taosArrayDestroyEx(pLastCols, tsdbCacheFreeSLastColItem);
+    pLastCols = NULL;
   } else if (HASTYPE(pr->type, CACHESCAN_RETRIEVE_TYPE_ALL)) {
-    // retrieve data for each table
+    // The regular path returns as soon as one table has produced a row. A
+    // batch request keeps the read snapshot and reader mutex while it appends
+    // every table result, rather than reacquiring both once per table.
+    bool    batchAll = HASTYPE(pr->type, CACHESCAN_RETRIEVE_BATCH_ALL);
     int32_t i = pr->tableIndex;
     for (; i < pr->numOfTables; ++i) {
       tb_uid_t uid = pTableList[i].uid;
@@ -627,22 +810,36 @@ int32_t tsdbRetrieveCacheRows(void* pReader, SSDataBlock* pResBlock, const int32
 
       if (TARRAY_SIZE(pRow) <= 0) {
         taosArrayClearEx(pRow, tsdbCacheFreeSLastColItem);
+        if (batchAll) {
+          pr->tableIndex = i + 1;
+        }
         continue;
       }
 
+      int32_t rowsBeforeSave = pResBlock->info.rows;
       code = saveMultiRows(pRow, pResBlock, dstSlotIds, pr);
       TSDB_CHECK_CODE(code, lino, _end);
 
       taosArrayClearEx(pRow, tsdbCacheFreeSLastColItem);
       ++pr->tableIndex;
-      if (pResBlock->info.rows > 0) {
-        void* px = taosArrayPush(pTableUidList, &uid);
-        TSDB_CHECK_NULL(px, code, lino, _end, terrno);
+      if (pResBlock->info.rows > rowsBeforeSave) {
+        if (batchAll) {
+          // The batch executor splits this block by a UID per result row.
+          for (int32_t j = rowsBeforeSave; j < pResBlock->info.rows; ++j) {
+            void* px = taosArrayPush(pTableUidList, &uid);
+            TSDB_CHECK_NULL(px, code, lino, _end, terrno);
+          }
+        } else {
+          void* px = taosArrayPush(pTableUidList, &uid);
+          TSDB_CHECK_NULL(px, code, lino, _end, terrno);
+        }
+      }
+      if (pResBlock->info.rows > rowsBeforeSave && !batchAll) {
         break;
       }
     }
 
-    if (pGotAll && i == pr->numOfTables) {
+    if (pGotAll && ((batchAll && pr->tableIndex == pr->numOfTables) || i == pr->numOfTables)) {
       *pGotAll = true;
     }
   } else {
@@ -651,6 +848,8 @@ int32_t tsdbRetrieveCacheRows(void* pReader, SSDataBlock* pResBlock, const int32
   }
 
 _end:
+  // the error exits of the SINGLE branch above leave the intermediate rows behind
+  taosArrayDestroyEx(pLastCols, tsdbCacheFreeSLastColItem);
   tsdbUntakeReadSnap2((STsdbReader*)pr, pr->pReadSnap, true);
   pr->pReadSnap = NULL;
 

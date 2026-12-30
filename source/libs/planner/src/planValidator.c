@@ -1,6 +1,8 @@
 /*
  * Copyright (c) 2019 TAOS Data, Inc. <jhtao@taosdata.com>
  *
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
  * This program is free software: you can use, redistribute, and/or modify
  * it under the terms of the GNU Affero General Public License, version 3
  * or later ("AGPL"), as published by the Free Software Foundation.
@@ -36,9 +38,61 @@ int32_t validateMergePhysiNode(SValidatePlanContext* pCxt, SMergePhysiNode* pMer
   return TSDB_CODE_SUCCESS;
 }
 
+static int32_t validateLocalMergePhysiNode(const SPhysiNode* pNode, int32_t* pCount) {
+  if (NULL == pNode || NULL == pCount) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  if (LOCAL_MERGE_NONE == pNode->paraPlan.para.localMergeScope) {
+    if (LOCAL_MERGE_ROLE_NONE != pNode->paraPlan.para.localMergeRole || 0 != pNode->paraPlan.para.localMergeFunctionId ||
+        LOCAL_MERGE_REDUCER_NONE != pNode->paraPlan.para.localMergeReducerId) {
+      planError("local-merge fields are set without a scope, nodeType:%d, role:%d, functionId:%d, reducerId:%d",
+                nodeType((const SNode*)pNode), pNode->paraPlan.para.localMergeRole, pNode->paraPlan.para.localMergeFunctionId,
+                pNode->paraPlan.para.localMergeReducerId);
+      return TSDB_CODE_PLAN_INTERNAL_ERROR;
+    }
+  } else {
+    if (++(*pCount) > 1 ||
+        (LOCAL_MERGE_ROLE_PRODUCER != pNode->paraPlan.para.localMergeRole &&
+         LOCAL_MERGE_ROLE_CONSUMER != pNode->paraPlan.para.localMergeRole) ||
+        pNode->paraPlan.para.localMergeFunctionId <= 0 || pNode->paraPlan.para.localMergeReducerId <= LOCAL_MERGE_REDUCER_NONE) {
+      planError("invalid local-merge physical contract, nodeType:%d, scope:%d, role:%d, functionId:%d, reducerId:%d, count:%d",
+                nodeType((const SNode*)pNode), pNode->paraPlan.para.localMergeScope, pNode->paraPlan.para.localMergeRole,
+                pNode->paraPlan.para.localMergeFunctionId, pNode->paraPlan.para.localMergeReducerId, *pCount);
+      return TSDB_CODE_PLAN_INTERNAL_ERROR;
+    }
+    if (LOCAL_MERGE_REDUCER_EX_INTERVAL == pNode->paraPlan.para.localMergeReducerId) {
+      bool producer = LOCAL_MERGE_ROLE_PRODUCER == pNode->paraPlan.para.localMergeRole &&
+                      QUERY_NODE_PHYSICAL_PLAN_HASH_INTERVAL == nodeType((const SNode*)pNode) &&
+                      ((const SIntervalPhysiNode*)pNode)->exInterval;
+      bool consumer = LOCAL_MERGE_ROLE_CONSUMER == pNode->paraPlan.para.localMergeRole &&
+                      QUERY_NODE_PHYSICAL_PLAN_MERGE_ALIGNED_INTERVAL == nodeType((const SNode*)pNode) &&
+                      ((const SIntervalPhysiNode*)pNode)->exInterval;
+      if (!producer && !consumer) {
+        planError("EX_INTERVAL local-merge role does not match physical node, nodeType:%d, role:%d",
+                  nodeType((const SNode*)pNode), pNode->paraPlan.para.localMergeRole);
+        return TSDB_CODE_PLAN_INTERNAL_ERROR;
+      }
+    }
+  }
+
+  SNode* pChild = NULL;
+  FOREACH(pChild, pNode->pChildren) {
+    int32_t code = validateLocalMergePhysiNode((const SPhysiNode*)pChild, pCount);
+    if (TSDB_CODE_SUCCESS != code) {
+      return code;
+    }
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
 int32_t validateSubplanNode(SValidatePlanContext* pCxt, SSubplan* pSubPlan) {
   if (SUBPLAN_TYPE_MODIFY == pSubPlan->subplanType) {
     return TSDB_CODE_SUCCESS;
+  }
+  int32_t localMergeCount = 0;
+  int32_t code = validateLocalMergePhysiNode(pSubPlan->pNode, &localMergeCount);
+  if (TSDB_CODE_SUCCESS != code) {
+    return code;
   }
   return doValidatePhysiNode(pCxt, (SNode*)pSubPlan->pNode);
 }
@@ -84,6 +138,7 @@ int32_t doValidatePhysiNode(SValidatePlanContext* pCxt, SNode* pNode) {
       return validateMergePhysiNode(pCxt, (SMergePhysiNode*)pNode);
     case QUERY_NODE_PHYSICAL_PLAN_SORT:
     case QUERY_NODE_PHYSICAL_PLAN_GROUP_SORT:
+    case QUERY_NODE_PHYSICAL_PLAN_WINDOW_FUNC:
     case QUERY_NODE_PHYSICAL_PLAN_HASH_INTERVAL:
     case QUERY_NODE_PHYSICAL_PLAN_MERGE_INTERVAL:
     case QUERY_NODE_PHYSICAL_PLAN_MERGE_ALIGNED_INTERVAL:
@@ -94,12 +149,15 @@ int32_t doValidatePhysiNode(SValidatePlanContext* pCxt, SNode* pNode) {
     case QUERY_NODE_PHYSICAL_PLAN_INDEF_ROWS_FUNC:
     case QUERY_NODE_PHYSICAL_PLAN_INTERP_FUNC:
     case QUERY_NODE_PHYSICAL_PLAN_DISPATCH:
+    case QUERY_NODE_PHYSICAL_PLAN_SHARDER:
     case QUERY_NODE_PHYSICAL_PLAN_INSERT:
     case QUERY_NODE_PHYSICAL_PLAN_QUERY_INSERT:
     case QUERY_NODE_PHYSICAL_PLAN_DELETE:
     case QUERY_NODE_PHYSICAL_PLAN_TABLE_COUNT_SCAN:
+    case QUERY_NODE_PHYSICAL_PLAN_TABLE_COUNT_SCAN_BY_TYPE:
     case QUERY_NODE_PHYSICAL_PLAN_MERGE_EVENT:
     case QUERY_NODE_PHYSICAL_PLAN_HASH_JOIN:
+    case QUERY_NODE_PHYSICAL_PLAN_THETA_JOIN:
     case QUERY_NODE_PHYSICAL_PLAN_GROUP_CACHE:
     case QUERY_NODE_PHYSICAL_PLAN_DYN_QUERY_CTRL:
       break;

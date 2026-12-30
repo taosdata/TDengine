@@ -1,13 +1,17 @@
-###################################################################
-#           Copyright (c) 2016 by TAOS Technologies, Inc.
-#                     All rights reserved.
+# Copyright (c) 2016 TAOS Data, Inc. <jhtao@taosdata.com>
 #
-#  This file is proprietary and confidential to TAOS Technologies.
-#  No part of this file may be reproduced, stored, transmitted,
-#  disclosed or used in any form or by any means other than as
-#  expressly provided by the written permission from Jianhui Tao
+# SPDX-License-Identifier: AGPL-3.0-or-later
 #
-###################################################################
+# This program is free software: you can use, redistribute, and/or modify
+# it under the terms of the GNU Affero General Public License, version 3
+# or later ("AGPL"), as published by the Free Software Foundation.
+#
+# This program is distributed in the hope that it will be useful, but WITHOUT
+# ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+# FITNESS FOR A PARTICULAR PURPOSE.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program. If not, see <http://www.gnu.org/licenses/>.
 
 # -*- coding: utf-8 -*-
 # import os, signal
@@ -88,20 +92,27 @@ class TestConnMode:
         # exe
         bench   = etool.benchMarkFile()
         # option
+        # Expected-error commands must fail through local argument validation
+        # or a local unreachable endpoint; never depend on a public cloud DSN.
+        # Historical cloud entries (valid DSN, blocked ~1200s in CI):
+        #   "-X https://gw.cloud.taosdata.com?token617ffdf..."
+        #   "-Z 1 -X https://gw.cloud.taosdata.com?token=617ffdf..."
         options = [
             "-Z native -X http://127.0.0.1:6041",
             "-Z 100",
             "-Z abcdefg",
             "-X",
             "-X 127.0.0.1:6041",
-            "-X https://gw.cloud.taosdata.com?token617ffdf...",
-            "-Z 1 -X https://gw.cloud.taosdata.com?token=617ffdf...",
+            "-X https://127.0.0.1:6042?token617ffdf...",
+            "-Z 1 -X http://127.0.0.1:1?token=617ffdf...",
             "-X http://127.0.0.1:6042"
         ]
 
+        # Bound each subcommand so a hang fails fast instead of the case timeout.
+        timeout = 30
         # do check
         for option in options:
-            self.checkExcept(bench + " -y " + option)
+            self.checkExcept(bench + " -y " + option, timeout=timeout)
 
     def checkHostPort(self):
         #
@@ -109,7 +120,6 @@ class TestConnMode:
         # 
         self.benchmarkCmd("-h 127.0.0.1", 5, 100, 10, ["insert rows: 500"])
         user_opt = "-u root -p taosdata" if platform.system().lower() == "windows" else "-uroot -ptaosdata"
-
         self.benchmarkCmd(f"-h 127.0.0.1 {user_opt}", 5, 100, 10, ["insert rows: 500"])
         self.benchmarkCmd(f"-Z 0 -h 127.0.0.1 -P 6030 {user_opt}", 5, 100, 10, ["insert rows: 500"])
 
@@ -142,12 +152,14 @@ class TestConnMode:
 
         Since: v3.0.0.0
 
-        Labels: common,ci
+        Labels: common,ci,integration,functional
 
         Jira: None
 
         History:
             - 2025-10-27 Alex Duan Migrated from uncatalog/army/tools/benchmark/basic/test_conn_mode.py
+            - 2026-12-23 Alex Duan checkExceptCmd: replace public cloud DSN with local
+              invalid/unreachable endpoints and bound each command with a 30s timeout
 
         """
         # init

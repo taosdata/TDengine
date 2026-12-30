@@ -1,4 +1,19 @@
 
+# Copyright (c) 2022 TAOS Data, Inc. <jhtao@taosdata.com>
+#
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# This program is free software: you can use, redistribute, and/or modify
+# it under the terms of the GNU Affero General Public License, version 3
+# or later ("AGPL"), as published by the Free Software Foundation.
+#
+# This program is distributed in the hope that it will be useful, but WITHOUT
+# ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+# FITNESS FOR A PARTICULAR PURPOSE.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program. If not, see <http://www.gnu.org/licenses/>.
+
 from new_test_framework.utils import tdLog, tdSql, tdCom, tdDnodes, etool
 import taos
 import sys
@@ -8,9 +23,9 @@ import socket
 import os
 import platform
 import re
-if platform.system().lower() == 'windows':
-    import wexpect as taosExpect
-else:
+from pathlib import Path
+from tempfile import TemporaryDirectory
+if platform.system().lower() != 'windows':
     import pexpect as taosExpect
 
 
@@ -51,6 +66,61 @@ def taos_command (buildPath, key, value, expectString, cfgDir, sqlString='', key
 
     tdLog.info ("taos cmd: %s" % taosCmd)
     logPrint("Spawning taos process...")
+
+    if platform.system().lower() == 'windows':
+        try:
+            command = [os.path.join(buildPath, "build", "bin", "taos.exe")]
+            if len(cfgDir) != 0:
+                command.extend(['-c', cfgDir])
+            if key == 'p':
+                command.append('-p' + value)
+            else:
+                command.append('-' + key)
+                if len(value) != 0:
+                    command.append(value[1:-1] if value.startswith('"') and value.endswith('"') else value)
+            if len(key1) != 0:
+                if key1 == 'p':
+                    command.append('-p' + value1)
+                else:
+                    command.append('-' + key1)
+                    if len(value1) != 0:
+                        command.append(value1)
+            child = subprocess.Popen(
+                command,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                encoding='utf-8',
+                errors='replace',
+            )
+            input_text = (sqlString + "\n" if len(sqlString) != 0 else '') + "quit\n"
+            output, _ = child.communicate(input=input_text, timeout=120)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            output, _ = child.communicate()
+            logPrint("ERROR: TIMEOUT - taos process did not exit in 120 seconds")
+            return "TAOS_FAIL"
+        except OSError as error:
+            logPrint("ERROR: unable to start taos process: %s" % error)
+            return "TAOS_FAIL"
+
+        logPrint("taos process exited with code %s" % child.returncode)
+        print(output)
+        if len(expectString) != 0 and expectString not in output:
+            logPrint("ERROR: expected output not found: %s" % expectString)
+            if not (key == 'A' or key1 == 'A' or key == 'C' or key1 == 'C' or key == 'V' or key1 == 'V'):
+                return "TAOS_FAIL"
+        if len(sqlString) != 0:
+            logPrint("DEBUG: SQL command sent: %s" % sqlString)
+            logPrint("DEBUG: SQL response:\n%s" % output)
+            if child.returncode == 0 and any(marker in output for marker in ("Query OK", "Create OK", "Insert OK", "Drop OK")):
+                return "TAOS_OK"
+            logPrint("ERROR: SQL execution failed")
+            return "TAOS_FAIL"
+        if key == 'A' or key1 == 'A' or key == 'C' or key1 == 'C' or key == 'V' or key1 == 'V':
+            return "TAOS_OK", output.strip() if key == 'A' or key1 == 'A' else output
+        return "TAOS_OK" if child.returncode == 0 else "TAOS_FAIL"
 
     child = taosExpect.spawn(taosCmd, timeout=120)
     #output = child.readline()
@@ -149,7 +219,20 @@ class TestTaosShell:
         count = 0
         while count < 2:
             # print(f"count: {count}")
-            value = subprocess.getoutput(f"nohup {commands} &")
+            if platform.system().lower() == 'windows':
+                try:
+                    result = subprocess.run(
+                        commands, input="quit\n", stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT, text=True, encoding="utf-8",
+                        errors="replace", timeout=120,
+                    )
+                    value = result.stdout
+                    if result.returncode != 0:
+                        value += f"\ncrash: taos -k exited with {result.returncode}"
+                except (OSError, subprocess.TimeoutExpired) as error:
+                    value = f"crash: unable to complete taos -k: {error}"
+            else:
+                value = subprocess.getoutput(f"nohup {commands} &")
             # print(f"value: {value}")
             self.taos_output.append(value)
             count += 1
@@ -168,6 +251,91 @@ class TestTaosShell:
             if "crash" in value:
                 tdLog.exit(f"command: {commands} crash") 
 
+    def check_column_time_precision(self, build_path, cfg_path):
+        ms_db = "shell_column_precision_ms"
+        fine_inputs = (
+            ("shell_column_precision_us", "us", 1767225600123456,
+             "456u", "457u", ".123456"),
+            ("shell_column_precision_ns", "ns", 1767225600123456001,
+             "456001b", "456002b", ".123456001"),
+        )
+        databases = [(ms_db, "ms")] + [(db, p) for db, p, *_ in fine_inputs]
+        executable = "taos.exe" if platform.system() == "Windows" else "taos"
+        cli = [
+            str(Path(build_path) / "build" / "bin" / executable),
+            "-c", cfg_path, "-h", self.hostname, "-P", str(self.serverPort),
+        ]
+        fraction = r"\d{2}:\d{2}:\d{2}(\.\d+)"
+
+        def run(sql, *options, cwd=None, rows=1):
+            result = subprocess.run(
+                [*cli, "-Z", "0", *options, "-s", sql], cwd=cwd,
+                capture_output=True, text=True, encoding="utf-8",
+                errors="replace", check=True, timeout=30,
+            )
+            assert f"Query OK, {rows} row(s)" in result.stdout, (
+                result.stdout + result.stderr
+            )
+            return result.stdout
+
+        try:
+            negative = run("select cast(-1 as timestamp) as ts", "-r")
+            assert re.search(r"(?m)^\s*-1\s*\|", negative), negative
+            for db, precision in databases:
+                tdSql.execute(f"drop database if exists {db}")
+                tdSql.execute(
+                    f"create database {db} precision '{precision}' keep 36500"
+                )
+                tdSql.execute(f"create table {db}.t (ts timestamp, v int)")
+            tdSql.execute(
+                f"insert into {ms_db}.t values (1767225600123, 1)"
+            )
+            for db, _, ticks, offset, next_offset, fine_fraction in fine_inputs:
+                tdSql.execute(f"insert into {db}.t values ({ticks}, 1)")
+                join = (
+                    f"from {ms_db}.t a left window join {db}.t b on a.v = b.v"
+                )
+                select = f"select a.ts coarse_ts, b.ts fine_ts {join}"
+                sql = f"{select} window_offset({offset}, {offset})"
+                expected = [".123", fine_fraction]
+                output = run(sql)
+                assert re.findall(fraction, output) == expected, output
+                reverse = (
+                    f"select b.ts fine_ts, a.ts coarse_ts from {db}.t b "
+                    f"left window join {ms_db}.t a on a.v = b.v "
+                    f"window_offset(-{offset}, -{offset})"
+                )
+                output = run(reverse)
+                assert re.findall(fraction, output) == expected[::-1], output
+                output = run(f"{sql} union all {sql}", rows=2)
+                assert re.findall(fraction, output) == expected * 2, output
+                vertical = run(sql + r" \G")
+                assert re.findall(fraction, vertical) == expected, vertical
+                raw = run(sql, "-r")
+                assert str(ticks) in raw and "1767225600123 " in raw, raw
+                with TemporaryDirectory() as directory:
+                    run(sql + " >> output.csv", cwd=directory)
+                    csv = (Path(directory) / "output.csv").read_text()
+                    assert re.findall(fraction, csv) == expected, csv
+                tdSql.execute(f"insert into {db}.t values ({ticks + 1}, 1)")
+                distinct = (
+                    f"select distinct a.ts coarse_ts, b.ts fine_ts {join} "
+                    f"window_offset({offset}, {next_offset})"
+                )
+                union = (
+                    f"{sql} union {select} "
+                    f"window_offset({next_offset}, {next_offset})"
+                )
+                for dedup in (distinct, union):
+                    output = run(dedup, rows=2)
+                    parts = re.findall(fraction, output)
+                    assert parts[::2] == [".123", ".123"], output
+                    next_fraction = f".{int(fine_fraction[1:]) + 1}"
+                    assert sorted(parts[1::2]) == [fine_fraction, next_fraction]
+        finally:
+            for db, _ in databases:
+                tdSql.execute(f"drop database if exists {db}")
+
     def test_tool_taos_shell(self):
         """taos-CLI command line
         
@@ -177,10 +345,11 @@ class TestTaosShell:
         4. taos-CLI parameters include: -h, -P, -u, -p, -a, -A, -c, -C, -s, -r, -f, -t, -n, -l, -N, -V, -d, -w
         5. taos-CLI test -k repeatly
         6. taos-CLI test environment: taosd with cluster mode
+        7. Native CLI displays mixed-precision timestamps by default
 
         Since: v3.0.0.0
 
-        Labels: common,ci
+        Labels: common,ci,integration,functional
 
         Jira: None
 
@@ -204,11 +373,11 @@ class TestTaosShell:
         else:
             tdLog.info("taosd found in %s" % buildPath)
         if platform.system().lower() == 'windows':
-            cfgPath = buildPath + "\..\sim\psim\cfg"
-            cfgPath = cfgPath.replace('\\','\\\\')
+            cfgPath = tdDnodes.sim.cfgDir
         else:
             cfgPath = buildPath + "/../sim/psim/cfg"
         tdLog.info("cfgPath: %s" % cfgPath)
+        self.check_column_time_precision(buildPath, cfgPath)
 
         checkNetworkStatus = ['0: unavailable', '1: network ok', '2: service ok', '3: service degraded', '4: exiting']
         netrole            = ['client', 'server']
@@ -442,7 +611,7 @@ class TestTaosShell:
         if len(taosVersion) == 0:
             print ("return version: [%s]"%retVal)
             print ("dict version: [%s]"%version)
-            tdLog.exit("taos -V version not match")
+            tdLog.exit("taos -V version does not match")
 
         tdLog.printNoPrefix("================================ parameter: -d")
         newDbName="dbd"
@@ -508,7 +677,11 @@ class TestTaosShell:
 
         tdSql.query('drop database %s'%newDbName)
 
-        commands = f"{buildPath}/taos -k -c {cfgPath}"
+        if platform.system().lower() == 'windows':
+            commands = [os.path.join(buildPath, "build", "bin", "taos.exe"),
+                        "-k", "-c", cfgPath]
+        else:
+            commands = f"{buildPath}/taos -k -c {cfgPath}"
         output = self.run_command(commands)
         os.sys
         self.taos_thread_repeat_k(self.run_command, commands, 100, output)

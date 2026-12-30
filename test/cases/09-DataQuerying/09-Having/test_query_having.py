@@ -1,3 +1,18 @@
+# Copyright (c) 2025 TAOS Data, Inc. <jhtao@taosdata.com>
+#
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# This program is free software: you can use, redistribute, and/or modify
+# it under the terms of the GNU Affero General Public License, version 3
+# or later ("AGPL"), as published by the Free Software Foundation.
+#
+# This program is distributed in the hope that it will be useful, but WITHOUT
+# ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+# FITNESS FOR A PARTICULAR PURPOSE.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program. If not, see <http://www.gnu.org/licenses/>.
+
 from new_test_framework.utils import tdLog, tdSql, tdStream, sc, clusterComCheck, etool, tdCom
 
 class TestHaving:
@@ -2668,25 +2683,25 @@ class TestHaving:
         tdSql.execute(sql)
 
     def run_agg_having(self):
-        tdSql.query("select voltage, sum(voltage), count(*) from ct_1 group by voltage;")
-        tdSql.checkRows(8)
-        tdSql.checkData(7, 2, 7)
-        tdSql.checkData(7, 1, 126)
+        groups = [
+            (0, 0, 2), (2, 4, 2), (4, 4, 1), (6, 12, 2),
+            (10, 40, 4), (12, 36, 3), (14, 56, 4), (18, 126, 7),
+        ]
+        sql = (
+            "select voltage, sum(voltage), count(*) "
+            "from ct_1 group by voltage"
+        )
+        tdSql.query(sql)
+        tdSql.checkEqual(sorted(tdSql.queryResult), groups)
 
-        tdSql.query("select voltage, sum(voltage), count(*) from ct_1 group by voltage having count(voltage)>=4;");
-        tdSql.checkRows(3)
-        tdSql.checkData(2, 2, 7)
-        tdSql.checkData(2, 1, 126)
+        frequent = [row for row in groups if row[2] >= 4]
+        for column in ("voltage", "current"):
+            tdSql.query(f"{sql} having count({column}) >= 4")
+            tdSql.checkEqual(sorted(tdSql.queryResult), frequent)
 
-        tdSql.query("select voltage, sum(voltage), count(*) from ct_1 group by voltage having count(current)>=4;");
-        tdSql.checkRows(3)
-        tdSql.checkData(2, 2, 7)
-        tdSql.checkData(2, 1, 126)
-
-        tdSql.query("select voltage, sum(voltage), count(*) from ct_1 group by voltage having voltage >=14;");
-        tdSql.checkRows(2)
-        tdSql.checkData(0, 2, 4)
-        tdSql.checkData(1, 1, 126)
+        tdSql.query(f"{sql} having voltage >= 14")
+        high = [row for row in groups if row[0] >= 14]
+        tdSql.checkEqual(sorted(tdSql.queryResult), high)
 
         tdSql.error("select voltage, count(*) from ct_1 group by voltage having current >1.0260600;");
 
@@ -2983,7 +2998,7 @@ class TestHaving:
 
         Since: v3.0.0.0
 
-        Labels: common,ci
+        Labels: common,ci,integration,functional
 
         Jira: None
 

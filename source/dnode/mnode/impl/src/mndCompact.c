@@ -1,6 +1,8 @@
 /*
  * Copyright (c) 2019 TAOS Data, Inc. <jhtao@taosdata.com>
  *
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
  * This program is free software: you can use, redistribute, and/or modify
  * it under the terms of the GNU Affero General Public License, version 3
  * or later ("AGPL"), as published by the Free Software Foundation.
@@ -12,6 +14,7 @@
  * You should have received a copy of the GNU Affero General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  */
+
 #include "audit.h"
 #include "mndCompact.h"
 #include "mndCompactDetail.h"
@@ -29,11 +32,14 @@
 #define MND_COMPACT_ID_LEN     11
 
 static int32_t mndProcessCompactTimer(SRpcMsg *pReq);
+static void    mndCancelGetNextCompact(SMnode *pMnode, void *pIter);
 
 int32_t mndInitCompact(SMnode *pMnode) {
   mndAddShowRetrieveHandle(pMnode, TSDB_MGMT_TABLE_COMPACT, mndRetrieveCompact);
+  mndAddShowFreeIterHandle(pMnode, TSDB_MGMT_TABLE_COMPACT, mndCancelGetNextCompact);
   mndSetMsgHandle(pMnode, TDMT_MND_KILL_COMPACT, mndProcessKillCompactReq);
   mndSetMsgHandle(pMnode, TDMT_VND_QUERY_COMPACT_PROGRESS_RSP, mndProcessQueryCompactRsp);
+  mndSetMsgHandle(pMnode, TDMT_DND_QUERY_COMPACT_PROGRESS_RSP, mndProcessDnodeCompactProgressRsp);
   mndSetMsgHandle(pMnode, TDMT_MND_COMPACT_TIMER, mndProcessCompactTimer);
   mndSetMsgHandle(pMnode, TDMT_VND_KILL_COMPACT_RSP, mndTransProcessRsp);
 
@@ -207,7 +213,8 @@ SSdbRow *mndCompactActionDecode(SSdbRaw *pRaw) {
 OVER:
   taosMemoryFreeClear(buf);
   if (terrno != TSDB_CODE_SUCCESS) {
-    mError("compact:%" PRId32 ", failed to decode from raw:%p since %s", pCompact->compactId, pRaw, terrstr());
+    mError("compact:%" PRId32 ", failed to decode from raw:%p since %s", pCompact != NULL ? pCompact->compactId : -1,
+           pRaw, terrstr());
     taosMemoryFreeClear(pRow);
     return NULL;
   }
@@ -234,7 +241,7 @@ int32_t mndCompactActionUpdate(SSdb *pSdb, SCompactObj *pOldCompact, SCompactObj
   return 0;
 }
 
-SCompactObj *mndAcquireCompact(SMnode *pMnode, int64_t compactId) {
+SCompactObj *mndAcquireCompact(SMnode *pMnode, int32_t compactId) {
   SSdb        *pSdb = pMnode->pSdb;
   SCompactObj *pCompact = sdbAcquire(pSdb, SDB_COMPACT, &compactId);
   if (pCompact == NULL && terrno == TSDB_CODE_SDB_OBJ_NOT_THERE) {
@@ -370,6 +377,11 @@ _OVER:
   return numOfRows;
 }
 
+static void mndCancelGetNextCompact(SMnode *pMnode, void *pIter) {
+  SSdb *pSdb = pMnode->pSdb;
+  sdbCancelFetchByType(pSdb, pIter, SDB_COMPACT);
+}
+
 // kill compact
 static void *mndBuildKillCompactReq(SMnode *pMnode, SVgObj *pVgroup, int32_t *pContLen, int32_t compactId,
                                     int32_t dnodeid) {
@@ -379,7 +391,7 @@ static void *mndBuildKillCompactReq(SMnode *pMnode, SVgObj *pVgroup, int32_t *pC
   req.dnodeId = dnodeid;
   terrno = 0;
 
-  mInfo("vgId:%d, build compact vnode config req", pVgroup->vgId);
+  mDebug("vgId:%d, build compact vnode config req", pVgroup->vgId);
   int32_t contLen = tSerializeSVKillCompactReq(NULL, 0, &req);
   if (contLen < 0) {
     terrno = TSDB_CODE_OUT_OF_MEMORY;
@@ -664,7 +676,9 @@ int32_t mndProcessKillCompactReq(SRpcMsg *pReq) {
     TAOS_RETURN(code);
   }
 
-  TAOS_CHECK_GOTO(mndCheckOperPrivilege(pMnode, RPC_MSG_USER(pReq), RPC_MSG_TOKEN(pReq), MND_OPER_COMPACT_DB), &lino, _OVER);
+  TAOS_CHECK_GOTO(mndCheckDbPrivilegeByName(pMnode, RPC_MSG_USER(pReq), RPC_MSG_TOKEN(pReq), MND_OPER_COMPACT_DB,
+                                            pCompact->dbname, false),
+                  &lino, _OVER);
 
   if (killCompactReq.force) {
     TAOS_CHECK_GOTO(mndKillCompactForce(pMnode, pReq, pCompact), &lino, _OVER);
@@ -759,71 +773,56 @@ int32_t mndProcessQueryCompactRsp(SRpcMsg *pReq) {
 
 // timer
 void mndCompactSendProgressReq(SMnode *pMnode, SCompactObj *pCompact) {
+  SSdb *pSdb = pMnode->pSdb;
   void *pIter = NULL;
 
+  mDebug("compact:%d, broadcast progress query to all dnodes", pCompact->compactId);
+
   while (1) {
-    SCompactDetailObj *pDetail = NULL;
-    pIter = sdbFetch(pMnode->pSdb, SDB_COMPACT_DETAIL, pIter, (void **)&pDetail);
+    SDnodeObj *pDnode = NULL;
+    pIter = sdbFetch(pSdb, SDB_DNODE, pIter, (void **)&pDnode);
     if (pIter == NULL) break;
 
-    if (pDetail->compactId == pCompact->compactId) {
-      SEpSet epSet = {0};
+    SDnodeQueryCompactProgressReq req = {.compactId = pCompact->compactId};
 
-      SDnodeObj *pDnode = mndAcquireDnode(pMnode, pDetail->dnodeId);
-      if (pDnode == NULL) break;
-      if (addEpIntoEpSet(&epSet, pDnode->fqdn, pDnode->port) != 0) {
-        sdbRelease(pMnode->pSdb, pDetail);
-        continue;
-      }
-      mndReleaseDnode(pMnode, pDnode);
+    int32_t contLen = tSerializeSDnodeQueryCompactProgressReq(NULL, 0, &req);
+    if (contLen < 0) {
+      sdbRelease(pSdb, pDnode);
+      continue;
+    }
+    contLen += sizeof(SMsgHead);
 
-      SQueryCompactProgressReq req;
-      req.compactId = pDetail->compactId;
-      req.vgId = pDetail->vgId;
-      req.dnodeId = pDetail->dnodeId;
+    SMsgHead *pHead = rpcMallocCont(contLen);
+    if (pHead == NULL) {
+      sdbRelease(pSdb, pDnode);
+      continue;
+    }
+    pHead->contLen = htonl(contLen);
+    pHead->vgId    = htonl(0);
 
-      int32_t contLen = tSerializeSQueryCompactProgressReq(NULL, 0, &req);
-      if (contLen < 0) {
-        sdbRelease(pMnode->pSdb, pDetail);
-        continue;
-      }
-
-      contLen += sizeof(SMsgHead);
-
-      SMsgHead *pHead = rpcMallocCont(contLen);
-      if (pHead == NULL) {
-        sdbRelease(pMnode->pSdb, pDetail);
-        continue;
-      }
-
-      pHead->contLen = htonl(contLen);
-      pHead->vgId = htonl(pDetail->vgId);
-
-      if (tSerializeSQueryCompactProgressReq((char *)pHead + sizeof(SMsgHead), contLen - sizeof(SMsgHead), &req) <= 0) {
-        sdbRelease(pMnode->pSdb, pDetail);
-        continue;
-      }
-
-      SRpcMsg rpcMsg = {.msgType = TDMT_VND_QUERY_COMPACT_PROGRESS, .contLen = contLen};
-
-      rpcMsg.pCont = pHead;
-
-      char    detail[1024] = {0};
-      int32_t len = snprintf(detail, sizeof(detail), "msgType:%s numOfEps:%d inUse:%d",
-                             TMSG_INFO(TDMT_VND_QUERY_COMPACT_PROGRESS), epSet.numOfEps, epSet.inUse);
-      for (int32_t i = 0; i < epSet.numOfEps; ++i) {
-        len += snprintf(detail + len, sizeof(detail) - len, " ep:%d-%s:%u", i, epSet.eps[i].fqdn, epSet.eps[i].port);
-      }
-
-      mDebug("compact:%d, send update progress msg to %s", pDetail->compactId, detail);
-
-      if (tmsgSendReq(&epSet, &rpcMsg) < 0) {
-        sdbRelease(pMnode->pSdb, pDetail);
-        continue;
-      }
+    if (tSerializeSDnodeQueryCompactProgressReq((char *)pHead + sizeof(SMsgHead),
+                                                contLen - sizeof(SMsgHead), &req) < 0) {
+      rpcFreeCont(pHead);
+      sdbRelease(pSdb, pDnode);
+      continue;
     }
 
-    sdbRelease(pMnode->pSdb, pDetail);
+    SEpSet  epSet = mndGetDnodeEpset(pDnode);
+    SRpcMsg rpcMsg = {.msgType = TDMT_DND_QUERY_COMPACT_PROGRESS, .pCont = pHead, .contLen = contLen};
+
+    char    detail[256] = {0};
+    int32_t len = tsnprintf(detail, sizeof(detail), "msgType:%s numOfEps:%d inUse:%d",
+                            TMSG_INFO(TDMT_DND_QUERY_COMPACT_PROGRESS), epSet.numOfEps, epSet.inUse);
+    for (int32_t i = 0; i < epSet.numOfEps; ++i) {
+      len += tsnprintf(detail + len, sizeof(detail) - len, " ep:%d-%s:%u", i, epSet.eps[i].fqdn, epSet.eps[i].port);
+    }
+    mDebug("compact:%d, send progress query to dnode:%d %s", pCompact->compactId, pDnode->id, detail);
+
+    if (tmsgSendReq(&epSet, &rpcMsg) < 0) {
+      mError("compact:%d, failed to send progress query to dnode:%d", pCompact->compactId, pDnode->id);
+    }
+
+    sdbRelease(pSdb, pDnode);
   }
 }
 
@@ -872,10 +871,11 @@ static int32_t mndSaveCompactProgress(SMnode *pMnode, int32_t compactId) {
     if (terrno != 0) code = terrno;
     TAOS_RETURN(code);
   }
-  mInfo("compact:%d, trans:%d, used to update compact progress.", compactId, pTrans->id);
+  mDebug("compact:%d, trans:%d, used to update compact progress.", compactId, pTrans->id);
 
   mndTransSetDbName(pTrans, dbname, NULL);
 
+  bool allFinished = true;
   pIter = NULL;
   while (1) {
     SCompactDetailObj *pDetail = NULL;
@@ -889,10 +889,12 @@ static int32_t mndSaveCompactProgress(SMnode *pMnode, int32_t compactId) {
           pDetail->compactId, pTrans->id, pDetail->vgId, pDetail->dnodeId, pDetail->numberFileset, pDetail->finished,
           pDetail->newNumberFileset, pDetail->newFinished);
 
-      pDetail->numberFileset = pDetail->newNumberFileset;
-      pDetail->finished = pDetail->newFinished;
+      // Keep the SDB row unchanged until the transaction commits.
+      SCompactDetailObj detail = *pDetail;
+      detail.numberFileset = detail.newNumberFileset;
+      detail.finished = detail.newFinished;
 
-      SSdbRaw *pCommitRaw = mndCompactDetailActionEncode(pDetail);
+      SSdbRaw *pCommitRaw = mndCompactDetailActionEncode(&detail);
       if (pCommitRaw == NULL) {
         sdbCancelFetch(pMnode->pSdb, pIter);
         sdbRelease(pMnode->pSdb, pDetail);
@@ -914,33 +916,11 @@ static int32_t mndSaveCompactProgress(SMnode *pMnode, int32_t compactId) {
         mndTransDrop(pTrans);
         TAOS_RETURN(code);
       }
-    }
-
-    sdbRelease(pMnode->pSdb, pDetail);
-  }
-
-  bool allFinished = true;
-  pIter = NULL;
-  while (1) {
-    SCompactDetailObj *pDetail = NULL;
-    pIter = sdbFetch(pMnode->pSdb, SDB_COMPACT_DETAIL, pIter, (void **)&pDetail);
-    if (pIter == NULL) break;
-
-    if (pDetail->compactId == compactId) {
       mInfo("compact:%d, trans:%d, check compact finished, vgId:%d, dnodeId:%d, numberFileset:%d, finished:%d",
-            pDetail->compactId, pTrans->id, pDetail->vgId, pDetail->dnodeId, pDetail->numberFileset, pDetail->finished);
-
-      if (pDetail->numberFileset == -1 && pDetail->finished == -1) {
+            detail.compactId, pTrans->id, detail.vgId, detail.dnodeId, detail.numberFileset, detail.finished);
+      if ((detail.numberFileset == -1 && detail.finished == -1) ||
+          (detail.numberFileset != -1 && detail.finished != -1 && detail.numberFileset != detail.finished)) {
         allFinished = false;
-        sdbCancelFetch(pMnode->pSdb, pIter);
-        sdbRelease(pMnode->pSdb, pDetail);
-        break;
-      }
-      if (pDetail->numberFileset != -1 && pDetail->finished != -1 && pDetail->numberFileset != pDetail->finished) {
-        allFinished = false;
-        sdbCancelFetch(pMnode->pSdb, pIter);
-        sdbRelease(pMnode->pSdb, pDetail);
-        break;
       }
     }
 
@@ -963,6 +943,8 @@ static int32_t mndSaveCompactProgress(SMnode *pMnode, int32_t compactId) {
       if (pDetail->compactId == compactId) {
         SSdbRaw *pCommitRaw = mndCompactDetailActionEncode(pDetail);
         if (pCommitRaw == NULL) {
+          sdbCancelFetch(pMnode->pSdb, pIter);
+          sdbRelease(pMnode->pSdb, pDetail);
           mndTransDrop(pTrans);
           code = TSDB_CODE_MND_RETURN_VALUE_NULL;
           if (terrno != 0) code = terrno;
@@ -971,6 +953,7 @@ static int32_t mndSaveCompactProgress(SMnode *pMnode, int32_t compactId) {
         if ((code = mndTransAppendCommitlog(pTrans, pCommitRaw)) != 0) {
           mError("compact:%d, trans:%d, failed to append commit log since %s", pDetail->compactId, pTrans->id,
                  terrstr());
+          sdbFreeRaw(pCommitRaw);
           sdbCancelFetch(pMnode->pSdb, pIter);
           sdbRelease(pMnode->pSdb, pDetail);
           mndTransDrop(pTrans);
@@ -982,7 +965,7 @@ static int32_t mndSaveCompactProgress(SMnode *pMnode, int32_t compactId) {
           mndTransDrop(pTrans);
           TAOS_RETURN(code);
         }
-        mInfo("compact:%d, add drop compactdetail action", pDetail->compactDetailId);
+        mDebug("compact:%d, add drop compactdetail action", pDetail->compactDetailId);
       }
 
       sdbRelease(pMnode->pSdb, pDetail);
@@ -1044,11 +1027,11 @@ static void mndCompactPullup(SMnode *pMnode) {
   }
 
   for (int32_t i = 0; i < taosArrayGetSize(pArray); ++i) {
-    mInfo("begin to pull up");
+    mDebug("begin to pull up");
     int32_t     *pCompactId = taosArrayGet(pArray, i);
     SCompactObj *pCompact = mndAcquireCompact(pMnode, *pCompactId);
     if (pCompact != NULL) {
-      mInfo("compact:%d, begin to pull up", pCompact->compactId);
+      mDebug("compact:%d, begin to pull up", pCompact->compactId);
       mndCompactSendProgressReq(pMnode, pCompact);
       if ((code = mndSaveCompactProgress(pMnode, pCompact->compactId)) != 0) {
         mError("compact:%d, failed to save compact progress since %s", pCompact->compactId, tstrerror(code));
@@ -1182,4 +1165,76 @@ static int32_t mndProcessCompactTimer(SRpcMsg *pReq) {
   TAOS_UNUSED(mndCompactDispatch(pReq));
 #endif
   return 0;
+}
+
+int32_t mndProcessDnodeCompactProgressRsp(SRpcMsg *pReq) {
+  int32_t                       code = 0;
+  SDnodeQueryCompactProgressRsp rsp = {0};
+  SHashObj                     *pProgressMap = NULL;
+
+  if (pReq->code != 0) {
+    mError("received dnode compact progress rsp with error: %s", tstrerror(pReq->code));
+    code = pReq->code;
+    goto _exit;
+  }
+
+  code = tDeserializeSDnodeQueryCompactProgressRsp(pReq->pCont, pReq->contLen, &rsp);
+  if (code != 0) {
+    mError("failed to deserialize dnode-query-compact-progress-rsp, code:%s", tstrerror(code));
+    goto _exit;
+  }
+
+  mDebug("compact progress rsp from dnode:%d, numOfVnodes:%d", rsp.dnodeId, rsp.numOfVnodes);
+
+  SMnode *pMnode = pReq->info.node;
+
+  // batch update all vnodes for this dnode in memory (no SDB write, safe in read thread)
+  // Optimized from O(m*n) to O(n+m):
+  //   step1  -  build a (compactId,vgId)->rsp lookup map in O(m)
+  //   step2  -  single SDB scan in O(n), O(1) lookup per matched entry
+  pProgressMap =
+      taosHashInit(rsp.numOfVnodes * 2, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT), false, HASH_NO_LOCK);
+  if (pProgressMap == NULL) {
+    code = TSDB_CODE_OUT_OF_MEMORY;
+    goto _exit;
+  }
+
+  for (int32_t i = 0; i < rsp.numOfVnodes; i++) {
+    SQueryCompactProgressRsp *pVnodeRsp = &rsp.vnodeProgress[i];
+    mDebug("compact:%d, update progress from dnode:%d vgId:%d, "
+           "numberFileset:%d, finished:%d, progress:%d, remainingTime:%" PRId64,
+           pVnodeRsp->compactId, pVnodeRsp->dnodeId, pVnodeRsp->vgId,
+           pVnodeRsp->numberFileset, pVnodeRsp->finished, pVnodeRsp->progress, pVnodeRsp->remainingTime);
+    // pack (compactId, vgId) into a single int64 key
+    int64_t key = ((int64_t)(uint32_t)pVnodeRsp->compactId << 32) | (uint32_t)pVnodeRsp->vgId;
+    code = taosHashPut(pProgressMap, &key, sizeof(key), &pVnodeRsp, sizeof(SQueryCompactProgressRsp *));
+    if (code != 0) goto _exit;
+  }
+
+  // single pass over SDB_COMPACT_DETAIL  -  O(n)
+  void *pIter = NULL;
+  while (1) {
+    SCompactDetailObj *pDetail = NULL;
+    pIter = sdbFetch(pMnode->pSdb, SDB_COMPACT_DETAIL, pIter, (void **)&pDetail);
+    if (pIter == NULL) break;
+
+    if (pDetail->dnodeId == rsp.dnodeId) {
+      int64_t                    key = ((int64_t)(uint32_t)pDetail->compactId << 32) | (uint32_t)pDetail->vgId;
+      SQueryCompactProgressRsp **ppVnodeRsp = taosHashGet(pProgressMap, &key, sizeof(key));
+      if (ppVnodeRsp != NULL) {
+        SQueryCompactProgressRsp *pVnodeRsp = *ppVnodeRsp;
+        pDetail->newNumberFileset = pVnodeRsp->numberFileset;
+        pDetail->newFinished      = pVnodeRsp->finished;
+        pDetail->progress         = pVnodeRsp->progress;
+        pDetail->remainingTime    = pVnodeRsp->remainingTime;
+      }
+    }
+
+    sdbRelease(pMnode->pSdb, pDetail);
+  }
+
+_exit:
+  taosHashCleanup(pProgressMap);
+  tFreeSDnodeQueryCompactProgressRsp(&rsp);
+  TAOS_RETURN(code);
 }

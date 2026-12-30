@@ -1,6 +1,8 @@
 /*
  * Copyright (c) 2019 TAOS Data, Inc. <jhtao@taosdata.com>
  *
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
  * This program is free software: you can use, redistribute, and/or modify
  * it under the terms of the GNU Affero General Public License, version 3
  * or later ("AGPL"), as published by the Free Software Foundation.
@@ -30,6 +32,28 @@ extern "C" {
 #include "tname.h"
 #include "transport.h"
 #include "nodes.h"
+// SExtSourceCapability / EExtSourceType / TSDB_EXT_* are provided by tmsg.h above.
+
+// SExtSourceInfo  -  composite external source descriptor stored by the Catalog.
+// Combines connection info from the mnode (SGetExtSourceRsp) with the
+// SExtSourceInfo  -  composite external source descriptor stored in catalog.
+// Combines mnode connection info (SGetExtSourceRsp) with connector-probed
+// capability.  This is a pure in-memory structure and is NOT serialised over
+// the wire.
+typedef struct SExtSourceInfo {
+  char    source_name[TSDB_EXT_SOURCE_NAME_LEN];
+  int8_t  type;         // EExtSourceType
+  char    host[TSDB_EXT_SOURCE_HOST_LEN];
+  int32_t port;
+  char    user[TSDB_EXT_SOURCE_USER_LEN];
+  char    password[TSDB_EXT_SOURCE_PASSWORD_LEN];
+  char    database[TSDB_EXT_SOURCE_DATABASE_LEN];
+  char    schema_name[TSDB_EXT_SOURCE_SCHEMA_LEN];
+  char    options[TSDB_EXT_SOURCE_OPTIONS_LEN];
+  int64_t meta_version;
+  int64_t create_time;
+  SExtSourceCapability capability;
+} SExtSourceInfo;
 
 typedef struct SCatalog SCatalog;
 
@@ -108,6 +132,33 @@ typedef struct STablesReq {
   uint8_t autoCreate;  // 0x0 not auto create, 0x01 auto create
 } STablesReq;
 
+typedef struct {
+  SName   name;
+  uint8_t flags;  // TABLE_COLUMN_RANGE_FLAG_*
+  char    colName[TSDB_COL_NAME_LEN];
+  /*
+   * Set by the catalog when this job has already dispatched a sample request for the table.
+   * Several meta tasks of one job can race on the same table before any response refreshes the
+   * cache; the first dispatch carries the sample and the rest degrade to plain meta fetches,
+   * so the vnode sampler runs once per job instead of once per racing task.
+   */
+  bool    sampleRequested;
+} STableRangeReq;
+
+typedef struct {
+  bool    have;
+  bool    expired;
+  int8_t  type;
+  int16_t colId;
+  int64_t lo;
+  int64_t hi;
+  int64_t rows;
+  int64_t distinct;
+  int64_t sampledAtMs;
+} SCatalogColumnRange;
+
+#define CTG_COLUMN_RANGE_TTL_MS (60 * 1000)
+
 typedef struct SCatalogReq {
   SArray* pDbVgroup;      // element is db full name
   SArray* pDbCfg;         // element is db full name
@@ -124,18 +175,38 @@ typedef struct SCatalogReq {
   SArray* pTableTSMAs;    // element is STablesReq
   SArray* pTSMAs;         // element is STablesReq
   SArray* pTableName;     // element is STablesReq
-  SArray* pVStbRefDbs;    // element is SName
-  bool    qNodeRequired;  // valid qnode
-  bool    dNodeRequired;  // valid dnode
+  SArray* pVStbRefDbs;       // element is SName
+  SArray* pExtSourceCheck;   // element is char[TSDB_TABLE_NAME_LEN]  -  Phase A: probe source by name
+  SArray* pExtTableMeta;     // element is SExtTableMetaReq            -  Phase B: resolve ext table schema
+  SArray* pTableRanges;      // element is STableRangeReq; optional column-range sample per table
+  bool    qNodeRequired;     // valid qnode
+  bool    dNodeRequired;     // valid dnode
   bool    svrVerRequired;
   bool    forceUpdate;
+  bool    forceUpdateTbMetaOnly;  // preserve cached DB vgroup routing while refreshing table metadata
+  bool    deferMissingVtableSources;  // Stream plans resolve the columns they consume at execution.
   bool    cloned;
   bool    forceFetchViewMeta;
 } SCatalogReq;
 
+/*
+ * Cached column-range sample. One entry per (account, db, table, column); a miss or an expired
+ * entry makes the table-meta fetch carry the sample request, and a fresh entry is served without
+ * touching the server. The sample itself is the same [min, max] the value-range plan uses.
+ */
+int32_t catalogGetCachedColumnRange(SCatalog* pCtg, const SName* pName, const char* colName,
+                                    SCatalogColumnRange* pRange);
+int32_t catalogPutCachedColumnRange(SCatalog* pCtg, const SName* pName, const char* colName,
+                                    const STableColumnRangeRsp* pRsp);
+
 typedef struct SMetaRes {
   int32_t code;
   void*   pRes;
+  // Optional remote-side detail (owned by the producer; freed together with the
+  // result array).  Only federated-query external table metadata fills it today:
+  // it carries the external source's error code and message so the planner can
+  // append them to the user-visible error text.
+  char*   errMsg;
 } SMetaRes;
 
 typedef struct SMetaData {
@@ -156,8 +227,10 @@ typedef struct SMetaData {
   SArray*   pView;        // pRes = SViewMeta*
   SArray*   pTableTsmas;  // pRes = SArray<STableTSMAInfo*>
   SArray*   pTsmas;       // pRes = SArray<STableTSMAInfo*>
-  SArray*   pVStbRefDbs;  // pRes = SArray<SVStbRefDbsRsp*>
-  SMetaRes* pSvrVer;      // pRes = char*
+  SArray*   pVStbRefDbs;      // pRes = SArray<SVStbRefDbsRsp*>
+  SArray*   pExtSourceInfo;   // pRes = SExtSourceInfo*
+  SArray*   pExtTableMetaRsp; // pRes = SExtTableMeta*
+  SMetaRes* pSvrVer;          // pRes = char*
 } SMetaData;
 
 typedef struct SCatalogCfg {
@@ -240,6 +313,9 @@ int32_t catalogInit(SCatalogCfg* cfg);
  */
 int32_t catalogGetHandle(int64_t clusterId, SCatalog** catalogHandle);
 
+// Return the cluster's reusable stream compiler handle after synchronously clearing its metadata.
+int32_t catalogGetStreamReloadHandle(int64_t clusterId, SCatalog** catalogHandle);
+
 int32_t catalogGetDBVgVersion(SCatalog* pCtg, const char* dbFName, int32_t* version, int64_t* dbId, int32_t* tableNum, int64_t* stateTs);
 
 /**
@@ -299,6 +375,10 @@ int32_t catalogGetCachedTableMeta(SCatalog* pCtg, const SName* pTableName, STabl
 
 int32_t catalogGetCachedSTableMeta(SCatalog* pCtg, const SName* pTableName, STableMeta** pTableMeta);
 
+// Returns tableType and suid from catalog cache without resolving parent STB schema.
+// Returns TSDB_CODE_SUCCESS with *pTableType=0 and *pSuid=0 if not in cache.
+int32_t catalogGetCachedTableTypeAndSuid(SCatalog* pCtg, const SName* pTableName, int8_t* pTableType, uint64_t* pSuid);
+
 int32_t catalogGetTablesHashVgId(SCatalog* pCtg, SRequestConnInfo* pConn, int32_t acctId, const char* pDb, const char* pTableName[],
                                   int32_t tableNum, int32_t *vgId);
 
@@ -315,6 +395,17 @@ int32_t catalogGetCachedTableVgMeta(SCatalog* pCtg, const SName* pTableName,    
  * @return error code
  */
 int32_t catalogRefreshDBVgInfo(SCatalog* pCtg, SRequestConnInfo* pConn, const char* dbFName);
+
+/**
+ * Refresh a system database's cached vgroup info only when mnode reports that
+ * the cached vgroup version is stale. Passes the cached version to mnode so an
+ * unchanged cluster does not rebuild or serialize the full vgroup list.
+ * @param pCtg (input, got with catalogGetHandle)
+ * @param pConn (input, rpc info)
+ * @param dbFName (input, db full name)
+ * @return error code
+ */
+int32_t catalogRefreshSysDbVgInfo(SCatalog* pCtg, SRequestConnInfo* pConn, const char* dbFName);
 
 int32_t catalogChkTbMetaVersion(SCatalog* pCtg, SRequestConnInfo* pConn, SArray* pTables);
 
@@ -376,6 +467,9 @@ int32_t catalogGetTableHashVgroup(SCatalog* pCatalog, SRequestConnInfo* pConn, c
  */
 int32_t catalogGetAllMeta(SCatalog* pCatalog, SRequestConnInfo* pConn, const SCatalogReq* pReq, SMetaData* pRsp);
 
+// Fetch the complete virtual-table reference graph on the calling thread.
+int32_t catalogGetVStbRefsSync(SCatalog* pCtg, SRequestConnInfo* pConn, const SCatalogReq* req, SArray** refs);
+
 int32_t catalogAsyncGetAllMeta(SCatalog* pCtg, SRequestConnInfo* pConn, const SCatalogReq* pReq, catalogCallback fp,
                                void* param, int64_t* jobId);
 
@@ -385,7 +479,30 @@ int32_t catalogGetDnodeList(SCatalog* pCatalog, SRequestConnInfo* pConn, SArray*
 
 int32_t catalogGetExpiredSTables(SCatalog* pCatalog, SSTableVersion** stables, uint32_t* num);
 
-int32_t catalogGetExpiredViews(SCatalog* pCtg, SViewVersion** views, uint32_t* num, SDynViewVersion** dynViewVersion);
+/*
+ * Collect the cached view versions to report in one heartbeat round.
+ * reqId identifies the heartbeat batch (used to correlate the response).
+ * At most one round is outstanding at a time; a new batch is produced only after the
+ * previous response has been applied (or timed out).
+ */
+int32_t catalogGetExpiredViews(SCatalog* pCtg, int64_t reqId, SViewVersion** views, uint32_t* num,
+                               SDynViewVersion** dynViewVersion);
+
+/*
+ * Apply the global view version returned by a heartbeat response and mark the slots
+ * carried by the corresponding request as verified. The committed dynViewVer is only
+ * advanced after every view rent slot has been verified (catalogViewSweepTryCommit).
+ */
+int32_t catalogApplyViewHbVersion(SCatalog* pCtg, const SDynViewVersion* pVer, int64_t rspReqId);
+
+// Finish the sweep bookkeeping for one heartbeat batch response.
+int32_t catalogViewSweepOnHbRspDone(SCatalog* pCtg, int64_t rspReqId, bool sawDynVer);
+
+// Commit the pending global view version when the whole rent has been verified.
+int32_t catalogViewSweepTryCommit(SCatalog* pCtg);
+
+// Drop the outstanding view heartbeat round after a send/receive failure.
+int32_t catalogViewSweepOnHbError(SCatalog* pCtg);
 
 int32_t catalogGetExpiredDBs(SCatalog* pCatalog, SDbCacheInfo** dbs, uint32_t* num);
 
@@ -394,6 +511,21 @@ int32_t catalogGetExpiredUsers(SCatalog* pCtg, SUserAuthVersion** users, uint32_
 int32_t catalogGetExpiredTsmas(SCatalog* pCtg, STSMAVersion** tsmas, uint32_t* num);
 
 int32_t catalogGetDBCfg(SCatalog* pCtg, SRequestConnInfo* pConn, const char* dbFName, SDbCfgInfo* pDbCfg);
+
+int32_t catalogGetVstLeaves(SCatalog* pCtg, SRequestConnInfo* pConn, const char* dbFName, int64_t suid,
+                            SVstLeavesRsp* pRsp);
+
+/**
+ * Check whether a column/tag may be renamed by the current privilege policies (RESTRICT dependency check).
+ * @param pCtg (input, got with catalogGetHandle)
+ * @param pConn (input, rpc connection info, mgmt eps must be valid)
+ * @param tbFName (input, table full name, i.e. db.table)
+ * @param colId (input, column/tag id, used for column-list grants)
+ * @param colName (input, column/tag name, used for row-level tag conditions)
+ * @return error code, TSDB_CODE_SUCCESS means no privilege references the column/tag
+ */
+int32_t catalogChkColRefByPriv(SCatalog* pCtg, SRequestConnInfo* pConn, const char* tbFName, col_id_t colId,
+                               const char* colName);
 
 int32_t catalogGetIndexMeta(SCatalog* pCtg, SRequestConnInfo* pConn, const char* indexName, SIndexInfo* pInfo);
 
@@ -451,12 +583,73 @@ int32_t catalogGetTsma(SCatalog* pCtg, SRequestConnInfo* pConn, const SName* pTs
 
 int32_t catalogGetRsma(SCatalog* pCtg, SRequestConnInfo* pConn, const char* name, SRsmaInfoRsp** pRes);
 int32_t catalogGetStreamCreateSQL(SCatalog* pCtg, SRequestConnInfo* pConn, const char* streamFName, char** ppSQL);
+int32_t catalogGetStreamTriggerTable(SCatalog* pCtg, SRequestConnInfo* pConn, const char* streamFName,
+                                     SName* pTriggerTable);
 
 int32_t catalogGetUserAuth(SCatalog* pCtg, SRequestConnInfo* pConn, const char* user, SGetUserAuthRsp* pRes);
+
+int32_t catalogRefreshUserAuth(SCatalog* pCtg, SRequestConnInfo* pConn, const char* user);
 
 int32_t catalogAsyncUpdateDbTsmaVersion(SCatalog* pCtg, int32_t tsmaVersion, const char* dbFName, int64_t dbId);
 
 int32_t ctgHashValueComp(void const* lp, void const* rp);
+
+/**
+ * Federated query: external source cache management.
+ *
+ * catalogRemoveExtSource  -  invalidate a single external source and all of its
+ *   cached table schemas from the catalog cache (enqueues a cache-write op).
+ *
+ * catalogUpdateExtSourceCapability  -  store connector-probed pushdown flags for
+ *   a source so subsequent planner calls can read them without re-probing.
+ *
+ * catalogDemoteExtSourceCapability - persist a precise demote entry into the
+ *   source capability profile (func/op/clause/type), then enqueue async cache
+ *   write on the catalog update thread.
+ *
+ * catalogClearExtSourceDemotions / catalogClearExtSourceDemoteEntry - clear all
+ *   or one specific persisted demotion entry from the source capability profile.
+ *
+ * catalogGetExtSrcGlobalVer - return the client's currently cached global version
+ *   of the ext-source list (0 = unknown/never synced).  Used by heartbeat to tell
+ *   mnode which global version the client has.
+ *
+ * catalogGetExtSrcDdlGen - return the client-local ext-source invalidation
+ *   generation.  It is bumped on every local cache invalidation (DDL pre-clear,
+ *   post-DDL invalidation, error-driven refresh) and is used by the heartbeat
+ *   receive path to reject pushes requested before such an invalidation.
+ *
+ * catalogUpdateAllExtSources  -  atomically replace the entire ext-source cache with
+ *   the pushed list from mnode and record the new global version.  Called when mnode
+ *   detects a version mismatch and pushes all sources in the heartbeat response.
+ *
+ * catalogDisableExtSourceCapabilities - mark all coarse pushdown clauses as
+ *   disabled in catalog capability (compat API kept for legacy callers).
+ *
+ * catalogRestoreExtSourceCapabilities - remove catalog-level demotions for a
+ *   source (compat API kept for legacy callers).
+ */
+int32_t catalogIsExtSource(SCatalog* pCtg, const char* sourceName, bool* pIsExtSource);
+int32_t catalogRemoveExtSource(SCatalog* pCtg, const char* sourceName);
+int32_t catalogUpdateExtSourceCapability(SCatalog* pCtg, const char* sourceName,
+                                         const SExtSourceCapability* pCap, int64_t capFetchedAt);
+int32_t catalogGetExtSourceInfo(SCatalog* pCtg, const char* sourceName, SExtSourceInfo** ppInfo);
+int32_t catalogSyncGetExtSourceInfo(SCatalog* pCtg, SRequestConnInfo* pConn, const char* sourceName,
+                                    SExtSourceInfo** ppInfo);
+int32_t catalogGetExtTableMetaFromCache(SCatalog* pCtg, const char* sourceName, const char* dbName,
+                                        const char* tableName, SExtTableMeta** ppMeta);
+int32_t catalogDemoteExtSourceCapability(SCatalog* pCtg, const char* sourceName,
+                                         const SExtCapDemoteSpec* pSpec);
+int32_t catalogGetExtSourceCapability(SCatalog* pCtg, const char* sourceName,
+                                      SExtSourceCapability* pCap, bool* pFound);
+int32_t catalogClearExtSourceDemotions(SCatalog* pCtg, const char* sourceName);
+int32_t catalogClearExtSourceDemoteEntry(SCatalog* pCtg, const char* sourceName,
+                                         const SExtCapDemoteSpec* pSpec);
+int32_t catalogGetExtSrcGlobalVer(SCatalog* pCtg, int64_t* pGlobalVer);
+int32_t catalogGetExtSrcDdlGen(SCatalog* pCtg, int64_t* pDdlGen);
+int32_t catalogUpdateAllExtSources(SCatalog* pCtg, int64_t globalVer, SArray* pSources);
+int32_t catalogDisableExtSourceCapabilities(SCatalog* pCtg, const char* sourceName);
+int32_t catalogRestoreExtSourceCapabilities(SCatalog* pCtg, const char* sourceName);
 
 /**
  * Destroy catalog and relase all resources

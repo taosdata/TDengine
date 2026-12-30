@@ -1,3 +1,20 @@
+/*
+ * Copyright (c) 2026 TAOS Data, Inc. <jhtao@taosdata.com>
+ *
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
+ * This program is free software: you can use, redistribute, and/or modify
+ * it under the terms of the GNU Affero General Public License, version 3
+ * or later ("AGPL"), as published by the Free Software Foundation.
+ *
+ * This program is distributed in the hope that it will be useful, but WITHOUT
+ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with this program. If not, see <http://www.gnu.org/licenses/>.
+ */
+
 #include <gtest/gtest.h>
 #include <iostream>
 #include <thread>
@@ -56,6 +73,33 @@ TEST(lrucacheTest, invalid_shard_bits) {
 TEST(lrucacheTest, null_cache_get_shards) {
   int32_t numShards = taosLRUCacheGetNumShards(nullptr);
   EXPECT_EQ(numShards, 0);
+}
+
+TEST(lrucacheTest, disable_drains_unpinned_and_rejects_new_entries) {
+  SLRUCache* cache = taosLRUCacheInit(4096, 0, 0.0);
+  ASSERT_NE(cache, nullptr);
+
+  int value = 1;
+  LRUHandle* pinned = nullptr;
+  auto insert = [&](const char* key, LRUHandle** handle) {
+    return taosLRUCacheInsert(cache, key, strlen(key), &value, sizeof(value),
+                              nullptr, nullptr, handle, TAOS_LRU_PRIORITY_LOW, nullptr);
+  };
+  ASSERT_EQ(insert("pinned", &pinned), TAOS_LRU_STATUS_OK);
+  ASSERT_EQ(insert("idle", nullptr), TAOS_LRU_STATUS_OK);
+
+  taosLRUCacheDisable(cache);
+  EXPECT_EQ(taosLRUCacheGetElems(cache), 1);
+  EXPECT_EQ(taosLRUCacheLookup(cache, "pinned", strlen("pinned")), nullptr);
+  EXPECT_EQ(taosLRUCacheLookup(cache, "idle", strlen("idle")), nullptr);
+
+  LRUHandle* rejected = nullptr;
+  EXPECT_EQ(insert("new", &rejected), TAOS_LRU_STATUS_INCOMPLETE);
+  EXPECT_EQ(rejected, nullptr);
+  EXPECT_TRUE(taosLRUCacheRelease(cache, pinned, false));
+  EXPECT_EQ(taosLRUCacheGetUsage(cache), 0);
+  EXPECT_EQ(taosLRUCacheGetElems(cache), 0);
+  taosLRUCacheCleanup(cache);
 }
 
 // Test cache operations with different shard counts

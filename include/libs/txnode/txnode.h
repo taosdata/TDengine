@@ -1,6 +1,8 @@
 /*
  * Copyright (c) 2019 TAOS Data, Inc. <jhtao@taosdata.com>
  *
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
  * This program is free software: you can use, redistribute, and/or modify
  * it under the terms of the GNU Affero General Public License, version 3
  * or later ("AGPL"), as published by the Free Software Foundation.
@@ -44,9 +46,10 @@ extern "C" {
 
 #define TAOS_UV_CHECK_ERRNO(CODE) \
   do {                            \
-    if (0 != CODE) {              \
+    int32_t _uvCode = (CODE);     \
+    if (0 != _uvCode) {           \
       terrln = __LINE__;          \
-      terrno = (CODE);            \
+      terrno = _uvCode;           \
       goto _exit;                 \
     }                             \
   } while (0)
@@ -88,6 +91,17 @@ extern "C" {
  */
 // int32_t xnodeMgmtStartXnoded(int32_t startDnodeId, int64_t clusterId, int32_t uplen, const char *userPass);
 int32_t xnodeMgmtStartXnoded(SXnode *pXnode);
+
+// Local process binding only. It does not establish current leadership.
+#define XNODED_LAUNCH_ID_LEN 32
+#define XNODED_SHOW_WINDOW_MS 15000
+bool xnodeMgmtCaptureSession(int64_t clusterId, int64_t leaderTerm, char launchId[XNODED_LAUNCH_ID_LEN + 1]);
+bool xnodeMgmtMatchesSession(int64_t clusterId, int64_t leaderTerm, const char *launchId);
+
+// Diagnostic only: a recent heartbeat round cannot authorize another round.
+void xnodeMgmtRecordConfirmation(int64_t clusterId, int64_t leaderTerm, const char *launchId, int64_t startedMs);
+bool xnodeMgmtConfirmationFresh(int64_t clusterId, int64_t leaderTerm, int64_t nowMs);
+
 /**
  * stop taosmqtt
  * @return

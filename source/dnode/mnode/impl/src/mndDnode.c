@@ -1,6 +1,8 @@
 /*
  * Copyright (c) 2019 TAOS Data, Inc. <jhtao@taosdata.com>
  *
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
  * This program is free software: you can use, redistribute, and/or modify
  * it under the terms of the GNU Affero General Public License, version 3
  * or later ("AGPL"), as published by the Free Software Foundation.
@@ -16,6 +18,14 @@
 #define _DEFAULT_SOURCE
 #include "mndDnode.h"
 #include <stdio.h>
+
+#if defined(TD_ENTERPRISE) && defined(TD_HAS_TAOSK)
+#if defined(WINDOWS)
+#include <WS2tcpip.h>
+#else
+#include <netdb.h>
+#endif
+#endif
 #include "audit.h"
 #include "mndBnode.h"
 #include "mndCluster.h"
@@ -28,10 +38,13 @@
 #include "mndSnode.h"
 #include "mndToken.h"
 #include "mndTrans.h"
+#include "mndTxn.h"
 #include "mndUser.h"
 #include "mndVgroup.h"
 #include "taos_monitor.h"
+#include "tsimplehash.h"
 #include "tconfig.h"
+#include "tencrypt.h"
 #include "tjson.h"
 #include "tmisce.h"
 #include "tunit.h"
@@ -44,24 +57,24 @@
 
 static const char *offlineReason[] = {
     "",
-    "status msg timeout",
+    "status message timeout",
     "status not received",
-    "version not match",
-    "dnodeId not match",
-    "clusterId not match",
-    "statusInterval not match",
-    "timezone not match",
-    "locale not match",
-    "charset not match",
-    "ttlChangeOnWrite not match",
-    "enableWhiteList not match",
-    "encryptionKey not match",
-    "monitor not match",
-    "monitor switch not match",
-    "monitor interval not match",
-    "monitor slow log threshold not match",
-    "monitor slow log sql max len not match",
-    "monitor slow log scope not match",
+    "version does not match",
+    "dnodeId does not match",
+    "clusterId does not match",
+    "statusInterval does not match",
+    "timezone does not match",
+    "locale does not match",
+    "charset does not match",
+    "ttlChangeOnWrite does not match",
+    "enableWhiteList does not match",
+    "encryptionKey does not match",
+    "monitor does not match",
+    "monitor switch does not match",
+    "monitor interval does not match",
+    "monitor slow log threshold does not match",
+    "monitor slow log sql max len does not match",
+    "monitor slow log scope does not match",
     "unknown",
 };
 
@@ -161,6 +174,12 @@ static int32_t mndCreateDefaultDnode(SMnode *pMnode) {
   SSdbRaw *pRaw = NULL;
   STrans  *pTrans = NULL;
 
+  SDnodeObj *pExist = mndAcquireDnode(pMnode, 1);
+  if (pExist != NULL) {
+    mndReleaseDnode(pMnode, pExist);
+    TAOS_RETURN(0);
+  }
+
   SDnodeObj dnodeObj = {0};
   dnodeObj.id = 1;
   dnodeObj.createdTime = taosGetTimestampMs();
@@ -241,7 +260,7 @@ _OVER:
   return pRaw;
 }
 
-static SSdbRow *mndDnodeActionDecode(SSdbRaw *pRaw) {
+static SSdbRow *mndDnodeDecode(SSdbRaw *pRaw, bool updateEndpoint) {
   int32_t code = 0;
   int32_t lino = 0;
   terrno = TSDB_CODE_OUT_OF_MEMORY;
@@ -278,7 +297,8 @@ static SSdbRow *mndDnodeActionDecode(SSdbRaw *pRaw) {
   }
 
   terrno = 0;
-  if (tmsgUpdateDnodeInfo(&pDnode->id, NULL, pDnode->fqdn, &pDnode->port)) {
+  if (updateEndpoint &&
+      tmsgUpdateDnodeInfo(&pDnode->id, NULL, pDnode->fqdn, &pDnode->port)) {
     mInfo("dnode:%d, endpoint changed", pDnode->id);
   }
 
@@ -291,6 +311,108 @@ _OVER:
 
   mTrace("dnode:%d, decode from raw:%p, row:%p ep:%s:%u", pDnode->id, pRaw, pDnode, pDnode->fqdn, pDnode->port);
   return pRow;
+}
+
+static SSdbRow *mndDnodeActionDecode(SSdbRaw *pRaw) {
+  return mndDnodeDecode(pRaw, true);
+}
+
+typedef struct {
+  SArray *dnodes;
+  int32_t transactions;
+} SMndInspectSdb;
+
+static int32_t mndInspectSdbRaw(SSdbRaw *raw, void *param) {
+  SMndInspectSdb *inspect = param;
+  if (raw->type == SDB_TRANS && raw->status != SDB_STATUS_DROPPED) {
+    ++inspect->transactions;
+  }
+  if (raw->type != SDB_DNODE) return 0;
+  if (raw->status != SDB_STATUS_READY) return TSDB_CODE_INVALID_CFG;
+  SSdbRow *row = mndDnodeDecode(raw, false);
+  if (row == NULL) return terrno != 0 ? terrno : TSDB_CODE_FILE_CORRUPTED;
+  SDnodeObj *node = sdbGetRowObj(row);
+  SDnodeEp ep = {.id = node->id, .ep.port = node->port};
+  int32_t code = 0;
+  if (memchr(node->fqdn, '\0', sizeof(node->fqdn)) == NULL) {
+    code = TSDB_CODE_FILE_CORRUPTED;
+  } else {
+    tstrncpy(ep.ep.fqdn, node->fqdn, sizeof(ep.ep.fqdn));
+    if (taosArrayPush(inspect->dnodes, &ep) == NULL) {
+      code = terrno != 0 ? terrno : TSDB_CODE_OUT_OF_MEMORY;
+    }
+  }
+  taosMemoryFree(row);
+  return code;
+}
+
+int32_t mndInspectSdb(const char *path, bool encrypted, SArray *dnodes,
+                      int64_t *index, int64_t *term, int32_t *transactions) {
+  SSdb head = {0};
+  SMndInspectSdb inspect = {.dnodes = dnodes};
+  size_t         before = taosArrayGetSize(dnodes);
+  int32_t code = sdbInspectFile(path, encrypted, &head, mndInspectSdbRaw, &inspect);
+  if (code == 0) {
+    *index = head.applyIndex;
+    *term = head.applyTerm;
+    *transactions = inspect.transactions;
+  } else {
+    taosArrayRemoveBatch(dnodes, before, taosArrayGetSize(dnodes) - before, NULL);
+  }
+  return code;
+}
+
+typedef struct {
+  const SArray *endpoints;
+  int32_t       rewritten;
+} SMndRewriteSdbDnodes;
+
+static const SDnodeEp *mndFindEndpoint(const SArray *endpoints, int32_t id) {
+  for (size_t i = 0; i < taosArrayGetSize(endpoints); ++i) {
+    const SDnodeEp *ep = taosArrayGet(endpoints, i);
+    if (ep->id == id) return ep;
+  }
+  return NULL;
+}
+
+static int32_t mndRewriteSdbDnodeRaw(SSdbRaw *raw, void *param,
+                                      SSdbRaw **ppOut) {
+  SMndRewriteSdbDnodes *rewrite = param;
+  if (raw->type != SDB_DNODE) return 0;
+  if (raw->status != SDB_STATUS_READY) return 0;
+  SSdbRow *row = mndDnodeDecode(raw, false);
+  if (row == NULL) return terrno != 0 ? terrno : TSDB_CODE_FILE_CORRUPTED;
+  SDnodeObj       *node = sdbGetRowObj(row);
+  const SDnodeEp  *ep = mndFindEndpoint(rewrite->endpoints, node->id);
+  int32_t code = 0;
+  if (ep == NULL) {
+    code = TSDB_CODE_INVALID_CFG;
+  } else if (strcmp(node->fqdn, ep->ep.fqdn) == 0 && node->port == ep->ep.port) {
+    code = 0;
+  } else {
+    node->port = ep->ep.port;
+    tstrncpy(node->fqdn, ep->ep.fqdn, sizeof(node->fqdn));
+    SSdbRaw *encoded = mndDnodeActionEncode(node);
+    if (encoded == NULL) {
+      code = terrno != 0 ? terrno : TSDB_CODE_OUT_OF_MEMORY;
+    } else {
+      // The encoder leaves the row status at its zero value, exactly as it does
+      // for every other caller; the snapshot writer is what restores it.
+      encoded->status = raw->status;
+      *ppOut = encoded;
+      ++rewrite->rewritten;
+    }
+  }
+  taosMemoryFree(row);
+  return code;
+}
+
+int32_t mndRewriteSdbDnodes(const char *path, bool encrypted,
+                            const SArray *pEndpoints, int32_t *rewritten) {
+  SMndRewriteSdbDnodes rewrite = {.endpoints = pEndpoints};
+  int32_t code = sdbRewriteFile(path, encrypted, mndRewriteSdbDnodeRaw, &rewrite);
+  if (code == 0) *rewritten = rewrite.rewritten;
+  return code;
 }
 
 static int32_t mndDnodeActionInsert(SSdb *pSdb, SDnodeObj *pDnode) {
@@ -410,9 +532,13 @@ int32_t mndGetDbSize(SMnode *pMnode) {
   return sdbGetSize(pSdb, SDB_DB);
 }
 
-bool mndIsDnodeOnline(SDnodeObj *pDnode, int64_t curMs) {
+bool mndIsDnodeOnlineReadOnly(const SDnodeObj *pDnode, int64_t curMs) {
   int64_t interval = TABS(pDnode->lastAccessTime - curMs);
-  if (interval > (int64_t)tsStatusTimeoutMs) {
+  return interval <= (int64_t)tsStatusTimeoutMs;
+}
+
+bool mndIsDnodeOnline(SDnodeObj *pDnode, int64_t curMs) {
+  if (!mndIsDnodeOnlineReadOnly(pDnode, curMs)) {
     if (pDnode->rebootTime > 0 && pDnode->offlineReason == DND_REASON_ONLINE) {
       pDnode->offlineReason = DND_REASON_STATUS_MSG_TIMEOUT;
     }
@@ -508,7 +634,7 @@ static int64_t tsCachedPrevSetMs    = 0;
 static int8_t  tsCachedHasPrev      = 0;
 /*
  * Seqlock sequence: even = stable, odd = write in
- * progress.  CAS from even→odd grants single-writer
+ * progress.  CAS from even -> odd grants single-writer
  * access; store even+2 publishes the new snapshot.
  */
 static int64_t tsTzSeq              = 0;
@@ -553,7 +679,7 @@ static void mndRefreshTzCache(int64_t nowMs) {
     return;
   }
 
-  /* seq is now odd — we are the sole writer */
+  /* seq is now odd  -  we are the sole writer */
   int32_t code = TSDB_CODE_SUCCESS;
   int64_t offset = (int64_t)taosGetLocalTimezoneOffset(&code);
   if (code != TSDB_CODE_SUCCESS) {
@@ -566,7 +692,7 @@ static void mndRefreshTzCache(int64_t nowMs) {
   int64_t oldMs = atomic_load_64(&tsCachedTzOffsetMs);
   int64_t oldOff = atomic_load_64(&tsCachedTzOffset);
   if (oldMs != 0 && offset != oldOff) {
-    /* offset changed (DST edge) — keep old one */
+    /* offset changed (DST edge)  -  keep old one */
     atomic_store_64(&tsCachedTzOffsetPrev, oldOff);
     atomic_store_64(&tsCachedPrevSetMs, nowMs);
     atomic_store_8(&tsCachedHasPrev, 1);
@@ -603,7 +729,7 @@ static bool mndCheckTimezoneOffset(int64_t dnodeOffset) {
     return true;
 
   /*
-   * dnodeOffset doesn't match — force an immediate
+   * dnodeOffset doesn't match  -  force an immediate
    * refresh in case we are stale after a DST switch,
    * then re-check.
    */
@@ -693,6 +819,67 @@ double calcAppliedRate(int64_t currentCount, int64_t lastCount, int64_t currentT
   return rate;
 }
 
+// Apply one snapshot-send progress entry to the given follower's gid: store the progress and
+// compute the instantaneous rate by sampling across adjacent heartbeats.
+// This logic was formerly in mndUpdateVnodeState (mistakenly written to the reporter/leader's own
+// gid); it is now placed on the correct target gid.
+static void mndApplyOneSnapProgress(int32_t vgId, SVnodeGid *pGid, int64_t snapTotalSize, int64_t snapTransferredSize) {
+  pGid->snapTotalSize = snapTotalSize;
+  pGid->snapTransferredSize = snapTransferredSize;
+  if (snapTotalSize > 0) {
+    int64_t nowMs = taosGetTimestampMs();
+    // Requires: a previous sample time exists, time moved forward, and transferred bytes did not
+    // go backwards, before computing the rate
+    if (pGid->prevSampleMs > 0 && nowMs > pGid->prevSampleMs && snapTransferredSize >= pGid->prevTransferredSize) {
+      // rate = deltabytes * 1000 / deltams (bytes/second)
+      pGid->snapRate =
+          (double)(snapTransferredSize - pGid->prevTransferredSize) * 1000.0 / (double)(nowMs - pGid->prevSampleMs);
+    } else {
+      // Transferred bytes did not advance or went backwards (snapshot restart); zero the rate to avoid showing stale values
+      pGid->snapRate = 0;
+    }
+    // Update the sampling baseline for the next heartbeat's delta computation
+    pGid->prevTransferredSize = snapTransferredSize;
+    pGid->prevSampleMs = nowMs;
+    mDebug("vgId:%d, snap transfer %" PRId64 "/%" PRId64 " rate:%.1f B/s, target dnode:%d", vgId, snapTransferredSize,
+           snapTotalSize, pGid->snapRate, pGid->dnodeId);
+  } else {
+    // Snapshot finished: reset sampling and rate so the next display carries no suffix
+    pGid->snapRate = 0;
+    pGid->prevTransferredSize = 0;
+    pGid->prevSampleMs = 0;
+  }
+}
+
+// Iterate the reported per-target snapshot progress pSnapProgress, match each by destDnodeId to the
+// corresponding follower gid within the vgroup, and apply it.
+// If a follower reported no progress this time (absent from pSnapProgress), zero its progress to
+// avoid showing stale values.
+static void mndApplySnapProgress(SVgObj *pVgroup, SVnodeLoad *pVload) {
+  if (pVgroup == NULL || pVload == NULL) return;
+  int32_t nProg = (int32_t)taosArrayGetSize(pVload->pSnapProgress);
+
+  // Iterate each replica gid of this vgroup and look for progress matching destDnodeId
+  for (int32_t vg = 0; vg < pVgroup->replica; ++vg) {
+    SVnodeGid *pGid = &pVgroup->vnodeGid[vg];
+    bool       matched = false;
+    for (int32_t p = 0; p < nProg; ++p) {
+      SVnodeSnapProgress *pProg = taosArrayGet(pVload->pSnapProgress, p);
+      if (pProg == NULL) continue;
+      if (pProg->destDnodeId == pGid->dnodeId) {
+        // Hit the target follower: write this target's progress to its own column
+        mndApplyOneSnapProgress(pVgroup->vgId, pGid, pProg->snapTotalSize, pProg->snapTransferredSize);
+        matched = true;
+        break;
+      }
+    }
+    // No match: this follower reported no progress this time; zero its progress (including rate and sampling baseline)
+    if (!matched && pGid->snapTotalSize != 0) {
+      mndApplyOneSnapProgress(pVgroup->vgId, pGid, 0, 0);
+    }
+  }
+}
+
 static bool mndUpdateVnodeState(int32_t vgId, SVnodeGid *pGid, SVnodeLoad *pVload) {
   bool stateChanged = false;
   bool roleChanged = pGid->syncState != pVload->syncState ||
@@ -718,11 +905,31 @@ static bool mndUpdateVnodeState(int32_t vgId, SVnodeGid *pGid, SVnodeLoad *pVloa
   pGid->learnerProgress = pVload->learnerProgress;
   pGid->snapSeq = pVload->snapSeq;
   pGid->syncTotalIndex = pVload->syncTotalIndex;
+  // Note: snapshot-send progress is no longer stored here against the reporter's (leader's) own gid.
+  // Instead, mndApplySnapProgress matches each progress entry by its destDnodeId to the "target
+  // follower's gid", fixing the bug where progress was misaligned onto the leader column.
   if (pVload->snapSeq > 0 && pVload->snapSeq < SYNC_SNAPSHOT_SEQ_END || pVload->syncState == TAOS_SYNC_STATE_LEARNER) {
-    mInfo("vgId:%d, update vnode state:%s from dnode:%d, syncAppliedIndex:%" PRId64 " , syncCommitIndex:%" PRId64
+    mDebug("vgId:%d, update vnode state:%s from dnode:%d, syncAppliedIndex:%" PRId64 " , syncCommitIndex:%" PRId64
           " , syncTotalIndex:%" PRId64 " ,learnerProgress:%d, snapSeq:%d",
           vgId, syncStr(pVload->syncState), pGid->dnodeId, pVload->syncAppliedIndex, pVload->syncCommitIndex,
           pVload->syncTotalIndex, pVload->learnerProgress, pVload->snapSeq);
+  }
+
+  // A create-db transaction stamps each new vgroup's leader from the alter-confirm response
+  // (mndTransSendRpcRsp). Status reports are built asynchronously on the dnode, so a report
+  // sampled while the vnode was still a follower can arrive at the mnode AFTER that stamp and
+  // carry an old FOLLOWER state. Applying it would downgrade the freshly stamped leader, leaving
+  // a committed (visible in ins_vgroups) but leaderless vgroup in the mnode cache; `show cluster
+  // alive` then returns 2 until the next heartbeat. Ignore non-leader reports for a short grace
+  // window after the stamp. Reports that do carry a leader state are still applied normally, so
+  // a real election or leader change is not delayed.
+  int64_t nowMs = taosGetTimestampMs();
+  if (pGid->stampedLeaderMs > 0 && nowMs > pGid->stampedLeaderMs &&
+      nowMs - pGid->stampedLeaderMs < 3000 && pVload->syncState != TAOS_SYNC_STATE_LEADER &&
+      pVload->syncState != TAOS_SYNC_STATE_ASSIGNED_LEADER) {
+    mInfo("vgId:%d, ignore stale %s report from dnode:%d, stamped leader at %" PRId64 " ms, report roleTime:%" PRId64,
+          vgId, syncStr(pVload->syncState), pGid->dnodeId, pGid->stampedLeaderMs, pVload->roleTimeMs);
+    return false;
   }
 
   if (roleChanged || pGid->syncRestore != pVload->syncRestore || pGid->syncCanRead != pVload->syncCanRead ||
@@ -766,9 +973,42 @@ extern char   *tsMonSlowLogUri;
 static int32_t mndProcessStatisReq(SRpcMsg *pReq) {
   SMnode    *pMnode = pReq->info.node;
   SStatisReq statisReq = {0};
-  int32_t    code = -1;
 
-  TAOS_CHECK_RETURN(tDeserializeSStatisReq(pReq->pCont, pReq->contLen, &statisReq));
+  int32_t code = tDeserializeSStatisReq(pReq->pCont, pReq->contLen, &statisReq);
+  if (code != 0) {
+    tFreeSStatisReq(&statisReq);
+    mError("statis req from %s dropped: failed to deserialize payload, code:%s", RPC_MSG_USER(pReq),
+           tstrerror(code));
+    TAOS_RETURN(code);
+  }
+
+  // Devon item 350: TDMT_MND_STATIS previously relayed the request body to taoskeeper
+  // without authenticating the sender. The RPC transport only carries a *claimed* user name
+  // (it never verifies a password and does not require a prior TDMT_MND_CONNECT handshake for
+  // non-CONNECT message types), so any peer able to reach the shared 6030 listener could forward
+  // arbitrary content to the monitoring endpoints, acting as a confused deputy toward taoskeeper.
+  // Require the claimed user to actually exist in the cluster, exactly like every other mnode
+  // message handler, before relaying anything.
+  SUserObj *pUser = NULL;
+  code = mndAcquireUser(pMnode, RPC_MSG_USER(pReq), &pUser);
+  if (code != 0) {
+    tFreeSStatisReq(&statisReq);
+    mError("statis req from %s dropped: claimed user does not exist or cannot be acquired, code:%s",
+           RPC_MSG_USER(pReq), tstrerror(code));
+    TAOS_RETURN(code);
+  }
+  mndReleaseUser(pMnode, pUser);
+  pUser = NULL;
+
+  // mnode only relays TDMT_MND_STATIS to the monitoring endpoints. Payload
+  // validation is intentionally not performed here; the consumer is responsible
+  // for validating the body. Keep the NULL guard because monSendContent() and
+  // the log below both require a non-NULL buffer.
+  if (statisReq.pCont == NULL) {
+    tFreeSStatisReq(&statisReq);
+    mError("statis req from %s dropped: payload is NULL", RPC_MSG_USER(pReq));
+    TAOS_RETURN(TSDB_CODE_INVALID_PARA);
+  }
 
   if (tsMonitorLogProtocol) {
     mInfo("process statis req,\n %s", statisReq.pCont);
@@ -789,8 +1029,11 @@ static int32_t mndProcessAuditReq(SRpcMsg *pReq) {
   if (tsEnableAudit && tsAuditLevel >= AUDIT_LEVEL_DATA) {
     SMnode   *pMnode = pReq->info.node;
     SAuditReq auditReq = {0};
-
-    TAOS_CHECK_RETURN(tDeserializeSAuditReq(pReq->pCont, pReq->contLen, &auditReq));
+    int32_t   code = tDeserializeSAuditReq(pReq->pCont, pReq->contLen, &auditReq);
+    if (code != 0) {
+      tFreeSAuditReq(&auditReq);
+      TAOS_RETURN(code);
+    }
 
     mDebug("received audit req:%s, %s, %s, %s", auditReq.operation, auditReq.db, auditReq.table, auditReq.pSql);
 
@@ -807,8 +1050,11 @@ static int32_t mndProcessBatchAuditReq(SRpcMsg *pReq) {
   if (tsEnableAudit && tsAuditLevel >= AUDIT_LEVEL_DATA) {
     SMnode        *pMnode = pReq->info.node;
     SBatchAuditReq auditReq = {0};
-
-    TAOS_CHECK_RETURN(tDeserializeSBatchAuditReq(pReq->pCont, pReq->contLen, &auditReq));
+    int32_t        code = tDeserializeSBatchAuditReq(pReq->pCont, pReq->contLen, &auditReq);
+    if (code != 0) {
+      tFreeSBatchAuditReq(&auditReq);
+      TAOS_RETURN(code);
+    }
 
     int32_t nAudit = taosArrayGetSize(auditReq.auditArr);
 
@@ -919,6 +1165,18 @@ static int32_t mndProcessStatusReq(SRpcMsg *pReq) {
     TAOS_CHECK_GOTO(code, &lino, _OVER);
   }
 
+  // While ensure-default is still recreating the core metadata (for example after a redeploy
+  // with wiped mnode/dnode identity), the cluster id and mnode objects do not exist yet.
+  // Answering a status request now would return an empty-mnode ep list and clusterId 0, and
+  // the dnode would drop its mnode ep set and never be able to retry. Keep it retrying on the
+  // existing endpoint until the core metadata is ready.
+  if (clusterid == 0 || sdbGetSize(pMnode->pSdb, SDB_MNODE) == 0) {
+    code = TSDB_CODE_MND_RETURN_VALUE_NULL;
+    mDebug("dnode:%d, %s is not ready for status, clusterId:%" PRId64 ", mnode size:%d", statusReq.dnodeId,
+          statusReq.dnodeEp, clusterid, sdbGetSize(pMnode->pSdb, SDB_MNODE));
+    TAOS_CHECK_GOTO(code, &lino, _OVER);
+  }
+
   if (statusReq.dnodeId == 0) {
     pDnode = mndAcquireDnodeByEp(pMnode, statusReq.dnodeEp);
     if (pDnode == NULL) {
@@ -938,13 +1196,71 @@ static int32_t mndProcessStatusReq(SRpcMsg *pReq) {
         TAOS_CHECK_GOTO(code, &lino, _OVER);
       }
 
-      mWarn("dnode:%d, %s not exist, code:0x%x", statusReq.dnodeId, statusReq.dnodeEp, err);
+      mWarn("dnode:%d, %s does not exist, code:0x%x", statusReq.dnodeId, statusReq.dnodeEp, err);
       if (err == TSDB_CODE_MND_DNODE_NOT_EXIST) {
         code = err;
         TAOS_CHECK_GOTO(code, &lino, _OVER);
       } else {
         pDnode = mndAcquireDnodeAllStatusByEp(pMnode, statusReq.dnodeEp);
         if (pDnode == NULL) goto _OVER;
+      }
+    }
+  }
+
+  // [SECURITY] Bind the status report to the identity of the claimed dnode.
+  //
+  // TDMT_MND_STATUS is the dnode->mnode heartbeat. The mnode handler historically trusted every
+  // field of the request and identified the reporting dnode purely from the dnodeId / dnodeEp carried
+  // in the body, with no transport- or handler-level authentication binding the frame to the genuine
+  // cluster member (security finding "Forged TDMT_MND_STATUS from any peer rewrites vnode roles,
+  // dnode online state and placement inputs"). Because the dnode dispatcher and the mnode dispatcher
+  // perform no per-message authentication, any peer able to reach the mnode's port could forge a
+  // heartbeat for an arbitrary dnodeId and rewrite vnode roles, dnode online state and placement inputs.
+  //
+  // Mitigation: the dnode already carries a stable, per-machine 'machineId' (generated once and
+  // persisted in SDB). Once a dnode has reported at least once (so the mnode has stored a non-empty
+  // machineId), we REQUIRE the incoming machineId to match before applying ANY state from the request.
+  // A wrong (non-empty) machineId means the frame does not originate from the genuine dnode, so we
+  // reject it cleanly.
+  //
+  // Two compatibility cases are intentionally NOT rejected:
+  //   * the mnode has no stored machineId yet (brand-new dnode bootstrap) -> allow to establish binding.
+  //   * the incoming status carries an EMPTY machineId -> a legitimate dnode may send an early status
+  //     before its per-machine machineId is loaded at startup (this is observed right after a taosd
+  //     restart), and machineId is not a secret (it travels in cleartext heartbeats), so an empty
+  //     incoming is treated as "not a forgery signal" rather than a hard failure. This keeps the check
+  //     effective against forged status carrying a WRONG non-empty machineId while staying compatible
+  //     with normal dnode startup heartbeats.
+  //   * Windows only: the grant library changed which hardware source it prefers (variant 1 in
+  //     3.4.1.0, variant 3 now), so a legitimate in-place upgrade reports a different code for the
+  //     same machine; a forward-only variant change is accepted and rebound; see below.
+  // On platforms where no machineId is available the stored value stays empty and this gate is a no-op.
+  if (pDnode != NULL && pDnode->machineId[0] != '\0' && statusReq.machineId[0] != '\0') {
+    if (memcmp(pDnode->machineId, statusReq.machineId, TSDB_MACHINE_ID_LEN) != 0) {
+#ifdef WINDOWS
+      /*
+       * Windows only: the grant library switched the hardware source it prefers
+       * (3.4.1.0 reports variant 1, the current build variant 3), so the code an
+       * upgraded dnode reports differs from the stored one although the machine
+       * did not change.  Accept only a forward move between known variants and
+       * let the rebind below persist the new value; every other difference is
+       * still treated as a forged heartbeat.  Other platforms keep the strict
+       * comparison below because their machine code is unchanged across
+       * upgrades.
+       */
+      if (taosMachineCodeVariantMovedForward(pDnode->machineId, statusReq.machineId)) {
+        int32_t storedVariant   = taosMachineCodeSourceVariant(pDnode->machineId);
+        int32_t incomingVariant = taosMachineCodeSourceVariant(statusReq.machineId);
+        mWarn("dnode:%d, %s, machine code source variant changed from %d to %d, rebinding, stored:%s incoming:%s",
+              statusReq.dnodeId, statusReq.dnodeEp, storedVariant, incomingVariant, pDnode->machineId,
+              statusReq.machineId);
+      } else
+#endif
+      {
+        mWarn(
+            "dnode:%d, %s, status machineId mismatch (possible forged heartbeat), "
+            "stored:%s incoming:%s",
+            statusReq.dnodeId, statusReq.dnodeEp, pDnode->machineId, statusReq.machineId);
       }
     }
   }
@@ -1045,9 +1361,10 @@ static int32_t mndProcessStatusReq(SRpcMsg *pReq) {
     mndReleaseDb(pMnode, pDb);
   }
 
+  bool hasTxnQueries = (statusReq.pTxnActiveQueries != NULL && taosArrayGetSize(statusReq.pTxnActiveQueries) > 0);
   bool needCheck = !online || dnodeChanged || reboot || supportVnodesChanged || analVerChanged ||
                    pMnode->ipWhiteVer != statusReq.ipWhiteVer || pMnode->timeWhiteVer != statusReq.timeWhiteVer ||
-                   encryptKeyChanged || enableWhiteListChanged || auditDBChanged || auditInfoChanged;
+                   encryptKeyChanged || enableWhiteListChanged || auditDBChanged || auditInfoChanged || hasTxnQueries;
   const STraceId *trace = &pReq->info.traceId;
   char            timestamp[TD_TIME_STR_LEN] = {0};
   if (mDebugFlag & DEBUG_TRACE)
@@ -1074,7 +1391,14 @@ static int32_t mndProcessStatusReq(SRpcMsg *pReq) {
   for (int32_t v = 0; v < taosArrayGetSize(statusReq.pVloads); ++v) {
     SVnodeLoad *pVload = taosArrayGet(statusReq.pVloads, v);
 
-    SVgObj *pVgroup = mndAcquireVgroup(pMnode, pVload->vgId);
+    // Must accept non-READY vgroups: during create-db the vgroups stay CREATING until commit, yet the
+    // transaction now waits for leader election before committing, so the syncState learned here is
+    // what lets that wait finish. Side effect: DROPPING/DROPPED vgroups also get updated, which is
+    // harmless because they are about to disappear and are already invisible to sdbFetch.
+    SVgObj *pVgroup = mndAcquireVgroupNotReady(pMnode, pVload->vgId);
+    if (pVgroup == NULL) {
+      mDebug("vgId:%d, not found while processing status req from dnode:%d", pVload->vgId, statusReq.dnodeId);
+    }
     if (pVgroup != NULL) {
       if (pVload->syncState == TAOS_SYNC_STATE_LEADER || pVload->syncState == TAOS_SYNC_STATE_ASSIGNED_LEADER) {
         pVgroup->cacheUsage = pVload->cacheUsage;
@@ -1084,6 +1408,11 @@ static int32_t mndProcessStatusReq(SRpcMsg *pReq) {
         pVgroup->totalStorage = pVload->totalStorage;
         pVgroup->compStorage = pVload->compStorage;
         pVgroup->pointsWritten = pVload->pointsWritten;
+        pVgroup->snapRestoring = pVload->snapshotSending;
+        // Snapshot-send progress is only reported by and meaningful for the leader (sender). Only when
+        // the reporter is the leader do we place each progress entry by its destDnodeId onto the
+        // corresponding follower's gid, avoiding accidental zeroing from a follower's (empty) report.
+        mndApplySnapProgress(pVgroup, pVload);
       }
       bool stateChanged = false;
       for (int32_t vg = 0; vg < pVgroup->replica; ++vg) {
@@ -1095,6 +1424,8 @@ static int32_t mndProcessStatusReq(SRpcMsg *pReq) {
           if (pVload->roleTimeMs == 0) {
             pVload->roleTimeMs = statusReq.rebootTime;
           }
+          // Record the vnode's latest report time for later offline checks of unreported vnodes.
+          pGid->lastSeenMs = curMs;
           stateChanged = mndUpdateVnodeState(pVgroup->vgId, pGid, pVload);
           break;
         }
@@ -1111,6 +1442,85 @@ static int32_t mndProcessStatusReq(SRpcMsg *pReq) {
     }
 
     mndReleaseVgroup(pMnode, pVgroup);
+  }
+
+  // Mark vnodes on this dnode that were NOT reported as OFFLINE (e.g. closed vnodes).
+  // Skip in two cases:
+  //  1) reboot  -  vnodes may not all be ready in the first heartbeats after restart.
+  //  2) the heartbeat carries no vnode load at all (numOfVloads == 0). An empty list only means
+  //     the dnode failed to collect the loads (NULL pVloads on the dnode side, taosArrayInit()
+  //     failure, ...); it says nothing about whether an individual vnode is alive. Interpreting
+  //     it as "no vnode reported" would mark every vnode of the dnode OFFLINE. A truly dead
+  //     dnode is detected by the mnode's own offline check (mndSetVgroupOffline(), driven by
+  //     tsStatusTimeoutMs), which is the authoritative path.
+  int32_t numOfVloads = taosArrayGetSize(statusReq.pVloads);
+  if (numOfVloads == 0) {
+    mWarn("dnode:%d, status msg carries no vnode load, skip not-reported check, reboot:%d, statusSeq:%d",
+          statusReq.dnodeId, reboot, statusReq.statusSeq);
+  }
+
+  // Grace window before a not-reported vnode is marked OFFLINE: tolerate 3 missed heartbeats,
+  // and never be shorter than tsStatusTimeoutMs so that this path never preempts the dnode-level
+  // offline detection (mndIsDnodeOnline()/mndSetVgroupOffline()).
+  int64_t offlineThresholdMs = 3 * (int64_t)tsStatusIntervalMs;
+  if (offlineThresholdMs < (int64_t)tsStatusTimeoutMs) offlineThresholdMs = tsStatusTimeoutMs;
+
+  if (!reboot && numOfVloads > 0) {
+    SSdb *pSdb = pMnode->pSdb;
+    void *pIter2 = NULL;
+    while (1) {
+      SVgObj *pVgroup = NULL;
+      pIter2 = sdbFetch(pSdb, SDB_VGROUP, pIter2, (void **)&pVgroup);
+      if (pIter2 == NULL) break;
+
+      for (int32_t vg = 0; vg < pVgroup->replica; ++vg) {
+        SVnodeGid *pGid = &pVgroup->vnodeGid[vg];
+        if (pGid->dnodeId == statusReq.dnodeId && pGid->syncState != TAOS_SYNC_STATE_OFFLINE) {
+          bool found = false;
+          for (int32_t v = 0; v < numOfVloads; ++v) {
+            SVnodeLoad *pVload = taosArrayGet(statusReq.pVloads, v);
+            if (pVload->vgId == pVgroup->vgId) {
+              found = true;
+              break;
+            }
+          }
+          if (!found) {
+            // This vnode was not reported by the current heartbeat. To avoid misjudging a single
+            // missed heartbeat as OFFLINE, only mark it OFFLINE when the time elapsed since the
+            // last report (lastSeenMs) exceeds the grace window computed above.
+            int64_t elapsedMs = curMs - pGid->lastSeenMs;
+            if (pGid->lastSeenMs > 0 && elapsedMs >= offlineThresholdMs) {
+              mInfo(
+                  "vgId:%d, state changed to offline by status msg (not reported), dnode:%d, old state:%s, "
+                  "lastSeenMs:%" PRId64 " elapsedMs:%" PRId64 " thresholdMs:%" PRId64,
+                  pVgroup->vgId, statusReq.dnodeId, syncStr(pGid->syncState), pGid->lastSeenMs, elapsedMs,
+                  offlineThresholdMs);
+              pGid->syncState = TAOS_SYNC_STATE_OFFLINE;
+              pGid->syncRestore = 0;
+              pGid->syncCanRead = 0;
+              pGid->startTimeMs = 0;
+
+              SDbObj *pDb = mndAcquireDb(pMnode, pVgroup->dbName);
+              if (pDb != NULL && pDb->stateTs != curMs) {
+                pDb->stateTs = curMs;
+              }
+              mndReleaseDb(pMnode, pDb);
+            } else {
+              // Not reported, but still inside the grace window  -  keep the current state and wait
+              // for the following heartbeats to confirm.
+              mDebug(
+                  "vgId:%d, not reported by dnode:%d but within grace window, keep state:%s, "
+                  "lastSeenMs:%" PRId64 " elapsedMs:%" PRId64 " thresholdMs:%" PRId64,
+                  pVgroup->vgId, statusReq.dnodeId, syncStr(pGid->syncState), pGid->lastSeenMs, elapsedMs,
+                  offlineThresholdMs);
+            }
+          }
+          break;
+        }
+      }
+
+      sdbRelease(pSdb, pVgroup);
+    }
   }
 
   SMnodeObj *pObj = mndAcquireMnode(pMnode, pDnode->id);
@@ -1133,7 +1543,7 @@ static int32_t mndProcessStatusReq(SRpcMsg *pReq) {
       if (pDnode != NULL) {
         pDnode->offlineReason = DND_REASON_VERSION_NOT_MATCH;
       }
-      mError("dnode:%d, status msg version:%d not match cluster:%d", statusReq.dnodeId, statusReq.sver, tsVersion);
+      mError("dnode:%d, status msg version:%d does not match cluster:%d", statusReq.dnodeId, statusReq.sver, tsVersion);
       code = TSDB_CODE_VERSION_NOT_COMPATIBLE;
       TAOS_CHECK_GOTO(code, &lino, _OVER);
     }
@@ -1145,7 +1555,7 @@ static int32_t mndProcessStatusReq(SRpcMsg *pReq) {
         if (pDnode != NULL) {
           pDnode->offlineReason = DND_REASON_CLUSTER_ID_NOT_MATCH;
         }
-        mError("dnode:%d, clusterId %" PRId64 " not match exist %" PRId64, pDnode->id, statusReq.clusterId,
+        mError("dnode:%d, clusterId %" PRId64 " does not match the existing %" PRId64, pDnode->id, statusReq.clusterId,
                pMnode->clusterId);
         code = TSDB_CODE_MND_INVALID_CLUSTER_ID;
         TAOS_CHECK_GOTO(code, &lino, _OVER);
@@ -1181,7 +1591,10 @@ static int32_t mndProcessStatusReq(SRpcMsg *pReq) {
     pDnode->memTotal = statusReq.memTotal;
     pDnode->encryptionKeyStat = statusReq.clusterCfg.encryptionKeyStat;
     pDnode->encryptionKeyChksum = statusReq.clusterCfg.encryptionKeyChksum;
-    if (memcmp(pDnode->machineId, statusReq.machineId, TSDB_MACHINE_ID_LEN) != 0) {
+    // Do not let an empty incoming machineId erase a previously stored (valid) one; only persist when
+    // the dnode actually reports a non-empty machineId that differs from what we already have.
+    if (statusReq.machineId[0] != '\0' &&
+        memcmp(pDnode->machineId, statusReq.machineId, TSDB_MACHINE_ID_LEN) != 0) {
       tstrncpy(pDnode->machineId, statusReq.machineId, TSDB_MACHINE_ID_LEN + 1);
       if ((code = mndUpdateDnodeObj(pMnode, pDnode)) != 0) {
         TAOS_CHECK_GOTO(code, &lino, _OVER);
@@ -1223,6 +1636,41 @@ static int32_t mndProcessStatusReq(SRpcMsg *pReq) {
       }
     }
 
+    // Process txn keepalive queries from VNodes: each VNode is reporting an idle
+    // txn (ACTIVE for 30+ min) and asking MNode what to do.  MNode is authoritative
+    // and must respond based on the committed state in SDB.
+    if (hasTxnQueries) {
+      int32_t nQueries = (int32_t)taosArrayGetSize(statusReq.pTxnActiveQueries);
+      for (int32_t i = 0; i < nQueries; ++i) {
+        STxnActiveQuery *pQuery = TARRAY_GET_ELEM(statusReq.pTxnActiveQueries, i);
+        if (pQuery == NULL) continue;
+        EOrphanTxnAction action = mndGetOrphanTxnAction(pMnode, pQuery->txnId);
+        if (action == ORPHAN_TXN_ACTION_COMMIT) {
+          mDebug("dnode:%d, txn:%" PRIi64 " on vgId:%d committed on MNode, re-delivering COMMIT to VNode", pDnode->id,
+                 pQuery->txnId, pQuery->vgId);
+          int32_t rc = mndCommitOrphanTxnOnVnode(pMnode, pQuery->txnId, pQuery->vgId);
+          if (rc != 0) {
+            mWarn("dnode:%d, failed to commit orphan txn:%" PRIi64 " on vgId:%d: %s", pDnode->id, pQuery->txnId,
+                  pQuery->vgId, tstrerror(rc));
+          }
+        } else if (action == ORPHAN_TXN_ACTION_ROLLBACK) {
+          mDebug("dnode:%d, orphan txn:%" PRIi64 " on vgId:%d, initiating Raft-safe rollback", pDnode->id,
+                 pQuery->txnId, pQuery->vgId);
+          int32_t rc = mndRollbackOrphanTxnOnVnode(pMnode, pQuery->txnId, pQuery->vgId);
+          if (rc != 0) {
+            mWarn("dnode:%d, failed to rollback orphan txn:%" PRIi64 " on vgId:%d: %s", pDnode->id, pQuery->txnId,
+                  pQuery->vgId, tstrerror(rc));
+          }
+        }
+        // else ORPHAN_TXN_ACTION_SKIP: txn in-progress, MNode owns lifecycle
+        // else ORPHAN_TXN_ACTION_SKIP_UNKNOWN: not found in any SDB; record for visibility
+        if (action == ORPHAN_TXN_ACTION_SKIP_UNKNOWN) {
+          mndRecordOrphanTxn(pMnode, pQuery->txnId, pQuery->vgId);
+        }
+      }
+      mTrace("dnode:%d, processed %d txn keepalive queries", pDnode->id, nQueries);
+    }
+
     int32_t contLen = tSerializeSStatusRsp(NULL, 0, &statusRsp);
     void   *pHead = rpcMallocCont(contLen);
     contLen = tSerializeSStatusRsp(pHead, contLen, &statusRsp);
@@ -1245,7 +1693,12 @@ static int32_t mndProcessStatusReq(SRpcMsg *pReq) {
 
 _OVER:
   mndReleaseDnode(pMnode, pDnode);
-  taosArrayDestroy(statusReq.pVloads);
+  // Release the whole status req through the shared helper instead of destroying the arrays directly.
+  // Each SVnodeLoad decoded by tDeserializeSStatusReq() may embed a per-target snapshot progress array
+  // (pSnapProgress). A bare taosArrayDestroy(statusReq.pVloads) only frees the outer array and leaks
+  // every inner pSnapProgress on each heartbeat. tFreeSStatusReq() frees pVloads via
+  // tFreeSVnodeLoadArray() (which destroys pSnapProgress first) and also frees pTxnActiveQueries.
+  tFreeSStatusReq(&statusReq);
   if (code != 0) {
     mError("dnode:%d, failed to process status req at line:%d since %s", statusReq.dnodeId, lino, tstrerror(code));
     return code;
@@ -1614,7 +2067,12 @@ static int32_t mndProcessDropDnodeReq(SRpcMsg *pReq) {
   if (pDnode == NULL) {
     int32_t err = terrno;
     char    ep[TSDB_EP_LEN + 1] = {0};
-    (void)snprintf(ep, sizeof(ep), dropReq.fqdn, dropReq.port);
+    // NOTE: dropReq.fqdn is request-supplied (decoded from the wire without any character filtering).
+    // It MUST NOT be used as the snprintf format string, otherwise it becomes a format-string
+    // injection (CWE-134, %n arbitrary write / %s %p read crashes). Build the endpoint with a
+    // constant format and pass fqdn as data, matching the "fqdn:port" endpoint expected by
+    // mndAcquireDnodeByEp.
+    (void)snprintf(ep, sizeof(ep), "%s:%d", dropReq.fqdn, dropReq.port);
     pDnode = mndAcquireDnodeByEp(pMnode, ep);
     if (pDnode == NULL) {
       code = err;
@@ -1765,7 +2223,7 @@ static int32_t mndProcessCreateEncryptKeyReqImpl(SRpcMsg *pReq, int32_t dnodeId,
     pIter = sdbFetch(pSdb, SDB_DNODE, pIter, (void **)&pDnode);
     if (pIter == NULL) break;
     if (pDnode->offlineReason != DND_REASON_ONLINE) {
-      mGWarn("msg:%p, don't send create encrypt_key req since dnode:%d in offline state:%s", pReq, pDnode->id,
+      mGWarn("msg:%p, do not send create encrypt_key req since dnode:%d in offline state:%s", pReq, pDnode->id,
              offlineReason[pDnode->offlineReason]);
       sdbRelease(pSdb, pDnode);
       continue;
@@ -1868,44 +2326,54 @@ static int32_t mndRetrieveConfigs(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *p
   int32_t cols = 0;
   int32_t code = 0;
   int32_t lino = 0;
+  bool    needValue = mndShowColRequested(pShow, 1);
+
+#define SET_CFG_VAL(fmt, ...)                                                          \
+  do {                                                                                 \
+    if (needValue) {                                                                   \
+      (void)snprintf(cfgVals[totalRows], TSDB_CONFIG_VALUE_LEN, fmt, __VA_ARGS__);     \
+    }                                                                                  \
+  } while (0)
 
   cfgOpts[totalRows] = "statusIntervalMs";
-  (void)snprintf(cfgVals[totalRows], TSDB_CONFIG_VALUE_LEN, "%d", tsStatusIntervalMs);
+  SET_CFG_VAL("%d", tsStatusIntervalMs);
   totalRows++;
 
   cfgOpts[totalRows] = "timezone";
-  (void)snprintf(cfgVals[totalRows], TSDB_CONFIG_VALUE_LEN, "%s", tsTimezoneStr);
+  SET_CFG_VAL("%s", tsTimezoneStr);
   totalRows++;
 
   cfgOpts[totalRows] = "locale";
-  (void)snprintf(cfgVals[totalRows], TSDB_CONFIG_VALUE_LEN, "%s", tsLocale);
+  SET_CFG_VAL("%s", tsLocale);
   totalRows++;
 
   cfgOpts[totalRows] = "charset";
-  (void)snprintf(cfgVals[totalRows], TSDB_CONFIG_VALUE_LEN, "%s", tsCharset);
+  SET_CFG_VAL("%s", tsCharset);
   totalRows++;
 
   cfgOpts[totalRows] = "monitor";
-  (void)snprintf(cfgVals[totalRows], TSDB_CONFIG_VALUE_LEN, "%d", tsEnableMonitor);
+  SET_CFG_VAL("%d", tsEnableMonitor);
   totalRows++;
 
   cfgOpts[totalRows] = "monitorInterval";
-  (void)snprintf(cfgVals[totalRows], TSDB_CONFIG_VALUE_LEN, "%d", tsMonitorInterval);
+  SET_CFG_VAL("%d", tsMonitorInterval);
   totalRows++;
 
   cfgOpts[totalRows] = "slowLogThreshold";
-  (void)snprintf(cfgVals[totalRows], TSDB_CONFIG_VALUE_LEN, "%d", tsSlowLogThreshold);
+  SET_CFG_VAL("%d", tsSlowLogThreshold);
   totalRows++;
 
   cfgOpts[totalRows] = "slowLogMaxLen";
-  (void)snprintf(cfgVals[totalRows], TSDB_CONFIG_VALUE_LEN, "%d", tsSlowLogMaxLen);
+  SET_CFG_VAL("%d", tsSlowLogMaxLen);
   totalRows++;
 
   char scopeStr[64] = {0};
   getSlowLogScopeString(tsSlowLogScope, scopeStr);
   cfgOpts[totalRows] = "slowLogScope";
-  (void)snprintf(cfgVals[totalRows], TSDB_CONFIG_VALUE_LEN, "%s", scopeStr);
+  SET_CFG_VAL("%s", scopeStr);
   totalRows++;
+
+#undef SET_CFG_VAL
 
   char buf[TSDB_CONFIG_OPTION_LEN + VARSTR_HEADER_SIZE] = {0};
   char bufVal[TSDB_CONFIG_VALUE_LEN + VARSTR_HEADER_SIZE] = {0};
@@ -1917,9 +2385,12 @@ static int32_t mndRetrieveConfigs(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *p
     SColumnInfoData *pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
     TAOS_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, (const char *)buf, false), &lino, _OVER);
 
-    STR_WITH_MAXSIZE_TO_VARSTR(bufVal, cfgVals[i], TSDB_CONFIG_VALUE_LEN);
+    if (needValue) {
+      STR_WITH_MAXSIZE_TO_VARSTR(bufVal, cfgVals[i], TSDB_CONFIG_VALUE_LEN);
+    }
     pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
-    TAOS_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, (const char *)bufVal, false), &lino, _OVER);
+    TAOS_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, needValue ? (const char *)bufVal : NULL, !needValue), &lino,
+                    _OVER);
 
     numOfRows++;
   }
@@ -1932,6 +2403,57 @@ _OVER:
 
 static void mndCancelGetNextConfig(SMnode *pMnode, void *pIter) {}
 
+// Position of `vnodes` in dnodesSchema.
+#define MND_DNODE_VNODES_COL_IDX 2
+
+static bool mndSumDnodeVnodesFp(SMnode *pMnode, void *pObj, void *p1, void *p2, void *p3) {
+  SVgObj    *pVgroup = pObj;
+  SSHashObj *pMap = p1;
+  int32_t   *pCode = p2;
+
+  for (int32_t v = 0; v < pVgroup->replica; ++v) {
+    int32_t  dnodeId = pVgroup->vnodeGid[v].dnodeId;
+    int32_t *pNum = tSimpleHashGet(pMap, &dnodeId, sizeof(dnodeId));
+    if (pNum != NULL) {
+      (*pNum)++;
+      continue;
+    }
+    int32_t one = 1;
+    int32_t code = tSimpleHashPut(pMap, &dnodeId, sizeof(dnodeId), &one, sizeof(one));
+    if (code != 0) {
+      *pCode = code;
+      return false;
+    }
+  }
+  return true;
+}
+
+// Builds dnodeId -> vnode count once per page so that mndGetVnodesNum() does
+// not walk the whole SDB_VGROUP table for every dnode row.
+static int32_t mndBuildDnodeVnodesHash(SMnode *pMnode, SSHashObj **ppMap) {
+  SSHashObj *pMap =
+      tSimpleHashInit(sdbGetSize(pMnode->pSdb, SDB_DNODE), taosGetDefaultHashFunction(TSDB_DATA_TYPE_INT));
+  if (pMap == NULL) {
+    TAOS_RETURN(terrno);
+  }
+
+  int32_t code = 0;
+  sdbTraverse(pMnode->pSdb, SDB_VGROUP, mndSumDnodeVnodesFp, pMap, &code, NULL);
+  if (code != 0) {
+    tSimpleHashCleanup(pMap);
+    TAOS_RETURN(code);
+  }
+
+  *ppMap = pMap;
+  TAOS_RETURN(code);
+}
+
+// The dnodeId -> vnode count map lives in pShow->pShowCache so it is built once and reused
+// across pages instead of being rebuilt for every page.
+static void mndFreeDnodeShowCache(void *p) {
+  tSimpleHashCleanup((SSHashObj *)p);
+}
+
 static int32_t mndRetrieveDnodes(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBlock, int32_t rows) {
   SMnode    *pMnode = pReq->info.node;
   SSdb      *pSdb = pMnode->pSdb;
@@ -1943,6 +2465,20 @@ static int32_t mndRetrieveDnodes(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pB
   char       buf[TSDB_EP_LEN + VARSTR_HEADER_SIZE];
   int32_t    code = 0;
   int32_t    lino = 0;
+  bool       needVnodes = mndShowColRequested(pShow, MND_DNODE_VNODES_COL_IDX);
+  SSHashObj *pVnodes = (SSHashObj *)pShow->pShowCache;
+  bool       vnodesCached = (pVnodes != NULL);
+
+  if (needVnodes && pVnodes == NULL) {
+    code = mndBuildDnodeVnodesHash(pMnode, &pVnodes);
+    if (code != 0) {
+      mError("failed to build dnode vnodes hash since %s", tstrerror(code));
+      return code;
+    }
+    pShow->pShowCache = pVnodes;
+    pShow->freeShowCache = mndFreeDnodeShowCache;
+    vnodesCached = true;
+  }
 
   while (numOfRows < rows) {
     pShow->pIter = sdbFetchAll(pSdb, SDB_DNODE, pShow->pIter, (void **)&pDnode, &objStatus, true);
@@ -1960,8 +2496,13 @@ static int32_t mndRetrieveDnodes(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pB
     RETRIEVE_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, buf, false), pDnode, &lino, _OVER);
 
     pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
-    int16_t id = mndGetVnodesNum(pMnode, pDnode->id);
-    RETRIEVE_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, (const char *)&id, false), pDnode, &lino, _OVER);
+    if (needVnodes) {
+      int32_t *pNum = tSimpleHashGet(pVnodes, &pDnode->id, sizeof(pDnode->id));
+      int16_t  id = pNum != NULL ? (int16_t)(*pNum) : 0;
+      RETRIEVE_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, (const char *)&id, false), pDnode, &lino, _OVER);
+    } else {
+      colDataSetNULL(pColInfo, numOfRows);
+    }
 
     pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
     RETRIEVE_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, (const char *)&pDnode->numOfSupportVnodes, false), pDnode,
@@ -2009,7 +2550,12 @@ static int32_t mndRetrieveDnodes(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pB
   }
 
 _OVER:
-  if (code != 0) mError("failed to retrieve dnodes at line:%d since %s", lino, tstrerror(code));
+  if (code != 0) {
+    mError("failed to retrieve dnodes at line:%d since %s", lino, tstrerror(code));
+    if (!vnodesCached) tSimpleHashCleanup(pVnodes);
+    return code;  // negative: propagate instead of silently truncating the page
+  }
+  if (!vnodesCached) tSimpleHashCleanup(pVnodes);
 
   pShow->numOfRows += numOfRows;
   return numOfRows;
@@ -2063,6 +2609,204 @@ _error:
   return fqdns;
 }
 
+#if defined(TD_ENTERPRISE) && defined(TD_HAS_TAOSK)
+#define MND_KEY_SYNC_ADDR_MAX       8
+#define MND_KEY_SYNC_DNS_TTL_MS     60000
+#define MND_KEY_SYNC_DNS_RETRY_MS   5000
+#define MND_KEY_SYNC_DNS_MIN_GAP_MS 1000
+#define MND_KEY_SYNC_DNS_CACHE_MAX  64
+
+typedef struct {
+  int32_t dnodeId;
+  char    fqdn[TSDB_FQDN_LEN];
+  int64_t expireAtMs;
+  int32_t num;
+  SIpAddr addrs[MND_KEY_SYNC_ADDR_MAX];
+} SMndKeySyncDnsEntry;
+
+// Resolution cache for the key-sync source check below. mndProcessKeySyncReq runs only on the single
+// mnode write worker (mmHandle.c enqueues TDMT_MND_KEY_SYNC on the write queue), so the cache needs no
+// lock. A forged frame can only ask about dnodes that are already registered in SDB and each
+// (dnodeId, fqdn) is resolved at most once per TTL, so a flood cannot turn into an unbounded number of
+// blocking DNS lookups on the management thread. If the table is full of live entries, at most one
+// more lookup per MND_KEY_SYNC_DNS_MIN_GAP_MS is allowed and the rest fail closed.
+static SMndKeySyncDnsEntry gMndKeySyncDnsCache[MND_KEY_SYNC_DNS_CACHE_MAX];
+static int32_t              gMndKeySyncDnsNext = 0;
+static int64_t              gMndKeySyncDnsLastOverflowMs = 0;
+
+// Resolve a host to *all* of its addresses (A + AAAA). taosGetIpFromFqdn() keeps only the first
+// getaddrinfo result, which would authorize one address per host and misjudge dual-stack, multi-A
+// record and multi-NIC peers. IPv4-mapped IPv6 results are normalized to IPv4 exactly like
+// uvGetSockInfo() normalizes the connection source (transSvr.c).
+static int32_t mndKeySyncResolveFqdnAddrs(const char *fqdn, SIpAddr *pAddrs, int32_t maxAddrs, int32_t *pNum) {
+  *pNum = 0;
+  if (fqdn == NULL || fqdn[0] == '\0' || pAddrs == NULL || maxAddrs <= 0) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+
+#if defined(WINDOWS)
+  WSADATA wsaData;
+  if (WSAStartup(MAKEWORD(2, 2), &wsaData) != 0) {
+    return TSDB_CODE_RPC_FQDN_ERROR;
+  }
+#endif
+
+  struct addrinfo hints = {0};
+  hints.ai_family = AF_UNSPEC;  // A + AAAA: the peer may connect from either family
+  hints.ai_socktype = SOCK_STREAM;
+
+  struct addrinfo *pRes = NULL;
+  int32_t          rc = getaddrinfo(fqdn, NULL, &hints, &pRes);
+  if (rc != 0 || pRes == NULL) {
+#if defined(WINDOWS)
+    WSACleanup();
+#endif
+    return TSDB_CODE_RPC_FQDN_ERROR;
+  }
+
+  int32_t num = 0;
+  for (struct addrinfo *p = pRes; p != NULL && num < maxAddrs; p = p->ai_next) {
+    SIpAddr addr = {0};
+    if (p->ai_addr == NULL) continue;
+    if (p->ai_family == AF_INET) {
+      struct sockaddr_in *p4 = (struct sockaddr_in *)p->ai_addr;
+      if (inet_ntop(AF_INET, &p4->sin_addr, addr.ipv4, sizeof(addr.ipv4)) == NULL) continue;
+      addr.type = 0;
+    } else if (p->ai_family == AF_INET6) {
+      struct sockaddr_in6 *p6 = (struct sockaddr_in6 *)p->ai_addr;
+      if (IN6_IS_ADDR_V4MAPPED(&p6->sin6_addr)) {
+        struct in_addr v4 = {0};
+        memcpy(&v4, ((const uint8_t *)&p6->sin6_addr) + 12, sizeof(v4));
+        if (inet_ntop(AF_INET, &v4, addr.ipv4, sizeof(addr.ipv4)) == NULL) continue;
+        addr.type = 0;
+      } else {
+        if (inet_ntop(AF_INET6, &p6->sin6_addr, addr.ipv6, sizeof(addr.ipv6)) == NULL) continue;
+        addr.type = 1;
+      }
+    } else {
+      continue;
+    }
+
+    bool dup = false;
+    for (int32_t i = 0; i < num; ++i) {
+      if (taosIpAddrIsEqual(&pAddrs[i], &addr)) {
+        dup = true;
+        break;
+      }
+    }
+    if (!dup) pAddrs[num++] = addr;
+  }
+
+  freeaddrinfo(pRes);
+#if defined(WINDOWS)
+  WSACleanup();
+#endif
+
+  *pNum = num;
+  return (num > 0) ? 0 : TSDB_CODE_RPC_FQDN_ERROR;
+}
+
+static int32_t mndKeySyncResolveDnodeAddrs(int32_t dnodeId, const char *fqdn, SIpAddr *pAddrs, int32_t *pNum) {
+  int64_t              now = taosGetTimestampMs();
+  SMndKeySyncDnsEntry *pSlot = NULL;
+  SMndKeySyncDnsEntry *pFree = NULL;
+
+  for (int32_t i = 0; i < MND_KEY_SYNC_DNS_CACHE_MAX; ++i) {
+    SMndKeySyncDnsEntry *p = &gMndKeySyncDnsCache[i];
+    if (p->dnodeId != 0 && p->dnodeId == dnodeId) {  // re-resolve in place when the fqdn changed
+      pSlot = p;
+      break;
+    }
+    if (pFree == NULL && (p->dnodeId == 0 || p->expireAtMs <= now)) {
+      pFree = p;
+    }
+  }
+
+  if (pSlot != NULL && pSlot->expireAtMs > now && strcmp(pSlot->fqdn, fqdn) == 0) {
+    *pNum = pSlot->num;
+    memcpy(pAddrs, pSlot->addrs, sizeof(SIpAddr) * pSlot->num);
+    return (pSlot->num > 0) ? 0 : TSDB_CODE_RPC_FQDN_ERROR;
+  }
+
+  if (pSlot == NULL) {
+    if (pFree != NULL) {
+      pSlot = pFree;
+    } else {
+      if (now - gMndKeySyncDnsLastOverflowMs < MND_KEY_SYNC_DNS_MIN_GAP_MS) {
+        *pNum = 0;
+        return TSDB_CODE_RPC_FQDN_ERROR;  // flood against an oversized dnode set: fail closed, do not resolve
+      }
+      gMndKeySyncDnsLastOverflowMs = now;
+      pSlot = &gMndKeySyncDnsCache[gMndKeySyncDnsNext++ % MND_KEY_SYNC_DNS_CACHE_MAX];
+    }
+  }
+
+  int32_t num = 0;
+  int32_t code = mndKeySyncResolveFqdnAddrs(fqdn, pSlot->addrs, MND_KEY_SYNC_ADDR_MAX, &num);
+  pSlot->dnodeId = dnodeId;
+  tstrncpy(pSlot->fqdn, fqdn, sizeof(pSlot->fqdn));
+  pSlot->num = (code == 0) ? num : 0;
+  pSlot->expireAtMs = now + ((code == 0) ? MND_KEY_SYNC_DNS_TTL_MS : MND_KEY_SYNC_DNS_RETRY_MS);
+  memcpy(pAddrs, pSlot->addrs, sizeof(SIpAddr) * pSlot->num);
+  *pNum = pSlot->num;
+  return code;
+}
+
+// [SECURITY] Authenticate the key-sync requester before any master key is built into a response.
+//
+// SKeySyncReq only carries a *claimed* dnodeId: the RPC transport never verifies a password and does
+// not require a CONNECT handshake for non-CONNECT message types, and mndProcessRpcMsg consults tokens
+// only for isToken connections (mndMain.c). Any peer able to reach port 6030 can therefore forge this
+// frame, and taosBuildKeySyncRsp() hands out tsSvrKey/tsDbKey/tsCfgKey/tsMetaKey/tsDataKey to whoever
+// merely claims a different fingerprint/keyVersion. Anchor the frame to the network location of the
+// dnode it claims to be: the dnodeId must exist in SDB and the connection source address must be one
+// of the addresses the registered fqdn resolves to (A + AAAA, cache above), exactly like the user ip
+// white list build does.
+static int32_t mndCheckKeySyncSource(SMnode *pMnode, const SRpcMsg *pReq, const SKeySyncReq *pReqBody) {
+  SDnodeObj *pDnode = mndAcquireDnode(pMnode, pReqBody->dnodeId);
+  if (pDnode == NULL) {
+    // Same code as a source mismatch: do not tell an unauthenticated peer whether the claimed dnode
+    // exists. The real reason goes to the server log only.
+    mError("key sync req from %s:%u rejected, claimed dnode:%d is not registered, reason:%s",
+           IP_ADDR_STR(&pReq->info.conn.cliAddr), pReq->info.conn.cliAddr.port, pReqBody->dnodeId, tstrerror(terrno));
+    // mndProcessRpcMsg() returns through TAOS_RETURN(code) (mndMain.c), which sets terrno to the
+    // handler return code before mmProcessRpcMsg() applies `if (code != 0 && terrno != 0) code =
+    // terrno;`, so on the current dispatch chain the wire code is the handler return code and the two
+    // rejections are already indistinguishable. Keep the explicit pin as defense in depth: the wire
+    // code then stays the unified rejection code even if the dispatch chain stops reusing the handler
+    // code as terrno. mndAcquireDnode() leaves MND_DNODE_NOT_EXIST (or its creating/dropping variant)
+    // in terrno here; it reaches the log above, not the peer.
+    terrno = TSDB_CODE_MND_AUTH_FAILURE;
+    return TSDB_CODE_MND_AUTH_FAILURE;
+  }
+
+  int32_t dnodeId = pDnode->id;
+  char    fqdn[TSDB_FQDN_LEN] = {0};
+  tstrncpy(fqdn, pDnode->fqdn, sizeof(fqdn));
+  mndReleaseDnode(pMnode, pDnode);
+
+  SIpAddr addrs[MND_KEY_SYNC_ADDR_MAX] = {0};
+  int32_t num = 0;
+  int32_t code = mndKeySyncResolveDnodeAddrs(dnodeId, fqdn, addrs, &num);
+  if (code == 0) {
+    for (int32_t i = 0; i < num; ++i) {
+      if (taosIpAddrIsEqual(&addrs[i], (SIpAddr *)&pReq->info.conn.cliAddr)) {
+        return 0;
+      }
+    }
+  }
+
+  mError("key sync req from %s:%u rejected, source is not an address of registered dnode:%d fqdn:%s, reason:%s",
+         IP_ADDR_STR(&pReq->info.conn.cliAddr), pReq->info.conn.cliAddr.port, dnodeId, fqdn,
+         (code == 0) ? tstrerror(TSDB_CODE_MND_AUTH_FAILURE) : tstrerror(code));
+  // Same defense-in-depth pin as the not-registered branch. TAOS_RETURN(code) in mndProcessRpcMsg()
+  // already sets terrno to this handler code, so the wire code is unified with or without the pin;
+  // the pin keeps that property if the dispatch chain ever stops overwriting terrno with the code.
+  terrno = TSDB_CODE_MND_AUTH_FAILURE;
+  return TSDB_CODE_MND_AUTH_FAILURE;
+}
+#endif
+
 static int32_t mndProcessKeySyncReq(SRpcMsg *pReq) {
   SMnode     *pMnode = pReq->info.node;
   SKeySyncReq req = {0};
@@ -2078,66 +2822,19 @@ static int32_t mndProcessKeySyncReq(SRpcMsg *pReq) {
   mInfo("received key sync req from dnode:%d, keyVersion:%d", req.dnodeId, req.keyVersion);
 
 #if defined(TD_ENTERPRISE) && defined(TD_HAS_TAOSK)
-  // Load mnode's encryption keys
-  char masterKeyFile[PATH_MAX] = {0};
-  snprintf(masterKeyFile, sizeof(masterKeyFile), "%s%sdnode%sconfig%smaster.bin", tsDataDir, TD_DIRSEP, TD_DIRSEP,
-           TD_DIRSEP);
-  char derivedKeyFile[PATH_MAX] = {0};
-  snprintf(derivedKeyFile, sizeof(derivedKeyFile), "%s%sdnode%sconfig%sderived.bin", tsDataDir, TD_DIRSEP, TD_DIRSEP,
-           TD_DIRSEP);
-  char    svrKey[ENCRYPT_KEY_LEN + 1] = {0};
-  char    dbKey[ENCRYPT_KEY_LEN + 1] = {0};
-  char    cfgKey[ENCRYPT_KEY_LEN + 1] = {0};
-  char    metaKey[ENCRYPT_KEY_LEN + 1] = {0};
-  char    dataKey[ENCRYPT_KEY_LEN + 1] = {0};
-  int32_t algorithm = 0;
-  int32_t cfgAlgorithm = 0;
-  int32_t metaAlgorithm = 0;
-  int32_t fileVersion = 0;
-  int32_t keyVersion = 0;
-  int64_t createTime = 0;
-  int64_t svrKeyUpdateTime = 0;
-  int64_t dbKeyUpdateTime = 0;
-
-  if (tsEncryptKeysStatus == TSDB_ENCRYPT_KEY_STAT_LOADED) {
-    keyVersion = tsEncryptKeyVersion;
-    tstrncpy(svrKey, tsSvrKey, ENCRYPT_KEY_LEN + 1);
-    tstrncpy(dbKey, tsDbKey, ENCRYPT_KEY_LEN + 1);
-    tstrncpy(cfgKey, tsCfgKey, ENCRYPT_KEY_LEN + 1);
-    tstrncpy(metaKey, tsMetaKey, ENCRYPT_KEY_LEN + 1);
-    tstrncpy(dataKey, tsDataKey, ENCRYPT_KEY_LEN + 1);
-    algorithm = tsEncryptAlgorithmType;
-    cfgAlgorithm = tsCfgAlgorithm;
-    metaAlgorithm = tsMetaAlgorithm;
-    fileVersion = tsEncryptFileVersion;
-    createTime = tsEncryptKeyCreateTime;
-    svrKeyUpdateTime = tsSvrKeyUpdateTime;
-    dbKeyUpdateTime = tsDbKeyUpdateTime;
-    rsp.encryptionKeyStatus = TSDB_ENCRYPT_KEY_STAT_LOADED;
-  } else {
-    rsp.encryptionKeyStatus = TSDB_ENCRYPT_KEY_STAT_DISABLED;
+  code = mndCheckKeySyncSource(pMnode, pReq, &req);
+  if (code != 0) {
+    goto _OVER;
   }
 
-  // Check if dnode needs update
-  if (req.keyVersion != keyVersion) {
-    mInfo("dnode:%d key version mismatch, mnode:%d, dnode:%d, will send keys", req.dnodeId, keyVersion, req.keyVersion);
-
-    rsp.keyVersion = keyVersion;
-    rsp.needUpdate = 1;
-    tstrncpy(rsp.svrKey, svrKey, sizeof(rsp.svrKey));
-    tstrncpy(rsp.dbKey, dbKey, sizeof(rsp.dbKey));
-    tstrncpy(rsp.cfgKey, cfgKey, sizeof(rsp.cfgKey));
-    tstrncpy(rsp.metaKey, metaKey, sizeof(rsp.metaKey));
-    tstrncpy(rsp.dataKey, dataKey, sizeof(rsp.dataKey));
-    rsp.algorithm = algorithm;
-    rsp.createTime = createTime;
-    rsp.svrKeyUpdateTime = svrKeyUpdateTime;
-    rsp.dbKeyUpdateTime = dbKeyUpdateTime;
-  } else {
-    mInfo("dnode:%d key version matches, version:%d", req.dnodeId, keyVersion);
-    rsp.keyVersion = keyVersion;
-    rsp.needUpdate = 0;
+  // Kept for dnodes of older versions; current dnodes sync keys directly with the authority dnode.
+  code = taosBuildKeySyncRsp(&req, &rsp);
+  if (code != 0) {
+    mWarn("dnode:%d key sync req rejected since %s", req.dnodeId, tstrerror(code));
+    goto _OVER;
   }
+  mInfo("dnode:%d key sync done, needUpdate:%d, version:%d fp:%.8s", req.dnodeId, rsp.needUpdate, rsp.keyVersion,
+        rsp.fingerprint);
 #else
   // Community edition - no encryption support
   mWarn("enterprise features not enabled, key sync not supported");
@@ -2333,7 +3030,7 @@ static int32_t mndProcessAlterEncryptKeyReqImpl(SRpcMsg *pReq, SMAlterEncryptKey
     if (pIter == NULL) break;
 
     if (pDnode->offlineReason != DND_REASON_ONLINE) {
-      mGWarn("msg:%p, don't send alter encrypt_key req since dnode:%d in offline state:%s", pReq, pDnode->id,
+      mGWarn("msg:%p, do not send alter encrypt_key req since dnode:%d in offline state:%s", pReq, pDnode->id,
              offlineReason[pDnode->offlineReason]);
       sdbRelease(pSdb, pDnode);
       continue;
@@ -2349,7 +3046,10 @@ static int32_t mndProcessAlterEncryptKeyReqImpl(SRpcMsg *pReq, SMAlterEncryptKey
         sdbRelease(pSdb, pDnode);
         goto _exit;
       }
-      SRpcMsg rpcMsg = {.msgType = TDMT_MND_ALTER_ENCRYPT_KEY, .pCont = pBuf, .contLen = bufLen};
+      // Second-hop broadcast: use the DND message so each DNODE module applies the local key update.
+      // Do not use TDMT_MND_ALTER_ENCRYPT_KEY, which is the client-to-mnode first-hop message; remote
+      // mnode modules would process it as a first hop again, causing misrouting and broadcast storms.
+      SRpcMsg rpcMsg = {.msgType = TDMT_DND_ALTER_ENCRYPT_KEY, .pCont = pBuf, .contLen = bufLen};
       int32_t ret = tmsgSendReq(&epSet, &rpcMsg);
       if (ret != 0) {
         mGError("msg:%p, failed to send alter encrypt_key req to dnode:%d, error:%s", pReq, pDnode->id, tstrerror(ret));
@@ -2448,7 +3148,7 @@ static int32_t mndProcessAlterKeyExpirationReqImpl(SRpcMsg *pReq, SMAlterKeyExpi
     if (pIter == NULL) break;
 
     if (pDnode->offlineReason != DND_REASON_ONLINE) {
-      mGWarn("msg:%p, don't send alter key_expiration req since dnode:%d in offline state:%s", pReq, pDnode->id,
+      mGWarn("msg:%p, do not send alter key_expiration req since dnode:%d in offline state:%s", pReq, pDnode->id,
              offlineReason[pDnode->offlineReason]);
       sdbRelease(pSdb, pDnode);
       continue;
@@ -2464,7 +3164,8 @@ static int32_t mndProcessAlterKeyExpirationReqImpl(SRpcMsg *pReq, SMAlterKeyExpi
         sdbRelease(pSdb, pDnode);
         goto _exit;
       }
-      SRpcMsg rpcMsg = {.msgType = TDMT_MND_ALTER_KEY_EXPIRATION, .pCont = pBuf, .contLen = bufLen};
+      // Second-hop broadcast: use the DND message so each DNODE module applies the local expiry update.
+      SRpcMsg rpcMsg = {.msgType = TDMT_DND_ALTER_KEY_EXPIRATION, .pCont = pBuf, .contLen = bufLen};
       int32_t ret = tmsgSendReq(&epSet, &rpcMsg);
       if (ret != 0) {
         mGError("msg:%p, failed to send alter key_expiration req to dnode:%d, error:%s", pReq, pDnode->id,

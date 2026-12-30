@@ -1,6 +1,8 @@
 /*
  * Copyright (c) 2019 TAOS Data, Inc. <jhtao@taosdata.com>
  *
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
  * This program is free software: you can use, redistribute, and/or modify
  * it under the terms of the GNU Affero General Public License, version 3
  * or later ("AGPL"), as published by the Free Software Foundation.
@@ -16,6 +18,7 @@
 #include "cos.h"
 #include "tencrypt.h"
 #include "tsdbFS2.h"
+#include "tsdbSttFileRW.h"
 #include "tsdbUpgrade.h"
 #include "vnd.h"
 
@@ -26,7 +29,7 @@ int32_t tsdbForceRepair(STFileSystem *fs);
 
 typedef struct STFileHashEntry {
   struct STFileHashEntry *next;
-  char                    fname[TSDB_FILENAME_LEN];
+  char                    fname[TSDB_PATH_LEN];
 } STFileHashEntry;
 
 typedef struct {
@@ -77,9 +80,9 @@ static void destroy_fs(STFileSystem **fs) {
 void current_fname(STsdb *pTsdb, char *fname, EFCurrentT ftype) {
   int32_t offset = 0;
 
-  vnodeGetPrimaryPath(pTsdb->pVnode, false, fname, TSDB_FILENAME_LEN);
+  vnodeGetPrimaryPath(pTsdb->pVnode, false, fname, TSDB_PATH_LEN);
   offset = strlen(fname);
-  snprintf(fname + offset, TSDB_FILENAME_LEN - offset - 1, "%s%s%s%s", TD_DIRSEP, pTsdb->name, TD_DIRSEP,
+  snprintf(fname + offset, TSDB_PATH_LEN - offset - 1, "%s%s%s%s", TD_DIRSEP, pTsdb->name, TD_DIRSEP,
            gCurrentFname[ftype]);
 }
 
@@ -283,8 +286,8 @@ _exit:
 }
 
 static int32_t commit_edit(STFileSystem *fs) {
-  char current[TSDB_FILENAME_LEN];
-  char current_t[TSDB_FILENAME_LEN];
+  char current[TSDB_PATH_LEN];
+  char current_t[TSDB_PATH_LEN];
 
   current_fname(fs->tsdb, current, TSDB_FCURRENT);
   if (fs->etype == TSDB_FEDIT_COMMIT) {
@@ -297,6 +300,7 @@ static int32_t commit_edit(STFileSystem *fs) {
   int32_t lino;
   TSDB_CHECK_CODE(taosRenameFile(current_t, current), lino, _exit);
 
+  ++fs->tsdb->scanSnapshotGeneration;
   code = apply_commit(fs);
   TSDB_CHECK_CODE(code, lino, _exit);
 
@@ -305,7 +309,7 @@ _exit:
     tsdbError("vgId:%d %s failed at %s:%d since %s", TD_VID(fs->tsdb->pVnode), __func__, __FILE__, lino,
               tstrerror(code));
   } else {
-    tsdbInfo("vgId:%d %s success, etype:%d", TD_VID(fs->tsdb->pVnode), __func__, fs->etype);
+    tsdbDebug("vgId:%d %s success, etype:%d", TD_VID(fs->tsdb->pVnode), __func__, fs->etype);
   }
   return code;
 }
@@ -315,7 +319,7 @@ static int32_t tsdbFSDoSanAndFix(STFileSystem *fs);
 static int32_t apply_abort(STFileSystem *fs) { return tsdbFSDoSanAndFix(fs); }
 
 static int32_t abort_edit(STFileSystem *fs) {
-  char fname[TSDB_FILENAME_LEN];
+  char fname[TSDB_PATH_LEN];
 
   if (fs->etype == TSDB_FEDIT_COMMIT) {
     current_fname(fs->tsdb, fname, TSDB_FCURRENT_C);
@@ -352,7 +356,7 @@ static int32_t tsdbFSDoScanAndFixFile(STFileSystem *fs, const STFileObj *fobj) {
     bool found = false;
 
     if (tsSsEnabled && fobj->f->lcn > 1) {
-      char fname1[TSDB_FILENAME_LEN];
+      char fname1[TSDB_PATH_LEN];
       tsdbTFileLastChunkName(fs->tsdb, fobj->f, fname1);
       if (!taosCheckExistFile(fname1)) {
         code = TSDB_CODE_FILE_CORRUPTED;
@@ -379,7 +383,7 @@ static int32_t tsdbFSAddEntryToFileObjHash(STFileHash *hash, const char *fname) 
   STFileHashEntry *entry = taosMemoryMalloc(sizeof(*entry));
   if (entry == NULL) return terrno;
 
-  tstrncpy(entry->fname, fname, TSDB_FILENAME_LEN);
+  tstrncpy(entry->fname, fname, TSDB_PATH_LEN);
 
   uint32_t idx = MurmurHash3_32(fname, strlen(fname)) % hash->numBucket;
 
@@ -393,7 +397,7 @@ static int32_t tsdbFSAddEntryToFileObjHash(STFileHash *hash, const char *fname) 
 static int32_t tsdbFSCreateFileObjHash(STFileSystem *fs, STFileHash *hash) {
   int32_t code = 0;
   int32_t lino;
-  char    fname[TSDB_FILENAME_LEN];
+  char    fname[TSDB_PATH_LEN];
 
   // init hash table
   hash->numFile = 0;
@@ -420,7 +424,7 @@ static int32_t tsdbFSCreateFileObjHash(STFileSystem *fs, STFileHash *hash) {
         if (TSDB_FTYPE_DATA == i && fset->farr[i]->f->lcn > 0) {
           STFileObj *fobj = fset->farr[i];
           int32_t    lcn = fobj->f->lcn;
-          char       lcn_name[TSDB_FILENAME_LEN];
+          char       lcn_name[TSDB_PATH_LEN];
 
           snprintf(lcn_name, TSDB_FQDN_LEN, "%s", fobj->fname);
           char *dot = strrchr(lcn_name, '.');
@@ -598,9 +602,9 @@ static int32_t open_fs(STFileSystem *fs, int8_t rollback) {
   int32_t lino = 0;
   STsdb  *pTsdb = fs->tsdb;
 
-  char fCurrent[TSDB_FILENAME_LEN];
-  char cCurrent[TSDB_FILENAME_LEN];
-  char mCurrent[TSDB_FILENAME_LEN];
+  char fCurrent[TSDB_PATH_LEN];
+  char cCurrent[TSDB_PATH_LEN];
+  char mCurrent[TSDB_PATH_LEN];
 
   current_fname(pTsdb, fCurrent, TSDB_FCURRENT);
   current_fname(pTsdb, cCurrent, TSDB_FCURRENT_C);
@@ -702,6 +706,17 @@ static int32_t edit_fs(STFileSystem *fs, const TFileOpArray *opArray, EFEditT et
 
     if (fid != op->fid) {
       fid = op->fid;
+
+      // Bump the fileset layout version unconditionally, regardless of etype.
+      // Unlike lastCommit/lastCompact/lastMigrate/lastRollup (which are only
+      // meaningful for specific edit types), lastEdit must advance on *every*
+      // edit that can change the fileset's file/level layout (including
+      // TSDB_FEDIT_MERGE), so that layout-keyed caches (e.g. the STT statis
+      // cache in tsdbMergeTree.c) can detect staleness without needing to
+      // special-case each EFEditT value. Guard against same-millisecond edits
+      // to keep the version strictly monotonic.
+      fset->lastEdit = TMAX(now, fset->lastEdit + 1);
+
       if (etype == TSDB_FEDIT_COMMIT) {
         fset->lastCommit = now;
       } else if (etype == TSDB_FEDIT_COMPACT) {
@@ -858,7 +873,7 @@ void tsdbFSUpdateEid(STFileSystem *fs, int64_t cid) {
 int32_t tsdbFSEditBegin(STFileSystem *fs, const TFileOpArray *opArray, EFEditT etype) {
   int32_t code = 0;
   int32_t lino;
-  char    current_t[TSDB_FILENAME_LEN];
+  char    current_t[TSDB_PATH_LEN];
 
   if (etype == TSDB_FEDIT_COMMIT) {
     current_fname(fs->tsdb, current_t, TSDB_FCURRENT_C);
@@ -883,8 +898,12 @@ _exit:
   if (code) {
     tsdbError("vgId:%d %s failed at line %d since %s, etype:%d", TD_VID(fs->tsdb->pVnode), __func__, lino,
               tstrerror(code), etype);
+    TARRAY2_CLEAR(fs->fSetArrTmp, tsdbTFileSetClear);
+    if (tsem_post(&fs->canEdit) != 0) {
+      tsdbError("vgId:%d failed to post semaphore", TD_VID(fs->tsdb->pVnode));
+    }
   } else {
-    tsdbInfo("vgId:%d %s done, etype:%d", TD_VID(fs->tsdb->pVnode), __func__, etype);
+    tsdbDebug("vgId:%d %s done, etype:%d", TD_VID(fs->tsdb->pVnode), __func__, etype);
   }
   return code;
 }
@@ -982,7 +1001,7 @@ _exit:
   if (code) {
     tsdbError("vgId:%d %s failed at line %d since %s", TD_VID(fs->tsdb->pVnode), __func__, lino, tstrerror(code));
   } else {
-    tsdbInfo("vgId:%d %s done, etype:%d", TD_VID(fs->tsdb->pVnode), __func__, fs->etype);
+    tsdbDebug("vgId:%d %s done, etype:%d", TD_VID(fs->tsdb->pVnode), __func__, fs->etype);
   }
   if (tsem_post(&fs->canEdit) != 0) {
     tsdbError("vgId:%d failed to post semaphore", TD_VID(fs->tsdb->pVnode));
@@ -1059,6 +1078,7 @@ int32_t tsdbFSCreateRefSnapshotWithoutLock(STFileSystem *fs, TFileSetArray **fse
     code = tsdbTFileSetInitRef(fs->tsdb, fset, &fset1);
     if (code) break;
 
+    fset1->maxVerValid = fset->maxVerValid;
     code = TARRAY2_APPEND(fsetArr[0], fset1);
     if (code) {
       tsdbTFileSetClear(&fset1);
@@ -1094,6 +1114,11 @@ static SHashObj *tsdbFSetRangeArrayToHash(TFileSetRangeArray *pRanges) {
     STFileSetRange *u = TARRAY2_GET(pRanges, i);
     int32_t         fid = u->fid;
     int32_t         code = taosHashPut(pHash, &fid, sizeof(fid), u, sizeof(*u));
+    if (code != 0) {
+      taosHashCleanup(pHash);
+      terrno = code;
+      return NULL;
+    }
     tsdbDebug("range diff hash fid:%d, sver:%" PRId64 ", ever:%" PRId64, u->fid, u->sver, u->ever);
   }
   return pHash;
@@ -1113,7 +1138,7 @@ int32_t tsdbFSCreateCopyRangedSnapshot(STFileSystem *fs, TFileSetRangeArray *pRa
   if (pRanges) {
     pHash = tsdbFSetRangeArrayToHash(pRanges);
     if (pHash == NULL) {
-      code = TSDB_CODE_OUT_OF_MEMORY;
+      code = terrno;
       goto _out;
     }
   }
@@ -1152,29 +1177,36 @@ _out:
 
 void tsdbFSDestroyCopyRangedSnapshot(TFileSetArray **fsetArr) { tsdbFSDestroyCopySnapshot(fsetArr); }
 
-int32_t tsdbFSCreateRefRangedSnapshot(STFileSystem *fs, int64_t sver, int64_t ever, TFileSetRangeArray *pRanges,
-                                      TFileSetRangeArray **fsrArr) {
+int32_t tsdbFSCreateRefRangedSnapshotWithFilesets(STFileSystem *fs, int64_t sver, int64_t ever,
+                                                 TFileSetRangeArray *pRanges, TFileSetRangeArray **fsrArr,
+                                                 TFileSetArray **fsetArr) {
   int32_t         code = 0;
   STFileSet      *fset;
   STFileSetRange *fsr1 = NULL;
   SHashObj       *pHash = NULL;
 
+  if (fsetArr) *fsetArr = NULL;
   fsrArr[0] = taosMemoryCalloc(1, sizeof(*fsrArr[0]));
   if (fsrArr[0] == NULL) {
     code = terrno;
     goto _out;
   }
 
-  tsdbInfo("pRanges size:%d", (pRanges == NULL ? 0 : TARRAY2_SIZE(pRanges)));
+  tsdbDebug("pRanges size:%d", (pRanges == NULL ? 0 : TARRAY2_SIZE(pRanges)));
   if (pRanges) {
     pHash = tsdbFSetRangeArrayToHash(pRanges);
     if (pHash == NULL) {
-      code = TSDB_CODE_OUT_OF_MEMORY;
+      code = terrno;
       goto _out;
     }
   }
 
   (void)taosThreadMutexLock(&fs->tsdb->mutex);
+  if (fsetArr) code = tsdbFSCreateRefSnapshotWithoutLock(fs, fsetArr);
+  if (code) {
+    (void)taosThreadMutexUnlock(&fs->tsdb->mutex);
+    goto _out;
+  }
   TARRAY2_FOREACH(fs->fSetArr, fset) {
     int64_t sver1 = sver;
     int64_t ever1 = ever;
@@ -1205,18 +1237,24 @@ int32_t tsdbFSCreateRefRangedSnapshot(STFileSystem *fs, int64_t sver, int64_t ev
   }
   (void)taosThreadMutexUnlock(&fs->tsdb->mutex);
 
-  if (code) {
-    tsdbTFileSetRangeClear(&fsr1);
-    TARRAY2_DESTROY(fsrArr[0], tsdbTFileSetRangeClear);
-    fsrArr[0] = NULL;
-  }
-
 _out:
+  if (code && fsrArr[0]) {
+    tsdbTFileSetRangeClear(&fsr1);
+    tsdbTFileSetRangeArrayDestroy(fsrArr);
+  }
+  // A failure inside tsdbFSCreateRefSnapshotWithoutLock already leaves fsetArr[0] NULL, but a
+  // failure in the following loop leaves a fully built snapshot behind.
+  if (code && fsetArr) tsdbFSDestroyRefSnapshot(fsetArr);
   if (pHash) {
     taosHashCleanup(pHash);
     pHash = NULL;
   }
   return code;
+}
+
+int32_t tsdbFSCreateRefRangedSnapshot(STFileSystem *fs, int64_t sver, int64_t ever, TFileSetRangeArray *pRanges,
+                                      TFileSetRangeArray **fsrArr) {
+  return tsdbFSCreateRefRangedSnapshotWithFilesets(fs, sver, ever, pRanges, fsrArr, NULL);
 }
 
 void tsdbFSDestroyRefRangedSnapshot(TFileSetRangeArray **fsrArr) { tsdbTFileSetRangeArrayDestroy(fsrArr); }
@@ -1420,6 +1458,95 @@ int32_t tsdbFileSetGetEntryField(struct SFileSetReader *pReader, const char *fie
   return TSDB_CODE_INVALID_PARA;
 }
 
+/*
+ * Counts the data blocks whose key range intersects [begin, endExclusive) on this vnode.
+ * STT blocks carry their own min/max keys and are filtered here; data-file chunks are counted
+ * whole when the file set already intersects the range (chunk keys need the brin index, which
+ * the reader builds on demand). The automatic dimension selector uses this once per query.
+ */
+int32_t tsdbCountBlocksInRange(void *pVnode, int64_t begin, int64_t endExclusive, int64_t *pBlocks) {
+  if (pVnode == NULL || pBlocks == NULL || begin >= endExclusive) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  *pBlocks = 0;
+  STsdb *pTsdb = ((SVnode *)pVnode)->pTsdb;
+  if (pTsdb == NULL) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+
+  struct SFileSetReader *reader = NULL;
+  int32_t                code = tsdbFileSetReaderOpen(pVnode, &reader);
+  if (code != TSDB_CODE_SUCCESS || reader == NULL) {
+    return code == TSDB_CODE_SUCCESS ? TSDB_CODE_INVALID_PARA : code;
+  }
+
+  while ((code = tsdbFileSetReaderNext(reader)) == TSDB_CODE_SUCCESS) {
+    int32_t fid = 0;
+    int64_t totalSize = 0;
+    int64_t startTime = 0;
+    int64_t endTime = 0;
+    if (tsdbFileSetGetEntryField(reader, "fileset_id", &fid) != TSDB_CODE_SUCCESS ||
+        tsdbFileSetGetEntryField(reader, "total_size", &totalSize) != TSDB_CODE_SUCCESS ||
+        tsdbFileSetGetEntryField(reader, "start_time", &startTime) != TSDB_CODE_SUCCESS ||
+        tsdbFileSetGetEntryField(reader, "end_time", &endTime) != TSDB_CODE_SUCCESS) {
+      code = TSDB_CODE_QRY_INVALID_INPUT;
+      break;
+    }
+    if (totalSize <= 0 || endTime < begin || startTime >= endExclusive) {
+      continue;
+    }
+
+    STFileSet *fset = reader->pFileSet;
+    if (fset == NULL) {
+      continue;
+    }
+    // Data files: the chunk count is kept in the file object. A chunk index with per-block keys
+    // lives in the brin index, which is only built by a reader; whole-chunk counting is the
+    // conservative choice when the file set intersects the range at all.
+    for (int32_t t = TSDB_FTYPE_MIN; t < TSDB_FTYPE_MAX; ++t) {
+      STFileObj *fobj = fset->farr[t];
+      if (fobj != NULL && fobj->f->lcn > 0) {
+        *pBlocks += fobj->f->lcn;
+      }
+    }
+    // STT files: read the block array and keep the blocks whose keys overlap the range.
+    for (int32_t i = 0; i < TARRAY2_SIZE(fset->lvlArr); ++i) {
+      SSttLvl *lvl = TARRAY2_GET(fset->lvlArr, i);
+      for (int32_t j = 0; j < TARRAY2_SIZE(lvl->fobjArr); ++j) {
+        STFileObj *fobj = TARRAY2_GET(lvl->fobjArr, j);
+        SSttFileReaderConfig config = {
+            .tsdb = pTsdb,
+            .szPage = pTsdb->pVnode->config.tsdbPageSize,
+            .file[0] = fobj->f[0],
+        };
+        struct SSttFileReader *sttReader = NULL;
+        int32_t sttCode = tsdbSttFileReaderOpen(fobj->fname, &config, &sttReader);
+        if (sttCode != TSDB_CODE_SUCCESS || sttReader == NULL) {
+          continue;
+        }
+        const TSttBlkArray *pBlkArr = NULL;
+        sttCode = tsdbSttFileReadSttBlk(sttReader, &pBlkArr);
+        if (sttCode == TSDB_CODE_SUCCESS && pBlkArr != NULL) {
+          for (int32_t b = 0; b < TARRAY2_SIZE(pBlkArr); ++b) {
+            const SSttBlk *pBlk = TARRAY2_GET_PTR(pBlkArr, b);
+            if (pBlk->maxKey >= begin && pBlk->minKey < endExclusive) {
+              ++(*pBlocks);
+            }
+          }
+        }
+        tsdbSttFileReaderClose(&sttReader);
+      }
+    }
+  }
+
+  tsdbFileSetReaderClose(&reader);
+  if (code == TSDB_CODE_NOT_FOUND) {
+    code = TSDB_CODE_SUCCESS;
+  }
+  qDebug("count blocks in range [%" PRId64 ",%" PRId64 "): %" PRId64, begin, endExclusive, *pBlocks);
+  return code;
+}
+
 void tsdbFileSetReaderClose(struct SFileSetReader **ppReader) {
   if (ppReader == NULL || *ppReader == NULL) {
     return;
@@ -1430,6 +1557,261 @@ void tsdbFileSetReaderClose(struct SFileSetReader **ppReader) {
 
   *ppReader = NULL;
   return;
+}
+
+/*
+ * Physical-file ranges for the FILE dimension.  Each data file and each STT file that holds
+ * rows of `uid` contributes one [firstKey, lastKey] unit.  The group-by-duration/table split
+ * remains the only automatic storage dimension; FILE is available as an explicit hint and is
+ * correct only when the user guarantees that these ranges do not overlap (strictly ordered
+ * writes).  The memtable is deliberately not a unit: shard ranges cover the whole scan range,
+ * so uncommitted rows fall into the shard whose range contains their timestamp.
+ */
+static int32_t tsdbDataFileTableRange(STsdb *pTsdb, STFileSet *fset, uint64_t uid, int64_t begin,
+                                      int64_t endExclusive, int64_t *pFirst, int64_t *pLast,
+                                      int32_t *pBlocks) {
+  STFileObj **pFileObj = fset->farr;
+  if (pFileObj[TSDB_FTYPE_DATA] == NULL) {
+    return TSDB_CODE_NOT_FOUND;
+  }
+
+  SDataFileReaderConfig conf = {.tsdb = pTsdb, .szPage = pTsdb->pVnode->config.tsdbPageSize};
+  const char             *filesName[TSDB_FTYPE_MAX] = {0};
+  for (int32_t t = 0; t < TSDB_FTYPE_MAX; ++t) {
+    if (pFileObj[t] != NULL) {
+      conf.files[t].exist = true;
+      conf.files[t].file = *pFileObj[t]->f;
+      filesName[t] = pFileObj[t]->fname;
+    }
+  }
+
+  SDataFileReader *reader = NULL;
+  int32_t          code = tsdbDataFileReaderOpen(filesName, &conf, &reader);
+  if (code != TSDB_CODE_SUCCESS) {
+    return code;
+  }
+
+  const TBrinBlkArray *pBrinArr = NULL;
+  code = tsdbDataFileReadBrinBlk(reader, &pBrinArr);
+  bool found = false;
+  int32_t blocks = 0;
+  for (int32_t i = 0; code == TSDB_CODE_SUCCESS && pBrinArr != NULL && i < TARRAY2_SIZE(pBrinArr); ++i) {
+    const SBrinBlk *pBrinBlk = TARRAY2_GET_PTR(pBrinArr, i);
+    if ((int64_t)uid < pBrinBlk->minTbid.uid || (int64_t)uid > pBrinBlk->maxTbid.uid) {
+      continue;
+    }
+
+    SBrinBlock block;
+    code = tBrinBlockInit(&block);
+    if (code != TSDB_CODE_SUCCESS) {
+      break;
+    }
+    code = tsdbDataFileReadBrinBlock(reader, pBrinBlk, &block);
+    if (code == TSDB_CODE_SUCCESS) {
+      for (int32_t j = 0; j < block.numOfRecords; ++j) {
+        SBrinRecord rec;
+        if (tBrinBlockGet(&block, j, &rec) != TSDB_CODE_SUCCESS || rec.uid != (int64_t)uid) {
+          continue;
+        }
+        if (!found) {
+          *pFirst = rec.firstKey.key.ts;
+          *pLast = rec.lastKey.key.ts;
+          found = true;
+        } else {
+          if (rec.firstKey.key.ts < *pFirst) *pFirst = rec.firstKey.key.ts;
+          if (rec.lastKey.key.ts > *pLast) *pLast = rec.lastKey.key.ts;
+        }
+        // One brin record is one block of this table. Count only blocks that hold rows
+        // inside the requested half-open range; the key range above stays the whole file.
+        if (rec.lastKey.key.ts >= begin && rec.firstKey.key.ts < endExclusive) {
+          ++blocks;
+        }
+      }
+    }
+    tBrinBlockDestroy(&block);
+  }
+
+  tsdbDataFileReaderClose(&reader);
+  if (code != TSDB_CODE_SUCCESS) {
+    return code;
+  }
+  if (!found) {
+    return TSDB_CODE_NOT_FOUND;
+  }
+  *pBlocks = blocks;
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t tsdbSttFileTableRange(STsdb *pTsdb, STFileObj *fobj, uint64_t uid, int64_t begin,
+                                     int64_t endExclusive, int64_t *pFirst, int64_t *pLast,
+                                     int32_t *pBlocks) {
+  SSttFileReaderConfig config = {.tsdb = pTsdb, .szPage = pTsdb->pVnode->config.tsdbPageSize};
+  config.file[0] = fobj->f[0];
+
+  SSttFileReader *reader = NULL;
+  int32_t         code = tsdbSttFileReaderOpen(fobj->fname, &config, &reader);
+  if (code != TSDB_CODE_SUCCESS) {
+    return code;
+  }
+
+  const TStatisBlkArray *pArr = NULL;
+  code = tsdbSttFileReadStatisBlk(reader, &pArr);
+  bool found = false;
+  for (int32_t i = 0; code == TSDB_CODE_SUCCESS && pArr != NULL && i < TARRAY2_SIZE(pArr); ++i) {
+    STbStatisBlock block;
+    code = tStatisBlockInit(&block);
+    if (code != TSDB_CODE_SUCCESS) {
+      break;
+    }
+    code = tsdbSttFileReadStatisBlock(reader, TARRAY2_GET_PTR(pArr, i), &block);
+    if (code == TSDB_CODE_SUCCESS) {
+      for (int32_t j = 0; j < block.numOfRecords; ++j) {
+        STbStatisRecord rec = {0};
+        if (tStatisBlockGet(&block, j, &rec) != TSDB_CODE_SUCCESS || rec.uid != (int64_t)uid) {
+          continue;
+        }
+        if (!found) {
+          *pFirst = rec.firstKey.ts;
+          *pLast = rec.lastKey.ts;
+          found = true;
+        } else {
+          if (rec.firstKey.ts < *pFirst) *pFirst = rec.firstKey.ts;
+          if (rec.lastKey.ts > *pLast) *pLast = rec.lastKey.ts;
+        }
+      }
+    }
+    tStatisBlockDestroy(&block);
+  }
+  if (code != TSDB_CODE_SUCCESS) {
+    tsdbSttFileReaderClose(&reader);
+    return code;
+  }
+  if (!found) {
+    tsdbSttFileReaderClose(&reader);
+    return TSDB_CODE_NOT_FOUND;
+  }
+
+  /*
+   * Count the STT blocks that hold this table. A block stores rows of a uid range, so a
+   * table contributes one block load for every block whose uid range contains it and whose
+   * key range intersects the requested window. Blocks are shared by several tables; the
+   * count is the work this table triggers, not an exclusive block count.
+   */
+  const TSttBlkArray *pBlkArr = NULL;
+  code = tsdbSttFileReadSttBlk(reader, &pBlkArr);
+  int32_t blocks = 0;
+  for (int32_t i = 0; code == TSDB_CODE_SUCCESS && pBlkArr != NULL && i < TARRAY2_SIZE(pBlkArr); ++i) {
+    const SSttBlk *pBlk = TARRAY2_GET_PTR(pBlkArr, i);
+    if ((int64_t)uid < pBlk->minUid || (int64_t)uid > pBlk->maxUid) {
+      continue;
+    }
+    if (pBlk->maxKey < begin || pBlk->minKey >= endExclusive) {
+      continue;
+    }
+    ++blocks;
+  }
+
+  tsdbSttFileReaderClose(&reader);
+  if (code != TSDB_CODE_SUCCESS) {
+    return code;
+  }
+  *pBlocks = blocks;
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t tsdbFileRangeUnitCmpr(const void *p1, const void *p2) {
+  const SFileRangeUnit *a = p1;
+  const SFileRangeUnit *b = p2;
+  if (a->firstKey < b->firstKey) return -1;
+  if (a->firstKey > b->firstKey) return 1;
+  if (a->fid < b->fid) return -1;
+  if (a->fid > b->fid) return 1;
+  return 0;
+}
+
+int32_t tsdbCollectTableFileRanges(void *pVnode, uint64_t uid, int64_t begin, int64_t endExclusive,
+                                   SArray **ppRanges) {
+  if (pVnode == NULL || ppRanges == NULL || begin >= endExclusive) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  *ppRanges = NULL;
+
+  STsdb *pTsdb = ((SVnode *)pVnode)->pTsdb;
+  if (pTsdb == NULL) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+
+  SArray *ranges = taosArrayInit(8, sizeof(SFileRangeUnit));
+  if (ranges == NULL) {
+    return terrno;
+  }
+
+  struct SFileSetReader *reader = NULL;
+  int32_t                code = tsdbFileSetReaderOpen(pVnode, &reader);
+  if (code != TSDB_CODE_SUCCESS || reader == NULL) {
+    taosArrayDestroy(ranges);
+    return code == TSDB_CODE_SUCCESS ? TSDB_CODE_INVALID_PARA : code;
+  }
+
+  int32_t err = TSDB_CODE_SUCCESS;
+  while (err == TSDB_CODE_SUCCESS && (code = tsdbFileSetReaderNext(reader)) == TSDB_CODE_SUCCESS) {
+    STFileSet *fset = reader->pFileSet;
+    if (fset == NULL) {
+      continue;
+    }
+
+    int64_t first = 0;
+    int64_t last = 0;
+    int32_t blocks = 0;
+    int32_t fileCode = tsdbDataFileTableRange(pTsdb, fset, uid, begin, endExclusive, &first, &last, &blocks);
+    if (fileCode == TSDB_CODE_SUCCESS && last >= begin && first < endExclusive) {
+      SFileRangeUnit unit = {
+          .fid = fset->fid, .type = 0, .firstKey = first, .lastKey = last, .blockCount = blocks};
+      if (taosArrayPush(ranges, &unit) == NULL) {
+        err = terrno;
+        break;
+      }
+    }
+
+    for (int32_t i = 0; err == TSDB_CODE_SUCCESS && i < TARRAY2_SIZE(fset->lvlArr); ++i) {
+      SSttLvl *lvl = TARRAY2_GET(fset->lvlArr, i);
+      for (int32_t j = 0; j < TARRAY2_SIZE(lvl->fobjArr); ++j) {
+        STFileObj *fobj = TARRAY2_GET(lvl->fobjArr, j);
+        if (fobj == NULL) {
+          continue;
+        }
+        first = 0;
+        last = 0;
+        blocks = 0;
+        fileCode = tsdbSttFileTableRange(pTsdb, fobj, uid, begin, endExclusive, &first, &last, &blocks);
+        if (fileCode == TSDB_CODE_SUCCESS && last >= begin && first < endExclusive) {
+          SFileRangeUnit unit = {
+              .fid = fset->fid, .type = 1, .firstKey = first, .lastKey = last, .blockCount = blocks};
+          if (taosArrayPush(ranges, &unit) == NULL) {
+            err = terrno;
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  tsdbFileSetReaderClose(&reader);
+  if (err == TSDB_CODE_SUCCESS && code != TSDB_CODE_SUCCESS && code != TSDB_CODE_NOT_FOUND) {
+    err = code;
+  }
+  if (err != TSDB_CODE_SUCCESS) {
+    taosArrayDestroy(ranges);
+    return err;
+  }
+  if (taosArrayGetSize(ranges) == 0) {
+    taosArrayDestroy(ranges);
+    return TSDB_CODE_NOT_FOUND;
+  }
+
+  taosArraySort(ranges, tsdbFileRangeUnitCmpr);
+  *ppRanges = ranges;
+  return TSDB_CODE_SUCCESS;
 }
 
 static FORCE_INLINE void getLevelSize(const STFileObj *fObj, int64_t szArr[TFS_MAX_TIERS]) {

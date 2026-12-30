@@ -1,13 +1,17 @@
-###################################################################
-#           Copyright (c) 2016 by TAOS Technologies, Inc.
-#                     All rights reserved.
+# Copyright (c) 2016 TAOS Data, Inc. <jhtao@taosdata.com>
 #
-#  This file is proprietary and confidential to TAOS Technologies.
-#  No part of this file may be reproduced, stored, transmitted,
-#  disclosed or used in any form or by any means other than as
-#  expressly provided by the written permission from Jianhui Tao
+# SPDX-License-Identifier: AGPL-3.0-or-later
 #
-###################################################################
+# This program is free software: you can use, redistribute, and/or modify
+# it under the terms of the GNU Affero General Public License, version 3
+# or later ("AGPL"), as published by the Free Software Foundation.
+#
+# This program is distributed in the hope that it will be useful, but WITHOUT
+# ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+# FITNESS FOR A PARTICULAR PURPOSE.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program. If not, see <http://www.gnu.org/licenses/>.
 
 # -*- coding: utf-8 -*-
 from new_test_framework.utils import tdLog, tdSql, sc, clusterComCheck
@@ -744,7 +748,7 @@ class TestAggGroupAlwarysReturnValue:
         self.tbname_count(replace_fun='count',replace_column=f'{random_data_big}') 
         self.tbname_count(replace_fun='count',replace_column=f'{random_data_float}') 
         self.tbname_count(replace_fun='count',replace_column=f'\'{random_data_str}\'') 
-        self.tbname_count(replace_fun='count',replace_column=f'{random_data_big} {calculation} (abs({data_column})+1)') 
+        self.tbname_count(replace_fun='count',replace_column=f'cast({random_data_big} as double) {calculation} (abs({data_column})+1)') 
         self.tbname_count(replace_fun='count',replace_column=f'{random_data_float} {calculation} (abs({data_column})+1)')  
 
     def tbname_agg(self, dbname="nested",base_fun="AGG",replace_fun="",base_column="COLUMN",replace_column="q_int",execute="Y"):
@@ -1036,6 +1040,11 @@ class TestAggGroupAlwarysReturnValue:
     def tbname_agg_all(self):  
         #random data        
         fake = Faker('zh_CN')
+        # Integer arithmetic stays in 64 bits since v3.5.0.0 and reports an
+        # out-of-range error when the exact result does not fit (MySQL-aligned).
+        # The literals below sit near the BIGINT limits, so the generated
+        # expressions cast them to DOUBLE to keep the original numeric model;
+        # arithmetic typing itself is covered by cases/10-Operators/01-Arithmetic.
         random_data_big = fake.random_int(min=-9223372036854775807, max=9223372036854775807, step=10)
         random_data_str = fake.pystr() 
         random_data_float = fake.pyfloat()
@@ -1077,25 +1086,25 @@ class TestAggGroupAlwarysReturnValue:
         self.tbname_agg(replace_fun='sum',replace_column=f'{data_column}') 
         self.tbname_agg(replace_fun='sum',replace_column=f'{random_data_big}') 
         self.tbname_agg(replace_fun='sum',replace_column=f'{random_data_float}') 
-        self.tbname_agg(replace_fun='sum',replace_column=f'{random_data_big} {calculation} {data_column}') 
+        self.tbname_agg(replace_fun='sum',replace_column=f'cast({random_data_big} as double) {calculation} {data_column}') 
         self.tbname_agg(replace_fun='sum',replace_column=f'{random_data_float} {calculation} {data_column}')        
         
         self.tbname_agg(replace_fun='avg',replace_column=f'{data_column}') 
         self.tbname_agg(replace_fun='avg',replace_column=f'{random_data_big}') 
         self.tbname_agg(replace_fun='avg',replace_column=f'{random_data_float}') 
-        self.tbname_agg(replace_fun='avg',replace_column=f'{random_data_big} {calculation} {data_column}') 
+        self.tbname_agg(replace_fun='avg',replace_column=f'cast({random_data_big} as double) {calculation} {data_column}') 
         self.tbname_agg(replace_fun='avg',replace_column=f'{random_data_float} {calculation} {data_column}')        
 
         self.tbname_agg(replace_fun='spread',replace_column=f'{data_column}')         
         self.tbname_agg(replace_fun='spread',replace_column=f'{random_data_big}') 
         self.tbname_agg(replace_fun='spread',replace_column=f'{random_data_float}') 
-        self.tbname_agg(replace_fun='spread',replace_column=f'{random_data_big} {calculation} {data_column}') 
+        self.tbname_agg(replace_fun='spread',replace_column=f'cast({random_data_big} as double) {calculation} {data_column}') 
         self.tbname_agg(replace_fun='spread',replace_column=f'{random_data_float} {calculation} {data_column}') 
         
         self.tbname_agg(replace_fun='stddev',replace_column=f'{data_column}')         
         self.tbname_agg(replace_fun='stddev',replace_column=f'{random_data_big}') 
         self.tbname_agg(replace_fun='stddev',replace_column=f'{random_data_float}') 
-        self.tbname_agg(replace_fun='stddev',replace_column=f'{random_data_big} {calculation} {data_column}') 
+        self.tbname_agg(replace_fun='stddev',replace_column=f'cast({random_data_big} as double) {calculation} {data_column}') 
         self.tbname_agg(replace_fun='stddev',replace_column=f'{random_data_float} {calculation} {data_column}') 
                 
         self.tbname_agg(replace_fun='elapsed',replace_column=f'{ts_column}') 
@@ -1105,7 +1114,7 @@ class TestAggGroupAlwarysReturnValue:
         self.tbname_agg(replace_fun='hyperloglog',replace_column=f'{random_data_big}') 
         self.tbname_agg(replace_fun='hyperloglog',replace_column=f'{random_data_float}') 
         self.tbname_agg(replace_fun='hyperloglog',replace_column=f'\'{random_data_str}\'') 
-        self.tbname_agg(replace_fun='hyperloglog',replace_column=f'{random_data_big} {calculation} {data_column}') 
+        self.tbname_agg(replace_fun='hyperloglog',replace_column=f'cast({random_data_big} as double) {calculation} {data_column}') 
         self.tbname_agg(replace_fun='hyperloglog',replace_column=f'{random_data_float} {calculation} {data_column}') 
         
         self.tbname_agg(replace_fun='apercentile',replace_column=f'{data_column},{random_data_start}')
@@ -1511,7 +1520,7 @@ class TestAggGroupAlwarysReturnValue:
         self.tag_count(replace_fun='count',replace_column=f'{random_data_big}') 
         self.tag_count(replace_fun='count',replace_column=f'{random_data_float}') 
         self.tag_count(replace_fun='count',replace_column=f'\'{random_data_str}\'') 
-        self.tag_count(replace_fun='count',replace_column=f'{random_data_big} {calculation} (abs({data_column})+1)') 
+        self.tag_count(replace_fun='count',replace_column=f'cast({random_data_big} as double) {calculation} (abs({data_column})+1)') 
         self.tag_count(replace_fun='count',replace_column=f'{random_data_float} {calculation} (abs({data_column})+1)')  
 
     def modify_tables(self):
@@ -1652,7 +1661,7 @@ class TestAggGroupAlwarysReturnValue:
         
         Since: v3.0.0.0
 
-        Labels: common,ci
+        Labels: common,ci,integration,functional
 
         Jira: None
 

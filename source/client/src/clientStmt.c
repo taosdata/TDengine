@@ -1,4 +1,21 @@
 
+/*
+ * Copyright (c) 2022 TAOS Data, Inc. <jhtao@taosdata.com>
+ *
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
+ * This program is free software: you can use, redistribute, and/or modify
+ * it under the terms of the GNU Affero General Public License, version 3
+ * or later ("AGPL"), as published by the Free Software Foundation.
+ *
+ * This program is distributed in the hope that it will be useful, but WITHOUT
+ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with this program. If not, see <http://www.gnu.org/licenses/>.
+ */
+
 #include "clientInt.h"
 #include "clientLog.h"
 #include "tdef.h"
@@ -10,8 +27,27 @@
 char* gStmtStatusStr[] = {"unknown",     "init", "prepare", "settbname", "settags",
                           "fetchFields", "bind", "bindCol", "addBatch",  "exec"};
 
+static int32_t stmtInitInterlace(STscStmt* pStmt);
+
+static void stmtStopLegacyBindThread(STscStmt* pStmt) {
+  if (pStmt->bindThreadInUse) {
+    (void)taosThreadMutexLock(&pStmt->queue.mutex);
+    atomic_store_8((int8_t*)&pStmt->queue.stopQueue, true);
+    (void)atomic_add_fetch_64(&pStmt->queue.qRemainNum, 1);
+    (void)taosThreadCondSignal(&pStmt->queue.waitCond);
+    (void)taosThreadMutexUnlock(&pStmt->queue.mutex);
+    (void)taosThreadJoin(pStmt->bindThread, NULL);
+    pStmt->bindThreadInUse = false;
+  }
+  if (pStmt->bindQueueInited) {
+    (void)taosThreadCondDestroy(&pStmt->queue.waitCond);
+    (void)taosThreadMutexDestroy(&pStmt->queue.mutex);
+    pStmt->bindQueueInited = false;
+  }
+}
+
 /* Free any existing siInfo.dbname and replace with a heap copy of src.
- * src may be NULL or empty — in either case dbname is left NULL. */
+ * src may be NULL or empty  -  in either case dbname is left NULL. */
 static int32_t stmtDupSiInfoDbname(SStbInterlaceInfo* pSi, const char* src) {
   taosMemoryFreeClear(pSi->dbname);
   if (src != NULL && src[0] != '\0') {
@@ -67,7 +103,7 @@ bool stmtDequeue(STscStmt* pStmt, SStmtQNode** param) {
       (void)taosThreadMutexUnlock(&pStmt->queue.mutex);
     }
   }
-  if (pStmt->queue.stopQueue) {
+  if (atomic_load_8((int8_t*)&pStmt->queue.stopQueue)) {
     return false;
   }
   SStmtQNode* orig = pStmt->queue.head;
@@ -96,14 +132,15 @@ static int32_t stmtCreateRequest(STscStmt* pStmt) {
   int32_t code = 0;
 
   if (pStmt->exec.pRequest == NULL) {
-    code = buildRequest(pStmt->taos->id, pStmt->sql.sqlStr, pStmt->sql.sqlLen, NULL, false, &pStmt->exec.pRequest,
-                        pStmt->reqid);
+    code = buildStmtRequest(pStmt->taos->id, pStmt->sql.sqlStr, pStmt->sql.sqlLen, pStmt->sql.sqlOriginal,
+                            &pStmt->exec.pRequest, pStmt->reqid);
     if (pStmt->reqid != 0) {
       pStmt->reqid++;
     }
     if (TSDB_CODE_SUCCESS == code) {
       pStmt->exec.pRequest->syncQuery = true;
       pStmt->exec.pRequest->stmtBindVersion = 1;
+      pStmt->exec.pRequest->sqlCharsetCxt = pStmt->sql.sqlCharsetCxt;
     }
   }
 
@@ -117,10 +154,12 @@ int32_t stmtSwitchStatus(STscStmt* pStmt, STMT_STATUS newStatus) {
     STMT_LOG_SEQ(newStatus);
   }
 
-  if (pStmt->errCode && newStatus != STMT_PREPARE) {
-    STMT_DLOG("stmt already failed with err:%s", tstrerror(pStmt->errCode));
-    return pStmt->errCode;
+  code = atomic_load_32(&pStmt->errCode);
+  if (code != TSDB_CODE_SUCCESS && newStatus != STMT_PREPARE) {
+    STMT_DLOG("stmt already failed with err:%s", tstrerror(code));
+    return code;
   }
+  code = TSDB_CODE_SUCCESS;
 
   switch (newStatus) {
     case STMT_PREPARE:
@@ -465,6 +504,8 @@ int32_t stmtCleanExecInfo(STscStmt* pStmt, bool keepTable, bool deepClean) {
         taosMemoryFreeClear(pStmt->exec.pCurrBlock->pData);
         qDestroyStmtDataBlock(pStmt->exec.pCurrBlock);
       }
+      taos_free_result(pStmt->exec.pRequest);
+      pStmt->exec.pRequest = NULL;
     } else {
       pStmt->sql.siInfo.pTableColsIdx = 0;
       stmtResetQueueTableBuf(&pStmt->sql.siInfo.tbBuf, &pStmt->queue);
@@ -486,6 +527,20 @@ int32_t stmtCleanExecInfo(STscStmt* pStmt, bool keepTable, bool deepClean) {
       if (keepTable && pBlocks == pStmt->exec.pCurrBlock) {
         TSWAP(pBlocks->pData, pStmt->exec.pCurrTbData);
         STMT_ERR_RET(qResetStmtDataBlock(pBlocks, false));
+
+        /* After TSWAP, for row-format data the retained pData's
+         * aRowP is a shallow copy aliasing the original.  When
+         * pCurrTbData is destroyed next cycle those pointers
+         * dangle.  Break the alias by clearing aRowP.
+         * For column-format data, qResetStmtDataBlock already
+         * zeroes nVal on each aCol entry and aRowP is unused,
+         * so the stale entry is harmlessly skipped by
+         * insMergeTableDataCxt's nVal<=0 check. */
+        if (!(pBlocks->pData->flags & SUBMIT_REQ_COLUMN_DATA_FORMAT)) {
+          if (pBlocks->pData->aRowP) {
+            taosArrayClear(pBlocks->pData->aRowP);
+          }
+        }
 
         pIter = taosHashIterate(pStmt->exec.pBlockHash, pIter);
         continue;
@@ -519,17 +574,29 @@ void stmtFreeTbBuf(void* buf) {
 }
 
 void stmtFreeTbCols(void* buf) {
-  SArray* pCols = *(SArray**)buf;
-  taosArrayDestroy(pCols);
+  SSubmitTbData data = {0};
+  data.aRowP = *(SArray**)buf;
+  tDestroySubmitTbData(&data, TSDB_MSG_FLG_ENCODE);
+  *(SArray**)buf = NULL;
 }
 
 int32_t stmtCleanSQLInfo(STscStmt* pStmt) {
+  stmtStopLegacyBindThread(pStmt);
   STMT_DLOG_E("start to free SQL info");
+
+  SStmtQNode* pending = pStmt->queue.head != NULL ? pStmt->queue.head->next : NULL;
+  while (pending != NULL) {
+    if (!pending->restoreTbCols) stmtFreeTbCols(&pending->tblData.aCol);
+    pending = pending->next;
+  }
+  pStmt->queue.head = NULL;
+  pStmt->queue.tail = NULL;
 
   taosMemoryFree(pStmt->sql.pBindInfo);
   taosMemoryFree(pStmt->sql.queryRes.fields);
   taosMemoryFree(pStmt->sql.queryRes.userFields);
   taosMemoryFree(pStmt->sql.sqlStr);
+  taosMemoryFree(pStmt->sql.sqlOriginal);
   qDestroyQuery(pStmt->sql.pQuery);
   taosArrayDestroy(pStmt->sql.nodeList);
   taosHashCleanup(pStmt->sql.pVgHash);
@@ -552,6 +619,10 @@ int32_t stmtCleanSQLInfo(STscStmt* pStmt) {
   STMT_ERR_RET(stmtCleanBindInfo(pStmt));
 
   taos_free_result(pStmt->sql.siInfo.pRequest);
+  if (pStmt->sql.siInfo.pVgroupList != NULL) {
+    qDestroyStmtVgroupList(pStmt->sql.siInfo.pVgroupList);
+    pStmt->sql.siInfo.pVgroupList = NULL;
+  }
   taosHashCleanup(pStmt->sql.siInfo.pVgroupHash);
   tSimpleHashCleanup(pStmt->sql.siInfo.pTableHash);
   tSimpleHashCleanup(pStmt->sql.siInfo.pTableRowDataHash);
@@ -705,7 +776,7 @@ int32_t stmtGetFromCache(STscStmt* pStmt) {
   pStmt->stat.ctgGetTbMetaNum++;
 
   if (TSDB_CODE_PAR_TABLE_NOT_EXIST == code) {
-    tscDebug("tb %s not exist", pStmt->bInfo.tbFName);
+    tscDebug("tb %s does not exist", pStmt->bInfo.tbFName);
     STMT_ERR_RET(stmtCleanBindInfo(pStmt));
 
     STMT_ERR_RET(code);
@@ -784,6 +855,7 @@ int32_t stmtGetFromCache(STscStmt* pStmt) {
 }
 
 int32_t stmtResetStmt(STscStmt* pStmt) {
+  pStmt->insertBatchPending = false;
   STMT_ERR_RET(stmtCleanSQLInfo(pStmt));
 
   pStmt->sql.pTableCache = taosHashInit(100, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT), false, HASH_NO_LOCK);
@@ -796,7 +868,7 @@ int32_t stmtResetStmt(STscStmt* pStmt) {
   }
 
   pStmt->sql.status = STMT_INIT;
-
+  if (pStmt->stbInterlaceMode) STMT_ERR_RET(stmtInitInterlace(pStmt));
   return TSDB_CODE_SUCCESS;
 }
 
@@ -804,22 +876,21 @@ int32_t stmtAsyncOutput(STscStmt* pStmt, void* param) {
   SStmtQNode* pParam = (SStmtQNode*)param;
 
   if (pParam->restoreTbCols) {
-    for (int32_t i = 0; i < pStmt->sql.siInfo.pTableColsIdx; ++i) {
-      SArray** p = (SArray**)TARRAY_GET_ELEM(pStmt->sql.siInfo.pTableCols, i);
-      *p = taosArrayInit(20, POINTER_BYTES);
-      if (*p == NULL) {
-        STMT_ERR_RET(terrno);
-      }
-    }
-
     atomic_store_8((int8_t*)&pStmt->sql.siInfo.tableColsReady, true);
   } else {
-    STMT_ERR_RET(qAppendStmtTableOutput(pStmt->sql.pQuery, pStmt->sql.pVgHash, &pParam->tblData, pStmt->exec.pCurrBlock,
-                                        &pStmt->sql.siInfo));
+    int32_t code = qAppendStmtTableOutput(pStmt->sql.pQuery, pStmt->sql.pVgHash, &pParam->tblData,
+                                         pStmt->exec.pCurrBlock, &pStmt->sql.siInfo);
+    if (pParam->tblData.aCol != NULL) {
+      pStmt->exec.pCurrBlock->pData->aRowP = NULL;
+      stmtFreeTbCols(&pParam->tblData.aCol);
+    }
 
     // taosMemoryFree(pParam->pTbData);
 
+    if (code != TSDB_CODE_SUCCESS) atomic_store_32(&pStmt->errCode, code);
     (void)atomic_sub_fetch_64(&pStmt->sql.siInfo.tbRemainNum, 1);
+    if (code != TSDB_CODE_SUCCESS) terrno = code;
+    return code;
   }
   return TSDB_CODE_SUCCESS;
 }
@@ -827,12 +898,12 @@ int32_t stmtAsyncOutput(STscStmt* pStmt, void* param) {
 void* stmtBindThreadFunc(void* param) {
   setThreadName("stmtBind");
 
-  qInfo("stmt bind thread started");
+  qDebug("stmt bind thread started");
 
   STscStmt* pStmt = (STscStmt*)param;
 
   while (true) {
-    if (pStmt->queue.stopQueue) {
+    if (atomic_load_8((int8_t*)&pStmt->queue.stopQueue)) {
       break;
     }
 
@@ -847,35 +918,35 @@ void* stmtBindThreadFunc(void* param) {
     }
   }
 
-  qInfo("stmt bind thread stopped");
+  qDebug("stmt bind thread stopped");
 
   return NULL;
 }
 
 int32_t stmtStartBindThread(STscStmt* pStmt) {
   TdThreadAttr thAttr;
-  if (taosThreadAttrInit(&thAttr) != 0) {
-    return TSDB_CODE_TSC_INTERNAL_ERROR;
+  int32_t code = taosThreadAttrInit(&thAttr);
+  if (code != TSDB_CODE_SUCCESS) return code;
+  code = taosThreadAttrSetDetachState(&thAttr, PTHREAD_CREATE_JOINABLE);
+  if (code == TSDB_CODE_SUCCESS) {
+    code = taosThreadCreate(&pStmt->bindThread, &thAttr, stmtBindThreadFunc, pStmt);
   }
-  if (taosThreadAttrSetDetachState(&thAttr, PTHREAD_CREATE_JOINABLE) != 0) {
-    return TSDB_CODE_TSC_INTERNAL_ERROR;
-  }
-
-  if (taosThreadCreate(&pStmt->bindThread, &thAttr, stmtBindThreadFunc, pStmt) != 0) {
-    terrno = TAOS_SYSTEM_ERROR(ERRNO);
-    STMT_ERR_RET(terrno);
-  }
-
-  pStmt->bindThreadInUse = true;
-
   (void)taosThreadAttrDestroy(&thAttr);
-  return TSDB_CODE_SUCCESS;
+  if (code == TSDB_CODE_SUCCESS) pStmt->bindThreadInUse = true;
+  return code;
 }
 
 int32_t stmtInitQueue(STscStmt* pStmt) {
-  (void)taosThreadCondInit(&pStmt->queue.waitCond, NULL);
-  (void)taosThreadMutexInit(&pStmt->queue.mutex, NULL);
+  memset(&pStmt->queue, 0, sizeof(pStmt->queue));
+  STMT_ERR_RET(taosThreadMutexInit(&pStmt->queue.mutex, NULL));
+  int32_t code = taosThreadCondInit(&pStmt->queue.waitCond, NULL);
+  if (code != TSDB_CODE_SUCCESS) {
+    (void)taosThreadMutexDestroy(&pStmt->queue.mutex);
+    return code;
+  }
+  pStmt->bindQueueInited = true;
   STMT_ERR_RET(stmtAllocQNodeFromBuf(&pStmt->sql.siInfo.tbBuf, (void**)&pStmt->queue.head));
+  pStmt->queue.head->next = NULL;
   pStmt->queue.tail = pStmt->queue.head;
 
   return TSDB_CODE_SUCCESS;
@@ -901,6 +972,25 @@ int32_t stmtInitTableBuf(STableBufInfo* pTblBuf) {
   pTblBuf->buffIdx = 1;
   pTblBuf->buffOffset = 0;
 
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t stmtInitInterlace(STscStmt* pStmt) {
+  pStmt->sql.siInfo.transport = pStmt->taos->pAppInfo->pTransporter;
+  pStmt->sql.siInfo.acctId = pStmt->taos->acctId;
+  pStmt->sql.siInfo.pCatalog = pStmt->pCatalog;
+  STMT_ERR_RET(stmtDupSiInfoDbname(&pStmt->sql.siInfo, pStmt->taos->db));
+  pStmt->sql.siInfo.mgmtEpSet = getEpSet_s(&pStmt->taos->pAppInfo->mgmtEp);
+  pStmt->sql.siInfo.pTableHash = tSimpleHashInit(100, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BINARY));
+  if (pStmt->sql.siInfo.pTableHash == NULL) return terrno;
+  pStmt->sql.siInfo.pTableRowDataHash = tSimpleHashInit(100, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BINARY));
+  if (pStmt->sql.siInfo.pTableRowDataHash == NULL) return terrno;
+  pStmt->sql.siInfo.pTableCols = taosArrayInit(STMT_TABLE_COLS_NUM, POINTER_BYTES);
+  if (pStmt->sql.siInfo.pTableCols == NULL) return terrno;
+  STMT_ERR_RET(stmtInitTableBuf(&pStmt->sql.siInfo.tbBuf));
+  STMT_ERR_RET(stmtInitQueue(pStmt));
+  STMT_ERR_RET(stmtStartBindThread(pStmt));
+  pStmt->sql.siInfo.tableColsReady = true;
   return TSDB_CODE_SUCCESS;
 }
 
@@ -934,39 +1024,7 @@ TAOS_STMT* stmtInit(STscObj* taos, int64_t reqid, TAOS_STMT_OPTIONS* pOptions) {
   }
 
   if (pStmt->stbInterlaceMode) {
-    pStmt->sql.siInfo.transport = taos->pAppInfo->pTransporter;
-    pStmt->sql.siInfo.acctId = taos->acctId;
-    code = stmtDupSiInfoDbname(&pStmt->sql.siInfo, taos->db);
-    if (code != TSDB_CODE_SUCCESS) {
-      STMT_ELOG("fail to dup siInfo dbname in stmtInit:%s", tstrerror(code));
-      (void)stmtClose(pStmt);
-      return NULL;
-    }
-    pStmt->sql.siInfo.mgmtEpSet = getEpSet_s(&pStmt->taos->pAppInfo->mgmtEp);
-    pStmt->sql.siInfo.pTableHash = tSimpleHashInit(100, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BINARY));
-    if (NULL == pStmt->sql.siInfo.pTableHash) {
-      (void)stmtClose(pStmt);
-      return NULL;
-    }
-    pStmt->sql.siInfo.pTableRowDataHash = tSimpleHashInit(100, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BINARY));
-    if (NULL == pStmt->sql.siInfo.pTableRowDataHash) {
-      STMT_ELOG("fail to allocate memory for pTableRowDataHash:%s", tstrerror(terrno));
-      (void)stmtClose(pStmt);
-      return NULL;
-    }
-    pStmt->sql.siInfo.pTableCols = taosArrayInit(STMT_TABLE_COLS_NUM, POINTER_BYTES);
-    if (NULL == pStmt->sql.siInfo.pTableCols) {
-      (void)stmtClose(pStmt);
-      return NULL;
-    }
-
-    code = stmtInitTableBuf(&pStmt->sql.siInfo.tbBuf);
-    if (TSDB_CODE_SUCCESS == code) {
-      code = stmtInitQueue(pStmt);
-    }
-    if (TSDB_CODE_SUCCESS == code) {
-      code = stmtStartBindThread(pStmt);
-    }
+    code = stmtInitInterlace(pStmt);
     if (TSDB_CODE_SUCCESS != code) {
       terrno = code;
       (void)stmtClose(pStmt);
@@ -1007,6 +1065,7 @@ int stmtPrepare(TAOS_STMT* stmt, const char* sql, unsigned long length) {
     return terrno;
   }
   pStmt->sql.sqlLen = length;
+  pStmt->sql.sqlCharsetCxt = taosResolveCharsetCxt(pStmt->taos->optionInfo.charsetCxt);
   pStmt->sql.stbInterlaceMode = pStmt->stbInterlaceMode;
 
   STMT_ERR_RET(stmtCreateRequest(pStmt));
@@ -1034,6 +1093,12 @@ int stmtPrepare(TAOS_STMT* stmt, const char* sql, unsigned long length) {
     if (TSDB_CODE_SUCCESS != code) {
       STMT_ELOG("convert update sql to insert sql failed, code: 0x%x", code);
       return code;
+    }
+
+    pStmt->sql.sqlOriginal = taosStrdup(pStmt->exec.pRequest->sqlOriginal);
+    if (pStmt->sql.sqlOriginal == NULL) {
+      taosMemoryFree(newSql);
+      STMT_ERR_RET(terrno);
     }
 
     // reset request sql
@@ -1198,7 +1263,7 @@ int stmtFetchTagFields(STscStmt* pStmt, int32_t* fieldNum, TAOS_FIELD_E** fields
   }
 
   if (STMT_TYPE_QUERY == pStmt->sql.type) {
-    tscError("invalid operation to get query tag fileds");
+    tscError("invalid operation to get query tag fields");
     STMT_ERR_RET(TSDB_CODE_TSC_STMT_API_ERROR);
   }
 
@@ -1220,7 +1285,7 @@ int stmtFetchColFields(STscStmt* pStmt, int32_t* fieldNum, TAOS_FIELD_E** fields
   }
 
   if (STMT_TYPE_QUERY == pStmt->sql.type) {
-    tscError("invalid operation to get query column fileds");
+    tscError("invalid operation to get query column fields");
     STMT_ERR_RET(TSDB_CODE_TSC_STMT_API_ERROR);
   }
 
@@ -1273,8 +1338,11 @@ int32_t stmtAppendTablePostHandle(STscStmt* pStmt, SStmtQNode* param) {
   }
 
   if (NULL == pStmt->sql.siInfo.pRequest) {
-    STMT_ERR_RET(buildRequest(pStmt->taos->id, pStmt->sql.sqlStr, pStmt->sql.sqlLen, NULL, false,
-                              (SRequestObj**)&pStmt->sql.siInfo.pRequest, pStmt->reqid));
+    STMT_ERR_RET(buildStmtBindRequest(pStmt->taos->id, pStmt->sql.sqlStr, pStmt->sql.sqlLen,
+                                      (SRequestObj**)&pStmt->sql.siInfo.pRequest, pStmt->reqid, 1));
+    ((SRequestObj*)pStmt->sql.siInfo.pRequest)->sqlCharsetCxt = pStmt->sql.sqlCharsetCxt;
+    // Internal packing request: never accepted as a statement execution.
+    ((SRequestObj*)pStmt->sql.siInfo.pRequest)->stmtBindVersion = 1;
 
     if (pStmt->reqid != 0) {
       pStmt->reqid++;
@@ -1297,6 +1365,9 @@ int32_t stmtAppendTablePostHandle(STscStmt* pStmt, SStmtQNode* param) {
   param->tblData.getFromHash = pStmt->sql.siInfo.tbFromHash;
   param->next = NULL;
 
+  SArray** slot = (SArray**)TARRAY_GET_ELEM(pStmt->sql.siInfo.pTableCols, param->tableColsIdx);
+  if (slot == NULL || *slot != param->tblData.aCol) return TSDB_CODE_TSC_STMT_CACHE_ERROR;
+  *slot = NULL;
   (void)atomic_add_fetch_64(&pStmt->sql.siInfo.tbRemainNum, 1);
 
   stmtEnqueue(pStmt, param);
@@ -1307,7 +1378,13 @@ int32_t stmtAppendTablePostHandle(STscStmt* pStmt, SStmtQNode* param) {
 static FORCE_INLINE int32_t stmtGetTableColsFromCache(STscStmt* pStmt, SArray** pTableCols) {
   while (true) {
     if (pStmt->sql.siInfo.pTableColsIdx < taosArrayGetSize(pStmt->sql.siInfo.pTableCols)) {
-      *pTableCols = (SArray*)taosArrayGetP(pStmt->sql.siInfo.pTableCols, pStmt->sql.siInfo.pTableColsIdx++);
+      SArray** slot = (SArray**)TARRAY_GET_ELEM(pStmt->sql.siInfo.pTableCols, pStmt->sql.siInfo.pTableColsIdx);
+      if (*slot == NULL) {
+        *slot = taosArrayInit(20, POINTER_BYTES);
+        if (*slot == NULL) return terrno;
+      }
+      *pTableCols = *slot;
+      ++pStmt->sql.siInfo.pTableColsIdx;
       break;
     } else {
       SArray* pTblCols = NULL;
@@ -1318,6 +1395,7 @@ static FORCE_INLINE int32_t stmtGetTableColsFromCache(STscStmt* pStmt, SArray** 
         }
 
         if (taosArrayPush(pStmt->sql.siInfo.pTableCols, &pTblCols) == NULL) {
+          taosArrayDestroy(pTblCols);
           return terrno;
         }
       }
@@ -1325,6 +1403,34 @@ static FORCE_INLINE int32_t stmtGetTableColsFromCache(STscStmt* pStmt, SArray** 
   }
 
   return TSDB_CODE_SUCCESS;
+}
+
+static int32_t stmtInitQueryParseContext(STscStmt* pStmt, SParseContext* pCtx) {
+  void* charsetCxt = taosResolveCharsetCxt(pStmt->taos->optionInfo.charsetCxt);
+  *pCtx = (SParseContext){.requestId = pStmt->exec.pRequest->requestId,
+                          .acctId = pStmt->taos->acctId,
+                          .minSecLevel = pStmt->taos->minSecLevel,
+                          .maxSecLevel = pStmt->taos->maxSecLevel,
+                          .sodInitial = pStmt->taos->pAppInfo->serverCfg.sodInitial,
+                          .macMode = pStmt->taos->pAppInfo->serverCfg.macActive,
+                          .db = pStmt->exec.pRequest->pDb,
+                          .topicQuery = false,
+                          .pSql = pStmt->sql.sqlStr,
+                          .sqlLen = pStmt->sql.sqlLen,
+                          .pMsg = pStmt->exec.pRequest->msgBuf,
+                          .msgLen = ERROR_MSG_BUF_DEFAULT_SIZE,
+                          .pTransporter = pStmt->taos->pAppInfo->pTransporter,
+                          .pStmtCb = NULL,
+                          .pUser = pStmt->taos->user,
+                          .svrVer = pStmt->taos->sVer,
+                          .setQueryFp = setQueryRequest,
+                          .timezone = pStmt->taos->optionInfo.timezone,
+                          .charsetCxt = charsetCxt,
+                          .firstDayOfWeek = pStmt->taos->optionInfo.firstDayOfWeek,
+                          .stmtBindVersion = pStmt->exec.pRequest->stmtBindVersion};
+  tstrncpy(pCtx->timezoneName, pStmt->taos->optionInfo.timezoneName, sizeof(pCtx->timezoneName));
+  pCtx->mgmtEpSet = getEpSet_s(&pStmt->taos->pAppInfo->mgmtEp);
+  return catalogGetHandle(pStmt->taos->pAppInfo->clusterId, &pCtx->pCatalog);
 }
 
 int stmtBindBatch(TAOS_STMT* stmt, TAOS_MULTI_BIND* bind, int32_t colIdx) {
@@ -1358,28 +1464,13 @@ int stmtBindBatch(TAOS_STMT* stmt, TAOS_MULTI_BIND* bind, int32_t colIdx) {
   }
 
   if (STMT_TYPE_QUERY == pStmt->sql.type) {
-    STMT_ERR_RET(qStmtBindParams(pStmt->sql.pQuery, bind, colIdx, pStmt->taos->optionInfo.charsetCxt));
+    void* charsetCxt =
+        taosResolveCharsetCxt(pStmt->taos->optionInfo.charsetCxt);
+    STMT_ERR_RET(qStmtBindParams(pStmt->sql.pQuery, bind, colIdx, charsetCxt));
+    stmtRestoreCurrentQueryContext(pStmt->sql.pQuery, pStmt->taos, &pStmt->exec.pRequest->body.resInfo);
 
-    SParseContext ctx = {.requestId = pStmt->exec.pRequest->requestId,
-                         .acctId = pStmt->taos->acctId,
-                         .minSecLevel = pStmt->taos->minSecLevel,
-                         .maxSecLevel = pStmt->taos->maxSecLevel,
-                         .sodInitial = pStmt->taos->pAppInfo->serverCfg.sodInitial,
-                         .macMode = pStmt->taos->pAppInfo->serverCfg.macActive,
-                         .db = pStmt->exec.pRequest->pDb,
-                         .topicQuery = false,
-                         .pSql = pStmt->sql.sqlStr,
-                         .sqlLen = pStmt->sql.sqlLen,
-                         .pMsg = pStmt->exec.pRequest->msgBuf,
-                         .msgLen = ERROR_MSG_BUF_DEFAULT_SIZE,
-                         .pTransporter = pStmt->taos->pAppInfo->pTransporter,
-                         .pStmtCb = NULL,
-                         .pUser = pStmt->taos->user,
-                         .setQueryFp = setQueryRequest,
-                         .stmtBindVersion = pStmt->exec.pRequest->stmtBindVersion};
-
-    ctx.mgmtEpSet = getEpSet_s(&pStmt->taos->pAppInfo->mgmtEp);
-    STMT_ERR_RET(catalogGetHandle(pStmt->taos->pAppInfo->clusterId, &ctx.pCatalog));
+    SParseContext ctx = {0};
+    STMT_ERR_RET(stmtInitQueryParseContext(pStmt, &ctx));
 
     STMT_ERR_RET(qStmtParseQuerySql(&ctx, pStmt->sql.pQuery, NULL));
 
@@ -1427,6 +1518,7 @@ int stmtBindBatch(TAOS_STMT* stmt, TAOS_MULTI_BIND* bind, int32_t colIdx) {
   if (pStmt->sql.stbInterlaceMode) {
     STMT_ERR_RET(stmtAllocQNodeFromBuf(&pStmt->sql.siInfo.tbBuf, (void**)&param));
     STMT_ERR_RET(stmtGetTableColsFromCache(pStmt, &param->tblData.aCol));
+    param->tableColsIdx = pStmt->sql.siInfo.pTableColsIdx - 1;
     taosArrayClear(param->tblData.aCol);
 
     // param->tblData.aCol = taosArrayInit(20, POINTER_BYTES);
@@ -1526,6 +1618,7 @@ int stmtAddBatch(TAOS_STMT* stmt) {
 
     stmtEnqueue(pStmt, param);
 
+    pStmt->insertBatchPending = true;
     return TSDB_CODE_SUCCESS;
   }
 
@@ -1640,7 +1733,7 @@ pStmt->exec.pCurrBlock, pStmt->exec.tbBlkNum));
   launchQueryImpl(pStmt->exec.pRequest, pStmt->sql.pQuery, true, NULL);
 
   if (pStmt->exec.pRequest->code && NEED_CLIENT_HANDLE_ERROR(pStmt->exec.pRequest->code)) {
-    code = refreshMeta(pStmt->exec.pRequest->pTscObj, pStmt->exec.pRequest);
+    code = refreshMeta(pStmt->exec.pRequest->pTscObj, pStmt->exec.pRequest, pStmt->exec.pRequest->code);
     if (code) {
       pStmt->exec.pRequest->code = code;
     } else {
@@ -1667,6 +1760,40 @@ _return:
 }
 */
 
+static int32_t stmtRefreshMySqlQuery(STscStmt* pStmt) {
+  SQuery*      pQuery = pStmt->sql.pQuery;
+  SRequestObj* pRequest = pStmt->exec.pRequest;
+  int32_t     code = qStmtRefreshQuery2(pQuery);
+  if (code != TSDB_CODE_SUCCESS) return code;
+  stmtRestoreCurrentQueryContext(pQuery, pStmt->taos, &pRequest->body.resInfo);
+
+  SParseContext ctx = {0};
+  code = stmtInitQueryParseContext(pStmt, &ctx);
+  if (code != TSDB_CODE_SUCCESS) return code;
+  code = qStmtParseQuerySql(&ctx, pQuery, NULL);
+  if (code != TSDB_CODE_SUCCESS) return code;
+
+  if (pQuery->haveResultSet) {
+    code = setResSchemaInfo(&pRequest->body.resInfo, pQuery->pResSchema, pQuery->numOfResCols,
+                            pQuery->pResExtSchema, true);
+    if (code != TSDB_CODE_SUCCESS) return code;
+    taosMemoryFreeClear(pQuery->pResSchema);
+    taosMemoryFreeClear(pQuery->pResExtSchema);
+    setResPrecision(&pRequest->body.resInfo, pQuery->precision);
+  }
+
+  TSWAP(pRequest->dbList, pQuery->pDbList);
+  TSWAP(pRequest->tableList, pQuery->pTableList);
+  TSWAP(pRequest->targetTableList, pQuery->pTargetTableList);
+  taosArrayDestroy(pQuery->pDbList);
+  taosArrayDestroy(pQuery->pTableList);
+  taosArrayDestroy(pQuery->pTargetTableList);
+  pQuery->pDbList = NULL;
+  pQuery->pTableList = NULL;
+  pQuery->pTargetTableList = NULL;
+  return TSDB_CODE_SUCCESS;
+}
+
 int stmtExec(TAOS_STMT* stmt) {
   STscStmt*   pStmt = (STscStmt*)stmt;
   int32_t     code = 0;
@@ -1676,15 +1803,64 @@ int stmtExec(TAOS_STMT* stmt) {
 
   STMT_DLOG_E("start to exec");
 
-  if (pStmt->errCode != TSDB_CODE_SUCCESS) {
-    return pStmt->errCode;
+  if (pStmt->insertBatchPending && pStmt->exec.pRequest != NULL) {
+    SRequestObj* request = pStmt->exec.pRequest;
+    request->stmtExecStarted = true;
+    request->stmtType = QUERY_NODE_VNODE_MODIFY_STMT;
+    request->stmtMetricsReported = false;
+    request->stmtMonitorSnapshotValid = false;
+    request->insertReqCounted = false;
+    atomic_store_64(&request->metric.start, startUs);
+    request->metric.end = 0;
+    request->metric.fetchWaitUs = 0;
+    request->body.resInfo.numOfRows = 0;
+  }
+  code = atomic_load_32(&pStmt->errCode);
+  if (code == TSDB_CODE_SUCCESS) code = stmtSwitchStatus(pStmt, STMT_EXECUTE);
+  if (code != TSDB_CODE_SUCCESS) {
+    if (pStmt->insertBatchPending && pStmt->exec.pRequest != NULL) {
+      pStmt->exec.pRequest->code = code;
+      pStmt->exec.pRequest->metric.end = taosGetTimestampUs();
+      clientReportRequestMetrics(pStmt->exec.pRequest);
+      pStmt->insertBatchPending = false;
+    }
+    terrno = code;
+    return code;
   }
 
-  STMT_ERR_RET(stmtSwitchStatus(pStmt, STMT_EXECUTE));
+  if (pStmt->exec.pRequest == NULL) {
+    STMT_ERR_RET(TSDB_CODE_TSC_STMT_API_ERROR);
+  }
 
   if (STMT_TYPE_QUERY == pStmt->sql.type) {
+    if (pStmt->sql.pQuery == NULL || pStmt->sql.pQuery->pRoot == NULL) {
+      STMT_ERR_RET(TSDB_CODE_TSC_STMT_API_ERROR);
+    }
+    pStmt->exec.pRequest->stmtType = nodeType(pStmt->sql.pQuery->pRoot);
+    pStmt->exec.pRequest->stmtExecStarted = true;
+    atomic_store_64(&pStmt->exec.pRequest->metric.start, startUs);
+    pStmt->exec.pRequest->metric.end = 0;
+    pStmt->exec.pRequest->metric.fetchWaitUs = 0;
+    if (pStmt->sql.pQuery != NULL && pStmt->sql.pQuery->hasMySqlContextFunc) {
+      code = stmtRefreshMySqlQuery(pStmt);
+      if (code != TSDB_CODE_SUCCESS) {
+        pStmt->exec.pRequest->code = code;
+        pStmt->exec.pRequest->metric.end = taosGetTimestampUs();
+        STMT_ERR_RET(code);
+      }
+    }
     launchQueryImpl(pStmt->exec.pRequest, pStmt->sql.pQuery, true, NULL);
   } else {
+    SRequestObj* request = pStmt->exec.pRequest;
+    request->stmtExecStarted = true;
+    request->stmtType = QUERY_NODE_VNODE_MODIFY_STMT;
+    request->stmtMetricsReported = false;
+    request->stmtMonitorSnapshotValid = false;
+    request->insertReqCounted = false;
+    atomic_store_64(&request->metric.start, startUs);
+    request->metric.end = 0;
+    request->metric.fetchWaitUs = 0;
+    request->body.resInfo.numOfRows = 0;
     if (pStmt->sql.stbInterlaceMode) {
       int64_t startTs = taosGetTimestampUs();
       while (atomic_load_64(&pStmt->sql.siInfo.tbRemainNum)) {
@@ -1692,30 +1868,43 @@ int stmtExec(TAOS_STMT* stmt) {
       }
       pStmt->stat.execWaitUs += taosGetTimestampUs() - startTs;
 
-      STMT_ERR_RET(qBuildStmtFinOutput(pStmt->sql.pQuery, pStmt->sql.pVgHash, pStmt->sql.siInfo.pVgroupList));
+      code = atomic_load_32(&pStmt->errCode);
+      if (code != TSDB_CODE_SUCCESS) goto _return;
+      code = qBuildStmtFinOutput(pStmt->sql.pQuery, pStmt->sql.pVgHash, pStmt->sql.siInfo.pVgroupList);
       taosHashCleanup(pStmt->sql.siInfo.pVgroupHash);
       pStmt->sql.siInfo.pVgroupHash = NULL;
       pStmt->sql.siInfo.pVgroupList = NULL;
+      if (code != TSDB_CODE_SUCCESS) goto _return;
     } else {
       tDestroySubmitTbData(pStmt->exec.pCurrTbData, TSDB_MSG_FLG_ENCODE);
       taosMemoryFreeClear(pStmt->exec.pCurrTbData);
 
-      STMT_ERR_RET(qCloneCurrentTbData(pStmt->exec.pCurrBlock, &pStmt->exec.pCurrTbData));
+      STMT_ERR_JRET(qCloneCurrentTbData(pStmt->exec.pCurrBlock, &pStmt->exec.pCurrTbData));
 
-      STMT_ERR_RET(qBuildStmtOutput(pStmt->sql.pQuery, pStmt->sql.pVgHash, pStmt->exec.pBlockHash));
+      STMT_ERR_JRET(qBuildStmtOutput(pStmt->sql.pQuery, pStmt->sql.pVgHash, pStmt->exec.pBlockHash));
     }
 
     launchQueryImpl(pStmt->exec.pRequest, pStmt->sql.pQuery, true, NULL);
   }
 
   if (pStmt->exec.pRequest->code && NEED_CLIENT_HANDLE_ERROR(pStmt->exec.pRequest->code)) {
-    code = refreshMeta(pStmt->exec.pRequest->pTscObj, pStmt->exec.pRequest);
+    code = refreshMeta(pStmt->exec.pRequest->pTscObj, pStmt->exec.pRequest, pStmt->exec.pRequest->code);
     if (code) {
       pStmt->exec.pRequest->code = code;
     } else {
       tFreeSSubmitRsp(pRsp);
-      STMT_ERR_RET(stmtResetStmt(pStmt));
-      STMT_ERR_RET(TSDB_CODE_NEED_RETRY);
+      SRequestObj* request = acquireRequest(pStmt->exec.pRequest->self);
+      if (request == NULL) STMT_ERR_RET(terrno);
+      // Reset releases the statement's request. Hold it until the final API
+      // result is known so destruction cannot report the intermediate error.
+      code = stmtResetStmt(pStmt);
+      if (code == TSDB_CODE_SUCCESS) code = TSDB_CODE_NEED_RETRY;
+      request->code = code;
+      if (request->msgBuf != NULL) request->msgBuf[0] = '\0';
+      request->metric.end = taosGetTimestampUs();
+      clientReportRequestMetrics(request);
+      (void)releaseRequest(request->self);
+      STMT_ERR_RET(code);
     }
   }
 
@@ -1725,6 +1914,13 @@ int stmtExec(TAOS_STMT* stmt) {
   pStmt->affectedRows += pStmt->exec.affectedRows;
 
 _return:
+
+  if (pStmt->exec.pRequest != NULL) {
+    pStmt->exec.pRequest->code = code;
+    pStmt->exec.pRequest->metric.end = taosGetTimestampUs();
+    if (pStmt->sql.stbInterlaceMode) clientReportRequestMetrics(pStmt->exec.pRequest);
+  }
+  pStmt->insertBatchPending = false;
 
   while (0 == atomic_load_8((int8_t*)&pStmt->sql.siInfo.tableColsReady)) {
     taosUsleep(1);
@@ -1747,20 +1943,7 @@ int stmtClose(TAOS_STMT* stmt) {
 
   STMT_DLOG_E("start to free stmt");
 
-  if (pStmt->bindThreadInUse) {
-    pStmt->queue.stopQueue = true;
-
-    (void)taosThreadMutexLock(&pStmt->queue.mutex);
-    (void)atomic_add_fetch_64(&pStmt->queue.qRemainNum, 1);
-    (void)taosThreadCondSignal(&(pStmt->queue.waitCond));
-    (void)taosThreadMutexUnlock(&pStmt->queue.mutex);
-
-    (void)taosThreadJoin(pStmt->bindThread, NULL);
-    pStmt->bindThreadInUse = false;
-
-    (void)taosThreadCondDestroy(&pStmt->queue.waitCond);
-    (void)taosThreadMutexDestroy(&pStmt->queue.mutex);
-  }
+  stmtStopLegacyBindThread(pStmt);
 
   STMT_DLOG("stmt %p closed, stbInterlaceMode:%d, statInfo: ctgGetTbMetaNum=>%" PRId64 ", getCacheTbInfo=>%" PRId64
             ", parseSqlNum=>%" PRId64 ", pStmt->stat.bindDataNum=>%" PRId64
@@ -1786,9 +1969,11 @@ const char* stmtErrstr(TAOS_STMT* stmt) {
     return (char*)tstrerror(terrno);
   }
 
-  pStmt->exec.pRequest->code = terrno;
-
-  return taos_errstr(pStmt->exec.pRequest);
+  SRequestObj* request = pStmt->exec.pRequest;
+  if (request->msgBuf != NULL && request->msgBuf[0] != '\0') {
+    return request->msgBuf;
+  }
+  return request->code == terrno ? taos_errstr(request) : tstrerror(terrno);
 }
 
 int stmtAffectedRows(TAOS_STMT* stmt) { return ((STscStmt*)stmt)->affectedRows; }
@@ -1845,8 +2030,14 @@ int stmtGetTagFields(TAOS_STMT* stmt, int* nums, TAOS_FIELD_E** fields) {
   STMT_ERRI_JRET(stmtFetchTagFields(stmt, nums, fields));
 
 _return:
-  // compatible with previous versions
-  if (code == TSDB_CODE_PAR_TABLE_NOT_EXIST && (pStmt->bInfo.tbNameFlag & NO_DATA_USING_CLAUSE) == 0x0) {
+  // compatible with previous versions: "table name not set" stays the result for
+  // the tbname-placeholder forms ("insert into ? ...", with or without USING),
+  // where the table name simply has not been bound yet. Only a statement that
+  // names a concrete table (and has no USING clause) can be reporting a real
+  // missing table, so let TSDB_CODE_PAR_TABLE_NOT_EXIST through for it.
+  if (code == TSDB_CODE_PAR_TABLE_NOT_EXIST && (pStmt->bInfo.tbNameFlag & NO_DATA_USING_CLAUSE) == 0x0 &&
+      !(pStmt->exec.pRequest != NULL && (pStmt->exec.pRequest->stmtTbNameFlag & IS_FIXED_VALUE) != 0 &&
+        (pStmt->exec.pRequest->stmtTbNameFlag & USING_CLAUSE) == 0)) {
     code = TSDB_CODE_TSC_STMT_TBNAME_ERROR;
   }
 

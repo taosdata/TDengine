@@ -1,7 +1,27 @@
+# Copyright (c) 2022 TAOS Data, Inc. <jhtao@taosdata.com>
+#
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# This program is free software: you can use, redistribute, and/or modify
+# it under the terms of the GNU Affero General Public License, version 3
+# or later ("AGPL"), as published by the Free Software Foundation.
+#
+# This program is distributed in the hope that it will be useful, but WITHOUT
+# ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+# FITNESS FOR A PARTICULAR PURPOSE.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program. If not, see <http://www.gnu.org/licenses/>.
+
 from new_test_framework.utils import tdLog, tdSql
+from new_test_framework.utils.sql import TDSql
+from contextlib import closing
+from decimal import Decimal
 import datetime
 import inspect
 import sys
+import uuid
+import taos
 
 
 class TestFunCast:
@@ -1539,7 +1559,113 @@ class TestFunCast:
 
         tdSql.execute("drop database if exists tdsqlsmith_shared;")
 
+    def do_cast_varchar_to_nchar(self):
+        for charset in ("UTF-8", "GBK", "CP936"):
+            with closing(
+                taos.connect(host=self.host, port=self.port, charset=charset)
+            ) as conn, closing(conn.cursor()) as cursor:
+                sql = TDSql()
+                sql.init(cursor)
+                # CHAR supplies encoded bytes through the UTF-8 Python driver.
+                encoded = ",".join(str(b) for b in "中中中".encode(charset))
+                for width, expected in ((3, 3), (4, 3), (9, 3), (2, 2)):
+                    sql.query(
+                        "select char_length("
+                        f"cast(char({encoded}) as nchar({width})))",
+                        queryTimes=1,
+                    )
+                    sql.checkRows(1)
+                    sql.checkData(0, 0, expected)
+
+        print("CAST VARCHAR to NCHAR with connection charsets [passed]")
+
+    def do_cast_varchar_column_to_nchar(self):
+        with closing(
+            taos.connect(host=self.host, port=self.port, charset="UTF-8")
+        ) as conn, closing(conn.cursor()) as cursor:
+            sql = TDSql()
+            sql.init(cursor)
+            sql.query("select char_length(cast('中中中' as nchar(3)))",
+                      queryTimes=1)
+            sql.checkData(0, 0, 3)
+
+            sql.query("select cast(char(65, 255) as nchar(1))", queryTimes=1)
+            sql.checkData(0, 0, "A")
+            sql.error("select cast(char(65, 255) as nchar(2))",
+                      expectedErrno=0x3251)
+            sql.error(
+                "select char_length("
+                "cast(char(244, 144, 128, 128) as nchar(1)))",
+                expectedErrno=0x3251,
+            )
+            sql.query(
+                "select cast(char(65, 244, 144, 128, 128) as nchar(1))",
+                queryTimes=1,
+            )
+            sql.checkData(0, 0, "A")
+
+            db = f"cast_nchar_width_{uuid.uuid4().hex}"
+            sql.execute(f"create database {db} keep 36500")
+            try:
+                sql.execute(f"use {db}")
+                sql.execute("create table t (ts timestamp, v varchar(32))")
+                sql.execute(
+                    "insert into t values (1700000000000, 'A') "
+                    "(1700000000001, '中A文') (1700000000002, 'ABC') "
+                    "(1700000000003, '') (1700000000004, null)"
+                )
+                sql.query("select cast(v as nchar(2)) from t order by ts")
+                sql.checkRows(5)
+                for row, value in enumerate(("A", "中A", "AB", "", None)):
+                    sql.checkData(row, 0, value)
+
+                sql.execute(
+                    "create table mixed (ts timestamp, flag bool, "
+                    "v varchar(5), n nchar(1))"
+                )
+                sql.execute(
+                    "insert into mixed values "
+                    "(1700000000000, true, '文A', '中') "
+                    "(1700000000001, false, '文A', '中')"
+                )
+                sql.query(
+                    "select case when flag then n else v end "
+                    "from mixed order by ts",
+                    queryTimes=1,
+                )
+                sql.checkRows(2)
+                sql.checkData(0, 0, "中")
+                sql.checkData(1, 0, "文")
+            finally:
+                sql.execute(f"drop database {db}")
+
+        print("CAST VARCHAR column values to NCHAR [passed]")
+
     # main
+    def test_cast_varchar_to_nchar(self):
+        """CAST multibyte VARCHAR to NCHAR by character count
+
+        1. Decode UTF-8, GBK, and CP936 using the connection charset.
+        2. Check shorter, exact, and wider target lengths.
+        3. Check VARCHAR column values with mixed widths, empty input, and NULL.
+        4. Check invalid bytes before and after the target width is filled.
+        5. Check implicit conversion of mixed VARCHAR and NCHAR CASE branches.
+
+        Catalog:
+            - Scalar Functions
+
+        Since: v3.4.4.0
+
+        Labels: common,ci
+
+        Jira: None
+
+        History:
+            - 2026-11-24 Tony Zhang Add multibyte CAST regression coverage
+        """
+        self.do_cast_varchar_to_nchar()
+        self.do_cast_varchar_column_to_nchar()
+
     def test_fun_sca_cast(self):
         """ Fun: cast()
 
@@ -1556,7 +1682,7 @@ class TestFunCast:
 
         Since: v3.0.0.0
 
-        Labels: common,ci
+        Labels: common,ci,integration,functional
 
         Jira: None
 
@@ -1572,3 +1698,95 @@ class TestFunCast:
         self.do_army_cast()
         self.do_system_test_cast()
         self.do_cast_to_json_invalid()
+
+
+    def test_cast_json_scalar(self):
+        """CAST JSON scalar values produced by the -> operator
+
+        1. Create a super table with a JSON tag and two child tables
+        2. CAST info->'site' to VARCHAR and NCHAR preserves the string content
+        3. CAST JSON string/number/bool/null values to VARCHAR, BIGINT and BOOL
+        4. CAST JSON string/number/bool/null values to DECIMAL/DECIMAL64
+        5. Reject CAST of a non-empty JSON object with an explicit error
+
+        Catalog:
+            - Scalar Functions
+
+        Since: v3.5.0.0
+
+        Labels: common,ci
+
+        Jira: 7211126266
+
+        History:
+            - 2026-12-15 wpan Add JSON scalar CAST regression coverage
+        """
+        db = "repro_json_cast_test"
+        tdSql.execute(f"drop database if exists {db}")
+        tdSql.execute(f"create database {db}")
+        tdSql.execute(f"use {db}")
+        tdSql.execute("create stable devices (ts timestamp, val double) tags (info json)")
+        tdSql.execute(
+            """create table dev_a using devices tags ('{"site":"BJ","model":"A1","level":12.5,"enabled":true,"empty":null,"code":"8.5"}')"""
+        )
+        tdSql.execute(
+            """create table dev_b using devices tags ('{"site":"SZ","model":"B2","level":7,"enabled":false,"code":"7.5"}')"""
+        )
+        tdSql.execute("insert into dev_a values (now, 1)")
+        tdSql.execute("insert into dev_b values (now, 2)")
+
+        tdSql.query(
+            "select info->'site', cast(info->'site' as varchar(20)), "
+            "cast(info->'site' as nchar(20)) from devices order by val"
+        )
+        tdSql.checkRows(2)
+        tdSql.checkData(0, 0, '"BJ"')
+        tdSql.checkData(0, 1, "BJ")
+        tdSql.checkData(0, 2, "BJ")
+        tdSql.checkData(1, 0, '"SZ"')
+        tdSql.checkData(1, 1, "SZ")
+        tdSql.checkData(1, 2, "SZ")
+
+        tdSql.query(
+            "select cast(info->'level' as varchar(20)), cast(info->'level' as bigint), "
+            "cast(info->'enabled' as varchar(10)), cast(info->'enabled' as bool), "
+            "cast(info->'empty' as varchar(10)) from devices order by val"
+        )
+        tdSql.checkRows(2)
+        tdSql.checkData(0, 0, "12.5")
+        tdSql.checkData(0, 1, 12)
+        tdSql.checkData(0, 2, "true")
+        tdSql.checkData(0, 3, True)
+        tdSql.checkData(0, 4, None)
+        tdSql.checkData(1, 0, "7")
+        tdSql.checkData(1, 1, 7)
+        tdSql.checkData(1, 2, "false")
+        tdSql.checkData(1, 3, False)
+        tdSql.checkData(1, 4, None)
+
+        tdSql.query("select cast(info->'site' as varchar(1)) from devices order by val")
+        tdSql.checkRows(2)
+        tdSql.checkData(0, 0, "B")
+        tdSql.checkData(1, 0, "S")
+
+        tdSql.query(
+            "select cast(info->'code' as decimal(10,2)), "
+            "cast(info->'level' as decimal(10,2)), "
+            "cast(info->'level' as decimal(30,3)), "
+            "cast(info->'enabled' as decimal(4,2)), "
+            "cast(info->'empty' as decimal(10,2)) from devices order by val"
+        )
+        tdSql.checkRows(2)
+        tdSql.checkData(0, 0, Decimal("8.50"))
+        tdSql.checkData(0, 1, Decimal("12.50"))
+        tdSql.checkData(0, 2, Decimal("12.500"))
+        tdSql.checkData(0, 3, Decimal("1.00"))
+        tdSql.checkData(0, 4, None)
+        tdSql.checkData(1, 0, Decimal("7.50"))
+        tdSql.checkData(1, 1, Decimal("7.00"))
+        tdSql.checkData(1, 2, Decimal("7.000"))
+        tdSql.checkData(1, 3, Decimal("0.00"))
+        tdSql.checkData(1, 4, None)
+
+        tdSql.error("select cast(info as varchar(20)) from devices")
+        tdSql.execute(f"drop database if exists {db}")

@@ -1,6 +1,8 @@
 /*
  * Copyright (c) 2019 TAOS Data, Inc. <jhtao@taosdata.com>
  *
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
  * This program is free software: you can use, redistribute, and/or modify
  * it under the terms of the GNU Affero General Public License, version 3
  * or later ("AGPL"), as published by the Free Software Foundation.
@@ -54,8 +56,24 @@ void initArgument(SShellArgs *pArgs) {
   pArgs->port_inputted = false;
 }
 
+static void shellFlushOnExit(void) {
+  fflush(stdout);
+  fflush(stderr);
+}
+
 int main(int argc, char *argv[]) {
   int code  = 0;
+
+  // Flush the stdio buffers on every normal exit path. exit() flushes them by
+  // itself, but a preloaded sanitizer runtime (libasan/LSan, as the test
+  // framework and CI use) installs an atexit hook that reports leaks and then
+  // terminates the process with _exit(), which skips that flush. Whenever
+  // stdout is redirected (taos -c cfg -f file > out, the way the test cases
+  // capture results) the last buffered block would then be dropped. Handlers
+  // run in reverse registration order and the sanitizer registers during
+  // start-up, so this one still runs first.
+  (void)atexit(shellFlushOnExit);
+
 #if !defined(WINDOWS)
   taosSetSignal(SIGBUS, shellCrashHandler);
 #endif
@@ -147,5 +165,17 @@ int main(int argc, char *argv[]) {
   int32_t ret = shellExecute(argc, argv);
   shellAutoExit();
 
+  // Release the client environment here, while its worker threads are still
+  // alive.  Returning from main is not enough: taos_cleanup is registered with
+  // atexit *inside the client DLL*, so on Windows it runs during
+  // DLL_PROCESS_DETACH, after ExitProcess has already terminated the client's
+  // background threads (heartbeat, async logger, ...).  A thread killed while
+  // holding the log file rwlock in taosWriteFile leaves that lock held forever,
+  // and the cleanup's own first log line then blocks on it - the "taos -c cfg
+  // -f file never returns" hang of a one-shot run.  Interactive mode has always
+  // avoided this by calling taos_cleanup() from shellExit(); do the same on the
+  // batch path.  The detach-time atexit invocation is a no-op afterwards
+  // because beginAsyncWorkShutdown() only succeeds once.
+  taos_cleanup();
   return ret;
 }

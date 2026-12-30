@@ -1,13 +1,17 @@
-###################################################################
-#           Copyright (c) 2016 by TAOS Technologies, Inc.
-#                     All rights reserved.
+# Copyright (c) 2016 TAOS Data, Inc. <jhtao@taosdata.com>
 #
-#  This file is proprietary and confidential to TAOS Technologies.
-#  No part of this file may be reproduced, stored, transmitted,
-#  disclosed or used in any form or by any means other than as
-#  expressly provided by the written permission from Jianhui Tao
+# SPDX-License-Identifier: AGPL-3.0-or-later
 #
-###################################################################
+# This program is free software: you can use, redistribute, and/or modify
+# it under the terms of the GNU Affero General Public License, version 3
+# or later ("AGPL"), as published by the Free Software Foundation.
+#
+# This program is distributed in the hope that it will be useful, but WITHOUT
+# ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+# FITNESS FOR A PARTICULAR PURPOSE.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program. If not, see <http://www.gnu.org/licenses/>.
 
 # -*- coding: utf-8 -*-
 
@@ -54,6 +58,19 @@ class TestDbTbNameCheck:
             dbname_1 = ''.join(new_dbname)
             tdSql.error(f'create database if not exists `{dbname_1}`')
 
+    def trim_database(self, dbname):
+        # The hourly auto-trim timer can already hold a retention for this
+        # database; wait for it to finish instead of failing the explicit trim.
+        for _ in range(90):
+            try:
+                tdSql.execute(f'trim database `{dbname}`', queryTimes=1)
+                return
+            except Exception as e:
+                if 'Trim or rollup already exist' not in str(e):
+                    raise
+                time.sleep(2)
+        raise Exception(f'trim database `{dbname}`: retention still active')
+
     def tb_name_check(self):
         dbname = tdCom.getLongName(10)
         tdSql.execute(f'create database if not exists `{dbname}` vgroups 1 replica 1')
@@ -76,7 +93,7 @@ class TestDbTbNameCheck:
             new_tbname = ''.join(tbname1)
             for sql in [f'`{dbname}`.`{new_tbname}`',f'`{new_tbname}`']:
                 tdSql.error(f'create table {sql} (ts timestamp,c0 int)')
-        tdSql.execute(f'trim database `{dbname}`')
+        self.trim_database(dbname)
         tdSql.execute(f'drop database `{dbname}`')
 
     def tb_name_len_check(self):
@@ -99,7 +116,7 @@ class TestDbTbNameCheck:
         tdSql.checkRows(1)
         tdSql.execute(f'drop table {tbname}')
        
-        tdSql.execute(f'trim database `{dbname}`')
+        self.trim_database(dbname)
         tdSql.execute(f'drop database `{dbname}`')
 
     def test_db_tb_name_check(self):
@@ -110,7 +127,7 @@ class TestDbTbNameCheck:
 
         Since: v3.0.0.0
 
-        Labels: common,ci
+        Labels: common,ci,integration,functional
 
         Jira: None
 

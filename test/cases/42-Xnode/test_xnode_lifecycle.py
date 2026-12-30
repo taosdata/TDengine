@@ -1,3 +1,18 @@
+# Copyright (c) 2026 TAOS Data, Inc. <jhtao@taosdata.com>
+#
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# This program is free software: you can use, redistribute, and/or modify
+# it under the terms of the GNU Affero General Public License, version 3
+# or later ("AGPL"), as published by the Free Software Foundation.
+#
+# This program is distributed in the hope that it will be useful, but WITHOUT
+# ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+# FITNESS FOR A PARTICULAR PURPOSE.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program. If not, see <http://www.gnu.org/licenses/>.
+
 """
 XNode 生命周期功能测试
 
@@ -31,7 +46,7 @@ class TestXnodeLifecycle:
 
         Since: v3.4.0.0
 
-        Labels: common,ci
+        Labels: common,ci,integration,functional
 
         Jira: None
 
@@ -72,7 +87,7 @@ class TestXnodeLifecycle:
 
         Since: v3.4.0.0
 
-        Labels: common,ci
+        Labels: common,ci,integration,functional
 
         Jira: None
 
@@ -100,7 +115,7 @@ class TestXnodeLifecycle:
 
         Since: v3.4.0.0
 
-        Labels: common,ci
+        Labels: common,ci,integration,functional
 
         Jira: None
 
@@ -138,7 +153,7 @@ class TestXnodeLifecycle:
 
         Since: v3.4.0.0
 
-        Labels: common,ci
+        Labels: common,ci,integration,functional
 
         Jira: None
 
@@ -172,7 +187,7 @@ class TestXnodeLifecycle:
 
         Since: v3.4.0.0
 
-        Labels: common,ci
+        Labels: common,ci,integration,functional
 
         Jira: None
 
@@ -198,7 +213,7 @@ class TestXnodeLifecycle:
 
         Since: v3.4.0.0
 
-        Labels: common,ci
+        Labels: common,ci,integration,functional
 
         Jira: None
 
@@ -232,7 +247,7 @@ class TestXnodeLifecycle:
 
         Since: v3.4.0.0
 
-        Labels: common,ci
+        Labels: common,ci,integration,functional
 
         Jira: None
 
@@ -251,6 +266,32 @@ class TestXnodeLifecycle:
             assert "syntax" not in msg and "parse" not in msg
             tdLog.notice(f"Runtime error tolerated: {e}")
 
+    def test_undrain_xnode(self):
+        """测试 UNDRAIN XNode 语法
+
+        1. Undrain non-existent xnode; syntax should be accepted
+
+        Since: v3.4.4.6
+
+        Labels: common,ci,integration,functional
+
+        Jira: None
+
+        History:
+            - 2026-12-10 Created
+        """
+
+        xnode_id = random.randint(1000, 9999)
+
+        sql = f"UNDRAIN XNODE {xnode_id}"
+        tdLog.info(f"Undraining xnode: {sql}")
+        try:
+            tdSql.execute(sql, queryTimes=1)
+        except Exception as e:
+            msg = str(e).lower()
+            assert "syntax" not in msg and "parse" not in msg
+            tdLog.notice(f"Runtime error tolerated: {e}")
+
     def test_drop_nonexistent_xnode(self):
         """测试删除不存在的 XNode
 
@@ -258,7 +299,7 @@ class TestXnodeLifecycle:
 
         Since: v3.4.0.0
 
-        Labels: common,ci
+        Labels: common,ci,integration,functional
 
         Jira: None
 
@@ -287,7 +328,7 @@ class TestXnodeLifecycle:
 
         Since: v3.4.0.0
 
-        Labels: common,ci
+        Labels: common,ci,integration,functional
 
         Jira: None
 
@@ -318,7 +359,7 @@ class TestXnodeLifecycle:
 
         Since: v3.4.0.0
 
-        Labels: common,ci
+        Labels: common,ci,integration,functional
 
         Jira: None
 
@@ -351,7 +392,7 @@ class TestXnodeLifecycle:
 
         Since: v3.4.0.0
 
-        Labels: common,ci
+        Labels: common,ci,integration,functional
 
         Jira: None
 
@@ -371,7 +412,9 @@ class TestXnodeLifecycle:
         except Exception as e:
             msg = str(e).lower()
             assert "syntax" not in msg and "parse" not in msg
-            if "password" in msg or "pass" in msg:
+            if "credential does not match" in msg:
+                tdLog.notice("XNode credential already configured; a different CREATE credential is rejected")
+            elif "password" in msg or "pass" in msg:
                 tdLog.success(f"Weak password correctly rejected: {e}")
             else:
                 tdLog.notice(f"Runtime error: {e}")
@@ -398,7 +441,7 @@ class TestXnodeLifecycle:
 
         Since: v3.4.0.0
 
-        Labels: common,ci
+        Labels: common,ci,integration,functional
 
         Jira: None
 
@@ -461,7 +504,7 @@ class TestXnodeLifecycle:
 
         Since: v3.4.0.0
 
-        Labels: common,ci
+        Labels: common,ci,integration,functional
 
         Jira: None
 

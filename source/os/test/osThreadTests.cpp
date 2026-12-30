@@ -1,6 +1,8 @@
 /*
  * Copyright (c) 2019 TAOS Data, Inc. <jhtao@taosdata.com>
  *
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
  * This program is free software: you can use, redistribute, and/or modify
  * it under the terms of the GNU Affero General Public License, version 3
  * or later ("AGPL"), as published by the Free Software Foundation.
@@ -28,6 +30,15 @@
 
 #include "os.h"
 #include "tlog.h"
+#if !defined(WINDOWS)
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
+#include <signal.h>
+#include <stdlib.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 
 static int32_t globalVar = 0;
 
@@ -375,7 +386,7 @@ TEST(osThreadTests, mutexAttr) {
 
 TEST(osThreadTests, rwlock) {
   int32_t        reti = 0;
-  TdThreadRwlock rwlock;
+  TdThreadRwlock rwlock = {0};
   reti = taosThreadRwlockInit(NULL, 0);
   EXPECT_NE(reti, 0);
   reti = taosThreadRwlockInit(&rwlock, 0);
@@ -431,6 +442,177 @@ TEST(osThreadTests, rwlock) {
   EXPECT_EQ(reti, 0);
 }
 
+/* Three-thread probe of the glibc default: a reader already inside, a writer
+ * queued, then a new reader. Reader-prefer lets the new reader in. Writer-prefer
+ * (PTHREAD_RWLOCK_PREFER_WRITER_NONRECURSIVE_NP) makes a blocking Rdlock wait.
+ * Also checks that a zero-filled lock is usable without Init, which Windows
+ * callers rely on.
+ *
+ * Do not use TryWrlock to decide that the writer is queued. glibc trywrlock
+ * returns EBUSY as soon as any reader holds the lock, before the writer thread
+ * has entered wrlock. glibc tryrdlock returns EBUSY for writer-prefer only
+ * after that writer has installed WRLOCKED (state #4). Windows TryRdlock
+ * returns EBUSY only after nWriterWait > 0. A single sample therefore races
+ * the writer thread and sees code==0. */
+typedef struct {
+  TdThreadRwlock *pLock;
+  int32_t         stage;
+  int32_t         writerEntered;
+} SRwlockPreferArg;
+
+static void *rwlockHoldReader(void *param) {
+  SRwlockPreferArg *pArg = (SRwlockPreferArg *)param;
+  if (taosThreadRwlockRdlock(pArg->pLock) != 0) {
+    atomic_store_32(&pArg->stage, -1);
+    return NULL;
+  }
+  atomic_store_32(&pArg->stage, 1);
+  while (atomic_load_32(&pArg->stage) == 1) {
+    taosMsleep(1);
+  }
+  (void)taosThreadRwlockUnlock(pArg->pLock);
+  return NULL;
+}
+
+static void *rwlockWaitWriter(void *param) {
+  SRwlockPreferArg *pArg = (SRwlockPreferArg *)param;
+  while (atomic_load_32(&pArg->stage) < 1) {
+    taosMsleep(1);
+  }
+  /* Publish only after the thread is about to block. The probe still waits
+   * for TryRdlock to observe the queued writer; this flag is not enough. */
+  atomic_store_32(&pArg->writerEntered, 1);
+  if (taosThreadRwlockWrlock(pArg->pLock) != 0) {
+    atomic_store_32(&pArg->stage, -1);
+    return NULL;
+  }
+  (void)taosThreadRwlockUnlock(pArg->pLock);
+  return NULL;
+}
+
+/* Writer-prefer: spin until TryRdlock fails, which is the first observation
+ * that the writer is actually queued. Unlock every successful try so the
+ * reader count does not hide the writer. Returns the failing code, or 0 on
+ * timeout. */
+static int32_t rwlockWaitWriterVisible(TdThreadRwlock *pLock) {
+  int64_t startMs = taosGetTimestampMs();
+  int32_t code = 0;
+
+  for (;;) {
+    code = taosThreadRwlockTryRdlock(pLock);
+    if (code != 0) {
+      return code;
+    }
+    if (taosThreadRwlockUnlock(pLock) != 0) {
+      return 0;
+    }
+    if (taosGetTimestampMs() - startMs >= 2000) {
+      return 0;
+    }
+    taosMsleep(1);
+  }
+}
+
+static void rwlockPreferCheck(int32_t preferWriter, int32_t expectBlocked) {
+  TdThreadRwlock     lock = {0};
+  /* Linux TdThreadRwlockAttr is pthread_rwlockattr_t, not an int. Zero it;
+   * only the writer-prefer path calls AttrInit. */
+  TdThreadRwlockAttr attr;
+  TdThread           readerTid = {0};
+  TdThread           writerTid = {0};
+  SRwlockPreferArg   arg = {0};
+  int64_t            startMs = 0;
+  int32_t            elapsedMs = 0;
+  int32_t            code = 0;
+
+  (void)memset(&attr, 0, sizeof(attr));
+  if (preferWriter) {
+    ASSERT_EQ(taosThreadRwlockAttrInit(&attr), 0);
+    taosThreadRwlockAttrSetKindNP(&attr, PTHREAD_RWLOCK_PREFER_WRITER_NONRECURSIVE_NP);
+    ASSERT_EQ(taosThreadRwlockInit(&lock, &attr), 0);
+    ASSERT_EQ(taosThreadRwlockAttrDestroy(&attr), 0);
+  } else {
+    /* Zero-filled lock, no Init. Linux PTHREAD_RWLOCK_INITIALIZER and the
+     * Windows SRWLOCK gate are both all-zero. */
+    ASSERT_EQ(taosThreadRwlockTryRdlock(&lock), 0);
+    ASSERT_EQ(taosThreadRwlockUnlock(&lock), 0);
+  }
+
+  arg.pLock = &lock;
+  ASSERT_EQ(taosThreadCreate(&readerTid, NULL, rwlockHoldReader, &arg), 0);
+  while (atomic_load_32(&arg.stage) < 1) {
+    taosMsleep(1);
+  }
+  ASSERT_EQ(taosThreadCreate(&writerTid, NULL, rwlockWaitWriter, &arg), 0);
+
+  startMs = taosGetTimestampMs();
+  if (expectBlocked) {
+    /* First failing TryRdlock is the proof the writer is queued. A single
+     * sample before that returns 0 on both glibc and Windows. */
+    code = rwlockWaitWriterVisible(&lock);
+    EXPECT_NE(code, 0);
+    atomic_store_32(&arg.stage, 3);
+  } else {
+    /* Reader-prefer never makes TryRdlock fail, so wait until the writer
+     * thread has at least called Wrlock, then confirm a new reader still
+     * gets in. The sleep covers the gap between the flag and the wrlock. */
+    while (atomic_load_32(&arg.writerEntered) == 0) {
+      ASSERT_LT(taosGetTimestampMs() - startMs, 2000);
+      taosMsleep(1);
+    }
+    taosMsleep(50);
+    code = taosThreadRwlockTryRdlock(&lock);
+    EXPECT_EQ(code, 0);
+    if (code == 0) {
+      ASSERT_EQ(taosThreadRwlockUnlock(&lock), 0);
+    }
+    atomic_store_32(&arg.stage, 3);
+  }
+  elapsedMs = (int32_t)(taosGetTimestampMs() - startMs);
+  EXPECT_LT(elapsedMs, 2000);
+
+  ASSERT_EQ(taosThreadJoin(readerTid, NULL), 0);
+  ASSERT_EQ(taosThreadJoin(writerTid, NULL), 0);
+  ASSERT_EQ(taosThreadRwlockDestroy(&lock), 0);
+}
+
+TEST(osThreadTests, rwlockPrefer) {
+  rwlockPreferCheck(0, 0);
+  rwlockPreferCheck(1, 1);
+}
+
+/* bse/meta/wal pass &pLock->attr into Init. Init must read the kind before it
+ * zeroes the lock, otherwise writer-prefer is silently dropped. */
+TEST(osThreadTests, rwlockAttrInsideLock) {
+  typedef struct {
+    TdThreadRwlock     lock;
+    TdThreadRwlockAttr attr;
+  } SLockWithAttr;
+  SLockWithAttr    obj;
+  TdThread         readerTid = {0};
+  TdThread         writerTid = {0};
+  SRwlockPreferArg arg = {0};
+
+  (void)memset(&obj, 0, sizeof(obj));
+  ASSERT_EQ(taosThreadRwlockAttrInit(&obj.attr), 0);
+  taosThreadRwlockAttrSetKindNP(&obj.attr, PTHREAD_RWLOCK_PREFER_WRITER_NONRECURSIVE_NP);
+  ASSERT_EQ(taosThreadRwlockInit(&obj.lock, &obj.attr), 0);
+
+  arg.pLock = &obj.lock;
+  ASSERT_EQ(taosThreadCreate(&readerTid, NULL, rwlockHoldReader, &arg), 0);
+  while (atomic_load_32(&arg.stage) < 1) {
+    taosMsleep(1);
+  }
+  ASSERT_EQ(taosThreadCreate(&writerTid, NULL, rwlockWaitWriter, &arg), 0);
+  /* Same race as rwlockPrefer: TryWrlock fails while readers remain, before
+   * the writer is queued. Wait until TryRdlock itself sees the writer. */
+  EXPECT_NE(rwlockWaitWriterVisible(&obj.lock), 0);
+  atomic_store_32(&arg.stage, 3);
+  ASSERT_EQ(taosThreadJoin(readerTid, NULL), 0);
+  ASSERT_EQ(taosThreadJoin(writerTid, NULL), 0);
+  ASSERT_EQ(taosThreadRwlockDestroy(&obj.lock), 0);
+}
+
 TEST(osThreadTests, rdlockAttr) {
   int32_t            reti = 0;
   TdThreadRwlockAttr rdlockAttr;
@@ -458,6 +640,309 @@ TEST(osThreadTests, rdlockAttr) {
   reti = taosThreadRwlockAttrDestroy(&rdlockAttr);
   EXPECT_EQ(reti, 0);
 }
+
+TEST(osThreadTests, rwlockZeroInitAndTryLock) {
+#if defined(WINDOWS) || defined(__APPLE__) || defined(_TD_DARWIN_64)
+  /* Custom implementations keep zero-filled never-initialized locks valid:
+   * unlock must not crash. glibc's pthread_rwlock_unlock on an unheld or
+   * uninitialized lock is undefined, so skip only the native POSIX path. */
+  TdThreadRwlock *pUninit = (TdThreadRwlock *)taosMemoryCalloc(1, sizeof(TdThreadRwlock));
+  ASSERT_NE(pUninit, nullptr);
+  (void)taosThreadRwlockUnlock(pUninit);
+  taosMemoryFree(pUninit);
+#endif
+
+  TdThreadRwlock *pLock = (TdThreadRwlock *)taosMemoryCalloc(1, sizeof(TdThreadRwlock));
+  ASSERT_NE(pLock, nullptr);
+
+  EXPECT_EQ(taosThreadRwlockTryRdlock(pLock), 0);
+  EXPECT_NE(taosThreadRwlockTryWrlock(pLock), 0);
+  EXPECT_EQ(taosThreadRwlockUnlock(pLock), 0);
+
+  EXPECT_EQ(taosThreadRwlockTryWrlock(pLock), 0);
+  EXPECT_NE(taosThreadRwlockTryRdlock(pLock), 0);
+  EXPECT_NE(taosThreadRwlockTryWrlock(pLock), 0);
+  EXPECT_EQ(taosThreadRwlockUnlock(pLock), 0);
+
+  EXPECT_EQ(taosThreadRwlockRdlock(pLock), 0);
+  EXPECT_EQ(taosThreadRwlockTryRdlock(pLock), 0);
+  EXPECT_EQ(taosThreadRwlockUnlock(pLock), 0);
+  EXPECT_EQ(taosThreadRwlockUnlock(pLock), 0);
+
+  EXPECT_EQ(taosThreadRwlockDestroy(pLock), 0);
+  taosMemoryFree(pLock);
+
+#if defined(__APPLE__) || defined(_TD_DARWIN_64)
+  TdThreadRwlock lock = {0};
+  ASSERT_EQ(taosThreadRwlockInit(&lock, NULL), 0);
+  EXPECT_NE(taosThreadRwlockUnlock(&lock), 0);
+  EXPECT_EQ(taosThreadRwlockDestroy(&lock), 0);
+#endif
+}
+
+#if defined(__APPLE__) || defined(_TD_DARWIN_64)
+typedef struct {
+  TdThreadRwlock  *pLock;
+  int32_t volatile ready;
+  int32_t volatile done;
+  int32_t          ret;
+} SRwlockDarwinArg;
+
+static void *rwlockDarwinUnlockThread(void *param) {
+  SRwlockDarwinArg *pArg = (SRwlockDarwinArg *)param;
+  pArg->ret = taosThreadRwlockUnlock(pArg->pLock);
+  atomic_store_32(&pArg->done, 1);
+  return NULL;
+}
+
+static void *rwlockDarwinWrlockThread(void *param) {
+  SRwlockDarwinArg *pArg = (SRwlockDarwinArg *)param;
+  atomic_store_32(&pArg->ready, 1);
+  pArg->ret = taosThreadRwlockWrlock(pArg->pLock);
+  if (pArg->ret == 0) {
+    pArg->ret = taosThreadRwlockUnlock(pArg->pLock);
+  }
+  atomic_store_32(&pArg->done, 1);
+  return NULL;
+}
+
+TEST(osThreadTests, rwlockDarwinSemantics) {
+  TdThreadRwlock lock = {0};
+  ASSERT_EQ(taosThreadRwlockInit(&lock, NULL), 0);
+
+  TdThreadRwlockAttr attr;
+  ASSERT_EQ(taosThreadRwlockAttrInit(&attr), 0);
+  EXPECT_NE(taosThreadRwlockAttrSetPshared(&attr, PTHREAD_PROCESS_SHARED), 0);
+  EXPECT_EQ(taosThreadRwlockAttrDestroy(&attr), 0);
+
+  /* Repeat Init on an idle lock succeeds like glibc and stays usable. */
+  EXPECT_EQ(taosThreadRwlockInit(&lock, NULL), 0);
+  EXPECT_EQ(taosThreadRwlockTryRdlock(&lock), 0);
+  EXPECT_EQ(taosThreadRwlockUnlock(&lock), 0);
+
+  /* Repeat Init while read-held returns 0 (glibc lenient reset): the lock is
+   * reset to idle and usable again; the old read claim is dropped. */
+  ASSERT_EQ(taosThreadRwlockRdlock(&lock), 0);
+  EXPECT_EQ(taosThreadRwlockInit(&lock, NULL), 0);
+  EXPECT_EQ(taosThreadRwlockTryWrlock(&lock), 0);
+  EXPECT_EQ(taosThreadRwlockUnlock(&lock), 0);
+
+  /* Destroy while read-held returns 0 and leaves the lock usable. */
+  ASSERT_EQ(taosThreadRwlockRdlock(&lock), 0);
+  EXPECT_EQ(taosThreadRwlockDestroy(&lock), 0);
+  EXPECT_EQ(taosThreadRwlockUnlock(&lock), 0);
+  EXPECT_EQ(taosThreadRwlockTryRdlock(&lock), 0);
+  EXPECT_EQ(taosThreadRwlockUnlock(&lock), 0);
+
+  /* Non-owner writer unlock fails; owner unlock succeeds. */
+  ASSERT_EQ(taosThreadRwlockWrlock(&lock), 0);
+  SRwlockDarwinArg arg;
+  memset(&arg, 0, sizeof(arg));
+  arg.pLock = &lock;
+  TdThread tid;
+  ASSERT_EQ(taosThreadCreate(&tid, NULL, rwlockDarwinUnlockThread, &arg), 0);
+  ASSERT_EQ(taosThreadJoin(tid, NULL), 0);
+  EXPECT_NE(arg.ret, 0);
+  EXPECT_EQ(taosThreadRwlockUnlock(&lock), 0);
+
+  /* Destroy while a writer is waiting returns 0 and keeps the lock usable. */
+  ASSERT_EQ(taosThreadRwlockRdlock(&lock), 0);
+  memset(&arg, 0, sizeof(arg));
+  arg.pLock = &lock;
+  ASSERT_EQ(taosThreadCreate(&tid, NULL, rwlockDarwinWrlockThread, &arg), 0);
+  int64_t startMs = taosGetTimestampMs();
+  while (atomic_load_32(&arg.ready) == 0 && taosGetTimestampMs() - startMs < 2000) {
+    taosMsleep(1);
+  }
+  ASSERT_EQ(atomic_load_32(&arg.ready), 1);
+  taosMsleep(5);
+  EXPECT_EQ(taosThreadRwlockDestroy(&lock), 0);
+  EXPECT_EQ(taosThreadRwlockUnlock(&lock), 0);
+  ASSERT_EQ(taosThreadJoin(tid, NULL), 0);
+  EXPECT_EQ(arg.ret, 0);
+  EXPECT_EQ(taosThreadRwlockDestroy(&lock), 0);
+}
+#endif
+
+#if !defined(WINDOWS)
+typedef struct {
+  TdThreadRwlock lock;
+  int32_t         value;
+  int32_t         check;
+} SRwlockStressShared;
+
+typedef struct {
+  SRwlockStressShared *shared;
+  int32_t              isWriter;
+  int32_t              iterations;
+  int32_t              ok;
+  int32_t volatile     done;
+} SRwlockStressArg;
+
+static void rwlockSigurgHandler(int sig) { (void)sig; }
+
+static void *rwlockStressWorker(void *param) {
+  SRwlockStressArg    *pArg = (SRwlockStressArg *)param;
+  SRwlockStressShared *pShared = pArg->shared;
+  pArg->ok = 1;
+  for (int32_t i = 0; i < pArg->iterations && pArg->ok; ++i) {
+    if (pArg->isWriter) {
+      if (taosThreadRwlockWrlock(&pShared->lock) != 0) {
+        pArg->ok = 0;
+        break;
+      }
+      pShared->value += 1;
+      if ((i & 63) == 0) taosMsleep(1);
+      pShared->check = pShared->value * 2;
+      if (taosThreadRwlockUnlock(&pShared->lock) != 0) {
+        pArg->ok = 0;
+        break;
+      }
+    } else {
+      if (taosThreadRwlockRdlock(&pShared->lock) != 0) {
+        pArg->ok = 0;
+        break;
+      }
+      int32_t v = pShared->value;
+      int32_t c = pShared->check;
+      if (c != v * 2) pArg->ok = 0;
+      if (taosThreadRwlockUnlock(&pShared->lock) != 0) {
+        pArg->ok = 0;
+        break;
+      }
+    }
+  }
+  atomic_store_32(&pArg->done, 1);
+  return NULL;
+}
+
+static int32_t rwlockStressRunChild(void) {
+  const int32_t kWorkers = 6;
+  const int32_t kWriterIters = 3000;
+  const int32_t kReaderIters = 15000;
+
+  struct sigaction sa;
+  memset(&sa, 0, sizeof(sa));
+  sa.sa_handler = rwlockSigurgHandler;
+  sigemptyset(&sa.sa_mask);
+  if (sigaction(SIGURG, &sa, NULL) != 0) return 10;
+
+  SRwlockStressShared *pShared = (SRwlockStressShared *)taosMemoryCalloc(1, sizeof(SRwlockStressShared));
+  SRwlockStressArg    *pArgs = (SRwlockStressArg *)taosMemoryCalloc(kWorkers, sizeof(SRwlockStressArg));
+  TdThread            *pTids = (TdThread *)taosMemoryCalloc(kWorkers, sizeof(TdThread));
+  if (pShared == NULL || pArgs == NULL || pTids == NULL) return 11;
+  if (taosThreadRwlockInit(&pShared->lock, NULL) != 0) return 12;
+
+  for (int32_t i = 0; i < kWorkers; ++i) {
+    pArgs[i].shared = pShared;
+    pArgs[i].isWriter = (i >= 4) ? 1 : 0;
+    pArgs[i].iterations = pArgs[i].isWriter ? kWriterIters : kReaderIters;
+    if (taosThreadCreate(&pTids[i], NULL, rwlockStressWorker, &pArgs[i]) != 0) return 13;
+  }
+
+  int64_t startMs = taosGetTimestampMs();
+  bool    allDone = false;
+  bool    timedOut = false;
+  while (!allDone) {
+    allDone = true;
+    for (int32_t i = 0; i < kWorkers; ++i) {
+      if (atomic_load_32(&pArgs[i].done) == 0) {
+        allDone = false;
+        (void)taosThreadKill(pTids[i], SIGURG);
+      }
+    }
+    if (!allDone) {
+      if (taosGetTimestampMs() - startMs > 20000) {
+        timedOut = true;
+        break;
+      }
+      taosMsleep(1);
+    }
+  }
+  if (timedOut) return 14;
+
+  for (int32_t i = 0; i < kWorkers; ++i) {
+    if (taosThreadJoin(pTids[i], NULL) != 0) return 15;
+    if (pArgs[i].ok == 0) return 16;
+  }
+  if (pShared->value != 2 * kWriterIters) return 17;
+  if (pShared->check != pShared->value * 2) return 18;
+  if (taosThreadRwlockDestroy(&pShared->lock) != 0) return 19;
+  taosMemoryFree(pArgs);
+  taosMemoryFree(pTids);
+  taosMemoryFree(pShared);
+  return 0;
+}
+
+static bool rwlockStressGetSelfPath(char *buf, size_t size) {
+#if defined(__APPLE__) || defined(_TD_DARWIN_64)
+  uint32_t len = (uint32_t)size;
+  return _NSGetExecutablePath(buf, &len) == 0;
+#else
+  ssize_t n = readlink("/proc/self/exe", buf, size - 1);
+  if (n <= 0 || (size_t)n >= size) return false;
+  buf[n] = 0;
+  return true;
+#endif
+}
+
+extern char **environ;
+
+TEST(osThreadTests, rwlockSignalStress) {
+  /* Run the stress in a fresh filtered copy of this test binary so no threads
+   * from earlier gtest cases exist at fork time. Build argv/envp before fork;
+   * the child only calls async-signal-safe execve/_exit. A hang is still
+   * bounded by alarm(30) in direct mode. */
+  if (getenv("TD_RWLOCK_STRESS_DIRECT") == NULL) {
+    char exePath[PATH_MAX] = {0};
+    if (!rwlockStressGetSelfPath(exePath, sizeof(exePath))) {
+      FAIL() << "failed to resolve test executable path";
+      return;
+    }
+    size_t envCount = 0;
+    while (environ[envCount] != NULL) envCount++;
+    char **envp = (char **)taosMemoryCalloc(envCount + 2, sizeof(char *));
+    char **argv = (char **)taosMemoryCalloc(3, sizeof(char *));
+    if (envp == NULL || argv == NULL) {
+      taosMemoryFree(argv);
+      taosMemoryFree(envp);
+      FAIL() << "failed to allocate execve argv/envp";
+      return;
+    }
+    for (size_t i = 0; i < envCount; ++i) envp[i] = environ[i];
+    envp[envCount] = (char *)"TD_RWLOCK_STRESS_DIRECT=1";
+    envp[envCount + 1] = NULL;
+    argv[0] = exePath;
+    argv[1] = (char *)"--gtest_filter=osThreadTests.rwlockSignalStress";
+    argv[2] = NULL;
+    pid_t pid = fork();
+    if (pid == 0) {
+      execve(exePath, argv, envp);
+      _exit(127);
+    }
+    int   status = 0;
+    pid_t waited = (pid >= 0) ? waitpid(pid, &status, 0) : -1;
+    taosMemoryFree(argv);
+    taosMemoryFree(envp);
+    ASSERT_GE(pid, 0);
+    ASSERT_EQ(waited, pid);
+    if (WIFSIGNALED(status)) {
+      FAIL() << "child killed by signal " << WTERMSIG(status);
+      return;
+    }
+    ASSERT_TRUE(WIFEXITED(status));
+    if (WEXITSTATUS(status) == 127) {
+      FAIL() << "execve failed for " << exePath;
+      return;
+    }
+    EXPECT_EQ(WEXITSTATUS(status), 0);
+    return;
+  }
+
+  alarm(30);
+  _exit(rwlockStressRunChild());
+}
+#endif
 
 TEST(osThreadTests, spinlock) {
   int32_t reti = 0;

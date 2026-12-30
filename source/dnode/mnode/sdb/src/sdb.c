@@ -1,6 +1,8 @@
 /*
  * Copyright (c) 2019 TAOS Data, Inc. <jhtao@taosdata.com>
  *
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
  * This program is free software: you can use, redistribute, and/or modify
  * it under the terms of the GNU Affero General Public License, version 3
  * or later ("AGPL"), as published by the Free Software Foundation.
@@ -130,12 +132,14 @@ int32_t sdbSetTable(SSdb *pSdb, SSdbTable table) {
   pSdb->keyTypes[sdbType] = table.keyType;
   pSdb->insertFps[sdbType] = table.insertFp;
   pSdb->updateFps[sdbType] = table.updateFp;
+  pSdb->dropFps[sdbType] = table.dropFp;
   pSdb->deleteFps[sdbType] = table.deleteFp;
   pSdb->deployFps[sdbType] = table.deployFp;
   pSdb->encodeFps[sdbType] = table.encodeFp;
   pSdb->decodeFps[sdbType] = table.decodeFp;
   pSdb->upgradeFps[sdbType] = table.upgradeFp;
   pSdb->afterRestoredFps[sdbType] = table.afterRestoredFp;
+  pSdb->loadFilterFps[sdbType] = table.loadFilterFp;
   pSdb->validateFps[sdbType] = table.validateFp;
   pSdb->isUpgradedFps[sdbType] = table.isUpgradedFp;
 

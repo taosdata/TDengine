@@ -1,6 +1,8 @@
 /*
  * Copyright (c) 2019 TAOS Data, Inc. <jhtao@taosdata.com>
  *
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
  * This program is free software: you can use, redistribute, and/or modify
  * it under the terms of the GNU Affero General Public License, version 3
  * or later ("AGPL"), as published by the Free Software Foundation.
@@ -15,10 +17,61 @@
 
 #include "tobjpool.h"
 
+#include <stdint.h>
+
+#ifdef LINUX
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
 #define TOBJPOOL_MIN_SIZE     4
 #define BOUNDARY_SIZE         1024 * 1024 * 1024  // 1G
 #define BOUNDARY_SMALL_FACTOR 1.2
 #define BOUNDARY_BIG_FACTOR   2
+
+static void taosObjPoolInitNodeRange(SObjPool *pPool, int64_t begin,
+                                     int64_t end) {
+  for (int64_t i = begin; i < end; ++i) {
+    SObjPoolNode *pNode = TOBJPOOL_GET_NODE(pPool, i);
+    pNode->prevIdx = i - 1;
+    pNode->nextIdx = i + 1;
+  }
+}
+
+static void taosObjPoolAppendNodeRange(SObjPool *pPool, int64_t begin,
+                                       int64_t end) {
+  if (begin >= end) {
+    return;
+  }
+
+  taosObjPoolInitNodeRange(pPool, begin, end);
+  TOBJPOOL_GET_NODE(pPool, begin)->prevIdx = pPool->freeTailIdx;
+  TOBJPOOL_GET_NODE(pPool, end - 1)->nextIdx = TOBJPOOL_INVALID_IDX;
+  if (pPool->freeTailIdx != TOBJPOOL_INVALID_IDX) {
+    TOBJPOOL_GET_NODE(pPool, pPool->freeTailIdx)->nextIdx = begin;
+  } else {
+    pPool->freeHeadIdx = begin;
+  }
+  pPool->freeTailIdx = end - 1;
+}
+
+static void taosObjPoolDiscardPages(void *ptr, size_t size) {
+#if defined(LINUX) && defined(MADV_DONTNEED)
+  long pageSize = sysconf(_SC_PAGESIZE);
+  if (ptr == NULL || pageSize <= 0 || size < (size_t)pageSize) return;
+  size_t page = (size_t)pageSize;
+  size_t leading = (page - (uintptr_t)ptr % page) % page;
+  if (leading >= size) return;
+  unsigned char *start = (unsigned char *)ptr + leading;
+  size_t length = ((size - leading) / page) * page;
+  if (length > 0) {
+    (void)madvise(start, length, MADV_DONTNEED);
+  }
+#else
+  (void)ptr;
+  (void)size;
+#endif
+}
 
 int32_t taosObjPoolInit(SObjPool *pPool, int64_t cap, size_t objSize) {
   if (pPool == NULL || objSize == 0) {
@@ -30,17 +83,16 @@ int32_t taosObjPoolInit(SObjPool *pPool, int64_t cap, size_t objSize) {
   }
 
   pPool->nodeSize = sizeof(SObjPoolNode) + objSize;
+  if ((uint64_t)cap > SIZE_MAX / (uint64_t)pPool->nodeSize) {
+    return TSDB_CODE_OUT_OF_RANGE;
+  }
   pPool->pData = taosMemoryCalloc(cap, pPool->nodeSize);
   if (pPool->pData == NULL) {
     return terrno;
   }
 
   // initialize free list
-  for (int64_t i = 0; i < cap; i++) {
-    SObjPoolNode *pNode = TOBJPOOL_GET_NODE(pPool, i);
-    pNode->prevIdx = i - 1;
-    pNode->nextIdx = i + 1;
-  }
+  taosObjPoolInitNodeRange(pPool, 0, cap);
   TOBJPOOL_GET_NODE(pPool, 0)->prevIdx = TOBJPOOL_INVALID_IDX;
   TOBJPOOL_GET_NODE(pPool, cap - 1)->nextIdx = TOBJPOOL_INVALID_IDX;
   pPool->freeHeadIdx = 0;
@@ -48,16 +100,61 @@ int32_t taosObjPoolInit(SObjPool *pPool, int64_t cap, size_t objSize) {
 
   pPool->size = 0;
   pPool->capacity = cap;
+  pPool->dataCapacity = cap;
 
   return TSDB_CODE_SUCCESS;
 }
 
+int32_t taosObjPoolInitReserved(SObjPool *pPool, int64_t initCap,
+                                int64_t maxCap, size_t objSize) {
+  if (pPool == NULL || objSize == 0 || maxCap <= 0) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+
+  if (maxCap < TOBJPOOL_MIN_SIZE) {
+    maxCap = TOBJPOOL_MIN_SIZE;
+  }
+  if (initCap < TOBJPOOL_MIN_SIZE) {
+    initCap = TOBJPOOL_MIN_SIZE;
+  }
+  if (initCap > maxCap) {
+    initCap = maxCap;
+  }
+
+  pPool->nodeSize = sizeof(SObjPoolNode) + objSize;
+  if ((uint64_t)maxCap > SIZE_MAX / (uint64_t)pPool->nodeSize) {
+    return TSDB_CODE_OUT_OF_RANGE;
+  }
+  pPool->pData = taosMemoryMalloc((size_t)maxCap * (size_t)pPool->nodeSize);
+  if (pPool->pData == NULL) {
+    return terrno;
+  }
+
+  taosObjPoolInitNodeRange(pPool, 0, initCap);
+  TOBJPOOL_GET_NODE(pPool, 0)->prevIdx = TOBJPOOL_INVALID_IDX;
+  TOBJPOOL_GET_NODE(pPool, initCap - 1)->nextIdx = TOBJPOOL_INVALID_IDX;
+  pPool->freeHeadIdx = 0;
+  pPool->freeTailIdx = initCap - 1;
+  pPool->size = 0;
+  pPool->capacity = initCap;
+  pPool->dataCapacity = maxCap;
+  return TSDB_CODE_SUCCESS;
+}
+
 int32_t taosObjPoolEnsureCap(SObjPool *pPool, int64_t newCap) {
-  if (newCap < pPool->capacity) {
+  if (newCap <= pPool->capacity) {
     return TSDB_CODE_SUCCESS;
   }
+
+  if (newCap <= pPool->dataCapacity) {
+    taosObjPoolAppendNodeRange(pPool, pPool->capacity, newCap);
+    pPool->capacity = newCap;
+    return TSDB_CODE_SUCCESS;
+  }
+
+  int64_t baseCap = TMAX(pPool->capacity, pPool->dataCapacity);
   double  factor = (newCap * pPool->nodeSize > BOUNDARY_SIZE) ? BOUNDARY_SMALL_FACTOR : BOUNDARY_BIG_FACTOR;
-  int64_t tsize = (pPool->capacity * factor);
+  int64_t tsize = (baseCap * factor);
   while (newCap > tsize) {
     int64_t newSize = tsize * factor;
     tsize = (newSize == tsize) ? (tsize + 2) : newSize;
@@ -70,21 +167,47 @@ int32_t taosObjPoolEnsureCap(SObjPool *pPool, int64_t newCap) {
   pPool->pData = p;
 
   // append new nodes to free list
-  for (int64_t i = pPool->capacity; i < tsize; i++) {
-    SObjPoolNode *pNode = TOBJPOOL_GET_NODE(pPool, i);
-    pNode->prevIdx = i - 1;
-    pNode->nextIdx = i + 1;
-  }
-  TOBJPOOL_GET_NODE(pPool, pPool->capacity)->prevIdx = pPool->freeTailIdx;
-  TOBJPOOL_GET_NODE(pPool, tsize - 1)->nextIdx = TOBJPOOL_INVALID_IDX;
-  if (pPool->freeTailIdx != TOBJPOOL_INVALID_IDX) {
-    TOBJPOOL_GET_NODE(pPool, pPool->freeTailIdx)->nextIdx = pPool->capacity;
-  } else {
-    pPool->freeHeadIdx = pPool->capacity;
-  }
-  pPool->freeTailIdx = tsize - 1;
-
+  // Start at capacity, not dataCapacity, so reserved-but-unlinked slots are
+  // initialized before the backing allocation grows past its reservation.
+  taosObjPoolAppendNodeRange(pPool, pPool->capacity, tsize);
   pPool->capacity = tsize;
+  pPool->dataCapacity = tsize;
+  return TSDB_CODE_SUCCESS;
+}
+
+int32_t taosObjPoolShrinkEmpty(SObjPool *pPool, int64_t newCap) {
+  if (pPool == NULL || pPool->pData == NULL || pPool->size != 0 || newCap < 0) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+
+  newCap = TMAX(newCap, TOBJPOOL_MIN_SIZE);
+  if (newCap >= pPool->dataCapacity) {
+    return TSDB_CODE_SUCCESS;
+  }
+
+  size_t newBytes = (size_t)newCap * pPool->nodeSize;
+  void *pData = taosMemoryMalloc(newBytes);
+  if (pData == NULL) {
+    int32_t code = terrno;
+    uWarn("failed to shrink empty obj pool from %" PRId64 " to %" PRId64
+          ", code:%d (%s)", pPool->capacity, newCap, code, tstrerror(code));
+    return code;
+  }
+
+  void *oldData = pPool->pData;
+  size_t oldBytes = (size_t)pPool->dataCapacity * pPool->nodeSize;
+  taosObjPoolDiscardPages(oldData, oldBytes);
+  taosMemoryFree(oldData);
+
+  pPool->pData = pData;
+  taosObjPoolInitNodeRange(pPool, 0, newCap);
+  TOBJPOOL_GET_NODE(pPool, newCap - 1)->nextIdx = TOBJPOOL_INVALID_IDX;
+  pPool->freeHeadIdx = 0;
+  pPool->freeTailIdx = newCap - 1;
+  uDebug("shrunk empty obj pool from %" PRId64 " to %" PRId64,
+         pPool->capacity, newCap);
+  pPool->capacity = newCap;
+  pPool->dataCapacity = newCap;
   return TSDB_CODE_SUCCESS;
 }
 
@@ -97,6 +220,7 @@ void taosObjPoolDestroy(SObjPool *pPool) {
     pPool->freeHeadIdx = pPool->freeTailIdx = TOBJPOOL_INVALID_IDX;
     pPool->size = 0;
     pPool->capacity = 0;
+    pPool->dataCapacity = 0;
   }
 }
 
@@ -112,7 +236,7 @@ int32_t taosObjListInit(SObjList *pList, SObjPool *pPool) {
 }
 
 void taosObjListClear(SObjList *pList) {
-  if (pList == NULL || pList->headIdx == TOBJPOOL_INVALID_IDX) {
+  if (pList == NULL || pList->pPool == NULL || pList->headIdx == TOBJPOOL_INVALID_IDX) {
     return;
   }
 

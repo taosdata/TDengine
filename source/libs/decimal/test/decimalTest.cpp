@@ -1,3 +1,20 @@
+/*
+ * Copyright (c) 2024 TAOS Data, Inc. <jhtao@taosdata.com>
+ *
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
+ * This program is free software: you can use, redistribute, and/or modify
+ * it under the terms of the GNU Affero General Public License, version 3
+ * or later ("AGPL"), as published by the Free Software Foundation.
+ *
+ * This program is distributed in the hope that it will be useful, but WITHOUT
+ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with this program. If not, see <http://www.gnu.org/licenses/>.
+ */
+
 #include <gtest/gtest.h>
 #include <array>
 #include <fstream>
@@ -597,7 +614,7 @@ TEST(decimal, divide) {
   Decimal128 remainder = {0};
   int8_t     precision1 = 38, scale1 = 5, precision2 = 10, scale2 = 2;
   int8_t     out_scale = 25;
-  int8_t     out_precision = std::min(precision1 - scale1 + scale2 + out_scale, 38);
+  int8_t     out_precision = (std::min)(precision1 - scale1 + scale2 + out_scale, 38);
   int8_t     delta_scale = out_scale + scale2 - scale1;
   printDecimal(&d, TSDB_DATA_TYPE_DECIMAL, precision1, scale1);
   __int128 a = 1;
@@ -681,12 +698,20 @@ TEST(decimal, toStr) {
   char      buf[64] = {0};
   int32_t   code = decimalToStr(&dec, TSDB_DATA_TYPE_DECIMAL64, 10, 2, buf, 64);
   ASSERT_EQ(code, 0);
+  ASSERT_STREQ(buf, "0.00");
+  ASSERT_EQ(decimal64ToStr(&dec, 0, buf, sizeof(buf)), TSDB_CODE_SUCCESS);
   ASSERT_STREQ(buf, "0");
+  ASSERT_EQ(decimal64ToStr(&dec, 18, buf, sizeof(buf)), TSDB_CODE_SUCCESS);
+  ASSERT_STREQ(buf, "0.000000000000000000");
 
   Decimal128 dec128 = {0};
   code = decimalToStr(&dec128, TSDB_DATA_TYPE_DECIMAL, 38, 10, buf, 64);
   ASSERT_EQ(code, 0);
+  ASSERT_STREQ(buf, "0.0000000000");
+  ASSERT_EQ(decimal128ToStr(&dec128, 0, buf, sizeof(buf)), TSDB_CODE_SUCCESS);
   ASSERT_STREQ(buf, "0");
+  ASSERT_EQ(decimal128ToStr(&dec128, 38, buf, sizeof(buf)), TSDB_CODE_SUCCESS);
+  ASSERT_STREQ(buf, "0.00000000000000000000000000000000000000");
 
   char buf2[1];
   code = decimalToStr(&dec128, TSDB_DATA_TYPE_DECIMAL, 38, 10, buf2, 1);
@@ -699,6 +724,47 @@ TEST(decimal, toStr) {
   ASSERT_EQ(TSDB_CODE_SUCCESS, decimalToStr(&dec128, TSDB_DATA_TYPE_DECIMAL, 38, 10, buf, 64));
   code = decimalToStr(&dec128, TSDB_DATA_TYPE_DECIMAL, 38, 10, buf2, 1);
   ASSERT_EQ(buf2[0], buf[0]);
+}
+
+TEST(decimal, toStrWithDifferentOutputCapacities) {
+  struct TestCase {
+    const char* input;
+    uint8_t scale;
+    string expected;
+  };
+  const TestCase cases[] = {
+      {"1.50", 2, "1.50"},
+      {"-1234.56", 2, "-1234.56"},
+      {"0.00", 2, "0.00"},
+      {"0.000000000000000000", 18, "0.000000000000000000"},
+      {"1.00", 2, "1.00"},
+      {"999999999999999999", 0, "999999999999999999"},
+      {"-999999999999999999", 0, "-999999999999999999"},
+      {"0.000000000000000001", 18, "0.000000000000000001"},
+      {"-0.000000000000000001", 18, "-0.000000000000000001"},
+  };
+  const int32_t capacities[] = {TSDB_MAX_FIELD_LEN, 128, 65, 64, 8, 4, 2, 1};
+  for (const auto& test : cases) {
+    Decimal64 value = {0};
+    ASSERT_EQ(decimal64FromStr(test.input, strlen(test.input), 18, test.scale, &value),
+              TSDB_CODE_SUCCESS);
+    for (int32_t capacity : capacities) {
+      SCOPED_TRACE(test.input);
+      SCOPED_TRACE(capacity);
+      std::array<char, TSDB_MAX_FIELD_LEN + 2> buffer;
+      buffer.fill('#');
+      ASSERT_EQ(decimalToStr(&value, TSDB_DATA_TYPE_DECIMAL64, 18, test.scale,
+                             buffer.data() + 1, capacity),
+                TSDB_CODE_SUCCESS);
+      size_t copied = TMIN(test.expected.size(), static_cast<size_t>(capacity));
+      EXPECT_EQ(string(buffer.data() + 1, copied), test.expected.substr(0, copied));
+      EXPECT_EQ(buffer.front(), '#');
+      EXPECT_EQ(buffer[capacity + 1], '#');
+      if (static_cast<size_t>(capacity) > test.expected.size()) {
+        EXPECT_EQ(buffer[test.expected.size() + 1], '\0');
+      }
+    }
+  }
 }
 
 SDataType getDecimalType(uint8_t prec, uint8_t scale) {
@@ -755,6 +821,18 @@ TEST(decimal, decimalOpRetType) {
   int64_t     bInt64 = 317759474393305778;
   auto        res = aNum / bInt64;
   ASSERT_EQ(res.scale(), 22);
+}
+
+TEST(decimal, remainderMaxPrecisionScale) {
+  Numeric<128> divisor{38, 30, "0.3"};
+  for (const auto& value : {"1", "-1"}) {
+    Numeric<128> dividend{38, 0, value};
+    auto result = dividend % divisor;
+    ASSERT_EQ(result.prec(), 38);
+    ASSERT_EQ(result.scale(), 30);
+    checkDecimal(&result.dec(), TSDB_DATA_TYPE_DECIMAL, result.prec(), result.scale(),
+                 value[0] == '-' ? "-0.100000000000000000000000000000" : "0.100000000000000000000000000000");
+  }
 }
 
 TEST(decimal, op) {
@@ -944,15 +1022,15 @@ void testDecimalFromStr(std::vector<DecimalFromStrTestUnit<BitNum>>& units) {
 TEST(decimal, decimalFromStr_all) {
   std::vector<DecimalFromStrTestUnit<64>> units = {
       {10, 5, "1e+2.1", "100.00000", false},
-      {10, 5, "0e+1000", "0", false},
-      {10, 5, "0e-1000", "0", false},
-      {10, 5, "0e-100", "0", false},
-      {10, 5, "0e100", "0", false},
-      {10, 5, "0e10", "0", false},
+      {10, 5, "0e+1000", "0.00000", false},
+      {10, 5, "0e-1000", "0.00000", false},
+      {10, 5, "0e-100", "0.00000", false},
+      {10, 5, "0e100", "0.00000", false},
+      {10, 5, "0e10", "0.00000", false},
       {10, 5, "1.634e-5", "0.00002", false},
       {18, 16, "-0.0009900000000000000009e5", "-99.0000000000000001", false},
       {18, 10, "1.23456e7", "12345600.0000000000", false},
-      {10, 5, "0e-10", "0", false},
+      {10, 5, "0e-10", "0.00000", false},
       {10, 8, "1.000000000000000009e2", "", true},
       {10, 8, "1.2345e2", "", true},
       {18, 18, "-0.0000000000000100000010000000900000009e10", "-0.000100000010000001", false},
@@ -995,20 +1073,20 @@ TEST(decimal, decimalFromStr_all) {
       {18, 16, "-99.999999999999999899999", "-99.9999999999999999", false},
       {18, 16, "-99.999999999999990099999", "-99.9999999999999901", false},
       {18, 18, "0.0000000000000000099", "0.000000000000000010", false},
-      {18, 18, "0.0000000000000000001", "0", false},
+      {18, 18, "0.0000000000000000001", "0.000000000000000000", false},
       {18, 18, "0.0000000000000000005", "0.000000000000000001", false},
-      {18, 18, "-0.0000000000000000001", "0", false},
-      {18, 18, "-0.00000000000000000019999", "0", false},
+      {18, 18, "-0.0000000000000000001", "0.000000000000000000", false},
+      {18, 18, "-0.00000000000000000019999", "0.000000000000000000", false},
       {18, 18, "-0.0000000000000000005", "-0.000000000000000001", false},
-      {18, 18, "-0.00000000000000000000000000123123123", "0", false},
+      {18, 18, "-0.00000000000000000000000000123123123", "0.000000000000000000", false},
       {18, 18, "0.10000000000000000000000000123123123", "0.100000000000000000", false},
-      {18, 18, "0.000000000000000000000000000000000000006", "0", false},
+      {18, 18, "0.000000000000000000000000000000000000006", "0.000000000000000000", false},
       {18, 17, "1.00000000000000000999", "1.00000000000000001", false},
       {18, 17, "1.00000000000000000199", "1.00000000000000000", false},
-      {15, 1, "-00000.", "0", false},
-      {14, 12, "-.000", "0", false},
-      {14, 12, "-.000000000000", "0", false},
-      {14, 12, "-.", "0", false},
+      {15, 1, "-00000.", "0.0", false},
+      {14, 12, "-.000", "0.000000000000", false},
+      {14, 12, "-.000000000000", "0.000000000000", false},
+      {14, 12, "-.", "0.000000000000", false},
       {14, 10, "12345.12345", "", true},
       {14, 0, "123456789012345.123123", "", true},
       {18, 0, "1234567890123456789.123123", "", true},
@@ -1022,11 +1100,11 @@ TEST(decimal, decimalFromStr_all) {
       {38, 38, "1.23456789121312312312312312355e-10", "0.00000000012345678912131231231231231236", false},
       {38, 10, "610854818164978322886511028.733672028246706062283745797933332437780013",
        "610854818164978322886511028.7336720282", false},
-      {38, 10, "0e-10", "0", false},
-      {38, 10, "0e10", "0", false},
-      {38, 10, "e-100000", "0", false},
-      {38, 10, "e-10", "0", false},
-      {38, 10, "e10", "0", false},
+      {38, 10, "0e-10", "0.0000000000", false},
+      {38, 10, "0e10", "0.0000000000", false},
+      {38, 10, "e-100000", "0.0000000000", false},
+      {38, 10, "e-10", "0.0000000000", false},
+      {38, 10, "e10", "0.0000000000", false},
       {38, 10, "-1.23456789012300000000000000000099000009e20", "-123456789012300000000.0000000001", false},
       {38, 10, "-1.234567890123e20", "-123456789012300000000.0000000000", false},
       {20, 15, "1234567890.9999999999e-6", "1234.567891000000000", false},
@@ -1045,12 +1123,12 @@ TEST(decimal, decimalFromStr_all) {
       {38, 10, "9999999999999999999999999999.99999999994", "9999999999999999999999999999.9999999999", false},
       {36, 35, "9.99999999999999999999999999999999999", "9.99999999999999999999999999999999999", false},
       {36, 35, "9.999999999999999999999999999999999999111231231", "", true},
-      {38, 38, "0.000000000000000000000000000000000000001", "0", false},
+      {38, 38, "0.000000000000000000000000000000000000001", "0.00000000000000000000000000000000000000", false},
       {38, 38, "0.000000000000000000000000000000000000006", "0.00000000000000000000000000000000000001", false},
       {38, 35, "123.000000000000000000000000000000001", "123.00000000000000000000000000000000100", false},
       {38, 5, "123.", "123.00000", false},
       {20, 4, "-.12345", "-0.1235", false},
-      {20, 4, "-.", "0", false},
+      {20, 4, "-.", "0.0000", false},
       {30, 10, "1.2345e+20", "", true},
       {38, 38, "1.23456e0", "", true},
       {38, 38, "1.23456e-1", "0.12345600000000000000000000000000000000", false},
@@ -1281,6 +1359,47 @@ TEST(decimal_all, test_decimal_compare) {
   ASSERT_TRUE(dec64_2 < 100);
   Numeric<128> dec128 = {38, 10, "1.23"};
   ASSERT_TRUE(dec128 == dec64_2);
+}
+
+TEST(decimal_all, decimal64_compare_promoted_scales) {
+  const struct {
+    const char* left;
+    uint8_t     leftScale;
+    const char* right;
+    uint8_t     rightScale;
+    int         comparison;
+  } cases[] = {
+      {"0.100000", 6, "0.1", 1, 0},
+      {"-0.100000", 6, "-0.1", 1, 0},
+      {"0.100001", 6, "0.1", 1, 1},
+      {"-0.100001", 6, "-0.1", 1, -1},
+      {"999999999999999999", 0, "0.999999999999999999", 18, 1},
+      {"-999999999999999999", 0, "-0.999999999999999999", 18, -1},
+      {"0", 0, "0.1", 1, -1},
+      {"1", 0, "0", 18, 1},
+  };
+
+  for (const auto& testCase : cases) {
+    SCOPED_TRACE(testCase.left);
+    SCOPED_TRACE(testCase.right);
+    Decimal64 left = {0}, right = {0};
+    ASSERT_EQ(decimal64FromStr(testCase.left, strlen(testCase.left), 18, testCase.leftScale, &left), 0);
+    ASSERT_EQ(decimal64FromStr(testCase.right, strlen(testCase.right), 18, testCase.rightScale, &right), 0);
+    SDecimalCompareCtx leftCtx = {&left, TSDB_DATA_TYPE_DECIMAL64, decimalCalcTypeMod(18, testCase.leftScale)};
+    SDecimalCompareCtx rightCtx = {&right, TSDB_DATA_TYPE_DECIMAL64, decimalCalcTypeMod(18, testCase.rightScale)};
+    for (bool reverse : {false, true}) {
+      SCOPED_TRACE(reverse);
+      const auto* lhs = reverse ? &rightCtx : &leftCtx;
+      const auto* rhs = reverse ? &leftCtx : &rightCtx;
+      int comparison = reverse ? -testCase.comparison : testCase.comparison;
+      EXPECT_EQ(decimalCompare(OP_TYPE_EQUAL, lhs, rhs), comparison == 0);
+      EXPECT_EQ(decimalCompare(OP_TYPE_NOT_EQUAL, lhs, rhs), comparison != 0);
+      EXPECT_EQ(decimalCompare(OP_TYPE_LOWER_THAN, lhs, rhs), comparison < 0);
+      EXPECT_EQ(decimalCompare(OP_TYPE_LOWER_EQUAL, lhs, rhs), comparison <= 0);
+      EXPECT_EQ(decimalCompare(OP_TYPE_GREATER_THAN, lhs, rhs), comparison > 0);
+      EXPECT_EQ(decimalCompare(OP_TYPE_GREATER_EQUAL, lhs, rhs), comparison >= 0);
+    }
+  }
 }
 
 TEST(decimal_all, ret_type_for_non_decimal_types) {
@@ -1537,6 +1656,170 @@ TEST(decimal, test_add_check_overflow) {
   Decimal128 tmp2 = {0};
   ASSERT_EQ(TSDB_CODE_DECIMAL_OVERFLOW, TEST_decimal128FromDecimal64((Decimal64*)&dec64.dec(), 18, 10, &tmp2, 20, 20));
   ASSERT_EQ(TSDB_CODE_DECIMAL_OVERFLOW, TEST_decimal128FromDecimal128((Decimal128*)&dec128.dec(), 20, 12, &tmp2, 19, 11));
+}
+
+static void expectDecimal64Str(const char* str, uint8_t prec, uint8_t scale, const char* expect) {
+  Decimal64 dec = {0};
+  ASSERT_EQ(TSDB_CODE_SUCCESS, decimal64FromStr(str, (int32_t)strlen(str), prec, scale, &dec));
+  checkDecimal(&dec, TSDB_DATA_TYPE_DECIMAL64, prec, scale, expect);
+}
+
+static void expectDecimal64Overflow(const char* str, uint8_t prec, uint8_t scale) {
+  Decimal64 dec = {0};
+  ASSERT_EQ(TSDB_CODE_DECIMAL_OVERFLOW, decimal64FromStr(str, (int32_t)strlen(str), prec, scale, &dec));
+}
+
+// Covers the precision/scale guards added for out-of-range plan types and exponents.
+TEST(decimal, outOfRangePrecScale) {
+  expectDecimal64Overflow("1", 0, 0);
+  expectDecimal64Overflow("1", 19, 0);
+  expectDecimal64Overflow("1", 10, 11);
+  expectDecimal64Overflow("1", 255, 255);
+  expectDecimal64Overflow("1e21", 18, 0);
+  expectDecimal64Overflow("1e200", 18, 0);
+  expectDecimal64Overflow("1e-20", 18, 0);
+  expectDecimal64Overflow("1e18", 18, 0);
+  expectDecimal64Str("1e2", 18, 0, "100");
+  expectDecimal64Str("1.5e1", 10, 1, "15.0");
+  expectDecimal64Str("1e17", 18, 0, "100000000000000000");
+  // Exponents saturate at INT32_MAX; the follow-up arithmetic must not overflow.
+  expectDecimal64Overflow("1e2147483647", 18, 0);
+  expectDecimal64Overflow("1.5e2147483647", 18, 2);
+  expectDecimal64Overflow("1.5e99999999999", 18, 2);
+  expectDecimal64Overflow("1e-2147483647", 18, 0);
+  expectDecimal64Str("0.5e-2147483647", 18, 2, "0.00");
+  expectDecimal64Str("0.5e-99999999999", 18, 2, "0.00");
+
+  Decimal128 dec128 = {0};
+  ASSERT_EQ(TSDB_CODE_DECIMAL_OVERFLOW, decimal128FromStr("1", 1, 0, 0, &dec128));
+  ASSERT_EQ(TSDB_CODE_DECIMAL_OVERFLOW, decimal128FromStr("1", 1, 39, 0, &dec128));
+  ASSERT_EQ(TSDB_CODE_DECIMAL_OVERFLOW, decimal128FromStr("1", 1, 20, 21, &dec128));
+  ASSERT_EQ(TSDB_CODE_DECIMAL_OVERFLOW, decimal128FromStr("1e-40", 6, 38, 0, &dec128));
+  ASSERT_EQ(TSDB_CODE_DECIMAL_OVERFLOW, decimal128FromStr("1e40", 4, 38, 0, &dec128));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, decimal128FromStr("1e2", 3, 38, 0, &dec128));
+  checkDecimal(&dec128, TSDB_DATA_TYPE_DECIMAL, 38, 0, "100");
+
+  Decimal64 a = {0}, b = {0}, sum = {0};
+  ASSERT_EQ(TSDB_CODE_SUCCESS, decimal64FromStr("1.00", 4, 10, 2, &a));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, decimal64FromStr("2.00", 4, 10, 2, &b));
+  SDataType bad = {TSDB_DATA_TYPE_DECIMAL64, 10, 255, 8};
+  SDataType ok = {TSDB_DATA_TYPE_DECIMAL64, 10, 2, 8};
+  SDataType outType = {TSDB_DATA_TYPE_DECIMAL64, 11, 2, 8};
+  ASSERT_EQ(TSDB_CODE_DECIMAL_OVERFLOW, decimalOp(OP_TYPE_ADD, &bad, &ok, &outType, &a, &b, &sum));
+  bad.scale = 2;
+  bad.precision = 0;
+  ASSERT_EQ(TSDB_CODE_DECIMAL_OVERFLOW, decimalOp(OP_TYPE_ADD, &bad, &ok, &outType, &a, &b, &sum));
+  outType.scale = 19;
+  ASSERT_EQ(TSDB_CODE_DECIMAL_OVERFLOW, decimalOp(OP_TYPE_ADD, &ok, &ok, &outType, &a, &b, &sum));
+
+  int64_t   iv = 1;
+  SDataType inType = {TSDB_DATA_TYPE_BIGINT, 0, 255, 8};
+  SDataType decType = {TSDB_DATA_TYPE_DECIMAL64, 18, 0, 8};
+  ASSERT_EQ(TSDB_CODE_DECIMAL_OVERFLOW, convertToDecimal(&iv, &inType, &sum, &decType));
+  inType.scale = 0;
+  decType.precision = 19;
+  ASSERT_EQ(TSDB_CODE_DECIMAL_OVERFLOW, convertToDecimal(&iv, &inType, &sum, &decType));
+
+  // deltaScale = 10 + 30 - 0 = 40, so int256ScaleBy must chunk past the 39-entry table.
+  Decimal128 x = {0}, y = {0}, quot = {0};
+  ASSERT_EQ(TSDB_CODE_SUCCESS, decimal128FromStr("2", 1, 38, 0, &x));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, decimal128FromStr("1", 1, 38, 30, &y));
+  SDataType tx = {TSDB_DATA_TYPE_DECIMAL, 38, 0, 16};
+  SDataType ty = {TSDB_DATA_TYPE_DECIMAL, 38, 30, 16};
+  SDataType tq = {TSDB_DATA_TYPE_DECIMAL, 38, 10, 16};
+  ASSERT_EQ(TSDB_CODE_SUCCESS, decimalOp(OP_TYPE_DIV, &tx, &ty, &tq, &x, &y, &quot));
+  checkDecimal(&quot, TSDB_DATA_TYPE_DECIMAL, 38, 10, "2.0000000000");
+
+  // decimalToStr takes scale from the plan type; decimal128ToStr writes into a 64-byte stack buffer.
+  char      buf[64] = {0};
+  Decimal64 d64 = {0};
+  ASSERT_EQ(TSDB_CODE_SUCCESS, decimal64FromStr("1", 1, 18, 0, &d64));
+  ASSERT_EQ(TSDB_CODE_INVALID_PARA, decimalToStr(&d64, TSDB_DATA_TYPE_DECIMAL64, 18, 19, buf, sizeof(buf)));
+  ASSERT_EQ(TSDB_CODE_INVALID_PARA, decimalToStr(&d64, TSDB_DATA_TYPE_DECIMAL64, 18, -1, buf, sizeof(buf)));
+  Decimal128 big = {0};
+  ASSERT_EQ(TSDB_CODE_SUCCESS, decimal128FromStr(string(38, '9').c_str(), 38, 38, 0, &big));
+  ASSERT_EQ(TSDB_CODE_INVALID_PARA, decimalToStr(&big, TSDB_DATA_TYPE_DECIMAL, 38, 80, buf, sizeof(buf)));
+  ASSERT_EQ(TSDB_CODE_INVALID_PARA, decimalToStr(&big, TSDB_DATA_TYPE_DECIMAL, 38, -1, buf, sizeof(buf)));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, decimalToStr(&big, TSDB_DATA_TYPE_DECIMAL, 38, 38, buf, sizeof(buf)));
+  ASSERT_STREQ(buf, ("0." + string(38, '9')).c_str());
+}
+
+TEST(decimal, roundHalfAwayFromZero) {
+  struct Case {
+    const char* in;
+    uint8_t     prec;
+    uint8_t     scale;
+    int32_t     d;
+    uint8_t     outPrec;
+    uint8_t     outScale;
+    const char* expect;
+  };
+  Case cases[] = {
+      {"2.5", 2, 1, 0, 2, 0, "3"},
+      {"-2.5", 2, 1, 0, 2, 0, "-3"},
+      {"1.004", 4, 3, 2, 4, 2, "1.00"},
+      {"9.95", 3, 2, 1, 3, 1, "10.0"},
+      {"99.999", 5, 3, 2, 5, 2, "100.00"},
+      {"99.999", 5, 3, -1, 3, 0, "100"},
+      {"-99.999", 5, 3, -1, 3, 0, "-100"},
+      {"0.5", 1, 1, 0, 1, 0, "1"},
+      {"-0.5", 1, 1, 0, 1, 0, "-1"},
+      {"1.25", 3, 2, 1, 3, 1, "1.3"},
+      {"0.0", 2, 1, 0, 1, 0, "0"},
+      {"1", 1, 0, -30, 1, 0, "0"},
+  };
+  for (const auto& c : cases) {
+    Decimal128 dec = DECIMAL128_ZERO;
+    ASSERT_EQ(decimal128FromStr(c.in, strlen(c.in), c.prec, c.scale, &dec), TSDB_CODE_SUCCESS) << c.in;
+    Decimal128 out = DECIMAL128_ZERO;
+    int32_t    code = decimalRound(&dec, TSDB_DATA_TYPE_DECIMAL, c.scale, c.d, c.outPrec, c.outScale, &out);
+    ASSERT_EQ(code, TSDB_CODE_SUCCESS) << c.in << " d=" << c.d;
+    checkDecimal(&out, TSDB_DATA_TYPE_DECIMAL, c.outPrec, c.outScale, c.expect);
+  }
+}
+
+TEST(decimal, roundDecimal64Input) {
+  Decimal64  dec = DECIMAL64_ZERO;
+  Decimal128 out = DECIMAL128_ZERO;
+  ASSERT_EQ(decimal64FromStr("2.5", strlen("2.5"), 2, 1, &dec), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(decimalRound(&dec, TSDB_DATA_TYPE_DECIMAL64, 1, 0, 2, 0, &out), TSDB_CODE_SUCCESS);
+  checkDecimal(&out, TSDB_DATA_TYPE_DECIMAL, 2, 0, "3");
+}
+
+TEST(decimal, roundOverflowReturnsOverflow) {
+  Decimal128 dec = DECIMAL128_ZERO;
+  const char* s = "999.99";
+  ASSERT_EQ(decimal128FromStr(s, strlen(s), 5, 2, &dec), TSDB_CODE_SUCCESS);
+  Decimal128 out = DECIMAL128_ZERO;
+  // 999.99 rounded to -1 is 1000, which needs precision 4, not 3.
+  ASSERT_EQ(decimalRound(&dec, TSDB_DATA_TYPE_DECIMAL, 2, -1, 3, 0, &out), TSDB_CODE_DECIMAL_OVERFLOW);
+
+  // Scale-up alone can consume all declared digits: 9.9 rounded to tens is 10,
+  // which does not fit DECIMAL(1,0). The check must happen before multiplying.
+  ASSERT_EQ(decimal128FromStr("9.9", strlen("9.9"), 2, 1, &dec), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(decimalRound(&dec, TSDB_DATA_TYPE_DECIMAL, 1, -1, 1, 0, &out), TSDB_CODE_DECIMAL_OVERFLOW);
+}
+
+TEST(decimal, roundRejectsUnsupportedScaleContract) {
+  Decimal128 dec = DECIMAL128_ZERO;
+  Decimal128 out = DECIMAL128_ZERO;
+  ASSERT_EQ(decimal128FromStr("1.2", strlen("1.2"), 2, 1, &dec), TSDB_CODE_SUCCESS);
+  // The caller keeps the input value when D is not smaller than the scale.
+  ASSERT_EQ(decimalRound(&dec, TSDB_DATA_TYPE_DECIMAL, 1, 2, 3, 1, &out), TSDB_CODE_TSC_INVALID_OPERATION);
+}
+
+TEST(decimal, roundScalesUpToDeclaredScale) {
+  Decimal128 dec = DECIMAL128_ZERO;
+  Decimal128 out = DECIMAL128_ZERO;
+  ASSERT_EQ(decimal128FromStr("1.23", strlen("1.23"), 3, 2, &dec), TSDB_CODE_SUCCESS);
+  // Round to one place but keep the declared scale 2: 1.23 -> 1.20.
+  ASSERT_EQ(decimalRound(&dec, TSDB_DATA_TYPE_DECIMAL, 2, 1, 3, 2, &out), TSDB_CODE_SUCCESS);
+  checkDecimal(&out, TSDB_DATA_TYPE_DECIMAL, 3, 2, "1.20");
+
+  // A non-constant D keeps DECIMAL(3,2); 9.99 rounded to tens is 10.00,
+  // which needs precision 4 and must overflow.
+  ASSERT_EQ(decimal128FromStr("9.99", strlen("9.99"), 3, 2, &dec), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(decimalRound(&dec, TSDB_DATA_TYPE_DECIMAL, 2, -1, 3, 2, &out), TSDB_CODE_DECIMAL_OVERFLOW);
 }
 
 int main(int argc, char** argv) {

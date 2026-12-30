@@ -1,3 +1,18 @@
+# Copyright (c) 2025 TAOS Data, Inc. <jhtao@taosdata.com>
+#
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# This program is free software: you can use, redistribute, and/or modify
+# it under the terms of the GNU Affero General Public License, version 3
+# or later ("AGPL"), as published by the Free Software Foundation.
+#
+# This program is distributed in the hope that it will be useful, but WITHOUT
+# ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+# FITNESS FOR A PARTICULAR PURPOSE.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program. If not, see <http://www.gnu.org/licenses/>.
+
 from new_test_framework.utils import tdLog, tdSql, sc, clusterComCheck
 
 
@@ -266,11 +281,16 @@ class TestBetweenAnd:
 
         tdLog.printNoPrefix("==========step11:query HEX/OCT/BIN type")
 
-        tdSql.error(f"select * from {dbname}.t1 where c6 between 0x7f and 0x80")      # check filter HEX
-        tdSql.error(f"select * from {dbname}.t1 where c6 between 0b1 and 0b11111")    # check filter BIN
-        tdSql.error(f"select * from {dbname}.t1 where c6 between 0b1 and 0x80")
-        tdSql.error(f"select * from {dbname}.t1 where c6=0b1")
-        tdSql.error(f"select * from {dbname}.t1 where c6=0x1")
+        tdSql.query(f"select * from {dbname}.t1 where c6 between 0x7f and 0x80")
+        tdSql.checkRows(1)
+        tdSql.query(f"select * from {dbname}.t1 where c6 between 0b1 and 0b11111")
+        tdSql.checkRows(rows - 1)
+        tdSql.query(f"select * from {dbname}.t1 where c6 between 0b1 and 0x80")
+        tdSql.checkRows(rows)
+        tdSql.query(f"select * from {dbname}.t1 where c6=0b1")
+        tdSql.checkRows(1)
+        tdSql.query(f"select * from {dbname}.t1 where c6=0x1")
+        tdSql.checkRows(1)
         # 八进制数据会按照十进制数据进行判定
         tdSql.query(f"select * from {dbname}.t1 where c6 between 01 and 0200")        # check filter OCT
         tdSql.checkRows(rows)
@@ -294,7 +314,7 @@ class TestBetweenAnd:
 
         Since: v3.0.0.0
 
-        Labels: common,ci
+        Labels: common,ci,integration,functional
 
         Jira: None
 

@@ -1,6 +1,8 @@
 /*
  * Copyright (c) 2019 TAOS Data, Inc. <jhtao@taosdata.com>
  *
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
  * This program is free software: you can use, redistribute, and/or modify
  * it under the terms of the GNU Affero General Public License, version 3
  * or later ("AGPL"), as published by the Free Software Foundation.
@@ -15,6 +17,7 @@
 
 #include "planTestUtil.h"
 #include "planner.h"
+#include "functionMgt.h"
 
 using namespace std;
 
@@ -83,4 +86,71 @@ TEST_F(PlanGroupByTest, selectFunc) {
   // select function along with the columns of select row, and with GROUP BY clause
   run("SELECT MAX(c1), c2 FROM t1 GROUP BY c3");
   run("SELECT MAX(c1), t1.* FROM t1 GROUP BY c3");
+}
+
+TEST_F(PlanGroupByTest, sampleVolatileInputSlots) {
+  useDb("root", "test");
+  for (const char* suffix : {"", " INTERVAL(1s)"}) {
+    runFullPlan(string("SELECT SAMPLE_M4(SYSDATE(), 'm4') AS a, "
+                       "SAMPLE_M4(SYSDATE(), 'm4') AS b FROM t1") + suffix,
+                [](const SQueryPlan* plan) {
+      int checked = 0;
+      SNode* level = nullptr;
+      FOREACH(level, plan->pSubplans) {
+        SNode* sub = nullptr;
+        FOREACH(sub, ((SNodeListNode*)level)->pNodeList) {
+          SPhysiNode* node = ((SSubplan*)sub)->pNode;
+          while (node) {
+            SNodeList* exprs = nullptr;
+            SNodeList* funcs = nullptr;
+            if (nodeType(node) == QUERY_NODE_PHYSICAL_PLAN_HASH_AGG) {
+              exprs = ((SAggPhysiNode*)node)->pExprs;
+              funcs = ((SAggPhysiNode*)node)->pAggFuncs;
+            } else if (nodeType(node) ==
+                       QUERY_NODE_PHYSICAL_PLAN_HASH_INTERVAL ||
+                       nodeType(node) ==
+                       QUERY_NODE_PHYSICAL_PLAN_MERGE_ALIGNED_INTERVAL) {
+              exprs = ((SWindowPhysiNode*)node)->pExprs;
+              funcs = ((SWindowPhysiNode*)node)->pFuncs;
+            }
+            if (funcs) {
+              int dates = 0;
+              int first = -1, last = -1, projected = -1;
+              SNode* target = nullptr;
+              FOREACH(target, exprs) {
+                SNode* expr = ((STargetNode*)target)->pExpr;
+                if (nodeType(expr) == QUERY_NODE_FUNCTION &&
+                    ((SFunctionNode*)expr)->funcType == FUNCTION_TYPE_SYSDATE) {
+                  ++dates;
+                }
+              }
+              FOREACH(target, funcs) {
+                auto* fn = (SFunctionNode*)((STargetNode*)target)->pExpr;
+                SNodeList* args = fn->pParameterList;
+                auto slot = [args](int index) {
+                  auto* col = (SColumnNode*)nodesListGetNode(args, index);
+                  return col && nodeType(col) == QUERY_NODE_COLUMN ?
+                         (int)col->slotId : -1;
+                };
+                if (fn->funcType == FUNCTION_TYPE_SAMPLE_M4) {
+                  first = slot(0);
+                  last = slot(3);
+                } else if (fn->funcType == FUNCTION_TYPE_SELECT_VALUE) {
+                  projected = slot(0);
+                }
+              }
+              EXPECT_EQ(dates, 2);
+              EXPECT_GE(first, 0);
+              EXPECT_GE(last, 0);
+              EXPECT_NE(first, last);
+              EXPECT_EQ(projected, last);
+              ++checked;
+            }
+            node = (SPhysiNode*)nodesListGetNode(node->pChildren, 0);
+          }
+        }
+      }
+      EXPECT_GT(checked, 0);
+    });
+  }
 }

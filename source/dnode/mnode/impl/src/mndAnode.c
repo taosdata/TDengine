@@ -1,6 +1,8 @@
 /*
  * Copyright (c) 2019 TAOS Data, Inc. <jhtao@taosdata.com>
  *
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
  * This program is free software: you can use, redistribute, and/or modify
  * it under the terms of the GNU Affero General Public License, version 3
  * or later ("AGPL"), as published by the Free Software Foundation.
@@ -14,17 +16,235 @@
  */
 
 #define _DEFAULT_SOURCE
+#include "os.h"
+#include "tanalytics.h"
+#include "ttypes.h"
+#include "tjson.h"
+#include "tglobal.h"
+#include "tutil.h"
 #include "mndAnode.h"
 #include "mndPrivilege.h"
 #include "mndShow.h"
+#include "mndSync.h"
 #include "mndTrans.h"
-#include "tanalytics.h"
-#include "tjson.h"
+#include "ttimer.h"
 
 #ifdef USE_ANALYTICS
 
 #define TSDB_ANODE_VER_NUMBER   1
 #define TSDB_ANODE_RESERVE_SIZE 64
+
+#define MND_ANODE_STATUS_CACHE_TTL_MS    1000
+#define MND_ANODE_FULL_REFRESH_PERIOD_MS 1000
+#define MND_ANODES_STATUS_COL_IDX        2
+#define MND_ANODES_FULL_STATUS_COL_IDX   3
+#define MND_ANODES_FULL_NOTE_COL_IDX     4
+
+// ins_anodes status cache. Caches both success and failure for one second so that multiple
+// rows/pages within the same second reuse one synchronous HTTP probe (design 5.12.2).
+typedef struct {
+  int32_t id;
+  int32_t code;
+  int64_t fetchedMs;
+  char    status[64];
+} SAnodeStatusCacheEntry;
+
+// ins_anodes_full used to refresh the algorithm list (an HTTP call) on the read path. The
+// list is now refreshed by a 1-second background timer; SHOW only reads the in-memory algo
+// list under the anode read latch.
+typedef struct {
+  SHashObj     *pStatusHash;
+  TdThreadMutex mutex;
+  TdThreadCond  cond;
+  bool          syncInited;
+  bool          inited;
+  void         *tmrHandle;
+  tmr_h         fullTimer;
+  int8_t        stopping;
+  int32_t       activeCallbacks;  // timer callbacks currently touching pMnode
+} SAnodeShowMgmt;
+
+static SAnodeShowMgmt gAnodeShowMgmt = {0};
+
+static void mndAnodeFullTimerCb(void *param, void *tmrId);
+static int32_t mndGetAnodeStatus(SAnodeObj *pObj, char *status, int32_t statusLen);
+int32_t updateModelStatus(SAnodeObj *pAnode);
+
+static int32_t mndAnodeShowCacheInit(void) {
+  if (gAnodeShowMgmt.inited) return 0;
+
+  // Initialize synchronization first: an allocation failure below must not leave
+  // the retrieve path locking an uninitialized mutex.
+  if (!gAnodeShowMgmt.syncInited) {
+    if (taosThreadMutexInit(&gAnodeShowMgmt.mutex, NULL) != 0) return TSDB_CODE_FAILED;
+    if (taosThreadCondInit(&gAnodeShowMgmt.cond, NULL) != 0) {
+      (void)taosThreadMutexDestroy(&gAnodeShowMgmt.mutex);
+      return TSDB_CODE_FAILED;
+    }
+    gAnodeShowMgmt.syncInited = true;
+  }
+
+  SHashObj *pHash = taosHashInit(64, taosGetDefaultHashFunction(TSDB_DATA_TYPE_INT), true, HASH_NO_LOCK);
+  if (pHash == NULL) return terrno;
+
+  (void)taosThreadMutexLock(&gAnodeShowMgmt.mutex);
+  gAnodeShowMgmt.stopping = 0;
+  gAnodeShowMgmt.pStatusHash = pHash;
+  gAnodeShowMgmt.inited = true;
+  (void)taosThreadMutexUnlock(&gAnodeShowMgmt.mutex);
+  return 0;
+}
+
+static void mndAnodeShowCacheCleanup(void) {
+  if (!gAnodeShowMgmt.inited) return;
+
+  void *handle = NULL;
+  tmr_h timer = NULL;
+  (void)taosThreadMutexLock(&gAnodeShowMgmt.mutex);
+  gAnodeShowMgmt.stopping = 1;
+  handle = gAnodeShowMgmt.tmrHandle;
+  timer = gAnodeShowMgmt.fullTimer;
+  gAnodeShowMgmt.tmrHandle = NULL;
+  gAnodeShowMgmt.fullTimer = NULL;
+  (void)taosThreadMutexUnlock(&gAnodeShowMgmt.mutex);
+
+  if (timer != NULL) {
+    int32_t stopCode = taosTmrStop(timer);
+    if (stopCode != 0) {
+      mDebug("failed to stop anode full refresh timer since %s", tstrerror(stopCode));
+    }
+  }
+  if (handle != NULL) taosTmrCleanUp(handle);
+
+  (void)taosThreadMutexLock(&gAnodeShowMgmt.mutex);
+  // taosTmrStop/CleanUp do not wait for an already-running callback, and that
+  // callback would otherwise keep using pMnode while the mnode is torn down.
+  while (gAnodeShowMgmt.activeCallbacks > 0) {
+    (void)taosThreadCondWait(&gAnodeShowMgmt.cond, &gAnodeShowMgmt.mutex);
+  }
+  if (gAnodeShowMgmt.pStatusHash != NULL) {
+    taosHashCleanup(gAnodeShowMgmt.pStatusHash);
+    gAnodeShowMgmt.pStatusHash = NULL;
+  }
+  gAnodeShowMgmt.inited = false;
+  (void)taosThreadMutexUnlock(&gAnodeShowMgmt.mutex);
+}
+
+static int32_t mndGetAnodeStatusCached(SAnodeObj *pObj, char *status, int32_t statusLen) {
+  if (!gAnodeShowMgmt.inited || gAnodeShowMgmt.pStatusHash == NULL) {
+    return mndGetAnodeStatus(pObj, status, statusLen);
+  }
+
+  int32_t id = pObj->id;
+  int64_t now = taosGetTimestampMs();
+  int32_t code = 0;
+
+  (void)taosThreadMutexLock(&gAnodeShowMgmt.mutex);
+  SAnodeStatusCacheEntry *p = taosHashGet(gAnodeShowMgmt.pStatusHash, &id, sizeof(id));
+  if (p != NULL && now >= p->fetchedMs && now - p->fetchedMs < MND_ANODE_STATUS_CACHE_TTL_MS) {
+    code = p->code;
+    if (code == 0) {
+      tstrncpy(status, p->status, statusLen);
+    } else {
+      terrno = code;  // keep the caller's error log meaningful on a cached failure
+    }
+    (void)taosThreadMutexUnlock(&gAnodeShowMgmt.mutex);
+    return code;
+  }
+  (void)taosThreadMutexUnlock(&gAnodeShowMgmt.mutex);
+
+  SAnodeStatusCacheEntry entry = {0};
+  entry.id = id;
+  entry.code = mndGetAnodeStatus(pObj, entry.status, sizeof(entry.status));
+  entry.fetchedMs = taosGetTimestampMs();
+
+  (void)taosThreadMutexLock(&gAnodeShowMgmt.mutex);
+  int32_t cacheCode = taosHashPut(gAnodeShowMgmt.pStatusHash, &id, sizeof(id), &entry, sizeof(entry));
+  (void)taosThreadMutexUnlock(&gAnodeShowMgmt.mutex);
+  if (cacheCode != 0) {
+    // The status itself was probed successfully; a failed cache insert only
+    // costs the next caller another probe.
+    mDebug("anode:%d, failed to cache show status since %s", id, tstrerror(cacheCode));
+  }
+
+  code = entry.code;
+  if (code == 0) tstrncpy(status, entry.status, statusLen);
+  return code;
+}
+
+// Refresh every anode's algorithm list off the read path. updateModelStatus takes the anode
+// write latch internally and never touches the sdb, so a failed probe cannot abort anything.
+static void mndAnodeFullRefreshAll(SMnode *pMnode) {
+  SSdb      *pSdb = pMnode->pSdb;
+  void      *pIter = NULL;
+  SAnodeObj *pObj = NULL;
+
+  while (1) {
+    pIter = sdbFetch(pSdb, SDB_ANODE, pIter, (void **)&pObj);
+    if (pIter == NULL) break;
+
+    int32_t code = updateModelStatus(pObj);
+    if (code != 0) {
+      mDebug("anode:%d, background algorithm refresh failed since %s", pObj->id, tstrerror(code));
+    }
+
+    sdbRelease(pSdb, pObj);
+  }
+}
+
+static void mndAnodeFullTimerCb(void *param, void *tmrId) {
+  SMnode *pMnode = (SMnode *)param;
+
+  (void)taosThreadMutexLock(&gAnodeShowMgmt.mutex);
+  if (gAnodeShowMgmt.stopping) {
+    (void)taosThreadMutexUnlock(&gAnodeShowMgmt.mutex);
+    return;
+  }
+  // Registered before touching pMnode: cleanup waits for this to drop to zero
+  // before letting the mnode be torn down.
+  gAnodeShowMgmt.activeCallbacks++;
+  (void)taosThreadMutexUnlock(&gAnodeShowMgmt.mutex);
+
+  // Only the leader serves SHOW ANODES FULL; followers must not probe the anodes.
+  if (mndIsLeader(pMnode)) {
+    mndAnodeFullRefreshAll(pMnode);
+  }
+
+  (void)taosThreadMutexLock(&gAnodeShowMgmt.mutex);
+  gAnodeShowMgmt.activeCallbacks--;
+  if (gAnodeShowMgmt.activeCallbacks == 0) {
+    (void)taosThreadCondSignal(&gAnodeShowMgmt.cond);
+  }
+  if (!gAnodeShowMgmt.stopping && gAnodeShowMgmt.tmrHandle != NULL) {
+    int32_t resetCode = taosTmrReset(mndAnodeFullTimerCb, MND_ANODE_FULL_REFRESH_PERIOD_MS, pMnode,
+                                     gAnodeShowMgmt.tmrHandle, &gAnodeShowMgmt.fullTimer);
+    if (resetCode != 0 || gAnodeShowMgmt.fullTimer == NULL) {
+      mDebug("anode full algorithm refresh timer could not be rescheduled since %s, code:%d",
+             tstrerror(resetCode), resetCode);
+      gAnodeShowMgmt.tmrHandle = NULL;
+    }
+  }
+  (void)taosThreadMutexUnlock(&gAnodeShowMgmt.mutex);
+}
+
+static int32_t mndAnodeShowMgmtInit(SMnode *pMnode) {
+  int32_t code = mndAnodeShowCacheInit();
+  if (code != 0) return code;
+  if (gAnodeShowMgmt.tmrHandle != NULL) return 0;  // already started
+
+  gAnodeShowMgmt.tmrHandle = taosTmrInit(16, 100, MND_ANODE_FULL_REFRESH_PERIOD_MS, "mnd-anode-full");
+  if (gAnodeShowMgmt.tmrHandle != NULL) {
+    gAnodeShowMgmt.fullTimer =
+        taosTmrStart(mndAnodeFullTimerCb, MND_ANODE_FULL_REFRESH_PERIOD_MS, pMnode, gAnodeShowMgmt.tmrHandle);
+    if (gAnodeShowMgmt.fullTimer == NULL) {
+      taosTmrCleanUp(gAnodeShowMgmt.tmrHandle);
+      gAnodeShowMgmt.tmrHandle = NULL;
+    }
+  } else {
+    mDebug("anode full algorithm refresh timer unavailable, falling back to read-path refresh");
+  }
+  return 0;
+}
 
 static SSdbRaw *mndAnodeActionEncode(SAnodeObj *pObj);
 static SSdbRow *mndAnodeActionDecode(SSdbRaw *pRaw);
@@ -63,10 +283,20 @@ int32_t mndInitAnode(SMnode *pMnode) {
   mndAddShowRetrieveHandle(pMnode, TSDB_MGMT_TABLE_ANODE_FULL, mndRetrieveAnodesFull);
   mndAddShowFreeIterHandle(pMnode, TSDB_MGMT_TABLE_ANODE_FULL, mndCancelGetNextAnodeFull);
 
-  return sdbSetTable(pMnode->pSdb, table);
+  int32_t code = sdbSetTable(pMnode->pSdb, table);
+  if (code != 0) return code;
+
+  code = mndAnodeShowMgmtInit(pMnode);
+  if (code != 0) {
+    // A cache/timer failure must not prevent the mnode from starting; the show paths fall
+    // back to their previous behavior when the cache or timer is unavailable.
+    mDebug("failed to initialize anode show management since %s", tstrerror(code));
+    terrno = 0;
+  }
+  return 0;
 }
 
-void mndCleanupAnode(SMnode *pMnode) {}
+void mndCleanupAnode(SMnode *pMnode) { mndAnodeShowCacheCleanup(); }
 
 SAnodeObj *mndAcquireAnode(SMnode *pMnode, int32_t anodeId) {
   SAnodeObj *pObj = sdbAcquire(pMnode->pSdb, SDB_ANODE, &anodeId);
@@ -322,6 +552,16 @@ static int32_t mndCreateAnode(SMnode *pMnode, SRpcMsg *pReq, SMCreateAnodeReq *p
   if (anodeObj.url == NULL) goto _OVER;
   (void)memcpy(anodeObj.url, pCreate->url, pCreate->urlLen);
 
+  if (strncasecmp(anodeObj.url, "http://", 7) != 0 && strncasecmp(anodeObj.url, "https://", 8) != 0) {
+    code = TSDB_CODE_MND_ANODE_INVALID_PROTOCOL;
+    goto _OVER;
+  }
+
+  if (!tsAnodeAllowInternalUrl && taosIsPrivateUrl(anodeObj.url)) {
+    code = TSDB_CODE_MND_ANODE_BLOCKED_URL;
+    goto _OVER;
+  }
+
   code = mndGetAnodeAlgoList(anodeObj.url, &anodeObj);
   if (code != 0) goto _OVER;
 
@@ -375,7 +615,8 @@ static int32_t mndProcessCreateAnodeReq(SRpcMsg *pReq) {
   SAnodeObj       *pObj = NULL;
   SMCreateAnodeReq createReq = {0};
 
-  if ((code = grantCheck(TSDB_GRANT_TD_GPT)) != TSDB_CODE_SUCCESS) {
+  // Only the anode count limit applies: an expired license must not block deploying TDgpt.
+  if ((code = grantCheck(TSDB_GRANT_TD_GPT_NUM)) != TSDB_CODE_SUCCESS) {
     mError("failed to create anode, code:%s", tstrerror(code));
     goto _OVER;
   }
@@ -468,11 +709,6 @@ static int32_t mndProcessUpdateAnodeReq(SRpcMsg *pReq) {
   int32_t          code = -1;
   SAnodeObj       *pObj = NULL;
   SMUpdateAnodeReq updateReq = {0};
-
-  if ((code = grantCheckExpire(TSDB_GRANT_TD_GPT)) != TSDB_CODE_SUCCESS) {
-    mError("failed to update anode, grant expired, code:%s", tstrerror(code));
-    goto _OVER;
-  }
 
   TAOS_CHECK_GOTO(tDeserializeSMUpdateAnodeReq(pReq->pCont, pReq->contLen, &updateReq), NULL, _OVER);
   TAOS_CHECK_GOTO(mndCheckOperPrivilege(pMnode, RPC_MSG_USER(pReq), RPC_MSG_TOKEN(pReq), MND_OPER_UPDATE_ANODE), NULL, _OVER);
@@ -602,12 +838,7 @@ static int32_t mndRetrieveAnodes(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pB
   char       buf[TSDB_ANALYTIC_ANODE_URL_LEN + VARSTR_HEADER_SIZE];
   char       status[64];
   int32_t    code = 0;
-
-  code = grantCheckExpire(TSDB_GRANT_TD_GPT);
-  if (code != 0) {
-    mError("TDgpt/anode grant expired");
-    return numOfRows;
-  }
+  bool       needStatus = mndShowColRequested(pShow, MND_ANODES_STATUS_COL_IDX);
 
   while (numOfRows < rows) {
     pShow->pIter = sdbFetch(pSdb, SDB_ANODE, pShow->pIter, (void **)&pObj);
@@ -623,15 +854,20 @@ static int32_t mndRetrieveAnodes(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pB
     code = colDataSetVal(pColInfo, numOfRows, (const char *)buf, false);
     if (code != 0) goto _end;
 
-    status[0] = 0;
-    if (mndGetAnodeStatus(pObj, status, 64) == 0) {
-      STR_TO_VARSTR(buf, status);
-    } else {
-      STR_TO_VARSTR(buf, "offline");
-    }
     pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
-    code = colDataSetVal(pColInfo, numOfRows, buf, false);
-    if (code != 0) goto _end;
+    if (!needStatus) {
+      // Skip the synchronous HTTP probe entirely when the column is not projected.
+      colDataSetNULL(pColInfo, numOfRows);
+    } else {
+      status[0] = 0;
+      if (mndGetAnodeStatusCached(pObj, status, 64) == 0) {
+        STR_TO_VARSTR(buf, status);
+      } else {
+        STR_TO_VARSTR(buf, "offline");
+      }
+      code = colDataSetVal(pColInfo, numOfRows, buf, false);
+      if (code != 0) goto _end;
+    }
 
     pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
     code = colDataSetVal(pColInfo, numOfRows, (const char *)&pObj->createdTime, false);
@@ -646,7 +882,10 @@ static int32_t mndRetrieveAnodes(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pB
   }
 
 _end:
-  if (code != 0) sdbRelease(pSdb, pObj);
+  if (code != 0) {
+    sdbRelease(pSdb, pObj);
+    return code;
+  }
 
   pShow->numOfRows += numOfRows;
   return numOfRows;
@@ -669,6 +908,10 @@ void mndRetrieveAlgoList(SMnode* pMnode, SArray* pFc, SArray* pAd) {
       break;
     }
 
+    // The refresher swaps algo status/note under the write latch, so take the read latch
+    // while the entries are copied out.
+    taosRLockLatch(&pObj->lock);
+
     if (pObj->numOfAlgos >= ANALY_ALGO_TYPE_END) {
       if (pObj->algos[ANALY_ALGO_TYPE_ANOMALY_DETECT] != NULL) {
         void* p = taosArrayAddAll(pAd, pObj->algos[ANALY_ALGO_TYPE_ANOMALY_DETECT]);
@@ -684,6 +927,8 @@ void mndRetrieveAlgoList(SMnode* pMnode, SArray* pFc, SArray* pAd) {
         }
       }
     }
+
+    taosRUnLockLatch(&pObj->lock);
 
     sdbRelease(pSdb, pObj);
   }
@@ -746,6 +991,36 @@ int32_t updateModelStatus(SAnodeObj *pAnode) {
   return code;
 }
 
+// Algorithm names are persisted, but their status/note are not: they are filled from the
+// anode's /list endpoint. The background timer normally fills them within one second, so a
+// SHOW that arrives earlier (right after CREATE ANODE, or after an mnode restart) must
+// refresh synchronously instead of reporting the persisted-but-empty status as UNAVAIL.
+static bool mndAnodeAlgoStatusReady(SAnodeObj *pObj) {
+  bool    ready = true;
+  int32_t total = 0;
+
+  taosRLockLatch(&pObj->lock);
+  for (int32_t t = 0; t < pObj->numOfAlgos && ready; ++t) {
+    SArray *algos = pObj->algos[t];
+    if (algos == NULL) continue;
+
+    for (int32_t a = 0; a < (int32_t)taosArrayGetSize(algos); ++a) {
+      SAnodeAlgo *algo = taosArrayGet(algos, a);
+      if (algo == NULL) continue;
+
+      total++;
+      if (algo->pStatus == NULL) {
+        ready = false;
+        break;
+      }
+    }
+  }
+  taosRUnLockLatch(&pObj->lock);
+
+  // An anode with no algorithms at all also keeps the old synchronous refresh.
+  return ready && total > 0;
+}
+
 static int32_t mndRetrieveAnodesFull(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBlock, int32_t rows) {
   SMnode *   pMnode = pReq->info.node;
   SSdb *     pSdb = pMnode->pSdb;
@@ -754,11 +1029,9 @@ static int32_t mndRetrieveAnodesFull(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock
   SAnodeObj *pObj = NULL;
   char       buf[TSDB_ANALYTIC_ALGO_NAME_LEN + VARSTR_HEADER_SIZE] = {0};
   int32_t    code = 0;
-
-  if ((code = grantCheckExpire(TSDB_GRANT_TD_GPT)) != TSDB_CODE_SUCCESS) {
-    mError("failed to retrieve anodes info, grant expired, code:%s", tstrerror(code));
-    return numOfRows;
-  }
+  bool       needStatus = mndShowColRequested(pShow, MND_ANODES_FULL_STATUS_COL_IDX);
+  bool       needNote = mndShowColRequested(pShow, MND_ANODES_FULL_NOTE_COL_IDX);
+  bool       lockHeld = false;
 
   while (numOfRows < rows) {
     pShow->pIter = sdbFetch(pSdb, SDB_ANODE, pShow->pIter, (void **)&pObj);
@@ -766,7 +1039,44 @@ static int32_t mndRetrieveAnodesFull(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock
       break;
     }
 
-    code = updateModelStatus(pObj);
+    // The algorithm list is refreshed by the background timer. The read path keeps the old
+    // synchronous refresh when no timer could be started, and otherwise only until the timer
+    // (or a previous SHOW) has filled the per-algorithm status at least once. A failed
+    // refresh never aborts the retrieve.
+    bool timerActive = false;
+    // syncInited is false only if initializing the mutex itself failed; in that
+    // case the timer was never started, so fall back without touching the mutex.
+    if (gAnodeShowMgmt.syncInited) {
+      (void)taosThreadMutexLock(&gAnodeShowMgmt.mutex);
+      timerActive = (gAnodeShowMgmt.tmrHandle != NULL && gAnodeShowMgmt.stopping == 0);
+      (void)taosThreadMutexUnlock(&gAnodeShowMgmt.mutex);
+    }
+    if (!timerActive || ((needStatus || needNote) && !mndAnodeAlgoStatusReady(pObj))) {
+      int32_t statusCode = updateModelStatus(pObj);
+      if (statusCode != 0) {
+        mError("anode:%d, failed to update model status since %s", pObj->id, tstrerror(statusCode));
+      }
+    }
+
+    // Read a consistent snapshot: the refresher swaps algo status/note under the write latch.
+    taosRLockLatch(&pObj->lock);
+    lockHeld = true;
+
+    int32_t totalAlgos = 0;
+    for (int32_t t = 0; t < pObj->numOfAlgos; ++t) {
+      if (pObj->algos[t] != NULL) {
+        totalAlgos += (int32_t)taosArrayGetSize(pObj->algos[t]);
+      }
+    }
+
+    if (totalAlgos > 0) {
+      pBlock->info.rows = numOfRows;
+      code = blockDataEnsureCapacity(pBlock, numOfRows + totalAlgos);
+      if (code != 0) {
+        mError("anode:%d, failed to ensure block data capacity since %s", pObj->id, tstrerror(code));
+        break;
+      }
+    }
 
     for (int32_t t = 0; t < pObj->numOfAlgos; ++t) {
       SArray *algos = pObj->algos[t];
@@ -780,38 +1090,59 @@ static int32_t mndRetrieveAnodesFull(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock
         if (code != 0) goto _end;
 
         // type
-        STR_TO_VARSTR(buf, taosAnalysisAlgoType(t));
+        STR_WITH_MAXSIZE_TO_VARSTR(buf, taosAnalysisAlgoType(t), sizeof(buf));
         pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
         code = colDataSetVal(pColInfo, numOfRows, buf, false);
         if (code != 0) goto _end;
 
         // name
-        STR_TO_VARSTR(buf, algo->name);
+        STR_WITH_MAXSIZE_TO_VARSTR(buf, algo->name, sizeof(buf));
         pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
         code = colDataSetVal(pColInfo, numOfRows, buf, false);
         if (code != 0) goto _end;
 
         // status
-        STR_TO_VARSTR(buf, algo->pStatus == NULL ? "UNAVAIL" : algo->pStatus);
         pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
-        code = colDataSetVal(pColInfo, numOfRows, buf, false);
-        if (code != 0) goto _end;
+        if (!needStatus) {
+          colDataSetNULL(pColInfo, numOfRows);
+        } else {
+          STR_WITH_MAXSIZE_TO_VARSTR(buf, algo->pStatus == NULL ? "UNAVAIL" : algo->pStatus, sizeof(buf));
+          code = colDataSetVal(pColInfo, numOfRows, buf, false);
+          if (code != 0) goto _end;
+        }
 
         // note
-        STR_TO_VARSTR(buf, algo->pNote == NULL ? "" : algo->pNote);
         pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
-        code = colDataSetVal(pColInfo, numOfRows, buf, false);
-        if (code != 0) goto _end;
+        if (!needNote) {
+          colDataSetNULL(pColInfo, numOfRows);
+        } else {
+          STR_WITH_MAXSIZE_TO_VARSTR(buf, algo->pNote == NULL ? "" : algo->pNote, sizeof(buf));
+          code = colDataSetVal(pColInfo, numOfRows, buf, false);
+          if (code != 0) goto _end;
+        }
 
         numOfRows++;
       }
     }
 
+    taosRUnLockLatch(&pObj->lock);
+    lockHeld = false;
     sdbRelease(pSdb, pObj);
   }
 
 _end:
-  if (code != 0) sdbRelease(pSdb, pObj);
+  if (lockHeld) {
+    taosRUnLockLatch(&pObj->lock);
+    lockHeld = false;
+  }
+  if (code != 0) {
+    sdbRelease(pSdb, pObj);
+    if (pShow->pIter != NULL) {
+      sdbCancelFetch(pSdb, pShow->pIter);
+      pShow->pIter = NULL;
+    }
+    return code;
+  }
 
   pShow->numOfRows += numOfRows;
   return numOfRows;
@@ -835,6 +1166,7 @@ static int32_t mndDecodeAlgoList(SJson *pJson, SAnodeObj *pObj) {
 
   code = tjsonGetDoubleValue(pJson, "version", &tmp);
   pObj->version = (int32_t)(tmp * 1000);
+
 #if 0
   if (code < 0) return TSDB_CODE_INVALID_JSON_FORMAT;
   if (pObj->version <= 0) return TSDB_CODE_MND_ANODE_INVALID_VERSION;
@@ -859,10 +1191,11 @@ static int32_t mndDecodeAlgoList(SJson *pJson, SAnodeObj *pObj) {
 
     code = tjsonGetStringValue2(detail, "type", buf, tListLen(buf));
     if (code < 0) return TSDB_CODE_INVALID_JSON_FORMAT;
-    EAnalyAlgoType type = taosAnalyAlgoInt(buf);
 
+    EAnalyAlgoType type = taosAnalyAlgoInt(buf);
     if (type < ANALY_ALGO_TYPE_ANOMALY_DETECT || type >= ANALY_ALGO_TYPE_END) {
-      return TSDB_CODE_MND_ANODE_INVALID_ALGO_TYPE;
+      mError("invalid algo type:%s for detail index:%d, discard and continue", buf, d);
+      continue;
     }
 
     SJson *algos = tjsonGetObjectItem(detail, "algo");
@@ -1040,8 +1373,12 @@ _OVER:
 
 #else
 
-static int32_t mndProcessUnsupportReq(SRpcMsg *pReq) { return TSDB_CODE_OPS_NOT_SUPPORT; }
+static int32_t mndProcessUnsupportReq(SRpcMsg *pReq) {
+  mError("failed to process unsupported req since %s", tstrerror(TSDB_CODE_OPS_NOT_SUPPORT));
+  return TSDB_CODE_OPS_NOT_SUPPORT;
+}
 static int32_t mndRetrieveUnsupport(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBlock, int32_t rows) {
+  mError("failed to retrieve unsupported data since %s", tstrerror(TSDB_CODE_OPS_NOT_SUPPORT));
   return TSDB_CODE_OPS_NOT_SUPPORT;
 }
 

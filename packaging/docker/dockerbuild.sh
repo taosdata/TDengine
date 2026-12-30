@@ -1,5 +1,19 @@
 #!/bin/bash
+
+# Copyright (c) 2020 TAOS Data, Inc. <jhtao@taosdata.com>
 #
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# This program is free software: you can use, redistribute, and/or modify
+# it under the terms of the GNU Affero General Public License, version 3
+# or later ("AGPL"), as published by the Free Software Foundation.
+#
+# This program is distributed in the hope that it will be useful, but WITHOUT
+# ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+# FITNESS FOR A PARTICULAR PURPOSE.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program. If not, see <http://www.gnu.org/licenses/>.
 
 set -e
 #set -x
@@ -86,6 +100,12 @@ do
 done
 
 
+if [ "$cloudBuild" != "y" ]; then
+  echo "Legacy TSDB Docker builds are retired. Use packaging/docker/v3/tsdb/README.md." >&2
+  exit 1
+fi
+
+
 # Check_version()
 # {
 # }
@@ -117,7 +137,7 @@ echo "$(pwd)"
 echo "====NOTES: ${pkgFile} must be in the same directory as dockerbuild.sh===="
 
 scriptDir=$(dirname $(readlink -f $0))
-communityDir=${scriptDir}/../../../community
+communityDir=$(cd "${scriptDir}/../.." && pwd)
 DockerfilePath=${communityDir}/packaging/docker/
 if [ "$cloudBuild" == "y" ]; then
   communityArchiveDir=/nas/TDengine/v$version/cloud
@@ -126,9 +146,6 @@ if [ "$cloudBuild" == "y" ]; then
   else
     Dockerfile=${communityDir}/packaging/docker/DockerfileCloud
   fi
-else
-  communityArchiveDir=/nas/TDengine/v$version/community
-  Dockerfile=${communityDir}/packaging/docker/Dockerfile
 fi
 cd ${scriptDir}
 cp -f ${communityArchiveDir}/${pkgFile}  .
@@ -145,24 +162,11 @@ else
     echo "Unknown cpuType: ${cpuType}"
     exit 1
 fi
-# check the tdengine cloud base image existed or not
 if [ "$cloudBuild" == "y" ]; then
   if [ -n "$tdgptPkgFile" ];then
-    CloudBase=$(docker images | grep tdengine/tdengine-cloud-tdgpt-base ||:)
-    if [[ "$CloudBase" == "" ]]; then
-      echo "Rebuild tdengine cloud tdgpt base image..."
-      docker build --rm -f "${communityDir}/packaging/docker/DockerfileCloudTDgpt.base" -t tdengine/tdengine-cloud-tdgpt-base "." --build-arg cpuType=${cpuTypeAlias}
-    else
-      echo "Already found tdengine cloud tdgpt base image"
-    fi
+    docker build --rm -f "${communityDir}/packaging/docker/DockerfileCloudTDgpt.base" -t tdengine/tdengine-cloud-tdgpt-base "." --build-arg cpuType=${cpuTypeAlias}
   else
-    CloudBase=$(docker images | grep tdengine/tdengine-cloud-base ||:)
-    if [[ "$CloudBase" == "" ]]; then
-      echo "Rebuild tdengine cloud base image..."
-      docker build --rm -f "${communityDir}/packaging/docker/DockerfileCloud.base" -t tdengine/tdengine-cloud-base "." --build-arg cpuType=${cpuTypeAlias}
-    else
-      echo "Already found tdengine cloud base image"
-    fi
+    docker build --rm -f "${communityDir}/packaging/docker/DockerfileCloud.base" -t tdengine/tdengine-cloud-base "." --build-arg cpuType=${cpuTypeAlias}
   fi
 fi
 

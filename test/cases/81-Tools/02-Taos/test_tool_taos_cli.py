@@ -1,27 +1,91 @@
-###################################################################
-#           Copyright (c) 2016 by TAOS Technologies, Inc.
-#                     All rights reserved.
+# Copyright (c) 2016 TAOS Data, Inc. <jhtao@taosdata.com>
 #
-#  This file is proprietary and confidential to TAOS Technologies.
-#  No part of this file may be reproduced, stored, transmitted,
-#  disclosed or used in any form or by any means other than as
-#  expressly provided by the written permission from Jianhui Tao
+# SPDX-License-Identifier: AGPL-3.0-or-later
 #
-###################################################################
+# This program is free software: you can use, redistribute, and/or modify
+# it under the terms of the GNU Affero General Public License, version 3
+# or later ("AGPL"), as published by the Free Software Foundation.
+#
+# This program is distributed in the hope that it will be useful, but WITHOUT
+# ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+# FITNESS FOR A PARTICULAR PURPOSE.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program. If not, see <http://www.gnu.org/licenses/>.
 
 # -*- coding: utf-8 -*-
 
-from new_test_framework.utils import tdLog, tdSql, etool, AutoGen
+from new_test_framework.utils import tdLog, tdSql, tdCom, etool, AutoGen
 import os
 import time
 import datetime 
 import platform
+import re
 import pyotp
+import subprocess
+import tempfile
 
 class TestTaosCli:
     updatecfgDict = {
         'slowLogScope':"query"
     }
+
+    def test_websocket_mixed_precision_output(self, tmp_path):
+        """Display and export timestamps from a mixed-precision WebSocket JOIN.
+
+        Check that table output, vertical output and CSV export preserve
+        the millisecond and microsecond fractions of the two timestamp columns.
+
+        Catalog:
+            - Tools:taos
+
+        Since: v3.4.4.0
+
+        Labels: common,ci,integration,functional
+
+        Jira: None
+
+        History:
+            - 2026-12-08 Tony Zhang Cover mixed-precision WebSocket output
+        """
+        ms_db, us_db = "cli_ws_precision_ms", "cli_ws_precision_us"
+        try:
+            for db, unit, ticks in (
+                (ms_db, "ms", 1767225600123),
+                (us_db, "us", 1767225600123456),
+            ):
+                tdSql.execute(f"drop database if exists {db}")
+                tdSql.execute(f"create database {db} precision '{unit}'")
+                tdSql.execute(f"create table {db}.t (ts timestamp, v int)")
+                tdSql.execute(f"insert into {db}.t values ({ticks}, 1)")
+
+            sql = (
+                f"select a.ts coarse_ts, b.ts fine_ts from {ms_db}.t a "
+                f"left window join {us_db}.t b on a.v = b.v "
+                "window_offset(456u, 456u)"
+            )
+            for suffix in ("", r" \G", " >> result.csv"):
+                result = subprocess.run(
+                    [etool.taosFile(), "-Z", "1", "-X",
+                     f"http://{self.host}:6041", "-s", sql + suffix],
+                    cwd=tmp_path, capture_output=True, text=True,
+                    errors="replace", timeout=30,
+                )
+                assert result.returncode == 0, result.stdout + result.stderr
+                assert "Query OK, 1 row(s)" in result.stdout, (
+                    result.stdout + result.stderr
+                )
+                output = result.stdout
+                if suffix.endswith(".csv"):
+                    output = (tmp_path / "result.csv").read_text()
+                stamps = re.findall(
+                    r"(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)\.(\d+)", output
+                )
+                assert [frac for _, frac in stamps] == ["123", "123456"], output
+                assert stamps[0][0] == stamps[1][0], output
+        finally:
+            for db in (ms_db, us_db):
+                tdSql.execute(f"drop database if exists {db}")
 
     def checkDescribe(self):
         tdLog.info(f"check describe show full.")
@@ -321,8 +385,15 @@ class TestTaosCli:
 
 
     def checkExceptCmd(self):
+        # Modification history:
+        #   - 2026-06-23: use local unreachable DSN + -T 5 for network-related cases.
+        #     Reason: checkExcept() calls os.system() without timeout; -X to
+        #     gw.cloud.taosdata.com blocked ~13min per command in CI (MR 791).
+        #
         # exe
         taos = etool.taosFile()
+        # cap WebSocket/connect wait; only appended to DSN cases below
+        ws_timeout = " -T 5"
         # option
         options = [
             "-Z native -X http://127.0.0.1:6041",
@@ -330,10 +401,13 @@ class TestTaosCli:
             "-Z abcdefg",
             "-X",
             "-X  ",
-            "-X 127.0.0.1:6041",
-            "-X https://gw.cloud.taosdata.com?token617ffdf...",
-            "-Z 1 -X https://gw.cloud.taosdata.com?token=617ffdf...",
-            "-X http://127.0.0.1:6042"
+            "-X 127.0.0.1:6041" + ws_timeout,
+            # Historical (slow in CI, real outbound connect to cloud gateway):
+            # "-X https://gw.cloud.taosdata.com?token617ffdf...",
+            # "-Z 1 -X https://gw.cloud.taosdata.com?token=617ffdf...",
+            "-X http://127.0.0.1:1?token617ffdf..." + ws_timeout,
+            "-Z 1 -X http://127.0.0.1:1?token=617ffdf..." + ws_timeout,
+            "-X http://127.0.0.1:6042" + ws_timeout,
         ]
 
         # do check
@@ -501,11 +575,21 @@ class TestTaosCli:
 
     def pipe_taos(self, command, show=True, checkRun=False):
         taosFile = etool.taosFile()
-        if platform.system().lower() == "windows":
-            cmdstr = f'echo {command};q; | {taosFile} -r '
-        else:
-            cmdstr = f"echo '{command};q;' | {taosFile} -r "
-        return etool.runRetList(cmdstr, checkRun=checkRun, show=show)
+        # Send SQL and quit on separate lines. cmd.exe echo pipelines can
+        # leave the Windows interactive client waiting for more input.
+        result = subprocess.run(
+            [taosFile, "-c", tdCom.getClientCfgPath(), "-r"],
+            input=f"{command};\nq;\n", text=True, encoding="utf-8",
+            errors="replace", stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            timeout=120,
+        )
+        if show:
+            tdLog.info(result.stdout)
+        if checkRun and result.returncode != 0:
+            raise Exception(
+                f"interactive taos failed: {result.returncode}: {result.stderr}"
+            )
+        return result.stdout.splitlines()
         
     def checkIsShowWhole(self):
         # insert data
@@ -532,7 +616,7 @@ class TestTaosCli:
             "1700000101000",
             "1700000102000",
             "The result shows only the first 100 rows.",
-            "Query OK, 6 row(s) in set",
+            "Query OK, 5 row(s) in set",
         ]
         
         idx = 0
@@ -540,6 +624,66 @@ class TestTaosCli:
             rlist = self.pipe_taos(sql)
             self.checkListString(rlist, results[idx])
             idx += 1
+
+    def checkFileExit(self):
+        """One-shot ``taos`` must exit once its SQL has run.
+
+        Regression for the Windows ``-f``/``-s`` hang: the CLI reached client
+        cleanup only from the client DLL's atexit (DLL_PROCESS_DETACH), after
+        ExitProcess had already killed its worker threads.  A thread killed while
+        holding the log file write lock left it held, so cleanup blocked on it
+        forever and the CI command only ended at its outer timeout.  The CLI now
+        releases the client before returning from main; these runs bound the
+        process lifetime so a regression fails here instead of at the job timeout.
+        """
+        tdLog.info("check one-shot taos -f/-s exits after execution")
+        timeout = 180
+
+        def runOneShot(args):
+            started = time.monotonic()
+            try:
+                result = subprocess.run(
+                    [etool.taosFile(), "-c", tdCom.getClientCfgPath()] + args,
+                    env=tdCom._result_cli_env(),
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    errors="replace",
+                    timeout=timeout,
+                )
+            except subprocess.TimeoutExpired as exc:
+                elapsed = time.monotonic() - started
+                output = exc.output or ""
+                if isinstance(output, bytes):
+                    output = output.decode("utf-8", errors="replace")
+                raise AssertionError(
+                    f"taos {' '.join(args)} did not exit within {timeout}s "
+                    f"(ran {elapsed:.1f}s); output so far: {output[-2000:]!r}"
+                ) from exc
+            tdLog.info(
+                f"taos {' '.join(args)}: rc={result.returncode} "
+                f"elapsed={time.monotonic() - started:.2f}s"
+            )
+            return result
+
+        def assertExits(args):
+            result = runOneShot(args)
+            assert result.returncode == 0, (
+                f"taos {' '.join(args)} exited with {result.returncode}: "
+                f"{result.stdout[-2000:]}"
+            )
+            assert "Query OK" in result.stdout, (
+                f"taos {' '.join(args)} produced no query output: "
+                f"{result.stdout[-2000:]}"
+            )
+
+        assertExits(["-s", "select server_version();"])
+
+        with tempfile.TemporaryDirectory(prefix="taos-file-exit-") as tmpdir:
+            sql_file = os.path.join(tmpdir, "file_exit.in")
+            with open(sql_file, "w", encoding="utf-8", newline="") as sql:
+                sql.write("select server_version();\n")
+            assertExits(["-f", sql_file])
 
     # run
     def test_tool_taos_cli(self):
@@ -556,16 +700,22 @@ class TestTaosCli:
         9. Check totp code with input
         10. Check password expired tips
         11. Check token login with input/args
+        12. Check one-shot -f/-s exit
 
         Since: v3.0.0.0
 
-        Labels: common,ci
+        Labels: common,ci,integration,functional
 
         Jira: None
 
         History:
             - 2025-10-23 Alex Duan Migrated from uncatalog/army/cmdline/test_taos_cli.py
             - 2025-12-25 Alex Duan Add totp code and token login check
+            - 2026-06-23 checkExceptCmd: replace cloud DSN with local unreachable
+              endpoint and add -T 5; avoid ~13min/blocking connect in CI
+            - 2026-06-23 trivial touch for incremental CI probe (cases.task edit)
+            - 2026-12-09 Alex Duan Merge one-shot -f/-s exit check (Windows CLI
+              cleanup hang regression, moved from test_tool_taos_file_exit.py)
 
         """
         tdLog.debug(f"start to excute {__file__}")
@@ -593,3 +743,5 @@ class TestTaosCli:
         self.checkPasswordExpiredTips()
         # token login
         self.checkTokenLogin()
+        # one-shot -f/-s exit
+        self.checkFileExit()

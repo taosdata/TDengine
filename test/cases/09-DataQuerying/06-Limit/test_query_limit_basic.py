@@ -1,3 +1,18 @@
+# Copyright (c) 2025 TAOS Data, Inc. <jhtao@taosdata.com>
+#
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# This program is free software: you can use, redistribute, and/or modify
+# it under the terms of the GNU Affero General Public License, version 3
+# or later ("AGPL"), as published by the Free Software Foundation.
+#
+# This program is distributed in the hope that it will be useful, but WITHOUT
+# ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+# FITNESS FOR A PARTICULAR PURPOSE.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program. If not, see <http://www.gnu.org/licenses/>.
+
 from new_test_framework.utils import tdLog, tdSql, tdStream, sc, clusterComCheck, etool
 import time
 
@@ -61,7 +76,7 @@ class TestLimit:
 
         Since: v3.0.0.0
 
-        Labels: common,ci
+        Labels: common,ci,integration,functional
 
         Jira: None
 
@@ -279,7 +294,8 @@ class TestLimit:
 
         tdSql.error(f"select * from {tb} limit")
         tdSql.error(f"select * from {tb} offset")
-        tdSql.error(f"select * from {tb} offset 1")
+        tdSql.query(f"select * from {tb} offset 1")
+        tdSql.checkRows(rowNum - 1)
         tdSql.error(f"select * from {tb} offset 1 limit 5")
         tdSql.error(f"select * from {tb} offset 1 limit -1")
 
@@ -1130,14 +1146,14 @@ class TestLimit:
         tdSql.checkData(2, 9, 3)
 
         tdSql.query(
-            f"select _wstart, max(c1), min(c2), avg(c3), sum(c5), spread(c6), first(c7), last(c8), first(c9), t1 from {stb} where ts >= {ts0} and ts <= {tsu} and t1 > 1 and t1 < 5 and c1 > 0 and c2 < 9 and c3 > 1 and c4 < 7 and c5 > 4  partition by t1 interval(5m) order by t1 desc limit 3 offset 1"
+            f"select _wstart, max(c1), min(c2), avg(c3), sum(c5), spread(c6), first(c7), last(c8), first(c9), t1 from {stb} where ts >= {ts0} and ts <= {tsu} and t1 > 1 and t1 < 5 and c1 > 0 and c2 < 9 and c3 > 1 and c4 < 7 and c5 > 4  partition by t1 interval(5m) order by t1 desc, max(c1) asc limit 3 offset 1"
         )
         tdSql.checkRows(3)
         tdSql.checkData(0, 1, 6)
         tdSql.checkData(0, 9, 4)
 
         tdSql.query(
-            f"select _wstart, max(c1), min(c2), avg(c3), sum(c5), spread(c6), first(c7), last(c8), first(c9), t1 from {stb} where ts >= {ts0} and ts <= {tsu} and t1 > 1 and t1 < 5 and c1 > 0 and c2 < 9 and c3 > 1 and c4 < 7 and c5 > 4  partition by t1 interval(5m) order by t1 desc limit 1 offset 0"
+            f"select _wstart, max(c1), min(c2), avg(c3), sum(c5), spread(c6), first(c7), last(c8), first(c9), t1 from {stb} where ts >= {ts0} and ts <= {tsu} and t1 > 1 and t1 < 5 and c1 > 0 and c2 < 9 and c3 > 1 and c4 < 7 and c5 > 4  partition by t1 interval(5m) order by t1 desc, max(c1) asc limit 1 offset 0"
         )
         tdSql.checkRows(1)
         tdSql.checkData(0, 1, 5)
@@ -1478,7 +1494,8 @@ class TestLimit:
 
         tdSql.error(f"select * from {tb} limit")
         tdSql.error(f"select * from {tb} offset")
-        tdSql.error(f"select * from {tb} offset 1")
+        tdSql.query(f"select * from {tb} offset 1")
+        tdSql.checkRows(rowNum - 1)
         tdSql.error(f"select * from {tb} offset 1 limit 5")
         tdSql.error(f"select * from {tb} offset 1 limit -1")
 
@@ -3159,8 +3176,10 @@ class TestLimit:
         tdSql.error(f"select k+1;")
         tdSql.error(f"select abc();")
         tdSql.query(f"select 1 where 1=2;")
+        tdSql.checkRows(0)
         tdSql.query(f"select 1 limit 1;")
         tdSql.query(f"select 1 slimit 1;")
+        tdSql.checkRows(1)
         tdSql.query(f"select 1 interval(1h);")
         tdSql.error(f"select count(*);")
         tdSql.error(f"select sum(k);")

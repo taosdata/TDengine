@@ -1,6 +1,8 @@
 /*
  * Copyright (c) 2019 TAOS Data, Inc. <jhtao@taosdata.com>
  *
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
  * This program is free software: you can use, redistribute, and/or modify
  * it under the terms of the GNU Affero General Public License, version 3
  * or later ("AGPL"), as published by the Free Software Foundation.
@@ -13,8 +15,20 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  */
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+#endif
+
 #include <gtest/gtest.h>
+#include <atomic>
 #include <iostream>
+#include <mutex>
+#include <thread>
+#include <unordered_set>
+#include <vector>
 
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wwrite-strings"
@@ -25,20 +39,17 @@
 #include <addr_any.h>
 
 
-#ifdef WINDOWS
-#define TD_USE_WINSOCK
-#endif
-
 #include "os.h"
 
 #include "thash.h"
 #include "theap.h"
+#include "tRealloc.h"
 #include "taos.h"
 #include "tdef.h"
 #include "tvariant.h"
-#include "stub.h"
 #include "../inc/tmempoolInt.h"
 #include "tglobal.h"
+#include "stub.h"
 
 namespace {
 
@@ -351,31 +362,6 @@ static int32_t MPT_TRY_LOCK(int32_t type, SRWLatch *_lock) {
 
 
 
-
-#if 0
-void joinTestReplaceRetrieveFp() {
-  static Stub stub;
-  stub.set(getNextBlockFromDownstreamRemain, getDummyInputBlock);
-  {
-#ifdef WINDOWS
-    AddrAny                       any;
-    std::map<std::string, void *> result;
-    any.get_func_addr("getNextBlockFromDownstreamRemain", result);
-    for (const auto &f : result) {
-      stub.set(f.second, getDummyInputBlock);
-    }
-#endif
-#ifdef LINUX
-    AddrAny                       any("libexecutor.so");
-    std::map<std::string, void *> result;
-    any.get_global_func_addr_dynsym("^getNextBlockFromDownstreamRemain$", result);
-    for (const auto &f : result) {
-      stub.set(f.second, getDummyInputBlock);
-    }
-#endif
-  }
-}
-#endif
 
 void mptInitLogFile() {
   const char   *defaultLogFileNamePrefix = "mplog";
@@ -1557,6 +1543,90 @@ void mptFreeAddrList(void** pList, int32_t num) {
   }
 }
 
+TEST(poolFuncTest, SessionIdleListConcurrentReuse) {
+  constexpr int32_t threadNum = 32;
+  constexpr int32_t loopTimes = 20000;
+
+  mptInitLogFile();
+  mptInitPool();
+  tsMemPoolFullFunc = 0;
+
+  void* pJob = NULL;
+  TD_ALWAYS_ASSERT(0 == taosMemPoolCallocJob(0xabcdef, 0, (void**)&pJob));
+
+  std::atomic<bool> start{false};
+  std::atomic<bool> stop{false};
+  std::atomic<int32_t> ready{0};
+  std::atomic<int32_t> duplicateNum{0};
+  std::mutex activeLock;
+  std::unordered_set<void*> activeSessions;
+  std::vector<std::thread> threads;
+
+  threads.reserve(threadNum);
+  for (int32_t threadIdx = 0; threadIdx < threadNum; ++threadIdx) {
+    threads.emplace_back([&, threadIdx]() {
+      (void)ready.fetch_add(1);
+      while (!start.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+      }
+
+      for (int32_t i = 0; i < loopTimes && !stop.load(std::memory_order_acquire); ++i) {
+        char sessionId[64] = {0};
+        (void)snprintf(sessionId, sizeof(sessionId), "session-%d-%d", threadIdx, i);
+
+        void* pSession = NULL;
+        TD_ALWAYS_ASSERT(0 == taosMemPoolInitSession(gMemPoolHandle, &pSession, pJob, sessionId));
+        TD_ALWAYS_ASSERT(NULL != pSession);
+
+        bool inserted = false;
+        {
+          std::lock_guard<std::mutex> guard(activeLock);
+          inserted = activeSessions.insert(pSession).second;
+        }
+
+        if (!inserted) {
+          duplicateNum.fetch_add(1);
+          stop.store(true, std::memory_order_release);
+          continue;
+        }
+
+        void* p = taosMemPoolMalloc(gMemPoolHandle, pSession, 64, (char*)__FILE__, __LINE__);
+        TD_ALWAYS_ASSERT(NULL != p);
+        taosMemPoolFree(gMemPoolHandle, pSession, p, (char*)__FILE__, __LINE__);
+
+        {
+          std::lock_guard<std::mutex> guard(activeLock);
+          activeSessions.erase(pSession);
+        }
+
+        taosMemPoolDestroySession(gMemPoolHandle, pSession);
+      }
+    });
+  }
+
+  while (ready.load(std::memory_order_acquire) < threadNum) {
+    std::this_thread::yield();
+  }
+
+  start.store(true, std::memory_order_release);
+
+  for (std::thread& thread : threads) {
+    thread.join();
+  }
+
+  ASSERT_EQ(0, duplicateNum.load());
+  {
+    std::lock_guard<std::mutex> guard(activeLock);
+    EXPECT_TRUE(activeSessions.empty());
+  }
+
+  taosMemFree(pJob);
+  taosMemPoolClose(gMemPoolHandle);
+  while (gMemPoolHandle) {
+    taosMsleep(10);
+  }
+}
+
 }  // namespace
 
 #if 1
@@ -2291,7 +2361,288 @@ TEST(functionsTest, internalFunc) {
   }
   mptDisableMemoryPoolUsage();
 
-  
+
+}
+
+TEST(functionsTest, jobQuotaRollbackOnRejectedAlloc) {
+  // A request that the job quota rejects consumes no memory, so it must leave no
+  // charge on the job. Without the rollback every further attempt grows the counter
+  // again, and a job that crossed the quota once can never allocate again.
+  void* pJob = NULL;
+  void* pSession = NULL;
+
+  int8_t  savedFullFunc = tsMemPoolFullFunc;
+  int32_t savedQuota = tsSingleQueryMaxMemorySize;
+  int64_t savedAvail = atomic_load_64(&tsCurrentAvailMemorySize);
+
+  mptInitPool();
+  TD_ALWAYS_ASSERT(0 == taosMemPoolCallocJob(0, 0, (void**)&pJob));
+  TD_ALWAYS_ASSERT(0 == taosMemPoolInitSession(gMemPoolHandle, &pSession, pJob, "id"));
+
+  SMemPoolJob* pJobInfo = (SMemPoolJob*)pJob;
+  int64_t      jobSize = atomic_load_64(&pJobInfo->allocMemSize);
+
+  tsMemPoolFullFunc = 0;
+  tsSingleQueryMaxMemorySize = 1;  // 1MB
+  mptEnableMemoryPoolUsage(gMemPoolHandle, pSession);
+
+  void* p = mptMemoryMalloc(2 * 1048576L);
+  TD_ALWAYS_ASSERT(NULL == p);
+  TD_ALWAYS_ASSERT(jobSize == atomic_load_64(&pJobInfo->allocMemSize));
+
+  // the same job must still be able to allocate once the quota allows it again
+  tsSingleQueryMaxMemorySize = savedQuota;
+  void* q = mptMemoryMalloc(1024);
+  TD_ALWAYS_ASSERT(NULL != q);
+  mptMemoryFree(q);
+  TD_ALWAYS_ASSERT(jobSize == atomic_load_64(&pJobInfo->allocMemSize));
+  mptDisableMemoryPoolUsage();
+
+  // The reserve check runs after the job was already charged, so it has to give that
+  // charge back too. The management thread refreshes the available size now and then, so
+  // keep forcing it down until a request is actually rejected.
+  tsSingleQueryMaxMemorySize = 1024;  // 1GB, wide enough for the quota check to pass
+  mptEnableMemoryPoolUsage(gMemPoolHandle, pSession);
+
+  int64_t reserveSize = ((SMemPool*)gMemPoolHandle)->cfg.reserveSize;
+  bool    reserveRejected = false;
+  for (int32_t i = 0; i < 64 && !reserveRejected; ++i) {
+    int64_t beforeRetry = atomic_load_64(&pJobInfo->allocMemSize);
+    atomic_store_64(&tsCurrentAvailMemorySize, reserveSize + 512);
+    void* r = mptMemoryMalloc(1024);
+    if (NULL == r) {
+      reserveRejected = true;
+      TD_ALWAYS_ASSERT(beforeRetry == atomic_load_64(&pJobInfo->allocMemSize));
+    } else {
+      // the available size was refreshed before the request, go around again
+      mptMemoryFree(r);
+    }
+  }
+  atomic_store_64(&tsCurrentAvailMemorySize, savedAvail);
+  TD_ALWAYS_ASSERT(reserveRejected);
+
+  // With no quota configured the reserve branch takes no charge, so it must not subtract
+  // one either: the counter would drift below what the job really holds.
+  tsSingleQueryMaxMemorySize = 0;
+  int64_t noQuotaSize = atomic_load_64(&pJobInfo->allocMemSize);
+  bool    noQuotaRejected = false;
+  for (int32_t i = 0; i < 64 && !noQuotaRejected; ++i) {
+    atomic_store_64(&tsCurrentAvailMemorySize, reserveSize + 512);
+    void* r = mptMemoryMalloc(1024);
+    if (NULL == r) {
+      noQuotaRejected = true;
+      TD_ALWAYS_ASSERT(noQuotaSize == atomic_load_64(&pJobInfo->allocMemSize));
+    } else {
+      mptMemoryFree(r);
+    }
+  }
+  atomic_store_64(&tsCurrentAvailMemorySize, savedAvail);
+  TD_ALWAYS_ASSERT(noQuotaRejected);
+  mptDisableMemoryPoolUsage();
+
+  taosMemPoolDestroySession(gMemPoolHandle, pSession);
+  taosMemPoolReleaseJob(pJob);
+
+  tsSingleQueryMaxMemorySize = savedQuota;
+  tsMemPoolFullFunc = savedFullFunc;
+
+  taosMemPoolClose(gMemPoolHandle);
+  while (gMemPoolHandle) {
+    taosMsleep(10);
+  }
+}
+
+TEST(functionsTest, fullPoolReallocQuotaRejectionPreservesOriginalTable) {
+  void* pJob = NULL;
+  void* pSession = NULL;
+  int8_t savedFullFunc = tsMemPoolFullFunc;
+  int32_t savedQuota = tsSingleQueryMaxMemorySize;
+
+  mptInitPool();
+  TD_ALWAYS_ASSERT(0 == taosMemPoolCallocJob(0, 0, &pJob));
+  TD_ALWAYS_ASSERT(0 == taosMemPoolInitSession(gMemPoolHandle, &pSession, pJob, "id"));
+
+  tsMemPoolFullFunc = 1;
+  tsSingleQueryMaxMemorySize = 1;
+  mptEnableMemoryPoolUsage(gMemPoolHandle, pSession);
+
+  int64_t initialJobAllocated = atomic_load_64(&((SMemPoolJob*)pJob)->allocMemSize);
+  int64_t initialPoolAllocated = atomic_load_64(&((SMemPool*)gMemPoolHandle)->allocMemSize);
+  void** pTable = (void**)mptMemoryCalloc(10, sizeof(void*));
+  TD_ALWAYS_ASSERT(NULL != pTable);
+  pTable[0] = pTable;
+  int64_t allocated = atomic_load_64(&((SMemPoolJob*)pJob)->allocMemSize);
+  int64_t poolAllocated = atomic_load_64(&((SMemPool*)gMemPoolHandle)->allocMemSize);
+
+  TD_ALWAYS_ASSERT(NULL == mptMemoryRealloc(pTable, 2 * 1048576L));
+  TD_ALWAYS_ASSERT(TSDB_CODE_QRY_REACH_QMEM_THRESHOLD == terrno);
+  TD_ALWAYS_ASSERT(pTable[0] == pTable);
+  TD_ALWAYS_ASSERT(allocated == atomic_load_64(&((SMemPoolJob*)pJob)->allocMemSize));
+  TD_ALWAYS_ASSERT(poolAllocated == atomic_load_64(&((SMemPool*)gMemPoolHandle)->allocMemSize));
+
+  pTable = (void**)mptMemoryRealloc(pTable, 160);
+  TD_ALWAYS_ASSERT(NULL != pTable);
+
+  mptMemoryFree(pTable);
+  TD_ALWAYS_ASSERT(initialJobAllocated == atomic_load_64(&((SMemPoolJob*)pJob)->allocMemSize));
+  TD_ALWAYS_ASSERT(initialPoolAllocated == atomic_load_64(&((SMemPool*)gMemPoolHandle)->allocMemSize));
+  mptDisableMemoryPoolUsage();
+  taosMemPoolDestroySession(gMemPoolHandle, pSession);
+  taosMemPoolReleaseJob(pJob);
+  tsSingleQueryMaxMemorySize = savedQuota;
+  tsMemPoolFullFunc = savedFullFunc;
+  taosMemPoolClose(gMemPoolHandle);
+  while (gMemPoolHandle) {
+    taosMsleep(10);
+  }
+}
+
+TEST(functionsTest, fullPoolReallocAllocatorFailurePreservesAccounting) {
+  void* pJob = NULL;
+  void* pSession = NULL;
+  int8_t savedFullFunc = tsMemPoolFullFunc;
+  int32_t savedQuota = tsSingleQueryMaxMemorySize;
+
+  mptInitPool();
+  TD_ALWAYS_ASSERT(0 == taosMemPoolCallocJob(0, 0, &pJob));
+  TD_ALWAYS_ASSERT(0 == taosMemPoolInitSession(gMemPoolHandle, &pSession, pJob, "id"));
+
+  tsMemPoolFullFunc = 1;
+  tsSingleQueryMaxMemorySize = 1;
+  mptEnableMemoryPoolUsage(gMemPoolHandle, pSession);
+
+  void** pTable = (void**)mptMemoryCalloc(10, sizeof(void*));
+  TD_ALWAYS_ASSERT(NULL != pTable);
+  pTable[0] = pTable;
+  int64_t jobAllocated = atomic_load_64(&((SMemPoolJob*)pJob)->allocMemSize);
+  int64_t poolAllocated = atomic_load_64(&((SMemPool*)gMemPoolHandle)->allocMemSize);
+  {
+    Stub allocationStub;
+    allocationStub.set(taosMemRealloc, +[](void*, int64_t) -> void* {
+      terrno = TSDB_CODE_OUT_OF_MEMORY;
+      return nullptr;
+    });
+    TD_ALWAYS_ASSERT(NULL == mptMemoryRealloc(pTable, 160));
+  }
+  TD_ALWAYS_ASSERT(TSDB_CODE_OUT_OF_MEMORY == terrno);
+  TD_ALWAYS_ASSERT(pTable[0] == pTable);
+  TD_ALWAYS_ASSERT(jobAllocated == atomic_load_64(&((SMemPoolJob*)pJob)->allocMemSize));
+  TD_ALWAYS_ASSERT(poolAllocated == atomic_load_64(&((SMemPool*)gMemPoolHandle)->allocMemSize));
+
+  mptMemoryFree(pTable);
+  mptDisableMemoryPoolUsage();
+  taosMemPoolDestroySession(gMemPoolHandle, pSession);
+  taosMemPoolReleaseJob(pJob);
+  tsSingleQueryMaxMemorySize = savedQuota;
+  tsMemPoolFullFunc = savedFullFunc;
+  taosMemPoolClose(gMemPoolHandle);
+  while (gMemPoolHandle) {
+    taosMsleep(10);
+  }
+}
+
+#if defined(LINUX) && !defined(TD_ASTRA)
+TEST(functionsTest, optionalCacheRespectsPoolLimits) {
+  SMemPool   pool = {};
+  SMPSession session = {};
+  SMPJob     job = {};
+  int32_t    quota = 0;
+  pool.cfg.jobQuota = &quota;
+  pool.cfg.reserveSize = 1024;
+  session.pJob = &job;
+
+  void*   oldPool = gMemPoolHandle;
+  void*   oldSession = threadPoolSession;
+  bool    oldEnabled = threadPoolEnabled;
+  int8_t  oldFull = tsMemPoolFullFunc;
+  int64_t oldAvail = atomic_load_64(&tsCurrentAvailMemorySize);
+  gMemPoolHandle = &pool;
+  threadPoolSession = &session;
+  threadPoolEnabled = true;
+  tsMemPoolFullFunc = 0;
+  atomic_store_64(&tsCurrentAvailMemorySize, INT64_MAX);
+
+  auto* data = static_cast<int64_t*>(taosTryReallocCache(nullptr, 64));
+  EXPECT_NE(data, nullptr);
+  if (data != nullptr) {
+    data[0] = 123;
+    auto expectRefusal = [&]() {
+      auto* next = static_cast<int64_t*>(taosTryReallocCache(data, 128));
+      EXPECT_EQ(next, nullptr);
+      if (next != nullptr) data = next;
+    };
+    quota = 1;
+    expectRefusal();
+    quota = 0;
+    tsMemPoolFullFunc = 1;
+    expectRefusal();
+    tsMemPoolFullFunc = 0;
+    atomic_store_64(&tsCurrentAvailMemorySize, pool.cfg.reserveSize + 64);
+    expectRefusal();
+    int64_t limit = pool.cfg.reserveSize + MP_MIN_FREE_SIZE_AFTER_RESERVE;
+    atomic_store_64(&tsCurrentAvailMemorySize, limit + 127);
+    expectRefusal();
+    atomic_store_64(&tsCurrentAvailMemorySize, limit + 128);
+    int32_t lockCode = taosMemPoolTryLockPool(&pool, false);
+    EXPECT_EQ(lockCode, 0);
+    if (lockCode == 0) {
+      expectRefusal();
+      taosMemPoolUnLockPool(&pool, false);
+    }
+    auto* grown = static_cast<int64_t*>(taosTryReallocCache(data, 128));
+    EXPECT_NE(grown, nullptr);
+    if (grown != nullptr) data = grown;
+    EXPECT_EQ(data[0], 123);
+    quota = 1;
+    taosMemFree(data);
+    EXPECT_EQ(job.job.allocMemSize, 0);
+    EXPECT_EQ(pool.allocMemSize, 0);
+  }
+
+  atomic_store_64(&tsCurrentAvailMemorySize, oldAvail);
+  tsMemPoolFullFunc = oldFull;
+  threadPoolEnabled = oldEnabled;
+  threadPoolSession = oldSession;
+  gMemPoolHandle = oldPool;
+}
+#endif
+
+TEST(functionsTest, optionalCacheFailurePreservesErrorAndData) {
+  auto* data = static_cast<int64_t*>(taosTryReallocCache(nullptr, 64));
+  ASSERT_NE(data, nullptr);
+  data[0] = 123;
+  int32_t oldCode = terrno;
+  int32_t oldErrno = errno;
+  Stub allocationStub;
+  allocationStub.set(taosMemRealloc, +[](void*, int64_t) -> void* {
+    terrno = TSDB_CODE_OUT_OF_MEMORY;
+    errno = ENOMEM;
+    return nullptr;
+  });
+  terrno = TSDB_CODE_INVALID_PARA;
+  errno = EINVAL;
+  void* result = taosTryReallocCache(data, 128);
+  EXPECT_EQ(errno, EINVAL);
+  EXPECT_EQ(terrno, TSDB_CODE_INVALID_PARA);
+  EXPECT_EQ(result, nullptr);
+  if (result != nullptr) data = static_cast<int64_t*>(result);
+  EXPECT_EQ(data[0], 123);
+  taosMemFree(data);
+  terrno = oldCode;
+  errno = oldErrno;
+}
+
+TEST(functionsTest, strsplitReallocFailureReleasesTokenArray) {
+  char input[] = "one,two,three,four";
+  int32_t count = 0;
+  Stub allocationStub;
+  allocationStub.set(taosMemRealloc, +[](void*, int64_t) -> void* {
+    terrno = TSDB_CODE_OUT_OF_MEMORY;
+    return nullptr;
+  });
+
+  EXPECT_EQ(strsplit(input, ",", &count), nullptr);
+  EXPECT_EQ(count, 4);
 }
 #endif
 

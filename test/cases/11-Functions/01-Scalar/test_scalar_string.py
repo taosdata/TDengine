@@ -1,3 +1,18 @@
+# Copyright (c) 2025 TAOS Data, Inc. <jhtao@taosdata.com>
+#
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# This program is free software: you can use, redistribute, and/or modify
+# it under the terms of the GNU Affero General Public License, version 3
+# or later ("AGPL"), as published by the Free Software Foundation.
+#
+# This program is distributed in the hope that it will be useful, but WITHOUT
+# ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+# FITNESS FOR A PARTICULAR PURPOSE.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program. If not, see <http://www.gnu.org/licenses/>.
+
 import time
 from new_test_framework.utils import tdLog, tdSql, tdStream, sc, clusterComCheck
 
@@ -17,7 +32,7 @@ class TestString:
 
         Since: v3.0.0.0
 
-        Labels: common,ci
+        Labels: common,ci,integration,functional
 
         Jira: None
 
@@ -32,6 +47,8 @@ class TestString:
         self.Concat()
         tdStream.dropAllStreamsAndDbs()
         self.xxxInSet()
+        tdStream.dropAllStreamsAndDbs()
+        self.test_hex_unhex()
         tdStream.dropAllStreamsAndDbs()
 
     def CharScalar(self):
@@ -525,6 +542,69 @@ class TestString:
         tdSql.execute(f'select concat(name2,"") from {self.tbname}')
         tdSql.execute(f'select concat("", name2) from {self.tbname}')
 
+    def test_hex_unhex(self):
+        """Scalar: HEX and UNHEX
+
+        Verify HEX(N_or_S) and UNHEX(str) behavior: NULL handling, negative
+        numbers, empty strings, VARCHAR/NCHAR/VARBINARY values, multibyte
+        characters, invalid hex digits, odd-length input, case insensitivity,
+        and HEX/UNHEX round-trip.
+
+        Since: v3.0.0.0
+
+        Labels: common,ci,integration,functional
+
+        Jira: None
+        """
+        tdLog.info("====> HEX / UNHEX")
+        tdSql.execute("drop database if exists db_hex_unhex")
+        tdSql.execute("create database db_hex_unhex")
+        tdSql.execute("use db_hex_unhex")
+        tdSql.execute(
+            "create table tb_hex_unhex(ts timestamp, c_varchar varchar(64), c_nchar nchar(64), c_varbinary varbinary(64))"
+        )
+        # VARBINARY stores raw string bytes; 'AB' is 0x41 0x42 so HEX returns "4142".
+        tdSql.execute("insert into tb_hex_unhex values(now, 'MySQL', '汉', 'AB')")
+        tdSql.execute("insert into tb_hex_unhex values(now, null, null, null)")
+
+        # Numeric HEX: BIGINT semantics, uppercase digits and two's complement.
+        tdSql.query("select hex(null), hex(0), hex(255), hex(-1)")
+        tdSql.checkData(0, 0, None)
+        tdSql.checkData(0, 1, "0")
+        tdSql.checkData(0, 2, "FF")
+        tdSql.checkData(0, 3, "FFFFFFFFFFFFFFFF")
+
+        # FLOAT/DOUBLE/DECIMAL follow CAST AS SIGNED rounding (half away from zero).
+        tdSql.query("select hex(cast(1.5 as double)), hex(cast(-1.5 as double)), hex(cast(1.5 as decimal(10,2)))")
+        tdSql.checkData(0, 0, "2")
+        tdSql.checkData(0, 1, "FFFFFFFFFFFFFFFE")
+        tdSql.checkData(0, 2, "2")
+
+        # String HEX: raw bytes for VARCHAR/VARBINARY, UTF-8 bytes for NCHAR.
+        tdSql.query("select hex(c_varchar), hex(c_nchar), hex(c_varbinary), hex('') from tb_hex_unhex limit 1")
+        tdSql.checkData(0, 0, "4D7953514C")
+        tdSql.checkData(0, 1, "E6B189")
+        tdSql.checkData(0, 2, "4142")
+        tdSql.checkData(0, 3, "")
+
+        # UNHEX: NULL, odd length, invalid digits, mixed case and empty string.
+        # UNHEX returns VARBINARY, which the Python connector exposes as bytes.
+        tdSql.query("select unhex(null), unhex('4D7953514'), unhex('GG'), unhex('4d7953514c'), unhex('')")
+        tdSql.checkData(0, 0, None)
+        tdSql.checkData(0, 1, None)
+        tdSql.checkData(0, 2, None)
+        tdSql.checkData(0, 3, b"MySQL")
+        tdSql.checkData(0, 4, b"")
+
+        # Round-trip: UNHEX results stay bytes; wrap VARBINARY in HEX to check
+        # the binary content without framework-specific display escaping.
+        tdSql.query(
+            "select unhex(hex(c_varchar)), unhex(hex(c_nchar)), hex(unhex(hex(c_varbinary))) from tb_hex_unhex limit 1"
+        )
+        tdSql.checkData(0, 0, b"MySQL")
+        tdSql.checkData(0, 1, "汉".encode("utf-8"))
+        tdSql.checkData(0, 2, "4142")
+
     def xxxInSet(self):
         self.dbname = "db"
         self.tbname = "xxxinset"
@@ -735,6 +815,26 @@ class TestString:
         tdSql.query(f'select regexp_in_set("Jinhui.*", enname, "，") from {self.tbname}')
         tdSql.checkData(2, 0, 0)
 
+        tdLog.info(f"====> regexp_in_set with blank nchar pat/set (single row)")
+        tdSql.execute(f'create table if not exists {self.tbname}_blank(ts timestamp, blank_pat nchar(10), blank_set nchar(10))')
+        tdSql.execute(f'insert into {self.tbname}_blank values(now(), "", "")')
+        tdSql.query(f'select regexp_in_set(blank_pat, blank_set) from {self.tbname}_blank')
+        tdSql.checkData(0, 0, 0)
+        tdSql.query(f'select regexp_in_set("", blank_set) from {self.tbname}_blank')
+        tdSql.checkData(0, 0, 0)
+        tdSql.query(f'select regexp_in_set(blank_pat, "a,b,c") from {self.tbname}_blank')
+        tdSql.checkData(0, 0, 0)
+
+        tdLog.info(f"====> regexp_in_set with multi-row nchar separator")
+        tdSql.execute(f'create table if not exists {self.tbname}_sep(ts timestamp, setv nchar(100), sepv nchar(10))')
+        tdSql.execute(f'insert into {self.tbname}_sep values(now(), "aa|bb", "|")')
+        tdSql.execute(f'insert into {self.tbname}_sep values(now(), "cc|dd", "|")')
+        tdSql.execute(f'insert into {self.tbname}_sep values(now(), "ee|ff", "|")')
+        tdSql.query(f'select regexp_in_set("bb", setv, sepv) from {self.tbname}_sep')
+        tdSql.checkData(0, 0, 2)
+        tdSql.checkData(1, 0, 0)
+        tdSql.checkData(2, 0, 0)
+
     def test_fun_sca_find_in_set(self):
         """ Fun: find_in_set()
 
@@ -746,7 +846,7 @@ class TestString:
 
         Since: v3.3.0.0
 
-        Labels: common,ci
+        Labels: common,ci,integration,functional
 
         History:
             - 2025-10-14 Alex Duan add doc
@@ -765,7 +865,7 @@ class TestString:
 
         Since: v3.3.0.0
 
-        Labels: common,ci
+        Labels: common,ci,integration,functional
 
         History:
             - 2025-10-15 Alex Duan add doc

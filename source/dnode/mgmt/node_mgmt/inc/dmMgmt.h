@@ -1,6 +1,8 @@
 /*
  * Copyright (c) 2019 TAOS Data, Inc. <jhtao@taosdata.com>
  *
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
  * This program is free software: you can use, redistribute, and/or modify
  * it under the terms of the GNU Affero General Public License, version 3
  * or later ("AGPL"), as published by the Free Software Foundation.
@@ -91,6 +93,8 @@ typedef struct SDnode {
   STfs         *pTfs;
   SMgmtWrapper  wrappers[NODE_END];
   SDnodeTrans   trans;
+  SCorrelationRuntime *pCorrelationRuntime;
+  struct SSubQResultCache *pSubQCache;
 } SDnode;
 
 // dmEnv.c
@@ -119,6 +123,7 @@ int32_t dmStartNode(SMgmtWrapper *pWrapper);
 void    dmStopNode(SMgmtWrapper *pWrapper);
 void    dmCloseNode(SMgmtWrapper *pWrapper);
 int32_t dmRunDnode(SDnode *pDnode);
+int32_t dmStartupKeySync(SDnode *pDnode);
 
 // dmTransport.c
 int32_t dmInitServer(SDnode *pDnode);
@@ -141,6 +146,7 @@ void dmMetricsCleanExpiredSamples();
 void dmSendAuditRecords();
 void dmGetVnodeLoads(SMonVloadInfo *pInfo);
 void dmGetVnodeLoadsLite(SMonVloadInfo *pInfo);
+void dmCollectVnodeTxnIdle(SArray **ppQueries);
 void dmSetVnodeSyncTimeout();
 void dmGetMnodeLoads(SMonMloadInfo *pInfo);
 void dmSetMnodeSyncTimeout();

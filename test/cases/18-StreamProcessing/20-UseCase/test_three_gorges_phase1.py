@@ -1,3 +1,18 @@
+# Copyright (c) 2025 TAOS Data, Inc. <jhtao@taosdata.com>
+#
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# This program is free software: you can use, redistribute, and/or modify
+# it under the terms of the GNU Affero General Public License, version 3
+# or later ("AGPL"), as published by the Free Software Foundation.
+#
+# This program is distributed in the hope that it will be useful, but WITHOUT
+# ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+# FITNESS FOR A PARTICULAR PURPOSE.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program. If not, see <http://www.gnu.org/licenses/>.
+
 import time
 import math
 from new_test_framework.utils import tdLog, tdSql, tdStream
@@ -22,7 +37,7 @@ class Test_Three_Gorges_Phase1:
 
         Since: v3.3.3.7
 
-        Labels: common,ci,skip
+        Labels: common,ci,skip,integration,functional
 
         Jira: None
 
@@ -115,7 +130,7 @@ class Test_Three_Gorges_Phase1:
                 sql = f"insert into {db}.t{table} values "
                 for row in range(rowsPerBatch):
                     rows = batch * rowsPerBatch + row
-                    dt = tsStart + rows * tsInterval
+                    dt = tsNext - 1 if rows == totalRows - 1 else tsStart + rows * tsInterval
                     val = 0 if rows % 100 < 60 else 1
                     sql += f"({dt}, {val}, {rows}) "
                 tdSql.execute(sql)

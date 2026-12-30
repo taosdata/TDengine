@@ -1,5 +1,21 @@
+# Copyright (c) 2025 TAOS Data, Inc. <jhtao@taosdata.com>
+#
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# This program is free software: you can use, redistribute, and/or modify
+# it under the terms of the GNU Affero General Public License, version 3
+# or later ("AGPL"), as published by the Free Software Foundation.
+#
+# This program is distributed in the hope that it will be useful, but WITHOUT
+# ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+# FITNESS FOR A PARTICULAR PURPOSE.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program. If not, see <http://www.gnu.org/licenses/>.
+
 import sys
 import os
+from collections import Counter
 
 from new_test_framework.utils import tdLog, tdSql
 
@@ -59,8 +75,7 @@ class TestFunElapsed:
             
         Since: v3.3.0.0
 
-        Labels: elapsed
-
+        Labels: elapsed,integration,functional
         History:
             - 2024-6-5 Alex Duan Created
             - 2025-5-08 Huo Hong Migrated to new test framework
@@ -114,8 +129,7 @@ class TestFunElapsed:
 
         Since: v3.3.0.0
 
-        Labels: elapsed
-
+        Labels: elapsed,integration,functional
         History:
             - 2024-9-14 Feng Chao Created
             - 2025-5-08 Huo Hong Migrated to new test framework
@@ -218,8 +232,7 @@ class TestFunElapsed:
 
         Since: v3.3.0.0
 
-        Labels: elapsed
-
+        Labels: elapsed,integration,functional
         History:
             - 2024-6-5 Alex Duan Created
             - 2025-5-08 Huo Hong Migrated to new test framework
@@ -249,8 +262,7 @@ class TestFunElapsed:
 
         Since: v3.3.0.0
 
-        Labels: elapsed
-
+        Labels: elapsed,integration,functional
         History:
             - 2024-6-5 Alex Duan Created
             - 2025-5-08 Huo Hong Migrated to new test framework
@@ -316,8 +328,7 @@ class TestFunElapsed:
 
         Since: v3.3.0.0
 
-        Labels: elapsed
-
+        Labels: elapsed,integration,functional
         History:
             - 2024-6-5 Alex Duan Created
             - 2025-5-08 Huo Hong Migrated to new test framework
@@ -349,12 +360,12 @@ class TestFunElapsed:
                 "res": [(99,)]
             },
             {
-                "sql": "select elapsed(ts, 1s) from st1 where ts < '2023-03-01 15:05:00.000' union select elapsed(ts, 1s) from ct1_1 where ts >= '2023-03-01 15:01:00.000';",
-                "res": [(39,),(99,)]
-            },
-            {
                 "sql": "select elapsed(ts, 1s) from ct1_empty union select elapsed(ts, 1s) from t_empty;",
                 "res": []
+            },
+            {
+                "sql": "select elapsed(ts, 1s) from st1 where ts < '2023-03-01 15:05:00.000' union select elapsed(ts, 1s) from ct1_1 where ts >= '2023-03-01 15:01:00.000';",
+                "res": [(39,),(99,)]
             },
             {
                 "sql": "select elapsed(ts, 1s) from st1 group by tbname union select elapsed(ts, 1s) from st2 group by tbname;",
@@ -377,12 +388,9 @@ class TestFunElapsed:
                 "res": [(99,)]
             }
         ]
-        sql_list = []
-        res_list = []
         for item in query_list:
-            sql_list.append(item["sql"])
-            res_list.append(item["res"])
-        tdSql.queryAndCheckResult(sql_list, res_list)
+            tdSql.query(item["sql"])
+            tdSql.checkEqual(Counter(tdSql.queryResult), Counter(item["res"]))
 
     #def test_query_with_window(self):
     #    """test elapsed function with window
@@ -430,8 +438,7 @@ class TestFunElapsed:
 
         Since: v3.3.0.0
 
-        Labels: elapsed
-
+        Labels: elapsed,integration,functional
         History:
             - 2024-6-5 Alex Duan Created
             - 2025-5-08 Huo Hong Migrated to new test framework
@@ -473,8 +480,7 @@ class TestFunElapsed:
 
         Since: v3.3.0.0
 
-        Labels: elapsed
-
+        Labels: elapsed,integration,functional
         History:
             - 2024-6-5 Alex Duan Created
             - 2025-5-08 Huo Hong Migrated to new test framework
@@ -482,15 +488,30 @@ class TestFunElapsed:
         """
         # incorrect parameter
         table_list = self.table_dic["super_table"] + self.table_dic["child_table"] + self.table_dic["common_table"]
-        incorrect_parameter_list = ["()", "(null)", "(*)", "(c_ts)", "(c_ts, 1s)", "(c_int)", "(c_bigint)", "(c_double)", "(c_nchar)", "(ts, null)",
+        incorrect_parameter_list = ["()", "(null)", "(*)", "(c_int)", "(c_bigint)", "(c_double)", "(c_nchar)", "(ts, null)",
                                     "(ts, *)", "(2024-01-09 17:00:00)", "(2024-01-09 17:00:00, 1s)", "(t1)", "(t1, 1s)", "(t2)", "(t3)"]
         for table in table_list:
             for param in incorrect_parameter_list:
-                if table.startswith("st"):
+                if param in ["(c_ts)", "(c_ts, 1s)"] and not table.startswith("st"):
+                    tdSql.query("select elapsed{} from {};".format(param, table))
+                    if table.endswith("_empty"):
+                        tdSql.checkRows(0)
+                    else:
+                        tdSql.checkRows(1)
+                elif table.startswith("st"):
                     tdSql.error("select elapsed{} from {} group by tbname order by ts;".format(param, table))
                 else:
                     tdSql.error("select elapsed{} from {};".format(param, table))
                 tdSql.error("select elapsed{} from {} group by ".format(param, table))
+
+        # Ordinary timestamp columns can now provide a degraded timeline.
+        for table in table_list:
+            if table.startswith("st"):
+                tdSql.query("select elapsed(c_ts) from {} group by tbname order by tbname;".format(table))
+                tdSql.query("select elapsed(c_ts, 1s) from {} group by tbname order by tbname;".format(table))
+            else:
+                tdSql.query("select elapsed(c_ts) from {};".format(table))
+                tdSql.query("select elapsed(c_ts, 1s) from {};".format(table))
 
         # query with unsupported function, like leastsquares、diff、derivative、top、bottom、last_row、interp
         unsupported_sql_list = [
@@ -537,8 +558,7 @@ class TestFunElapsed:
 
         Since: v3.3.0.0
 
-        Labels: elapsed
-
+        Labels: elapsed,integration,functional
         History:
             - 2024-9-10 Jing Sima Created
 
@@ -1226,7 +1246,12 @@ class TestFunElapsed:
                 query_data = tdSql.getResult("select %s from sub_table1_1;"%query)
 
                 query_datas.append(query_data[0][0])
-                sql_common += " %s %s " %(query,operator)
+                # Cast to DOUBLE so the combined expression keeps the numeric model
+                # this block was written for: integer arithmetic now stays in 64 bits
+                # and reports an out-of-range error when the exact product does not
+                # fit (MySQL-aligned), while the expected value below is computed in
+                # Python as a float.
+                sql_common += " cast(%s as double) %s " %(query,operator)
             sql_common=sql_common[:-2] + " from sub_table1_1;"
 
             tdSql.query(sql_common)
@@ -1367,7 +1392,7 @@ class TestFunElapsed:
                 query_data = tdSql.getResult("select %s from sub_table1_1;"%query)
 
                 query_datas.append(query_data[0][0])
-                sql_common += " %s %s " %(query,operator)
+                sql_common += " cast(%s as double) %s " %(query,operator)
             sql_common=sql_common[:-2] + " from sub_table1_1;"
 
             tdSql.query(sql_common)
@@ -1418,7 +1443,7 @@ class TestFunElapsed:
                 query_data = tdSql.getResult("select %s from stable_1 group by tbname;"%query)
 
                 query_datas.append(query_data[0][0])
-                sql_common += " %s %s " %(query,operator)
+                sql_common += " cast(%s as double) %s " %(query,operator)
             sql_common=sql_common[:-2] + " from stable_1 group by tbname;"
 
             tdSql.query(sql_common)
@@ -1505,7 +1530,7 @@ class TestFunElapsed:
 
             for index , query in enumerate(querys_oper):
 
-                sql_common += " %s %s " %(query,operator)
+                sql_common += " cast(%s as double) %s " %(query,operator)
             sql_common=sql_common[:-2] + " from stable_1 where ts>=\"2015-01-01 00:00:00.000\"  and ts < \"2015-01-01 00:10:00.000\" ;"
 
             tdSql.query(sql_common)
@@ -1523,7 +1548,7 @@ class TestFunElapsed:
 
             for index , query in enumerate(querys_oper):
 
-                sql_common += " %s %s " %(query,operator)
+                sql_common += " cast(%s as double) %s " %(query,operator)
             sql_common=sql_common[:-2] + " from stable_1 where ts>=\"2015-01-01 00:00:00.000\"  and ts < \"2015-01-01 00:10:00.000\" ;"
 
             tdSql.query(sql_common)
@@ -1793,8 +1818,9 @@ class TestFunElapsed:
         tdSql.error("select elapsed(tsc ,1s) from (select q_int tsc from stable_1) ;")
         tdSql.error("select elapsed(tsv ,1s) from (select elapsed(ts,1s) tsv from stable_1);")
         tdSql.error("select elapsed(ts ,1s) from (select elapsed(ts,1s) ts from stable_1);")
-        # # bug fix
-        tdSql.error("select elapsed(tsc ,1s) from (select tscol tsc from stable_1) ;")
+        # Non-primary timestamp column can be used as elapsed timeline input.
+        tdSql.query("select elapsed(tsc ,1s) from (select tscol tsc from stable_1) ;")
+        tdSql.checkRows(1)
 
         #TD-19911
         tdSql.error("select elapsed(ts,1s,123) from (select ts,tbname from stable_1 order by ts asc );")
@@ -2135,7 +2161,7 @@ class TestFunElapsed:
 
         Since: v3.0.0.0
 
-        Labels: common,ci
+        Labels: common,ci,integration,functional
 
         Jira: None
 

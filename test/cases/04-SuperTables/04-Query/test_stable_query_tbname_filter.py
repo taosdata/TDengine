@@ -1,3 +1,18 @@
+# Copyright (c) 2025 TAOS Data, Inc. <jhtao@taosdata.com>
+#
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# This program is free software: you can use, redistribute, and/or modify
+# it under the terms of the GNU Affero General Public License, version 3
+# or later ("AGPL"), as published by the Free Software Foundation.
+#
+# This program is distributed in the hope that it will be useful, but WITHOUT
+# ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+# FITNESS FOR A PARTICULAR PURPOSE.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program. If not, see <http://www.gnu.org/licenses/>.
+
 import time
 from new_test_framework.utils import tdLog, tdSql, sc, clusterComCheck
 
@@ -13,18 +28,20 @@ class TestStableQueryTbnameFilter:
         1. Create a super table
         2. Create child tables and insert data
         3. Execute the following query operations on the super table using tbname INconditions:• Projection queries (column selection)• Aggregate queries (COUNT/SUM/AVG/MIN/MAX)• Grouping queries (GROUP BY with HAVING)
+        4. Explain and execute grouped queries with timestamp and tbname predicates joined by OR
 
         Catalog:
             - SuperTable:Query
 
         Since: v3.0.0.0
 
-        Labels: common,ci
+        Labels: common,ci,integration,functional
 
         Jira: None
 
         History:
             - 2025-8-11 Simon Guan Migrated from tsim/tag/tbNameIn.sim
+            - 2026-11-30 Joey Sima Added grouped scan coverage for mixed tbname filters
 
         """
 
@@ -142,3 +159,14 @@ class TestStableQueryTbnameFilter:
 
         tdSql.query(f"select * from st1 where tbname in ('tb1') and tbname != 'tb1';")
         tdSql.checkRows(0)
+
+        for sql, expected in (
+            ("select avg(f1) from st1 where ts >= '2022-07-10 16:31:07' or tbname = 'tb1' "
+             "group by tg1, tbname", [1, 7, 8]),
+            ("select avg(f1) from st1 s where ts between '2022-07-10 16:31:04' and '2022-07-10 16:31:05' "
+             "or (s.tbname like '%2' and tg1 < 4) group by tg1, tg1", [2, 4, 5]),
+        ):
+            tdSql.query(f"explain verbose true {sql}", queryTimes=1)
+            tdSql.checkAssert(tdSql.queryRows > 0)
+            tdSql.query(sql, queryTimes=1)
+            tdSql.checkEqual(sorted(row[0] for row in tdSql.queryResult), expected)

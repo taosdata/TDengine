@@ -1,6 +1,8 @@
 /*
  * Copyright (c) 2019 TAOS Data, Inc. <jhtao@taosdata.com>
  *
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
  * This program is free software: you can use, redistribute, and/or modify
  * it under the terms of the GNU Affero General Public License, version 3
  * or later ("AGPL"), as published by the Free Software Foundation.
@@ -353,7 +355,22 @@ static bool showVarPrivAllowed(uint8_t showPrivMask, int8_t cfgPrivType) {
 }
 #endif
 
+static bool dumpConfColRequested(int32_t col, bool colMaskSet, const uint8_t* colMask) {
+  if (!colMaskSet || colMask == NULL) {
+    return true;
+  }
+  if (col < 0 || col >= TSDB_RETRIEVE_COL_MASK_BYTES * 8) {
+    return true;
+  }
+  return (colMask[col / 8] & (1u << (col % 8))) != 0;
+}
+
 int32_t dumpConfToDataBlock(SSDataBlock* pBlock, int32_t startCol, char* likePattern, uint8_t showPrivMask) {
+  return dumpConfToDataBlockEx(pBlock, startCol, likePattern, showPrivMask, false, NULL);
+}
+
+int32_t dumpConfToDataBlockEx(SSDataBlock* pBlock, int32_t startCol, char* likePattern, uint8_t showPrivMask,
+                              bool colMaskSet, const uint8_t* colMask) {
   int32_t  code = 0;
   SConfig* pConf = taosGetCfg();
   if (pConf == NULL) {
@@ -405,19 +422,28 @@ int32_t dumpConfToDataBlock(SSDataBlock* pBlock, int32_t startCol, char* likePat
 
     TAOS_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, name, false), NULL, _exit);
 
-    char      value[TSDB_CONFIG_PATH_LEN + VARSTR_HEADER_SIZE] = {0};
+    bool      needValue = dumpConfColRequested(col, colMaskSet, colMask);
+    char      value[TSDB_CONFIG_PATH_LEN + VARSTR_HEADER_SIZE];
     int32_t   valueLen = 0;
     SDiskCfg* pDiskCfg = NULL;
+    if (needValue) {
+      (void)memset(value, 0, sizeof(value));
+    }
     if (strcasecmp(pItem->name, "dataDir") == 0 && exSize > 0) {
-      char* buf = &value[VARSTR_HEADER_SIZE];
+      // Keep advancing the dataDir index even when the value column is not
+      // requested: every disk produces one row and the row count must not change.
       pDiskCfg = taosArrayGet(pItem->array, index);
-      valueLen = snprintf(buf, TSDB_CONFIG_PATH_LEN, "%s", pDiskCfg->dir);
+      if (needValue) {
+        char* buf = &value[VARSTR_HEADER_SIZE];
+        valueLen = snprintf(buf, TSDB_CONFIG_PATH_LEN, "%s", pDiskCfg->dir);
+        varDataSetLen(value, valueLen);
+      }
       index++;
-    } else {
+    } else if (needValue) {
       TAOS_CHECK_GOTO(cfgDumpItemValue(pItem, &value[VARSTR_HEADER_SIZE], TSDB_CONFIG_PATH_LEN, &valueLen), NULL,
                       _exit);
+      varDataSetLen(value, valueLen);
     }
-    varDataSetLen(value, valueLen);
 
     pColInfo = taosArrayGet(pBlock->pDataBlock, col++);
     if (pColInfo == NULL) {
@@ -425,7 +451,7 @@ int32_t dumpConfToDataBlock(SSDataBlock* pBlock, int32_t startCol, char* likePat
       TAOS_CHECK_GOTO(code, NULL, _exit);
     }
 
-    TAOS_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, value, false), NULL, _exit);
+    TAOS_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, needValue ? value : NULL, !needValue), NULL, _exit);
 
     char scope[TSDB_CONFIG_SCOPE_LEN + VARSTR_HEADER_SIZE] = {0};
     TAOS_CHECK_GOTO(cfgDumpItemScope(pItem, &scope[VARSTR_HEADER_SIZE], TSDB_CONFIG_SCOPE_LEN, &valueLen), NULL, _exit);
@@ -467,6 +493,18 @@ int32_t dumpConfToDataBlock(SSDataBlock* pBlock, int32_t startCol, char* likePat
     }
     TAOS_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, info, false), NULL, _exit);
 
+    char reboot[TSDB_CONFIG_REBOOT_LEN + VARSTR_HEADER_SIZE] = {0};
+    TAOS_CHECK_GOTO(cfgDumpItemRestart(pItem, &reboot[VARSTR_HEADER_SIZE], TSDB_CONFIG_REBOOT_LEN, &valueLen), NULL,
+                    _exit);
+    varDataSetLen(reboot, valueLen);
+
+    pColInfo = taosArrayGet(pBlock->pDataBlock, col++);
+    if (pColInfo == NULL) {
+      code = terrno;
+      TAOS_CHECK_GOTO(code, NULL, _exit);
+    }
+    TAOS_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, reboot, false), NULL, _exit);
+
     numOfRows++;
     if (index > 0 && index <= exSize) {
       goto _start;
@@ -477,4 +515,47 @@ _exit:
   if (locked) cfgUnLock(pConf);
   cfgDestroyIter(pIter);
   TAOS_RETURN(code);
+}
+
+int16_t taosAppNameToId(const char* appName) {
+  // The knownApps array must be sorted by name in ascending order for binary search to work correctly.
+  static const struct {
+    const char* name;
+    int16_t     id;
+  } knownApps[] = {
+      {"IDMP", TD_APP_IDMP},
+      {"TDgpt", TD_APP_TDGPT},
+      {"TDinsight", TD_APP_TD_INSIGHT},
+      {"TSDB", TD_APP_TSDB},
+      {"taos", TD_APP_TAOS},
+      {"taosAdapter", TD_APP_TAOS_ADAPTER},
+      {"taosAi", TD_APP_TAOS_AI},
+      {"taosBenchmark", TD_APP_TAOS_BENCHMARK},
+      {"taosExplorer", TD_APP_TAOS_EXPLORER},
+      {"taosX", TD_APP_TAOSX},
+      {"taosdump", TD_APP_TAOS_DUMP},
+      {"taosgen", TD_APP_TAOS_GEN},
+      {"taoskeeper", TD_APP_TAOS_KEEPER},
+      {"taoskeeper.exe", TD_APP_TAOS_KEEPER},
+  };
+  const int32_t appCnt = (int32_t)tListLen(knownApps);
+
+  if (NULL == appName || 0 == appName[0]) {
+    return TD_APP_UNKNOWN;
+  }
+
+  // binary search for the appName in the knownApps array
+  int32_t left = 0, right = appCnt - 1;
+  while (left <= right) {
+    int32_t mid = left + (right - left) / 2;
+    int     cmp = strcmp(appName, knownApps[mid].name);
+    if (cmp == 0) {
+      return knownApps[mid].id;
+    } else if (cmp < 0) {
+      right = mid - 1;
+    } else {
+      left = mid + 1;
+    }
+  }
+  return TD_APP_UNKNOWN;
 }

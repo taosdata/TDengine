@@ -1,3 +1,20 @@
+/*
+ * Copyright (c) 2022 TAOS Data, Inc. <jhtao@taosdata.com>
+ *
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
+ * This program is free software: you can use, redistribute, and/or modify
+ * it under the terms of the GNU Affero General Public License, version 3
+ * or later ("AGPL"), as published by the Free Software Foundation.
+ *
+ * This program is distributed in the hope that it will be useful, but WITHOUT
+ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with this program. If not, see <http://www.gnu.org/licenses/>.
+ */
+
 #include "dataSinkMgt.h"
 #include "executor.h"
 #include "planner.h"
@@ -25,7 +42,11 @@ int32_t qwDbgValidateStatus(QW_FPARAMS_DEF, int8_t oriStatus, int8_t newStatus, 
   int32_t code = 0;
 
   if (oriStatus == newStatus) {
-    if (dynamicTask || newStatus == JOB_TASK_STATUS_EXEC || newStatus == JOB_TASK_STATUS_FAIL) {
+    /* EXEC/FAIL are re-reported routinely. SUCC is too: concurrent fetch handlers draining the
+     * same ended task can each report completion, and the second must be a no-op rather than
+     * turning a successful end-of-stream fetch into an error response. */
+    if (dynamicTask || newStatus == JOB_TASK_STATUS_EXEC || newStatus == JOB_TASK_STATUS_FAIL ||
+        newStatus == JOB_TASK_STATUS_SUCC) {
       *ignore = true;
       return TSDB_CODE_SUCCESS;
     }

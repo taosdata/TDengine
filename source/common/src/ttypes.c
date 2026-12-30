@@ -1,6 +1,8 @@
 /*
  * Copyright (c) 2019 TAOS Data, Inc. <jhtao@taosdata.com>
  *
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
  * This program is free software: you can use, redistribute, and/or modify
  * it under the terms of the GNU Affero General Public License, version 3
  * or later ("AGPL"), as published by the Free Software Foundation.
@@ -240,6 +242,16 @@ uint8_t decimalTypeFromPrecision(uint8_t precision) {
 }
 
 STypeMod decimalCalcTypeMod(uint8_t prec, uint8_t scale) { return ((STypeMod)prec << 8) + scale; }
+
+STypeMod calcTypeMod(const SDataType* pType) {
+  if (IS_DECIMAL_TYPE(pType->type)) {
+    return decimalCalcTypeMod(pType->precision, pType->scale);
+  }
+  if (pType->type == TSDB_DATA_TYPE_TIMESTAMP) {
+    return (STypeMod)pType->precision;
+  }
+  return 0;
+}
 
 void decimalFromTypeMod(STypeMod typeMod, uint8_t *precision, uint8_t *scale) {
   if (precision) *precision = (uint8_t)((typeMod >> 8) & 0xFF);

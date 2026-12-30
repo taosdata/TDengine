@@ -1,6 +1,8 @@
 /*
  * Copyright (c) 2019 TAOS Data, Inc. <jhtao@taosdata.com>
  *
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
  * This program is free software: you can use, redistribute, and/or modify
  * it under the terms of the GNU Affero General Public License, version 3
  * or later ("AGPL"), as published by the Free Software Foundation.
@@ -20,14 +22,17 @@ void* serverLoop(void* param) {
   cfgInit(&tsCfg);
 
   if (dmInit() != 0) {
+    server->exited.store(true);
     return NULL;
   }
 
   if (dmRun() != 0) {
+    server->exited.store(true);
     return NULL;
   }
 
   dmCleanup();
+  server->exited.store(true);
   return NULL;
 }
 
@@ -35,12 +40,22 @@ bool TestServer::Start() {
   tstrncpy(tsVersionName, "trial", strlen("trial"));
   tsSkipKeyCheckMode = true;
   running = false;
+  exited.store(false);
   TdThreadAttr thAttr;
   taosThreadAttrInit(&thAttr);
   taosThreadAttrSetDetachState(&thAttr, PTHREAD_CREATE_JOINABLE);
-  taosThreadCreate(&threadId, &thAttr, serverLoop, this);
+  int32_t code = taosThreadCreate(&threadId, &thAttr, serverLoop, this);
   taosThreadAttrDestroy(&thAttr);
+  if (code != 0) {
+    return false;
+  }
+  started = true;
   while (!dmReadyForTest()) {
+    if (exited.load()) {
+      taosThreadJoin(threadId, NULL);
+      started = false;
+      return false;
+    }
     taosMsleep(500);
   }
   running = true;
@@ -48,6 +63,11 @@ bool TestServer::Start() {
 }
 
 void TestServer::Stop() {
+  if (!started) {
+    return;
+  }
   dmStop();
   taosThreadJoin(threadId, NULL);
+  started = false;
+  running = false;
 }

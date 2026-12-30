@@ -1,3 +1,18 @@
+// Copyright (c) 2024 TAOS Data, Inc. <jhtao@taosdata.com>
+//
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//
+// This program is free software: you can use, redistribute, and/or modify
+// it under the terms of the GNU Affero General Public License, version 3
+// or later ("AGPL"), as published by the Free Software Foundation.
+//
+// This program is distributed in the hope that it will be useful, but WITHOUT
+// ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+// FITNESS FOR A PARTICULAR PURPOSE.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with this program. If not, see <http://www.gnu.org/licenses/>.
+
 package api
 
 import (
@@ -8,6 +23,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -29,11 +45,13 @@ const (
 
 type Adapter struct {
 	username  string
+	token     string
 	password  string
 	host      string
 	port      int
 	usessl    bool
 	conn      *db.Connector
+	queryConn *db.Connector
 	db        string
 	dbOptions map[string]interface{}
 	gm        *GeneralMetric
@@ -42,6 +60,7 @@ type Adapter struct {
 func NewAdapter(c *config.Config, gm *GeneralMetric) *Adapter {
 	return &Adapter{
 		username:  c.TDengine.Username,
+		token:     c.TDengine.Token,
 		password:  c.TDengine.Password,
 		host:      c.TDengine.Host,
 		port:      c.TDengine.Port,
@@ -59,6 +78,12 @@ func (a *Adapter) Init(c gin.IRouter) error {
 	if err := a.initConnect(); err != nil {
 		return fmt.Errorf("init db connect error:%s", err)
 	}
+	return a.InitWithConnections(c, a.conn, a.conn)
+}
+
+func (a *Adapter) InitWithConnections(c gin.IRouter, writeConn, queryConn *db.Connector) error {
+	a.conn = writeConn
+	a.queryConn = queryConn
 	if err := a.createTable(); err != nil {
 		return fmt.Errorf("create table error:%s", err)
 	}
@@ -99,7 +124,7 @@ func (a *Adapter) handleFunc() gin.HandlerFunc {
 		sql := a.parseSql(report)
 		adapterLog.Debugf("adapter report sql:%s", sql)
 
-		if _, err = a.conn.Exec(context.Background(), sql, qid); err != nil {
+		if _, err = a.conn.Exec(c.Request.Context(), sql, qid); err != nil {
 			adapterLog.Errorf("adapter report error, msg:%s", err)
 			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 			return
@@ -119,7 +144,7 @@ func (a *Adapter) handleFunc() gin.HandlerFunc {
 }
 
 func (a *Adapter) initConnect() error {
-	conn, err := db.NewConnectorWithDb(a.username, a.password, a.host, a.port, a.db, a.usessl)
+	conn, err := db.NewConnectorWithDbAndToken(a.username, a.password, a.token, a.host, a.port, a.db, a.usessl)
 	if err != nil {
 		adapterLog.Dup().Errorf("init db connect error, msg:%s", err)
 		return err
@@ -134,15 +159,16 @@ func (a *Adapter) parseSql(report AdapterReport) string {
 	wsTbName := a.tableName(report.Endpoint, ws)
 	ts := time.Unix(report.Timestamp, 0).Format(time.RFC3339)
 	metric := report.Metric
+	escapedEndpoint := util.EscapeTrunc(report.Endpoint, 255)
 	return fmt.Sprintf("insert into %s using adapter_requests tags ('%s', %d) "+
 		"values('%s', %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d) "+
 		"%s using adapter_requests tags ('%s', %d) "+
 		"values('%s', %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d, %d)",
-		restTbName, report.Endpoint, rest, ts, metric.RestTotal, metric.RestQuery, metric.RestWrite, metric.RestOther,
+		restTbName, escapedEndpoint, rest, ts, metric.RestTotal, metric.RestQuery, metric.RestWrite, metric.RestOther,
 		metric.RestInProcess, metric.RestSuccess, metric.RestFail, metric.RestQuerySuccess, metric.RestQueryFail,
 		metric.RestWriteSuccess, metric.RestWriteFail, metric.RestOtherSuccess, metric.RestOtherFail,
 		metric.RestQueryInProcess, metric.RestWriteInProcess,
-		wsTbName, report.Endpoint, ws, ts, metric.WSTotal,
+		wsTbName, escapedEndpoint, ws, ts, metric.WSTotal,
 		metric.WSQuery, metric.WSWrite, metric.WSOther, metric.WSInProcess, metric.WSSuccess, metric.WSFail,
 		metric.WSQuerySuccess, metric.WSQueryFail, metric.WSWriteSuccess, metric.WSWriteFail, metric.WSOtherSuccess,
 		metric.WSOtherFail, metric.WSQueryInProcess, metric.WSWriteInProcess)
@@ -171,7 +197,7 @@ func (a *Adapter) createDatabase() error {
 		logrus.Fields{config.ReqIDKey: qid},
 	)
 
-	conn, err := db.NewConnectorWithRetryForever(a.username, a.password, a.host, a.port, a.usessl)
+	conn, err := db.NewConnectorWithDbAndTokenWithRetryForever(a.username, a.password, a.token, a.host, a.port, "", a.usessl)
 	if err != nil {
 		return fmt.Errorf("connect to database error, msg:%s", err)
 	}
@@ -236,7 +262,15 @@ func (a *Adapter) createTable() error {
 
 func (a *Adapter) alterSTable() error {
 	qid := util.GetQidOwn(config.Conf.InstanceID)
-	result, err := a.conn.QueryWithRetryForever(context.Background(), "desc adapter_requests", qid)
+	queryConn := a.queryConn
+	if queryConn == nil {
+		queryConn = a.conn
+	}
+	describe := "desc adapter_requests"
+	if queryConn != a.conn {
+		describe = fmt.Sprintf("desc `%s`.adapter_requests", strings.ReplaceAll(a.db, "`", "``"))
+	}
+	result, err := queryConn.QueryWithRetryForever(context.Background(), describe, qid)
 	if err != nil {
 		adapterLog.Errorf("desc stable adapter_requests error, msg:%v", err)
 		return err

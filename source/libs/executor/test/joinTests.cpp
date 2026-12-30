@@ -1,6 +1,8 @@
 /*
  * Copyright (c) 2019 TAOS Data, Inc. <jhtao@taosdata.com>
  *
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
  * This program is free software: you can use, redistribute, and/or modify
  * it under the terms of the GNU Affero General Public License, version 3
  * or later ("AGPL"), as published by the Free Software Foundation.
@@ -13,7 +15,16 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  */
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+#endif
+
 #include <gtest/gtest.h>
+#include <cstdlib>
+#include <cstring>
 #include <iostream>
 
 #pragma GCC diagnostic push
@@ -24,10 +35,6 @@
 #pragma GCC diagnostic ignored "-Wformat"
 #include <addr_any.h>
 
-
-#ifdef WINDOWS
-#define TD_USE_WINSOCK
-#endif
 
 #include "os.h"
 
@@ -74,7 +81,7 @@ enum {
 #define JT_PRINTF (void)printf
 
 #define COL_DISPLAY_WIDTH 18
-#define JT_MAX_LOOP       1000
+#define JT_DEFAULT_LOOP   1000
 
 #define LEFT_BLK_ID       0
 #define RIGHT_BLK_ID      1
@@ -103,6 +110,7 @@ int64_t jtFilterValue[] = {TIMESTAMP_FILTER_VALUE, INT_FILTER_VALUE, INT_FILTER_
 
 bool jtErrorRerun = false;
 bool jtInRerun = false;
+int32_t jtMaxLoop = JT_DEFAULT_LOOP;
 
 typedef struct {
   bool printTestInfo;
@@ -192,6 +200,8 @@ typedef struct {
   SArray*  rightFilterOut;
 
   int64_t  startTsUs;
+
+  int32_t  countSlotId;
 } SJoinTestCtx;
 
 typedef struct {
@@ -199,7 +209,7 @@ typedef struct {
   SJoinTestCtx     ctx;
 } SJoinTestHistory;
 
-typedef struct {
+typedef struct SJoinTestParam {
   EJoinType joinType;
   EJoinSubType subType;
   int32_t asofOp;
@@ -209,6 +219,7 @@ typedef struct {
   bool    asc;
   bool    grpJoin;
   bool    timetruncate;
+  bool    countOnly = false;
   SExecTaskInfo* pTask;
 } SJoinTestParam;
 
@@ -920,6 +931,48 @@ SSortMergeJoinPhysiNode* createDummySortMergeJoinPhysiNode(SJoinTestParam* param
   createFilterEnd(p, param->filter);
   updateColRowInfo();
   createBlockDescNode(&p->node.pOutputDataBlockDesc);
+
+  if (param->countOnly) {
+    // Count-only runs publish one BIGINT row holding the joined row count; the slot is appended
+    // after the projected columns and read back by checkJoinCount.
+    SSlotDescNode* pSlot = NULL;
+    code = nodesMakeNode(QUERY_NODE_SLOT_DESC, (SNode**)&pSlot);
+    TD_ALWAYS_ASSERT(pSlot);
+    pSlot->slotId = jtCtx.resColNum;
+    pSlot->dataType.type = TSDB_DATA_TYPE_BIGINT;
+    pSlot->dataType.bytes = tDataTypes[TSDB_DATA_TYPE_BIGINT].bytes;
+    TD_ALWAYS_ASSERT(0 == nodesListMakeStrictAppend(&p->node.pOutputDataBlockDesc->pSlots, (SNode*)pSlot));
+    p->node.pOutputDataBlockDesc->totalRowSize += pSlot->dataType.bytes;
+    p->node.pOutputDataBlockDesc->outputRowSize += pSlot->dataType.bytes;
+    jtCtx.countSlotId = jtCtx.resColNum;
+    p->countOnly = true;
+    p->countSlotId = (int16_t)jtCtx.countSlotId;
+  }
+
+  for (int32_t side = 0; side < 2; ++side) {
+    SPhysiNode* input = nullptr;
+    code = nodesMakeNode(QUERY_NODE_PHYSICAL_PLAN_ROWSET_SOURCE,
+                         (SNode**)&input);
+    TD_ALWAYS_ASSERT(code == TSDB_CODE_SUCCESS);
+    TD_ALWAYS_ASSERT(TSDB_CODE_SUCCESS ==
+                     nodesListMakeStrictAppend(&p->node.pChildren,
+                                               (SNode*)input));
+    code = nodesMakeNode(QUERY_NODE_DATABLOCK_DESC,
+                         (SNode**)&input->pOutputDataBlockDesc);
+    TD_ALWAYS_ASSERT(code == TSDB_CODE_SUCCESS);
+    input->pOutputDataBlockDesc->dataBlockId = side;
+    for (int32_t i = 0; i < MAX_SLOT_NUM; ++i) {
+      SSlotDescNode* slot = nullptr;
+      code = nodesMakeNode(QUERY_NODE_SLOT_DESC, (SNode**)&slot);
+      TD_ALWAYS_ASSERT(code == TSDB_CODE_SUCCESS);
+      slot->slotId = i;
+      slot->dataType.type = jtInputColType[i];
+      slot->dataType.bytes = tDataTypes[jtInputColType[i]].bytes;
+      TD_ALWAYS_ASSERT(TSDB_CODE_SUCCESS ==
+                       nodesListMakeStrictAppend(
+                           &input->pOutputDataBlockDesc->pSlots, (SNode*)slot));
+    }
+  }
 
   return p;
 }
@@ -2522,27 +2575,17 @@ SSDataBlock* getDummyInputBlock(struct SOperatorInfo* pOperator, int32_t idx) {
 }
 
 
+int32_t getDummyInputBlockImpl(SOperatorInfo* pOperator, int32_t idx,
+                               bool resetParams, SSDataBlock** ppBlock) {
+  *ppBlock = getDummyInputBlock(pOperator, idx);
+  return TSDB_CODE_SUCCESS;
+}
+
 void joinTestReplaceRetrieveFp() {
   static Stub stub;
-  stub.set(getNextBlockFromDownstreamRemain, getDummyInputBlock);
-  {
-#ifdef WINDOWS
-    AddrAny                       any;
-    std::map<std::string, void *> result;
-    any.get_func_addr("getNextBlockFromDownstreamRemain", result);
-    for (const auto &f : result) {
-      stub.set(f.second, getDummyInputBlock);
-    }
-#endif
-#ifdef LINUX
-    AddrAny                       any("libexecutor.so");
-    std::map<std::string, void *> result;
-    any.get_global_func_addr_dynsym("^getNextBlockFromDownstreamRemain$", result);
-    for (const auto &f : result) {
-      stub.set(f.second, getDummyInputBlock);
-    }
-#endif
-  }
+  // Merge join fetches through getNextBlockFromDownstreamChecked(), so the
+  // one Impl stub covers every downstream read.
+  stub.set(getNextBlockFromDownstreamImpl, getDummyInputBlockImpl);
 }
 
 void printColList(char* title, bool left, int32_t* colList, bool filter, char* opStr) {
@@ -2847,6 +2890,32 @@ void checkJoinRes(SSDataBlock* pBlock) {
   }
 }
 
+void checkJoinCount(char* caseName) {
+  SSDataBlock* pBlock = NULL;
+  int32_t      code = jtCtx.pJoinOp->fpSet.getNextFn(jtCtx.pJoinOp, &pBlock);
+  TD_ALWAYS_ASSERT(TSDB_CODE_SUCCESS == code);
+  TD_ALWAYS_ASSERT(NULL != pBlock);
+  TD_ALWAYS_ASSERT(1 == pBlock->info.rows);
+
+  SColumnInfoData* pCol = (SColumnInfoData*)taosArrayGet(pBlock->pDataBlock, jtCtx.countSlotId);
+  TD_ALWAYS_ASSERT(NULL != pCol);
+  int64_t count = *(int64_t*)colDataGetData(pCol, 0);
+  if (count != jtCtx.resRows) {
+    JT_PRINTF("\n%dth TEST [%s] count mismatch: actual:%" PRId64 ", expected:%" PRId64 "\n", jtCtx.loopIdx, caseName,
+              count, jtCtx.resRows);
+    jtRes.succeed = false;
+  } else {
+    jtRes.succeed = true;
+  }
+  jtRes.rowNum = count;
+  jtRes.matchNum = count;
+
+  SSDataBlock* pNext = NULL;
+  code = jtCtx.pJoinOp->fpSet.getNextFn(jtCtx.pJoinOp, &pNext);
+  TD_ALWAYS_ASSERT(TSDB_CODE_SUCCESS == code);
+  TD_ALWAYS_ASSERT(NULL == pNext);
+}
+
 void resetForJoinRerun(int32_t dsNum, SSortMergeJoinPhysiNode* pNode, SExecTaskInfo* pTask) {
   jtCtx.leftBlkReadIdx = 0;
   jtCtx.rightBlkReadIdx = 0;
@@ -2970,14 +3039,18 @@ void runSingleTest(char* caseName, SJoinTestParam* param) {
     printOutputInfo();
 
     jtCtx.startTsUs = taosGetTimestampUs();
-    while (true) {
-      SSDataBlock* pBlock = NULL;
-      int32_t code = jtCtx.pJoinOp->fpSet.getNextFn(jtCtx.pJoinOp, &pBlock);
-      if (NULL == pBlock) {
-        checkJoinDone(caseName);
-        break;
-      } else {
-        checkJoinRes(pBlock);
+    if (param->countOnly) {
+      checkJoinCount(caseName);
+    } else {
+      while (true) {
+        SSDataBlock* pBlock = NULL;
+        int32_t code = jtCtx.pJoinOp->fpSet.getNextFn(jtCtx.pJoinOp, &pBlock);
+        if (NULL == pBlock) {
+          checkJoinDone(caseName);
+          break;
+        } else {
+          checkJoinRes(pBlock);
+        }
       }
     }
   
@@ -2991,6 +3064,81 @@ void runSingleTest(char* caseName, SJoinTestParam* param) {
 void handleCaseEnd() {
   taosMemoryFreeClear(jtCtx.rightFinMatch);
   jtCtx.rightFinMatchNum = 0;
+}
+
+int32_t parseJoinTestLoopArg(const char* arg) {
+  const char* prefix = "--jt_loop=";
+  size_t      prefixLen = strlen(prefix);
+  if (strncmp(arg, prefix, prefixLen) != 0) {
+    return 0;
+  }
+
+  const char* value = arg + prefixLen;
+  char*   end = NULL;
+  int64_t loop = taosStr2Int64(value, &end, 10);
+  if (end == value || NULL == end || '\0' != *end || loop <= 0 || loop > INT32_MAX) {
+    (void)fprintf(stderr, "invalid --jt_loop value: '%s'\nusage: --jt_loop=<positive integer, default %d>\n", value,
+                  JT_DEFAULT_LOOP);
+    return -1;
+  }
+
+  jtMaxLoop = (int32_t)loop;
+  return 1;
+}
+
+bool parseJoinTestArgs(int* argc, char** argv) {
+  int32_t writeIdx = 1;
+  for (int32_t readIdx = 1; readIdx < *argc; ++readIdx) {
+    int32_t result = parseJoinTestLoopArg(argv[readIdx]);
+    if (result < 0) {
+      return false;
+    }
+    if (result > 0) {
+      continue;
+    }
+
+    argv[writeIdx++] = argv[readIdx];
+  }
+
+  argv[writeIdx] = NULL;
+  *argc = writeIdx;
+  return true;
+}
+
+/*
+ * Count-only variant of the ordinary join tests: the same generated inputs, cond modes and
+ * filters are used, but the join publishes one row with the joined row count. The harness
+ * already computed the expected result rows (jtCtx.resRows), so the check is that the count
+ * equals that number. The loop is capped so doubling the matrix does not double the suite's
+ * runtime; the original tests keep the full loop count.
+ */
+#define JT_COUNT_MAX_LOOP 100
+
+void runJoinCountTest(char* caseName, EJoinType joinType, EJoinSubType subType, int32_t cond) {
+  SJoinTestParam param = {};
+  SExecTaskInfo* pTask = createDummyTaskInfo(caseName);
+  TD_ALWAYS_ASSERT(pTask);
+
+  param.pTask = pTask;
+  param.joinType = joinType;
+  param.subType = subType;
+  param.cond = cond;
+  param.asc = true;
+  param.grpJoin = false;
+  param.countOnly = true;
+
+  int32_t loops = TMIN(jtMaxLoop, JT_COUNT_MAX_LOOP);
+  for (jtCtx.loopIdx = 0; jtCtx.loopIdx < loops; ++jtCtx.loopIdx) {
+    param.asc = !param.asc;
+    param.filter = false;
+    runSingleTest(caseName, &param);
+
+    param.filter = true;
+    runSingleTest(caseName, &param);
+  }
+
+  printStatInfo(caseName);
+  taosMemoryFree(pTask);
 }
 
 }  // namespace
@@ -3010,7 +3158,7 @@ TEST(innerJoin, noCondTest) {
   param.asc = true;
   param.grpJoin = false;
   
-  for (jtCtx.loopIdx = 0; jtCtx.loopIdx < JT_MAX_LOOP; ++jtCtx.loopIdx) {
+  for (jtCtx.loopIdx = 0; jtCtx.loopIdx < jtMaxLoop; ++jtCtx.loopIdx) {
     param.asc = !param.asc;
     param.filter = false;
     runSingleTest(caseName, &param);
@@ -3038,7 +3186,7 @@ TEST(innerJoin, eqCondTest) {
   param.asc = true;
   param.grpJoin = false;
   
-  for (jtCtx.loopIdx = 0; jtCtx.loopIdx < JT_MAX_LOOP; ++jtCtx.loopIdx) {
+  for (jtCtx.loopIdx = 0; jtCtx.loopIdx < jtMaxLoop; ++jtCtx.loopIdx) {
     param.asc = !param.asc;
     param.filter = false;
     runSingleTest(caseName, &param);
@@ -3066,7 +3214,7 @@ TEST(innerJoin, onCondTest) {
   param.asc = true;
   param.grpJoin = false;
   
-  for (jtCtx.loopIdx = 0; jtCtx.loopIdx < JT_MAX_LOOP; ++jtCtx.loopIdx) {
+  for (jtCtx.loopIdx = 0; jtCtx.loopIdx < jtMaxLoop; ++jtCtx.loopIdx) {
     param.asc = !param.asc;
     param.filter = false;
     runSingleTest(caseName, &param);
@@ -3094,7 +3242,7 @@ TEST(innerJoin, fullCondTest) {
   param.asc = true;
   param.grpJoin = false;
   
-  for (jtCtx.loopIdx = 0; jtCtx.loopIdx < JT_MAX_LOOP; ++jtCtx.loopIdx) {
+  for (jtCtx.loopIdx = 0; jtCtx.loopIdx < jtMaxLoop; ++jtCtx.loopIdx) {
     param.asc = !param.asc;
     param.filter = false;
     runSingleTest(caseName, &param);
@@ -3124,7 +3272,7 @@ TEST(leftOuterJoin, noCondTest) {
   param.cond = TEST_NO_COND;
   param.asc = true;
   
-  for (jtCtx.loopIdx = 0; jtCtx.loopIdx < JT_MAX_LOOP; ++jtCtx.loopIdx) {
+  for (jtCtx.loopIdx = 0; jtCtx.loopIdx < jtMaxLoop; ++jtCtx.loopIdx) {
     param.asc = !param.asc;
     param.grpJoin = taosRand() % 2 ? true : false;  
     param.filter = false;
@@ -3154,7 +3302,7 @@ TEST(leftOuterJoin, eqCondTest) {
   param.asc = true;
   param.grpJoin = false;  
   
-  for (jtCtx.loopIdx = 0; jtCtx.loopIdx < JT_MAX_LOOP; ++jtCtx.loopIdx) {
+  for (jtCtx.loopIdx = 0; jtCtx.loopIdx < jtMaxLoop; ++jtCtx.loopIdx) {
     param.asc = !param.asc;
     param.filter = false;
     runSingleTest(caseName, &param);
@@ -3182,7 +3330,7 @@ TEST(leftOuterJoin, onCondTest) {
   param.asc = true;
   param.grpJoin = false;
   
-  for (jtCtx.loopIdx = 0; jtCtx.loopIdx < JT_MAX_LOOP; ++jtCtx.loopIdx) {
+  for (jtCtx.loopIdx = 0; jtCtx.loopIdx < jtMaxLoop; ++jtCtx.loopIdx) {
     param.asc = !param.asc;
     param.filter = false;
     runSingleTest(caseName, &param);
@@ -3210,7 +3358,7 @@ TEST(leftOuterJoin, fullCondTest) {
   param.asc = true;
   param.grpJoin = false;
   
-  for (jtCtx.loopIdx = 0; jtCtx.loopIdx < JT_MAX_LOOP; ++jtCtx.loopIdx) {
+  for (jtCtx.loopIdx = 0; jtCtx.loopIdx < jtMaxLoop; ++jtCtx.loopIdx) {
     param.asc = !param.asc;
     param.filter = false;
     runSingleTest(caseName, &param);
@@ -3240,7 +3388,7 @@ TEST(fullOuterJoin, noCondTest) {
   param.asc = true;
   param.grpJoin = false;
   
-  for (jtCtx.loopIdx = 0; jtCtx.loopIdx < JT_MAX_LOOP; ++jtCtx.loopIdx) {
+  for (jtCtx.loopIdx = 0; jtCtx.loopIdx < jtMaxLoop; ++jtCtx.loopIdx) {
     param.asc = !param.asc;
     param.filter = false;
     runSingleTest(caseName, &param);
@@ -3268,7 +3416,7 @@ TEST(fullOuterJoin, eqCondTest) {
   param.asc = true;
   param.grpJoin = false;
   
-  for (jtCtx.loopIdx = 0; jtCtx.loopIdx < JT_MAX_LOOP; ++jtCtx.loopIdx) {
+  for (jtCtx.loopIdx = 0; jtCtx.loopIdx < jtMaxLoop; ++jtCtx.loopIdx) {
     param.asc = !param.asc;
     param.filter = false;
     runSingleTest(caseName, &param);
@@ -3297,7 +3445,7 @@ TEST(fullOuterJoin, onCondTest) {
   param.asc = true;
   param.grpJoin = false;
   
-  for (jtCtx.loopIdx = 0; jtCtx.loopIdx < JT_MAX_LOOP; ++jtCtx.loopIdx) {
+  for (jtCtx.loopIdx = 0; jtCtx.loopIdx < jtMaxLoop; ++jtCtx.loopIdx) {
     param.asc = !param.asc;
     param.filter = false;
     runSingleTest(caseName, &param);
@@ -3325,7 +3473,7 @@ TEST(fullOuterJoin, fullCondTest) {
   param.asc = true;
   param.grpJoin = false;
   
-  for (jtCtx.loopIdx = 0; jtCtx.loopIdx < JT_MAX_LOOP; ++jtCtx.loopIdx) {
+  for (jtCtx.loopIdx = 0; jtCtx.loopIdx < jtMaxLoop; ++jtCtx.loopIdx) {
     param.asc = !param.asc;
     param.filter = false;
     runSingleTest(caseName, &param);
@@ -3355,7 +3503,7 @@ TEST(leftSemiJoin, noCondTest) {
   param.asc = true;
   param.grpJoin = false;
   
-  for (jtCtx.loopIdx = 0; jtCtx.loopIdx < JT_MAX_LOOP; ++jtCtx.loopIdx) {
+  for (jtCtx.loopIdx = 0; jtCtx.loopIdx < jtMaxLoop; ++jtCtx.loopIdx) {
     param.asc = !param.asc;
     param.filter = false;
     runSingleTest(caseName, &param);
@@ -3383,7 +3531,7 @@ TEST(leftSemiJoin, eqCondTest) {
   param.asc = true;
   param.grpJoin = false;
   
-  for (jtCtx.loopIdx = 0; jtCtx.loopIdx < JT_MAX_LOOP; ++jtCtx.loopIdx) {
+  for (jtCtx.loopIdx = 0; jtCtx.loopIdx < jtMaxLoop; ++jtCtx.loopIdx) {
     param.asc = !param.asc;
     param.filter = false;
     runSingleTest(caseName, &param);
@@ -3412,7 +3560,7 @@ TEST(leftSemiJoin, onCondTest) {
   param.asc = true;
   param.grpJoin = false;
   
-  for (jtCtx.loopIdx = 0; jtCtx.loopIdx < JT_MAX_LOOP; ++jtCtx.loopIdx) {
+  for (jtCtx.loopIdx = 0; jtCtx.loopIdx < jtMaxLoop; ++jtCtx.loopIdx) {
     param.asc = !param.asc;
     param.filter = false;
     runSingleTest(caseName, &param);
@@ -3440,7 +3588,7 @@ TEST(leftSemiJoin, fullCondTest) {
   param.asc = true;
   param.grpJoin = false;
   
-  for (jtCtx.loopIdx = 0; jtCtx.loopIdx < JT_MAX_LOOP; ++jtCtx.loopIdx) {
+  for (jtCtx.loopIdx = 0; jtCtx.loopIdx < jtMaxLoop; ++jtCtx.loopIdx) {
     param.asc = !param.asc;
     param.filter = false;
     runSingleTest(caseName, &param);
@@ -3470,7 +3618,7 @@ TEST(leftAntiJoin, noCondTest) {
   param.asc = true;
   param.grpJoin = false;
   
-  for (jtCtx.loopIdx = 0; jtCtx.loopIdx < JT_MAX_LOOP; ++jtCtx.loopIdx) {
+  for (jtCtx.loopIdx = 0; jtCtx.loopIdx < jtMaxLoop; ++jtCtx.loopIdx) {
     param.asc = !param.asc;
     param.filter = false;
     runSingleTest(caseName, &param);
@@ -3498,7 +3646,7 @@ TEST(leftAntiJoin, eqCondTest) {
   param.asc = true;
   param.grpJoin = false;
   
-  for (jtCtx.loopIdx = 0; jtCtx.loopIdx < JT_MAX_LOOP; ++jtCtx.loopIdx) {
+  for (jtCtx.loopIdx = 0; jtCtx.loopIdx < jtMaxLoop; ++jtCtx.loopIdx) {
     param.asc = !param.asc;
     param.filter = false;
     runSingleTest(caseName, &param);
@@ -3527,7 +3675,7 @@ TEST(leftAntiJoin, onCondTest) {
   param.asc = true;
   param.grpJoin = false;
   
-  for (jtCtx.loopIdx = 0; jtCtx.loopIdx < JT_MAX_LOOP; ++jtCtx.loopIdx) {
+  for (jtCtx.loopIdx = 0; jtCtx.loopIdx < jtMaxLoop; ++jtCtx.loopIdx) {
     param.asc = !param.asc;
     param.filter = false;
     runSingleTest(caseName, &param);
@@ -3555,7 +3703,7 @@ TEST(leftAntiJoin, fullCondTest) {
   param.asc = true;
   param.grpJoin = false;
   
-  for (jtCtx.loopIdx = 0; jtCtx.loopIdx < JT_MAX_LOOP; ++jtCtx.loopIdx) {
+  for (jtCtx.loopIdx = 0; jtCtx.loopIdx < jtMaxLoop; ++jtCtx.loopIdx) {
     param.asc = !param.asc;
     param.filter = false;
     runSingleTest(caseName, &param);
@@ -3585,7 +3733,7 @@ TEST(leftAsofJoin, noCondGreaterThanTest) {
   param.asofOp = OP_TYPE_GREATER_THAN;
   param.asc = true;
   
-  for (jtCtx.loopIdx = 0; jtCtx.loopIdx < JT_MAX_LOOP; ++jtCtx.loopIdx) {
+  for (jtCtx.loopIdx = 0; jtCtx.loopIdx < jtMaxLoop; ++jtCtx.loopIdx) {
     param.asc = !param.asc;
     param.jLimit = taosRand() % 2 ? (1 + (taosRand() % JT_MAX_JLIMIT)) : 1;
 
@@ -3617,7 +3765,7 @@ TEST(leftAsofJoin, noCondGreaterEqTest) {
   param.asofOp = OP_TYPE_GREATER_EQUAL;
   param.asc = true;
   
-  for (jtCtx.loopIdx = 0; jtCtx.loopIdx < JT_MAX_LOOP; ++jtCtx.loopIdx) {
+  for (jtCtx.loopIdx = 0; jtCtx.loopIdx < jtMaxLoop; ++jtCtx.loopIdx) {
     param.asc = !param.asc;
     param.jLimit = taosRand() % 2 ? (1 + (taosRand() % JT_MAX_JLIMIT)) : 1;
 
@@ -3649,7 +3797,7 @@ TEST(leftAsofJoin, noCondEqTest) {
   param.asofOp = OP_TYPE_EQUAL;
   param.asc = true;
   
-  for (jtCtx.loopIdx = 0; jtCtx.loopIdx < JT_MAX_LOOP; ++jtCtx.loopIdx) {
+  for (jtCtx.loopIdx = 0; jtCtx.loopIdx < jtMaxLoop; ++jtCtx.loopIdx) {
     param.asc = !param.asc;
     param.jLimit = taosRand() % 2 ? (1 + (taosRand() % JT_MAX_JLIMIT)) : 1;
     
@@ -3681,7 +3829,7 @@ TEST(leftAsofJoin, noCondLowerThanTest) {
   param.asofOp = OP_TYPE_LOWER_THAN;
   param.asc = true;
   
-  for (jtCtx.loopIdx = 0; jtCtx.loopIdx < JT_MAX_LOOP; ++jtCtx.loopIdx) {
+  for (jtCtx.loopIdx = 0; jtCtx.loopIdx < jtMaxLoop; ++jtCtx.loopIdx) {
     param.asc = !param.asc;
     param.jLimit = taosRand() % 2 ? (1 + (taosRand() % JT_MAX_JLIMIT)) : 1;
     
@@ -3714,7 +3862,7 @@ TEST(leftAsofJoin, noCondLowerEqTest) {
   param.asofOp = OP_TYPE_LOWER_EQUAL;
   param.asc = true;
   
-  for (jtCtx.loopIdx = 0; jtCtx.loopIdx < JT_MAX_LOOP; ++jtCtx.loopIdx) {
+  for (jtCtx.loopIdx = 0; jtCtx.loopIdx < jtMaxLoop; ++jtCtx.loopIdx) {
     param.asc = !param.asc;
     param.jLimit = taosRand() % 2 ? (1 + (taosRand() % JT_MAX_JLIMIT)) : 1;
     
@@ -3749,7 +3897,7 @@ TEST(leftWinJoin, noCondProjectionTest) {
   param.cond = TEST_NO_COND;
   param.asc = true;
   
-  for (jtCtx.loopIdx = 0; jtCtx.loopIdx < JT_MAX_LOOP; ++jtCtx.loopIdx) {
+  for (jtCtx.loopIdx = 0; jtCtx.loopIdx < jtMaxLoop; ++jtCtx.loopIdx) {
     param.asc = !param.asc;
     param.jLimit = taosRand() % 2 ? (1 + (taosRand() % JT_MAX_JLIMIT)) : 1;
     
@@ -3790,6 +3938,9 @@ TEST(functionsTest, branch) {
 int main(int argc, char** argv) {
   taosSeedRand(taosGetTimestampSec());
   initJoinTest();
+  if (!parseJoinTestArgs(&argc, argv)) {
+    return EXIT_FAILURE;
+  }
   testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();
 }
@@ -3797,3 +3948,83 @@ int main(int argc, char** argv) {
 
 
 #pragma GCC diagnosti
+
+TEST(innerJoin, countOnlyNoCondTest) {
+  runJoinCountTest("innerJoin:countOnlyNoCondTest", JOIN_TYPE_INNER, JOIN_STYPE_NONE, TEST_NO_COND);
+}
+
+TEST(innerJoin, countOnlyEqCondTest) {
+  runJoinCountTest("innerJoin:countOnlyEqCondTest", JOIN_TYPE_INNER, JOIN_STYPE_NONE, TEST_EQ_COND);
+}
+
+TEST(innerJoin, countOnlyOnCondTest) {
+  runJoinCountTest("innerJoin:countOnlyOnCondTest", JOIN_TYPE_INNER, JOIN_STYPE_NONE, TEST_ON_COND);
+}
+
+TEST(innerJoin, countOnlyFullCondTest) {
+  runJoinCountTest("innerJoin:countOnlyFullCondTest", JOIN_TYPE_INNER, JOIN_STYPE_NONE, TEST_FULL_COND);
+}
+
+TEST(leftOuterJoin, countOnlyNoCondTest) {
+  runJoinCountTest("leftOuterJoin:countOnlyNoCondTest", JOIN_TYPE_LEFT, JOIN_STYPE_OUTER, TEST_NO_COND);
+}
+
+TEST(leftOuterJoin, countOnlyEqCondTest) {
+  runJoinCountTest("leftOuterJoin:countOnlyEqCondTest", JOIN_TYPE_LEFT, JOIN_STYPE_OUTER, TEST_EQ_COND);
+}
+
+TEST(leftOuterJoin, countOnlyOnCondTest) {
+  runJoinCountTest("leftOuterJoin:countOnlyOnCondTest", JOIN_TYPE_LEFT, JOIN_STYPE_OUTER, TEST_ON_COND);
+}
+
+TEST(leftOuterJoin, countOnlyFullCondTest) {
+  runJoinCountTest("leftOuterJoin:countOnlyFullCondTest", JOIN_TYPE_LEFT, JOIN_STYPE_OUTER, TEST_FULL_COND);
+}
+
+TEST(fullOuterJoin, countOnlyNoCondTest) {
+  runJoinCountTest("fullOuterJoin:countOnlyNoCondTest", JOIN_TYPE_FULL, JOIN_STYPE_OUTER, TEST_NO_COND);
+}
+
+TEST(fullOuterJoin, countOnlyEqCondTest) {
+  runJoinCountTest("fullOuterJoin:countOnlyEqCondTest", JOIN_TYPE_FULL, JOIN_STYPE_OUTER, TEST_EQ_COND);
+}
+
+TEST(fullOuterJoin, countOnlyOnCondTest) {
+  runJoinCountTest("fullOuterJoin:countOnlyOnCondTest", JOIN_TYPE_FULL, JOIN_STYPE_OUTER, TEST_ON_COND);
+}
+
+TEST(fullOuterJoin, countOnlyFullCondTest) {
+  runJoinCountTest("fullOuterJoin:countOnlyFullCondTest", JOIN_TYPE_FULL, JOIN_STYPE_OUTER, TEST_FULL_COND);
+}
+
+TEST(leftSemiJoin, countOnlyNoCondTest) {
+  runJoinCountTest("leftSemiJoin:countOnlyNoCondTest", JOIN_TYPE_LEFT, JOIN_STYPE_SEMI, TEST_NO_COND);
+}
+
+TEST(leftSemiJoin, countOnlyEqCondTest) {
+  runJoinCountTest("leftSemiJoin:countOnlyEqCondTest", JOIN_TYPE_LEFT, JOIN_STYPE_SEMI, TEST_EQ_COND);
+}
+
+TEST(leftSemiJoin, countOnlyOnCondTest) {
+  runJoinCountTest("leftSemiJoin:countOnlyOnCondTest", JOIN_TYPE_LEFT, JOIN_STYPE_SEMI, TEST_ON_COND);
+}
+
+TEST(leftSemiJoin, countOnlyFullCondTest) {
+  runJoinCountTest("leftSemiJoin:countOnlyFullCondTest", JOIN_TYPE_LEFT, JOIN_STYPE_SEMI, TEST_FULL_COND);
+}
+
+TEST(leftAntiJoin, countOnlyNoCondTest) {
+  runJoinCountTest("leftAntiJoin:countOnlyNoCondTest", JOIN_TYPE_LEFT, JOIN_STYPE_ANTI, TEST_NO_COND);
+}
+
+TEST(leftAntiJoin, countOnlyEqCondTest) {
+  runJoinCountTest("leftAntiJoin:countOnlyEqCondTest", JOIN_TYPE_LEFT, JOIN_STYPE_ANTI, TEST_EQ_COND);
+}
+
+TEST(leftAntiJoin, countOnlyOnCondTest) {
+  runJoinCountTest("leftAntiJoin:countOnlyOnCondTest", JOIN_TYPE_LEFT, JOIN_STYPE_ANTI, TEST_ON_COND);
+}
+
+TEST(leftAntiJoin, countOnlyFullCondTest) {
+  runJoinCountTest("leftAntiJoin:countOnlyFullCondTest", JOIN_TYPE_LEFT, JOIN_STYPE_ANTI, TEST_FULL_COND);
+}

@@ -1,3 +1,18 @@
+# Copyright (c) 2025 TAOS Data, Inc. <jhtao@taosdata.com>
+#
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# This program is free software: you can use, redistribute, and/or modify
+# it under the terms of the GNU Affero General Public License, version 3
+# or later ("AGPL"), as published by the Free Software Foundation.
+#
+# This program is distributed in the hope that it will be useful, but WITHOUT
+# ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+# FITNESS FOR A PARTICULAR PURPOSE.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program. If not, see <http://www.gnu.org/licenses/>.
+
 import os
 import platform
 import shutil
@@ -34,10 +49,10 @@ class TestUdf:
         """Udf python sim case
 
         1. Create database and normal table for udf test
-        2. Create scalar UDF function bit_and with python file
+        2. Create scalar UDF function bitand with python file
         3. Create aggregate UDF function l2norm with python file
         4. Insert data into normal table
-        5. Query scalar UDF function bit_and from normal table
+        5. Query scalar UDF function bitand from normal table
         6. Query aggregate UDF function l2norm from normal table
         7. Test UDF with null values
         8. Test UDF with multiple columns
@@ -45,7 +60,7 @@ class TestUdf:
 
         Since: v3.0.0.0
 
-        Labels: common,ci
+        Labels: common,ci,integration,functional
 
         Jira: None
 
@@ -101,7 +116,7 @@ class TestUdf:
         tdSql.execute(f"insert into t values(now, 1)(now+1s, 2);")
 
         tdSql.execute(
-            f"create function bit_and as '{bitand_path}' outputtype int;"
+            f"create function bitand as '{bitand_path}' outputtype int;"
         )
         tdSql.execute(
             f"create aggregate function l2norm as '{l2norm_path}' outputtype double bufSize 8;"
@@ -130,7 +145,7 @@ class TestUdf:
 
         tdSql.checkData(3, 0, "Python")
 
-        tdSql.query(f"select bit_and(f, f) from t;")
+        tdSql.query(f"select bitand(f, f) from t;")
         tdSql.checkRows(2)
 
         tdSql.checkData(0, 0, 1)
@@ -156,7 +171,7 @@ class TestUdf:
 
         tdSql.execute(f"create table t2 (ts timestamp, f1 int, f2 int);")
         tdSql.execute(f"insert into t2 values(now, 0, 0)(now+1s, 1, 1);")
-        tdSql.query(f"select bit_and(f1, f2) from t2;")
+        tdSql.query(f"select bitand(f1, f2) from t2;")
         tdSql.checkRows(2)
 
         tdSql.checkData(0, 0, 0)
@@ -181,7 +196,7 @@ class TestUdf:
         tdSql.checkData(0, 0, 1.414213562)
 
         tdSql.execute(f"insert into t2 values(now+2s, 1, null)(now+3s, null, 2);")
-        tdSql.query(f"select bit_and(f1, f2) from t2;")
+        tdSql.query(f"select bitand(f1, f2) from t2;")
         tdLog.info(
             f"{tdSql.getRows()}) , {tdSql.getData(0,0)} , {tdSql.getData(1,0)} , {tdSql.getData(2,0)} , {tdSql.getData(3,0)}"
         )
@@ -230,7 +245,7 @@ class TestUdf:
 
         tdSql.checkData(0, 1, 18.547236991)
 
-        tdSql.query(f"select l2norm(bit_and(f2, f1)), l2norm(bit_and(f1, f2)) from t2;")
+        tdSql.query(f"select l2norm(bitand(f2, f1)), l2norm(bitand(f1, f2)) from t2;")
         tdLog.info(f"{tdSql.getRows()}) , {tdSql.getData(0,0)} , {tdSql.getData(0,1)}")
         tdSql.checkRows(1)
 
@@ -239,7 +254,7 @@ class TestUdf:
         tdSql.checkData(0, 1, 1.414213562)
 
         tdSql.query(
-            f"select l2norm(f2) from udf.t2 group by 1-bit_and(f1, f2) order by 1-bit_and(f1,f2);"
+            f"select l2norm(f2) from udf.t2 group by 1-bitand(f1, f2) order by 1-bitand(f1,f2);"
         )
         tdLog.info(
             f"{tdSql.getRows()}) , {tdSql.getData(0,0)} , {tdSql.getData(1,0)} , {tdSql.getData(2,0)}"
@@ -297,14 +312,14 @@ class TestUdf:
         # sql drop function pycumsum
 
         tdSql.execute(
-            f"create or replace function bit_and as '{bitand_path}' outputtype int"
+            f"create or replace function bitand as '{bitand_path}' outputtype int"
         )
         tdSql.query(
-            f"select func_version from information_schema.ins_functions where name='bit_and'"
+            f"select func_version from information_schema.ins_functions where name='bitand'"
         )
         tdSql.checkData(0, 0, 1)
 
-        tdSql.query(f"select bit_and(f1, f2) from t2;")
+        tdSql.query(f"select bitand(f1, f2) from t2;")
         tdLog.info(
             f"{tdSql.getRows()}) , {tdSql.getData(0,0)} , {tdSql.getData(1,0)} , {tdSql.getData(2,0)} , {tdSql.getData(3,0)} , {tdSql.getData(4,0)} , {tdSql.getData(5,0)}"
         )
@@ -323,7 +338,7 @@ class TestUdf:
         tdSql.checkData(5, 0, 1)
 
 
-# sql drop function bit_and;
+# sql drop function bitand;
 # sql show functions;
 # if $rows != 1 then
 #  return -1

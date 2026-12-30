@@ -1,6 +1,8 @@
 /*
  * Copyright (c) 2019 TAOS Data, Inc. <jhtao@taosdata.com>
  *
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
  * This program is free software: you can use, redistribute, and/or modify
  * it under the terms of the GNU Affero General Public License, version 3
  * or later ("AGPL"), as published by the Free Software Foundation.
@@ -1066,7 +1068,7 @@ static int32_t tsdbRepairApplyCoreResult(STFileSystem *pFS, const STFileSet *pFi
   if (mode == TSDB_REPAIR_MODE_HEAD_ONLY_REBUILD) {
     code = tsdbRepairAppendHeadOnlyRebuildOps(pFileSet, dropSma, writerOps, opArr);
     if (code == 0) {
-      tsdbInfo("vgId:%d fid:%d prepared head-only rebuild ops, rebuiltBlocks:%d dropSma:%s appendedWriterOps:%d", vgId,
+      tsdbDebug("vgId:%d fid:%d prepared head-only rebuild ops, rebuiltBlocks:%d dropSma:%s appendedWriterOps:%d", vgId,
                pFileSet->fid, rebuiltBlocks, dropSma ? "yes" : "no", TARRAY2_SIZE(writerOps));
     }
   } else {

@@ -1,6 +1,8 @@
 /*
  * Copyright (c) 2019 TAOS Data, Inc. <jhtao@taosdata.com>
  *
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
  * This program is free software: you can use, redistribute, and/or modify
  * it under the terms of the GNU Affero General Public License, version 3
  * or later ("AGPL"), as published by the Free Software Foundation.
@@ -12,6 +14,7 @@
  * You should have received a copy of the GNU Affero General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  */
+
 #ifndef TDENGINE_SCALARINT_H
 #define TDENGINE_SCALARINT_H
 
@@ -31,7 +34,25 @@ typedef struct SOperatorValueType {
   int32_t  selfType;
   int32_t  peerType;
   STypeMod selfTypeMod;
+  STypeMod peerTypeMod;
+  bool     timestampKey;
+  bool     binaryLiteralCompare;
 } SOperatorValueType;
+
+typedef enum {
+  SCL_BOUND_VALUE,
+  SCL_BOUND_EMPTY,
+  SCL_BOUND_FULL,
+} ESclBoundKind;
+
+typedef struct {
+  EOperatorType op;
+  int64_t       value;
+  ESclBoundKind kind;
+} SSclTimestampBound;
+
+int32_t sclNormalizeTimestampBound(int8_t keyPrec, int8_t valuePrec,
+                                   SSclTimestampBound *bound);
 
 typedef struct SScalarStreamCtx {
   const SStreamRuntimeFuncInfo* pStreamRuntimeFuncInfo; // used for stream pesudo funcs, it contains the output values for pesudo-funcs
@@ -53,10 +74,22 @@ typedef struct SScalarCtx {
   void*              param;      // additional parameter (meta actually) for acquire value such as tbname/tags values
   SOperatorValueType type;
   SScalarStreamCtx   stream;
+  const SScalarPartitionEval* partitionEval;
   void*              pSubJobCtx;
   bool               isStream;
   sclFetchFromRemote fetchFp;
   uint64_t           streamGen;  // per-invocation generation for cache invalidation
+  // Borrowed for one scalar invocation; NULL for non-correlated evaluation.
+  const SCorrelationEvalContext* pCorrelation;
+  // Derived from the first input block and pCorrelation's optional row range.
+  int32_t            correlationRows;
+  int32_t            correlationStart;
+  int32_t            correlationEnd;
+  int64_t            correlationChargedBytes;  // memory reserved for correlation result vectors
+  // Window range for window pseudo columns (_wstart/_wend/_wduration).
+  bool               hasWinInfo;
+  int64_t            winStartTs;
+  int64_t            winEndTs;
 } SScalarCtx;
 
 #define SCL_DATA_TYPE_DUMMY_HASH 9000
@@ -70,7 +103,9 @@ typedef struct SScalarCtx {
   ((NULL == (_node)) || SCL_IS_NOTNULL_CONST_NODE(_node))
 #define SCL_IS_VAR_VALUE_NODE(_node) ((QUERY_NODE_VALUE == (_node)->type) && IS_STR_DATA_TYPE(((SValueNode*)(_node))->node.resType.type))
 
-#define SCL_IS_CONST_CALC(_ctx) (NULL == (_ctx)->pBlockList && NULL == (_ctx)->stream.streamTsRange && NULL == (_ctx)->stream.pWins)
+#define SCL_IS_CONST_CALC(_ctx)                                                                          \
+  (NULL == (_ctx)->pBlockList && NULL == (_ctx)->stream.streamTsRange && NULL == (_ctx)->stream.pWins && \
+   NULL == (_ctx)->stream.pStreamRuntimeFuncInfo)
 
 #define SCL_IS_NULL_VALUE_NODE(_node)       \
   ((QUERY_NODE_VALUE == nodeType(_node)) && \
@@ -162,7 +197,6 @@ typedef struct SScalarCtx {
   } while (0)
 
 int32_t sclConvertValueToSclParam(SValueNode* pValueNode, SScalarParam* out, int8_t* overflow);
-int32_t sclCreateColumnInfoData(SDataType* pType, int32_t numOfRows, SScalarParam* pParam);
 int32_t sclConvertToTsValueNode(int8_t precision, SValueNode* valueNode);
 
 #define GET_PARAM_TYPE(_c)     ((_c)->hashParam.hasHashParam ? (_c)->hashParam.filterValueType : ((_c)->columnData ? (_c)->columnData->info.type : 0))
@@ -171,6 +205,7 @@ int32_t sclConvertToTsValueNode(int8_t precision, SValueNode* valueNode);
 #define GET_PARAM_SCALE(_c)    ((_c)->columnData->info.scale)
 
 int32_t doVectorCompare(SSclCompareCtx* pCtx);
+int32_t sclBinaryCompareKey(const void* value, int32_t type, char** key, int32_t* length);
 int32_t vectorCompareImpl(SScalarParam *pLeft, SScalarParam *pRight, SScalarParam *pOut, int32_t startIndex,
                           int32_t numOfRows, int32_t optr);
 int32_t vectorCompare(SScalarParam* pLeft, SScalarParam* pRight, SScalarParam *pOut, int32_t _ord, int32_t optr);

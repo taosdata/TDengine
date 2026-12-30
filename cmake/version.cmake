@@ -1,9 +1,31 @@
+# Copyright (c) 2022 TAOS Data, Inc. <jhtao@taosdata.com>
+#
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# This program is free software: you can use, redistribute, and/or modify
+# it under the terms of the GNU Affero General Public License, version 3
+# or later ("AGPL"), as published by the Free Software Foundation.
+#
+# This program is distributed in the hope that it will be useful, but WITHOUT
+# ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+# FITNESS FOR A PARTICULAR PURPOSE.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program. If not, see <http://www.gnu.org/licenses/>.
+
 IF (BUILD_VER_NUMBER STREQUAL "")
-  SET(BUILD_VER_NUMBER "3.4.1.13.alpha")
+  SET(BUILD_VER_NUMBER "3.4.5.0.alpha")
 ENDIF ()
 
 IF (BUILD_VER_COMPATIBLE STREQUAL "")
   SET(BUILD_VER_COMPATIBLE "3.0.0.0")
+ENDIF ()
+
+STRING(LENGTH "${BUILD_VER_NUMBER}" BUILD_VER_NUMBER_LEN)
+IF (BUILD_VER_NUMBER_LEN GREATER 20)
+  MESSAGE(FATAL_ERROR
+    "BUILD_VER_NUMBER is too long (${BUILD_VER_NUMBER_LEN} > 20): ${BUILD_VER_NUMBER}. "
+    "Keep the version within 20 characters so ${BUILD_VER_NUMBER}.${TD_EDITION} fits protocol limits.")
 ENDIF ()
 
 IF (TD_ENTERPRISE)
@@ -136,8 +158,20 @@ MESSAGE(STATUS "os:         " ${BUILD_VER_OSTYPE})
 MESSAGE(STATUS "============= compile version parameter information end  ============= ")
 
 SET(BUILD_VER_NUMBER     "${BUILD_VER_NUMBER}"      CACHE STRING "Global TD version number"   FORCE)
-SET(BUILD_VER_OSTYPE     "${BUILD_VER_OSTYPE}"      CACHE STRING "Global TD target OS type"   FORCE)
-SET(BUILD_VER_CPUTYPE    "${BUILD_VER_CPUTYPE}"     CACHE STRING "Global TD target CPU type"  FORCE)
+IF (TD_COMMUNITY_STANDALONE)
+  # BUILD_VER_OSTYPE / BUILD_VER_CPUTYPE are the user-facing -D overrides in a
+  # standalone build, so the resolved value must not be written back into them:
+  # a cached value would be taken for an explicit override on the next
+  # configure and pin a possibly stale platform (see options.cmake).  The
+  # resolved values stay normal variables, which is all the subdirectories and
+  # the install rules (expanded at configure time) need.
+ELSE ()
+  # In the monorepo build these cache entries belong to the outer project: its
+  # CMakeLists registers them and taosAdapter / taosKeeper read them after this
+  # directory has been processed.  Publish the resolved values as before.
+  SET(BUILD_VER_OSTYPE     "${BUILD_VER_OSTYPE}"     CACHE STRING "Global TD target OS type"   FORCE)
+  SET(BUILD_VER_CPUTYPE    "${BUILD_VER_CPUTYPE}"    CACHE STRING "Global TD target CPU type"  FORCE)
+ENDIF ()
 SET(BUILD_VER_DATE       "${BUILD_VER_DATE}"        CACHE STRING "Global TD build date"       FORCE)
 SET(BUILD_VER_COMPATIBLE "${BUILD_VER_COMPATIBLE}"  CACHE STRING "Global TD compatible ver"   FORCE)
 SET(BUILD_VER_TYPE       "${BUILD_VER_TYPE}"        CACHE STRING "Global TD version type"     FORCE)

@@ -1,6 +1,8 @@
 /*
  * Copyright (c) 2019 TAOS Data, Inc. <jhtao@taosdata.com>
  *
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
  * This program is free software: you can use, redistribute, and/or modify
  * it under the terms of the GNU Affero General Public License, version 3
  * or later ("AGPL"), as published by the Free Software Foundation.
@@ -88,6 +90,48 @@ int32_t walNextValidMsg(SWalReader *pReader, bool scanMeta) {
   TAOS_RETURN(TSDB_CODE_WAL_LOG_NOT_EXIST);
 }
 
+int32_t walNextStreamMsg(SWalReader *reader, bool archiveOnly, bool *archive) {
+  if (reader->curVersion > walGetAppliedVer(reader->pWal)) TAOS_RETURN(TSDB_CODE_WAL_LOG_NOT_EXIST);
+  TAOS_CHECK_RETURN(walFetchHead(reader, reader->curVersion));
+  return walFetchStreamBody(reader, archiveOnly, archive);
+}
+
+// Avoid copying large archive bodies once for every stream on the vnode. Small submits use the single-read
+// path, and encrypted records must go through the normal full-body decryption path.
+int32_t walFetchStreamBody(SWalReader *reader, bool archiveOnly, bool *archive) {
+  const SWalCont *head = &reader->pHead->head;
+  *archive = false;
+  if (!walStreamCanProbeSubmit(reader)) {
+    if (archiveOnly) TAOS_RETURN(TSDB_CODE_SUCCESS);
+    TAOS_CHECK_RETURN(walFetchBody(reader));
+    *archive = walIsArchiveSubmit(&reader->pHead->head);
+    TAOS_RETURN(TSDB_CODE_SUCCESS);
+  }
+
+  char    prefix[WAL_TXN_HDR_SIZE + sizeof(SSubmitReq2Msg)];
+  int32_t offset = WAL_IS_TXN_MSG(head) ? WAL_TXN_HDR_SIZE : 0;
+  int32_t len = offset + (int32_t)sizeof(SSubmitReq2Msg);
+  int64_t n = taosReadFile(reader->pLogFile, prefix, len);
+  if (n != len) TAOS_RETURN(n < 0 ? terrno : TSDB_CODE_WAL_FILE_CORRUPTED);
+  SSubmitReq2Msg submit = {0};
+  memcpy(&submit, prefix + offset, sizeof(submit));
+  if (!IS_ARCHIVE_SUBMIT_MSG(&submit)) {
+    if (taosLSeekFile(reader->pLogFile, -len, SEEK_CUR) < 0) return terrno;
+    if (archiveOnly) TAOS_RETURN(TSDB_CODE_SUCCESS);
+    return walFetchBody(reader);
+  }
+
+  // Seeking beyond EOF succeeds on regular files. Reject a truncated record before advancing the cursor.
+  int64_t end = taosLSeekFile(reader->pLogFile, walContBodyLen(head) - (int32_t)sizeof(submit), SEEK_CUR);
+  if (end < 0) return terrno;
+  int64_t size = 0;
+  TAOS_CHECK_RETURN(taosFStatFile(reader->pLogFile, &size, NULL));
+  if (end > size) TAOS_RETURN(TSDB_CODE_WAL_FILE_CORRUPTED);
+  ++reader->curVersion;
+  *archive = true;
+  TAOS_RETURN(TSDB_CODE_SUCCESS);
+}
+
 int64_t walReaderGetCurrentVer(const SWalReader *pReader) { return pReader->curVersion; }
 int64_t walReaderGetValidFirstVer(const SWalReader *pReader) { return walGetFirstVer(pReader->pWal); }
 
@@ -113,25 +157,17 @@ static int32_t walReadSeekFilePos(SWalReader *pReader, int64_t fileFirstVer, int
   TdFilePtr pIdxTFile = pReader->pIdxFile;
   TdFilePtr pLogTFile = pReader->pLogFile;
 
-  // seek position
-  int64_t offset = (ver - fileFirstVer) * sizeof(SWalIdxEntry);
-  ret = taosLSeekFile(pIdxTFile, offset, SEEK_SET);
-  if (ret < 0) {
-    wError("vgId:%d, failed to seek idx file, index:%" PRId64 ", pos:%" PRId64 ", since %s", pReader->pWal->cfg.vgId,
-           ver, offset, terrstr());
-
-    TAOS_RETURN(terrno);
-  }
+  // The slot was computed from `ver`, so the entry stored in it must describe `ver`, and
+  // its offset must land inside the log file. Seeking the log fd to an unvalidated offset
+  // makes every later check (version equality, checksums) run against whatever bytes
+  // happen to be there instead of against the record the caller asked for.
   SWalIdxEntry entry = {0};
-  if ((ret = taosReadFile(pIdxTFile, &entry, sizeof(SWalIdxEntry))) != sizeof(SWalIdxEntry)) {
-    if (ret < 0) {
-      wError("vgId:%d, failed to read idx file, since %s", pReader->pWal->cfg.vgId, terrstr());
-      TAOS_RETURN(terrno);
-    } else {
-      wError("vgId:%d, read idx file incompletely, read bytes %" PRId64 ", bytes should be %d", pReader->pWal->cfg.vgId,
-             ret, (int32_t)sizeof(SWalIdxEntry));
-      TAOS_RETURN(TSDB_CODE_WAL_FILE_CORRUPTED);
-    }
+  int32_t     code = walReadIdxEntry(pIdxTFile, fileFirstVer, ver, &entry);
+  if (code != 0) {
+    wError("vgId:%d, invalid idx entry for index:%" PRId64 " since %s", pReader->pWal->cfg.vgId, ver,
+           tstrerror(code));
+
+    TAOS_RETURN(code);
   }
 
   ret = taosLSeekFile(pLogTFile, entry.offset, SEEK_SET);
@@ -141,6 +177,20 @@ static int32_t walReadSeekFilePos(SWalReader *pReader, int64_t fileFirstVer, int
     TAOS_RETURN(terrno);
   }
 
+  TAOS_RETURN(TSDB_CODE_SUCCESS);
+}
+
+static FORCE_INLINE int32_t walValidateProtoVer(SWalReader *pReader) {
+  const SWalCkHead *pHead = pReader->pHead;
+  int32_t           protoVer = WAL_GET_PROTO_VER(&pHead->head);
+
+  // Only accept protoVer <= WAL_PROTO_VER_SUPPORTED (currently 0 for 3.4.2.0).
+  // Reject higher versions so a downgrade fails loudly instead of misreading data.
+  if (protoVer > WAL_PROTO_VER_SUPPORTED) {
+    wError("vgId:%d, unsupported WAL protoVer:%d for index:%" PRId64, pReader->pWal->cfg.vgId, protoVer,
+           pHead->head.version);
+    TAOS_RETURN(TSDB_CODE_WAL_INVALID_VER);
+  }
   TAOS_RETURN(TSDB_CODE_SUCCESS);
 }
 
@@ -223,6 +273,91 @@ int32_t walReaderSeekVer(SWalReader *pReader, int64_t ver) {
   TAOS_RETURN(TSDB_CODE_SUCCESS);
 }
 
+int32_t walReaderFindVerByIngestTs(SWalReader *pReader, int64_t beginVer, int64_t endVer,
+                                   int64_t ingestTs, SWalIngestTsLookupResult *pResult) {
+  if (pReader == NULL || pResult == NULL || beginVer < 0 || endVer < beginVer) {
+    TAOS_RETURN(TSDB_CODE_INVALID_PARA);
+  }
+  SWalIngestTsLookupResult result = {.ver = beginVer, .requiredPrefixMissing = false};
+  if (beginVer == endVer) {
+    walReadReset(pReader);
+    result.ver = endVer;
+    *pResult = result;
+    TAOS_RETURN(TSDB_CODE_SUCCESS);
+  }
+
+  SWal   *pWal = pReader->pWal;
+  int64_t lo = beginVer;
+  int64_t hi = endVer;
+  int64_t expiredThrough = beginVer - 1;
+  int64_t unprovenThrough = beginVer - 1;
+  int32_t code = TSDB_CODE_SUCCESS;
+  while (lo < hi) {
+    int64_t firstVer = walGetFirstVer(pWal);
+    int64_t commitVer = walGetCommittedVer(pWal);
+    int64_t committedEnd = commitVer == INT64_MAX ? INT64_MAX : commitVer + 1;
+    int64_t searchBegin = TMAX(beginVer, firstVer);
+    int64_t searchEnd = TMIN(endVer, committedEnd);
+    if (lo < searchBegin) {
+      int64_t gapEnd = TMIN(searchBegin - 1, endVer - 1);
+      if (gapEnd >= lo) unprovenThrough = TMAX(unprovenThrough, gapEnd);
+      lo = searchBegin;
+    }
+    if (searchBegin >= searchEnd) {
+      result.ver = firstVer >= endVer ? endVer : TMIN(TMAX(beginVer, firstVer), endVer);
+      goto _exit;
+    }
+    if (hi > searchEnd) hi = searchEnd;
+    if (lo >= hi) {
+      result.ver = TMIN(TMAX(lo, firstVer), endVer);
+      goto _exit;
+    }
+
+    int64_t mid = lo + (hi - lo) / 2;
+    code = walFetchHead(pReader, mid);
+    if (code == TSDB_CODE_WAL_LOG_NOT_EXIST || code == TSDB_CODE_WAL_INVALID_VER ||
+        code == TAOS_SYSTEM_ERROR(ENOENT)) {
+      int64_t newFirst = walGetFirstVer(pWal);
+      if (newFirst > mid) {
+        int64_t gapEnd = TMIN(newFirst - 1, endVer - 1);
+        if (gapEnd >= lo) unprovenThrough = TMAX(unprovenThrough, gapEnd);
+        lo = TMIN(newFirst, searchEnd);
+        walReadReset(pReader);
+        code = TSDB_CODE_SUCCESS;
+        continue;
+      }
+    }
+    if (code != TSDB_CODE_SUCCESS) {
+      goto _exit;
+    }
+
+    if (pReader->pHead->head.ingestTs < ingestTs) {
+      expiredThrough = TMAX(expiredThrough, mid);
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+
+  result.ver = lo < endVer ? lo : endVer;
+_exit:
+  // An exclusive savedVer boundary can still prove that the recycled prefix is
+  // entirely older than the cutoff: ingest time is non-decreasing by version.
+  if (code == TSDB_CODE_SUCCESS && result.ver == endVer && unprovenThrough > expiredThrough) {
+    int64_t commitVer = walGetCommittedVer(pWal);
+    int64_t committedEnd = commitVer == INT64_MAX ? INT64_MAX : commitVer + 1;
+    if (walGetFirstVer(pWal) == endVer && endVer < committedEnd &&
+        walFetchHead(pReader, endVer) == TSDB_CODE_SUCCESS &&
+        pReader->pHead->head.ingestTs < ingestTs) {
+      expiredThrough = TMAX(expiredThrough, endVer - 1);
+    }
+  }
+  result.requiredPrefixMissing = unprovenThrough > expiredThrough;
+  *pResult = result;
+  walReadReset(pReader);
+  TAOS_RETURN(code);
+}
+
 int32_t walFetchHead(SWalReader *pRead, int64_t ver) {
   int64_t code;
   int64_t contLen;
@@ -266,6 +401,17 @@ int32_t walFetchHead(SWalReader *pRead, int64_t ver) {
   //   TAOS_RETURN(TSDB_CODE_WAL_FILE_CORRUPTED);
   // }
 
+  // Minimal framing sanity even on this (checksum-free) fetch path: bodyLen is consumed
+  // right after this by walFetchBody/walSkipFetchBody to size a read or a seek, so a
+  // negative or absurd value must not get that far.
+  if (pRead->pHead->magic != WAL_MAGIC || !walValidBodyLen(pRead->pHead->head.bodyLen)) {
+    wError("vgId:%d, unexpected wal log index:%" PRId64 ", magic:0x%" PRIx64 ", body length:%d, reader:0x%" PRIx64,
+           pRead->pWal->cfg.vgId, ver, pRead->pHead->magic, pRead->pHead->head.bodyLen, pRead->readerId);
+
+    TAOS_RETURN(TSDB_CODE_WAL_FILE_CORRUPTED);
+  }
+
+  TAOS_CHECK_RETURN(walValidateProtoVer(pRead));
   TAOS_RETURN(TSDB_CODE_SUCCESS);
 }
 
@@ -273,10 +419,19 @@ int32_t walSkipFetchBody(SWalReader *pRead) {
   wDebug("vgId:%d, skip:%" PRId64 ", first index:%" PRId64 ", commit index:%" PRId64 ", last index:%" PRId64
          ", applied index:%" PRId64 ", reader:0x%" PRIx64,
          pRead->pWal->cfg.vgId, pRead->pHead->head.version, pRead->pWal->vers.firstVer, pRead->pWal->vers.commitVer,
-         pRead->pWal->vers.lastVer, pRead->pWal->vers.appliedVer, pRead->readerId);
+         pRead->pWal->vers.lastVer, walGetAppliedVer(pRead->pWal), pRead->readerId);
 
   int32_t plainBodyLen = pRead->pHead->head.bodyLen;
   int32_t cryptedBodyLen = plainBodyLen;
+
+  // a negative bodyLen would seek the log fd *backwards*, leaving the reader re-reading
+  // the same region instead of advancing past the body
+  if (!walValidBodyLen(plainBodyLen)) {
+    wError("vgId:%d, invalid body length:%d while skipping index:%" PRId64 ", reader:0x%" PRIx64,
+           pRead->pWal->cfg.vgId, plainBodyLen, pRead->pHead->head.version, pRead->readerId);
+
+    TAOS_RETURN(TSDB_CODE_WAL_FILE_CORRUPTED);
+  }
 
   if (pRead->pWal->cfg.encryptData.encryptAlgrName[0] != '\0') {
     cryptedBodyLen = ENCRYPTED_LEN(cryptedBodyLen);
@@ -301,10 +456,18 @@ int32_t walFetchBody(SWalReader *pRead) {
 
   wDebug("vgId:%d, fetch body:%" PRId64 ", first index:%" PRId64 ", commit index:%" PRId64 ", last index:%" PRId64
          ", applied index:%" PRId64 ", reader:0x%" PRIx64,
-         vgId, ver, pVer->firstVer, pVer->commitVer, pVer->lastVer, pVer->appliedVer, id);
+         vgId, ver, pVer->firstVer, pVer->commitVer, pVer->lastVer, atomic_load_64(&pVer->appliedVer), id);
 
   int32_t plainBodyLen = pReadHead->bodyLen;
   int32_t cryptedBodyLen = plainBodyLen;
+
+  // bodyLen sizes the read and the buffer below; reject it here rather than relying on
+  // read(2) to fail on a (size_t)-cast negative length
+  if (!walValidBodyLen(plainBodyLen)) {
+    wError("vgId:%d, invalid body length:%d for index:%" PRId64 ", reader:0x%" PRIx64, vgId, plainBodyLen, ver, id);
+
+    TAOS_RETURN(TSDB_CODE_WAL_FILE_CORRUPTED);
+  }
 
   if (pRead->pWal->cfg.encryptData.encryptAlgrName[0] != '\0') {
     cryptedBodyLen = ENCRYPTED_LEN(cryptedBodyLen);
@@ -425,8 +588,28 @@ int32_t walReadVer(SWalReader *pReader, int64_t ver) {
     TAOS_RETURN(TSDB_CODE_WAL_FILE_CORRUPTED);
   }
 
+  // must not TAOS_CHECK_RETURN here: pReader->mutex is held from the top of this
+  // function, and returning with it held wedges every later read on this reader. The
+  // flags byte this validates comes straight off disk, so a malformed record would be
+  // enough to trigger it.
+  code = walValidateProtoVer(pReader);
+  if (code != TSDB_CODE_SUCCESS) {
+    TAOS_UNUSED(taosThreadMutexUnlock(&pReader->mutex));
+
+    TAOS_RETURN(code);
+  }
+
   int32_t plainBodyLen = pReader->pHead->head.bodyLen;
   int32_t cryptedBodyLen = plainBodyLen;
+
+  // same reasoning as walFetchBody: bodyLen must be in range before it sizes a read, a
+  // reallocation or a checksum
+  if (!walValidBodyLen(plainBodyLen)) {
+    wError("vgId:%d, invalid body length:%d for index:%" PRId64, pReader->pWal->cfg.vgId, plainBodyLen, ver);
+    TAOS_UNUSED(taosThreadMutexUnlock(&pReader->mutex));
+
+    TAOS_RETURN(TSDB_CODE_WAL_FILE_CORRUPTED);
+  }
 
   if (pReader->pWal->cfg.encryptData.encryptAlgrName[0] != '\0') {
     cryptedBodyLen = ENCRYPTED_LEN(cryptedBodyLen);
@@ -508,7 +691,10 @@ int32_t decryptBody(SWalCfg *cfg, SWalCkHead *pHead, int32_t plainBodyLen, const
     tstrncpy((char *)opts.key, cfg->encryptData.encryptKey, sizeof(opts.key));
 
     int32_t count = CBC_Decrypt(&opts);
-    if (count != opts.len) return terrno;
+    if (count != opts.len) {
+      taosMemoryFree(newBody);
+      return TSDB_CODE_WAL_FILE_CORRUPTED;
+    }
     // wDebug("CBC Decrypt cryptedBodyLen:%d, plainBodyLen:%d, %s", count, plainBodyLen, func);
 
     (void)memcpy(pHead->head.body, newBody, plainBodyLen);

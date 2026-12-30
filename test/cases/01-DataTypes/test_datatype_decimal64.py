@@ -1,3 +1,18 @@
+# Copyright (c) 2025 TAOS Data, Inc. <jhtao@taosdata.com>
+#
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# This program is free software: you can use, redistribute, and/or modify
+# it under the terms of the GNU Affero General Public License, version 3
+# or later ("AGPL"), as published by the Free Software Foundation.
+#
+# This program is distributed in the hope that it will be useful, but WITHOUT
+# ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+# FITNESS FOR A PARTICULAR PURPOSE.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program. If not, see <http://www.gnu.org/licenses/>.
+
 import math
 from random import randrange
 import random
@@ -11,10 +26,7 @@ from typing import List
 from datetime import datetime, timedelta
 import re
 import platform
-if platform.system().lower() == 'windows':
-    import wexpect
-
-from new_test_framework.utils import tdLog, tdSql, TDSql
+from new_test_framework.utils import tdLog, tdSql, TDSql, etool
 from decimal import *
 from multiprocessing import Value, Lock
 from functools import cmp_to_key
@@ -236,19 +248,14 @@ class TaosShell:
         self.queryResult = []
         try:
             if platform.system().lower() == "windows":
-                tdLog.info(f"use wexpect to exec taos command: {sql}")
-                child = wexpect.spawn("taos", timeout=60)
-                try:
-                    child.expect("> ")
-                    child.sendline(f"{sql} >> {self.get_file_path()};")
-                    child.expect("> ")
-                    child.sendline("quit")
-                    child.expect("> ")
-                    child.expect(wexpect.EOF)
-                except Exception as e:
-                    # 打印 taos shell 实际输出
-                    tdLog.error(f"wexpect failed, child.before:\n{child.before}")
-                    raise
+                # CSV export does not require an interactive console on CI runners.
+                result = subprocess.run(
+                    [etool.taosFile(), "-s", f"{sql} >> {self.get_file_path()}"],
+                    check=True,
+                    stderr=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    timeout=60,
+                )
             else:
                 command = f'taos -s "{sql} >> {self.get_file_path()}"'
                 tdLog.debug(f"exec command: {command}")
@@ -257,7 +264,7 @@ class TaosShell:
                 )
             self.read_result()
         except Exception as e:
-            tdLog.exit(f"Command '{sql}' failed with error: {e.stderr.decode('utf-8')}")
+            tdLog.exit(f"Command '{sql}' failed with error: {e}")
             self.queryResult = []
             raise
         return self.queryResult
@@ -1118,8 +1125,13 @@ class DecimalCastFunction(DecimalFunction):
         if len(calc_res) == 0:
             return True
         for v, calc_v, p in zip(res, calc_res, params):
-            query_v = self.execute_cast(v)
-            if isinstance(calc_v, float):
+            if self.res_type_.type in (TypeEnum.VARCHAR, TypeEnum.NCHAR) and v != 'NULL':
+                query_v = v
+            else:
+                query_v = self.execute_cast(v)
+            if isinstance(calc_v, str):
+                eq = query_v == calc_v
+            elif isinstance(calc_v, float):
                 eq = math.isclose(query_v, calc_v, rel_tol=1e-7)
             elif isinstance(calc_v, numpy.float32):
                 eq = math.isclose(query_v, calc_v, abs_tol=1e-6, rel_tol=1e-6)
@@ -1153,9 +1165,9 @@ class DecimalCastFunction(DecimalFunction):
         elif self.res_type_.type == TypeEnum.DOUBLE:
             return float(val)
         elif self.res_type_.type == TypeEnum.VARCHAR or self.res_type_.type == TypeEnum.NCHAR:
-            if Decimal(val) == 0:
-                return "0"
-            return str(val)[0:self.res_type_.length]
+            if isinstance(val, Decimal):
+                val = format(abs(val) if val == 0 else val, "f")
+            return str(val)[:self.res_type_.length or None]
         elif self.res_type_.type == TypeEnum.UTINYINT:
             dec = Decimal(val).quantize(Decimal("1"), ROUND_HALF_UP)
             return int(dec) & 0xFF
@@ -2038,7 +2050,7 @@ class TestDecimal2:
 
         Since: v3.0.0.0
 
-        Labels: common,ci
+        Labels: common,ci,integration,functional
 
         Jira: None
 

@@ -1,3 +1,18 @@
+# Copyright (c) 2022 TAOS Data, Inc. <jhtao@taosdata.com>
+#
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# This program is free software: you can use, redistribute, and/or modify
+# it under the terms of the GNU Affero General Public License, version 3
+# or later ("AGPL"), as published by the Free Software Foundation.
+#
+# This program is distributed in the hope that it will be useful, but WITHOUT
+# ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+# FITNESS FOR A PARTICULAR PURPOSE.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program. If not, see <http://www.gnu.org/licenses/>.
+
 INCLUDE_DIRECTORIES(${TD_SOURCE_DIR}/src/util/inc)
 
 if(TD_LINUX)
@@ -41,13 +56,24 @@ if(TD_LINUX)
         COMMAND osTests
     )
 
+endif()
+
+if(TD_LINUX OR TD_DARWIN)
     add_executable(osThreadTests "osThreadTests.cpp")
     DEP_ext_gtest(osThreadTests)
     target_link_libraries(osThreadTests PRIVATE os util)
-    add_test(
-        NAME osThreadTests
-        COMMAND osThreadTests
-    )
+    if(TD_DARWIN)
+        # Skip 3 pre-existing platform-difference cases on macOS (not rwlock tests).
+        add_test(
+            NAME osThreadTests
+            COMMAND osThreadTests --gtest_filter=-osThreadTests.attr:osThreadTests.cond:osThreadTests.spinlock
+        )
+    else()
+        add_test(
+            NAME osThreadTests
+            COMMAND osThreadTests
+        )
+    endif()
 endif()
 
 add_executable(osMathTests "osMathTests.cpp")
@@ -99,3 +125,16 @@ add_test(
     NAME osTimeTests
     COMMAND osTimeTests
 )
+
+add_executable(osLocaleTests "osLocaleTests.cpp")
+DEP_ext_gtest(osLocaleTests)
+target_link_libraries(osLocaleTests PRIVATE os util)
+add_test(
+    NAME osLocaleTests
+    COMMAND osLocaleTests
+)
+
+add_executable(osPrivateFileTest "osPrivateFileTest.cpp")
+DEP_ext_gtest(osPrivateFileTest)
+target_link_libraries(osPrivateFileTest PRIVATE os util)
+add_test(NAME osPrivateFileTest COMMAND osPrivateFileTest)

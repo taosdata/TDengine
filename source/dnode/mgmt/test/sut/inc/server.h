@@ -1,6 +1,8 @@
 /*
  * Copyright (c) 2019 TAOS Data, Inc. <jhtao@taosdata.com>
  *
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
  * This program is free software: you can use, redistribute, and/or modify
  * it under the terms of the GNU Affero General Public License, version 3
  * or later ("AGPL"), as published by the Free Software Foundation.
@@ -16,13 +18,18 @@
 #ifndef _TD_TEST_SERVER_H_
 #define _TD_TEST_SERVER_H_
 
+#include <atomic>
+
 class TestServer {
  public:
   bool Start();
   void Stop();
-  bool running;
+  bool running = false;
   
  private:
+  friend void* serverLoop(void* param);
+  std::atomic<bool> exited{false};
+  bool started = false;
   TdThread threadId;
 };
 

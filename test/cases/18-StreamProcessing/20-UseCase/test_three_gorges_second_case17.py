@@ -1,3 +1,18 @@
+# Copyright (c) 2025 TAOS Data, Inc. <jhtao@taosdata.com>
+#
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# This program is free software: you can use, redistribute, and/or modify
+# it under the terms of the GNU Affero General Public License, version 3
+# or later ("AGPL"), as published by the Free Software Foundation.
+#
+# This program is distributed in the hope that it will be useful, but WITHOUT
+# ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+# FITNESS FOR A PARTICULAR PURPOSE.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program. If not, see <http://www.gnu.org/licenses/>.
+
 import time
 import math
 import random
@@ -35,6 +50,7 @@ class Test_ThreeGorges:
         
         1. create snode
         2. create stream
+        3. Verify that all three output rows reflect the last input batch.
 
 
         Catalog:
@@ -42,7 +58,7 @@ class Test_ThreeGorges:
 
         Since: v3.3.3.7
 
-        Labels: common,ci,skip
+        Labels: common,ci,skip,integration,functional
 
         Jira: None
 
@@ -68,9 +84,8 @@ class Test_ThreeGorges:
         self.createSnodeTest()
         self.createStream()
         self.checkStreamRunning()
-        self.sxny_data1()
-        tdSql.checkRowsLoop(3,f"select rated_power,minimum_power,data_rate,tablename,company,ps_name,country_code,ps_code,rated_energy,rated_power_unit,data_unit,remark from {self.dbname}.{self.outTbname} order by tablename;",100,1)
-        self.checkResultWithResultFile()
+        expected_rows = self.sxny_data1()
+        self.checkResultWithResultFile(expected_rows)
 
 
     def createStream(self):
@@ -105,13 +120,22 @@ class Test_ThreeGorges:
         tdSql.execute(stream1,queryTimes=2)
         tdLog.info(f"create stream success!")
     
-    def checkResultWithResultFile(self):
-        chkSql = f"select rated_power,minimum_power,data_rate,tablename,company,ps_name,country_code,ps_code,rated_energy,rated_power_unit,data_unit,remark from {self.dbname}.{self.outTbname} order by tablename;"
-        tdLog.info(f"check result with sql: {chkSql}")
-        if tdSql.getRows() >0:
-            tdCom.generate_query_result_file(self.caseName, self.resultIdx, chkSql)
-            tdCom.compare_query_with_result_file(self.resultIdx, chkSql, f"{self.currentDir}/ans/{self.caseName}.{self.resultIdx}.csv", self.caseName)
-            tdLog.info("check result with result file succeed")
+    def checkResultWithResultFile(self, expected_rows):
+        output_table = f"{self.dbname}.{self.outTbname}"
+        # Each period overwrites the same row per station, so three rows can hold an earlier batch.
+        tdSql.checkResultsByArray(
+            f"select rated_power, minimum_power, data_rate, tablename from {output_table} order by tablename;",
+            expected_rows,
+            retry=101,
+        )
+        csv_sql = (
+            "select rated_power,minimum_power,data_rate,tablename,company,ps_name,country_code,"
+            "ps_code,rated_energy,rated_power_unit,data_unit,remark "
+            f"from {output_table} order by tablename;"
+        )
+        tdCom.compare_query_with_result_file(
+            self.resultIdx, csv_sql, f"{self.currentDir}/ans/{self.caseName}.{self.resultIdx}.csv", self.caseName
+        )
             
     def sxny_data1(self):
         import random
@@ -138,6 +162,8 @@ class Test_ThreeGorges:
             for tb in tables:
                 sql = "INSERT INTO test1.%s VALUES (%d,%d,%d,%d)" % (tb, ts, c1,c2,c3)
                 tdSql.execute(sql)
+
+        return [(c1, c2, c3, table) for table in tables]
 
                 
       

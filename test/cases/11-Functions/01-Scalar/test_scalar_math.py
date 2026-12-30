@@ -1,3 +1,20 @@
+# Copyright (c) 2025 TAOS Data, Inc. <jhtao@taosdata.com>
+#
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# This program is free software: you can use, redistribute, and/or modify
+# it under the terms of the GNU Affero General Public License, version 3
+# or later ("AGPL"), as published by the Free Software Foundation.
+#
+# This program is distributed in the hope that it will be useful, but WITHOUT
+# ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+# FITNESS FOR A PARTICULAR PURPOSE.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program. If not, see <http://www.gnu.org/licenses/>.
+
+import math
+
 from new_test_framework.utils import tdLog, tdSql, tdStream, sc, clusterComCheck
 
 
@@ -16,7 +33,7 @@ class TestMath:
 
         Since: v3.0.0.0
 
-        Labels: common,ci
+        Labels: common,ci,integration,functional
 
         Jira: None
 
@@ -282,3 +299,57 @@ class TestMath:
         tdLog.info(f"====> select c1, round(c1), c2, round(c2), c3, round(c3) from ntb")
         tdSql.query(f"select c1, round(c1), c2, round(c2), c3, round(c3) from ntb")
         tdSql.checkRows(rowNum)
+
+    def test_log10(self):
+        """Verify LOG10 constants, mixed columns, types, and invalid arguments.
+
+        Check boundary values and compare positive results with LOG(X, 10).
+
+        Catalog:
+            - Functions:Scalar
+
+        Since: v3.5.0.0
+
+        Labels: common,ci
+
+        Jira: None
+        """
+        for value, expected in [("NULL", None), ("0", None), ("-1", None),
+                                ("-0.5", None), ("1", 0), ("0.1", -1),
+                                ("10", 1), ("100", 2), ("1e100", 100)]:
+            result = tdSql.getResult(f"select log10({value})")[0][0]
+            if expected is None:
+                assert result is None
+            else:
+                assert math.isclose(result, expected, rel_tol=1e-12, abs_tol=1e-12)
+                reference = tdSql.getResult(f"select log({value}, 10)")[0][0]
+                assert math.isclose(result, reference, rel_tol=1e-12, abs_tol=1e-12)
+
+        # LOG10() must use the C library log10(): powers of ten return exact
+        # integers. log(v)/log(10) yields 2.9999999999999996 for 1000, which a
+        # 1e-12 tolerance does not catch but MySQL's LOG10() never returns.
+        for value, expected in (("1000", 3.0), ("1e15", 15.0), ("0.001", -3.0)):
+            result = tdSql.getResult(f"select log10({value})")[0][0]
+            assert result == expected, f"log10({value}) = {result!r}, expected {expected!r}"
+
+        tdSql.execute("drop database if exists log10_test")
+        tdSql.execute("create database log10_test keep 36500")
+        tdSql.execute("create table log10_test.t (ts timestamp, i int, f float, d double)")
+        base_ts = 1750046400000  # Fixed epoch milliseconds within the retention period.
+        tdSql.execute(f"insert into log10_test.t values ({base_ts}, NULL, NULL, NULL) "
+                      f"({base_ts + 1}, -1, -0.5, -1) ({base_ts + 2}, 0, 0, 0) "
+                      f"({base_ts + 3}, 1, 1, 1) ({base_ts + 4}, 100, 100, 1e100)")
+        for column in ("i", "f", "d"):
+            rows = tdSql.getResult(f"select log10({column}), log({column}, 10) from log10_test.t order by ts")
+            assert len(rows) == 5
+            for actual, reference in rows:
+                if reference is None:
+                    assert actual is None
+                else:
+                    assert math.isclose(actual, reference, rel_tol=1e-12, abs_tol=1e-12)
+            assert all(row[0] is None for row in rows[:3])
+            assert rows[3][0] == 0
+        tdSql.query("select log10(i) from log10_test.t")
+        assert tdSql.checkDataType(0, 0, "DOUBLE")
+        for sql in ("select log10()", "select log10(1, 10)", "select log10('abc')"):
+            tdSql.error(sql)

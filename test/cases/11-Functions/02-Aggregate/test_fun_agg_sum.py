@@ -1,3 +1,18 @@
+# Copyright (c) 2025 TAOS Data, Inc. <jhtao@taosdata.com>
+#
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# This program is free software: you can use, redistribute, and/or modify
+# it under the terms of the GNU Affero General Public License, version 3
+# or later ("AGPL"), as published by the Free Software Foundation.
+#
+# This program is distributed in the hope that it will be useful, but WITHOUT
+# ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+# FITNESS FOR A PARTICULAR PURPOSE.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program. If not, see <http://www.gnu.org/licenses/>.
+
 import datetime
 import numpy as np
 import platform
@@ -180,8 +195,18 @@ class TestFunSum:
                     f"ceil( {num_col} )",
                 )
             )
-            sum_condition.extend( f"{num_col} + {num_col_2}" for num_col_2 in NUM_COL )
-            sum_condition.extend( f"{num_col} + {un_num_col} " for un_num_col in UN_NUM_COL )
+            # Keep the generated arithmetic in DOUBLE: integer arithmetic now stays
+            # in 64 bits and reports an out-of-range error when the exact result does
+            # not fit (MySQL-aligned), while this suite targets sum() over expression
+            # shapes and its boundary rows sit at the BIGINT limits.
+            sum_condition.extend(
+                f"cast( {num_col} as double ) + cast( {num_col_2} as double )"
+                for num_col_2 in NUM_COL
+            )
+            sum_condition.extend(
+                f"cast( {num_col} as double ) + cast( {un_num_col} as double ) "
+                for un_num_col in UN_NUM_COL
+            )
 
         sum_condition.append(1.1)
         return sum_condition
@@ -684,7 +709,7 @@ class TestFunSum:
 
         Since: v3.0.0.0
 
-        Labels: common,ci
+        Labels: common,ci,integration,functional
 
         Jira: None
 

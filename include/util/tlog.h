@@ -1,6 +1,8 @@
 /*
  * Copyright (c) 2019 TAOS Data, Inc. <jhtao@taosdata.com>
  *
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
  * This program is free software: you can use, redistribute, and/or modify
  * it under the terms of the GNU Affero General Public License, version 3
  * or later ("AGPL"), as published by the Free Software Foundation.
@@ -84,6 +86,7 @@ extern int32_t tqClientDebugFlag;
 int32_t        taosInitLogOutput(const char **ppLogName);
 int32_t        taosInitLog(const char *logName, int32_t maxFiles, bool tsc);
 void           taosCloseLog();
+void           taosFlushLog();
 void           taosResetLog();
 void           taosDumpData(uint8_t *msg, int32_t len);
 void           taosSetNoNewFile();

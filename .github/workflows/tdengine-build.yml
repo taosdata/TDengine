@@ -1,3 +1,18 @@
+# Copyright (c) 2024 TAOS Data, Inc. <jhtao@taosdata.com>
+#
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# This program is free software: you can use, redistribute, and/or modify
+# it under the terms of the GNU Affero General Public License, version 3
+# or later ("AGPL"), as published by the Free Software Foundation.
+#
+# This program is distributed in the hope that it will be useful, but WITHOUT
+# ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+# FITNESS FOR A PARTICULAR PURPOSE.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program. If not, see <http://www.gnu.org/licenses/>.
+
 name: TDengine Build
 
 on:
@@ -7,14 +22,32 @@ on:
       - '3.0'
       - '3.3.8'
 
-    paths-ignore:
-      - 'docs/**'
-      - 'packaging/**'
-      - 'tests/**'
-      - '**/*.md'
-      - 'test/**'
-      - '.github/workflows/**'
-      - '!.github/workflows/tdengine-build.yml'
+    paths:
+      - '**'
+      - '!docs/**'
+      - '!packaging/**'
+      - '!tests/**'
+      - '!**/*.md'
+      - '!test/**'
+      - 'test/conftest.py'
+      - 'test/.python-version'
+      - 'test/pyproject.toml'
+      - 'test/uv.lock'
+      - 'test/pytest.ini'
+      - 'test/new_test_framework/**'
+      - 'test/env/**'
+      - 'test/ci/github-smoke.txt'
+      - 'test/cases/02-Databases/01-Create/test_db_name_rules.py'
+      - 'test/cases/04-SuperTables/01-Create/test_table_comment.py'
+      - 'test/cases/06-DataIngestion/02-STMT/test_stmt_basic.py'
+      - 'test/cases/09-DataQuerying/04-OrderBy/test_smalldata_scan_sort.py'
+      - 'test/cases/17-DataSubscription/01-Mgmt/test_topic.py'
+      - 'test/cases/18-StreamProcessing/04-Options/test_options_basic.py'
+      - '!.github/workflows/**'
+      - '.github/workflows/tdengine-build.yml'
+
+permissions:
+  contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -30,7 +63,7 @@ jobs:
         os:
           - ubuntu-22.04
           - ubuntu-24.04
-          - macos-14
+          - macos-15-intel
           - macos-15
     env:
       TD_CONFIG: Release
@@ -45,7 +78,7 @@ jobs:
             CPU_CORES=$(sysctl -n hw.ncpu)
           fi
           echo "CPU Cores: $CPU_CORES"
-          echo "CPU_CORES=$CPU_CORES" >> $GITHUB_ENV
+          echo "CPU_CORES=$CPU_CORES" >> "$GITHUB_ENV"
 
       - name: Dump CPU Cores
         run: |
@@ -58,10 +91,12 @@ jobs:
           sudo mkdir -p /usr/local/include
 
       - name: Checkout the repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Cache Go modules on Linux and macOS
-        uses: actions/cache@v3
+        uses: actions/cache@v4
         with:
           path: |
             ~/.cache/go-build
@@ -72,7 +107,7 @@ jobs:
 
       - name: Cache Homebrew on macOS
         if: runner.os == 'macOS'
-        uses: actions/cache@v3
+        uses: actions/cache@v4
         with:
           path: /usr/local/Homebrew
           key: ${{ runner.os }}-brew-${{ hashFiles('**/Brewfile') }}
@@ -80,7 +115,7 @@ jobs:
             ${{ runner.os }}-brew-
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
           go-version: 'stable'
 
@@ -113,10 +148,13 @@ jobs:
             gflags \
             geos \
             jansson \
-            openssl \
+            openssl@3 \
             pkg-config \
             snappy \
             zlib
+          OPENSSL_PREFIX=$(brew --prefix openssl@3)
+          echo "OPENSSL_ROOT_DIR=$OPENSSL_PREFIX" >> "$GITHUB_ENV"
+          echo "PKG_CONFIG_PATH=$OPENSSL_PREFIX/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" >> "$GITHUB_ENV"
 
       - name: Show software version
         run: |
@@ -132,7 +170,7 @@ jobs:
         id: cache-ext
         with:
           path: ${{ github.workspace }}/.externals
-          key: ${{ runner.os }}-${{ matrix.os }}-${{ hashFiles('cmake/external.cmake', 'cmake/in/**') }}-debug-build-ext-v3 # this is tailing cache-version-tick
+          key: ${{ runner.os }}-${{ matrix.os }}-${{ hashFiles('cmake/external.cmake', 'cmake/in/**', '.github/workflows/tdengine-build.yml') }}-debug-build-ext-v3 # this is tailing cache-version-tick
 
       - if: ${{ steps.cache-ext.outputs.cache-hit != 'true' }}
         name: Build externals on Linux and macOS
@@ -184,15 +222,30 @@ jobs:
           taosBenchmark -V
           taos -V
           export TAOS_FQDN=localhost
-          nohup taosd &
+          nohup taosd > /tmp/taosd.log 2>&1 &
+          taosd_pid=$!
+          echo "TAOSD_SMOKE_PID=$taosd_pid" >> "$GITHUB_ENV"
           if command -v taosadapter >/dev/null 2>&1; then
             nohup taosadapter &
           else
             echo "taosadapter not found (optional in this workflow run), skip adapter start"
           fi
-          pgrep -l taos
-          sleep 6     # NOTE: wait for taosd initialization to complete
-          pgrep -l taos
+          for _ in {1..30}; do
+            if ! kill -0 "$taosd_pid" 2>/dev/null; then
+              echo "taosd exited before becoming ready"
+              cat /tmp/taosd.log
+              exit 1
+            fi
+            if taos -s "show databases" >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+          if ! taos -s "show databases" >/dev/null 2>&1; then
+            echo "taosd did not become ready within 30 seconds"
+            cat /tmp/taosd.log
+            exit 1
+          fi
           taos -s "show databases"
           taos -s "show dnodes"
 
@@ -203,6 +256,44 @@ jobs:
           taosBenchmark -t 10 -n 10 -s 1744951233012 -y
           taos -s "select count(*) from test.meters"
 
+      - name: Stop benchmark server before pytest
+        if: github.base_ref == 'main' && matrix.os == 'ubuntu-24.04'
+        run: |
+          kill -TERM "$TAOSD_SMOKE_PID"
+          for _ in {1..30}; do
+            if ! kill -0 "$TAOSD_SMOKE_PID" 2>/dev/null; then
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "Benchmark taosd did not stop within 30 seconds" >&2
+          exit 1
+
+      - name: Run community pytest smoke
+        if: github.base_ref == 'main' && matrix.os == 'ubuntu-24.04'
+        uses: ./.github/actions/community-pytest
+
       - name: Clean up  on Linux and macOS
+        if: always()
         run: |
           ./build.sh stop
+
+  windows:
+    name: Run on windows-2022
+    if: github.base_ref == 'main'
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: lukka/get-cmake@latest
+        with:
+          cmakeVersion: 3.31.6
+      - uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756
+        with:
+          arch: x64
+      - name: Build community server and client with MSVC
+        shell: cmd
+        run: |
+          cmake -S . -B debug -G "NMake Makefiles" -DCMAKE_BUILD_TYPE=Release -DBUILD_ENTERPRISE=OFF -DBUILD_CONTRIB=ON -DBUILD_USE_PUBLIC_DEPS=ON -DBUILD_DEPENDENCY_TESTS=OFF || exit /b 1
+          cmake --build debug --target taosd taos taosnative copy_pthreadVC3 || exit /b 1

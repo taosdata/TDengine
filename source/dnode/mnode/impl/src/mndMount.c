@@ -1,6 +1,8 @@
 /*
  * Copyright (c) 2019 TAOS Data, Inc. <jhtao@taosdata.com>
  *
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
  * This program is free software: you can use, redistribute, and/or modify
  * it under the terms of the GNU Affero General Public License, version 3
  * or later ("AGPL"), as published by the Free Software Foundation.
@@ -12,6 +14,7 @@
  * You should have received a copy of the GNU Affero General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  */
+
 #ifdef USE_MOUNT
 #define _DEFAULT_SOURCE
 #include "audit.h"
@@ -384,6 +387,7 @@ static int32_t mndSetCreateMountUndoActions(SMnode *pMnode, STrans *pTrans, SDbO
 
 #ifndef TD_ENTERPRISE
 int32_t mndCreateMount(SMnode *pMnode, SRpcMsg *pReq, SMountInfo *pInfo, SUserObj *pUser) {
+  mError("failed to create mount since %s", tstrerror(TSDB_CODE_OPS_NOT_SUPPORT));
   return TSDB_CODE_OPS_NOT_SUPPORT;
 }
 #endif
@@ -425,6 +429,9 @@ static int32_t mndProcessRetrieveMountPathRsp(SRpcMsg *pRsp) {
   // step 1: decode and preprocess in mnode read thread
   tDecoderInit(&decoder, pRsp->pCont, pRsp->contLen);
   TAOS_CHECK_EXIT(tDeserializeSMountInfo(&decoder, &mntInfo, false));
+  if (mntInfo.pVal == NULL || mntInfo.valLen != (uint32_t)sizeof(SRpcHandleInfo)) {
+    TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+  }
   const STraceId *trace = &pRsp->info.traceId;
   SRpcMsg         rsp = {
       // .code = pRsp->code,
@@ -499,8 +506,9 @@ static int32_t mndProcessCreateMountReq(SRpcMsg *pReq) {
   int64_t         tss = taosGetTimestampMs();
 
   TAOS_CHECK_EXIT(tDeserializeSCreateMountReq(pReq->pCont, pReq->contLen, &createReq));
-  mInfo("mount:%s, start to create on dnode %d from %s", createReq.mountName, *createReq.dnodeIds,
-        createReq.mountPaths[0]);  // TODO: mutiple mounts
+  mInfo("mount:%s, start to create on dnode %d from %s", createReq.mountName,
+        createReq.dnodeIds ? createReq.dnodeIds[0] : 0,
+        createReq.mountPaths ? createReq.mountPaths[0] : "");  // TODO: mutiple mounts
 
   if ((pObj = mndAcquireMount(pMnode, createReq.mountName))) {
     if (createReq.ignoreExist) {
@@ -567,6 +575,9 @@ static int32_t mndProcessExecuteMountReq(SRpcMsg *pReq) {
   tDecoderInit(&decoder, pReq->pCont, pReq->contLen);
 
   TAOS_CHECK_EXIT(tDeserializeSMountInfo(&decoder, &mntInfo, true));
+  if (mntInfo.pVal == NULL || mntInfo.valLen != (uint32_t)sizeof(SRpcHandleInfo)) {
+    TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+  }
   rspToClient = true;
   mInfo("mount:%s, start to execute on mnode", mntInfo.mountName);
 
@@ -664,7 +675,10 @@ bool mndHasMountOnDnode(SMnode *pMnode, int32_t dnodeId) {
 }
 
 #ifndef TD_ENTERPRISE
-int32_t mndDropMount(SMnode *pMnode, SRpcMsg *pReq, SMountObj *pObj) { return TSDB_CODE_OPS_NOT_SUPPORT; }
+int32_t mndDropMount(SMnode *pMnode, SRpcMsg *pReq, SMountObj *pObj) {
+  mError("failed to drop mount since %s", tstrerror(TSDB_CODE_OPS_NOT_SUPPORT));
+  return TSDB_CODE_OPS_NOT_SUPPORT;
+}
 #endif
 
 static int32_t mndProcessDropMountReq(SRpcMsg *pReq) {
@@ -716,8 +730,12 @@ _exit:
   TAOS_RETURN(code);
 }
 
+// Position of the expensive path column in mountSchema.
+#define MND_MOUNT_PATH_COL_IDX 3
+
 static int32_t mndRetrieveMounts(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBlock, int32_t rowsCapacity) {
   SMnode          *pMnode = pReq->info.node;
+  const bool       needPath = mndShowColRequested(pShow, MND_MOUNT_PATH_COL_IDX);
   int32_t          code = 0, lino = 0;
   int32_t          numOfRows = 0;
   int32_t          cols = 0;
@@ -726,43 +744,46 @@ static int32_t mndRetrieveMounts(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pB
   int32_t          bufLen = 0;
   char            *pBuf = NULL;
   char            *qBuf = NULL;
-  void            *pIter = NULL;
   SSdb            *pSdb = pMnode->pSdb;
   SColumnInfoData *pColInfo = NULL;
 
   pBuf = tmp;
   bufLen = sizeof(tmp) - VARSTR_HEADER_SIZE;
-  if (pShow->numOfRows < 1) {
+  while (numOfRows < rowsCapacity) {
     SMountObj *pObj = NULL;
-    int32_t    index = 0;
-    while ((pIter = sdbFetch(pSdb, SDB_MOUNT, pIter, (void **)&pObj))) {
-      cols = 0;
-      pColInfo = taosArrayGet(pBlock->pDataBlock, cols);
-      qBuf = POINTER_SHIFT(pBuf, VARSTR_HEADER_SIZE);
-      TAOS_UNUSED(snprintf(qBuf, bufLen, "%s", pObj->name));
-      varDataSetLen(pBuf, strlen(pBuf + VARSTR_HEADER_SIZE));
-      COL_DATA_SET_VAL_GOTO(pBuf, false, pObj, pIter, _exit);
+    pShow->pIter = sdbFetch(pSdb, SDB_MOUNT, pShow->pIter, (void **)&pObj);
+    if (pShow->pIter == NULL) break;
 
-      if ((pColInfo = taosArrayGet(pBlock->pDataBlock, ++cols))) {
-        // TAOS_UNUSED(snprintf(pBuf, bufLen, "%d", *(int32_t *)pObj->dnodeIds));  // TODO: support mutiple dnodes
-        COL_DATA_SET_VAL_GOTO((const char *)&pObj->dnodeIds[0], false, pObj, pIter, _exit);
-      }
+    cols = 0;
+    pColInfo = taosArrayGet(pBlock->pDataBlock, cols);
+    qBuf = POINTER_SHIFT(pBuf, VARSTR_HEADER_SIZE);
+    TAOS_UNUSED(snprintf(qBuf, bufLen, "%s", pObj->name));
+    varDataSetLen(pBuf, strlen(pBuf + VARSTR_HEADER_SIZE));
+    COL_DATA_SET_VAL_GOTO(pBuf, false, pObj, pShow->pIter, _exit);
 
-      if ((pColInfo = taosArrayGet(pBlock->pDataBlock, ++cols))) {
-        // TAOS_UNUSED(snprintf(pBuf, bufLen, "%" PRIi64, pObj->createdTime));
-        COL_DATA_SET_VAL_GOTO((const char *)&pObj->createdTime, false, pObj, pIter, _exit);
-      }
+    if ((pColInfo = taosArrayGet(pBlock->pDataBlock, ++cols))) {
+      // TAOS_UNUSED(snprintf(pBuf, bufLen, "%d", *(int32_t *)pObj->dnodeIds));  // TODO: support mutiple dnodes
+      COL_DATA_SET_VAL_GOTO((const char *)&pObj->dnodeIds[0], false, pObj, pShow->pIter, _exit);
+    }
 
-      if ((pColInfo = taosArrayGet(pBlock->pDataBlock, ++cols))) {
+    if ((pColInfo = taosArrayGet(pBlock->pDataBlock, ++cols))) {
+      // TAOS_UNUSED(snprintf(pBuf, bufLen, "%" PRIi64, pObj->createdTime));
+      COL_DATA_SET_VAL_GOTO((const char *)&pObj->createdTime, false, pObj, pShow->pIter, _exit);
+    }
+
+    if ((pColInfo = taosArrayGet(pBlock->pDataBlock, ++cols))) {
+      if (needPath) {
         qBuf = POINTER_SHIFT(pBuf, VARSTR_HEADER_SIZE);
         TAOS_UNUSED(snprintf(qBuf, bufLen, "%s", pObj->paths[0]));  // TODO: support mutiple paths
         varDataSetLen(pBuf, strlen(pBuf + VARSTR_HEADER_SIZE));
-        COL_DATA_SET_VAL_GOTO(pBuf, false, pObj, pIter, _exit);
+        COL_DATA_SET_VAL_GOTO(pBuf, false, pObj, pShow->pIter, _exit);
+      } else {
+        colDataSetNULL(pColInfo, numOfRows);
       }
-
-      sdbRelease(pSdb, pObj);
-      ++numOfRows;
     }
+
+    sdbRelease(pSdb, pObj);
+    ++numOfRows;
   }
 
   pShow->numOfRows += numOfRows;

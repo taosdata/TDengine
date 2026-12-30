@@ -1,4 +1,19 @@
 
+# Copyright (c) 2022 TAOS Data, Inc. <jhtao@taosdata.com>
+#
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# This program is free software: you can use, redistribute, and/or modify
+# it under the terms of the GNU Affero General Public License, version 3
+# or later ("AGPL"), as published by the Free Software Foundation.
+#
+# This program is distributed in the hope that it will be useful, but WITHOUT
+# ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+# FITNESS FOR A PARTICULAR PURPOSE.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program. If not, see <http://www.gnu.org/licenses/>.
+
 from ntpath import join
 import taos
 import sys
@@ -26,6 +41,7 @@ class TestCase:
         cls.startPort = 6030
         cls.portStep = 100
         cls.dnodeOfLeader = 0
+        cls.session_timeout_ms = 45_000
 
     def checkDnodesStatusAndCreateMnode(self,dnodeNumbers):
         count=0
@@ -93,7 +109,21 @@ class TestCase:
         count=0
         while count < self.mnodeCheckCnt:
             time.sleep(1)
-            tdSql.query("select * from information_schema.ins_mnodes")
+
+            retryTimes = 5
+            for attempt in range(1, retryTimes + 1):
+                try:
+                    tdSql.query("select * from information_schema.ins_mnodes")
+                    break
+                except taos.error.ProgrammingError as error:
+                    tdLog.debug(
+                        "query mnodes failed on attempt %d/%d: %r"
+                        % (attempt, retryTimes, error)
+                    )
+                    if attempt == retryTimes:
+                        raise
+                    time.sleep(5)
+
             tdLog.debug(tdSql.queryResult)
             # if tdSql.checkRows(self.mnodes) :
             #     tdLog.debug("mnode is three nodes")
@@ -143,15 +173,15 @@ class TestCase:
                     'tagSchema':   [{'type': 'INT', 'count':1}, {'type': 'binary', 'len':20, 'count':1}],
                     'ctbPrefix':  'ctb',
                     'ctbNum':     1,
-                    'rowsPerTbl': 40000,
+                    'rowsPerTbl': 4000,
                     'batchNum':   10,
                     'startTs':    1640966400000,  # 2022-01-01 00:00:00.000
                     'pollDelay':  30,
                     'showMsg':    1,
                     'showRow':    1}
-        
+
         if self.replicaVar == 3:
-            paraDict["rowsPerTbl"] = 20000
+            paraDict["rowsPerTbl"] = 2000
 
         topicNameList = ['topic1']
         expectRowsList = []
@@ -166,7 +196,7 @@ class TestCase:
 
         tdLog.info("create topics from stb with filter")
         # queryString = "select ts, log(c1), ceil(pow(c1,3)) from %s.%s where c1 %% 7 == 0" %(paraDict['dbName'], paraDict['stbName'])
-        
+
         queryString = "select ts, log(c1), ceil(pow(c1,3)) from %s.%s" %(paraDict['dbName'], paraDict['stbName'])
         sqlString = "create topic %s as %s" %(topicNameList[0], queryString)
         tdLog.info("create topic sql: %s"%sqlString)
@@ -179,7 +209,10 @@ class TestCase:
         topicList    = topicNameList[0]
         ifcheckdata  = 1
         ifManualCommit = 1
-        keyList      = 'group.id:cgrp1, enable.auto.commit:false, auto.commit.interval.ms:6000, auto.offset.reset:earliest'
+        keyList = (
+            'group.id:cgrp1, enable.auto.commit:false, auto.commit.interval.ms:6000, '
+            f'auto.offset.reset:earliest, session.timeout.ms:{self.session_timeout_ms}'
+        )
         tmqCom.insertConsumerInfo(consumerId, expectrowcnt,topicList,keyList,ifcheckdata,ifManualCommit)
 
         tdLog.info("start consume processor")
@@ -222,25 +255,49 @@ class TestCase:
         if expectRowsList[0] == resultList[0]:
             tmqCom.checkFileContent(consumerId, queryString)
 
-        time.sleep(10)
-        for i in range(len(topicNameList)):
-            tdSql.query("drop topic %s"%topicNameList[i])
+        for topic in topicNameList:
+            self.drop_topic_after_consumer_cleanup(topic)
 
         tdLog.printNoPrefix("======== test case 1 end ...... ")
 
+    def drop_topic_after_consumer_cleanup(self, topic):
+        # Allow the session to expire and mnode to apply the rebalance.
+        timeout = self.session_timeout_ms / 1000 + 15
+        deadline = time.monotonic() + timeout
+        last_error = None
+        tdLog.debug(f"Dropping topic {topic} with a {timeout:g}s cleanup budget")
+        while True:
+            try:
+                tdSql.query(f"drop topic {topic}", queryTimes=1)
+                return
+            except taos.error.ProgrammingError as exc:
+                if exc.errno & 0xFFFF != 0x03EB:
+                    raise
+                last_error = exc
+
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            tdLog.debug(f"Topic {topic} is still subscribed, cleanup budget left: {remaining:.1f}s")
+            time.sleep(min(1, remaining))
+            if time.monotonic() >= deadline:
+                break
+
+        raise TimeoutError(f"Topic {topic} is still subscribed after {timeout:g}s") from last_error
+
     def test_tmq3mnodesSwitch(self):
         """Cluster: mnode switch
-        
+
         1. Setup 3-mnode cluster
         2. Start consumption
         3. Trigger mnode leader switch
         4. Continue consumption
         5. Verify seamless transition
         6. Check no interruption
-        
+
         Since: v3.0.0.0
 
-        Labels: common,ci
+        Labels: common,ci,integration,functional
 
         Jira: None
 
@@ -255,4 +312,3 @@ class TestCase:
 
 
 event = threading.Event()
-

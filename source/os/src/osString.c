@@ -1,6 +1,8 @@
 /*
  * Copyright (c) 2019 TAOS Data, Inc. <jhtao@taosdata.com>
  *
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
  * This program is free software: you can use, redistribute, and/or modify
  * it under the terms of the GNU Affero General Public License, version 3
  * or later ("AGPL"), as published by the Free Software Foundation.
@@ -19,6 +21,10 @@
 
 #ifndef DISALLOW_NCHAR_WITHOUT_ICONV
 #include "iconv.h"
+
+// Throttles the LRU recency stamp in taosAcquireConv: a clock read per
+// converted value is measurable, and coarse recency is enough for eviction.
+static threadlocal uint32_t tConvTouch = 0;
 #endif
 
 extern int wcwidth(wchar_t c);
@@ -299,7 +305,7 @@ int32_t taosUcs4Compare(TdUcs4 *f1_ucs4, TdUcs4 *f2_ucs4, int32_t bytes) {
   if ((f1_ucs4 == NULL || f2_ucs4 == NULL)) {
     return TSDB_CODE_INVALID_PARA;
   }
-  for (int32_t i = 0; i < bytes; i += sizeof(TdUcs4)) {
+  for (int32_t i = 0; i + (int32_t)sizeof(TdUcs4) <= bytes; i += sizeof(TdUcs4)) {
     int32_t f1 = *(int32_t *)((char *)f1_ucs4 + i);
     int32_t f2 = *(int32_t *)((char *)f2_ucs4 + i);
 
@@ -353,45 +359,86 @@ int32_t tasoUcs4Copy(TdUcs4 *target_ucs4, TdUcs4 *source_ucs4, int32_t len_ucs4)
 }
 #endif 
 
-iconv_t taosAcquireConv(int32_t *idx, ConvType type, void* charsetCxt) {
+// The single owner of the charset-context fallback rule: an explicit context
+// wins, otherwise the process-wide tsCharsetCxt is used. A NULL result means
+// conversion sites fall back to DEFAULT_MBS_ENCODEC.
+void *taosResolveCharsetCxt(const void *charsetCxt) {
+  return charsetCxt ? (void *)charsetCxt : atomic_load_ptr(&tsCharsetCxt);
+}
+
+static inline void taosConvFreeLock(SConvInfo *info) {
+  for (uint32_t i = 1;
+       atomic_val_compare_exchange_32(&info->freeLock, 0, 1) != 0; ++i) {
+    if (i % 1000 == 0) {
+      (void)sched_yield();
+    }
+  }
+}
+
+static inline void taosConvFreeUnlock(SConvInfo *info) {
+  (void)atomic_exchange_32(&info->freeLock, 0);
+}
+
+static inline void taosConvFreePushLocked(SConv **head, SConv *slot) {
+  slot->next = *head;
+  *head = slot;
+}
+
 #ifndef DISALLOW_NCHAR_WITHOUT_ICONV
-  if(idx == NULL) {
+static iconv_t taosOpenConvHandle(ConvType type, const char *charset) {
+  return type == M2C ? iconv_open(DEFAULT_UNICODE_ENCODEC, charset)
+                     : iconv_open(charset, DEFAULT_UNICODE_ENCODEC);
+}
+#endif
+
+iconv_t taosAcquireConv(SConvBorrow *borrow, ConvType type, void *charsetCxt) {
+  if (borrow == NULL) {
     terrno = TSDB_CODE_INVALID_PARA;
     return (iconv_t)NULL;
   }
 
+  borrow->pool = NULL;
+  borrow->slot = NULL;
+
+#ifndef DISALLOW_NCHAR_WITHOUT_ICONV
   int32_t retryLimit = 100, i = 0;
 
-  if (charsetCxt == NULL){
-    charsetCxt = tsCharsetCxt;
-  }
-  SConvInfo *info = (SConvInfo *)charsetCxt;
+  SConvInfo *info = (SConvInfo *)taosResolveCharsetCxt(charsetCxt);
   if (info == NULL) {
-    *idx = -1;
-    if (type == M2C) {
-      iconv_t c = iconv_open(DEFAULT_UNICODE_ENCODEC, "UTF-8");
-      if ((iconv_t)-1 == c) {
-        terrno = TAOS_SYSTEM_ERROR(ERRNO);
-      }
-      return c;
-    } else {
-      iconv_t c = iconv_open("UTF-8", DEFAULT_UNICODE_ENCODEC);
-      if ((iconv_t)-1 == c) {
-        terrno = TAOS_SYSTEM_ERROR(ERRNO);
-      }
-      return c;
+    iconv_t conv = taosOpenConvHandle(type, DEFAULT_MBS_ENCODEC);
+    if (conv == (iconv_t)-1) {
+      terrno = TAOS_SYSTEM_ERROR(ERRNO);
     }
+    return conv;
   }
 
+retry:
   while (true) {
     if (i++ >= retryLimit) {
       uError("taosAcquireConv retry limit reached");
+      terrno = TSDB_CODE_APP_ERROR;
       return (iconv_t)-1;
     }
 
+    // Claim a slot before reading the pool state. LRU eviction only reclaims a
+    // pool while both convUsed counters are zero, so the claim doubles as the
+    // acquire window: the evictor stores CLOSING before loading the counters,
+    // while this thread loads the state after claiming. Both sides use full
+    // barriers (atomic_add_fetch / atomic_exchange), so either the evictor sees
+    // the claim or this thread sees CLOSING -- they cannot both pass.
     int32_t used = atomic_add_fetch_32(&info->convUsed[type], 1);
+    // Keep the claim across rebuild so the new pool cannot be evicted before
+    // this borrower reaches its slot.
+    if (taosConvLoad32(&info->state) != CONV_POOL_READY) {
+      int32_t code = taosConvEnsurePool(info);
+      if (code != TSDB_CODE_SUCCESS) {
+        taosConvReleaseClaim(info, type);
+        terrno = code;
+        return (iconv_t)-1;
+      }
+    }
     if (used > info->gConvMaxNum[type]) {
-      (void)atomic_sub_fetch_32(&info->convUsed[type], 1);
+      taosConvReleaseClaim(info, type);
       (void)sched_yield();
       continue;
     }
@@ -399,53 +446,130 @@ iconv_t taosAcquireConv(int32_t *idx, ConvType type, void* charsetCxt) {
     break;
   }
 
-  int32_t startId = ((uint32_t)(taosGetSelfPthreadId())) % info->gConvMaxNum[type];
-  while (true) {
-    if (info->gConv[type][startId].inUse) {
-      startId = (startId + 1) % info->gConvMaxNum[type];
-      continue;
-    }
+  taosConvFreeLock(info);
+  SConv **head = &info->freeList[type];
+  if (*head == NULL) {
+    head = &info->retryList[type];
+  }
+  SConv *slot = *head;
+  if (slot != NULL) {
+    *head = slot->next;
+  } else if (info->openCount[type] < info->gConvMaxNum[type]) {
+    slot = &info->gConv[type][info->openCount[type]++];
+  }
+  taosConvFreeUnlock(info);
 
-    int8_t old = atomic_val_compare_exchange_8(&info->gConv[type][startId].inUse, 0, 1);
-    if (0 == old) {
-      break;
-    }
+  if (slot == NULL) {
+    taosConvReleaseClaim(info, type);
+    goto retry;
   }
 
-  *idx = startId;
-  if ((iconv_t)0 == info->gConv[type][startId].conv) {
-    return (iconv_t)-1;
-  } else {
-    return info->gConv[type][startId].conv;
+  if (slot->conv == NULL) {
+    iconv_t conv = taosOpenConvHandle(type, info->charset);
+    if ((iconv_t)-1 == conv) {
+      int32_t code = TAOS_SYSTEM_ERROR(ERRNO);
+      taosConvFreeLock(info);
+      taosConvFreePushLocked(&info->retryList[type], slot);
+      taosConvFreeUnlock(info);
+      taosConvReleaseClaim(info, type);
+      terrno = code;
+      return (iconv_t)-1;
+    }
+    slot->conv = conv;
   }
+
+  // A per-value clock read is measurable on the insert path; LRU only needs
+  // coarse recency, so refresh at most once every 64 borrows per thread.
+  if ((++tConvTouch & 0x3F) == 0) {
+    atomic_store_64(&info->lastUse, taosGetTimestampUs());
+  }
+  borrow->pool = info;
+  borrow->slot = slot;
+  return slot->conv;
 #else
   terrno = TSDB_CODE_APP_ERROR;
   return (iconv_t)-1;
 #endif
 }
 
-void taosReleaseConv(int32_t idx, iconv_t conv, ConvType type, void *charsetCxt) {
+void taosReleaseConv(SConvBorrow borrow, iconv_t conv, ConvType type) {
 #ifndef DISALLOW_NCHAR_WITHOUT_ICONV
-  if (idx < 0) {
+  if (borrow.pool == NULL) {
     (void)iconv_close(conv);
     return;
   }
 
-  if (charsetCxt == NULL) {
-    charsetCxt = tsCharsetCxt;
-  }
-  SConvInfo *info = (SConvInfo *)charsetCxt;
+  SConvInfo *info = borrow.pool;
 
-  atomic_store_8(&info->gConv[type][idx].inUse, 0);
-  (void)atomic_sub_fetch_32(&info->convUsed[type], 1);
+  // Return the converter to the idle free list (O(1)).
+  taosConvFreeLock(info);
+  taosConvFreePushLocked(&info->freeList[type], borrow.slot);
+  taosConvFreeUnlock(info);
+
+  taosConvReleaseClaim(info, type);
 #endif
 }
 
-bool taosMbsToUcs4(const char *mbs, size_t mbsLength, TdUcs4 *ucs4, int32_t ucs4_max_len, int32_t *len, void* charsetCxt) {
-  if (ucs4_max_len == 0) {
+#define CONV_ERROR_BYTES 16
+
+const char *taosConvCharset(const void *charsetCxt) {
+  // Keep diagnostic charset names aligned with taosAcquireConv's fallback.
+  const SConvInfo *info = (SConvInfo *)taosResolveCharsetCxt(charsetCxt);
+  return info != NULL ? info->charset : DEFAULT_MBS_ENCODEC;
+}
+
+// Log every conversion failure with its direction, charset, and an input
+// prefix to make malformed data diagnosable.
+static void taosLogConvError(ConvType type, void *charsetCxt,
+                             const void *input, size_t inputLen) {
+  static const char hex[] = "0123456789ABCDEF";
+  char              bytes[CONV_ERROR_BYTES * 3] = {0};
+  const uint8_t    *src = (const uint8_t *)input;
+  size_t            num = TMIN(inputLen, CONV_ERROR_BYTES);
+  size_t            pos = 0;
+
+  for (size_t i = 0; i < num; ++i) {
+    if (i > 0) bytes[pos++] = ' ';
+    bytes[pos++] = hex[src[i] >> 4];
+    bytes[pos++] = hex[src[i] & 0x0F];
+  }
+  bytes[pos] = 0;
+
+  uError("charset conversion failed, direction:%s, charset:%s, "
+         "bytes:%s%s",
+         type == M2C ? "VARCHAR->NCHAR" : "NCHAR->VARCHAR",
+         taosConvCharset(charsetCxt), bytes,
+         inputLen > num ? " ..." : "");
+}
+
+int32_t taosValidateUcs4(const void *ucs4, int32_t ucs4Len) {
+  if (ucs4Len < 0 || (ucs4 == NULL && ucs4Len != 0) || ucs4Len % (int32_t)sizeof(TdUcs4) != 0) {
+    return EINVAL;
+  }
+
+  const char *bytes = ucs4;
+  int32_t numOfCodePoints = ucs4Len / (int32_t)sizeof(TdUcs4);
+  for (int32_t i = 0; i < numOfCodePoints; ++i) {
+    uint32_t codePoint = 0;
+    (void)memcpy(&codePoint, bytes + i * sizeof(TdUcs4), sizeof(codePoint));
+    if (codePoint > 0x10FFFF || (codePoint >= 0xD800 && codePoint <= 0xDFFF)) {
+      return EILSEQ;
+    }
+  }
+
+  return 0;
+}
+
+static bool taosMbsToUcs4Impl(const char *mbs, size_t mbsLength, char *ucs4,
+                              int32_t ucs4Capacity, int32_t *len,
+                              void *charsetCxt, bool truncate) {
+  if (ucs4Capacity == 0 || (truncate && mbsLength == 0)) {
+    if (truncate && len != NULL) {
+      *len = 0;
+    }
     return true;
   }
-  if (ucs4_max_len < 0 || mbs == NULL || ucs4 == NULL) {
+  if (ucs4Capacity < 0 || mbs == NULL || ucs4 == NULL) {
     terrno = TSDB_CODE_INVALID_PARA;
     return false;
   }
@@ -454,25 +578,59 @@ bool taosMbsToUcs4(const char *mbs, size_t mbsLength, TdUcs4 *ucs4, int32_t ucs4
   terrno = TSDB_CODE_APP_ERROR;
   return false;
 #else
-  (void)memset(ucs4, 0, ucs4_max_len);
+  if (!truncate) {
+    (void)memset(ucs4, 0, ucs4Capacity);
+  }
 
-  int32_t idx = -1;
-  iconv_t conv = taosAcquireConv(&idx, M2C, charsetCxt);
+  SConvBorrow borrow;
+  iconv_t conv = taosAcquireConv(&borrow, M2C, charsetCxt);
   if ((iconv_t)-1 == conv) {
     return false;
   }
 
-  size_t ucs4_input_len = mbsLength;
-  size_t outLeft = ucs4_max_len;
-  if (iconv(conv, (char **)&mbs, &ucs4_input_len, (char **)&ucs4, &outLeft) == -1) {
-    terrno = TAOS_SYSTEM_ERROR(ERRNO);
-    taosReleaseConv(idx, conv, M2C, charsetCxt);
-    return false;
+  // Each value starts in the initial state, regardless of the last borrower.
+  (void)iconv(conv, NULL, NULL, NULL, NULL);
+  char  *in = (char *)mbs;
+  char  *out = ucs4;
+  size_t inLeft = mbsLength;
+  size_t outLeft = ucs4Capacity;
+  size_t result = iconv(conv, &in, &inLeft, &out, &outLeft);
+  int32_t osError = result == (size_t)-1 ? ERRNO : 0;
+  const bool flush = truncate ? outLeft != 0 : osError == 0;
+  if (flush) {
+    // A decoder can buffer a valid character while inspecting the suffix.
+    result = iconv(conv, NULL, NULL, &out, &outLeft);
+    if (result == (size_t)-1 && osError == 0) {
+      osError = ERRNO;
+    }
   }
 
-  taosReleaseConv(idx, conv, M2C, charsetCxt);
+  // Some iconv implementations inspect the next byte before reporting E2BIG.
+  bool failed = osError != 0 && (!truncate || outLeft != 0);
+  if (failed) {
+    terrno = TAOS_SYSTEM_ERROR(osError);
+    taosLogConvError(M2C, charsetCxt, in, inLeft);
+  }
+  if (truncate && (!flush || result == (size_t)-1)) {
+    (void)iconv(conv, NULL, NULL, NULL, NULL);
+  }
+
+  taosReleaseConv(borrow, conv, M2C);
+  if (failed) {
+    return false;
+  }
+  int32_t convertedLen = (int32_t)(ucs4Capacity - outLeft);
+  if (truncate) {
+    // Some iconv implementations write values outside the Unicode range.
+    int32_t errnoCode = taosValidateUcs4(ucs4, convertedLen);
+    if (errnoCode != 0) {
+      terrno = TAOS_SYSTEM_ERROR(errnoCode);
+      taosLogConvError(M2C, charsetCxt, mbs, mbsLength - inLeft);
+      return false;
+    }
+  }
   if (len != NULL) {
-    *len = (int32_t)(ucs4_max_len - outLeft);
+    *len = convertedLen;
     if (*len < 0) {
       // can not happen
       terrno = TSDB_CODE_APP_ERROR;
@@ -484,47 +642,89 @@ bool taosMbsToUcs4(const char *mbs, size_t mbsLength, TdUcs4 *ucs4, int32_t ucs4
 #endif
 }
 
-// if success, return the number of bytes written to mbs ( >= 0)
-// otherwise return error code ( < 0)
-int32_t taosUcs4ToMbs(TdUcs4 *ucs4, int32_t ucs4_max_len, char *mbs, void* charsetCxt) {
-  if (ucs4_max_len == 0) {
-    return 0;
-  }
-  if (ucs4_max_len < 0 || ucs4 == NULL || mbs == NULL) {
+bool taosMbsToUcs4(const char *mbs, size_t mbsLength, TdUcs4 *ucs4,
+                   int32_t ucs4Capacity, int32_t *len, void *charsetCxt) {
+  return taosMbsToUcs4Impl(mbs, mbsLength, (char *)ucs4, ucs4Capacity, len,
+                           charsetCxt, false);
+}
+
+// Decode only as many complete UCS-4 characters as fit in the destination.
+bool taosMbsToUcs4Prefix(const char *mbs, size_t mbsLength, char *ucs4,
+                         int32_t ucs4Capacity, int32_t *len, void *charsetCxt) {
+  if (ucs4Capacity < 0 || ucs4Capacity % (int32_t)sizeof(TdUcs4) != 0) {
     terrno = TSDB_CODE_INVALID_PARA;
-    return terrno;
+    return false;
   }
+  return taosMbsToUcs4Impl(mbs, mbsLength, ucs4, ucs4Capacity, len, charsetCxt,
+                           true);
+}
+
+int32_t taosMbsValidatePrefix(const char *string, int32_t length, int32_t maxBytes,
+                              void *charsetCxt, int32_t *prefixBytes) {
+  if (string == NULL || length < 0 || maxBytes < 0) return TSDB_CODE_INVALID_PARA;
+  if (prefixBytes != NULL) *prefixBytes = 0;
+  if (length == 0) return TSDB_CODE_SUCCESS;
 #ifdef DISALLOW_NCHAR_WITHOUT_ICONV
-  printf("Nchar cannot be read and written without iconv, please install iconv library and recompile.\n");
-  terrno = TSDB_CODE_APP_ERROR;
-  return terrno;
+  return TSDB_CODE_CHARSET_CONVERT_ERROR;
 #else
-
-  int32_t idx = -1;
-  int32_t code = 0;
-  iconv_t conv = taosAcquireConv(&idx, C2M, charsetCxt);
-  if ((iconv_t)-1 == conv) {
-    return terrno;
+  SConvBorrow borrow;
+  iconv_t conv = taosAcquireConv(&borrow, M2C, charsetCxt);
+  if (conv == (iconv_t)-1) return terrno;
+  (void)iconv(conv, NULL, NULL, NULL, NULL);
+  char *cursor = (char *)string;
+  size_t remaining = length;
+  int32_t code = TSDB_CODE_SUCCESS;
+  bool flush = false;
+  for (;;) {
+    TdUcs4 buffer[64];
+    char *out = (char *)buffer;
+    size_t space = sizeof(buffer);
+    size_t before = remaining;
+    size_t result = flush ? iconv(conv, NULL, NULL, &out, &space)
+                          : iconv(conv, &cursor, &remaining, &out, &space);
+    int32_t error = result == (size_t)-1 ? ERRNO : 0;
+    int32_t written = sizeof(buffer) - space;
+    if (taosValidateUcs4(buffer, written) != 0 ||
+        (error != 0 && error != E2BIG) ||
+        (error == 0 && !flush && remaining > 0) ||
+        (error == E2BIG && written == 0 && before == remaining)) {
+      code = TSDB_CODE_CHARSET_CONVERT_ERROR;
+      break;
+    }
+    if (flush && error == 0) break;
+    if (!flush && remaining == 0) flush = true;
   }
-
-  size_t ucs4_input_len = ucs4_max_len;
-  size_t outLen = ucs4_max_len;
-  if (iconv(conv, (char **)&ucs4, &ucs4_input_len, &mbs, &outLen) == -1) {
-    code = TAOS_SYSTEM_ERROR(ERRNO);
-    taosReleaseConv(idx, conv, C2M, charsetCxt);
-    terrno = code;
-    return code;
+  if (code == TSDB_CODE_SUCCESS && prefixBytes != NULL) {
+    (void)iconv(conv, NULL, NULL, NULL, NULL);
+    cursor = (char *)string;
+    remaining = TMIN(length, maxBytes);
+    while (remaining > 0) {
+      TdUcs4 buffer[64];
+      char *out = (char *)buffer;
+      size_t space = sizeof(buffer);
+      size_t before = remaining;
+      size_t result = iconv(conv, &cursor, &remaining, &out, &space);
+      int32_t error = result == (size_t)-1 ? ERRNO : 0;
+      if (error == EINVAL) break;
+      if ((error != 0 && error != E2BIG) ||
+          (before == remaining && space == sizeof(buffer))) {
+        code = TSDB_CODE_CHARSET_CONVERT_ERROR;
+        break;
+      }
+    }
+    *prefixBytes = cursor - string;
   }
-
-  taosReleaseConv(idx, conv, C2M, charsetCxt);
-
-  return (int32_t)(ucs4_max_len - outLen);
+  (void)iconv(conv, NULL, NULL, NULL, NULL);
+  taosReleaseConv(borrow, conv, M2C);
+  return code;
 #endif
 }
 
 // if success, return the number of bytes written to mbs ( >= 0)
 // otherwise return error code ( < 0)
-int32_t taosUcs4ToMbsEx(TdUcs4 *ucs4, int32_t ucs4_max_len, char *mbs, iconv_t conv) {
+static int32_t taosUcs4ToMbsImpl(TdUcs4 *ucs4, int32_t ucs4_max_len,
+                                  char *mbs, void *charsetCxt,
+                                  bool logError) {
   if (ucs4_max_len == 0) {
     return 0;
   }
@@ -538,14 +738,284 @@ int32_t taosUcs4ToMbsEx(TdUcs4 *ucs4, int32_t ucs4_max_len, char *mbs, iconv_t c
   return terrno;
 #else
 
+  int32_t errnoCode = taosValidateUcs4(ucs4, ucs4_max_len);
+  if (errnoCode != 0) {
+    terrno = TAOS_SYSTEM_ERROR(errnoCode);
+    return terrno;
+  }
+
+  SConvBorrow borrow;
+  int32_t code = 0;
+  iconv_t conv = taosAcquireConv(&borrow, C2M, charsetCxt);
+  if ((iconv_t)-1 == conv) {
+    return terrno;
+  }
+
+  (void)iconv(conv, NULL, NULL, NULL, NULL);
   size_t ucs4_input_len = ucs4_max_len;
   size_t outLen = ucs4_max_len;
-  if (iconv(conv, (char **)&ucs4, &ucs4_input_len, &mbs, &outLen) == -1) {
+  if (iconv(conv, (char **)&ucs4, &ucs4_input_len, &mbs, &outLen) == -1 ||
+      iconv(conv, NULL, NULL, &mbs, &outLen) == -1) {
+    int32_t osError = ERRNO;
+    code = TAOS_SYSTEM_ERROR(osError);
+    if (logError) {
+      taosLogConvError(C2M, charsetCxt, ucs4, ucs4_input_len);
+    }
+    taosReleaseConv(borrow, conv, C2M);
+    terrno = code;
+    return code;
+  }
+
+  taosReleaseConv(borrow, conv, C2M);
+
+  return (int32_t)(ucs4_max_len - outLen);
+#endif
+}
+
+int32_t taosUcs4ToMbs(TdUcs4 *ucs4, int32_t ucs4_max_len, char *mbs,
+                       void *charsetCxt) {
+  return taosUcs4ToMbsImpl(ucs4, ucs4_max_len, mbs, charsetCxt, true);
+}
+
+// Locate a character boundary in the original byte stream, preserving alternate
+// and stateful encodings instead of computing offsets by re-encoding a prefix.
+int32_t taosMbsCharBoundaries(const char *string, int32_t length,
+                              void *charsetCxt, uint8_t *boundaries) {
+  if (string == NULL || boundaries == NULL || length < 0) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  memset(boundaries, 0, (size_t)length + 1);
+  boundaries[0] = 1;
+  if (length == 0) return TSDB_CODE_SUCCESS;
+#ifdef DISALLOW_NCHAR_WITHOUT_ICONV
+  return TSDB_CODE_CHARSET_CONVERT_ERROR;
+#else
+  SConvBorrow borrow;
+  iconv_t conv = taosAcquireConv(&borrow, M2C, charsetCxt);
+  if (conv == (iconv_t)-1) return TSDB_CODE_CHARSET_CONVERT_ERROR;
+  (void)iconv(conv, NULL, NULL, NULL, NULL);
+  char *cursor = (char *)string;
+  size_t remaining = length;
+  int32_t code = TSDB_CODE_SUCCESS;
+  while (remaining > 0) {
+    TdUcs4 scalar = 0;
+    char *out = (char *)&scalar;
+    size_t space = sizeof(scalar);
+    size_t before = remaining;
+    size_t result = iconv(conv, &cursor, &remaining, &out, &space);
+    if (space != 0 || remaining == before ||
+        (result == (size_t)-1 && ERRNO != E2BIG)) {
+      code = TSDB_CODE_CHARSET_CONVERT_ERROR;
+      break;
+    }
+    boundaries[cursor - string] = 1;
+  }
+  (void)iconv(conv, NULL, NULL, NULL, NULL);
+  taosReleaseConv(borrow, conv, M2C);
+  return code;
+#endif
+}
+
+int32_t taosMbsCharOffset(const char *string, size_t length, size_t characters,
+                          void *charsetCxt, int32_t *bytes) {
+  if (string == NULL || bytes == NULL || length > INT32_MAX) return TSDB_CODE_INVALID_PARA;
+  if (characters == 0) {
+    *bytes = 0;
+    return TSDB_CODE_SUCCESS;
+  }
+  if (length == 0) return TSDB_CODE_CHARSET_CONVERT_ERROR;
+#ifdef DISALLOW_NCHAR_WITHOUT_ICONV
+  return TSDB_CODE_CHARSET_CONVERT_ERROR;
+#else
+  SConvBorrow borrow;
+  iconv_t conv = taosAcquireConv(&borrow, M2C, charsetCxt);
+  if (conv == (iconv_t)-1) return TSDB_CODE_CHARSET_CONVERT_ERROR;
+  (void)iconv(conv, NULL, NULL, NULL, NULL);
+  char *cursor = (char *)string;
+  size_t remaining = length;
+  int32_t code = 0;
+  for (size_t i = 0; i < characters; ++i) {
+    TdUcs4 scalar = 0;
+    char *out = (char *)&scalar;
+    size_t space = sizeof(scalar);
+    size_t result = iconv(conv, &cursor, &remaining, &out, &space);
+    if (space != 0 || (result == (size_t)-1 && ERRNO != E2BIG)) {
+      code = TSDB_CODE_CHARSET_CONVERT_ERROR;
+      break;
+    }
+  }
+  *bytes = (int32_t)(cursor - string);
+  (void)iconv(conv, NULL, NULL, NULL, NULL);
+  taosReleaseConv(borrow, conv, M2C);
+  return code;
+#endif
+}
+
+int32_t taosMbsToUtf8Prefix(const char *src, size_t srcLen, void *charsetCxt, char *dst, size_t capacity) {
+  if (src == NULL || dst == NULL || capacity == 0 || capacity > INT32_MAX) return TSDB_CODE_INVALID_PARA;
+  dst[0] = '\0';
+  const char *charset = taosConvCharset(charsetCxt);
+  if (strcasecmp(charset, "UTF-8") == 0 || strcasecmp(charset, "UTF8") == 0) {
+    size_t len = 0;
+    while (len < srcLen && len < capacity - 1) {
+      const uint8_t *next = (const uint8_t *)src + len;
+      uint8_t first = next[0];
+      size_t width = first < 0x80 ? 1 : (first >= 0xc2 && first <= 0xdf ? 2 :
+                     (first >= 0xe0 && first <= 0xef ? 3 : (first >= 0xf0 && first <= 0xf4 ? 4 : 0)));
+      if (width == 0 || width > srcLen - len || width > capacity - 1 - len) break;
+      bool valid = true;
+      for (size_t i = 1; i < width; ++i) {
+        if (next[i] < 0x80 || next[i] > 0xbf) valid = false;
+      }
+      // Reject overlong sequences, surrogates and values above U+10FFFF.
+      if (width >= 3 && ((first == 0xe0 && next[1] < 0xa0) || (first == 0xed && next[1] >= 0xa0) ||
+                        (first == 0xf0 && next[1] < 0x90) || (first == 0xf4 && next[1] >= 0x90))) valid = false;
+      if (!valid) break;
+      memcpy(dst + len, next, width);
+      len += width;
+    }
+    dst[len] = '\0';
+    return (int32_t)len;
+  }
+#ifdef DISALLOW_NCHAR_WITHOUT_ICONV
+  // Without charset conversion support, retain only the safe ASCII prefix.
+  size_t len = 0;
+  while (len < srcLen && len < capacity - 1 && (uint8_t)src[len] < 0x80) {
+    dst[len] = src[len];
+    ++len;
+  }
+  dst[len] = '\0';
+  return (int32_t)len;
+#else
+  iconv_t conv = iconv_open("UTF-8", charset);
+  if (conv == (iconv_t)-1) return TSDB_CODE_CHARSET_CONVERT_ERROR;
+  char *input = (char *)src;
+  char *output = dst;
+  size_t available = capacity - 1;
+  size_t result = iconv(conv, &input, &srcLen, &output, &available);
+  int32_t error = result == (size_t)-1 ? ERRNO : 0;
+  if (available > 0 && (error == 0 || error == EINVAL || error == E2BIG || error == EILSEQ)) {
+    result = iconv(conv, NULL, NULL, &output, &available);
+    if (result == (size_t)-1 && ERRNO != E2BIG) error = ERRNO;
+  }
+  (void)iconv_close(conv);
+  *output = '\0';
+  // Both input and output limits may end within a character. iconv leaves
+  // that character unconsumed, so the converted prefix is still valid UTF-8.
+  if (error != 0 && error != EINVAL && error != E2BIG && error != EILSEQ) {
+    dst[0] = '\0';
+    return TSDB_CODE_CHARSET_CONVERT_ERROR;
+  }
+  return (int32_t)(output - dst);
+#endif
+}
+
+// Convert MBS between charset contexts through UCS-4. On success, *ppDst is a
+// newly allocated NUL-terminated buffer owned by the caller and *pDstLen, when
+// provided, excludes the terminator. The fixed destination capacity supports
+// charsets encoding each code point in at most four bytes; overflow is logged.
+int32_t taosMbsToMbs(const char *src, int32_t srcLen, void *srcCharsetCxt,
+                     void *dstCharsetCxt, char **ppDst, int32_t *pDstLen) {
+  int32_t code = TSDB_CODE_SUCCESS;
+  int32_t ucs4Len = 0;
+  int32_t dstLen = 0;
+  TdUcs4 *ucs4 = NULL;
+  char   *dst = NULL;
+
+  if (ppDst == NULL) {
+    code = TSDB_CODE_INVALID_PARA;
+    goto _exit;
+  }
+
+  *ppDst = NULL;
+  if (pDstLen != NULL) {
+    *pDstLen = 0;
+  }
+  if (src == NULL || srcLen < 0 ||
+      srcLen > INT32_MAX / (int32_t)sizeof(TdUcs4) - 1) {
+    code = TSDB_CODE_INVALID_PARA;
+    goto _exit;
+  }
+
+  int32_t ucs4Cap = (srcLen + 1) * (int32_t)sizeof(TdUcs4);
+  ucs4 = taosMemoryMalloc(ucs4Cap);
+  if (ucs4 == NULL) {
+    code = terrno != TSDB_CODE_SUCCESS ? terrno : TSDB_CODE_OUT_OF_MEMORY;
+    goto _exit;
+  }
+
+  if (!taosMbsToUcs4(src, srcLen, ucs4, ucs4Cap, &ucs4Len,
+                     srcCharsetCxt)) {
+    code = TSDB_CODE_CHARSET_CONVERT_ERROR;
+    goto _exit;
+  }
+
+  // UCS-4 uses 4 bytes per code point. This fixed-size destination therefore
+  // supports only charsets whose encoded representation has the same maximum.
+  dst = taosMemoryMalloc(ucs4Len + 1);
+  if (dst == NULL) {
+    code = terrno != TSDB_CODE_SUCCESS ? terrno : TSDB_CODE_OUT_OF_MEMORY;
+    goto _exit;
+  }
+
+  dstLen = taosUcs4ToMbsImpl(ucs4, ucs4Len, dst, dstCharsetCxt, false);
+  if (dstLen < 0) {
+    taosLogConvError(C2M, dstCharsetCxt, ucs4, ucs4Len);
+    code = TSDB_CODE_CHARSET_CONVERT_ERROR;
+    goto _exit;
+  }
+
+  dst[dstLen] = '\0';
+  *ppDst = dst;
+  dst = NULL;
+  if (pDstLen != NULL) {
+    *pDstLen = dstLen;
+  }
+
+_exit:
+  taosMemoryFree(ucs4);
+  taosMemoryFree(dst);
+  if (code != TSDB_CODE_SUCCESS) {
+    terrno = code;
+  }
+  return code;
+}
+
+
+// if success, return the number of bytes written to mbs ( >= 0)
+// otherwise return error code ( < 0)
+int32_t taosUcs4ToMbsEx(TdUcs4 *ucs4, int32_t inputLen, char *mbs,
+                        int32_t capacity, iconv_t conv) {
+  if (inputLen == 0) {
+    return 0;
+  }
+  if (inputLen < 0 || capacity < 0 || ucs4 == NULL || mbs == NULL) {
+    terrno = TSDB_CODE_INVALID_PARA;
+    return terrno;
+  }
+#ifdef DISALLOW_NCHAR_WITHOUT_ICONV
+  printf("Nchar cannot be read and written without iconv, please install iconv library and recompile.\n");
+  terrno = TSDB_CODE_APP_ERROR;
+  return terrno;
+#else
+
+  int32_t errnoCode = taosValidateUcs4(ucs4, inputLen);
+  if (errnoCode != 0) {
+    terrno = TAOS_SYSTEM_ERROR(errnoCode);
+    return terrno;
+  }
+
+  // The client can hold one descriptor while converting multiple rows.
+  (void)iconv(conv, NULL, NULL, NULL, NULL);
+  size_t ucs4_input_len = inputLen;
+  size_t outLen = capacity;
+  if (iconv(conv, (char **)&ucs4, &ucs4_input_len, &mbs, &outLen) == -1 ||
+      iconv(conv, NULL, NULL, &mbs, &outLen) == -1) {
     terrno = TAOS_SYSTEM_ERROR(ERRNO);
     return terrno;
   }
 
-  return (int32_t)(ucs4_max_len - outLen);
+  return capacity - (int32_t)outLen;
 #endif
 }
 
@@ -789,11 +1259,14 @@ int32_t taosStr2Int32(const char *str, char **pEnd, int32_t radix) {
     terrno = TSDB_CODE_INVALID_PARA;
     return 0;
   }
-  int32_t tmp = strtol(str, pEnd, radix);
+  /* Parse through 64 bits: on Windows (LLP64) strtol() is a 32-bit parse, so a
+   * value such as the connection id 0xcb03f7f1 saturated to LONG_MAX instead of
+   * keeping its bit pattern. */
+  int64_t tmp = strtoll(str, pEnd, radix);
 #if defined(DARWIN) || defined(_ALPINE)
   if (ERRNO == EINVAL) SET_ERRNO(0);
 #endif
-  return tmp;
+  return (int32_t)tmp;
 }
 
 uint32_t taosStr2UInt32(const char *str, char **pEnd, int32_t radix) {
@@ -801,11 +1274,11 @@ uint32_t taosStr2UInt32(const char *str, char **pEnd, int32_t radix) {
     terrno = TSDB_CODE_INVALID_PARA;
     return 0;
   }
-  uint32_t tmp = strtol(str, pEnd, radix);
+  uint64_t tmp = strtoull(str, pEnd, radix);
 #if defined(DARWIN) || defined(_ALPINE)
   if (ERRNO == EINVAL) SET_ERRNO(0);
 #endif
-  return tmp;
+  return (uint32_t)tmp;
 }
 
 int16_t taosStr2Int16(const char *str, char **pEnd, int32_t radix) {

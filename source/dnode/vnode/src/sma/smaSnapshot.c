@@ -1,6 +1,8 @@
 /*
  * Copyright (c) 2019 TAOS Data, Inc. <jhtao@taosdata.com>
  *
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
  * This program is free software: you can use, redistribute, and/or modify
  * it under the terms of the GNU Affero General Public License, version 3
  * or later ("AGPL"), as published by the Free Software Foundation.
@@ -12,6 +14,7 @@
  * You should have received a copy of the GNU Affero General Public License
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  */
+
 #if 0
 #include "sma.h"
 
@@ -47,7 +50,8 @@ int32_t rsmaSnapReaderOpen(SSma* pSma, int64_t sver, int64_t ever, SRSmaSnapRead
   // open rsma1/rsma2
   for (int32_t i = 0; i < TSDB_RETENTION_L2; ++i) {
     if (pSma->pRSmaTsdb[i]) {
-      code = tsdbSnapReaderOpen(pSma->pRSmaTsdb[i], sver, ever, (i == 0 ? SNAP_DATA_RSMA1 : SNAP_DATA_RSMA2), NULL,
+      // RSMA snapshot currently does not distinguish the send target; pass destDnodeId 0 (unknown target bucket)
+      code = tsdbSnapReaderOpen(pSma->pRSmaTsdb[i], sver, ever, (i == 0 ? SNAP_DATA_RSMA1 : SNAP_DATA_RSMA2), 0, NULL,
                                 &pReader->pDataReader[i]);
       TAOS_CHECK_GOTO(code, &lino, _exit);
     }
@@ -69,7 +73,7 @@ int32_t rsmaSnapRead(SRSmaSnapReader* pReader, uint8_t** ppData) {
 
   *ppData = NULL;
 
-  smaInfo("vgId:%d, vnode snapshot rsma read entry", SMA_VID(pReader->pSma));
+  smaDebug("vgId:%d, vnode snapshot rsma read entry", SMA_VID(pReader->pSma));
   // read rsma1/rsma2 file
   for (int32_t i = 0; i < TSDB_RETENTION_L2; ++i) {
     STsdbSnapReader* pTsdbSnapReader = pReader->pDataReader[i];
@@ -77,7 +81,7 @@ int32_t rsmaSnapRead(SRSmaSnapReader* pReader, uint8_t** ppData) {
       continue;
     }
     if (!pReader->rsmaDataDone[i]) {
-      smaInfo("vgId:%d, vnode snapshot rsma read level %d not done", SMA_VID(pReader->pSma), i);
+      smaDebug("vgId:%d, vnode snapshot rsma read level %d not done", SMA_VID(pReader->pSma), i);
       code = tsdbSnapRead(pTsdbSnapReader, ppData);
       TAOS_CHECK_GOTO(code, &lino, _exit);
       if (*ppData) {
@@ -86,7 +90,7 @@ int32_t rsmaSnapRead(SRSmaSnapReader* pReader, uint8_t** ppData) {
         pReader->rsmaDataDone[i] = 1;
       }
     } else {
-      smaInfo("vgId:%d, vnode snapshot rsma read level %d is done", SMA_VID(pReader->pSma), i);
+      smaDebug("vgId:%d, vnode snapshot rsma read level %d is done", SMA_VID(pReader->pSma), i);
     }
   }
 
@@ -95,7 +99,7 @@ _exit:
     smaError("vgId:%d, %s failed at line %d since %s", SMA_VID(pReader->pSma), __func__, lino, tstrerror(code));
     rsmaSnapReaderClose(&pReader);
   } else {
-    smaInfo("vgId:%d, vnode snapshot rsma read succeed", SMA_VID(pReader->pSma));
+    smaDebug("vgId:%d, vnode snapshot rsma read succeed", SMA_VID(pReader->pSma));
   }
   TAOS_RETURN(code);
 }
@@ -249,7 +253,7 @@ _exit:
     smaError("vgId:%d, %s failed at line %d since %s, data type %" PRIi8, SMA_VID(pWriter->pSma), __func__, lino,
              tstrerror(code), pHdr->type);
   } else {
-    smaInfo("vgId:%d, rsma snapshot write for data type %" PRIi8 " succeed", SMA_VID(pWriter->pSma), pHdr->type);
+    smaDebug("vgId:%d, rsma snapshot write for data type %" PRIi8 " succeed", SMA_VID(pWriter->pSma), pHdr->type);
   }
   TAOS_RETURN(code);
 }

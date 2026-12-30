@@ -1,6 +1,8 @@
 /*
  * Copyright (c) 2019 TAOS Data, Inc. <jhtao@taosdata.com>
  *
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
  * This program is free software: you can use, redistribute, and/or modify
  * it under the terms of the GNU Affero General Public License, version 3
  * or later ("AGPL"), as published by the Free Software Foundation.
@@ -29,7 +31,7 @@ char   configDirShell[PATH_MAX] = {0};
 #define SHELL_CFG_DIR  "Configuration directory."
 #define SHELL_DMP_CFG  "Dump configuration."
 #define SHELL_CMD      "Commands to run without enter the shell."
-#define SHELL_RAW_TIME "Output time as uint64_t."
+#define SHELL_RAW_TIME "Output raw timestamps as signed 64-bit integers."
 #define SHELL_FILE     "Script to run without enter the shell."
 #define SHELL_DB       "Database to use when connecting to the server."
 #define SHELL_CHECK    "Check the service status."
@@ -440,7 +442,7 @@ static int32_t shellCheckArgs() {
       // check cfg dir exist
       /*
       if(!taosIsDir(configDirShell)) {
-        (void)printf("folder not exist. cfgdir:%s  expand:%s\r\n", pArgs->cfgdir, configDirShell);
+        (void)printf("folder does not exist. cfgdir:%s, expand:%s\r\n", pArgs->cfgdir, configDirShell);
         configDirShell[0] = 0;
         return -1;
       }*/

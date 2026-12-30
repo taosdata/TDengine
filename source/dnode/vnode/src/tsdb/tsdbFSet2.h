@@ -1,6 +1,8 @@
 /*
  * Copyright (c) 2019 TAOS Data, Inc. <jhtao@taosdata.com>
  *
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
  * This program is free software: you can use, redistribute, and/or modify
  * it under the terms of the GNU Affero General Public License, version 3
  * or later ("AGPL"), as published by the Free Software Foundation.
@@ -43,6 +45,9 @@ int32_t tsdbTFileSetInit(int32_t fid, STFileSet **fset);
 int32_t tsdbTFileSetInitCopy(STsdb *pTsdb, const STFileSet *fset1, STFileSet **fset);
 int32_t tsdbTFileSetInitRef(STsdb *pTsdb, const STFileSet *fset1, STFileSet **fset);
 void    tsdbTFileSetClear(STFileSet **fset);
+// shared-storage migration helpers (tsdbMigrate.c), exposed for unit tests
+int32_t     tsdbValidateRemoteFset(const STFileSet *pFset, int32_t fid);
+const char *tsdbSsKeyBasename(const char *key);
 void    tsdbTFileSetRemove(STFileSet *fset);
 int64_t tsdbTFileSetGetDataSize(const STFileSet *fset);
 
@@ -97,6 +102,10 @@ struct STFileSet {
   TSKEY        lastCommit;
   TSKEY        lastMigrate;
   TSKEY        lastRollup;  // rollup only if lastRollup > lastCommit or expLevel increased
+  int64_t      lastEdit;    // monotonically increasing version bumped by *every* fileset layout
+                            // edit (commit/merge/compact/ssmigrate/rollup); used to invalidate
+                            // caches that are keyed by fileset layout (e.g. STT statis cache)
+                            // without relying on edit-type-specific timestamps.
 
   SVATaskID mergeTask;
   SVATaskID compactTask;

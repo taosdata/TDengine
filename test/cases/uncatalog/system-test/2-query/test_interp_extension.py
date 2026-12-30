@@ -1,3 +1,18 @@
+# Copyright (c) 2024 TAOS Data, Inc. <jhtao@taosdata.com>
+#
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# This program is free software: you can use, redistribute, and/or modify
+# it under the terms of the GNU Affero General Public License, version 3
+# or later ("AGPL"), as published by the Free Software Foundation.
+#
+# This program is distributed in the hope that it will be useful, but WITHOUT
+# ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+# FITNESS FOR A PARTICULAR PURPOSE.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program. If not, see <http://www.gnu.org/licenses/>.
+
 from new_test_framework.utils import tdLog, tdSql
 from new_test_framework.utils.common import TDCom, tdCom
 import random
@@ -8,7 +23,6 @@ import time
 import threading
 import secrets
 from datetime import timezone
-from tzlocal import get_localzone
 
 ROUND: int = 500
 
@@ -143,7 +157,7 @@ class TestInterpExtension:
 
         Since: xxx
 
-        Labels: xxx
+        Labels: common,ci,integration,functional
 
         Jira: xxx
 
@@ -164,7 +178,7 @@ class TestInterpExtension:
 
     def datetime_add_tz(self, dt):
         if dt.tzinfo is None or dt.tzinfo.utcoffset(dt) is None:
-            return dt.replace(tzinfo=get_localzone())
+            return dt.astimezone()
         return dt
 
     def binary_search_ts(self, select_results, ts):
@@ -229,8 +243,8 @@ class TestInterpExtension:
         for row in interp_results:
             #tdLog.info(f"row: {row}")
             if row[0].tzinfo is None or row[0].tzinfo.utcoffset(row[0]) is None:
-                irowts_origin = row[0].replace(tzinfo=get_localzone())
-                irowts = row[1].replace(tzinfo=get_localzone())
+                irowts_origin = self.datetime_add_tz(row[0])
+                irowts = self.datetime_add_tz(row[1])
             else:
                 irowts_origin = row[0]
                 irowts = row[1]

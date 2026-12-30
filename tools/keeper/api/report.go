@@ -1,3 +1,18 @@
+// Copyright (c) 2024 TAOS Data, Inc. <jhtao@taosdata.com>
+//
+// SPDX-License-Identifier: AGPL-3.0-or-later
+//
+// This program is free software: you can use, redistribute, and/or modify
+// it under the terms of the GNU Affero General Public License, version 3
+// or later ("AGPL"), as published by the Free Software Foundation.
+//
+// This program is distributed in the hope that it will be useful, but WITHOUT
+// ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+// FITNESS FOR A PARTICULAR PURPOSE.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with this program. If not, see <http://www.gnu.org/licenses/>.
+
 package api
 
 import (
@@ -19,6 +34,11 @@ import (
 
 var logger = log.GetLogger("REP")
 
+const (
+	monitorWritePoolSize = 16
+	monitorQueryPoolSize = 4
+)
+
 var createList = []string{
 	// CreateClusterInfoSql,
 	// CreateDnodeSql,
@@ -36,6 +56,7 @@ var createList = []string{
 
 type Reporter struct {
 	username        string
+	token           string
 	password        string
 	host            string
 	port            int
@@ -43,11 +64,14 @@ type Reporter struct {
 	dbname          string
 	databaseOptions map[string]interface{}
 	totalRep        atomic.Value
+	writeConn       *db.Connector
+	queryConn       *db.Connector
 }
 
 func NewReporter(conf *config.Config) *Reporter {
 	r := &Reporter{
 		username:        conf.TDengine.Username,
+		token:           conf.TDengine.Token,
 		password:        conf.TDengine.Password,
 		host:            conf.TDengine.Host,
 		port:            conf.TDengine.Port,
@@ -60,8 +84,20 @@ func NewReporter(conf *config.Config) *Reporter {
 }
 
 func (r *Reporter) Init(c gin.IRouter) {
-	c.POST("report", r.handlerFunc())
 	r.createDatabase()
+	writeConn, err := db.NewMonitoringConnectorWithToken(r.username, r.password, r.token, r.host, r.port, r.dbname, r.usessl)
+	if err != nil {
+		panic(err)
+	}
+	queryConn, err := db.NewMonitoringConnectorWithToken(r.username, r.password, r.token, r.host, r.port, "", r.usessl)
+	if err != nil {
+		r.closeConn(writeConn)
+		panic(err)
+	}
+	writeConn.SetPoolSize(monitorWritePoolSize)
+	queryConn.SetPoolSize(monitorQueryPoolSize)
+	r.writeConn = writeConn
+	r.queryConn = queryConn
 	r.creatTables()
 	// todo: it can delete in the future.
 	if r.shouldDetectFields() {
@@ -69,10 +105,11 @@ func (r *Reporter) Init(c gin.IRouter) {
 		r.detectClusterInfoFieldType()
 		r.detectVgroupsInfoType()
 	}
+	c.POST("report", r.handlerFunc())
 }
 
 func (r *Reporter) getConn() *db.Connector {
-	conn, err := db.NewConnectorWithRetryForever(r.username, r.password, r.host, r.port, r.usessl)
+	conn, err := db.NewConnectorWithDbAndTokenWithRetryForever(r.username, r.password, r.token, r.host, r.port, "", r.usessl)
 	if err != nil {
 		qid := util.GetQidOwn(config.Conf.InstanceID)
 
@@ -85,41 +122,37 @@ func (r *Reporter) getConn() *db.Connector {
 	return conn
 }
 
-// tryGetConn attempts to connect to database without retrying forever.
-// Returns nil connection on error (for use in metrics collection where timeout matters).
-func (r *Reporter) tryGetConn() *db.Connector {
-	conn, err := db.NewConnector(r.username, r.password, r.host, r.port, r.usessl)
-	if err != nil {
-		logger.Tracef("connect to database failed (will skip metrics), msg:%s", err)
-		return nil
-	}
-	return conn
+func (r *Reporter) WriteConnector() *db.Connector {
+	return r.writeConn
+}
+
+func (r *Reporter) QueryConnector() *db.Connector {
+	return r.queryConn
+}
+
+func (r *Reporter) Close() {
+	r.closeConn(r.writeConn)
+	r.closeConn(r.queryConn)
 }
 
 func (r *Reporter) detectGrantInfoFieldType() {
 	// `expire_time` `timeseries_used` `timeseries_total` in table `grant_info` changed to bigint from TS-3003.
 	ctx := context.Background()
-	conn := r.getConn()
-	defer r.closeConn(conn)
-
-	r.detectFieldType(ctx, conn, "grants_info", "expire_time", "bigint")
-	r.detectFieldType(ctx, conn, "grants_info", "timeseries_used", "bigint")
-	r.detectFieldType(ctx, conn, "grants_info", "timeseries_total", "bigint")
-	if r.tagExist(ctx, conn, "grants_info", "dnode_id") {
-		r.dropTag(ctx, conn, "grants_info", "dnode_id")
+	r.detectFieldType(ctx, r.queryConn, "grants_info", "expire_time", "bigint")
+	r.detectFieldType(ctx, r.queryConn, "grants_info", "timeseries_used", "bigint")
+	r.detectFieldType(ctx, r.queryConn, "grants_info", "timeseries_total", "bigint")
+	if r.tagExist(ctx, r.queryConn, "grants_info", "dnode_id") {
+		r.dropTag(ctx, r.writeConn, "grants_info", "dnode_id")
 	}
-	if r.tagExist(ctx, conn, "grants_info", "dnode_ep") {
-		r.dropTag(ctx, conn, "grants_info", "dnode_ep")
+	if r.tagExist(ctx, r.queryConn, "grants_info", "dnode_ep") {
+		r.dropTag(ctx, r.writeConn, "grants_info", "dnode_ep")
 	}
 }
 
 func (r *Reporter) detectClusterInfoFieldType() {
 	// `tbs_total` in table `cluster_info` changed to bigint from TS-3003.
 	ctx := context.Background()
-	conn := r.getConn()
-	defer r.closeConn(conn)
-
-	r.detectFieldType(ctx, conn, "cluster_info", "tbs_total", "bigint")
+	r.detectFieldType(ctx, r.queryConn, "cluster_info", "tbs_total", "bigint")
 
 	// add column `topics_total` and `streams_total` from TD-22032
 	// if exists, _ := r.columnInfo(ctx, conn, "cluster_info", "topics_total"); !exists {
@@ -135,10 +168,7 @@ func (r *Reporter) detectClusterInfoFieldType() {
 func (r *Reporter) detectVgroupsInfoType() {
 	// `tables_num` in table `vgroups_info` changed to bigint from TS-3003.
 	ctx := context.Background()
-	conn := r.getConn()
-	defer r.closeConn(conn)
-
-	r.detectFieldType(ctx, conn, "vgroups_info", "tables_num", "bigint")
+	r.detectFieldType(ctx, r.queryConn, "vgroups_info", "tables_num", "bigint")
 }
 
 func (r *Reporter) detectFieldType(ctx context.Context, conn *db.Connector, table, field, fieldType string) {
@@ -146,19 +176,16 @@ func (r *Reporter) detectFieldType(ctx context.Context, conn *db.Connector, tabl
 	if colType == "INT" {
 		logger.Warningf("%s.%s.%s type is %s, will change to %s", r.dbname, table, field, colType, fieldType)
 		// drop column `tables_num`
-		r.dropColumn(ctx, conn, table, field)
+		r.dropColumn(ctx, r.writeConn, table, field)
 
 		// add column `tables_num`
-		r.addColumn(ctx, conn, table, field, fieldType)
+		r.addColumn(ctx, r.writeConn, table, field, fieldType)
 	}
 }
 
 func (r *Reporter) shouldDetectFields() bool {
 	ctx := context.Background()
-	conn := r.getConn()
-	defer r.closeConn(conn)
-
-	version, err := r.serverVersion(ctx, conn)
+	version, err := r.serverVersion(ctx, r.queryConn)
 	if err != nil {
 		logger.Errorf("get server version error:%s", err)
 		return false
@@ -303,16 +330,10 @@ func (r *Reporter) generateCreateDBSql() string {
 
 func (r *Reporter) creatTables() {
 	ctx := context.Background()
-	conn, err := db.NewConnectorWithDbWithRetryForever(r.username, r.password, r.host, r.port, r.dbname, r.usessl)
-	if err != nil {
-		logger.Errorf("connect to database error, msg:%s", err)
-		return
-	}
-	defer r.closeConn(conn)
 
 	for _, createSql := range createList {
 		logger.Infof("execute sql:%s", createSql)
-		if _, err = conn.ExecWithRetryForever(ctx, createSql, util.GetQidOwn(config.Conf.InstanceID)); err != nil {
+		if _, err := r.writeConn.ExecWithRetryForever(ctx, createSql, util.GetQidOwn(config.Conf.InstanceID)); err != nil {
 			logger.Errorf("execute sql:%s, error:%s", createSql, err)
 		}
 	}
@@ -360,18 +381,15 @@ func (r *Reporter) handlerFunc() gin.HandlerFunc {
 		}
 		sqls = append(sqls, insertLogSummary(report.LogInfos, report.DnodeID, report.DnodeEp, report.ClusterID, report.Ts))
 
-		conn, err := db.NewConnectorWithDb(r.username, r.password, r.host, r.port, r.dbname, r.usessl)
-		if err != nil {
-			logger.Errorf("connect to database error, msg:%s", err)
-			return
-		}
-		defer r.closeConn(conn)
-		ctx := context.Background()
+		ctx := c.Request.Context()
 
 		for _, sql := range sqls {
 			logger.Tracef("execute sql:%s", sql)
-			if _, err := conn.Exec(ctx, sql, util.GetQidOwn(config.Conf.InstanceID)); err != nil {
+			if _, err := r.writeConn.Exec(ctx, sql, util.GetQidOwn(config.Conf.InstanceID)); err != nil {
 				logger.Errorf("execute sql error, sql:%s, error:%s", sql, err)
+				if ctx.Err() != nil {
+					return
+				}
 			}
 		}
 	}
@@ -388,12 +406,33 @@ func (r *Reporter) GetTotalRep() *atomic.Value {
 	return &r.totalRep
 }
 
+// reportSQLTags returns the sanitized values every builder below shares: the
+// cluster_id tag literal and the escaped timestamp.
+func reportSQLTags(clusterID, ts string) (safeClusterID, safeTs string) {
+	return util.EscapeTruncRunes(clusterID, ClusterIDChars), util.EscapeSQLString(ts)
+}
+
+// reportTbSuffix is the child-table suffix shared by the per-dnode tables.
+func reportTbSuffix(clusterID string, dnodeID int) string {
+	return util.ToValidTableName(clusterID + strconv.Itoa(dnodeID))
+}
+
+// reportDnodeTags additionally returns the child-table suffix and the escaped
+// dnode_ep tag literal used by the per-dnode builders.
+func reportDnodeTags(clusterID string, dnodeID int, dnodeEp, ts string) (tbSuffix, safeDnodeEp, safeClusterID, safeTs string) {
+	safeClusterID, safeTs = reportSQLTags(clusterID, ts)
+	tbSuffix = reportTbSuffix(clusterID, dnodeID)
+	safeDnodeEp = util.EscapeTruncRunes(dnodeEp, DnodeEpChars)
+	return
+}
+
 func insertClusterInfoSql(info ClusterInfo, ClusterID string, protocol int, ts string) []string {
 	var sqls []string
 	var dtotal, dalive, mtotal, malive int
+	safeClusterID, safeTs := reportSQLTags(ClusterID, ts)
 	for _, dnode := range info.Dnodes {
 		sqls = append(sqls, fmt.Sprintf("insert into d_info_%s using d_info tags (%d, '%s', '%s') values ('%s', '%s')",
-			ClusterID+strconv.Itoa(dnode.DnodeID), dnode.DnodeID, dnode.DnodeEp, ClusterID, ts, dnode.Status))
+			reportTbSuffix(ClusterID, dnode.DnodeID), dnode.DnodeID, util.EscapeTruncRunes(dnode.DnodeEp, DnodeEpChars), safeClusterID, safeTs, util.EscapeTrunc(dnode.Status, 10)))
 		dtotal++
 		if dnode.Status == "ready" {
 			dalive++
@@ -402,7 +441,7 @@ func insertClusterInfoSql(info ClusterInfo, ClusterID string, protocol int, ts s
 
 	for _, mnode := range info.Mnodes {
 		sqls = append(sqls, fmt.Sprintf("insert into m_info_%s using m_info tags (%d, '%s', '%s') values ('%s', '%s')",
-			ClusterID+strconv.Itoa(mnode.MnodeID), mnode.MnodeID, mnode.MnodeEp, ClusterID, ts, mnode.Role))
+			reportTbSuffix(ClusterID, mnode.MnodeID), mnode.MnodeID, util.EscapeTruncRunes(mnode.MnodeEp, DnodeEpChars), safeClusterID, safeTs, util.EscapeTrunc(mnode.Role, 10)))
 		mtotal++
 		// LEADER FOLLOWER CANDIDATE ERROR
 		if mnode.Role != "ERROR" {
@@ -416,16 +455,17 @@ func insertClusterInfoSql(info ClusterInfo, ClusterID string, protocol int, ts s
 			"mnodes_total, mnodes_alive, vgroups_total, vgroups_alive, vnodes_total, vnodes_alive, connections_total, "+
 			"topics_total, streams_total, protocol) values ('%s', '%s', %d, '%s', %f, %d, %d, %d, %d, %d, %d, %d, %d, "+
 			"%d, %d, %d, %d, %d, %d, %d, %d)",
-		ClusterID, ClusterID, ts, info.FirstEp, info.FirstEpDnodeID, info.Version, info.MasterUptime, info.MonitorInterval,
+		util.ToValidTableName(ClusterID), safeClusterID, safeTs, util.EscapeTrunc(info.FirstEp, 255), info.FirstEpDnodeID, util.EscapeTrunc(info.Version, 12), info.MasterUptime, info.MonitorInterval,
 		info.DbsTotal, info.TbsTotal, info.StbsTotal, dtotal, dalive, mtotal, malive, info.VgroupsTotal, info.VgroupsAlive,
 		info.VnodesTotal, info.VnodesAlive, info.ConnectionsTotal, info.TopicsTotal, info.StreamsTotal, protocol))
 	return sqls
 }
 
 func insertDnodeSql(info DnodeInfo, DnodeID int, DnodeEp string, ClusterID string, ts string) string {
+	tbSuffix, safeDnodeEp, safeClusterID, safeTs := reportDnodeTags(ClusterID, DnodeID, DnodeEp, ts)
 	return fmt.Sprintf("insert into dnode_info_%s using dnodes_info tags (%d, '%s', '%s') values ('%s', %f, %f, %f, %f, %d, %d, %d, %d, %d, %d, %f, %f, %f, %f, %f, %f, %d, %f, %d, %d, %f, %d, %d, %f, %d, %d, %d, %d, %d, %d, %d)",
-		ClusterID+strconv.Itoa(DnodeID), DnodeID, DnodeEp, ClusterID,
-		ts, info.Uptime, info.CPUEngine, info.CPUSystem, info.CPUCores, info.MemEngine, info.MemSystem, info.MemTotal,
+		tbSuffix, DnodeID, safeDnodeEp, safeClusterID,
+		safeTs, info.Uptime, info.CPUEngine, info.CPUSystem, info.CPUCores, info.MemEngine, info.MemSystem, info.MemTotal,
 		info.DiskEngine, info.DiskUsed, info.DiskTotal, info.NetIn, info.NetOut, info.IoRead, info.IoWrite,
 		info.IoReadDisk, info.IoWriteDisk, info.ReqSelect, info.ReqSelectRate, info.ReqInsert, info.ReqInsertSuccess,
 		info.ReqInsertRate, info.ReqInsertBatch, info.ReqInsertBatchSuccess, info.ReqInsertBatchRate, info.Errors,
@@ -434,33 +474,35 @@ func insertDnodeSql(info DnodeInfo, DnodeID int, DnodeEp string, ClusterID strin
 
 func insertDataDirSql(disk DiskInfo, DnodeID int, DnodeEp string, ClusterID string, ts string) []string {
 	var sqls []string
+	tbSuffix, safeDnodeEp, safeClusterID, safeTs := reportDnodeTags(ClusterID, DnodeID, DnodeEp, ts)
 	for _, data := range disk.Datadir {
 		sqls = append(sqls,
 			fmt.Sprintf("insert into data_dir_%s using data_dir tags (%d, '%s', '%s') values ('%s', '%s', %d, %d, %d, %d)",
-				ClusterID+strconv.Itoa(DnodeID), DnodeID, DnodeEp, ClusterID,
-				ts, data.Name, data.Level, data.Avail.IntPart(), data.Used.IntPart(), data.Total.IntPart()),
+				tbSuffix, DnodeID, safeDnodeEp, safeClusterID,
+				safeTs, util.EscapeTruncRunes(data.Name, DirNameChars), data.Level, data.Avail.IntPart(), data.Used.IntPart(), data.Total.IntPart()),
 		)
 	}
 	sqls = append(sqls,
 		fmt.Sprintf("insert into log_dir_%s using log_dir tags (%d, '%s', '%s') values ('%s', '%s', %d, %d, %d)",
-			ClusterID+strconv.Itoa(DnodeID), DnodeID, DnodeEp, ClusterID,
-			ts, disk.Logdir.Name, disk.Logdir.Avail.IntPart(), disk.Logdir.Used.IntPart(), disk.Logdir.Total.IntPart()),
+			tbSuffix, DnodeID, safeDnodeEp, safeClusterID,
+			safeTs, util.EscapeTruncRunes(disk.Logdir.Name, DirNameChars), disk.Logdir.Avail.IntPart(), disk.Logdir.Used.IntPart(), disk.Logdir.Total.IntPart()),
 		fmt.Sprintf("insert into temp_dir_%s using temp_dir tags (%d, '%s', '%s') values ('%s', '%s', %d, %d, %d)",
-			ClusterID+strconv.Itoa(DnodeID), DnodeID, DnodeEp, ClusterID,
-			ts, disk.Tempdir.Name, disk.Tempdir.Avail.IntPart(), disk.Tempdir.Used.IntPart(), disk.Tempdir.Total.IntPart()),
+			tbSuffix, DnodeID, safeDnodeEp, safeClusterID,
+			safeTs, util.EscapeTruncRunes(disk.Tempdir.Name, DirNameChars), disk.Tempdir.Avail.IntPart(), disk.Tempdir.Used.IntPart(), disk.Tempdir.Total.IntPart()),
 	)
 	return sqls
 }
 
 func insertVgroupSql(g VgroupInfo, DnodeID int, DnodeEp string, ClusterID string, ts string) []string {
 	var sqls []string
+	tbSuffix, safeDnodeEp, safeClusterID, safeTs := reportDnodeTags(ClusterID, DnodeID, DnodeEp, ts)
 	sqls = append(sqls, fmt.Sprintf("insert into vgroups_info_%s using vgroups_info tags (%d, '%s', '%s') "+
 		"(ts, vgroup_id, database_name, tables_num, status, ) values ( '%s','%d', '%s', %d, '%s')",
-		ClusterID+strconv.Itoa(DnodeID)+strconv.Itoa(g.VgroupID), DnodeID, DnodeEp, ClusterID,
-		ts, g.VgroupID, g.DatabaseName, g.TablesNum, g.Status))
+		util.ToValidTableName(ClusterID+strconv.Itoa(DnodeID)+strconv.Itoa(g.VgroupID)), DnodeID, safeDnodeEp, safeClusterID,
+		safeTs, g.VgroupID, util.EscapeTrunc(g.DatabaseName, 33), g.TablesNum, util.EscapeTrunc(g.Status, 512)))
 	for _, v := range g.Vnodes {
 		sqls = append(sqls, fmt.Sprintf("insert into vnodes_role_%s using vnodes_role tags (%d, '%s', '%s') values ('%s', '%s')",
-			ClusterID+strconv.Itoa(DnodeID), DnodeID, DnodeEp, ClusterID, ts, v.VnodeRole))
+			tbSuffix, DnodeID, safeDnodeEp, safeClusterID, safeTs, util.EscapeTrunc(v.VnodeRole, 10)))
 	}
 	return sqls
 }
@@ -479,11 +521,13 @@ func insertLogSummary(log LogInfo, DnodeID int, DnodeEp string, ClusterID string
 			trace = s.Total
 		}
 	}
+	tbSuffix, safeDnodeEp, safeClusterID, safeTs := reportDnodeTags(ClusterID, DnodeID, DnodeEp, ts)
 	return fmt.Sprintf("insert into log_summary_%s using log_summary tags (%d, '%s', '%s') values ('%s', %d, %d, %d, %d)",
-		ClusterID+strconv.Itoa(DnodeID), DnodeID, DnodeEp, ClusterID, ts, e, info, debug, trace)
+		tbSuffix, DnodeID, safeDnodeEp, safeClusterID, safeTs, e, info, debug, trace)
 }
 
 func insertGrantSql(g GrantInfo, DnodeID int, ClusterID string, ts string) string {
+	safeClusterID, safeTs := reportSQLTags(ClusterID, ts)
 	return fmt.Sprintf("insert into grants_info_%s using grants_info tags ('%s') (ts, expire_time, "+
-		"timeseries_used, timeseries_total) values ('%s', %d, %d, %d)", ClusterID+strconv.Itoa(DnodeID), ClusterID, ts, g.ExpireTime, g.TimeseriesUsed, g.TimeseriesTotal)
+		"timeseries_used, timeseries_total) values ('%s', %d, %d, %d)", reportTbSuffix(ClusterID, DnodeID), safeClusterID, safeTs, g.ExpireTime, g.TimeseriesUsed, g.TimeseriesTotal)
 }

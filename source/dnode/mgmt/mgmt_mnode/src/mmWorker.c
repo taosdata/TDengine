@@ -1,6 +1,8 @@
 /*
  * Copyright (c) 2019 TAOS Data, Inc. <jhtao@taosdata.com>
  *
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
  * This program is free software: you can use, redistribute, and/or modify
  * it under the terms of the GNU Affero General Public License, version 3
  * or later ("AGPL"), as published by the Free Software Foundation.
@@ -10,7 +12,7 @@
  * FITNESS FOR A PARTICULAR PURPOSE.
  *
  * You should have received a copy of the GNU Affero General Public License
- * along with this program. If not, see <http:www.gnu.org/licenses/>.
+ * along with this program. If not, see <http://www.gnu.org/licenses/>.
  */
 
 #define _DEFAULT_SOURCE
@@ -64,6 +66,12 @@ static void mmProcessRpcMsg(SQueueInfo *pInfo, SRpcMsg *pMsg) {
   dGTrace("msg:%p, get from mnode queue, type:%s", pMsg, TMSG_INFO(pMsg->msgType));
 
   int32_t code = mndProcessRpcMsg(pMsg, pInfo);
+  if (pMsg->msgType == TDMT_MND_STREAM_HANDOFF_UNDO) {
+    int32_t saved = terrno;
+    int32_t ret = mndTrackReloadUndo(pMgmt->pMnode, trace->msgId, false);
+    if (ret) dGWarn("failed to release queued reload undo: %s", tstrerror(ret));
+    terrno = saved;
+  }
 
   if (pInfo->timestamp != 0) {
     int64_t cost = taosGetTimestampUs() - pInfo->timestamp;
@@ -88,6 +96,103 @@ static void mmProcessRpcMsg(SQueueInfo *pInfo, SRpcMsg *pMsg) {
   dGTrace("msg:%p is freed, code:%s", pMsg, tstrerror(code));
   rpcFreeCont(pMsg->pCont);
   taosFreeQitem(pMsg);
+}
+
+static void mmProcessWriteRpcMsg(SQueueInfo *pInfo, SRpcMsg *pMsg) {
+  bool previous = mndWriteContextEnter();
+  mmProcessRpcMsg(pInfo, pMsg);
+  mndWriteContextLeave(previous);
+}
+
+typedef struct {
+  FMndXnodeWrite writeFp;
+  void          *arg;
+  TdThreadMutex  mutex;
+  TdThreadCond   ready;
+  bool           done;
+  int32_t        code;
+} SMmXnodeWrite;
+
+static void mmFinishXnodeWrite(SMmXnodeWrite *write, int32_t code) {
+  (void)taosThreadMutexLock(&write->mutex);
+  write->code = code;
+  write->done = true;
+  (void)taosThreadCondSignal(&write->ready);
+  (void)taosThreadMutexUnlock(&write->mutex);
+}
+
+static void mmCancelXnodeWrite(void *item) {
+  mmFinishXnodeWrite(*(SMmXnodeWrite **)item, TSDB_CODE_MNODE_STOPPED);
+}
+
+static void mmProcessXnodeWrite(SQueueInfo *pInfo, void *item) {
+  SMnodeMgmt    *pMgmt = pInfo->ahandle;
+  SMmXnodeWrite *write = *(SMmXnodeWrite **)item;
+  taosFreeQitem(item);
+  terrno = 0;
+  bool previous = mndWriteContextEnter();
+  int32_t code = write->writeFp(pMgmt->pMnode, write->arg);
+  mndWriteContextLeave(previous);
+  mmFinishXnodeWrite(write, code);
+}
+
+static int32_t mmWaitXnodeWrite(SMmXnodeWrite *write) {
+  int32_t code = 0;
+  while (!write->done) {
+    if (code == 0) {
+      code = taosThreadCondWait(&write->ready, &write->mutex);
+      if (code != 0) dError("failed to wait for xnode write notification since %s", tstrerror(code));
+    } else {
+      (void)taosThreadMutexUnlock(&write->mutex);
+      taosMsleep(1);
+      (void)taosThreadMutexLock(&write->mutex);
+    }
+  }
+  return write->code;
+}
+
+int32_t mmRunXnodeWrite(void *mgmt, FMndXnodeWrite writeFp, void *arg) {
+  SMnodeMgmt *pMgmt = mgmt;
+  if (pMgmt == NULL || writeFp == NULL) return TSDB_CODE_INVALID_PARA;
+  int32_t code = mmAcquire(pMgmt);
+  if (code != 0) return code;
+
+  SQWorkerPool   *pool = pMgmt->writeWorker.pool;
+  SMmXnodeWrite   write = {.writeFp = writeFp, .arg = arg};
+  SMmXnodeWrite **item = NULL;
+  if (pMgmt->xnodeWriteQueue == NULL || pool == NULL || pool->num != 1 || pool->max != 1) {
+    dError("cannot delegate xnode write without a single mnode-write worker");
+    code = TSDB_CODE_INTERNAL_ERROR;
+    goto _OVER;
+  }
+  if (taosThreadEqual(taosThreadSelf(), pool->workers[0].thread)) {
+    dError("refusing recursive xnode write on mnode-write worker");
+    code = TSDB_CODE_INTERNAL_ERROR;
+    goto _OVER;
+  }
+  code = taosAllocateQitem(sizeof(*item), DEF_QITEM, 0, (void **)&item);
+  if (code != 0) goto _OVER;
+  code = taosThreadMutexInit(&write.mutex, NULL);
+  if (code != 0) goto _OVER;
+  code = taosThreadCondInit(&write.ready, NULL);
+  if (code != 0) goto _DESTROY_MUTEX;
+  code = taosThreadMutexLock(&write.mutex);
+  if (code != 0) goto _DESTROY_COND;
+  *item = &write;
+  code = taosWriteQitem(pMgmt->xnodeWriteQueue, item);
+  if (code == 0) {
+    item = NULL;
+    code = mmWaitXnodeWrite(&write);
+  }
+  (void)taosThreadMutexUnlock(&write.mutex);
+_DESTROY_COND:
+  (void)taosThreadCondDestroy(&write.ready);
+_DESTROY_MUTEX:
+  (void)taosThreadMutexDestroy(&write.mutex);
+_OVER:
+  taosFreeQitem(item);
+  mmRelease(pMgmt);
+  TAOS_RETURN(code);
 }
 
 static void mmProcessSyncMsg(SQueueInfo *pInfo, SRpcMsg *pMsg) {
@@ -133,7 +238,14 @@ static inline int32_t mmPutMsgToWorker(SMnodeMgmt *pMgmt, SSingleWorker *pWorker
     else{
       dGTrace("msg:%p, put into %s queue, type:%s", pMsg, pWorker->name, TMSG_INFO(pMsg->msgType));
     }
-    code = taosWriteQitem(pWorker->queue, pMsg);
+    // Mark before publishing the queue item. The worker may finish and free pMsg immediately.
+    bool    undo = pMsg->msgType == TDMT_MND_STREAM_HANDOFF_UNDO;
+    int64_t msgId = trace->msgId;
+    if (undo) code = mndTrackReloadUndo(pMgmt->pMnode, msgId, true);
+    if (!code) {
+      code = taosWriteQitem(pWorker->queue, pMsg);
+      if (code && undo) TAOS_UNUSED(mndTrackReloadUndo(pMgmt->pMnode, msgId, false));
+    }
     mmRelease(pMgmt);
     return code;
   } else {
@@ -143,8 +255,34 @@ static inline int32_t mmPutMsgToWorker(SMnodeMgmt *pMgmt, SSingleWorker *pWorker
   }
 }
 
+// Only requests may wait for remote Trigger work. Replies and Raft proposals stay on mnode-write.
+static SSingleWorker *mmSelectWriteWorker(SMnodeMgmt *pMgmt, const SRpcMsg *pMsg) {
+  if (pMsg->msgType == TDMT_MND_STREAM_HANDOFF || pMsg->msgType == TDMT_MND_STREAM_HANDOFF_UNDO)
+    return &pMgmt->handoffWorker;
+  return &pMgmt->writeWorker;
+}
+
 int32_t mmPutMsgToWriteQueue(SMnodeMgmt *pMgmt, SRpcMsg *pMsg) {
-  return mmPutMsgToWorker(pMgmt, &pMgmt->writeWorker, pMsg);
+  pMsg->xnodeTaskCheckVersion = 0;
+  pMsg->xnodeTaskCheckDeadline = 0;
+  pMsg->xnodeTaskCheckId = 0;
+  pMsg->xnodeTaskCheckAttempts = 0;
+  return mmPutMsgToWorker(pMgmt, mmSelectWriteWorker(pMgmt, pMsg), pMsg);
+}
+
+int32_t mmPutMsgToXnodeCallQueue(SMnodeMgmt *pMgmt, SRpcMsg *pMsg) {
+  // Xnode control calls are the only messages whose handler blocks on another
+  // process (an HTTP call into xnoded). They must never run on the single
+  // mnode-write worker: xnoded writes job/task state back to mnode from inside
+  // those requests, so sharing the worker deadlocks both sides until the HTTP
+  // request times out. Reset the RDB target-check fields here as the write
+  // queue does, because the create/update task handlers may re-queue to the
+  // task-check worker from this one.
+  pMsg->xnodeTaskCheckVersion = 0;
+  pMsg->xnodeTaskCheckDeadline = 0;
+  pMsg->xnodeTaskCheckId = 0;
+  pMsg->xnodeTaskCheckAttempts = 0;
+  return mmPutMsgToWorker(pMgmt, &pMgmt->xnodeCallWorker, pMsg);
 }
 
 int32_t mmPutMsgToArbQueue(SMnodeMgmt *pMgmt, SRpcMsg *pMsg) {
@@ -231,7 +369,10 @@ int32_t mmPutMsgToQueue(SMnodeMgmt *pMgmt, EQueueType qtype, SRpcMsg *pRpc) {
   SSingleWorker *pWorker = NULL;
   switch (qtype) {
     case WRITE_QUEUE:
-      pWorker = &pMgmt->writeWorker;
+      pWorker = mmSelectWriteWorker(pMgmt, pRpc);
+      break;
+    case XNODE_TASK_CHECK_QUEUE:
+      pWorker = &pMgmt->xnodeTaskCheckWorker;
       break;
     case QUERY_QUEUE:
       if (pRpc->msgType == TDMT_SCH_QUERY_CONTINUE) {
@@ -290,11 +431,29 @@ int32_t mmPutMsgToQueue(SMnodeMgmt *pMgmt, EQueueType qtype, SRpcMsg *pRpc) {
   return code;
 }
 
-int32_t mmDispatchStreamHbMsg(struct SDispatchWorkerPool* pPool, void* pParam, int32_t *pWorkerIdx) {
-  SRpcMsg* pMsg = (SRpcMsg*)pParam;
-  SStreamMsgGrpHeader* pHeader = (SStreamMsgGrpHeader*)pMsg->pCont;
-  *pWorkerIdx = pHeader->streamGid % tsNumOfMnodeStreamMgmtThreads;
+int32_t mmDispatchStreamHbMsg(struct SDispatchWorkerPool *pPool, void *pParam, int32_t *pWorkerIdx) {
+  SRpcMsg *pMsg = (SRpcMsg *)pParam;
+  if (pMsg->pCont == NULL || pMsg->contLen < (int32_t)sizeof(SStreamMsgGrpHeader)) {
+    return TSDB_CODE_INVALID_MSG;
+  }
+  SStreamMsgGrpHeader *pHeader = (SStreamMsgGrpHeader *)pMsg->pCont;
+  if (pHeader->streamGid < 0 || pHeader->streamGid >= STREAM_MAX_GROUP_NUM) {
+    return TSDB_CODE_INVALID_MSG;
+  }
+  int32_t workerNum = pPool->num > 0 ? pPool->num : 1;
+  *pWorkerIdx = pHeader->streamGid % workerNum;
   return TSDB_CODE_SUCCESS;
+}
+
+static void mmAddReaderResponseBlocks(SStreamReaderResponseStats *pRspStats, const SArray *pBlocks) {
+  if (pRspStats == NULL || pBlocks == NULL) return;
+
+  for (int32_t i = 0; i < taosArrayGetSize(pBlocks); ++i) {
+    const SSDataBlock *pBlock = taosArrayGetP(pBlocks, i);
+    if (pBlock == NULL || pBlock->info.rows <= 0) continue;
+    pRspStats->dataRows += (uint64_t)pBlock->info.rows;
+    ++pRspStats->dataBlocks;
+  }
 }
 
 static int32_t mmProcessStreamFetchMsg(SMnodeMgmt *pMgmt, SRpcMsg* pMsg) {
@@ -305,18 +464,40 @@ static int32_t mmProcessStreamFetchMsg(SMnodeMgmt *pMgmt, SRpcMsg* pMsg) {
   SSDataBlock*       pBlock = NULL;
   void*              taskAddr = NULL;
   SArray*            pResList = NULL;
-  
+  SArray                    *calcInfoList = NULL;
+  SStreamReaderTask         *pReaderTask = NULL;
+  SStreamReaderResponseStats rspStats = {.requestStartMonoUs = streamTaskGetMonotonicUs()};
+
   SResFetchReq req = {0};
   STREAM_CHECK_CONDITION_GOTO(tDeserializeSResFetchReq(pMsg->pCont, pMsg->contLen, &req) < 0,
                               TSDB_CODE_QRY_INVALID_INPUT);
-  SArray* calcInfoList = (SArray*)qStreamGetReaderInfo(req.queryId, req.taskId, &taskAddr);
+  calcInfoList = (SArray *)qStreamGetReaderInfo(req.queryId, req.taskId, &taskAddr);
   STREAM_CHECK_NULL_GOTO(calcInfoList, terrno);
 
   STREAM_CHECK_CONDITION_GOTO(req.execId < 0, TSDB_CODE_INVALID_PARA);
   SStreamTriggerReaderCalcInfo* sStreamReaderCalcInfo = taosArrayGetP(calcInfoList, req.execId);
   STREAM_CHECK_NULL_GOTO(sStreamReaderCalcInfo, terrno);
-  void* pTask = sStreamReaderCalcInfo->pTask;
+  pReaderTask = (SStreamReaderTask *)sStreamReaderCalcInfo->pTask;
+  STREAM_CHECK_RET_GOTO(tAdmitStreamContext(req.pStRtFuncInfo == NULL ? NULL : req.pStRtFuncInfo->pContextPolicy,
+                                            req.pStRtFuncInfo == NULL ? NULL : req.pStRtFuncInfo->pAncestorContext,
+                                            sStreamReaderCalcInfo->requiresContextPolicy));
+  void *pTask = pReaderTask;
   ST_TASK_DLOG("mnode %s start", __func__);
+
+  // Security hardening against item 182:
+  // The reset / first-run branch below rebuilds the reader task from
+  // req.pStRtFuncInfo (it dereferences req.pStRtFuncInfo->pStreamPartColVals when
+  // req.dynTbname is set, and unconditionally TSWAPs *req.pStRtFuncInfo into the
+  // stored runtime info). However, tDeserializeSResFetchReq() only allocates
+  // req.pStRtFuncInfo when the wire carries hasStRtFuncInfo > 0; reset and dynTbname
+  // are decoded independently and afterwards, so a crafted TDMT_STREAM_FETCH frame
+  // with reset=1 (or a first-run fetch where pTaskInfo == NULL) and the runtime-info
+  // section omitted is a valid frame that leaves req.pStRtFuncInfo == NULL.
+  // Dereferencing it would crash the whole taosd process hosting the mnode and every
+  // vnode it carries. Reject such malformed requests *before* any dereference.
+  // The runtime funcInfo is mandatory exactly when the rebuild path is taken.
+  STREAM_CHECK_CONDITION_GOTO(req.pStRtFuncInfo == NULL && (req.reset || sStreamReaderCalcInfo->pTaskInfo == NULL),
+                              TSDB_CODE_QRY_INVALID_INPUT);
 
   if (req.reset || sStreamReaderCalcInfo->pTaskInfo == NULL) {
     qDestroyTask(sStreamReaderCalcInfo->pTaskInfo);
@@ -352,6 +533,8 @@ static int32_t mmProcessStreamFetchMsg(SMnodeMgmt *pMgmt, SRpcMsg* pMsg) {
 
   if (req.pOpParam != NULL) {
     qUpdateOperatorParam(sStreamReaderCalcInfo->pTaskInfo, (void*)req.pOpParam);
+    // qUpdateOperatorParam() takes ownership or destroys the parameter.
+    req.pOpParam = NULL;
   }
   
   pResList = taosArrayInit(4, POINTER_BYTES);
@@ -367,17 +550,24 @@ static int32_t mmProcessStreamFetchMsg(SMnodeMgmt *pMgmt, SRpcMsg* pMsg) {
   for(size_t i = 0; i < taosArrayGetSize(pResList); i++){
     SSDataBlock* pBlock = taosArrayGetP(pResList, i);
     if (pBlock == NULL) continue;
-    printDataBlock(pBlock, __func__, "streemFetch", ((SStreamTask*)pTask)->streamId);
+    printDataBlock(pBlock, __func__, "streemFetch", ((SStreamTask*)pTask)->streamId, ((SStreamTask*)pTask)->charsetCxt);
     if (sStreamReaderCalcInfo->rtInfo.funcInfo.withExternalWindow && pBlock != NULL) {
       STREAM_CHECK_RET_GOTO(qStreamFilter(pBlock, sStreamReaderCalcInfo->pFilterInfo, NULL));
-      printDataBlock(pBlock, __func__, "fetch filter", ((SStreamTask*)pTask)->streamId);
+      printDataBlock(pBlock, __func__, "fetch filter", ((SStreamTask*)pTask)->streamId, ((SStreamTask*)pTask)->charsetCxt);
     }
   }
 
   STREAM_CHECK_RET_GOTO(streamBuildFetchRsp(pResList, hasNext, &buf, &size, TSDB_TIME_PRECISION_MILLI));
+  mmAddReaderResponseBlocks(&rspStats, pResList);
   ST_TASK_DLOG("%s end:", __func__);
 
 end:
+  if (pReaderTask != NULL) {
+    rspStats.activeScanContexts = taosArrayGetSize(calcInfoList);
+    rspStats.activeScanContextsValid = true;
+    int64_t nowMonoUs = streamTaskGetMonotonicUs();
+    stReaderTaskRecordPullResult(pReaderTask, &rspStats, code, nowMonoUs, taosGetTimestampMs());
+  }
   taosArrayDestroy(pResList);
   streamReleaseTask(taskAddr);
 
@@ -441,6 +631,7 @@ int32_t mmStartWorker(SMnodeMgmt *pMgmt) {
       .fp = (FItem)mmProcessRpcMsg,
       .param = pMgmt,
       .poolType = QUERY_AUTO_QWORKER_POOL,
+      .preferContinuousQuery = true,
   };
   if ((code = tSingleWorkerInit(&pMgmt->queryWorker, &qCfg)) != 0) {
     dError("failed to start mnode-query worker since %s", tstrerror(code));
@@ -457,6 +648,7 @@ int32_t mmStartWorker(SMnodeMgmt *pMgmt) {
       .fp = (FItem)mmProcessRpcMsg,
       .param = pMgmt,
       .poolType = QUERY_AUTO_QWORKER_POOL,
+      .preferContinuousQuery = true,
   };
   if ((code = tSingleWorkerInit(&pMgmt->mqueryWorker, &mqCfg)) != 0) {
     dError("failed to start mnode-mquery worker since %s", tstrerror(code));
@@ -508,14 +700,60 @@ int32_t mmStartWorker(SMnodeMgmt *pMgmt) {
       .min = 1,
       .max = 1,
       .name = "mnode-write",
-      .fp = (FItem)mmProcessRpcMsg,
+      .fp = (FItem)mmProcessWriteRpcMsg,
       .param = pMgmt,
   };
+  if (wCfg.min != 1 || wCfg.max != 1) {
+    dError("mnode-write requires exactly one worker, min:%d max:%d", wCfg.min, wCfg.max);
+    return TSDB_CODE_INTERNAL_ERROR;
+  }
   if ((code = tSingleWorkerInit(&pMgmt->writeWorker, &wCfg)) != 0) {
     dError("failed to start mnode-write worker since %s", tstrerror(code));
     return code;
   }
   taosQueueSetFreeFp(pMgmt->writeWorker.queue, mmFreeRpcQitem);
+  pMgmt->xnodeWriteQueue = tQWorkerAllocQueue(pMgmt->writeWorker.pool, pMgmt, mmProcessXnodeWrite);
+  if (pMgmt->xnodeWriteQueue == NULL) return terrno;
+  taosQueueSetFreeFp(pMgmt->xnodeWriteQueue, mmCancelXnodeWrite);
+
+  SSingleWorkerCfg handoffCfg = {
+      .min = 1,
+      .max = 1,
+      .name = "mnode-handoff",
+      .fp = (FItem)mmProcessRpcMsg,
+      .param = pMgmt,
+  };
+  if ((code = tSingleWorkerInit(&pMgmt->handoffWorker, &handoffCfg)) != 0) {
+    dError("failed to start mnode-handoff worker since %s", tstrerror(code));
+    return code;
+  }
+  taosQueueSetFreeFp(pMgmt->handoffWorker.queue, mmFreeRpcQitem);
+
+  SSingleWorkerCfg xnodeCallCfg = {
+      .min = 1,
+      .max = 1,
+      .name = "mnode-xnode-call",
+      .fp = (FItem)mmProcessRpcMsg,
+      .param = pMgmt,
+  };
+  if ((code = tSingleWorkerInit(&pMgmt->xnodeCallWorker, &xnodeCallCfg)) != 0) {
+    dError("failed to start mnode-xnode-call worker since %s", tstrerror(code));
+    return code;
+  }
+  taosQueueSetFreeFp(pMgmt->xnodeCallWorker.queue, mmFreeRpcQitem);
+
+  SSingleWorkerCfg xnodeTaskCheckCfg = {
+      .min = 1,
+      .max = 1,
+      .name = "mnode-task-check",
+      .fp = (FItem)mmProcessRpcMsg,
+      .param = pMgmt,
+  };
+  if ((code = tSingleWorkerInit(&pMgmt->xnodeTaskCheckWorker, &xnodeTaskCheckCfg)) != 0) {
+    dError("failed to start mnode-task-check worker since %s", tstrerror(code));
+    return code;
+  }
+  taosQueueSetFreeFp(pMgmt->xnodeTaskCheckWorker.queue, mmFreeRpcQitem);
 
   SSingleWorkerCfg sCfg = {
       .min = 1,
@@ -525,7 +763,7 @@ int32_t mmStartWorker(SMnodeMgmt *pMgmt) {
       .param = pMgmt,
   };
   if ((code = tSingleWorkerInit(&pMgmt->syncWorker, &sCfg)) != 0) {
-    dError("failed to start mnode mnode-sync worker since %s", tstrerror(code));
+    dError("failed to start mnode-sync worker since %s", tstrerror(code));
     return code;
   }
   taosQueueSetFreeFp(pMgmt->syncWorker.queue, mmFreeRpcQitem);
@@ -538,7 +776,7 @@ int32_t mmStartWorker(SMnodeMgmt *pMgmt) {
       .param = pMgmt,
   };
   if ((code = tSingleWorkerInit(&pMgmt->syncRdWorker, &scCfg)) != 0) {
-    dError("failed to start mnode mnode-sync-rd worker since %s", tstrerror(code));
+    dError("failed to start mnode-sync-rd worker since %s", tstrerror(code));
     return code;
   }
   taosQueueSetFreeFp(pMgmt->syncRdWorker.queue, mmFreeRpcQitem);
@@ -551,7 +789,7 @@ int32_t mmStartWorker(SMnodeMgmt *pMgmt) {
       .param = pMgmt,
   };
   if ((code = tSingleWorkerInit(&pMgmt->arbWorker, &arbCfg)) != 0) {
-    dError("failed to start mnode mnode-arb worker since %s", tstrerror(code));
+    dError("failed to start mnode-arb worker since %s", tstrerror(code));
     return code;
   }
   taosQueueSetFreeFp(pMgmt->arbWorker.queue, mmFreeRpcQitem);
@@ -564,7 +802,7 @@ int32_t mmStartWorker(SMnodeMgmt *pMgmt) {
       .param = pMgmt,
   };
   if ((code = tSingleWorkerInit(&pMgmt->auditWorker, &auditCfg)) != 0) {
-    dError("failed to start mnode mnode-audit worker since %s", tstrerror(code));
+    dError("failed to start mnode-audit worker since %s", tstrerror(code));
     return code;
   }
 
@@ -594,13 +832,23 @@ int32_t mmStartWorker(SMnodeMgmt *pMgmt) {
 }
 
 void mmStopWorker(SMnodeMgmt *pMgmt) {
-  while (pMgmt->refCount > 0) taosMsleep(10);
+  while (atomic_load_32(&pMgmt->refCount) > 0) taosMsleep(10);
 
   tSingleWorkerCleanup(&pMgmt->queryWorker);
   tSingleWorkerCleanup(&pMgmt->mqueryWorker);
   tSingleWorkerCleanup(&pMgmt->fetchWorker);
+  tSingleWorkerCleanup(&pMgmt->handoffWorker);
   tSingleWorkerCleanup(&pMgmt->readWorker);
   tSingleWorkerCleanup(&pMgmt->statusWorker);
+  tSingleWorkerCleanup(&pMgmt->xnodeCallWorker);
+  tSingleWorkerCleanup(&pMgmt->xnodeTaskCheckWorker);
+  if (pMgmt->xnodeWriteQueue != NULL) {
+    SQWorkerPool *pool = pMgmt->writeWorker.pool;
+    while (!taosQueueEmpty(pMgmt->xnodeWriteQueue)) taosMsleep(10);
+    taosRemoveFromQset(pool->qset, pMgmt->xnodeWriteQueue);
+    tQWorkerFreeQueue(pool, pMgmt->xnodeWriteQueue);
+    pMgmt->xnodeWriteQueue = NULL;
+  }
   tSingleWorkerCleanup(&pMgmt->writeWorker);
   tSingleWorkerCleanup(&pMgmt->arbWorker);
   tSingleWorkerCleanup(&pMgmt->syncWorker);

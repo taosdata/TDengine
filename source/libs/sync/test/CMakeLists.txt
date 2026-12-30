@@ -1,3 +1,18 @@
+# Copyright (c) 2022 TAOS Data, Inc. <jhtao@taosdata.com>
+#
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# This program is free software: you can use, redistribute, and/or modify
+# it under the terms of the GNU Affero General Public License, version 3
+# or later ("AGPL"), as published by the Free Software Foundation.
+#
+# This program is distributed in the hope that it will be useful, but WITHOUT
+# ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+# FITNESS FOR A PARTICULAR PURPOSE.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program. If not, see <http://www.gnu.org/licenses/>.
+
 add_subdirectory(sync_test_lib)
 add_executable(syncTest "")
 add_executable(syncRaftIdCheck "")
@@ -56,6 +71,7 @@ add_executable(syncLeaderTransferTest "")
 add_executable(syncRestoreFromSnapshot "")
 add_executable(syncRaftCfgIndexTest "")
 add_executable(syncHeartbeatTest "")
+add_executable(syncHbTimerTest "")
 add_executable(syncHeartbeatReplyTest "")
 add_executable(syncLocalCmdTest "")
 add_executable(syncPreSnapshotTest "")
@@ -289,6 +305,10 @@ target_sources(syncRaftCfgIndexTest
 target_sources(syncHeartbeatTest
     PRIVATE
     "syncHeartbeatTest.cpp"
+)
+target_sources(syncHbTimerTest
+    PRIVATE
+    "syncHbTimerTest.cpp"
 )
 target_sources(syncHeartbeatReplyTest
     PRIVATE
@@ -593,6 +613,11 @@ target_include_directories(syncHeartbeatTest
     "${TD_SOURCE_DIR}/include/libs/sync"
     "${CMAKE_CURRENT_SOURCE_DIR}/../inc"
 )
+target_include_directories(syncHbTimerTest
+    PUBLIC
+    "${TD_SOURCE_DIR}/include/libs/sync"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../inc"
+)
 target_include_directories(syncHeartbeatReplyTest
     PUBLIC
     "${TD_SOURCE_DIR}/include/libs/sync"
@@ -840,6 +865,10 @@ target_link_libraries(syncRaftCfgIndexTest
     gtest_main
 )
 target_link_libraries(syncHeartbeatTest
+    sync_test_lib
+    gtest_main
+)
+target_link_libraries(syncHbTimerTest
     sync_test_lib
     gtest_main
 )

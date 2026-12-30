@@ -1,12 +1,19 @@
 #!/bin/bash
 
-# if [ $# != 4 || $# != 5 ]; then
-  # echo "argument list need input : "
-  # echo "  -n nodeName"
-  # echo "  -s start/stop"
-  # echo "  -c clear"
-  # exit 1
-# fi
+# Copyright (c) 2025 TAOS Data, Inc. <jhtao@taosdata.com>
+#
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# This program is free software: you can use, redistribute, and/or modify
+# it under the terms of the GNU Affero General Public License, version 3
+# or later ("AGPL"), as published by the Free Software Foundation.
+#
+# This program is distributed in the hope that it will be useful, but WITHOUT
+# ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+# FITNESS FOR A PARTICULAR PURPOSE.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program. If not, see <http://www.gnu.org/licenses/>.
 
 set +e
 #set -x
@@ -119,11 +126,22 @@ if [ "$EXEC_OPTON" = "start" ]; then
   fi
   
 else
+  STOP_TIMEOUT=${TD_TEST_STOP_TIMEOUT:-120}
+  if ! [[ "$STOP_TIMEOUT" =~ ^[1-9][0-9]*$ ]]; then
+    echo "invalid TD_TEST_STOP_TIMEOUT: $STOP_TIMEOUT" >&2
+    exit 1
+  fi
+  STOP_DEADLINE=$((SECONDS + STOP_TIMEOUT))
   #relative path
   RCFG_DIR=sim/$NODE_NAME/cfg
   PID=`ps -efww | grep taosd | grep $RCFG_DIR | grep -v grep | awk '{print $2}'`
   while [ -n "$PID" ]
   do
+    if (( SECONDS >= STOP_DEADLINE )); then
+      echo "timed out stopping $NODE_NAME after ${STOP_TIMEOUT}s; remaining PID: $PID; logs: $LOG_DIR" >&2
+      ps -p "$(echo "$PID" | paste -sd, -)" -o pid,ppid,stat,args >&2
+      exit 1
+    fi
     if [ "$SIGNAL" = "SIGKILL" ]; then
       echo try to kill by signal SIGKILL
       kill -9 $PID

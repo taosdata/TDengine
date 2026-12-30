@@ -1,6 +1,8 @@
 /*
  * Copyright (c) 2019 TAOS Data, Inc. <jhtao@taosdata.com>
  *
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
  * This program is free software: you can use, redistribute, and/or modify
  * it under the terms of the GNU Affero General Public License, version 3
  * or later ("AGPL"), as published by the Free Software Foundation.
@@ -25,6 +27,21 @@
 #include "trpc.h"
 
 // clang-format off
+/* Release a response payload by the allocator that produced it: result blocks are handed over
+ * from the transport's receive buffer (rpcMallocCont), everything else was copied into ordinary
+ * memory. */
+static void schFreeMsgData(SDataBuf *pMsg) {
+  if (pMsg == NULL || pMsg->pData == NULL) {
+    return;
+  }
+  if (pMsg->rpcOwned) {
+    rpcFreeCont(pMsg->pData);
+  } else {
+    taosMemoryFree(pMsg->pData);
+  }
+  pMsg->pData = NULL;
+}
+
 int32_t schValidateRspMsgType(SSchJob *pJob, SSchTask *pTask, int32_t msgType) {
   int32_t lastMsgType = pTask->lastMsgType;
   int32_t taskStatus = SCH_GET_TASK_STATUS(pTask);
@@ -36,11 +53,17 @@ int32_t schValidateRspMsgType(SSchJob *pJob, SSchTask *pTask, int32_t msgType) {
     case TDMT_SCH_FETCH_RSP:
     case TDMT_SCH_MERGE_FETCH_RSP:
       if (lastMsgType != reqMsgType) {
-        SCH_TASK_ELOG("rsp msg type mis-match, last sent msgType:%s, rspType:%s", TMSG_INFO(lastMsgType),
+        SCH_TASK_ELOG("rsp msg type mismatch, last sent msgType:%s, rspType:%s", TMSG_INFO(lastMsgType),
                       TMSG_INFO(msgType));
         SCH_ERR_RET(TSDB_CODE_QW_MSG_ERROR);
       }
-      if (taskStatus != JOB_TASK_STATUS_FETCH) {
+      /* A registered fetch source answers client fetches after it succeeded; its task status
+       * stays PART_SUCC because execution ended. Every other task must be in the fetch stage. */
+      if (taskStatus != JOB_TASK_STATUS_FETCH && !schIsFetchSource(pJob, pTask)) {
+        if (getenv("TSDB_FETCH_LAT") != NULL) {
+          fprintf(stderr, "SVALREJ ts=%" PRId64 " msgType=%d status=%d\n", (int64_t)taosGetTimestampUs(), msgType,
+                  (int32_t)taskStatus);
+        }
         SCH_TASK_ELOG("rsp msg conflicted with task status, status:%s, rspType:%s", jobTaskStatusStr(taskStatus),
                       TMSG_INFO(msgType));
         SCH_ERR_RET(TSDB_CODE_QW_MSG_ERROR);
@@ -55,6 +78,8 @@ int32_t schValidateRspMsgType(SSchJob *pJob, SSchTask *pTask, int32_t msgType) {
     case TDMT_VND_SUBMIT_RSP:
     case TDMT_VND_DELETE_RSP:
     case TDMT_VND_COMMIT_RSP:
+    case TDMT_VND_TXN_COMMIT_RSP:
+    case TDMT_VND_TXN_ROLLBACK_RSP:
       break;
     default:
       SCH_TASK_ELOG("unknown rsp msg, type:%s, status:%s", TMSG_INFO(msgType), jobTaskStatusStr(taskStatus));
@@ -62,7 +87,7 @@ int32_t schValidateRspMsgType(SSchJob *pJob, SSchTask *pTask, int32_t msgType) {
   }
 
   if (lastMsgType != reqMsgType) {
-    SCH_TASK_ELOG("rsp msg type mis-match, last sent msgType:%s, rspType:%s", TMSG_INFO(lastMsgType),
+    SCH_TASK_ELOG("rsp msg type mismatch, last sent msgType:%s, rspType:%s", TMSG_INFO(lastMsgType),
                   TMSG_INFO(msgType));
     SCH_ERR_RET(TSDB_CODE_QW_MSG_ERROR);
   }
@@ -76,16 +101,51 @@ int32_t schValidateRspMsgType(SSchJob *pJob, SSchTask *pTask, int32_t msgType) {
   return TSDB_CODE_SUCCESS;
 }
 
-int32_t schProcessFetchRsp(SSchJob *pJob, SSchTask *pTask, char *msg, int32_t rspCode) {
+int32_t schProcessFetchRsp(SSchJob *pJob, SSchTask *pTask, char *msg, int32_t rspCode, int64_t reqId,
+                           int8_t rpcOwned) {
   SRetrieveTableRsp *rsp = (SRetrieveTableRsp *)msg;
   int32_t code = 0;
-  
+
+  /*
+   * An EXPLAIN ANALYZE job executes its inner query and discards the rows; its answer to the
+   * client is the explain text built when the stream ends. The windowed path below hands every
+   * block straight to the client, so it must not be used here: it would deliver the inner query's
+   * rows under the explain result's schema. Let the explain branch consume the blocks and answer
+   * the waiting fetch with qExecExplainEnd's result instead.
+   */
+  if (!SCH_IS_EXPLAIN_JOB(pJob) && reqId != 0 && pJob->opStatus.op == SCH_OP_FETCH && !pJob->opStatus.syncReq &&
+      pJob->pFetchWaits != NULL) {
+    /* Route any answer for a known request into its wait, successful or not: the transport reports
+     * a request lost with the connection (a null payload and a failure code), and leaving that
+     * wait unresolved would strand every later block and every later answer behind it. */
+    return schHandleWindowedFetchRsp(pJob, pTask, rsp, rspCode, reqId, rpcOwned);
+  }
+
+  if (reqId != 0 && getenv("TSDB_FETCH_LAT") != NULL) {
+    fprintf(stderr, "SFLAT ts=%" PRId64 " reqId=%" PRId64 " op=%d sync=%d waits=%p rows=%" PRId64
+                    " completed=%d code=%d\n",
+            (int64_t)taosGetTimestampUs(), reqId, (int32_t)pJob->opStatus.op, (int32_t)pJob->opStatus.syncReq,
+            (void*)pJob->pFetchWaits, (rsp != NULL) ? (int64_t)be64toh(rsp->numOfRows) : (int64_t)-1,
+            (rsp != NULL) ? (int32_t)rsp->completed : -1, rspCode);
+  }
   SCH_ERR_JRET(rspCode);
 
   if (NULL == msg) {
     SCH_ERR_RET(TSDB_CODE_QRY_INVALID_INPUT);
   }
 
+  /* A multi-root job receives one stream per vgroup task. A stream's completed marker only ends
+   * the job when it is the last open stream; otherwise its rows are handed over as an ordinary
+   * block and fetching continues. The windowed path above does the same for parked answers. */
+  int32_t legacySourceIdx = pJob->fetchLegacySourceIdx;
+  pJob->fetchLegacySourceIdx = -1;
+  if (legacySourceIdx < 0) {
+    legacySourceIdx = schFetchSourceIndex(pJob, pTask);
+  }
+  if (legacySourceIdx >= 0) {
+    schFetchSourceReleaseInFlight(pJob, legacySourceIdx);
+  }
+  schAdjustFetchRspEnd(pJob, legacySourceIdx, rsp);
 
   if (SCH_IS_EXPLAIN_JOB(pJob)) {
     if (rsp->completed) {
@@ -94,27 +154,64 @@ int32_t schProcessFetchRsp(SSchJob *pJob, SSchTask *pTask, char *msg, int32_t rs
       if (pRsp) {
         SCH_ERR_JRET(schProcessOnExplainDone(SCH_PARENT_JOB(pJob), pTask, pRsp));
       } else {
-        SCH_ERR_JRET(schNotifyJobAllTasks(SCH_PARENT_JOB(pJob), pTask, TASK_NOTIFY_FINISHED));
+        /*
+         * The notification walks every task of the parent's subjobs -- including this very task,
+         * whose lock this response callback already holds. Locking it here would deadlock the
+         * latch against itself, and two sibling completions locking each other's tasks would
+         * deadlock as well. Release the caller's lock across the walk (the job reference keeps
+         * the task alive) and re-acquire it for the callback's own unlock. A late response that
+         * finds no task of its own (pTask == NULL) holds no lock and only needs the walk.
+         */
+        if (pTask != NULL) {
+          SCH_UNLOCK_TASK(pTask);
+        }
+        int32_t notifyCode = schNotifyJobAllTasks(SCH_PARENT_JOB(pJob), pTask, TASK_NOTIFY_FINISHED);
+        if (pTask != NULL) {
+          SCH_LOCK_TASK(pTask);
+        }
+        SCH_ERR_JRET(notifyCode);
       }
   
-      taosMemoryFreeClear(msg);
+      if (rpcOwned) {
+        rpcFreeCont(msg);
+      } else {
+        taosMemoryFree(msg);
+      }
   
       return TSDB_CODE_SUCCESS;
     }
   
     SCH_ERR_JRET(schLaunchFetchTask(pJob));
   
-    taosMemoryFreeClear(msg);
+    if (rpcOwned) {
+      rpcFreeCont(msg);
+    } else {
+      taosMemoryFree(msg);
+    }
   
     return TSDB_CODE_SUCCESS;
   }
-  
+
+  if (schIsSerialFetchWakeup(pJob, rsp, rspCode) && pJob->opStatus.op == SCH_OP_FETCH) {
+    /* Keep the serial fetch pending and ask the next source for data instead of delivering an
+     * empty non-completed answer that the client would mistake for the end of the result. */
+    if (rpcOwned) {
+      rpcFreeCont(msg);
+    } else {
+      taosMemoryFree(msg);
+    }
+    msg = NULL;
+    SCH_ERR_JRET(schLaunchFetchTask(pJob));
+    return TSDB_CODE_SUCCESS;
+  }
+
   if (pJob->fetchRes) {
     SCH_TASK_ELOG("got fetch rsp while res already exists, res:%p", pJob->fetchRes);
     SCH_ERR_JRET(TSDB_CODE_SCH_STATUS_ERROR);
   }
   
   atomic_store_ptr(&pJob->fetchRes, rsp);
+  pJob->fetchResRpcOwned = rpcOwned;
   (void)atomic_add_fetch_64(&pJob->resNumOfRows, htobe64(rsp->numOfRows));
   
   if (rsp->completed) {
@@ -128,7 +225,13 @@ int32_t schProcessFetchRsp(SSchJob *pJob, SSchTask *pTask, char *msg, int32_t rs
 
 _return:
 
-  taosMemoryFreeClear(msg);
+  if (msg != NULL) {
+    if (rpcOwned) {
+      rpcFreeCont(msg);
+    } else {
+      taosMemoryFree(msg);
+    }
+  }
 
   SCH_RET(code);
 }
@@ -149,9 +252,17 @@ int32_t schProcessResponseMsg(SSchJob *pJob, SSchTask *pTask, SDataBuf *pMsg, in
   int32_t code = 0;
   int32_t msgSize = pMsg->len;
   int32_t msgType = pMsg->msgType;
+  SQueryTableRsp queryRsp = {0};
+  bool           hasQueryRsp = false;
 
   switch (msgType) {
     case TDMT_VND_COMMIT_RSP: {
+      SCH_ERR_JRET(rspCode);
+      SCH_ERR_JRET(schProcessOnTaskSuccess(pJob, pTask));
+      break;
+    }
+    case TDMT_VND_TXN_COMMIT_RSP:
+    case TDMT_VND_TXN_ROLLBACK_RSP: {
       SCH_ERR_JRET(rspCode);
       SCH_ERR_JRET(schProcessOnTaskSuccess(pJob, pTask));
       break;
@@ -206,7 +317,7 @@ int32_t schProcessResponseMsg(SSchJob *pJob, SSchTask *pTask, SDataBuf *pMsg, in
       }
 
       SCH_ERR_JRET(rspCode);
-      taosMemoryFreeClear(pMsg->pData);
+      schFreeMsgData(pMsg);
 
       SCH_ERR_JRET(schProcessOnTaskSuccess(pJob, pTask));
       break;
@@ -232,7 +343,7 @@ int32_t schProcessResponseMsg(SSchJob *pJob, SSchTask *pTask, SDataBuf *pMsg, in
       }
 
       SCH_ERR_JRET(rspCode);
-      taosMemoryFreeClear(pMsg->pData);
+      schFreeMsgData(pMsg);
 
       SCH_ERR_JRET(schProcessOnTaskSuccess(pJob, pTask));
       break;
@@ -244,14 +355,30 @@ int32_t schProcessResponseMsg(SSchJob *pJob, SSchTask *pTask, SDataBuf *pMsg, in
         tDecoderInit(&coder, pMsg->pData, msgSize);
         code = tDecodeSVAlterTbRsp(&coder, &rsp);
         tDecoderClear(&coder);
-        SCH_ERR_JRET(code);
         if (rsp.code == TSDB_CODE_VND_SAME_TAG) {
           rsp.code = TSDB_CODE_SUCCESS;
         }
+        if (TSDB_CODE_SUCCESS != code || TSDB_CODE_SUCCESS != rsp.code) {
+          tFreeSTableMetaRsp(rsp.pMeta);
+          taosMemoryFreeClear(rsp.pMeta);
+        }
+        SCH_ERR_JRET(code);
         SCH_ERR_JRET(rsp.code);
 
-        pJob->execRes.res = rsp.pMeta;
-        pJob->execRes.msgType = TDMT_VND_ALTER_TABLE;
+        if (rsp.numTouched > 0) {
+          (void)atomic_add_fetch_32(&pJob->resNumTouchedObjects, rsp.numTouched);
+        }
+
+        if (rsp.pMeta) {
+          SCH_LOCK(SCH_WRITE, &pJob->resLock);
+          if (pJob->execRes.res) {
+            tFreeSTableMetaRsp(pJob->execRes.res);
+            taosMemoryFree(pJob->execRes.res);
+          }
+          pJob->execRes.res = rsp.pMeta;
+          pJob->execRes.msgType = TDMT_VND_ALTER_TABLE;
+          SCH_UNLOCK(SCH_WRITE, &pJob->resLock);
+        }
       }
 
       SCH_ERR_JRET(rspCode);
@@ -260,7 +387,7 @@ int32_t schProcessResponseMsg(SSchJob *pJob, SSchTask *pTask, SDataBuf *pMsg, in
         SCH_ERR_JRET(TSDB_CODE_QRY_INVALID_INPUT);
       }
 
-      taosMemoryFreeClear(pMsg->pData);
+      schFreeMsgData(pMsg);
 
       SCH_ERR_JRET(schProcessOnTaskSuccess(pJob, pTask));
       break;
@@ -357,8 +484,8 @@ int32_t schProcessResponseMsg(SSchJob *pJob, SSchTask *pTask, SDataBuf *pMsg, in
     }
     case TDMT_SCH_QUERY_RSP:
     case TDMT_SCH_MERGE_QUERY_RSP: {
-      SCH_ERR_JRET(rspCode);
       if (NULL == pMsg->pData) {
+        SCH_ERR_JRET(rspCode);
         SCH_ERR_JRET(TSDB_CODE_QRY_INVALID_INPUT);
       }
 
@@ -370,21 +497,29 @@ int32_t schProcessResponseMsg(SSchJob *pJob, SSchTask *pTask, SDataBuf *pMsg, in
         }
       }
 
-      SQueryTableRsp rsp = {0};
-      if (tDeserializeSQueryTableRsp(pMsg->pData, msgSize, &rsp) < 0) {
+      if (tDeserializeSQueryTableRsp(pMsg->pData, msgSize, &queryRsp) < 0) {
         SCH_TASK_ELOG("tDeserializeSQueryTableRsp failed, msgSize:%d", msgSize);
+        SCH_ERR_JRET(rspCode);
         SCH_ERR_JRET(TSDB_CODE_QRY_INVALID_MSG);
       }
-      
-      SCH_ERR_JRET(rsp.code);
+      hasQueryRsp = true;
 
-      SCH_ERR_JRET(schSaveJobExecRes(pJob, &rsp));
+      // extract the detail text before the code check aborts the path
+      SCH_ERR_JRET(schStoreTaskOutputShards(pTask, &queryRsp));
+      SCH_ERR_JRET(schSaveJobExecRes(pJob, &queryRsp));
 
-      (void)atomic_add_fetch_64(&pJob->resNumOfRows, rsp.affectedRows);
+      SCH_ERR_JRET(rspCode);
+
+      SCH_ERR_JRET(queryRsp.code);
+
+      (void)atomic_add_fetch_64(&pJob->resNumOfRows, queryRsp.affectedRows);
 
       taosMemoryFreeClear(pMsg->pData);
 
       SCH_ERR_JRET(schProcessOnTaskSuccess(pJob, pTask));
+
+      tFreeSQueryTableRsp(&queryRsp);
+      hasQueryRsp = false;
 
       break;
     }
@@ -405,19 +540,31 @@ int32_t schProcessResponseMsg(SSchJob *pJob, SSchTask *pTask, SDataBuf *pMsg, in
       }
 
       SExplainRsp rsp = {0};
-      if (tDeserializeSExplainRsp(pMsg->pData, msgSize, &rsp)) {
+      int32_t decodeCode = tDeserializeSExplainRsp(pMsg->pData, msgSize, &rsp);
+      if (decodeCode != TSDB_CODE_SUCCESS) {
         tFreeSExplainRsp(&rsp);
-        SCH_ERR_JRET(TSDB_CODE_OUT_OF_MEMORY);
+        SCH_ERR_JRET(decodeCode);
       }
 
       SCH_ERR_JRET(schProcessExplainRsp(pJob, pTask, &rsp));
 
-      taosMemoryFreeClear(pMsg->pData);
+      schFreeMsgData(pMsg);
       break;
     }
     case TDMT_SCH_FETCH_RSP:
     case TDMT_SCH_MERGE_FETCH_RSP: {
-      code = schProcessFetchRsp(pJob, pTask, pMsg->pData, rspCode);
+      if (TSDB_CODE_SUCCESS == rspCode) {
+        if (NULL == pMsg->pData || pMsg->len < (int32_t)sizeof(SRetrieveTableRsp)) {
+          rspCode = TSDB_CODE_QRY_INVALID_MSG;
+        } else {
+          const SRetrieveTableRsp* pRsp = (const SRetrieveTableRsp*)pMsg->pData;
+          int32_t compLen = ntohl((uint32_t)pRsp->compLen);
+          if (compLen < 0 || compLen > pMsg->len - (int32_t)sizeof(SRetrieveTableRsp)) {
+            rspCode = TSDB_CODE_QRY_INVALID_MSG;
+          }
+        }
+      }
+      code = schProcessFetchRsp(pJob, pTask, pMsg->pData, rspCode, pMsg->reqId, pMsg->rpcOwned);
       pMsg->pData = NULL;
       SCH_ERR_JRET(code);
       break;
@@ -453,7 +600,11 @@ int32_t schProcessResponseMsg(SSchJob *pJob, SSchTask *pTask, SDataBuf *pMsg, in
 
 _return:
 
-  taosMemoryFreeClear(pMsg->pData);
+  if (hasQueryRsp) {
+    tFreeSQueryTableRsp(&queryRsp);
+  }
+
+  schFreeMsgData(pMsg);
 
   SCH_RET(schProcessOnTaskFailure(pJob, pTask, code));
 } 
@@ -465,19 +616,43 @@ int32_t schHandleResponseMsg(SSchJob *pJob, SSchTask *pTask, uint64_t seriesId, 
   int32_t msgType = pMsg->msgType;
 
   bool dropExecNode = (msgType == TDMT_SCH_LINK_BROKEN || SCH_NETWORK_ERR(rspCode));
+  int32_t updCode = TSDB_CODE_SUCCESS;
   if (SCH_IS_QUERY_JOB(pJob)) {
-    SCH_ERR_JRET(schUpdateTaskHandle(pJob, pTask, dropExecNode, pMsg->handle, seriesId, execId));
+    updCode = schUpdateTaskHandle(pJob, pTask, dropExecNode, pMsg->handle, seriesId, execId);
+    if (getenv("TSDB_FETCH_LAT") != NULL && msgType == TDMT_SCH_FETCH_RSP) {
+      fprintf(stderr, "SUPD ts=%" PRId64 " code=%d\n", (int64_t)taosGetTimestampUs(), updCode);
+    }
+    SCH_ERR_JRET(updCode);
+  }
+
+  if (SCH_PARENT_JOB(pJob)->concurrentSubJobs && TSDB_CODE_SUCCESS == rspCode &&
+      (TDMT_SCH_QUERY_RSP == msgType || TDMT_SCH_MERGE_QUERY_RSP == msgType) &&
+      SCH_TASK_EXEC_DONE(pTask)) {
+    taosMemoryFreeClear(pMsg->pData);
+    return TSDB_CODE_SCH_IGNORE_ERROR;
   }
   
-  SCH_ERR_JRET(schValidateRspMsgType(pJob, pTask, msgType));
+  int32_t valCode = schValidateRspMsgType(pJob, pTask, msgType);
+  if (getenv("TSDB_FETCH_LAT") != NULL && msgType == TDMT_SCH_FETCH_RSP && valCode != TSDB_CODE_SUCCESS) {
+    fprintf(stderr, "SVAL ts=%" PRId64 " code=%d status=%d\n", (int64_t)taosGetTimestampUs(), valCode, (int32_t)pTask->status);
+  }
+  SCH_ERR_JRET(valCode);
 
   if (pTask->seriesId < atomic_load_64(&pJob->seriesId)) {
+    if (getenv("TSDB_FETCH_LAT") != NULL && msgType == TDMT_SCH_FETCH_RSP) {
+      fprintf(stderr, "SSERIES ts=%" PRId64 " taskSid=%" PRId64 " jobSid=%" PRId64 "\n", (int64_t)taosGetTimestampUs(),
+              (int64_t)pTask->seriesId, (int64_t)atomic_load_64(&pJob->seriesId));
+    }
     SCH_TASK_DLOG("task sId %" PRId64 " is smaller than current job sId %" PRId64, pTask->seriesId, pJob->seriesId);
     SCH_ERR_JRET(TSDB_CODE_SCH_IGNORE_ERROR);
   }
 
   int32_t reqType = IsReq(pMsg) ? pMsg->msgType : (pMsg->msgType - 1);
 
+  // Retry the job so exchange consumers and a pending FETCH follow the new attempt.
+  if (pJob->earlyMainTasks && atomic_load_8(&pTask->outputPublished) && SCH_TASK_NEED_RETRY(reqType, rspCode)) {
+    SCH_RET(schHandleJobRetry(pJob, pTask, pMsg, rspCode));
+  }
   if (SCH_DATA_BIND_TASK_NEED_RETRY(pJob, pTask,reqType, rspCode)) {
     SCH_RET(schProcessOnTaskFailure(pJob, pTask, rspCode));
   } else if (SCH_JOB_NEED_RETRY(pJob, pTask, reqType, rspCode)) {
@@ -485,10 +660,14 @@ int32_t schHandleResponseMsg(SSchJob *pJob, SSchTask *pTask, uint64_t seriesId, 
   }
 
   pTask->redirectCtx.inRedirect = false;
+  if (getenv("TSDB_FETCH_LAT") != NULL && msgType == TDMT_SCH_FETCH_RSP) {
+    fprintf(stderr, "SPROC ts=%" PRId64 " reqId=%" PRId64 " op=%d sync=%d waits=%p\n", (int64_t)taosGetTimestampUs(),
+            (int64_t)pMsg->reqId, (int32_t)pJob->opStatus.op, (int32_t)pJob->opStatus.syncReq, (void*)pJob->pFetchWaits);
+  }
   SCH_RET(schProcessResponseMsg(pJob, pTask, pMsg, rspCode));
 
 _return:
-  taosMemoryFreeClear(pMsg->pData);
+  schFreeMsgData(pMsg);
   SCH_RET(schProcessOnTaskFailure(pJob, pTask, code));
 } 
 
@@ -502,7 +681,46 @@ int32_t schHandleCallback(void *param, SDataBuf *pMsg, int32_t rspCode) {
   qDebug("QID:0x%" PRIx64 ", handle rsp msg, type:%s, handle:%p, code:%s", qid,TMSG_INFO(pMsg->msgType), pMsg->handle,
          tstrerror(rspCode));
 
-  SCH_ERR_JRET(schProcessOnCbBegin(&pJob, &pTask, pParam->queryId, pParam->refId, pParam->subJobId, pParam->taskId));
+  int32_t beginCode = schProcessOnCbBegin(&pJob, &pTask, pParam->queryId, pParam->refId, pParam->subJobId, pParam->taskId);
+  if (getenv("TSDB_FETCH_LAT") != NULL) {
+    fprintf(stderr, "SHCB ts=%" PRId64 " tid=%" PRId64 " type=%d rspCode=%d reqId=%" PRId64 " begin=%d\n",
+            (int64_t)taosGetTimestampUs(), (int64_t)taosGetSelfPthreadId(), (int32_t)pMsg->msgType, rspCode,
+            (int64_t)pMsg->reqId, beginCode);
+  }
+  if (beginCode != TSDB_CODE_SUCCESS) {
+    if ((pMsg->msgType == TDMT_SCH_FETCH_RSP || pMsg->msgType == TDMT_SCH_MERGE_FETCH_RSP) &&
+        pMsg->reqId != 0) {
+      /* Execution finishing and the result stream ending are not the same event: a fetch
+       * request can still be on the wire when the job reaches a final state, and its answer
+       * carries the last rows. Discarding it here strands its wait forever -- every later
+       * delivery queues behind it -- so resolve the wait on the done-but-alive job instead. */
+      SSchJob *pFetchJob = NULL;
+      (void)schAcquireJob(pParam->refId, &pFetchJob);
+      if (pFetchJob != NULL && pParam->subJobId >= 0) {
+        SSchJob *sub = taosArrayGetP(pFetchJob->subJobs, pParam->subJobId);
+        if (sub == NULL) {
+          (void)schReleaseJob(pParam->refId);
+          pFetchJob = NULL;
+        } else {
+          pFetchJob = sub;
+        }
+      }
+      if (pFetchJob != NULL && pFetchJob->opStatus.op == SCH_OP_FETCH && !pFetchJob->opStatus.syncReq &&
+          pFetchJob->pFetchWaits != NULL) {
+        code = schProcessFetchRsp(pFetchJob, NULL, pMsg->pData, rspCode, pMsg->reqId, 1);
+        pMsg->pData = NULL;
+        (void)schReleaseJob(pParam->refId);
+        goto _return;
+      }
+      if (pFetchJob != NULL) {
+        (void)schReleaseJob(pParam->refId);
+      }
+    }
+    SCH_ERR_JRET(beginCode);
+  }
+  // A task response proves RPC accepted work, even if it arrives before the
+  // send call returns. Record this before processing can complete the job.
+  atomic_store_8(&pJob->execDispatched, 1);
   code = schHandleResponseMsg(pJob, pTask, pParam->seriesId, pParam->execId, pMsg, rspCode);
   pMsg->pData = NULL;
 
@@ -510,7 +728,7 @@ int32_t schHandleCallback(void *param, SDataBuf *pMsg, int32_t rspCode) {
 
 _return:
 
-  taosMemoryFreeClear(pMsg->pData);
+  schFreeMsgData(pMsg);
   taosMemoryFreeClear(pMsg->pEpSet);
 
   qTrace("QID:0x%" PRIx64 ", end to handle rsp msg, type:%s, handle:%p, code:%s", qid, TMSG_INFO(pMsg->msgType), pMsg->handle,
@@ -532,7 +750,7 @@ int32_t schHandleDropCallback(void *param, SDataBuf *pMsg, int32_t code) {
   }
 
   if (pMsg) {
-    taosMemoryFree(pMsg->pData);
+    schFreeMsgData(pMsg);
     taosMemoryFree(pMsg->pEpSet);
   }
   return TSDB_CODE_SUCCESS;
@@ -542,11 +760,22 @@ int32_t schHandleNotifyCallback(void *param, SDataBuf *pMsg, int32_t code) {
   SSchTaskCallbackParam *pParam = (SSchTaskCallbackParam *)param;
   qDebug("QID:0x%" PRIx64 ", SID:0x%" PRIx64 ", CID:0x%" PRIx64 ", TID:0x%" PRIx64 " SJID:%d task notify rsp received, code:0x%x", 
          pParam->queryId, pParam->seriesId, pParam->clientId, pParam->taskId, pParam->subJobId, code);
+  if (pParam && pParam->notifyType == TASK_NOTIFY_LOCAL_MERGE_FENCE) {
+    SSchJob *pJob = NULL;
+    int32_t beginCode = schAcquireJob(pParam->refId, &pJob);
+    if (TSDB_CODE_SUCCESS == beginCode && NULL != pJob) {
+      schRecordLocalMergeFenceAck(pJob, pParam->fenceGeneration, code);
+      (void)schReleaseJob(pParam->refId);
+    } else {
+      qError("%s failed to acquire notify task, taskId:%" PRIu64 ", code:%s", __func__, pParam->taskId,
+             tstrerror(beginCode));
+    }
+  }
   if (pMsg) {
-    taosMemoryFreeClear(pMsg->pData);
+    schFreeMsgData(pMsg);
     taosMemoryFreeClear(pMsg->pEpSet);
   }
-  return TSDB_CODE_SUCCESS;
+  return code;
 }
 
 
@@ -627,6 +856,10 @@ int32_t schMakeCallbackParam(SSchJob *pJob, SSchTask *pTask, int32_t msgType, bo
     param->subJobId = pJob->subJobId;
     param->pTrans = pJob->conn.pTrans;
     param->execId = pTask->execId;
+    if (TDMT_SCH_TASK_NOTIFY == msgType) {
+      param->notifyType = pTask->pendingNotifyType;
+      param->fenceGeneration = pTask->pendingNotifyGeneration;
+    }
     *pParam = param;
 
     return TSDB_CODE_SUCCESS;
@@ -692,7 +925,7 @@ int32_t schGenerateCallBackInfo(SSchJob *pJob, SSchTask *pTask, void *msg, uint3
     SCH_ERR_JRET(taosGetSystemUUIDU64(&msgSendInfo->requestId));
   }
 
-  qDebug("ahandle %p alloced, QID:0x%" PRIx64, msgSendInfo, msgSendInfo->requestId);
+  qDebug("ahandle %p allocated, QID:0x%" PRIx64, msgSendInfo, msgSendInfo->requestId);
 
   if (TDMT_SCH_LINK_BROKEN != msgType) {
     msgSendInfo->msgInfo.pData = msg;
@@ -728,6 +961,8 @@ int32_t schGetCallbackFp(int32_t msgType, __async_send_cb_fn_t *fp) {
     case TDMT_SCH_EXPLAIN:
     case TDMT_SCH_FETCH:
     case TDMT_SCH_MERGE_FETCH:
+    case TDMT_VND_TXN_COMMIT:
+    case TDMT_VND_TXN_ROLLBACK:
       *fp = schHandleCallback;
       break;
     case TDMT_SCH_DROP_TASK:
@@ -1045,14 +1280,41 @@ int32_t schAsyncSendMsg(SSchJob *pJob, SSchTask *pTask, SSchTrans *trans, SQuery
     pTask->lastMsgType = msgType;
   }
 
+  if (pJob != NULL && (msgType == TDMT_SCH_FETCH || msgType == TDMT_SCH_MERGE_FETCH)) {
+    /* The message id travels in the trace header and is echoed by the server, so this is how a
+     * later response finds the wait whose request it answers even if it arrives on another
+     * connection. It is recorded before the send: the response may come back before this call
+     * returns, and the callback owns pMsgSendInfo from the moment it is handed over. */
+    int64_t reqId = tGenIdPI64();
+    pMsgSendInfo->msgInfo.reqId = reqId;
+    /* A plain scan promises no result order, so its fetches ride the work threads round-robin and
+     * the window stays busy; the answer is matched back by reqId and the block order follows the
+     * arrival order at the qworker. A unit that owes the client an ordered stream (an ORDER BY,
+     * an absorbed sort, a merge, an aggregate, ...) keeps every fetch of the stream on the
+     * connection of its query handle, because that is the only thing that preserves issue order
+     * end to end today. */
+    pMsgSendInfo->msgInfo.spreadThread = pJob->attr.keepResultOrder ? 0 : 1;
+    schAssignFetchReqId(pJob, reqId);
+    if (getenv("TSDB_FETCH_LAT") != NULL) {
+      fprintf(stderr, "FSND ts=%lld tid=%lld job=%ld reqId=%lld\n", (long long)taosGetTimestampUs(),
+              (long long)taosGetSelfPthreadId(), (long)pJob->refId, (long long)reqId);
+    }
+  }
+
   code = asyncSendMsgToServerExt(trans->pTrans, epSet, NULL, pMsgSendInfo, persistHandle, ctx);
   pMsgSendInfo = NULL;
   if (code) {
     SCH_ERR_JRET(code);
   }
 
+  // Synchronous failures in qcom or transport have not accepted this task.
+  // The callback also marks dispatch, covering completion before this return.
+  if (pJob != NULL && pTask != NULL && pTask->plan != NULL && msgType == pTask->plan->msgType) {
+    atomic_store_8(&pJob->execDispatched, 1);
+  }
+
   if (pJob) {
-    SCH_TASK_TLOG("req msg sent, type:%d, %s", msgType, TMSG_INFO(msgType));
+    SCH_TASK_TLOG("request was sent, type:%d, %s, payloadBytes:%u", msgType, TMSG_INFO(msgType), msgSize);
   } else {
     qTrace("req msg sent, type:%d, %s", msgType, TMSG_INFO(msgType));
   }
@@ -1142,18 +1404,43 @@ _return:
 int32_t schBuildSubJobEndpoints(SSchTask *pTask, SArray** ppRes, SSchJob* pTarget) {
   *ppRes = NULL;
   int32_t code = TSDB_CODE_SUCCESS;
-  SSchJob* pJob = NULL;
+  SSchJob* pJob = pTarget;
+  SDownstreamSourceNode* pSource = NULL;
   
   if (SCH_IS_PARENT_JOB(pTarget) && !SCH_JOB_GOT_SUB_JOBS(pTarget)) {
-    pJob = pTarget;
-    SCH_TASK_DLOG("task query without subEndPoints, pJob:%p", pTarget);
+    const SArray* pExternal = pTarget->pExternalSubquerySources;
+    if (0 == taosArrayGetSize(pExternal)) {
+      SCH_TASK_DLOG("task query without subEndPoints, pJob:%p", pTarget);
+      return TSDB_CODE_SUCCESS;
+    }
+    *ppRes = taosArrayInit(taosArrayGetSize(pExternal), POINTER_BYTES);
+    if (NULL == *ppRes) {
+      SCH_ERR_RET(terrno);
+    }
+    for (int32_t i = 0; i < taosArrayGetSize(pExternal); ++i) {
+      const SNode* pNode = taosArrayGetP(pExternal, i);
+      if (NULL == pNode || QUERY_NODE_DOWNSTREAM_SOURCE != nodeType(pNode)) {
+        SCH_ERR_JRET(TSDB_CODE_QRY_INVALID_CORRELATION_NODE);
+      }
+      SCH_ERR_JRET(nodesCloneNode(pNode, (SNode**)&pSource));
+      if (NULL == taosArrayPush(*ppRes, &pSource)) {
+        nodesDestroyNode((SNode*)pSource);
+        pSource = NULL;
+        SCH_ERR_JRET(terrno);
+      }
+      pSource = NULL;
+    }
     return TSDB_CODE_SUCCESS;
   }
   
   int32_t subJobNum = SCH_IS_PARENT_JOB(pTarget) ? pTarget->subJobs->size : pTarget->subJobId;
   SSchJob* pParent = SCH_IS_PARENT_JOB(pTarget) ? pTarget : (SSchJob*)pTarget->parent;
-  SDownstreamSourceNode* pSource = NULL;
 
+  SArray* deps = pParent->concurrentSubJobs ? pTarget->pDag->pSubqueryDeps : NULL;
+  if (pTarget->earlyMainTasks && pTask && pTask->plan->subqueryDepsKnown) {
+    deps = pTask->plan->pSubqueryDeps;
+    if (0 == taosArrayGetSize(deps)) return TSDB_CODE_SUCCESS;
+  }
   if (subJobNum > 0) {
     *ppRes = taosArrayInit(subJobNum, POINTER_BYTES);
     if (NULL == *ppRes) {
@@ -1162,25 +1449,47 @@ int32_t schBuildSubJobEndpoints(SSchTask *pTask, SArray** ppRes, SSchJob* pTarge
   }
   
   for (int32_t i = 0; i < subJobNum; ++i) {
+    SCH_ERR_JRET(nodesMakeNode(QUERY_NODE_DOWNSTREAM_SOURCE, (SNode**)&pSource));
+    // Correlated requests carry a producer ID for every wire slot. An unused
+    // slot still has fetchMsgType == 0 and cannot be fetched by the executor.
+    if (pTarget->correlation.rootExecutionId) pSource->producerQueryId = pTarget->queryId;
+    if (NULL == taosArrayPush(*ppRes, &pSource)) SCH_ERR_JRET(terrno);
+    pSource = NULL;
+  }
+
+  // Keep wire slots in global index order even when the plan lists dependencies out of order.
+  int32_t required = pParent->concurrentSubJobs ? (int32_t)taosArrayGetSize(deps) : subJobNum;
+  for (int32_t j = 0; j < required; ++j) {
+    int32_t i = deps ? *(int32_t*)taosArrayGet(deps, j) : j;
+    SDownstreamSourceNode* endpoint = taosArrayGetP(*ppRes, i);
+    if (NULL == endpoint) SCH_ERR_JRET(TSDB_CODE_PLAN_INTERNAL_ERROR);
+    SCH_LOCK(SCH_READ, &pParent->subJobLock);
     pJob = taosArrayGetP(pParent->subJobs, i);
-    if (NULL == pJob || NULL == pJob->fetchTask) {
+    if (NULL == pJob || NULL == pJob->fetchTask ||
+        (pParent->concurrentSubJobs && !pJob->resultReady)) {
+      SCH_UNLOCK(SCH_READ, &pParent->subJobLock);
       SCH_JOB_ELOG("no fetchTask set in job, pJob:%p, fetchTask:%p", pJob, pJob ? pJob->fetchTask : NULL);
       SCH_ERR_JRET(TSDB_CODE_SCH_INTERNAL_ERROR);
     }
 
-    SCH_ERR_JRET(nodesMakeNode(QUERY_NODE_DOWNSTREAM_SOURCE, (SNode**)&pSource));
-    
-    memcpy(&pSource->addr, &pJob->resNode, sizeof(pSource->addr));
-    pSource->clientId = pJob->fetchTask->clientId;
-    pSource->taskId = pJob->fetchTask->taskId;
-    pSource->sId = pJob->fetchTask->seriesId;
-    pSource->execId = pJob->fetchTask->execId;
-    pSource->fetchMsgType = SCH_FETCH_TYPE(pJob->fetchTask);
-    pSource->localExec = pJob->attr.localExec;
-    if (NULL == taosArrayPush(*ppRes, &pSource)) {
-      nodesDestroyNode((SNode *)pSource);
-      SCH_ERR_JRET(terrno);
-    }
+    memcpy(&endpoint->addr, &pJob->resNode, sizeof(endpoint->addr));
+    endpoint->clientId = pJob->fetchTask->clientId;
+    endpoint->producerQueryId = pJob->queryId;
+    endpoint->taskId = pJob->fetchTask->taskId;
+    endpoint->sId = pJob->fetchTask->seriesId;
+    endpoint->execId = pJob->fetchTask->execId;
+    endpoint->fetchMsgType = SCH_FETCH_TYPE(pJob->fetchTask);
+    endpoint->localExec = pJob->attr.localExec;
+    // Shard routing and range pushdown are assigned by the parallel-execution
+    // layer when it rewrites the endpoints; a freshly built subjob endpoint
+    // carries no shard, route, or range filter yet.
+    endpoint->outputShardId = 0;
+    endpoint->outputShardVersion = 0;
+    endpoint->routeId = 0;
+    endpoint->routeVersion = 0;
+    endpoint->sourceRange.type = PARA_EXEC_NONE;
+    endpoint->allowFollowerRead = schTaskAllowFollowerRead(pJob, pJob->fetchTask);
+    SCH_UNLOCK(SCH_READ, &pParent->subJobLock);
   }
 
   pJob = pTarget;
@@ -1188,6 +1497,7 @@ int32_t schBuildSubJobEndpoints(SSchTask *pTask, SArray** ppRes, SSchJob* pTarge
 
 _return:
 
+  nodesDestroyNode((SNode*)pSource);
   if (code) {
     taosArrayDestroyP(*ppRes, (FDelete)nodesDestroyNode);
     *ppRes = NULL;
@@ -1220,7 +1530,9 @@ int32_t schBuildAndSendMsg(SSchJob *pJob, SSchTask *pTask, SQueryNodeAddr *addr,
     case TDMT_VND_DROP_TABLE:
     case TDMT_VND_ALTER_TABLE:
     case TDMT_VND_SUBMIT:
-    case TDMT_VND_COMMIT: {
+    case TDMT_VND_COMMIT:
+    case TDMT_VND_TXN_COMMIT:
+    case TDMT_VND_TXN_ROLLBACK: {
       msgSize = pTask->msgLen;
       msg = pTask->msg;
       pTask->msg = NULL;
@@ -1261,11 +1573,45 @@ int32_t schBuildAndSendMsg(SSchJob *pJob, SSchTask *pTask, SQueryNodeAddr *addr,
     case TDMT_SCH_QUERY:
     case TDMT_SCH_MERGE_QUERY: {
       int32_t newPhase = (TDMT_SCH_QUERY == msgType) ? QUERY_PHASE_EXEC_DATA_QUERY : QUERY_PHASE_EXEC_MERGE_QUERY;
-      SCH_UPDATE_JOB_PHASE_IF_CHANGED(pJob, newPhase);
+      // CAS on the sampled value so a concurrent path that already finished the
+      // job (DONE), promoted a parent to waiting_children, or entered the fetch
+      // stage is not overwritten. The sample and the CAS are not atomic
+      // together: if another path moves the phase in between (e.g. to fetch),
+      // the CAS fails on purpose and the newer phase is kept.
+      //
+      // The guard is main-phase based so every fetch sub-phase is covered, not
+      // just the coarse FETCH value: re-stamping EXEC_DATA_QUERY/EXEC_MERGE_QUERY
+      // over FETCH_IN_PROGRESS/FETCH_RETURNED would move a query backwards, and
+      // schLaunchJobImpl() applies the same monotonicity rule.
+      //
+      // EXEC_WAITING_CHILDREN has two meanings and only one of them may block
+      // this update:
+      //  - A parent job waiting for its subjobs. That coarse marker is set by
+      //    schPromoteParentForSubJobs() and must survive while subjobs run.
+      //  - A multi-level plan whose child task finished before its parent task
+      //    was launched (schProcessOnTaskSuccess). Reaching this code means the
+      //    parent task message is being sent now, so the job is executing
+      //    rather than waiting: the real data/merge sub-phase must be stamped,
+      //    otherwise show queries keeps reporting execute/waiting until fetch.
+      int32_t curPhase = SCH_GET_JOB_PHASE(pJob);
+      bool waitingSubJobs = !pJob->earlyMainTasks && curPhase == QUERY_PHASE_EXEC_WAITING_CHILDREN && SCH_JOB_GOT_SUB_JOBS(pJob) &&
+                            !SCH_SUB_JOBS_EXEC_FINISHED(pJob, atomic_load_32(&pJob->subJobDoneNum));
+      if (curPhase != newPhase && !waitingSubJobs && schGetMainPhase(curPhase) <= QUERY_PHASE_EXECUTE) {
+        if (!schCasJobPhase(pJob, curPhase, newPhase, false)) {
+          SCH_JOB_DLOG("exec phase stamp skipped, phase %d changed concurrently", curPhase);
+        }
+      }
+      // Subjobs are not registered in jobRef. Promote the parent only now,
+      // when a subjob query message is actually dispatched, so the parent
+      // reports execute while the subjob runs; queued-but-not-started tasks
+      // keep it in the schedule phase.
+      if (pJob->parent != NULL) {
+        schPromoteParentForSubJobs(pJob->parent);
+      }
 
       SCH_ERR_RET(schMakeQueryRpcCtx(pJob, pTask, &rpcCtx));
 
-      SSubQueryMsg qMsg;
+      SSubQueryMsg qMsg = {0};
       qMsg.header.vgId = addr->nodeId;
       qMsg.header.contLen = 0;
       qMsg.sId = pTask->seriesId;
@@ -1278,7 +1624,8 @@ int32_t schBuildAndSendMsg(SSchJob *pJob, SSchTask *pTask, SQueryNodeAddr *addr,
       qMsg.msgMask |= (pTask->plan->isView) ? QUERY_MSG_MASK_VIEW() : 0;
       qMsg.msgMask |= (pTask->plan->isAudit) ? QUERY_MSG_MASK_AUDIT() : 0;
       qMsg.msgMask |= (!SCH_IS_PARENT_JOB(pJob) && SCH_IS_ROOT_TASK(pTask)) ? QUERY_MSG_MASK_SUBQUERY() : 0;
-      qMsg.subQType = (!SCH_IS_PARENT_JOB(pJob) && SCH_IS_ROOT_TASK(pTask)) ? pJob->pDag->subQType : 0;
+      qMsg.subQType = (!SCH_IS_PARENT_JOB(pJob) && SCH_IS_ROOT_TASK(pTask)) ? pJob->pDag->subQType
+                                                                           : schExchangeChildPreprocType(pJob, pTask);
       qMsg.taskType = (pJob->attr.type == JOB_TYPE_HQUERY)? TASK_TYPE_HQUERY:TASK_TYPE_QUERY;
       qMsg.explain = SCH_IS_EXPLAIN_JOB(pJob);
       qMsg.needFetch = SCH_TASK_NEED_FETCH(pTask);
@@ -1286,6 +1633,19 @@ int32_t schBuildAndSendMsg(SSchJob *pJob, SSchTask *pTask, SQueryNodeAddr *addr,
       qMsg.sql = pJob->sql;
       qMsg.msgLen = pTask->msgLen;
       qMsg.msg = pTask->msg;
+      qMsg.txnId = pJob->txnId;
+      qMsg.fetchWindow = pJob->fetchWindow > 1 ? pJob->fetchWindow : 0;
+      qMsg.correlation = pJob->correlation;
+      qMsg.pCorrelationParamDefs = pJob->pCorrelationParamDefs;
+      qMsg.pCorrelationParamValues = pJob->pCorrelationParamValues;
+      qMsg.pCorrelationTemplates = pJob->pCorrelationTemplates;
+      qMsg.correlationTemplatesLen = pJob->correlationTemplatesLen;
+      qMsg.pCorrelationTimeInit = pJob->pCorrelationTimeInit;
+      qMsg.correlationTimeInitLen = pJob->correlationTimeInitLen;
+      qMsg.pCorrelationNodeList = NULL != pJob->pCorrelationTemplates ? pJob->nodeList : NULL;
+      qMsg.paraOutputShardsCapable = true;
+      qMsg.paraPreprocessEnabled = pTask->plan->para.enabled;
+      qMsg.allowFollowerRead = schTaskAllowFollowerRead(pJob, pTask);
 
       if (strcmp(tsLocalFqdn, GET_ACTIVE_EP(&addr->epSet)->fqdn) == 0) {
         qMsg.compress = 0;
@@ -1294,6 +1654,8 @@ int32_t schBuildAndSendMsg(SSchJob *pJob, SSchTask *pTask, SQueryNodeAddr *addr,
       }
 
       SCH_ERR_JRET(schBuildSubJobEndpoints(pTask, &qMsg.subEndPoints, pJob));
+
+      qMsg.firstDayOfWeek = pJob->firstDayOfWeek;
 
       msgSize = tSerializeSSubQueryMsg(NULL, 0, &qMsg);
       if (msgSize < 0) {
@@ -1319,14 +1681,6 @@ int32_t schBuildAndSendMsg(SSchJob *pJob, SSchTask *pTask, SQueryNodeAddr *addr,
       taosArrayDestroyP(qMsg.subEndPoints, (FDelete)nodesDestroyNode);
 
       persistHandle = true;
-      int64_t refId = 0;
-      code = rpcAllocHandle(&refId);
-      if (code != 0) {
-        SCH_TASK_ELOG("rpcAllocHandle failed, code:%x", code);
-        SCH_ERR_JRET(code);
-      }
-
-      SCH_SET_TASK_HANDLE(pTask, (void *)refId);
       break;
     }
     case TDMT_SCH_FETCH:
@@ -1339,6 +1693,15 @@ int32_t schBuildAndSendMsg(SSchJob *pJob, SSchTask *pTask, SQueryNodeAddr *addr,
       req.taskId = pTask->taskId;
       req.execId = pTask->execId;
       req.reset = true;
+      req.allowFollowerRead = schTaskAllowFollowerRead(pJob, pTask);
+      if (pJob->fetchPendingSourceIdx >= 0) {
+        int32_t  shardId = 0;
+        uint64_t shardVersion = 0;
+        if (schFetchSourceShard(pJob, pJob->fetchPendingSourceIdx, &shardId, &shardVersion)) {
+          req.outputShardId = shardId;
+          req.outputShardVersion = shardVersion;
+        }
+      }
 
       msgSize = tSerializeSResFetchReq(NULL, 0, &req, false, false);
       if (msgSize < 0) {
@@ -1418,7 +1781,11 @@ int32_t schBuildAndSendMsg(SSchJob *pJob, SSchTask *pTask, SQueryNodeAddr *addr,
     }
 */    
     case TDMT_SCH_TASK_NOTIFY: {
-      ETaskNotifyType* pType = param;
+      SSchTaskNotifyParam* pNotify = param;
+      if (NULL == pNotify) {
+        SCH_TASK_ELOG("%s", "missing task notify parameter");
+        SCH_ERR_RET(TSDB_CODE_INVALID_PARA);
+      }
       STaskNotifyReq qMsg = {0};
       qMsg.header.vgId = addr->nodeId;
       qMsg.header.contLen = 0;
@@ -1428,7 +1795,10 @@ int32_t schBuildAndSendMsg(SSchJob *pJob, SSchTask *pTask, SQueryNodeAddr *addr,
       qMsg.taskId = pTask->taskId;
       qMsg.refId = pJob->refId;
       qMsg.execId = pTask->execId;
-      qMsg.type = *pType;
+      qMsg.type = pNotify->type;
+      qMsg.paraSetVersion = pNotify->paraSetVersion;
+      qMsg.pNewInputShards = (SArray*)pNotify->pNewInputShards;
+      qMsg.pRetireParaIds = (SArray*)pNotify->pRetireParaIds;
 
       msgSize = tSerializeSTaskNotifyReq(NULL, 0, &qMsg);
       if (msgSize < 0) {
@@ -1459,7 +1829,10 @@ int32_t schBuildAndSendMsg(SSchJob *pJob, SSchTask *pTask, SQueryNodeAddr *addr,
     SCH_ERR_RET(schProcessOnTaskSuccess(pJob, pTask));
   } else {
     if (msgType == TDMT_SCH_QUERY || msgType == TDMT_SCH_MERGE_QUERY) {
-      SCH_ERR_JRET(schAppendTaskExecNode(pJob, pTask, addr, pTask->execId));
+      if (SCH_PARENT_JOB(pJob)->concurrentSubJobs && schJobNeedToStop(pJob, NULL)) {
+        SCH_ERR_JRET(TSDB_CODE_SCH_IGNORE_ERROR);
+      }
+      SCH_ERR_JRET(schAllocTaskExecNode(pJob, pTask, addr));
     }
 
     SSchTrans trans = {.pTrans = pJob->conn.pTrans, .pHandle = SCH_GET_TASK_HANDLE(pTask)};
@@ -1471,6 +1844,10 @@ int32_t schBuildAndSendMsg(SSchJob *pJob, SSchTask *pTask, SQueryNodeAddr *addr,
     code = schAsyncSendMsg(pJob, pTask, &trans, addr, msgType, msg, (uint32_t)msgSize, persistHandle, (rpcCtx.args ? &rpcCtx : NULL));
     msg = NULL;
     SCH_ERR_JRET(code);
+    if ((msgType == TDMT_SCH_QUERY || msgType == TDMT_SCH_MERGE_QUERY) &&
+        SCH_PARENT_JOB(pJob)->concurrentSubJobs && schJobNeedToStop(pJob, NULL)) {
+      schDropTaskOnExecNode(pJob, pTask);
+    }
   }
 
   return TSDB_CODE_SUCCESS;

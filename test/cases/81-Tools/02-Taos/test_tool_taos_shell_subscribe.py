@@ -1,5 +1,20 @@
 # -*- coding: utf-8 -*-
 
+# Copyright (c) 2026 TAOS Data, Inc. <jhtao@taosdata.com>
+#
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# This program is free software: you can use, redistribute, and/or modify
+# it under the terms of the GNU Affero General Public License, version 3
+# or later ("AGPL"), as published by the Free Software Foundation.
+#
+# This program is distributed in the hope that it will be useful, but WITHOUT
+# ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+# FITNESS FOR A PARTICULAR PURPOSE.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program. If not, see <http://www.gnu.org/licenses/>.
+
 import time
 
 from new_test_framework.utils import tdLog, tdSql, etool
@@ -99,9 +114,11 @@ class TestTaosShellSubscribe:
     def test_subscribe_help(self):
         """subscribe -h shows usage help.
 
+        Check that subscribe -h prints the usage text.
+
         Since: v3.4.2.0
 
-        Labels: common,ci
+        Labels: common,ci,integration,functional
 
         Jira: None
 
@@ -118,9 +135,11 @@ class TestTaosShellSubscribe:
     def test_subscribe_no_topic(self):
         """subscribe with no arguments shows usage help.
 
+        Check that subscribe without a topic prints usage instead of consuming.
+
         Since: v3.4.2.0
 
-        Labels: common,ci
+        Labels: common,ci,integration,functional
 
         Jira: None
 
@@ -135,9 +154,11 @@ class TestTaosShellSubscribe:
     def test_subscribe_no_group(self):
         """subscribe without -g shows error.
 
+        Check that subscribe without -g reports the missing consumer group.
+
         Since: v3.4.2.0
 
-        Labels: common,ci
+        Labels: common,ci,integration,functional
 
         Jira: None
 
@@ -153,9 +174,11 @@ class TestTaosShellSubscribe:
     def test_subscribe_unknown_option(self):
         """subscribe with unknown option shows warning.
 
+        Check that an unknown subscribe option is reported as a warning.
+
         Since: v3.4.2.0
 
-        Labels: common,ci
+        Labels: common,ci,integration,functional
 
         Jira: None
 
@@ -173,9 +196,11 @@ class TestTaosShellSubscribe:
     def test_subscribe_nonexist_topic(self):
         """subscribe to non-existent topic shows error.
 
+        Check that subscribing to a missing topic returns an error.
+
         Since: v3.4.2.0
 
-        Labels: common,ci
+        Labels: common,ci,integration,functional
 
         Jira: None
 
@@ -194,9 +219,11 @@ class TestTaosShellSubscribe:
     def test_subscribe_earliest(self):
         """subscribe with -o earliest receives pre-existing data.
 
+        Check that -o earliest returns rows written before the subscription starts.
+
         Since: v3.4.2.0
 
-        Labels: common,ci
+        Labels: common,ci,integration,functional
 
         Jira: None
 
@@ -214,9 +241,11 @@ class TestTaosShellSubscribe:
     def test_subscribe_row_limit(self):
         """subscribe -n limits the number of rows received.
 
+        Check that -n stops consumption after the requested number of rows.
+
         Since: v3.4.2.0
 
-        Labels: common,ci
+        Labels: common,ci,integration,functional
 
         Jira: None
 
@@ -234,9 +263,11 @@ class TestTaosShellSubscribe:
     def test_subscribe_offset_persistence(self):
         """Same consumer group resumes from committed offset.
 
+        Check that a later subscribe in the same group continues after the committed offset.
+
         Since: v3.4.2.0
 
-        Labels: common,ci
+        Labels: common,ci,integration,functional
 
         Jira: None
 
@@ -267,9 +298,11 @@ class TestTaosShellSubscribe:
     def test_subscribe_group_independence(self):
         """Different consumer groups maintain independent offsets.
 
+        Check that two groups keep separate offsets for the same topic.
+
         Since: v3.4.2.0
 
-        Labels: common,ci
+        Labels: common,ci,integration,functional
 
         Jira: None
 
@@ -291,9 +324,11 @@ class TestTaosShellSubscribe:
     def test_subscribe_custom_timeout(self):
         """subscribe with -t custom timeout works normally.
 
+        Check that -t accepts a custom timeout and still consumes data.
+
         Since: v3.4.2.0
 
-        Labels: common,ci
+        Labels: common,ci,integration,functional
 
         Jira: None
 
@@ -311,9 +346,11 @@ class TestTaosShellSubscribe:
     def test_subscribe_data_content(self):
         """subscribe output contains actual column values.
 
+        Check that subscribe output includes the inserted column values.
+
         Since: v3.4.2.0
 
-        Labels: common,ci
+        Labels: common,ci,integration,functional
 
         Jira: None
 
@@ -332,9 +369,11 @@ class TestTaosShellSubscribe:
     def test_subscribe_header_display(self):
         """subscribe output includes column header.
 
+        Check that subscribe output prints the column header.
+
         Since: v3.4.2.0
 
-        Labels: common,ci
+        Labels: common,ci,integration,functional
 
         Jira: None
 
@@ -355,9 +394,11 @@ class TestTaosShellSubscribe:
     def test_subscribe_with_tbname(self):
         """subscribe topic that includes tbname column shows table names.
 
+        Check that a topic with tbname includes the child table name.
+
         Since: v3.4.2.0
 
-        Labels: common,ci
+        Labels: common,ci,integration,functional
 
         Jira: None
 
@@ -385,9 +426,11 @@ class TestTaosShellSubscribe:
     def test_subscribe_multi_table(self):
         """subscribe receives data from multiple child tables.
 
+        Check that subscribe returns rows from more than one child table.
+
         Since: v3.4.2.0
 
-        Labels: common,ci
+        Labels: common,ci,integration,functional
 
         Jira: None
 

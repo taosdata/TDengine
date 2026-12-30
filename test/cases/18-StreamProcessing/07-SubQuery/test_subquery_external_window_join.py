@@ -1,3 +1,18 @@
+# Copyright (c) 2026 TAOS Data, Inc. <jhtao@taosdata.com>
+#
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# This program is free software: you can use, redistribute, and/or modify
+# it under the terms of the GNU Affero General Public License, version 3
+# or later ("AGPL"), as published by the Free Software Foundation.
+#
+# This program is distributed in the hope that it will be useful, but WITHOUT
+# ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+# FITNESS FOR A PARTICULAR PURPOSE.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program. If not, see <http://www.gnu.org/licenses/>.
+
 from new_test_framework.utils import tdLog, tdSql, tdStream, clusterComCheck
 
 
@@ -104,7 +119,7 @@ class TestStreamSubqueryExternalWindowJoin:
             "insert into ewj_tdb.trigger_src values "
             "('2025-01-01 00:00:00.000', 0) "
             "('2025-01-01 00:00:10.000', 1) "
-            "('2025-01-01 00:00:20.000', 2)"
+            "('2025-01-01 00:00:29.999', 2)"
         )
 
     def _check_stream_results(self):
@@ -178,8 +193,7 @@ class TestStreamSubqueryExternalWindowJoin:
 
         Since: v3.4.1.8
 
-        Labels: common, ci
-
+        Labels: common,ci,integration,functional
         Feishu: https://project.feishu.cn/taosdata_td/sub_task1/detail/6980647586
 
         History:

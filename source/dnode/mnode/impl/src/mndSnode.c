@@ -1,6 +1,8 @@
 /*
  * Copyright (c) 2019 TAOS Data, Inc. <jhtao@taosdata.com>
  *
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
  * This program is free software: you can use, redistribute, and/or modify
  * it under the terms of the GNU Affero General Public License, version 3
  * or later ("AGPL"), as published by the Free Software Foundation.
@@ -756,7 +758,7 @@ static void mndSnodeAddLeaderId(SSnodeObj *pObj, int32_t leaderId) {
     return;
   }
 
-  mError("snode %d can't add new leaderId %d since already has two leaders:%d, %d", pObj->id, leaderId, pObj->leadersId[0], pObj->leadersId[1]);
+  mError("snode %d cannot add new leaderId %d since already has two leaders:%d, %d", pObj->id, leaderId, pObj->leadersId[0], pObj->leadersId[1]);
 }
 
 int32_t mndDropSnodeImpl(SMnode *pMnode, SRpcMsg *pReq, SSnodeObj *pObj, STrans *pTrans, bool force) {
@@ -793,9 +795,21 @@ int32_t mndDropSnodeImpl(SMnode *pMnode, SRpcMsg *pReq, SSnodeObj *pObj, STrans 
   int32_t streamNum = taosArrayGetSize(streamList);
   if (streamNum > 0) {
     for (int32_t i = 0; i < streamNum; ++i) {
-      SStreamObj* pStream = taosArrayGetP(streamList, i);
-      atomic_store_32(&pStream->mainSnodeId, pObj->replicaId);
-      TAOS_CHECK_EXIT(mndStreamTransAppend(pStream, pTrans, SDB_STATUS_READY));
+      SStreamSnodeReassign *target = taosArrayGet(streamList, i);
+      SStreamObj *pStream = NULL;
+      code = mndAcquireStream(pMnode, target->name, &pStream);
+      if (code == TSDB_CODE_MND_STREAM_NOT_EXIST) {
+        code = 0;
+        continue;
+      }
+      TAOS_CHECK_EXIT(code);
+      if (!pStream) TAOS_CHECK_EXIT(terrno ? terrno : TSDB_CODE_MND_STREAM_NOT_EXIST);
+      if (pStream->pCreate->streamId == target->streamId &&
+          atomic_load_32(&pStream->mainSnodeId) == pObj->id) {
+        code = mndStreamTransAppendSnodeUpdate(pStream, pObj->replicaId, pTrans);
+      }
+      mndReleaseStream(pMnode, pStream);
+      TAOS_CHECK_EXIT(code);
     }
   }
 
@@ -850,7 +864,9 @@ _exit:
 static int32_t mndDropSnode(SMnode *pMnode, SRpcMsg *pReq, SSnodeObj *pObj) {
   int32_t code = TSDB_CODE_SUCCESS;
   int32_t lino = 0;
-  STrans *pTrans = mndTransCreate(pMnode, TRN_POLICY_RETRY, TRN_CONFLICT_NOTHING, pReq, "drop-snode");
+  // Serialize topology changes with stream handoff and with another DROP SNODE: both
+  // snapshot the current owner before preparing their SDB actions.
+  STrans *pTrans = mndTransCreate(pMnode, TRN_POLICY_RETRY, TRN_CONFLICT_GLOBAL, pReq, "drop-snode");
   if (pTrans == NULL) {
     code = TSDB_CODE_MND_RETURN_VALUE_NULL;
     if (terrno != 0) code = terrno;

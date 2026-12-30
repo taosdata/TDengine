@@ -1,9 +1,11 @@
 /*
  * Copyright (c) 2019 TAOS Data, Inc. <jhtao@taosdata.com>
  *
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
  * This program is free software: you can use, redistribute, and/or modify
  * it under the terms of the GNU Affero General Public License, version 3
- * or later ("AGPL"), AS published by the Free Software Foundation.
+ * or later ("AGPL"), as published by the Free Software Foundation.
  *
  * This program is distributed in the hope that it will be useful, but WITHOUT
  * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
@@ -13,20 +15,1412 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  */
 
+#ifdef _WIN32
+#include "osWindows.h"
+#endif
+
+#include <array>
+#include <cstring>
 #include <fstream>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "stub.h"
 
 #include "parTestUtil.h"
+#include "parAst.h"
+#include "parInt.h"
+#include "parUtil.h"
+
+#include "nodes.h"
+#include "decimal.h"
 
 using namespace std;
 
 namespace ParserTest {
 
+namespace {
+
+enum class StrictAppendFailure {
+  None,
+  TagColumn,
+  TbnameFunction,
+};
+
+StrictAppendFailure g_strictAppendFailure = StrictAppendFailure::None;
+
+bool shouldFailStrictAppend(SNode* pNode) {
+  if (nullptr == pNode) {
+    return false;
+  }
+
+  if (StrictAppendFailure::TagColumn == g_strictAppendFailure && QUERY_NODE_COLUMN == nodeType(pNode)) {
+    SColumnNode* pCol = (SColumnNode*)pNode;
+    return 0 == strcmp(pCol->colName, "tag1");
+  }
+
+  if (StrictAppendFailure::TbnameFunction == g_strictAppendFailure && QUERY_NODE_FUNCTION == nodeType(pNode)) {
+    SFunctionNode* pFunc = (SFunctionNode*)pNode;
+    return 0 == strcmp(pFunc->functionName, "tbname");
+  }
+
+  return false;
+}
+
+int32_t strictAppendForTsmaTest(SNodeList** pList, SNode* pNode) {
+  if (shouldFailStrictAppend(pNode)) {
+    nodesDestroyNode(pNode);
+    return TSDB_CODE_OUT_OF_MEMORY;
+  }
+
+  if (NULL == *pList) {
+    int32_t code = nodesMakeList(pList);
+    if (NULL == *pList) {
+      nodesDestroyNode(pNode);
+      return code;
+    }
+  }
+
+  return nodesListStrictAppend(*pList, pNode);
+}
+
+class StrictAppendStubGuard {
+ public:
+  explicit StrictAppendStubGuard(StrictAppendFailure failure) {
+    g_strictAppendFailure = failure;
+    stub_.set(nodesListMakeStrictAppend, strictAppendForTsmaTest);
+  }
+
+  ~StrictAppendStubGuard() {
+    stub_.reset(nodesListMakeStrictAppend);
+    g_strictAppendFailure = StrictAppendFailure::None;
+  }
+
+ private:
+  Stub stub_;
+};
+
+using QueryGuard = unique_ptr<SQuery, decltype(&qDestroyQuery)>;
+
+QueryGuard parseInitialSql(const char* pSql) {
+  array<char, 1024> msgBuf = {0};
+  SParseContext     cxt = {0};
+  cxt.acctId = 0;
+  cxt.db = "test";
+  cxt.pUser = "root";
+  cxt.isSuperUser = true;
+  cxt.enableSysInfo = true;
+  cxt.privInfo = UINT16_MAX;
+  cxt.pSql = pSql;
+  cxt.sqlLen = strlen(pSql);
+  cxt.pMsg = msgBuf.data();
+  cxt.msgLen = msgBuf.max_size();
+  cxt.svrVer = "3.0.0.0";
+
+  SQuery* pQuery = nullptr;
+  EXPECT_EQ(TSDB_CODE_SUCCESS, parse(&cxt, &pQuery)) << msgBuf.data();
+  return QueryGuard(pQuery, qDestroyQuery);
+}
+
+}  // namespace
+
 class ParserInitialCTest : public ParserDdlTest {};
+
+TEST(ParserLiteralDecodeTest, validLiterals) {
+  struct LiteralCase {
+    const char*          literal;
+    std::vector<uint8_t> expected;
+  };
+  const std::vector<LiteralCase> cases = {
+      {"b''", {}},
+      {"B''", {}},
+      {"X''", {}},
+      {"x''", {}},
+      {"b'1'", {0x01}},
+      {"B'01'", {0x01}},
+      {"0b101", {0x05}},
+      {"b'1111111'", {0x7F}},
+      {"0B100000000", {0x01, 0x00}},
+      {"0b111111111111111", {0x7F, 0xFF}},
+      {"b'000000001'", {0x00, 0x01}},
+      {"b'00000000000000010000000011111111'", {0x00, 0x01, 0x00, 0xFF}},
+      {"X'01AF'", {0x01, 0xAF}},
+      {"x'01af'", {0x01, 0xAF}},
+      {"0x1AF", {0x01, 0xAF}},
+      {"0X000100FF", {0x00, 0x01, 0x00, 0xFF}},
+      {"0x0", {0x00}},
+      {"0x000", {0x00, 0x00}},
+  };
+
+  for (const auto& test : cases) {
+    SCOPED_TRACE(test.literal);
+    uint8_t* bytes = nullptr;
+    uint32_t length = 0;
+    ASSERT_EQ(TSDB_CODE_SUCCESS, decodeBinaryLiteral(test.literal, strlen(test.literal), &bytes, &length));
+    const auto freeBytes = [](uint8_t* p) { taosMemoryFree(p); };
+    std::unique_ptr<uint8_t, decltype(freeBytes)> result(bytes, freeBytes);
+    ASSERT_NE(result, nullptr);
+    ASSERT_EQ(test.expected.size(), length);
+    if (!test.expected.empty()) {
+      EXPECT_EQ(0, memcmp(result.get(), test.expected.data(), test.expected.size()));
+    }
+  }
+}
+
+TEST(ParserLiteralDecodeTest, unsignedNumericValue) {
+  struct NumericCase {
+    const char* literal;
+    uint64_t    value;
+  };
+  const NumericCase cases[] = {
+      {"b''", 0}, {"X''", 0}, {"b'1'", 1}, {"0x1af", 431},
+      {"X'000000000000000001'", 1}, {"0xffffffffffffffff", UINT64_MAX},
+  };
+  for (const auto& test : cases) {
+    SCOPED_TRACE(test.literal);
+    uint64_t value = UINT64_MAX;
+    EXPECT_EQ(TSDB_CODE_SUCCESS, binaryLiteralToUInt64(test.literal, strlen(test.literal), &value));
+    EXPECT_EQ(test.value, value);
+  }
+
+  const std::string leadingZeros = "0x" + std::string(2 * 65518, '0') + "01";
+  uint64_t value = UINT64_MAX;
+  EXPECT_EQ(TSDB_CODE_SUCCESS, binaryLiteralToUInt64(leadingZeros.data(), leadingZeros.size(), &value));
+  EXPECT_EQ(1, value);
+  EXPECT_EQ(TSDB_CODE_TSC_VALUE_OUT_OF_RANGE,
+            binaryLiteralToUInt64("0x10000000000000000", strlen("0x10000000000000000"), &value));
+  EXPECT_EQ(0, value);
+  EXPECT_EQ(TSDB_CODE_PAR_SYNTAX_ERROR, binaryLiteralToUInt64("x'0'", 4, &value));
+  EXPECT_EQ(0, value);
+  EXPECT_EQ(TSDB_CODE_INVALID_PARA, binaryLiteralToUInt64("0x01", 4, nullptr));
+}
+
+TEST(ParserLiteralDecodeTest, invalidLiterals) {
+  const char* cases[] = {
+      "",      "0",       "0b",     "0X",     "b'1",  "X'01",  "b'2'", "b'10 01'", "0b102",
+      "x'ABC'", "X'0G'",  "0x0G",   "q'01'",  "ab'01'", "x '01'", "0x 01", "b'1''",
+  };
+  for (const char* literal : cases) {
+    SCOPED_TRACE(literal);
+    uint8_t* bytes = reinterpret_cast<uint8_t*>(1);
+    uint32_t length = 42;
+    EXPECT_EQ(TSDB_CODE_PAR_SYNTAX_ERROR, decodeBinaryLiteral(literal, strlen(literal), &bytes, &length));
+    EXPECT_EQ(bytes, nullptr);
+    EXPECT_EQ(length, 0);
+  }
+
+  const char embeddedNul[] = {'b', '\'', '1', '\0', '0', '\''};
+  uint8_t* bytes = nullptr;
+  uint32_t length = 0;
+  EXPECT_EQ(TSDB_CODE_PAR_SYNTAX_ERROR, decodeBinaryLiteral(embeddedNul, sizeof(embeddedNul), &bytes, &length));
+  EXPECT_EQ(bytes, nullptr);
+  EXPECT_EQ(length, 0);
+}
+
+TEST(ParserLiteralDecodeTest, lengthBoundedAndLargeLiterals) {
+  const char input[] = {'X', '\'', '0', '1', '\'', 'F'};
+  uint8_t* bytes = nullptr;
+  uint32_t length = 0;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, decodeBinaryLiteral(input, 5, &bytes, &length));
+  {
+    const auto freeBytes = [](uint8_t* p) { taosMemoryFree(p); };
+    std::unique_ptr<uint8_t, decltype(freeBytes)> result(bytes, freeBytes);
+    ASSERT_NE(result, nullptr);
+    ASSERT_EQ(length, 1);
+    EXPECT_EQ(result.get()[0], 0x01);
+  }
+  EXPECT_EQ(TSDB_CODE_PAR_SYNTAX_ERROR, decodeBinaryLiteral(input, 4, &bytes, &length));
+  EXPECT_EQ(bytes, nullptr);
+  EXPECT_EQ(length, 0);
+
+  const uint32_t payloadLen = 65518;
+  for (const auto& prefix : {std::string("0x"), std::string("0B")}) {
+    std::string literal = prefix;
+    literal.append(payloadLen * (prefix == "0x" ? 2 : 8), '0');
+    literal.back() = '1';
+    SCOPED_TRACE(prefix);
+    bytes = nullptr;
+    length = 0;
+    ASSERT_EQ(TSDB_CODE_SUCCESS, decodeBinaryLiteral(literal.data(), literal.size(), &bytes, &length));
+    const auto freeBytes = [](uint8_t* p) { taosMemoryFree(p); };
+    std::unique_ptr<uint8_t, decltype(freeBytes)> result(bytes, freeBytes);
+    ASSERT_NE(result, nullptr);
+    ASSERT_EQ(length, payloadLen);
+    std::vector<uint8_t> expected(payloadLen, 0);
+    expected.back() = 1;
+    EXPECT_EQ(0, memcmp(result.get(), expected.data(), payloadLen));
+  }
+}
+
+TEST(ParserLiteralDecodeTest, invalidArguments) {
+  uint8_t* bytes = reinterpret_cast<uint8_t*>(1);
+  uint32_t length = 42;
+  EXPECT_EQ(TSDB_CODE_INVALID_PARA, decodeBinaryLiteral(nullptr, 0, &bytes, &length));
+  EXPECT_EQ(bytes, nullptr);
+  EXPECT_EQ(length, 0);
+  EXPECT_EQ(TSDB_CODE_INVALID_PARA, decodeBinaryLiteral("0x01", 4, nullptr, &length));
+  EXPECT_EQ(TSDB_CODE_INVALID_PARA, decodeBinaryLiteral("0x01", 4, &bytes, nullptr));
+}
+
+TEST(ParserLiteralDecodeTest, allocationFailure) {
+  uint8_t* bytes = reinterpret_cast<uint8_t*>(1);
+  uint32_t length = 42;
+  int32_t code = TSDB_CODE_SUCCESS;
+  {
+    Stub stub;
+    stub.set(taosMemCalloc, +[](int64_t, int64_t) -> void* {
+      terrno = TSDB_CODE_OUT_OF_MEMORY;
+      return nullptr;
+    });
+    code = decodeBinaryLiteral("0x01", 4, &bytes, &length);
+  }
+  EXPECT_EQ(code, TSDB_CODE_OUT_OF_MEMORY);
+  EXPECT_EQ(bytes, nullptr);
+  EXPECT_EQ(length, 0);
+  if (code == TSDB_CODE_SUCCESS) taosMemoryFree(bytes);
+}
+
+class ParserBinaryLiteralSyntaxTest : public testing::Test {
+ protected:
+  void SetUp() override { initKeywordsTableOnce(); }
+};
+
+TEST_F(ParserBinaryLiteralSyntaxTest, tokenizer) {
+  struct TokenCase {
+    const char* text;
+    uint32_t    type;
+  };
+  const TokenCase valid[] = {
+      {"b''", TK_NK_BIT_LITERAL},   {"B'101'", TK_NK_BIT_LITERAL}, {"x''", TK_NK_HEX_LITERAL},
+      {"X'01aF'", TK_NK_HEX_LITERAL}, {"0b1", TK_NK_BIN},         {"0B01", TK_NK_BIN},
+      {"0x1af", TK_NK_HEX},        {"0X00FF", TK_NK_HEX},
+  };
+  for (const auto& test : valid) {
+    SCOPED_TRACE(test.text);
+    uint32_t type = 0;
+    EXPECT_EQ(strlen(test.text), tGetToken(test.text, &type, nullptr));
+    EXPECT_EQ(type, test.type);
+  }
+
+  const char* invalid[] = {"b'2'", "B'1 0'", "b'1\n0'", "b'01", "x'0'", "X'0G'",
+                           "X'01", "0b",     "0x",       "0b102", "0x1G", "0b1\xc3\xa9"};
+  for (const char* text : invalid) {
+    SCOPED_TRACE(text);
+    uint32_t type = 0;
+    EXPECT_EQ(0, tGetToken(text, &type, nullptr));
+    EXPECT_EQ(TK_NK_ILLEGAL, type);
+  }
+
+  for (const char* text : {"ab'01'", "vx'01'", "b '01'", "X '01'"}) {
+    SCOPED_TRACE(text);
+    uint32_t type = 0;
+    uint32_t length = tGetToken(text, &type, nullptr);
+    ASSERT_EQ(TK_NK_ID, type);
+    if (text[length] == ' ') ++length;
+    EXPECT_EQ(4, tGetToken(text + length, &type, nullptr));
+    EXPECT_EQ(TK_NK_STRING, type);
+  }
+}
+
+TEST_F(ParserBinaryLiteralSyntaxTest, expressionAst) {
+  const char* literals[] = {"b'1'", "B''", "0b01", "0B1", "x'01'", "X''", "0x1af", "0X00ff"};
+  QueryGuard query = parseInitialSql(
+      "SELECT b'1', B'', 0b01, 0B1, x'01', X'', 0x1af, 0X00ff, +X'FF', +(0x01), -b'11', 1");
+  ASSERT_NE(query, nullptr);
+  ASSERT_EQ(QUERY_NODE_SELECT_STMT, nodeType(query->pRoot));
+  const SSelectStmt* select = (const SSelectStmt*)query->pRoot;
+  ASSERT_EQ(12, LIST_LENGTH(select->pProjectionList));
+  for (int32_t i = 0; i < 10; ++i) {
+    const SNode* node = nodesListGetNode(select->pProjectionList, i);
+    ASSERT_EQ(QUERY_NODE_VALUE, nodeType(node));
+    const SValueNode* value = (const SValueNode*)node;
+    EXPECT_TRUE(value->flag & VALUE_FLAG_BINARY_LITERAL);
+    EXPECT_EQ(i >= 8, (value->flag & VALUE_FLAG_BINARY_LITERAL_NUMERIC) != 0);
+    EXPECT_EQ(TSDB_DATA_TYPE_VARBINARY, value->node.resType.type);
+    EXPECT_FALSE(value->translate);
+    if (i < 8) EXPECT_STREQ(literals[i], value->literal);
+  }
+  const SNode* negative = nodesListGetNode(select->pProjectionList, 10);
+  ASSERT_EQ(QUERY_NODE_OPERATOR, nodeType(negative));
+  const SOperatorNode* op = (const SOperatorNode*)negative;
+  EXPECT_EQ(OP_TYPE_MINUS, op->opType);
+  ASSERT_EQ(QUERY_NODE_VALUE, nodeType(op->pLeft));
+  EXPECT_TRUE(((const SValueNode*)op->pLeft)->flag & VALUE_FLAG_BINARY_LITERAL);
+  EXPECT_STREQ("b'11'", ((const SValueNode*)op->pLeft)->literal);
+  const SNode* ordinary = nodesListGetNode(select->pProjectionList, 11);
+  ASSERT_EQ(QUERY_NODE_VALUE, nodeType(ordinary));
+  EXPECT_FALSE(((const SValueNode*)ordinary)->flag & VALUE_FLAG_BINARY_LITERAL);
+
+  SNode* clone = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesCloneNode(nodesListGetNode(select->pProjectionList, 8), &clone));
+  ASSERT_NE(clone, nullptr);
+  EXPECT_TRUE(((SValueNode*)clone)->flag & VALUE_FLAG_BINARY_LITERAL_NUMERIC);
+  nodesDestroyNode(clone);
+}
+
+TEST_F(ParserBinaryLiteralSyntaxTest, tagAndInListAst) {
+  QueryGuard tags = parseInitialSql("CREATE TABLE t USING stb TAGS (0x01, +0b1, -0X02, X'00', +b'1', -x'FF')");
+  ASSERT_NE(tags, nullptr);
+  ASSERT_EQ(QUERY_NODE_CREATE_MULTI_TABLES_STMT, nodeType(tags->pRoot));
+  const SCreateMultiTablesStmt* multi = (const SCreateMultiTablesStmt*)tags->pRoot;
+  ASSERT_EQ(1, LIST_LENGTH(multi->pSubTables));
+  const SCreateSubTableClause* sub = (const SCreateSubTableClause*)nodesListGetNode(multi->pSubTables, 0);
+  ASSERT_EQ(6, LIST_LENGTH(sub->pValsOfTags));
+  for (int32_t i = 0; i < 6; ++i) {
+    const SNode* node = nodesListGetNode(sub->pValsOfTags, i);
+    ASSERT_EQ(QUERY_NODE_VALUE, nodeType(node));
+    const SValueNode* value = (const SValueNode*)node;
+    EXPECT_TRUE(value->flag & VALUE_FLAG_BINARY_LITERAL);
+    EXPECT_EQ(i == 1 || i == 2 || i == 4 || i == 5,
+              (value->flag & VALUE_FLAG_BINARY_LITERAL_NUMERIC) != 0);
+    EXPECT_EQ(i == 2 || i == 5, (value->flag & VALUE_FLAG_BINARY_LITERAL_NEGATIVE) != 0);
+  }
+
+  QueryGuard query = parseInitialSql("SELECT 1 IN (b'1', +0x1, -X'FF')");
+  ASSERT_NE(query, nullptr);
+  ASSERT_EQ(QUERY_NODE_SELECT_STMT, nodeType(query->pRoot));
+  const SSelectStmt* select = (const SSelectStmt*)query->pRoot;
+  const SNode* node = nodesListGetNode(select->pProjectionList, 0);
+  ASSERT_EQ(QUERY_NODE_OPERATOR, nodeType(node));
+  const SOperatorNode* op = (const SOperatorNode*)node;
+  ASSERT_EQ(QUERY_NODE_NODE_LIST, nodeType(op->pRight));
+  SNodeList* list = ((const SNodeListNode*)op->pRight)->pNodeList;
+  ASSERT_EQ(3, LIST_LENGTH(list));
+  for (int32_t i = 0; i < 3; ++i) {
+    node = nodesListGetNode(list, i);
+    ASSERT_EQ(QUERY_NODE_VALUE, nodeType(node));
+    const SValueNode* value = (const SValueNode*)node;
+    EXPECT_TRUE(value->flag & VALUE_FLAG_BINARY_LITERAL);
+    EXPECT_EQ(i > 0, (value->flag & VALUE_FLAG_BINARY_LITERAL_NUMERIC) != 0);
+    EXPECT_EQ(i == 2, (value->flag & VALUE_FLAG_BINARY_LITERAL_NEGATIVE) != 0);
+  }
+}
+
+TEST_F(ParserBinaryLiteralSyntaxTest, decimalOnlyClausesAndInvalidTokens) {
+  const char* sqls[] = {"SELECT 1 LIMIT 0x01", "SELECT 1 LIMIT b'1'", "SELECT X'123'",
+                        "SELECT 0b102", "SELECT 0x1G", "SELECT B'1 0'", "SELECT x'01"};
+  for (const char* sql : sqls) {
+    SCOPED_TRACE(sql);
+    std::array<char, 1024> msg = {};
+    SParseContext ctx = {};
+    ctx.pSql = sql;
+    ctx.sqlLen = strlen(sql);
+    ctx.pMsg = msg.data();
+    ctx.msgLen = msg.size();
+    SQuery* raw = nullptr;
+    int32_t code = parse(&ctx, &raw);
+    QueryGuard query(raw, qDestroyQuery);
+    EXPECT_NE(TSDB_CODE_SUCCESS, code);
+  }
+  EXPECT_NE(parseInitialSql("SELECT 1 LIMIT 1"), nullptr);
+}
+
+TEST_F(ParserInitialCTest, binaryLiteralEvaluationRequiresSemanticSupport) {
+  run("SELECT CONCAT(X'01', X'02')", TSDB_CODE_OPS_NOT_SUPPORT);
+  run("SELECT X'01' LIKE 'x'", TSDB_CODE_OPS_NOT_SUPPORT);
+  run("SELECT 'x' LIKE X'01'", TSDB_CODE_OPS_NOT_SUPPORT);
+}
+
+TEST_F(ParserInitialCTest, binaryLiteralProjection) {
+  bool checked = false;
+  setCheckDdlFunc([&](const SQuery* query, ParserStage stage) {
+    if (stage != PARSER_STAGE_TRANSLATE) return;
+    checked = true;
+    const auto* select = (const SSelectStmt*)query->pRoot;
+    const std::string expected[] = {std::string("\0\x01\0\xff", 4), std::string(), std::string("\x01", 1)};
+    for (int32_t i = 0; i < 3; ++i) {
+      auto* value = (SValueNode*)nodesListGetNode(select->pProjectionList, i);
+      ASSERT_EQ(QUERY_NODE_VALUE, nodeType((SNode*)value));
+      ASSERT_EQ(TSDB_DATA_TYPE_VARBINARY, value->node.resType.type);
+      ASSERT_TRUE(value->translate);
+      ASSERT_NE(nullptr, value->datum.p);
+      ASSERT_EQ(expected[i].size(), varDataLen(value->datum.p));
+      EXPECT_EQ(0, memcmp(expected[i].data(), varDataVal(value->datum.p), expected[i].size()));
+    }
+  });
+  run("SELECT X'000100FF', X'', 0x1");
+  ASSERT_TRUE(checked);
+}
+
+TEST_F(ParserInitialCTest, binaryLiteralNumericArithmetic) {
+  const uint64_t expected[] = {1, 431, 431, 11, UINT64_MAX, 1, 2, 3840, 256, UINT64_MAX, 0};
+  bool checked = false;
+  setCheckDdlFunc([&](const SQuery* query, ParserStage stage) {
+    if (stage != PARSER_STAGE_CALC_CONST) return;
+    checked = true;
+    const auto* select = (const SSelectStmt*)query->pRoot;
+    ASSERT_EQ(13, LIST_LENGTH(select->pProjectionList));
+    for (int32_t i = 0; i < 11; ++i) {
+      const SNode* node = nodesListGetNode(select->pProjectionList, i);
+      ASSERT_EQ(QUERY_NODE_VALUE, nodeType(node)) << i;
+      const auto* value = (const SValueNode*)node;
+      EXPECT_EQ(TSDB_DATA_TYPE_UBIGINT, value->node.resType.type) << i;
+      EXPECT_EQ(expected[i], value->datum.u) << i;
+    }
+    const auto* remainder = (const SValueNode*)nodesListGetNode(select->pProjectionList, 11);
+    ASSERT_EQ(QUERY_NODE_VALUE, nodeType((const SNode*)remainder));
+    EXPECT_EQ(TSDB_DATA_TYPE_BIGINT, remainder->node.resType.type);
+    EXPECT_EQ(2, remainder->datum.i);
+    const auto* minus = (const SValueNode*)nodesListGetNode(select->pProjectionList, 12);
+    ASSERT_EQ(QUERY_NODE_VALUE, nodeType((const SNode*)minus));
+    EXPECT_EQ(TSDB_DATA_TYPE_BIGINT, minus->node.resType.type);
+    EXPECT_EQ(-1, minus->datum.i);
+  });
+  run("SELECT +b'1', X'01AF' + 0, 0x1AF * 1, b'1011' - 0, "
+      "X'FFFFFFFFFFFFFFFF' + 0, X'000000000000000001' + 0, X'05' % 3, "
+      "0x0F0F & 0xFF00, X'01' << 8, ~X'00', b'' + 0, 5 % X'03', -X'01'",
+      TSDB_CODE_SUCCESS, PARSER_STAGE_CALC_CONST);
+  ASSERT_TRUE(checked);
+}
+
+TEST_F(ParserInitialCTest, binaryLiteralNumericContexts) {
+  bool checked = false;
+  setCheckDdlFunc([&](const SQuery* query, ParserStage stage) {
+    if (stage != PARSER_STAGE_CALC_CONST) return;
+    checked = true;
+    const auto* select = (const SSelectStmt*)query->pRoot;
+    ASSERT_EQ(5, LIST_LENGTH(select->pProjectionList));
+    for (int32_t i = 0; i < 2; ++i) {
+      const SNode* node = nodesListGetNode(select->pProjectionList, i);
+      ASSERT_EQ(QUERY_NODE_VALUE, nodeType(node));
+      const auto* value = (const SValueNode*)node;
+      EXPECT_EQ(TSDB_DATA_TYPE_BOOL, value->node.resType.type);
+      EXPECT_TRUE(value->datum.b);
+    }
+    const auto* absValue = (const SValueNode*)nodesListGetNode(select->pProjectionList, 2);
+    ASSERT_EQ(QUERY_NODE_VALUE, nodeType((const SNode*)absValue));
+    EXPECT_EQ(TSDB_DATA_TYPE_UBIGINT, absValue->node.resType.type);
+    EXPECT_EQ(5, absValue->datum.u);
+    const auto* powerValue = (const SValueNode*)nodesListGetNode(select->pProjectionList, 3);
+    ASSERT_EQ(QUERY_NODE_VALUE, nodeType((const SNode*)powerValue));
+    EXPECT_EQ(TSDB_DATA_TYPE_DOUBLE, powerValue->node.resType.type);
+    EXPECT_EQ(8, powerValue->datum.d);
+    const auto* caseValue = (const SValueNode*)nodesListGetNode(select->pProjectionList, 4);
+    ASSERT_EQ(QUERY_NODE_VALUE, nodeType((const SNode*)caseValue));
+    EXPECT_EQ(7, caseValue->datum.i);
+  });
+  run("SELECT 1 = X'01', 1 IN (b'1', +0x1, -X'01'), ABS(X'05'), "
+      "POWER(X'02', X'03'), CASE WHEN X'01' THEN 7 ELSE 8 END",
+      TSDB_CODE_SUCCESS, PARSER_STAGE_CALC_CONST);
+  ASSERT_TRUE(checked);
+  setCheckDdlFunc(nullptr);
+  run("SELECT 1 WHERE X'01'");
+  run("SELECT CASE 1 WHEN X'01' THEN 7 ELSE 8 END");
+  run("SELECT CASE X'01' WHEN 1 THEN 7 ELSE 8 END");
+  run("SELECT 1 WHERE X'01' IS TRUE AND 1 = b'1'");
+  run("SELECT +0x" + std::string(2 * 65518, '0') + "01");
+  useDb("root", "test");
+  bool checkedColumn = false;
+  bool checkedAfterFold = false;
+  setCheckDdlFunc([&](const SQuery* query, ParserStage stage) {
+    if (stage == PARSER_STAGE_TRANSLATE) checkedColumn = true;
+    if (stage == PARSER_STAGE_CALC_CONST) checkedAfterFold = true;
+    const auto* select = (const SSelectStmt*)query->pRoot;
+    const auto* op = (const SOperatorNode*)nodesListGetNode(select->pProjectionList, 0);
+    ASSERT_EQ(QUERY_NODE_OPERATOR, nodeType((const SNode*)op));
+    ASSERT_EQ(QUERY_NODE_VALUE, nodeType(op->pRight));
+    const auto* value = (const SValueNode*)op->pRight;
+    EXPECT_EQ(TSDB_DATA_TYPE_UBIGINT, value->node.resType.type);
+    EXPECT_EQ(1, value->datum.u);
+    EXPECT_EQ(TSDB_DATA_TYPE_UBIGINT, op->node.resType.type);
+    ASSERT_NE(nullptr, select->pWhere);
+    ASSERT_EQ(QUERY_NODE_OPERATOR, nodeType(select->pWhere));
+    const auto* where = (const SOperatorNode*)select->pWhere;
+    ASSERT_EQ(QUERY_NODE_VALUE, nodeType(where->pRight));
+    const auto* compare = (const SValueNode*)where->pRight;
+    EXPECT_EQ(TSDB_DATA_TYPE_UBIGINT, compare->node.resType.type);
+    EXPECT_EQ(1, compare->datum.u);
+    EXPECT_NE(0, compare->flag & VALUE_FLAG_BINARY_LITERAL);
+  });
+  run("SELECT c1 + X'01' FROM st1 WHERE c1 = X'01'", TSDB_CODE_SUCCESS, PARSER_STAGE_CALC_CONST);
+  ASSERT_TRUE(checkedColumn);
+  ASSERT_TRUE(checkedAfterFold);
+  checkedAfterFold = false;
+  setCheckDdlFunc([&](const SQuery* query, ParserStage stage) {
+    if (stage != PARSER_STAGE_CALC_CONST) return;
+    checkedAfterFold = true;
+    const auto* select = (const SSelectStmt*)query->pRoot;
+    ASSERT_EQ(QUERY_NODE_OPERATOR, nodeType(select->pWhere));
+    const auto* where = (const SOperatorNode*)select->pWhere;
+    ASSERT_EQ(QUERY_NODE_VALUE, nodeType(where->pRight));
+    const auto* compare = (const SValueNode*)where->pRight;
+    EXPECT_EQ(TSDB_DATA_TYPE_UBIGINT, compare->node.resType.type);
+    EXPECT_EQ(1, compare->datum.u);
+    EXPECT_NE(0, compare->flag & VALUE_FLAG_BINARY_LITERAL_RESULT);
+  });
+  for (const char* sql : {"SELECT c1 FROM st1 WHERE c1 = X'01' + 0",
+                          "SELECT c1 FROM st1 WHERE c1 = ABS(X'01')",
+                          "SELECT c1 FROM st1 WHERE c1 = (X'01' + 0) * 1",
+                          "SELECT c1 FROM st1 WHERE c1 = CASE WHEN 1 THEN +X'01' ELSE +X'02' END"}) {
+    SCOPED_TRACE(sql);
+    checkedAfterFold = false;
+    run(sql, TSDB_CODE_SUCCESS, PARSER_STAGE_CALC_CONST);
+    ASSERT_TRUE(checkedAfterFold) << sql;
+  }
+}
+
+TEST_F(ParserInitialCTest, binaryLiteralNumericOverflow) {
+  run("SELECT X'010000000000000000' + 0", TSDB_CODE_TSC_VALUE_OUT_OF_RANGE);
+  run("SELECT +0x10000000000000000", TSDB_CODE_TSC_VALUE_OUT_OF_RANGE);
+  run("SELECT -X'FFFFFFFFFFFFFFFF'", TSDB_CODE_TSC_VALUE_OUT_OF_RANGE, PARSER_STAGE_CALC_CONST);
+  run("SELECT 1 IN (-X'FFFFFFFFFFFFFFFF')", TSDB_CODE_TSC_VALUE_OUT_OF_RANGE);
+}
+
+TEST_F(ParserInitialCTest, binaryLiteralNumericCast) {
+  bool checked = false;
+  setCheckDdlFunc([&](const SQuery* query, ParserStage stage) {
+    if (stage != PARSER_STAGE_TRANSLATE) return;
+    checked = true;
+    const auto* select = (const SSelectStmt*)query->pRoot;
+    ASSERT_EQ(6, LIST_LENGTH(select->pProjectionList));
+    const int32_t types[] = {TSDB_DATA_TYPE_TINYINT, TSDB_DATA_TYPE_UBIGINT, TSDB_DATA_TYPE_DOUBLE,
+                             TSDB_DATA_TYPE_BOOL, TSDB_DATA_TYPE_BIGINT, TSDB_DATA_TYPE_UBIGINT};
+    for (int32_t i = 0; i < 6; ++i) {
+      const SNode* node = nodesListGetNode(select->pProjectionList, i);
+      ASSERT_EQ(QUERY_NODE_VALUE, nodeType(node)) << i;
+      const auto* value = (const SValueNode*)node;
+      EXPECT_EQ(types[i], value->node.resType.type) << i;
+      EXPECT_NE(0, value->flag & VALUE_FLAG_BINARY_LITERAL_RESULT) << i;
+      char* json = nullptr;
+      ASSERT_EQ(TSDB_CODE_SUCCESS, nodesNodeToString(node, false, &json, nullptr));
+      SNode* restored = nullptr;
+      int32_t code = nodesStringToNode(json, &restored);
+      taosMemoryFree(json);
+      ASSERT_EQ(TSDB_CODE_SUCCESS, code);
+      ASSERT_NE(nullptr, restored);
+      const auto* restoredValue = (const SValueNode*)restored;
+      EXPECT_EQ(value->node.resType.type, restoredValue->node.resType.type) << i;
+      EXPECT_EQ(value->datum.u, restoredValue->datum.u) << i;
+      EXPECT_NE(0, restoredValue->flag & VALUE_FLAG_BINARY_LITERAL_RESULT) << i;
+      nodesDestroyNode(restored);
+    }
+    EXPECT_STREQ("narrow_value", ((const SValueNode*)nodesListGetNode(select->pProjectionList, 0))->node.userAlias);
+    EXPECT_EQ(-81, ((const SValueNode*)nodesListGetNode(select->pProjectionList, 0))->datum.i);
+    EXPECT_EQ(UINT64_MAX, ((const SValueNode*)nodesListGetNode(select->pProjectionList, 1))->datum.u);
+    EXPECT_EQ(431.0, ((const SValueNode*)nodesListGetNode(select->pProjectionList, 2))->datum.d);
+    EXPECT_TRUE(((const SValueNode*)nodesListGetNode(select->pProjectionList, 3))->datum.b);
+    EXPECT_EQ(0, ((const SValueNode*)nodesListGetNode(select->pProjectionList, 4))->datum.i);
+    EXPECT_EQ(1, ((const SValueNode*)nodesListGetNode(select->pProjectionList, 5))->datum.u);
+  });
+  run("SELECT CAST(X'01AF' AS TINYINT) AS narrow_value, CAST(X'FFFFFFFFFFFFFFFF' AS BIGINT UNSIGNED), "
+      "CAST(0x1AF AS DOUBLE), CAST(b'1' AS BOOL), CAST(X'' AS BIGINT), "
+      "CAST(X'000000000000000001' AS BIGINT UNSIGNED)");
+  ASSERT_TRUE(checked);
+  setCheckDdlFunc(nullptr);
+  run("SELECT CAST(X'010000000000000000' AS BIGINT)", TSDB_CODE_TSC_VALUE_OUT_OF_RANGE);
+  run("SELECT CAST(X'010000000000000000' AS DOUBLE)", TSDB_CODE_TSC_VALUE_OUT_OF_RANGE);
+  run("SELECT CAST(0x" + std::string(2 * 65518, '0') + "01 AS BIGINT)");
+  run("SELECT CAST('10' AS INT), CAST(10 AS DOUBLE)");
+}
+
+TEST_F(ParserInitialCTest, binaryLiteralStringCasts) {
+  bool checked = false;
+  setCheckDdlFunc([&](const SQuery* query, ParserStage stage) {
+    if (stage != PARSER_STAGE_TRANSLATE) return;
+    checked = true;
+    const auto* select = (const SSelectStmt*)query->pRoot;
+    const int8_t types[] = {TSDB_DATA_TYPE_VARCHAR, TSDB_DATA_TYPE_NCHAR, TSDB_DATA_TYPE_VARBINARY,
+                            TSDB_DATA_TYPE_BLOB, TSDB_DATA_TYPE_VARCHAR, TSDB_DATA_TYPE_NCHAR};
+    const std::string expected[] = {std::string("A\0B", 3), std::string("A\0\0\0\0\0\0\0", 8),
+                                    std::string("\0\xff", 2), std::string("\0\xff", 2),
+                                    std::string("A", 1), std::string()};
+    ASSERT_EQ(6, LIST_LENGTH(select->pProjectionList));
+    for (int i = 0; i < 6; ++i) {
+      const auto* value = (const SValueNode*)nodesListGetNode(select->pProjectionList, i);
+      ASSERT_EQ(QUERY_NODE_VALUE, nodeType(value)) << i;
+      ASSERT_EQ(types[i], value->node.resType.type) << i;
+      ASSERT_NE(nullptr, value->datum.p);
+      EXPECT_NE(0, value->flag & VALUE_FLAG_BINARY_LITERAL_RESULT);
+      const bool blob = types[i] == TSDB_DATA_TYPE_BLOB;
+      const size_t length = blob ? blobDataLen(value->datum.p) : varDataLen(value->datum.p);
+      const char* data = blob ? blobDataVal(value->datum.p) : varDataVal(value->datum.p);
+      ASSERT_EQ(expected[i].size(), length) << i;
+      EXPECT_EQ(0, memcmp(expected[i].data(), data, length)) << i;
+    }
+    EXPECT_STREQ("text_value", ((const SValueNode*)nodesListGetNode(select->pProjectionList, 0))->node.userAlias);
+  });
+  run("SELECT CAST(X'410042' AS VARCHAR(3)) AS text_value, CAST(X'410042' AS NCHAR(2)), "
+      "CAST(X'00FF' AS VARBINARY(2)), CAST(X'00FF' AS BLOB), "
+      "CAST(X'41E4B8AD' AS VARCHAR(3)), CAST(X'' AS NCHAR(1))");
+  ASSERT_TRUE(checked);
+  setCheckDdlFunc(nullptr);
+  run("SELECT CAST(X'0102' AS VARBINARY(1))", TSDB_CODE_PAR_VALUE_TOO_LONG);
+  run("SELECT CAST(X'FF' AS VARCHAR(1))", TSDB_CODE_CHARSET_CONVERT_ERROR);
+  run("SELECT CAST(X'FF' AS NCHAR(1))", TSDB_CODE_SCALAR_CONVERT_NCHAR_ERROR);
+  run("SELECT CAST(X'41FF' AS VARCHAR(1))", TSDB_CODE_CHARSET_CONVERT_ERROR);
+  run("SELECT CAST(X'41FF' AS NCHAR(1))", TSDB_CODE_SCALAR_CONVERT_NCHAR_ERROR);
+  run("SELECT CAST(X'01' AS VARBINARY(0))", TSDB_CODE_FUNC_FUNTION_ERROR);
+}
+
+TEST_F(ParserInitialCTest, binaryLiteralDecimalCast) {
+  bool checked = false;
+  setCheckDdlFunc([&](const SQuery* query, ParserStage stage) {
+    if (stage != PARSER_STAGE_TRANSLATE) return;
+    checked = true;
+    const auto* select = (const SSelectStmt*)query->pRoot;
+    for (int32_t i = 0; i < 2; ++i) {
+      const SNode* node = nodesListGetNode(select->pProjectionList, i);
+      ASSERT_EQ(QUERY_NODE_VALUE, nodeType(node));
+      const auto* value = (const SValueNode*)node;
+      EXPECT_EQ(i == 0 ? TSDB_DATA_TYPE_DECIMAL64 : TSDB_DATA_TYPE_DECIMAL, value->node.resType.type);
+      EXPECT_NE(0, value->flag & VALUE_FLAG_BINARY_LITERAL_RESULT);
+      for (int mode : {0, 1}) {
+        SNode* restored = nullptr;
+        if (mode == 0) {
+          char* json = nullptr;
+          ASSERT_EQ(TSDB_CODE_SUCCESS, nodesNodeToString(node, false, &json, nullptr));
+          int32_t code = nodesStringToNode(json, &restored);
+          taosMemoryFree(json);
+          ASSERT_EQ(TSDB_CODE_SUCCESS, code);
+        } else {
+          char* msg = nullptr;
+          int32_t len = 0;
+          ASSERT_EQ(TSDB_CODE_SUCCESS, nodesNodeToMsg(node, &msg, &len));
+          int32_t code = nodesMsgToNode(msg, len, &restored);
+          taosMemoryFree(msg);
+          ASSERT_EQ(TSDB_CODE_SUCCESS, code);
+        }
+        ASSERT_NE(nullptr, restored);
+        auto* result = (SValueNode*)restored;
+        char text[128] = {0};
+        ASSERT_EQ(TSDB_CODE_SUCCESS, decimalToStr(nodesGetValueFromNode(result), result->node.resType.type,
+                                                   result->node.resType.precision, result->node.resType.scale,
+                                                   text, sizeof(text)));
+        EXPECT_STREQ("431.00", text);
+        nodesDestroyNode(restored);
+      }
+    }
+  });
+  run("SELECT CAST(X'01AF' AS DECIMAL(10,2)), CAST(X'01AF' AS DECIMAL(20,2))");
+  ASSERT_TRUE(checked);
+  setCheckDdlFunc(nullptr);
+  run("SELECT CAST(X'010000000000000000' AS DECIMAL(20,0))", TSDB_CODE_TSC_VALUE_OUT_OF_RANGE);
+}
+
+TEST_F(ParserInitialCTest, binaryLiteralCastNestedExpressions) {
+  useDb("root", "test");
+  bool checked = false;
+  setCheckDdlFunc([&](const SQuery* query, ParserStage stage) {
+    if (stage != PARSER_STAGE_TRANSLATE) return;
+    checked = true;
+    const auto* select = (const SSelectStmt*)query->pRoot;
+    const auto* op = (const SOperatorNode*)nodesListGetNode(select->pProjectionList, 0);
+    ASSERT_EQ(QUERY_NODE_OPERATOR, nodeType((const SNode*)op));
+    ASSERT_EQ(QUERY_NODE_VALUE, nodeType(op->pRight));
+    const auto* cast = (const SValueNode*)op->pRight;
+    EXPECT_EQ(TSDB_DATA_TYPE_INT, cast->node.resType.type);
+    EXPECT_EQ(5, cast->datum.i);
+    EXPECT_NE(0, cast->flag & VALUE_FLAG_BINARY_LITERAL_RESULT);
+    const auto* timestamp = (const SValueNode*)nodesListGetNode(select->pProjectionList, 1);
+    ASSERT_EQ(QUERY_NODE_VALUE, nodeType((const SNode*)timestamp));
+    EXPECT_EQ(TSDB_DATA_TYPE_TIMESTAMP, timestamp->node.resType.type);
+    EXPECT_EQ(256, timestamp->datum.i);
+  });
+  run("SELECT c1 + CAST(X'05' AS INT), CAST(X'0100' AS TIMESTAMP) FROM st1");
+  ASSERT_TRUE(checked);
+}
+
+TEST_F(ParserInitialCTest, binaryLiteralConstantByteComparison) {
+  const bool expected[] = {true, false, true, true, true, false, true, true, false};
+  bool checked = false;
+  setCheckDdlFunc([&](const SQuery* query, ParserStage stage) {
+    if (stage != PARSER_STAGE_TRANSLATE) return;
+    checked = true;
+    const auto* select = (const SSelectStmt*)query->pRoot;
+    ASSERT_EQ(9, LIST_LENGTH(select->pProjectionList));
+    for (int32_t i = 0; i < 9; ++i) {
+      const SNode* node = nodesListGetNode(select->pProjectionList, i);
+      ASSERT_EQ(QUERY_NODE_VALUE, nodeType(node)) << i;
+      const auto* value = (const SValueNode*)node;
+      EXPECT_EQ(TSDB_DATA_TYPE_BOOL, value->node.resType.type) << i;
+      EXPECT_EQ(expected[i], value->datum.b) << i;
+      EXPECT_NE(0, value->flag & VALUE_FLAG_BINARY_LITERAL_RESULT) << i;
+    }
+    EXPECT_STREQ("same_bytes", ((const SValueNode*)nodesListGetNode(select->pProjectionList, 0))->node.userAlias);
+  });
+  run("SELECT X'000100FF' = 0x000100FF AS same_bytes, X'0001' = X'01', "
+      "X'' < X'00', X'00FF' < X'0100', X'FF' > X'7F', X'FF' <= X'7F', "
+      "X'01' >= b'1', X'00' != X'', X'0100' < X'01'");
+  ASSERT_TRUE(checked);
+}
+
+TEST_F(ParserInitialCTest, binaryLiteralMixedByteComparison) {
+  const bool expected[] = {true, true, true, true, true, true, false};
+  bool checked = false;
+  setCheckDdlFunc([&](const SQuery* query, ParserStage stage) {
+    if (stage != PARSER_STAGE_CALC_CONST) return;
+    checked = true;
+    const auto* select = (const SSelectStmt*)query->pRoot;
+    for (int32_t i = 0; i < 7; ++i) {
+      const SNode* node = nodesListGetNode(select->pProjectionList, i);
+      ASSERT_EQ(QUERY_NODE_VALUE, nodeType(node)) << i;
+      const auto* value = (const SValueNode*)node;
+      EXPECT_EQ(TSDB_DATA_TYPE_BOOL, value->node.resType.type) << i;
+      EXPECT_EQ(expected[i], value->datum.b) << i;
+    }
+  });
+  run("SELECT X'41' = 'A', 'A' = X'41', "
+      "X'41000000' = CAST('A' AS NCHAR(1)), X'41' != CAST('A' AS NCHAR(1)), "
+      "X'' < 'A', X'FF' > 'A', X'41' = CAST('A' AS NCHAR(1))",
+      TSDB_CODE_SUCCESS, PARSER_STAGE_CALC_CONST);
+  ASSERT_TRUE(checked);
+}
+
+TEST_F(ParserInitialCTest, binaryLiteralMembershipAndCase) {
+  const bool expected[] = {true, false, true, true};
+  bool checked = false;
+  setCheckDdlFunc([&](const SQuery* query, ParserStage stage) {
+    if (stage != PARSER_STAGE_CALC_CONST) return;
+    checked = true;
+    const auto* select = (const SSelectStmt*)query->pRoot;
+    for (int32_t i = 0; i < 4; ++i) {
+      const auto* value = (const SValueNode*)nodesListGetNode(select->pProjectionList, i);
+      ASSERT_EQ(QUERY_NODE_VALUE, nodeType(value)) << i;
+      EXPECT_EQ(expected[i], value->datum.b) << i;
+    }
+    const auto* nullValue = (const SValueNode*)nodesListGetNode(select->pProjectionList, 4);
+    ASSERT_EQ(QUERY_NODE_VALUE, nodeType(nullValue));
+    EXPECT_TRUE(nullValue->isNull);
+  });
+  run("SELECT X'41' IN ('A', X'42'), X'41' NOT IN ('A', X'42'), "
+      "CAST('A' AS NCHAR(1)) IN (X'41000000'), "
+      "(CASE 'A' WHEN X'41' THEN 1 ELSE 0 END) = 1, "
+      "X'42' IN ('A', NULL)", TSDB_CODE_SUCCESS, PARSER_STAGE_CALC_CONST);
+  ASSERT_TRUE(checked);
+}
+
+TEST_F(ParserInitialCTest, binaryLiteralConstantByteFunctions) {
+  const int64_t expected[] = {0, 4, 2, 1, 16, 8};
+  bool checked = false;
+  setCheckDdlFunc([&](const SQuery* query, ParserStage stage) {
+    if (stage != PARSER_STAGE_TRANSLATE) return;
+    checked = true;
+    const auto* select = (const SSelectStmt*)query->pRoot;
+    ASSERT_EQ(6, LIST_LENGTH(select->pProjectionList));
+    for (int32_t i = 0; i < 6; ++i) {
+      const SNode* node = nodesListGetNode(select->pProjectionList, i);
+      ASSERT_EQ(QUERY_NODE_VALUE, nodeType(node)) << i;
+      const auto* value = (const SValueNode*)node;
+      EXPECT_EQ(TSDB_DATA_TYPE_BIGINT, value->node.resType.type) << i;
+      EXPECT_EQ(expected[i], value->datum.i) << i;
+      EXPECT_NE(0, value->flag & VALUE_FLAG_BINARY_LITERAL_RESULT) << i;
+      char* json = nullptr;
+      ASSERT_EQ(TSDB_CODE_SUCCESS, nodesNodeToString(node, false, &json, nullptr));
+      SNode* restored = nullptr;
+      int32_t code = nodesStringToNode(json, &restored);
+      taosMemoryFree(json);
+      ASSERT_EQ(TSDB_CODE_SUCCESS, code);
+      ASSERT_NE(nullptr, restored);
+      const auto* restoredValue = (const SValueNode*)restored;
+      EXPECT_EQ(expected[i], restoredValue->datum.i) << i;
+      EXPECT_NE(0, restoredValue->flag & VALUE_FLAG_BINARY_LITERAL_RESULT) << i;
+      nodesDestroyNode(restored);
+    }
+  });
+  run("SELECT LENGTH(X''), LENGTH(X'000100FF'), OCTET_LENGTH(X'00FF'), "
+      "CHAR_LENGTH(b'1'), BIT_LENGTH(X'0001'), BIT_COUNT(X'FF00')");
+  ASSERT_TRUE(checked);
+  setCheckDdlFunc(nullptr);
+  run("SELECT LENGTH(0x" + std::string(2 * 65517, '0') + ")");
+  run("SELECT LENGTH(0x" + std::string(2 * 65518, '0') + ")", TSDB_CODE_PAR_VALUE_TOO_LONG);
+  useDb("root", "test");
+  run("SELECT c1 + LENGTH(X'00FF') FROM st1");
+}
+
+TEST_F(ParserInitialCTest, binaryLiteralStringFunctionResults) {
+  bool checked = false;
+  setCheckDdlFunc([&](const SQuery* query, ParserStage stage) {
+    if (stage != PARSER_STAGE_TRANSLATE) return;
+    checked = true;
+    const auto* select = (const SSelectStmt*)query->pRoot;
+    const int8_t types[] = {TSDB_DATA_TYPE_VARBINARY, TSDB_DATA_TYPE_VARCHAR, TSDB_DATA_TYPE_VARBINARY};
+    const std::string expected[] = {std::string("\0\xff", 2), "0001FF", ""};
+    ASSERT_EQ(4, LIST_LENGTH(select->pProjectionList));
+    for (int32_t i = 0; i < 3; ++i) {
+      const SNode* node = nodesListGetNode(select->pProjectionList, i);
+      ASSERT_EQ(QUERY_NODE_VALUE, nodeType(node)) << i;
+      const auto* value = (const SValueNode*)node;
+      ASSERT_EQ(types[i], value->node.resType.type) << i;
+      ASSERT_NE(nullptr, value->datum.p);
+      EXPECT_NE(0, value->flag & VALUE_FLAG_BINARY_LITERAL_RESULT);
+      for (int mode : {0, 1, 2}) {
+        SNode* restored = nullptr;
+        if (mode == 0) {
+          ASSERT_EQ(TSDB_CODE_SUCCESS, nodesCloneNode(node, &restored));
+        } else if (mode == 1) {
+          char* json = nullptr;
+          ASSERT_EQ(TSDB_CODE_SUCCESS, nodesNodeToString(node, false, &json, nullptr));
+          int32_t code = nodesStringToNode(json, &restored);
+          taosMemoryFree(json);
+          ASSERT_EQ(TSDB_CODE_SUCCESS, code);
+        } else {
+          char* msg = nullptr;
+          int32_t len = 0;
+          ASSERT_EQ(TSDB_CODE_SUCCESS, nodesNodeToMsg(node, &msg, &len));
+          int32_t code = nodesMsgToNode(msg, len, &restored);
+          taosMemoryFree(msg);
+          ASSERT_EQ(TSDB_CODE_SUCCESS, code);
+        }
+        ASSERT_NE(nullptr, restored);
+        const auto* result = (const SValueNode*)restored;
+        EXPECT_EQ(types[i], result->node.resType.type);
+        ASSERT_NE(nullptr, result->datum.p);
+        ASSERT_EQ(expected[i].size(), varDataLen(result->datum.p));
+        EXPECT_EQ(0, memcmp(expected[i].data(), varDataVal(result->datum.p), expected[i].size()));
+        nodesDestroyNode(restored);
+      }
+    }
+    const auto* nullValue = (const SValueNode*)nodesListGetNode(select->pProjectionList, 3);
+    ASSERT_EQ(QUERY_NODE_VALUE, nodeType(nullValue));
+    EXPECT_TRUE(nullValue->isNull);
+    EXPECT_STREQ("decoded", ((const SValueNode*)nodesListGetNode(select->pProjectionList, 0))->node.userAlias);
+  });
+  run("SELECT UNHEX(X'30304646') AS decoded, HEX(X'0001FF'), UNHEX(X''), UNHEX(X'475A')");
+  ASSERT_TRUE(checked);
+}
+
+TEST_F(ParserInitialCTest, binaryLiteralStringFunctionExpressions) {
+  bool checked = false;
+  setCheckDdlFunc([&](const SQuery* query, ParserStage stage) {
+    if (stage != PARSER_STAGE_CALC_CONST) return;
+    checked = true;
+    const auto* select = (const SSelectStmt*)query->pRoot;
+    const auto* value = (const SValueNode*)nodesListGetNode(select->pProjectionList, 0);
+    ASSERT_EQ(QUERY_NODE_VALUE, nodeType(value));
+    ASSERT_EQ(TSDB_DATA_TYPE_VARCHAR, value->node.resType.type);
+    ASSERT_NE(nullptr, value->datum.p);
+    ASSERT_EQ(4, varDataLen(value->datum.p));
+    EXPECT_EQ(0, memcmp("00FF", varDataVal(value->datum.p), 4));
+  });
+  run("SELECT HEX(UNHEX(X'30304646'))", TSDB_CODE_SUCCESS, PARSER_STAGE_CALC_CONST);
+  ASSERT_TRUE(checked);
+  setCheckDdlFunc(nullptr);
+  useDb("root", "test");
+  run("SELECT SHA2(X'410042', c1) FROM st1");
+  run("SELECT SHA2(X'410042', X'0100')");
+  run("SELECT SHA2(X'410042', X'0100' + c1) FROM st1");
+  run("SELECT CONCAT(X'01', X'02')", TSDB_CODE_OPS_NOT_SUPPORT);
+}
+
+TEST_F(ParserInitialCTest, binaryLiteralHexFunctionBoundaries) {
+  bool checked = false;
+  setCheckDdlFunc([&](const SQuery* query, ParserStage stage) {
+    if (stage != PARSER_STAGE_TRANSLATE) return;
+    checked = true;
+    const auto* select = (const SSelectStmt*)query->pRoot;
+    const SNode* node = nodesListGetNode(select->pProjectionList, 0);
+    ASSERT_EQ(QUERY_NODE_VALUE, nodeType(node));
+    const auto* value = (const SValueNode*)node;
+    ASSERT_FALSE(value->isNull);
+    ASSERT_EQ(65516, varDataLen(value->datum.p));
+    char* msg = nullptr;
+    int32_t len = 0;
+    ASSERT_EQ(TSDB_CODE_SUCCESS, nodesNodeToMsg(node, &msg, &len));
+    SNode* restored = nullptr;
+    int32_t code = nodesMsgToNode(msg, len, &restored);
+    taosMemoryFree(msg);
+    ASSERT_EQ(TSDB_CODE_SUCCESS, code);
+    ASSERT_NE(nullptr, restored);
+    const auto* result = (const SValueNode*)restored;
+    ASSERT_NE(nullptr, result->datum.p);
+    EXPECT_EQ(65516, varDataLen(result->datum.p));
+    EXPECT_EQ(0, memcmp(varDataVal(value->datum.p), varDataVal(result->datum.p), 65516));
+    nodesDestroyNode(restored);
+  });
+  run("SELECT HEX(0x" + std::string(2 * 32758, 'f') + ")");
+  ASSERT_TRUE(checked);
+}
+
+TEST_F(ParserInitialCTest, binaryLiteralNumericPlanRoundTrip) {
+  useDb("root", "test");
+  uint64_t expected = 0;
+  bool checked = false;
+  setCheckDdlFunc([&](const SQuery* query, ParserStage stage) {
+    if (stage != PARSER_STAGE_TRANSLATE) return;
+    checked = true;
+    const auto* select = (const SSelectStmt*)query->pRoot;
+    const auto* op = (const SOperatorNode*)nodesListGetNode(select->pProjectionList, 0);
+    ASSERT_EQ(QUERY_NODE_VALUE, nodeType(op->pRight));
+    char* json = nullptr;
+    int32_t length = 0;
+    ASSERT_EQ(TSDB_CODE_SUCCESS, nodesNodeToString(op->pRight, false, &json, &length));
+    SNode* restored = nullptr;
+    int32_t code = nodesStringToNode(json, &restored);
+    taosMemoryFree(json);
+    ASSERT_EQ(TSDB_CODE_SUCCESS, code);
+    ASSERT_NE(nullptr, restored);
+    const auto* value = (const SValueNode*)restored;
+    EXPECT_EQ(TSDB_DATA_TYPE_UBIGINT, value->node.resType.type);
+    EXPECT_EQ(expected, value->datum.u);
+    EXPECT_NE(0, value->flag & VALUE_FLAG_BINARY_LITERAL);
+    nodesDestroyNode(restored);
+  });
+  for (const auto& test : {std::make_pair("SELECT c1 + X'00' FROM st1", uint64_t{0}),
+                           std::make_pair("SELECT c1 + X'8000000000000000' FROM st1", uint64_t{1} << 63),
+                           std::make_pair("SELECT c1 + X'FFFFFFFFFFFFFFFF' FROM st1", UINT64_MAX)}) {
+    checked = false;
+    expected = test.second;
+    run(test.first);
+    ASSERT_TRUE(checked) << test.first;
+  }
+}
+
+TEST_F(ParserInitialCTest, legacyHexAndBinaryTagParsing) {
+  useDb("root", "test");
+  run("CREATE TABLE IF NOT EXISTS t1 USING st1 TAGS(0x01, 'wxy', NOW)");
+  run("CREATE TABLE IF NOT EXISTS t1 USING st1 TAGS(+0b01, 'wxy', NOW)");
+}
+
+TEST(ParseMetaCacheTest, scopedVstRefsPreserveOuterResultsAndErrors) {
+  SParseMetaCache outer = {};
+  SParseMetaCache inner = {};
+  inner.pVStbRefParent = &outer;
+  SName name = {};
+  const char key[] = "0.db.leaf";
+  ASSERT_EQ(0, tNameFromString(&name, key, T_NAME_ACCT | T_NAME_DB | T_NAME_TABLE));
+  SArray* refs = nullptr;
+  EXPECT_EQ(TSDB_CODE_PAR_TABLE_NOT_EXIST, getVStbRefDbsFromCache(&inner, &name, &refs));
+
+  ASSERT_EQ(0, reserveVStbRefDbsInCache(0, "db", "leaf", &outer));
+  unique_ptr<SHashObj, decltype(&taosHashCleanup)> outerHash(outer.pVStbRefDbs, taosHashCleanup);
+  ASSERT_EQ(0, reserveVStbRefDbsInCache(0, "db", "leaf", &inner));
+  unique_ptr<SHashObj, decltype(&taosHashCleanup)> innerHash(inner.pVStbRefDbs, taosHashCleanup);
+  SArray outerRefs = {};
+  SMetaRes outerResult = {};
+  outerResult.pRes = &outerRefs;
+  SMetaRes* entry = &outerResult;
+  ASSERT_EQ(0, taosHashPut(outerHash.get(), key, sizeof(key) - 1, &entry, sizeof(entry)));
+  ASSERT_EQ(0, getVStbRefDbsFromCache(&inner, &name, &refs));
+  EXPECT_EQ(&outerRefs, refs);
+
+  SMetaRes innerResult = {};
+  innerResult.code = TSDB_CODE_PAR_INTERNAL_ERROR;
+  entry = &innerResult;
+  ASSERT_EQ(0, taosHashPut(innerHash.get(), key, sizeof(key) - 1, &entry, sizeof(entry)));
+  EXPECT_EQ(TSDB_CODE_PAR_INTERNAL_ERROR, getVStbRefDbsFromCache(&inner, &name, &refs));
+  EXPECT_EQ(0, getVStbRefDbsFromCache(&outer, &name, &refs));
+  EXPECT_EQ(&outerRefs, refs);
+}
+
+TEST_F(ParserInitialCTest, referenceMetadataDupOwnsExtension) {
+  using MetaGuard = unique_ptr<STableMeta, decltype(&queryFreeTableMeta)>;
+  MetaGuard source((STableMeta*)taosMemoryCalloc(1, sizeof(STableMeta) + 2 * sizeof(SSchema)), queryFreeTableMeta);
+  ASSERT_NE(source, nullptr);
+  source->tableType = TSDB_VIRTUAL_NORMAL_TABLE;
+  source->tableInfo.numOfColumns = 2;
+  SVtableReferenceExt* pExt = &source->referenceExt;
+  pExt->pReferences = (SReferenceEntry*)taosMemoryCalloc(1, sizeof(SReferenceEntry));
+  pExt->pBindings = (SVtableBindingLink*)taosMemoryCalloc(1, sizeof(SVtableBindingLink));
+  pExt->pDeclarations = (SVtableDeclOrder*)taosMemoryCalloc(1, sizeof(SVtableDeclOrder));
+  ASSERT_NE(pExt->pReferences, nullptr);
+  ASSERT_NE(pExt->pBindings, nullptr);
+  ASSERT_NE(pExt->pDeclarations, nullptr);
+  pExt->nReferences = pExt->nBindings = pExt->nDeclarations = 1;
+  tstrncpy(pExt->pReferences[0].alias, "r", TSDB_COL_NAME_LEN);
+  tstrncpy(pExt->pReferences[0].sourceName, "src", sizeof(pExt->pReferences[0].sourceName));
+  tstrncpy(pExt->pReferences[0].objectName, "samples", TSDB_TABLE_NAME_LEN);
+  tstrncpy(pExt->pReferences[0].timeColumn, "event_time", TSDB_COL_NAME_LEN);
+  pExt->pBindings[0].colId = 2;
+  pExt->pBindings[0].bindingKind = VTABLE_BINDING_REFERENCE;
+  tstrncpy(pExt->pBindings[0].alias, "r", TSDB_COL_NAME_LEN);
+  pExt->pDeclarations[0].bindingKind = VTABLE_BINDING_REFERENCE;
+  tstrncpy(pExt->pDeclarations[0].alias, "r", TSDB_COL_NAME_LEN);
+
+  MetaGuard copy(tableMetaDup(source.get()), queryFreeTableMeta);
+  ASSERT_NE(copy, nullptr);
+  EXPECT_NE(copy->referenceExt.pReferences, pExt->pReferences);
+  EXPECT_NE(copy->referenceExt.pBindings, pExt->pBindings);
+  EXPECT_NE(copy->referenceExt.pDeclarations, pExt->pDeclarations);
+  EXPECT_STREQ(copy->referenceExt.pReferences[0].timeColumn, "event_time");
+  copy.reset();
+  EXPECT_STREQ(pExt->pReferences[0].timeColumn, "event_time");
+  EXPECT_STREQ(pExt->pBindings[0].alias, "r");
+}
+
+TEST_F(ParserInitialCTest, referenceDeclarationAst) {
+  QueryGuard query = parseInitialSql(
+      "CREATE VTABLE v_reference (ts TIMESTAMP, value DOUBLE FROM r.value, "
+      "local_value DOUBLE FROM test.r.value) "
+      "REFERENCE r AS sqlsrc.telemetry.dbo.samples TIMESTAMP EventTime "
+      "SERIES s AS influx.db.cpu (site='beijing')");
+  ASSERT_NE(query, nullptr);
+  const SCreateVTableStmt* pStmt = (const SCreateVTableStmt*)query->pRoot;
+  ASSERT_EQ(nodeType(pStmt), QUERY_NODE_CREATE_VIRTUAL_TABLE_STMT);
+  ASSERT_EQ(LIST_LENGTH(pStmt->pSeriesList), 2);
+  const SReferenceDeclNode* pDecl = (const SReferenceDeclNode*)nodesListGetNode(pStmt->pSeriesList, 0);
+  ASSERT_EQ(nodeType(pDecl), QUERY_NODE_REFERENCE_DECL);
+  EXPECT_STREQ(pDecl->entry.alias, "r");
+  EXPECT_STREQ(pDecl->entry.sourceName, "sqlsrc");
+  EXPECT_STREQ(pDecl->entry.dbName, "telemetry");
+  EXPECT_STREQ(pDecl->entry.schemaName, "dbo");
+  EXPECT_STREQ(pDecl->entry.objectName, "samples");
+  EXPECT_STREQ(pDecl->entry.timeColumn, "EventTime");
+  const SColumnOptions* pAlias = (const SColumnOptions*)((SColumnDefNode*)nodesListGetNode(pStmt->pCols, 1))->pOptions;
+  const SColumnOptions* pLocal = (const SColumnOptions*)((SColumnDefNode*)nodesListGetNode(pStmt->pCols, 2))->pOptions;
+  EXPECT_EQ(pAlias->refPathParts, 2);
+  EXPECT_EQ(pLocal->refPathParts, 3);
+  SNode* pClone = nullptr;
+  ASSERT_EQ(nodesCloneNode((const SNode*)pDecl, &pClone), TSDB_CODE_SUCCESS);
+  EXPECT_TRUE(nodesEqualNode((const SNode*)pDecl, pClone));
+  nodesDestroyNode(pClone);
+  char* json = nullptr;
+  int32_t length = 0;
+  ASSERT_EQ(nodesNodeToString((const SNode*)pDecl, false, &json, &length), TSDB_CODE_SUCCESS);
+  SNode* pRestored = nullptr;
+  ASSERT_EQ(nodesStringToNode(json, &pRestored), TSDB_CODE_SUCCESS);
+  EXPECT_TRUE(nodesEqualNode((const SNode*)pDecl, pRestored));
+  nodesDestroyNode(pRestored);
+  taosMemoryFree(json);
+  char* message = nullptr;
+  int32_t messageLength = 0;
+  ASSERT_EQ(nodesNodeToMsg((const SNode*)pDecl, &message, &messageLength), TSDB_CODE_SUCCESS);
+  pRestored = nullptr;
+  ASSERT_EQ(nodesMsgToNode(message, messageLength, &pRestored), TSDB_CODE_SUCCESS);
+  EXPECT_TRUE(nodesEqualNode((const SNode*)pDecl, pRestored));
+  nodesDestroyNode(pRestored);
+  taosMemoryFree(message);
+}
+
+TEST_F(ParserInitialCTest, referenceMixedQuotedSeriesIdentifiers) {
+  char sql[] =
+      "CREATE VTABLE v_mixed (ts TIMESTAMP, value DOUBLE FROM r.value) "
+      "SERIES `S1` AS `influx``source`.`Metrics`.`cpu.load` (site='beijing') "
+      "REFERENCE r AS sqlsrc.telemetry.samples TIMESTAMP event_time";
+  QueryGuard query = parseInitialSql(sql);
+  ASSERT_NE(query, nullptr);
+  const auto* statement = reinterpret_cast<const SCreateVTableStmt*>(query->pRoot);
+  ASSERT_EQ(LIST_LENGTH(statement->pSeriesList), 2);
+  const auto* series = reinterpret_cast<const SSeriesDeclNode*>(nodesListGetNode(statement->pSeriesList, 0));
+  ASSERT_EQ(nodeType(series), QUERY_NODE_SERIES_DECL);
+  EXPECT_STREQ(series->alias, "S1");
+  EXPECT_STREQ(series->sourceName, "influx`source");
+  EXPECT_STREQ(series->dbName, "Metrics");
+  EXPECT_STREQ(series->measurementName, "cpu.load");
+}
+
+TEST_F(ParserInitialCTest, referenceAlterSyntax) {
+  const char* statements[] = {
+      "ALTER VTABLE v ADD REFERENCE r AS sqlsrc.telemetry.dbo.samples TIMESTAMP `EventTime`",
+      "ALTER VTABLE v MODIFY REFERENCE r AS sqlsrc.telemetry.dbo.samples TIMESTAMP `CollectedAt`",
+      "ALTER VTABLE v REMOVE REFERENCE r"};
+  const int8_t actions[] = {TSDB_ALTER_TABLE_ADD_REFERENCE, TSDB_ALTER_TABLE_MODIFY_REFERENCE,
+                            TSDB_ALTER_TABLE_REMOVE_REFERENCE};
+  for (size_t i = 0; i < sizeof(actions) / sizeof(actions[0]); ++i) {
+    QueryGuard query = parseInitialSql(statements[i]);
+    ASSERT_NE(query, nullptr);
+    const SAlterTableStmt* pStmt = (const SAlterTableStmt*)query->pRoot;
+    EXPECT_EQ(pStmt->alterType, actions[i]);
+  }
+  {
+    QueryGuard query = parseInitialSql(
+        "CREATE VTABLE v (ts TIMESTAMP) REFERENCE `RefA` AS `src`.`db`.`schema`.`T` TIMESTAMP `EventTime`");
+    ASSERT_NE(query, nullptr);
+    const SCreateVTableStmt* pStmt = (const SCreateVTableStmt*)query->pRoot;
+    const SReferenceDeclNode* pDecl = (const SReferenceDeclNode*)nodesListGetNode(pStmt->pSeriesList, 0);
+    EXPECT_STREQ(pDecl->entry.alias, "RefA");
+    EXPECT_STREQ(pDecl->entry.objectName, "T");
+    EXPECT_STREQ(pDecl->entry.timeColumn, "EventTime");
+  }
+  runParseOnly("CREATE VTABLE v (ts TIMESTAMP) REFERENCE r AS src.db.t", TSDB_CODE_PAR_INCOMPLETE_SQL);
+  runParseOnly("CREATE VTABLE v (ts TIMESTAMP) REFERENCE r AS src.db.t TIMESTAMP now()", TSDB_CODE_PAR_SYNTAX_ERROR);
+  runParseOnly("CREATE VTABLE v (ts TIMESTAMP) REFERENCE r AS src.db.schema.t.extra.column TIMESTAMP ts",
+               TSDB_CODE_PAR_SYNTAX_ERROR);
+}
+
+TEST_F(ParserInitialCTest, createVSubTableBatchAst) {
+  {
+    QueryGuard query = parseInitialSql(
+        "CREATE VTABLE IF NOT EXISTS v_explicit "
+        "(value FROM src1.value) USING vst (location) TAGS ('beijing')");
+    ASSERT_NE(query, nullptr);
+    ASSERT_EQ(nodeType(query->pRoot), QUERY_NODE_CREATE_VIRTUAL_SUBTABLE_STMT);
+
+    const SCreateVSubTableStmt* pStmt = (const SCreateVSubTableStmt*)query->pRoot;
+    EXPECT_STREQ(pStmt->dbName, "test");
+    EXPECT_STREQ(pStmt->tableName, "v_explicit");
+    EXPECT_STREQ(pStmt->useDbName, "test");
+    EXPECT_STREQ(pStmt->useTableName, "vst");
+    EXPECT_TRUE(pStmt->ignoreExists);
+    ASSERT_NE(pStmt->pSpecificColRefs, nullptr);
+    EXPECT_EQ(LIST_LENGTH(pStmt->pSpecificColRefs), 1);
+    EXPECT_EQ(pStmt->pColRefs, nullptr);
+  }
+
+  {
+    QueryGuard query = parseInitialSql("CREATE VTABLE v_positional (src2.value) USING vst TAGS (2)");
+    ASSERT_NE(query, nullptr);
+    ASSERT_EQ(nodeType(query->pRoot), QUERY_NODE_CREATE_VIRTUAL_SUBTABLE_STMT);
+
+    const SCreateVSubTableStmt* pStmt = (const SCreateVSubTableStmt*)query->pRoot;
+    EXPECT_STREQ(pStmt->tableName, "v_positional");
+    EXPECT_FALSE(pStmt->ignoreExists);
+    EXPECT_EQ(pStmt->pSpecificColRefs, nullptr);
+    ASSERT_NE(pStmt->pColRefs, nullptr);
+    EXPECT_EQ(LIST_LENGTH(pStmt->pColRefs), 1);
+  }
+
+  {
+    QueryGuard query = parseInitialSql(
+        "CREATE VTABLE v_no_refs USING vst TAGS (3) "
+        "SERIES influx AS ext0.db0.measurement0 (site='beijing')");
+    ASSERT_NE(query, nullptr);
+    ASSERT_EQ(nodeType(query->pRoot), QUERY_NODE_CREATE_VIRTUAL_SUBTABLE_STMT);
+
+    const SCreateVSubTableStmt* pStmt = (const SCreateVSubTableStmt*)query->pRoot;
+    EXPECT_STREQ(pStmt->tableName, "v_no_refs");
+    EXPECT_EQ(pStmt->pSpecificColRefs, nullptr);
+    EXPECT_EQ(pStmt->pColRefs, nullptr);
+    ASSERT_NE(pStmt->pSeriesList, nullptr);
+    EXPECT_EQ(LIST_LENGTH(pStmt->pSeriesList), 1);
+  }
+
+  {
+    QueryGuard query = parseInitialSql(
+        "CREATE VTABLE "
+        "IF NOT EXISTS v1 (value FROM src1.value) USING vst1 (location) TAGS ('beijing') "
+        "v2 (src2.value) USING vst2 TAGS (2) "
+        "SERIES influx AS ext0.db0.measurement0 (site='shanghai') "
+        "v3 USING vst3 TAGS (3)");
+    ASSERT_NE(query, nullptr);
+    ASSERT_EQ(nodeType(query->pRoot), QUERY_NODE_CREATE_MULTI_TABLES_STMT);
+
+    const SCreateMultiTablesStmt* pMulti = (const SCreateMultiTablesStmt*)query->pRoot;
+    ASSERT_NE(pMulti->pSubTables, nullptr);
+    ASSERT_EQ(LIST_LENGTH(pMulti->pSubTables), 3);
+
+    const SCreateVSubTableStmt* pFirst = (const SCreateVSubTableStmt*)nodesListGetNode(pMulti->pSubTables, 0);
+    const SCreateVSubTableStmt* pSecond = (const SCreateVSubTableStmt*)nodesListGetNode(pMulti->pSubTables, 1);
+    const SCreateVSubTableStmt* pThird = (const SCreateVSubTableStmt*)nodesListGetNode(pMulti->pSubTables, 2);
+    ASSERT_NE(pFirst, nullptr);
+    ASSERT_NE(pSecond, nullptr);
+    ASSERT_NE(pThird, nullptr);
+    EXPECT_EQ(nodeType(pFirst), QUERY_NODE_CREATE_VIRTUAL_SUBTABLE_STMT);
+    EXPECT_EQ(nodeType(pSecond), QUERY_NODE_CREATE_VIRTUAL_SUBTABLE_STMT);
+    EXPECT_EQ(nodeType(pThird), QUERY_NODE_CREATE_VIRTUAL_SUBTABLE_STMT);
+
+    EXPECT_STREQ(pFirst->tableName, "v1");
+    EXPECT_TRUE(pFirst->ignoreExists);
+    ASSERT_NE(pFirst->pSpecificColRefs, nullptr);
+    EXPECT_EQ(pFirst->pColRefs, nullptr);
+    EXPECT_STREQ(pSecond->tableName, "v2");
+    EXPECT_FALSE(pSecond->ignoreExists);
+    EXPECT_EQ(pSecond->pSpecificColRefs, nullptr);
+    ASSERT_NE(pSecond->pColRefs, nullptr);
+    ASSERT_NE(pSecond->pSeriesList, nullptr);
+    EXPECT_EQ(LIST_LENGTH(pSecond->pSeriesList), 1);
+    EXPECT_STREQ(pThird->tableName, "v3");
+    EXPECT_EQ(pThird->pSpecificColRefs, nullptr);
+    EXPECT_EQ(pThird->pColRefs, nullptr);
+  }
+}
+
+TEST_F(ParserInitialCTest, paraControlHintBuildsTypedOperatorRules) {
+  QueryGuard query = parseInitialSql(
+      "SELECT /*+ PARA_CONTROL(true, true, 4, table, range, false, keep, concurrent, false, "
+      "'interval((1, 2, 2), 3, time, range, static_route, ordered, true), scan(all, 2, table, metadata)') */ "
+      "v FROM meters");
+  ASSERT_NE(query, nullptr);
+  ASSERT_EQ(QUERY_NODE_SELECT_STMT, nodeType(query->pRoot));
+  const SSelectStmt* pSelect = (const SSelectStmt*)query->pRoot;
+  ASSERT_NE(nullptr, pSelect->pHint);
+  ASSERT_EQ(1, LIST_LENGTH(pSelect->pHint));
+  const SHintNode* pHintNode = (const SHintNode*)nodesListGetNode(pSelect->pHint, 0);
+  ASSERT_EQ(HINT_PARA_CONTROL, pHintNode->option);
+  const SParaControlHint* pHint = (const SParaControlHint*)pHintNode->value;
+  ASSERT_NE(nullptr, pHint);
+  EXPECT_TRUE(pHint->forceDownstreamSameNode);
+  ASSERT_NE(nullptr, pHint->pOperatorRules);
+  ASSERT_EQ(2, (int32_t)taosArrayGetSize(pHint->pOperatorRules));
+
+  const SParaOperatorRuleHint* intervalRule =
+      (const SParaOperatorRuleHint*)taosArrayGet(pHint->pOperatorRules, 0);
+  ASSERT_NE(nullptr, intervalRule);
+  EXPECT_EQ(PARA_HINT_OPERATOR_INTERVAL, intervalRule->operatorType);
+  ASSERT_NE(nullptr, intervalRule->pOrdinals);
+  EXPECT_EQ(2, (int32_t)taosArrayGetSize(intervalRule->pOrdinals));
+  EXPECT_TRUE(intervalRule->control.hasMaxParaCount);
+  EXPECT_EQ(3, intervalRule->control.maxParaCount);
+  EXPECT_TRUE(intervalRule->control.hasDimension);
+  EXPECT_EQ(PARA_INPUT_TIME, intervalRule->control.dimension);
+  EXPECT_TRUE(intervalRule->control.hasOutputMode);
+  EXPECT_EQ(OUTPUT_SHARD_STATIC_ROUTE, intervalRule->control.outputMode);
+  EXPECT_TRUE(intervalRule->control.hasFetchMode);
+  EXPECT_EQ(PARA_FETCH_ORDERED, intervalRule->control.fetchMode);
+  EXPECT_TRUE(intervalRule->control.hasAllowAdjust);
+  EXPECT_TRUE(intervalRule->control.allowAdjust);
+
+  SNode* pClone = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, nodesCloneNode((SNode*)pHintNode, &pClone));
+  ASSERT_NE(nullptr, pClone);
+  const SParaControlHint* pClonedHint = (const SParaControlHint*)((SHintNode*)pClone)->value;
+  ASSERT_NE(nullptr, pClonedHint->pOperatorRules);
+  ASSERT_NE(pHint->pOperatorRules, pClonedHint->pOperatorRules);
+  const SParaOperatorRuleHint* clonedIntervalRule =
+      (const SParaOperatorRuleHint*)taosArrayGet(pClonedHint->pOperatorRules, 0);
+  ASSERT_NE(nullptr, clonedIntervalRule);
+  ASSERT_NE(intervalRule->pOrdinals, clonedIntervalRule->pOrdinals);
+  EXPECT_EQ(3, clonedIntervalRule->control.maxParaCount);
+  nodesDestroyNode(pClone);
+}
+
+TEST_F(ParserInitialCTest, paraControlAcceptsFileSetAndFullTreeDimensionNames) {
+  struct Case {
+    const char*       name;
+    EParaInputDimension expected;
+  } cases[] = {
+      {"file_set", PARA_INPUT_FILESET},   {"fileset", PARA_INPUT_FILESET},
+      {"key_hash", PARA_INPUT_KEY_HASH},  {"partition_output", PARA_INPUT_PARTITION_OUTPUT},
+      {"block_range", PARA_INPUT_BLOCK_RANGE},
+      {"storage", PARA_INPUT_STORAGE},    {"data_source", PARA_INPUT_STORAGE},
+      {"datasource", PARA_INPUT_STORAGE},
+  };
+  for (const Case& item : cases) {
+    std::string sql = std::string("SELECT /*+ PARA_CONTROL(true, 4, ") + item.name +
+                      ", range, false, keep, concurrent, false, '') */ v FROM meters";
+    QueryGuard query = parseInitialSql(sql.c_str());
+    ASSERT_NE(query, nullptr) << item.name;
+    const SSelectStmt* pSelect = (const SSelectStmt*)query->pRoot;
+    ASSERT_NE(nullptr, pSelect->pHint) << item.name;
+    const SHintNode* pHintNode = (const SHintNode*)nodesListGetNode(pSelect->pHint, 0);
+    ASSERT_EQ(HINT_PARA_CONTROL, pHintNode->option) << item.name;
+    const SParaControlHint* pHint = (const SParaControlHint*)pHintNode->value;
+    ASSERT_NE(nullptr, pHint) << item.name;
+    EXPECT_TRUE(pHint->specified) << item.name;
+    EXPECT_EQ(item.expected, pHint->dimension) << item.name;
+  }
+}
+
+TEST_F(ParserInitialCTest, disabledParaControlIgnoresInactiveArguments) {
+  QueryGuard query = parseInitialSql(
+      "SELECT /*+ PARA_CONTROL(false, 0, invalid, invalid, invalid, invalid, invalid, invalid, invalid) */ v FROM meters");
+  ASSERT_NE(query, nullptr);
+  const SSelectStmt* pSelect = (const SSelectStmt*)query->pRoot;
+  ASSERT_NE(nullptr, pSelect->pHint);
+  ASSERT_EQ(1, LIST_LENGTH(pSelect->pHint));
+  const SHintNode* pHintNode = (const SHintNode*)nodesListGetNode(pSelect->pHint, 0);
+  ASSERT_EQ(HINT_PARA_CONTROL, pHintNode->option);
+  const SParaControlHint* pHint = (const SParaControlHint*)pHintNode->value;
+  ASSERT_NE(nullptr, pHint);
+  EXPECT_TRUE(pHint->specified);
+  EXPECT_FALSE(pHint->enabled);
+  EXPECT_FALSE(pHint->forceDownstreamSameNode);
+  EXPECT_EQ(nullptr, pHint->pOperatorRules);
+}
+
+TEST_F(ParserInitialCTest, createVSubTableBatchSyntaxError) {
+  runParseOnly("CREATE VTABLE v1 USING vst TAGS (1), v2 USING vst TAGS (2)", TSDB_CODE_PAR_SYNTAX_ERROR);
+  runParseOnly("CREATE VTABLE v1 (ts TIMESTAMP) v2 (ts TIMESTAMP)", TSDB_CODE_PAR_SYNTAX_ERROR);
+  runParseOnly("CREATE VTABLE v1 (ts TIMESTAMP) v2 USING vst TAGS (2)", TSDB_CODE_PAR_SYNTAX_ERROR);
+  // `v2 (ts TIMESTAMP` is the start of another subtable clause whose column
+  // list is unclosed, so the parser reports an incomplete statement rather
+  // than a syntax error. `v2 (ts TIMESTAMP) USING vst TAGS (2)` completes it.
+  runParseOnly("CREATE VTABLE v1 USING vst TAGS (1) v2 (ts TIMESTAMP)", TSDB_CODE_PAR_INCOMPLETE_SQL);
+  // Include standalone-table tags so mixed batch syntax is rejected before EOF.
+  runParseOnly("CREATE VTABLE v1 USING vst TAGS (1) v2 (ts TIMESTAMP) TAGS (location INT)",
+               TSDB_CODE_PAR_SYNTAX_ERROR);
+}
+
+TEST_F(ParserInitialCTest, xnodeTaskParserPresence) {
+  login("root");
+
+  ENodeType expectedType = QUERY_NODE_CREATE_XNODE_TASK_STMT;
+  bool        hasExpectedParser = false;
+  std::string expectedParser;
+  auto checkParser = [&](const CowStr& parser) {
+    if (!hasExpectedParser) {
+      ASSERT_EQ(parser.ptr, nullptr);
+    } else {
+      ASSERT_NE(parser.ptr, nullptr);
+      ASSERT_EQ(parser.len, expectedParser.size());
+      ASSERT_EQ(std::string(parser.ptr, parser.len), expectedParser);
+    }
+  };
+
+  setCheckDdlFunc([&](const SQuery* pQuery, ParserStage stage) {
+    ASSERT_EQ(nodeType(pQuery->pRoot), expectedType);
+    if (QUERY_NODE_CREATE_XNODE_TASK_STMT == expectedType) {
+      ASSERT_EQ(pQuery->pCmdMsg->msgType, TDMT_MND_CREATE_XNODE_TASK);
+      SMCreateXnodeTaskReq req = {0};
+      ASSERT_EQ(tDeserializeSMCreateXnodeTaskReq(pQuery->pCmdMsg->pMsg, pQuery->pCmdMsg->msgLen, &req),
+                TSDB_CODE_SUCCESS);
+      checkParser(req.options.parser);
+      tFreeSMCreateXnodeTaskReq(&req);
+    } else {
+      ASSERT_EQ(pQuery->pCmdMsg->msgType, TDMT_MND_UPDATE_XNODE_TASK);
+      SMUpdateXnodeTaskReq req = {0};
+      ASSERT_EQ(tDeserializeSMUpdateXnodeTaskReq(pQuery->pCmdMsg->pMsg, pQuery->pCmdMsg->msgLen, &req),
+                TSDB_CODE_SUCCESS);
+      checkParser(req.parser);
+      tFreeSMUpdateXnodeTaskReq(&req);
+    }
+  });
+
+  run("CREATE XNODE TASK 'task' FROM 'f1' TO 't1' WITH status 'created'");
+
+  hasExpectedParser = true;
+  expectedParser = "";
+  run("CREATE XNODE TASK 'task' FROM 'f1' TO 't1' WITH parser ''");
+
+  expectedParser = "json";
+  run("CREATE XNODE TASK 'task' FROM 'f1' TO 't1' WITH parser 'json'");
+
+  expectedParser = R"({"parser":{"value":"{\"x\":\"y\"}"}})";
+  run(R"(CREATE XNODE TASK 'task' FROM 'f1' TO 't1' WITH parser '{\"parser\":{\"value\":\"{\\\"x\\\":\\\"y\\\"}\"}}')");
+
+  expectedType = QUERY_NODE_UPDATE_XNODE_TASK_STMT;
+
+  hasExpectedParser = false;
+  run("ALTER XNODE TASK 'task' WITH status 'running'");
+
+  hasExpectedParser = true;
+  expectedParser = "";
+  run("ALTER XNODE TASK 'task' WITH parser ''");
+
+  expectedParser = "json";
+  run("ALTER XNODE TASK 'task' WITH parser 'json'");
+
+  expectedParser = R"({"parser":{"value":"{\"x\":\"y\"}"}})";
+  run(R"(ALTER XNODE TASK 'task' WITH parser '{\"parser\":{\"value\":\"{\\\"x\\\":\\\"y\\\"}\"}}')");
+}
+
+TEST_F(ParserInitialCTest, xnodeTaskParserBinaryLength) {
+  SAstCreateContext context = {0};
+  char              parserKey[] = "parser";
+  char              parserLiteral[] = {'\'', 'a', 'b', '\0', 'c', 'd', '\''};
+  SToken            key = {0};
+  key.n = 6;
+  key.type = TK_NK_ID;
+  key.z = parserKey;
+  SToken value = {0};
+  value.n = sizeof(parserLiteral);
+  value.type = TK_NK_STRING;
+  value.z = parserLiteral;
+
+  SNode* options = createDefaultXnodeTaskOptions(&context);
+  ASSERT_NE(options, nullptr);
+  options = setXnodeTaskOption(&context, options, &key, &value);
+  ASSERT_NE(options, nullptr);
+
+  const auto* xnodeOptions = reinterpret_cast<const SXnodeTaskOptions*>(options);
+  ASSERT_NE(xnodeOptions->parser, nullptr);
+  ASSERT_EQ(xnodeOptions->parserLen, 5);
+  ASSERT_EQ(std::string(xnodeOptions->parser, xnodeOptions->parserLen), std::string("ab\0cd", 5));
+
+  nodesDestroyNode(options);
+}
 
 /*
  * COMPACT DATABASE db_name [START WITH start_time] [END WITH END_time]
  */
 TEST_F(ParserInitialCTest, compact) {
+#ifndef TD_ENTERPRISE
+  run("COMPACT DATABASE test", TSDB_CODE_OSS_NOT_SUPPORT);
+  run("COMPACT DATABASE test START WITH '2023-03-07 14:01:23' END WITH '2023-03-08 14:01:23'",
+      TSDB_CODE_OSS_NOT_SUPPORT);
+  run("COMPACT DATABASE testus START WITH TIMESTAMP '2023-01-07 14:01:23'", TSDB_CODE_OSS_NOT_SUPPORT);
+  run("COMPACT DATABASE testus END WITH 1675749683000000000", TSDB_CODE_OSS_NOT_SUPPORT);
+#else
   SCompactDbReq expect = {0};
 
   auto setCompactDbReq = [&](const char* pDb, int64_t start = INT64_MIN, int64_t end = INT64_MAX) {
@@ -57,6 +1451,7 @@ TEST_F(ParserInitialCTest, compact) {
 
   setCompactDbReq("testus", INT64_MIN, 1675749683000000000);
   run("COMPACT DATABASE testus END WITH 1675749683000000000");
+#endif
 }
 
 /*
@@ -476,21 +1871,46 @@ TEST_F(ParserInitialCTest, createFunction) {
     tFreeSCreateFuncReq(&req);
   });
 
+  // validateUdfLibraryPath (added for CVE-2023-38502) requires:
+  //   - binary UDFs: platform-native extension + library magic header
+  //   - python UDFs: no strict enforcement, any file works
   struct udfFile {
-    udfFile(const std::string& filename) : path_(filename) {
+    udfFile(const std::string& filename, bool nativeLib) : path_(filename) {
       std::ofstream file(filename, std::ios::binary);
-      file << 123 << "abc" << '\n';
+      if (nativeLib) {
+#ifdef WINDOWS
+        // Minimal PE header magic: 'M' 'Z'
+        const unsigned char peMagic[16] = {'M', 'Z', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+        file.write(reinterpret_cast<const char*>(peMagic), sizeof(peMagic));
+#else
+        // Minimal ELF magic: 0x7f 'E' 'L' 'F' + 12 padding bytes
+        const unsigned char elfMagic[16] = {0x7f, 'E', 'L', 'F', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+        file.write(reinterpret_cast<const char*>(elfMagic), sizeof(elfMagic));
+#endif
+      } else {
+        file << "# python udf\n";
+      }
       file.close();
     }
     ~udfFile() { TD_ALWAYS_ASSERT(0 == remove(path_.c_str())); }
     std::string path_;
-  } udffile("udf");
+  }
+#ifdef WINDOWS
+      udfLib("udf.dll", true),
+#else
+      udfLib("udf.so", true),
+#endif
+      udfPy("udf.py", false);
 
   setCreateFuncReq("udf1", TSDB_DATA_TYPE_INT);
-  run("CREATE FUNCTION udf1 AS 'udf' OUTPUTTYPE INT");
+#ifdef WINDOWS
+  run("CREATE FUNCTION udf1 AS 'udf.dll' OUTPUTTYPE INT");
+#else
+  run("CREATE FUNCTION udf1 AS 'udf.so' OUTPUTTYPE INT");
+#endif
 
   setCreateFuncReq("udf2", TSDB_DATA_TYPE_DOUBLE, 0, TSDB_FUNC_TYPE_AGGREGATE, 1, 8, TSDB_FUNC_SCRIPT_PYTHON, 1);
-  run("CREATE OR REPLACE AGGREGATE FUNCTION IF NOT EXISTS udf2 AS 'udf' OUTPUTTYPE DOUBLE BUFSIZE 8 LANGUAGE 'python'");
+  run("CREATE OR REPLACE AGGREGATE FUNCTION IF NOT EXISTS udf2 AS 'udf.py' OUTPUTTYPE DOUBLE BUFSIZE 8 LANGUAGE 'python'");
 }
 
 /*
@@ -638,6 +2058,28 @@ TEST_F(ParserInitialCTest, createQnode) {
 //      "DELETE_MARK 1000s");
 //}
 
+TEST_F(ParserInitialCTest, createTsmaClearsTagColumnAfterStrictAppendFailure) {
+#ifdef WINDOWS
+  GTEST_SKIP() << "cppstub patching of nodesListMakeStrictAppend is unreliable in Windows release builds";
+#endif
+  useDb("root", "test");
+  setAsyncFlag("-1");
+  StrictAppendStubGuard stub(StrictAppendFailure::TagColumn);
+
+  run("CREATE TSMA tsma1 ON st1 FUNCTION(AVG(c1)) INTERVAL(1m)", TSDB_CODE_OUT_OF_MEMORY, PARSER_STAGE_TRANSLATE);
+}
+
+TEST_F(ParserInitialCTest, createTsmaClearsTbnameFunctionAfterStrictAppendFailure) {
+#ifdef WINDOWS
+  GTEST_SKIP() << "cppstub patching of nodesListMakeStrictAppend is unreliable in Windows release builds";
+#endif
+  useDb("root", "test");
+  setAsyncFlag("-1");
+  StrictAppendStubGuard stub(StrictAppendFailure::TbnameFunction);
+
+  run("CREATE TSMA tsma1 ON st1 FUNCTION(AVG(c1)) INTERVAL(1m)", TSDB_CODE_OUT_OF_MEMORY, PARSER_STAGE_TRANSLATE);
+}
+
 /*
  * CREATE SNODE ON DNODE dnode_id
  */
@@ -784,6 +2226,18 @@ TEST_F(ParserInitialCTest, createStable) {
   addFieldToCreateStbReq(true, "c1", TSDB_DATA_TYPE_INT);
   addFieldToCreateStbReq(false, "id", TSDB_DATA_TYPE_INT);
   run("CREATE STABLE t1(ts TIMESTAMP, c1 INT) TAGS(id INT)");
+  clearCreateStbReq();
+
+  setCreateStbReq("test", "ohlcv_1m");
+  addFieldToCreateStbReq(true, "ts", TSDB_DATA_TYPE_TIMESTAMP);
+  addFieldToCreateStbReq(true, "open", TSDB_DATA_TYPE_UBIGINT);
+  addFieldToCreateStbReq(true, "high", TSDB_DATA_TYPE_UBIGINT);
+  addFieldToCreateStbReq(true, "low", TSDB_DATA_TYPE_UBIGINT);
+  addFieldToCreateStbReq(true, "close", TSDB_DATA_TYPE_UBIGINT);
+  addFieldToCreateStbReq(true, "volume", TSDB_DATA_TYPE_UBIGINT);
+  addFieldToCreateStbReq(false, "symbol", TSDB_DATA_TYPE_VARCHAR, 10 + VARSTR_HEADER_SIZE);
+  run("CREATE STABLE ohlcv_1m(ts TIMESTAMP, open BIGINT UNSIGNED, high BIGINT UNSIGNED, low BIGINT UNSIGNED, "
+      "close BIGINT UNSIGNED, volume BIGINT UNSIGNED) TAGS(symbol VARCHAR(10))");
   clearCreateStbReq();
 
   setCreateStbReq("rollup_db", "t1", 1, 100 * MILLISECOND_PER_SECOND, 10 * MILLISECOND_PER_MINUTE, 10,
@@ -1073,6 +2527,12 @@ TEST_F(ParserInitialCTest, createTopic) {
                     "st1", 1);
   run("CREATE TOPIC IF NOT EXISTS tp1 WITH META AS STABLE st1 WHERE tag1 > 0");
   clearCreateTopicReq();
+
+  run("CREATE TOPIC tp1 AS SELECT ts, c1 FROM t1 HAVING c1 > 0",
+      TSDB_CODE_PAR_INVALID_TOPIC_QUERY);
+  run("CREATE TOPIC tp1 AS SELECT ts, c1 FROM t1 "
+      "PARTITION BY c1 HAVING c1 > 0",
+      TSDB_CODE_PAR_INVALID_TOPIC_QUERY);
 }
 
 /*
@@ -1115,4 +2575,123 @@ TEST_F(ParserInitialCTest, createUser) {
   clearCreateUserReq();
 }
 
+}  // namespace ParserTest
+
+// ---------------------------------------------------------------------------
+// Direct unit tests for createRawValueNodeExt (GHSA-vxcq-cqrc-f8j3)
+//
+// The bug: when the function jumps to _exit (e.g. pLiteral==NULL or
+// nodesMakeNode fails), it destroys pLeft/pRight then CHECK_PARSER_STATUS
+// jumps to _err which destroys pLeft/pRight a second time.
+//
+// The fix: null pLeft and pRight immediately after destroying them at _exit,
+// so the second nodesDestroyNode call at _err is a safe no-op.
+//
+// Running under AddressSanitizer will catch a double-free regression.
+// ---------------------------------------------------------------------------
+namespace {
+
+// Build a minimal SAstCreateContext without a live SParseContext.
+static void initMinimalAstCxt(SAstCreateContext* pCxt, int32_t errCode, char* msgBuf, int32_t msgLen) {
+  memset(pCxt, 0, sizeof(*pCxt));
+  pCxt->msgBuf.buf = msgBuf;
+  pCxt->msgBuf.len = msgLen;
+  pCxt->errCode    = errCode;
+}
+
+// Build a trivial non-null SNode* (a raw SValueNode) to use as pLeft/pRight.
+static SNode* makeSimpleNode() {
+  SNode* pNode = nullptr;
+  int32_t code = nodesMakeNode(QUERY_NODE_VALUE, &pNode);
+  return (code == TSDB_CODE_SUCCESS) ? pNode : nullptr;
+}
+
+}  // namespace
+
+// Test 1: success path — valid pLiteral, non-null pRight.
+// pRight must be freed exactly once (inside _exit normal flow).
+TEST(createRawValueNodeExtTest, successPathFreesRightOnce) {
+  char            msgBuf[256] = {0};
+  SAstCreateContext cxt;
+  initMinimalAstCxt(&cxt, TSDB_CODE_SUCCESS, msgBuf, sizeof(msgBuf));
+
+  SNode* pRight = makeSimpleNode();
+  ASSERT_NE(pRight, nullptr);
+
+  char    lit[]   = "100";
+  SToken  token;
+  token.n = (uint32_t)strlen(lit);
+  token.type = 0;
+  token.z = lit;
+
+  SNode* result = createRawValueNodeExt(&cxt, TSDB_DATA_TYPE_BINARY, &token, nullptr, pRight);
+  // pRight is consumed (freed) by the function regardless of success/failure.
+  EXPECT_EQ(cxt.errCode, TSDB_CODE_SUCCESS);
+  EXPECT_NE(result, nullptr);
+  nodesDestroyNode(result);
+}
+
+// Test 2: error path via pLiteral==NULL with non-null pRight.
+// Before the fix, this triggered a double-free of pRight:
+//   _exit frees pRight → CHECK_PARSER_STATUS → _err frees pRight again.
+// After the fix, _exit nulls pRight so _err's nodesDestroyNode(NULL) is safe.
+TEST(createRawValueNodeExtTest, nullLiteralErrorPathNoDoubleFree) {
+  char            msgBuf[256] = {0};
+  SAstCreateContext cxt;
+  initMinimalAstCxt(&cxt, TSDB_CODE_SUCCESS, msgBuf, sizeof(msgBuf));
+
+  SNode* pRight = makeSimpleNode();
+  ASSERT_NE(pRight, nullptr);
+
+  // pLiteral = nullptr triggers the "Invalid parameters" goto _exit path.
+  SNode* result = createRawValueNodeExt(&cxt, TSDB_DATA_TYPE_BINARY, nullptr, nullptr, pRight);
+  // pRight is consumed (freed) by the function; result must be NULL on error.
+  EXPECT_NE(cxt.errCode, TSDB_CODE_SUCCESS);
+  EXPECT_EQ(result, nullptr);
+}
+
+// Test 3: error path via pLiteral==NULL with both pLeft and pRight non-null.
+// Both nodes must be freed exactly once.
+TEST(createRawValueNodeExtTest, nullLiteralBothNodesNoDoubleFree) {
+  char            msgBuf[256] = {0};
+  SAstCreateContext cxt;
+  initMinimalAstCxt(&cxt, TSDB_CODE_SUCCESS, msgBuf, sizeof(msgBuf));
+
+  SNode* pLeft  = makeSimpleNode();
+  SNode* pRight = makeSimpleNode();
+  ASSERT_NE(pLeft, nullptr);
+  ASSERT_NE(pRight, nullptr);
+
+  SNode* result = createRawValueNodeExt(&cxt, TSDB_DATA_TYPE_BINARY, nullptr, pLeft, pRight);
+  EXPECT_NE(cxt.errCode, TSDB_CODE_SUCCESS);
+  EXPECT_EQ(result, nullptr);
+}
+
+// Test 4: pre-existing error (pCxt->errCode != 0) — CHECK_PARSER_STATUS at
+// the top jumps directly to _err, which frees pLeft/pRight exactly once.
+TEST(createRawValueNodeExtTest, preExistingErrorFreesNodesOnce) {
+  char            msgBuf[256] = {0};
+  SAstCreateContext cxt;
+  initMinimalAstCxt(&cxt, TSDB_CODE_FAILED, msgBuf, sizeof(msgBuf));
+
+  SNode* pLeft  = makeSimpleNode();
+  SNode* pRight = makeSimpleNode();
+  ASSERT_NE(pLeft, nullptr);
+  ASSERT_NE(pRight, nullptr);
+
+  SNode* result = createRawValueNodeExt(&cxt, TSDB_DATA_TYPE_BINARY, nullptr, pLeft, pRight);
+  EXPECT_EQ(result, nullptr);
+}
+
+// Test 5: SQL-level regression — CREATE TABLE USING TAGS with an
+// INTEGER + duration tag value exercises the createRawValueNodeExt
+// success path end-to-end through the parser.
+namespace ParserTest {
+TEST_F(ParserInitialCTest, createRawValueNodeExtViaTagsLiteralExpr) {
+  useDb("root", "test");
+  // tag3 is TIMESTAMP; "1000 + 1s" exercises tags_literal ::= NK_INTEGER NK_PLUS duration_literal
+  // which calls createRawValueNodeExt(pCxt, TSDB_DATA_TYPE_BINARY, &l, NULL, C).
+  run("CREATE TABLE IF NOT EXISTS t1 USING st1 TAGS(1, 'wxy', 1000 + 1s)");
+  run("CREATE TABLE IF NOT EXISTS t1 USING st1 TAGS(1, 'wxy', 1000 - 1s)");
+}
 }  // namespace ParserTest

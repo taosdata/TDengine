@@ -1,3 +1,18 @@
+# Copyright (c) 2025 TAOS Data, Inc. <jhtao@taosdata.com>
+#
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# This program is free software: you can use, redistribute, and/or modify
+# it under the terms of the GNU Affero General Public License, version 3
+# or later ("AGPL"), as published by the Free Software Foundation.
+#
+# This program is distributed in the hope that it will be useful, but WITHOUT
+# ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+# FITNESS FOR A PARTICULAR PURPOSE.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program. If not, see <http://www.gnu.org/licenses/>.
+
 import time
 from new_test_framework.utils import (
     tdLog,
@@ -22,7 +37,7 @@ class TestStreamOldCaseContinueWindowClose:
 
         Since: v3.3.7.0
 
-        Labels: common, ci
+        Labels: common,ci,integration,functional
 
         Jira: None
 
@@ -409,9 +424,9 @@ class TestStreamOldCaseContinueWindowClose:
             tdSql.execute(f"create table t2 using st tags(2, 2, 2);")
 
             tdSql.execute(f"insert into t1 values(1648791111000, 1, 1, 3);")
-            tdSql.execute(f"insert into t1 values(1648791221000, 2, 2, 3);")
+            tdSql.execute(f"insert into t1 values(1648791229999, 2, 2, 3);")
             tdSql.execute(f"insert into t2 values(1648791111000, 1, 3, 3);")
-            tdSql.execute(f"insert into t2 values(1648791221000, 2, 4, 3);")
+            tdSql.execute(f"insert into t2 values(1648791229999, 2, 4, 3);")
 
             tdSql.execute(
                 f"create stream streams1 interval(10s) sliding(10s) from st partition by tbname stream_options(fill_history(1648790221001)) into streamt1 as select _twstart, count(*) c1, sum(b) c2 from %%trows  ;"
@@ -489,13 +504,13 @@ class TestStreamOldCaseContinueWindowClose:
             tdSql.execute(f"create table t3 using st tags(3, 3, 3);")
 
             tdSql.execute(f"insert into t1 values(1648791221000, 2, 2, 3);")
-            tdSql.execute(f"insert into t1 values(1648791224000, 2, 2, 3);")
+            tdSql.execute(f"insert into t1 values(1648791224999, 2, 2, 3);")
 
             tdSql.execute(f"insert into t2 values(1648791221000, 2, 2, 3);")
-            tdSql.execute(f"insert into t2 values(1648791224000, 2, 2, 3);")
+            tdSql.execute(f"insert into t2 values(1648791224999, 2, 2, 3);")
 
             tdSql.execute(f"insert into t3 values(1648791221000, 2, 2, 3);")
-            tdSql.execute(f"insert into t3 values(1648791224000, 2, 2, 3);")
+            tdSql.execute(f"insert into t3 values(1648791224999, 2, 2, 3);")
 
             tdSql.execute(
                 f"create stream streams12 interval(1s) sliding(1s) from st partition by tbname stream_options(fill_history(1648790221000)) into streamt12 as select _twstart, count(a) c1, sum(b) c2, tbname as c3 from %%tbname where ts >= _twstart and ts < _twend;"
@@ -591,9 +606,9 @@ class TestStreamOldCaseContinueWindowClose:
             tdSql.execute(f"create table t2 using st tags(2, 2, 2);")
 
             tdSql.execute(f"insert into t1 values(1648791111000, 1, 1, 3);")
-            tdSql.execute(f"insert into t1 values(1648791221000, 2, 2, 3);")
+            tdSql.execute(f"insert into t1 values(1648791229999, 2, 2, 3);")
             tdSql.execute(f"insert into t2 values(1648791111000, 1, 3, 3);")
-            tdSql.execute(f"insert into t2 values(1648791221000, 2, 4, 3);")
+            tdSql.execute(f"insert into t2 values(1648791229999, 2, 4, 3);")
 
             tdSql.execute(
                 f"create stream streams3 interval(10s) sliding(10s) from st stream_options(fill_history(1648790221000)) into streamt3 as select _twstart, count(*) c1, sum(b) c2 from %%trows;"

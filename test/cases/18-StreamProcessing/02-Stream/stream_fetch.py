@@ -1,7 +1,22 @@
+# Copyright (c) 2026 TAOS Data, Inc. <jhtao@taosdata.com>
+#
+# SPDX-License-Identifier: AGPL-3.0-or-later
+#
+# This program is free software: you can use, redistribute, and/or modify
+# it under the terms of the GNU Affero General Public License, version 3
+# or later ("AGPL"), as published by the Free Software Foundation.
+#
+# This program is distributed in the hope that it will be useful, but WITHOUT
+# ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+# FITNESS FOR A PARTICULAR PURPOSE.
+#
+# You should have received a copy of the GNU Affero General Public License
+# along with this program. If not, see <http://www.gnu.org/licenses/>.
+
 import time
 import math
 import random
-from new_test_framework.utils import tdLog, tdSql, tdStream, streamUtil,StreamTableType, StreamTable, cluster
+from new_test_framework.utils import etool, tdLog, tdSql, tdStream, streamUtil,StreamTableType, StreamTable, cluster
 from random import randint
 import os
 import subprocess
@@ -13,7 +28,8 @@ class TestStreamFetch:
     def test_stream_fetch(self):
         """Stream fetch data from runner
         
-        1. Check stream interval result
+        1. Wait for interval and count streams to become Running within a deadline.
+        2. Wait for output tables and complete row counts, then check detail values.
 
 
         Since: v3.3.8.11
@@ -24,6 +40,7 @@ class TestStreamFetch:
 
         History:
             - 2026-01-06 Stephen Jin Created
+            - 2026-12-03 hrchen-ci Bound readiness waits and tolerate missing output tables
 
         """
 
@@ -41,7 +58,6 @@ class TestStreamFetch:
         tdLog.info(f"prepare data")
 
         sqls = [
-            "alter dnode 1 'debugflag 135';",
             "create snode on dnode 1;",
             "create database db vgroups 4;",
             "create table db.meters (ts timestamp, current int) tags(`groupid` int);"
@@ -50,10 +66,13 @@ class TestStreamFetch:
         ts = 1767196800000 # int(time.time())*1000
         for t in range(0, 4):
             sqls.append(f"create table db.d{t} using db.meters tags({t})")
-            for i in range(0, 12000000, 1000):
+            # Reach the boundary of all 4000 three-second windows in each partition.
+            for i in range(0, 12000000 + 1, 1000):
                 sqls.append(f"insert into db.d{t} values({ts+i},{i})")
 
-        tdSql.executes(sqls)
+        tdSql.execute("alter dnode 1 'debugflag 135';")
+        with etool.data_write_log():
+            tdSql.executes(sqls)
         tdLog.info(f"create successfully.")
 
     def createIntervalStream(self):
@@ -70,26 +89,12 @@ class TestStreamFetch:
             if "No stream available snode now" not in str(e):
                 raise Exception(f" user cant  create stream no snode ,but create success")
 
-        while True:
-            tdSql.query(f"select status from information_schema.ins_streams")
-            if tdSql.getData(0,0) == "Running":
-                tdLog.info("Stream is running!")
-                break
-
-            tdLog.debug(f"current stream status: {tdSql.getData(0,0)}")
-            time.sleep(1)
+        self.waitStreamRunning("meters_stream_interval_3")
 
     def checkIntervalResult(self):
         tdLog.info(f"checkIntervalResult start")
 
-        while True:
-            tdSql.query(f"select count(*) from db.`run_s_3#d0`")
-            if tdSql.getData(0,0) == 4000:
-                tdLog.info(f"get {tdSql.getData(0,0)} rows")
-                break
-
-            tdLog.debug(f"current row count: {tdSql.getData(0,0)}")
-            time.sleep(1)
+        self.waitOutputRows("run_s_3#d0", 4000, "meters_stream_interval_3")
 
         tdSql.query(f"select * from db.`run_s_3#d0` order by ts limit 3065,10")
         tdSql.checkData(7, 1, 9218000)
@@ -100,7 +105,6 @@ class TestStreamFetch:
         tdLog.info(f"prepare count data")
 
         sqls = [
-            "alter dnode 1 'debugflag 135';",
             "drop database db",
             "create database db vgroups 4;",
             "create table db.meters (ts timestamp, current int) tags(`groupid` int);"
@@ -112,7 +116,9 @@ class TestStreamFetch:
             for i in range(0, 4000000, 1000):
                 sqls.append(f"insert into db.d{t} values({ts+i},{i})")
 
-        tdSql.executes(sqls)
+        tdSql.execute("alter dnode 1 'debugflag 135';")
+        with etool.data_write_log():
+            tdSql.executes(sqls)
         tdLog.info(f"create tables successfully.")
 
     def createCountStream(self):
@@ -129,28 +135,70 @@ class TestStreamFetch:
             if "No stream available snode now" not in str(e):
                 raise Exception(f" user cant  create stream no snode ,but create success")
 
-        while True:
-            tdSql.query(f"select status from information_schema.ins_streams")
-            if tdSql.getData(0,0) == "Running":
-                tdLog.info("Stream is running!")
-                break
-
-            tdLog.debug(f"current stream status: {tdSql.getData(0,0)}")
-            time.sleep(1)
+        self.waitStreamRunning("meters_stream_count")
 
     def checkCountResult(self):
-        tdLog.info(f"checkIntervalResult start")
+        tdLog.info(f"checkCountResult start")
 
-        while True:
-            tdSql.query(f"select count(*) from db.`run_c_3#d0`")
-            if tdSql.getData(0,0) == 3999:
-                tdLog.info(f"get {tdSql.getData(0,0)} rows")
-                break
-
-            tdLog.debug(f"current row count: {tdSql.getData(0,0)}")
-            time.sleep(1)
+        self.waitOutputRows("run_c_3#d0", 3999, "meters_stream_count")
 
         tdSql.query(f"select * from db.`run_c_3#d0` order by ts limit 3065,10")
         tdSql.checkData(7, 1, 3073000)
 
         tdLog.info(f"check stream result successfully.")
+
+    def waitStreamRunning(self, stream_name, timeout=60):
+        deadline = time.monotonic() + timeout
+        status = None
+        while time.monotonic() < deadline:
+            tdSql.query(
+                "select status from information_schema.ins_streams "
+                f"where db_name='db' and stream_name='{stream_name}'",
+                queryTimes=1,
+            )
+            status = tdSql.getData(0, 0) if tdSql.queryRows else None
+            if status == "Running":
+                tdLog.info(f"Stream {stream_name} is running!")
+                return
+            time.sleep(min(1, max(0, deadline - time.monotonic())))
+        raise AssertionError(
+            f"Stream {stream_name} did not become Running within {timeout}s; status={status}"
+        )
+
+    def waitOutputRows(self, table_name, expected, stream_name, timeout=180):
+        deadline = time.monotonic() + timeout
+        rows = None
+        last_error = None
+        while time.monotonic() < deadline:
+            try:
+                # Let this deadline own retries, including asynchronous table creation.
+                tdSql.query(f"select count(*) from db.`{table_name}`", queryTimes=1)
+            except Exception as exc:
+                errno = getattr(exc, "errno", None)
+                if errno is None or (errno & 0xFFFF) != 0x2603:
+                    raise
+                rows = None
+                last_error = str(exc)
+            else:
+                rows = tdSql.getData(0, 0)
+                last_error = None
+                if rows == expected:
+                    tdSql.checkData(0, 0, expected)
+                    tdLog.info(f"get {rows} rows from db.`{table_name}`")
+                    return
+            tdLog.debug(f"db.`{table_name}`: rows={rows}, last_error={last_error}")
+            time.sleep(min(1, max(0, deadline - time.monotonic())))
+
+        try:
+            tdSql.query(
+                "select status from information_schema.ins_streams "
+                f"where db_name='db' and stream_name='{stream_name}'",
+                queryTimes=1,
+            )
+            status = tdSql.getData(0, 0) if tdSql.queryRows else None
+        except Exception as exc:
+            status = f"unavailable: {exc}"
+        raise AssertionError(
+            f"Stream {stream_name}: db.`{table_name}` did not reach {expected} rows "
+            f"within {timeout}s; status={status}, rows={rows}, last_error={last_error}"
+        )

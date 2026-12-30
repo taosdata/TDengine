@@ -1,3 +1,20 @@
+/*
+ * Copyright (c) 2019 TAOS Data, Inc. <jhtao@taosdata.com>
+ *
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
+ * This program is free software: you can use, redistribute, and/or modify
+ * it under the terms of the GNU Affero General Public License, version 3
+ * or later ("AGPL"), as published by the Free Software Foundation.
+ *
+ * This program is distributed in the hope that it will be useful, but WITHOUT
+ * ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or
+ * FITNESS FOR A PARTICULAR PURPOSE.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with this program. If not, see <http://www.gnu.org/licenses/>.
+ */
+
  /*
  * Copyright (c) 2019 TAOS Data, Inc. <jhtao@taosdata.com>
  *
@@ -48,7 +65,7 @@ void clientSQLReqLog(int64_t clusterId, const char* user, SQL_RESULT_CODE result
   monitorCounterInc(clusterId, selectMonitorName, selectMonitorLabelValues);
 }
 
-void sqlReqLog(int64_t rid,  bool killed, int32_t code, int8_t type) {
+void sqlReqLog(STscObj* pTscObj,  bool killed, int32_t code, int8_t type) {
   SQL_RESULT_CODE result = SQL_RESULT_SUCCESS;
   if (TSDB_CODE_SUCCESS != code) {
     result = SQL_RESULT_FAILED;
@@ -58,15 +75,13 @@ void sqlReqLog(int64_t rid,  bool killed, int32_t code, int8_t type) {
   //   result = SQL_RESULT_CANCEL;
   // }
 
-  STscObj* pTscObj = acquireTscObj(rid);
   if (pTscObj != NULL) {
     if (pTscObj->pAppInfo == NULL) {
       tscLog("sqlReqLog, not found pAppInfo");
     } else {
       clientSQLReqLog(pTscObj->pAppInfo->clusterId, pTscObj->user, result, type);
     }
-    (void)releaseTscObj(rid);
   } else {
-    tscLog("sqlReqLog, not found rid");
+    tscLog("sqlReqLog, connection is NULL");
   }
 }

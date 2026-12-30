@@ -19,6 +19,7 @@
 
 #include <pthread.h>
 #include <stdbool.h>
+#include "osThread.h"
 
 // Public
 #include "taos_collector_registry.h"
@@ -34,7 +35,7 @@ struct taos_collector_registry {
   taos_map_t *collectors;                    /**< Map of collectors keyed by name */
   taos_string_builder_t *string_builder;     /**< Enables string building */
   taos_metric_formatter_t *metric_formatter; /**< metric formatter for metric exposition on bridge call */
-  pthread_rwlock_t *lock;                    /**< mutex for safety against concurrent registration */
+  TdThreadRwlock *lock;                    /**< mutex for safety against concurrent registration */
   taos_string_builder_t *string_builder_batch;
 };
 

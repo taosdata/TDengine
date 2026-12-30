@@ -1,6 +1,8 @@
 /*
  * Copyright (c) 2019 TAOS Data, Inc. <jhtao@taosdata.com>
  *
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
  * This program is free software: you can use, redistribute, and/or modify
  * it under the terms of the GNU Affero General Public License, version 3
  * or later ("AGPL"), as published by the Free Software Foundation.
@@ -79,6 +81,39 @@ bool syncUtilSameId(const SRaftId* pId1, const SRaftId* pId2) {
   }
 
   if ((CID(pId1) == 0 || CID(pId2) == 0) && (DID(pId1) == DID(pId2)) && pId1->vgId == pId2->vgId) {
+    return true;
+  }
+
+  return false;
+}
+
+bool syncUtilSameIdStrict(const SRaftId* pId1, const SRaftId* pId2) {
+  // TD-SEC-2026-044: require an EXACT match of the 64-bit addr (which encodes the
+  // cluster id in the high 32 bits and the node id in the low 32 bits) plus vgId.
+  // The legacy syncUtilSameId additionally accepts a CID==0 wildcard; that bypass
+  // let an unauthenticated RequestVote carrying CID=0 (and a valid member node id)
+  // be treated as a member of this Raft group, enabling election interference.
+  // This strict variant is used only at SYNC message ingress (see syncNodeInRaftGroup)
+  // and never in the internal comparison paths that the CID==0 fallback was added for.
+  return (pId1->addr == pId2->addr) && (pId1->vgId == pId2->vgId);
+}
+
+bool syncUtilSameIdStrictWithLearnerFallback(const SRaftId* pConfiguredId, const SRaftId* pSrcId,
+                                             const SRaftId* pMyId, bool isLearner) {
+  if (syncUtilSameIdStrict(pConfiguredId, pSrcId)) {
+    return true;
+  }
+
+  // TD-SEC-2026-044 learner regression: raft configs created before a dnode has
+  // joined the cluster can leave clusterId==0 on the learner entry. The legacy
+  // CID==0 wildcard in syncUtilSameId used to let these learners through, so
+  // strict matching at ingress started dropping all of their replies.
+  // Keep the exception strictly one-sided: only the CONFIGURED id may have
+  // CID==0, only for a learner, and the source must prove it belongs to our
+  // cluster by carrying our real CID. A source CID==0 is never accepted, so
+  // the spoofing attack fixed by TD-SEC-2026-044 stays blocked.
+  if (isLearner && CID(pMyId) != 0 && CID(pConfiguredId) == 0 && CID(pSrcId) == CID(pMyId) &&
+      DID(pConfiguredId) == DID(pSrcId) && pConfiguredId->vgId == pSrcId->vgId) {
     return true;
   }
 
@@ -284,7 +319,7 @@ void syncPrintNodeLog(const char* flags, ELogLevel level, int32_t dflag, bool fo
         ", applied-index:%" PRId64 ", first-ver:%" PRId64 ", last-ver:%" PRId64 ", min:%" PRId64 ", snap:%" PRId64
         ", snap-term:%" PRIu64
         ", elect-times:%d, as-leader-times:%d, as-assigned-leader-times:%d, cfg-ch-times:%d, hb-slow:%d, hbr-slow:%d, "
-        "aq-items:%d, snaping:%" PRId64 ", replicas:%d, last-cfg:%" PRId64
+        "aq-items:%d, snapshotting:%" PRId64 ", replicas:%d, last-cfg:%" PRId64
         ", chging:%d, restore:%d, quorum:%d, elect-lc-timer:%" PRId64 ", hb:%" PRId64
         ", buffer:%s, repl-mgrs:%s, members:%s, send hb:%s, recv hb:%s, recv hb-reply:%s, arb-token:%s, "
         "msg[sent:%" PRId64 ", recv:%" PRId64 ", slow-recv:%" PRId64 "]",
@@ -341,7 +376,7 @@ void syncPrintHbLog(const char* flags, ELogLevel level, int32_t dflag, bool form
         flags, level, dflag,
         "vgId:%d, %s, sync:%s, term:%" PRIu64 ", commit-index:%" PRId64 ", assigned-index:%" PRId64 ", min:%" PRId64
         ", elect-times:%d, as-leader-times:%d, as-assigned-leader-times:%d, cfg-ch-times:%d, hb-slow:%d, hbr-slow:%d, "
-        ", snaping:%" PRId64 ", replicas:%d, last-cfg:%" PRId64
+        ", snapshotting:%" PRId64 ", replicas:%d, last-cfg:%" PRId64
         ", chging:%d, restore:%d, quorum:%d, elect-lc-timer:%" PRId64 ", hb:%" PRId64
         ", buffer:%s, repl-mgrs:%s, members:%s, send hb:%s, recv hb:%s, recv hb-reply:%s, arb-token:%s, "
         "msg[sent:%" PRId64 ", recv:%" PRId64 ", slow-recv:%" PRId64 "]",
@@ -384,15 +419,15 @@ void syncPrintSnapshotSenderLog(const char* flags, ELogLevel level, int32_t dfla
   va_end(argpointer);
 
   taosPrintLog(flags, level, dflag,
-               "vgId:%d, %s, sync:%s, snap-sender:%p signature:(%" PRId64 ", %" PRId64 "), {start:%" PRId64
+               "vgId:%d, %s, sync:%s, sender {snap-sender:%p, signature:(%" PRId64 ", %" PRId64 "), start:%" PRId64
                " end:%" PRId64 " last-index:%" PRId64 " last-term:%" PRId64 " last-cfg:%" PRId64
                ", seq:%d, ack:%d, "
                " buf:[%" PRId64 " %" PRId64 ", %" PRId64
                "], finish:%d, as:%d, to-dnode:%d}"
-               ", term:%" PRIu64 ", commit-index:%" PRId64 ", firstver:%" PRId64 ", lastver:%" PRId64
-               ", min-match:%" PRId64 ", snap:{last-index:%" PRId64 ", term:%" PRIu64
-               "}, standby:%d, batch-sz:%d, replicas:%d, last-cfg:%" PRId64
-               ", chging:%d, restore:%d, quorum:%d, peer:%s, cfg:%s",
+               ", node {term:%" PRIu64 ", commit-index:%" PRId64 ", firstver:%" PRId64 ", lastver:%" PRId64
+               ", min-match:%" PRId64 "}, fsm-snap:{last-index:%" PRId64 ", term:%" PRIu64
+               "}, node {standby:%d, batch-sz:%d, replicas:%d, last-cfg:%" PRId64
+               ", chging:%d, restore:%d, quorum:%d}, peer:%s, cfg:%s",
                pNode->vgId, eventLog, syncStr(pNode->state), pSender, pSender->term, pSender->senderStartTime,
                pSender->snapshotParam.start, pSender->snapshotParam.end, pSender->snapshot.lastApplyIndex,
                pSender->snapshot.lastApplyTerm, pSender->snapshot.lastConfigIndex, pSender->seq, pSender->ack,

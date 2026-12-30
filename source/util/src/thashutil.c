@@ -1,6 +1,8 @@
 /*
  * Copyright (c) 2019 TAOS Data, Inc. <jhtao@taosdata.com>
  *
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ *
  * This program is free software: you can use, redistribute, and/or modify
  * it under the terms of the GNU Affero General Public License, version 3
  * or later ("AGPL"), as published by the Free Software Foundation.
@@ -14,11 +16,60 @@
  */
 
 #define _DEFAULT_SOURCE
+#include "taoserror.h"
 #include "tcompare.h"
 #include "tutil.h"
 #include "thash.h"
 #include "types.h"
+// Keep XXH3 private to avoid resolving shared symbols from fast-lzma2.
+#define XXH_NO_STDLIB
+#define XXH_INLINE_ALL
 #include "xxhash.h"
+
+SHashKey128 taosHash128(const void *data, size_t len) {
+  XXH128_hash_t hash = XXH3_128bits(data, len);
+  return (SHashKey128){hash.low64, hash.high64};
+}
+
+int32_t taosEncodeHashKey(const void *raw, size_t len, size_t prefixLen,
+                          SCompactHashKey *key) {
+  if (!raw || !key || len <= prefixLen || len > INT32_MAX ||
+      (prefixLen != 0 && prefixLen != sizeof(uint64_t))) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+
+  // Encode the boundary itself so a raw key can never alias a digest.
+  if (len - prefixLen < TAOS_COMPACT_KEY_BYTES) {
+    key->data = raw;
+    key->len = len;
+  } else {
+    SHashKey128 hash = taosHash128(raw, len);
+    if (prefixLen) memcpy(key->bytes, raw, prefixLen);
+    memcpy(key->bytes + prefixLen, &hash, sizeof(hash));
+    key->data = key->bytes;
+    key->len = prefixLen + sizeof(hash);
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+static uint32_t compactDigestBucket(const char *data) {
+  uint64_t lo = 0;
+  memcpy(&lo, data, sizeof(lo));
+  return (uint32_t)lo;
+}
+
+uint32_t taosCompactKeyHash(const char *data, uint32_t len) {
+  if (len == TAOS_COMPACT_KEY_BYTES) return compactDigestBucket(data);
+  return MurmurHash3_32(data, len);
+}
+
+uint32_t taosPrefixedKeyHash(const char *data, uint32_t len) {
+  if (len < sizeof(uint64_t)) return taosFastHash(data, len);
+  if (len == sizeof(uint64_t) + TAOS_COMPACT_KEY_BYTES) {
+    return compactDigestBucket(data + sizeof(uint64_t));
+  }
+  return (uint32_t)taosHash128(data, len).lo;
+}
 
 #ifndef __has_attribute
 #define __has_attribute(x) 0
@@ -80,10 +131,9 @@ uint32_t MurmurHash3_32(const char *key, uint32_t len) {
   const uint32_t c1 = 0xcc9e2d51;
   const uint32_t c2 = 0x1b873593;
 
-  const uint32_t *blocks = (const uint32_t *)(data + nblocks * 4);
-
-  for (int32_t i = -nblocks; i; i++) {
-    uint32_t k1 = blocks[i];
+  for (int32_t i = 0; i < nblocks; ++i) {
+    uint32_t k1;
+    memcpy(&k1, data + (size_t)i * sizeof(k1), sizeof(k1));
 
     k1 *= c1;
     k1 = ROTL32(k1, 15u);
@@ -225,6 +275,7 @@ _hash_fn_t taosGetDefaultHashFunction(int32_t type) {
     case TSDB_DATA_TYPE_VARBINARY:
     case TSDB_DATA_TYPE_NCHAR:
     case TSDB_DATA_TYPE_GEOMETRY:
+    case TSDB_DATA_TYPE_BLOB:
       fn = MurmurHash3_32;
       break;
     case TSDB_DATA_TYPE_UINT:
