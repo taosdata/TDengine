@@ -1223,6 +1223,7 @@ TAOS_DEFINE_ERROR(TSDB_CODE_STREAM_EXT_TS_PRECISION_NOT_SUPPORTED, "External tim
 TAOS_DEFINE_ERROR(TSDB_CODE_STREAM_RECALC_NO_NOTIFY,        "Stream has no notification URL for historical recalculation")
 TAOS_DEFINE_ERROR(TSDB_CODE_STREAM_NOTIFY_DB_INVALID,       "Invalid notification persist database in create stream clause")
 TAOS_DEFINE_ERROR(TSDB_CODE_STREAM_NOTIFY_STB_INCOMPATIBLE, "Notification persist super table schema is incompatible with the running stream")
+TAOS_DEFINE_ERROR(TSDB_CODE_STREAM_TRIGGER_TABLE_DROPPED,  "Stream trigger table was dropped")
 TAOS_DEFINE_ERROR(TSDB_CODE_STREAM_ROLLUP_ILLEGAL_PATH,     "Stream rollup tag path is illegal")
 TAOS_DEFINE_ERROR(TSDB_CODE_STREAM_INVALID_ROLLUP,          "Invalid ROLLUP BY clause")
 

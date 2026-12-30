@@ -151,6 +151,12 @@ Reader, Trigger, and Runner DEBUG period logs target approximately 180 seconds; 
 - During a short heartbeat interruption, the management node may retain the last successful metric snapshot. Use task `status` and `last_update` to evaluate freshness.
 - During a rolling upgrade, tasks that have not yet been upgraded cannot provide the new metrics, so the corresponding columns may temporarily be `NULL`.
 
+## Dropped Trigger Table
+
+If `SHOW STREAMS` or `information_schema.ins_streams` shows `Failed` in `status` and `Stream trigger table was dropped` in `message`, compare the reported table name with the trigger table in the stream definition. If you drop the table while the stream is stopped, the stream stays `Stopped` without a new error. After `START STREAM`, check `status` and `message` again once the stream resumes reading and checks the original table.
+
+A table recreated under the same name has a new UID. The original stream does not bind to it automatically. Save the definition with `SHOW CREATE STREAM`, verify the new schema, output table, and history backfill range, then use `DROP STREAM` to remove the old stream and recreate it from the saved definition.
+
 ## Recommended Troubleshooting Sequence
 
 1. Query `status` and `message` in `ins_streams` to confirm that the stream is healthy.

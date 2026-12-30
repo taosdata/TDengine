@@ -643,9 +643,17 @@ TEST_F(TimeAlignWalReaderTest, HistoryValidationReusesUnchangedMembersAndRejects
     reader->pMeta = static_cast<SVnode*>(vnode)->pMeta;
   };
   stub.set(tdbFree, +[](void* value) { taosMemoryFree(value); });
-  static int indexReads;
-  indexReads = 0;
-  stub.set(tdbTbGet, +[](TTB*, const void*, int, void**, int*) -> int32_t {
+  static int indexReads, uidReads;
+  static int32_t uidResult;
+  indexReads = uidReads = 0;
+  uidResult = TSDB_CODE_SUCCESS;
+  stub.set(metaRLock, +[](SMeta*) {});
+  stub.set(metaULock, +[](SMeta*) {});
+  stub.set(tdbTbGet, +[](TTB* table, const void* key, int length, void**, int*) -> int32_t {
+    if (table == reinterpret_cast<TTB*>(1) && length == sizeof(tb_uid_t) && *static_cast<const tb_uid_t*>(key) == 7) {
+      ++uidReads;
+      return uidResult;
+    }
     ++indexReads;
     return TSDB_CODE_NOT_FOUND;
   });
@@ -705,9 +713,17 @@ TEST_F(TimeAlignWalReaderTest, HistoryValidationReusesUnchangedMembersAndRejects
   ASSERT_EQ(0, historyPull(request));
   EXPECT_EQ(7, metadataReads);
   EXPECT_EQ(0, indexReads);
+  EXPECT_EQ(3, uidReads);  // Initial pull and two tableEntryGen changes.
   request.walMetaNewReq.historyGroups = nullptr;
   ++request.base.sessionId;
   EXPECT_EQ(TSDB_CODE_STREAM_NO_CONTEXT, historyPull(request));
+  // A failed lookup must not mark this generation as checked or be mistaken for a dropped trigger.
+  atomic_add_fetch_64(&metadata.tableEntryGen, 1);
+  uidResult = TSDB_CODE_FILE_CORRUPTED;
+  EXPECT_EQ(uidResult, historyPull(request));
+  uidResult = TSDB_CODE_NOT_FOUND;
+  EXPECT_EQ(TSDB_CODE_STREAM_TRIGGER_TABLE_DROPPED, historyPull(request));
+  EXPECT_EQ(5, uidReads);
   request.walMetaNewReq.historyGroups = groups;
   tDestroySTriggerPullRequest(&request);
 }
@@ -1593,6 +1609,28 @@ TEST_F(TimeAlignDataReaderTest, BoundaryRetryKeepsVersionAndReleaseIsIdempotent)
   EXPECT_EQ(TSDB_CODE_STREAM_EXEC_CANCELLED, round(STRIGGER_PULL_TIME_ALIGN_BOUND));
   EXPECT_EQ(0, taosHashGetSize(info.pTimeAlignScans));
   EXPECT_NE(0, pull(STRIGGER_PULL_TIME_ALIGN_DATA_NEXT, 1));
+}
+
+TEST_F(TimeAlignDataReaderTest, DroppedTriggerStillAllowsScanAndRoundCleanup) {
+  longNullRun();
+  ASSERT_EQ(0, pull());
+  ASSERT_EQ(1, taosHashGetSize(info.pTimeAlignScans));
+
+  // The trigger disappears after the last read but before either cleanup request.
+  SMeta metadata = {};
+  metadata.pVnode = &vnode;
+  vnode.pMeta = &metadata;
+  info.uid = 101;
+  stub.set(metaRLock, +[](SMeta*) {});
+  stub.set(metaULock, +[](SMeta*) {});
+  stub.set(tdbTbGet, +[](TTB*, const void*, int, void**, int*) -> int32_t { return TSDB_CODE_NOT_FOUND; });
+
+  EXPECT_EQ(0, pull(STRIGGER_PULL_TIME_ALIGN_DATA_CLOSE));
+  EXPECT_EQ(0, taosHashGetSize(info.pTimeAlignScans));
+  EXPECT_EQ(0, round(STRIGGER_PULL_TIME_ALIGN_RELEASE));
+  EXPECT_EQ(0, taosHashGetSize(info.pTimeAlignRounds));
+  ++req.timeAlignDataReq.roundId;
+  EXPECT_EQ(TSDB_CODE_STREAM_TRIGGER_TABLE_DROPPED, round(STRIGGER_PULL_TIME_ALIGN_BOUND));
 }
 
 TEST_F(TimeAlignDataReaderTest, EmptySourceDoesNotOpenAnUnboundedReader) {

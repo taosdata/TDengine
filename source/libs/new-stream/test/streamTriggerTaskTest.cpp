@@ -9392,6 +9392,7 @@ TEST_F(StreamNestedRecoveryTest, InterleavedResultBatchesRouteMissingReaderToTas
   ASSERT_EQ(0, receive(0, readers - 1, TSDB_CODE_RPC_TIMEOUT));
   ASSERT_EQ(0, receive(0, readers - 1, TSDB_CODE_STREAM_TASK_NOT_EXIST));
   ASSERT_EQ(std::vector<int32_t>({TSDB_CODE_NEED_RETRY}), replies);
+  ASSERT_EQ(0, receive(0, readers - 1, TSDB_CODE_STREAM_TRIGGER_TABLE_DROPPED));
   ASSERT_EQ(TSDB_CODE_STREAM_TASK_NOT_EXIST, receive(1, readers - 1, TSDB_CODE_STREAM_TASK_NOT_EXIST));
   EXPECT_EQ(task->task.taskId, errorTask);
   EXPECT_TRUE(harness.context()->timeAlignRestart);
@@ -14846,6 +14847,61 @@ class ScopedTriggerTaskMapRegistration {
   SStreamTriggerTask* pTask_ = nullptr;
   bool                installed_ = false;
 };
+
+TEST_F(StreamNestedRecoveryTest, DroppedTriggerCancelsOtherPendingResultChecks) {
+  RealtimePipelineHarness harness;
+  ASSERT_TRUE(harness.init(RealtimePipelinePlan::NestedSessionHierarchy, false, STRIGGER_EVENT_WINDOW_CLOSE,
+                           STRIGGER_EVENT_WINDOW_NONE, 0, 3));
+  auto* task = harness.task();
+  task->addOptions |= STREAM_OPTION_TIME_ALIGN;
+  ScopedTriggerTaskMapRegistration registration(task);
+  ASSERT_TRUE(registration.install());
+  ASSERT_TRUE(harness.start());
+  ASSERT_TRUE(
+      harness.feedLastTsForReader(RealtimePipelineHarness::kReaderTaskId, 1000, 42, STRIGGER_PULL_TIME_ALIGN_BOUND, 1));
+
+  static std::vector<int64_t> cancelled;
+  cancelled.clear();
+  Stub stub;
+  stub.set(tmsgSendRsp, +[](SRpcMsg* rsp) {
+    EXPECT_EQ(TSDB_CODE_STREAM_EXEC_CANCELLED, rsp->code);
+    cancelled.push_back(rsp->info.refId);
+  });
+  SSTriggerCalcRequest* requests[2] = {};
+  for (int i = 0; i < 2; ++i) {
+    ASSERT_EQ(0, stTriggerTaskAcquireRequest(task, harness.context()->sessionId, 42 + i, &requests[i]));
+    ASSERT_NE(nullptr, requests[i]);
+    ASSERT_EQ(0, stTestStampResultAdmission(task, requests[i]));
+    SRpcHandleInfo reply = {};
+    reply.refId = i;
+    ASSERT_EQ(0, stTriggerTaskValidateResult(&task->task, &requests[i]->resultAdmission, &reply));
+  }
+  auto routes = harness.pendingValidations(STRIGGER_AHANDLE_PARAM_RESULT_VALIDATE);
+  ASSERT_EQ(2u, routes.size());
+  auto receive = [&](int batch, int32_t error) {
+    SRpcMsg rpc = {};
+    rpc.msgType = TDMT_STREAM_TRIGGER_PULL_RSP;
+    rpc.info.ahandle = routes[batch];
+    rpc.code = error;
+    int64_t errorTask = 0;
+    int32_t code = stTriggerTaskProcessRsp(&task->task, &rpc, &errorTask);
+    if (code) streamHandleTaskError(task->task.streamId, errorTask, code);
+    return code;
+  };
+  EXPECT_EQ(TSDB_CODE_STREAM_TRIGGER_TABLE_DROPPED, receive(0, TSDB_CODE_STREAM_TRIGGER_TABLE_DROPPED));
+  EXPECT_EQ(std::vector<int64_t>({0, 1}), cancelled);
+  SRpcHandleInfo retry = {};
+  EXPECT_EQ(TSDB_CODE_STREAM_EXEC_CANCELLED,
+            stTriggerTaskValidateResult(&task->task, &requests[1]->resultAdmission, &retry));
+  EXPECT_EQ(0, receive(1, TSDB_CODE_STREAM_TASK_NOT_EXIST));
+  EXPECT_EQ(0, receive(0, TSDB_CODE_STREAM_TRIGGER_TABLE_DROPPED));
+  EXPECT_EQ(0, receive(1, TSDB_CODE_STREAM_NO_CONTEXT));
+  EXPECT_EQ(STREAM_STATUS_FAILED, task->task.status);
+  EXPECT_EQ(TSDB_CODE_STREAM_TRIGGER_TABLE_DROPPED, task->task.errorCode);
+  EXPECT_FALSE(harness.context()->timeAlignRestart);
+  EXPECT_EQ(2u, cancelled.size());
+  for (auto*& request : requests) EXPECT_EQ(0, stTriggerTaskReleaseRequest(task, &request, false));
+}
 
 class ScopedStreamContextInput {
  public:
@@ -52863,6 +52919,31 @@ static int32_t respondSharedHistoryCalc(SStreamTriggerTask* task, SSTriggerCalcR
   response.info.ahandle = &send;
   int64_t errorTask = 0;
   return stTriggerTaskProcessRsp(&task->task, &response, &errorTask);
+}
+
+TEST(StreamHistoryMetadataValidation, DroppedTriggerSurvivesCancelledResultWrite) {
+  using H = NestedHistoryHarness;
+  H harness;
+  ASSERT_TRUE(harness.deploy());
+  ASSERT_EQ(0, harness.startAndCreateHistory());
+  auto* task = harness.task();
+  task->addOptions |= STREAM_OPTION_TIME_ALIGN;
+  ASSERT_NE(nullptr, harness.historyContext());
+  harness.historyContext()->timeAlignRound = 1;
+  SSTriggerCalcRequest* calc = nullptr;
+  ASSERT_EQ(0, stTriggerTaskAcquireRequest(task, H::kHistorySession, H::kGid, &calc));
+  ASSERT_EQ(0, stTestStampResultAdmission(task, calc));
+  EXPECT_EQ(TSDB_CODE_STREAM_EXEC_CANCELLED, respondSharedHistoryCalc(task, calc, TSDB_CODE_STREAM_EXEC_CANCELLED));
+
+  // The worker recorded the validation failure before the Runner returned its cancelled write.
+  ASSERT_EQ(0, stTriggerTaskAcquireRequest(task, H::kHistorySession, H::kGid, &calc));
+  ASSERT_EQ(0, stTestStampResultAdmission(task, calc));
+  task->task.errorCode = TSDB_CODE_STREAM_TRIGGER_TABLE_DROPPED;
+  task->task.status = STREAM_STATUS_FAILED;
+  EXPECT_EQ(0, respondSharedHistoryCalc(task, calc, TSDB_CODE_STREAM_EXEC_CANCELLED));
+  int64_t running = -1;
+  ASSERT_EQ(0, stTriggerTaskGetRunningReq(task, H::kHistorySession, &running));
+  EXPECT_EQ(0, running);
 }
 
 TEST(StreamHistoryMetadataValidation, SharedHistoryRunnerFailureKeepsOtherGroupScanning) {

@@ -329,6 +329,7 @@ typedef struct SStreamTriggerReaderInfo {
   SRWLatch     timeAlignScanLock;
   SArray*      timeAlignWidthTxns;  // local WAL transactions observed continuously since BEGIN
   int64_t      timeAlignWidthNextVer;
+  int64_t      triggerMetaGeneration;  // 0: unchecked, -1: source-only reader, otherwise validated vnode generation + 1
   SHashObj*    groupIdMap;
   struct {
     int64_t uid;

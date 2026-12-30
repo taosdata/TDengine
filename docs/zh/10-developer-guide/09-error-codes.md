@@ -888,6 +888,7 @@ TSDB 错误码包括 taosc 客户端和服务端，所有语言的连接器无�
 | 0x80004121 | Stream has no notification URL for historical recalculation | 流未配置 WebSocket 通知地址 | 对已配置通知地址的流发起历史通知补发 |
 | 0x80004122 | Invalid notification persist database in create stream clause | `NOTIFY_PERSIST` 未指定有效的库名，或流运行期间目标库被删除或重建 | 建流失败时，将 `NOTIFY_PERSIST` 改为有效的现有库名后重试。运行期间目标库失效时，先确认需保留的通知数据并保存流定义，再删除受影响的流，并使用有效的目标库重建 |
 | 0x80004123 | Notification persist super table schema is incompatible with the running stream | 目标库中的 `stream_notifications` 是虚拟超级表、设置了 `KEEP`，或列与标签不符合通知表的固定结构 | 检查目标库中的同名超级表，或改用符合要求且没有同名表冲突的数据库创建流 |
+| 0x80004124 | Stream trigger table was dropped | 流绑定的原触发表已删除，同名重建的表具有不同的 UID | 确认触发表可用后，通过 `SHOW CREATE STREAM` 保存流定义，删除旧流并按定义重新建流 |
 
 #### xnode
 

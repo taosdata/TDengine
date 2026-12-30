@@ -140,6 +140,12 @@ Reader、Trigger、Runner 的 DEBUG 周期日志目标约为 180 秒，实际窗
 - 心跳短暂中断时，管理节点可能保留最后一次成功的指标快照。应结合任务的 `status` 和 `last_update` 判断其是否新鲜。
 - 滚动升级期间，尚未升级的任务无法提供新增指标，对应列可能暂时为 `NULL`。
 
+## 触发表已删除
+
+如果 `SHOW STREAMS` 或 `information_schema.ins_streams` 中的 `status` 为 `Failed`，且 `message` 包含 `Stream trigger table was dropped`，请核对消息中的表名和流定义中的触发表。停止期间删除触发表，流保持 `Stopped`，不新增删表错误。执行 `START STREAM` 后，流在恢复读取时检查原表，请再次查询 `status` 和 `message`。
+
+同名重建的表具有新的 UID，原流不会自动绑定新表。请先用 `SHOW CREATE STREAM` 保存流定义，确认新表结构、输出表和历史补算范围，再用 `DROP STREAM` 删除旧流并按保存的定义重新建流。
+
 ## 常见诊断顺序
 
 1. 查询 `ins_streams` 的 `status` 和 `message`，先确认流是否处于正常状态。
