@@ -125,11 +125,6 @@ SRpcMsg* Testbase::SendReq(tmsg_t msgType, void* pCont, int32_t contLen) {
 }
 
 int32_t Testbase::SendShowReq(int8_t showType, const char* tb, const char* db) {
-  if (showRsp != NULL) {
-    rpcFreeCont(showRsp);
-    showRsp = NULL;
-  }
-
   SRetrieveTableReq retrieveReq = {0};
   strcpy(retrieveReq.db, db);
   strcpy(retrieveReq.tb, tb);
@@ -139,18 +134,39 @@ int32_t Testbase::SendShowReq(int8_t showType, const char* tb, const char* db) {
   tSerializeSRetrieveTableReq(pReq, contLen, &retrieveReq);
 
   SRpcMsg* pRsp = SendReq(TDMT_MND_SYSTABLE_RETRIEVE, pReq, contLen);
-  ASSERT(pRsp->pCont != nullptr);
+  return ProcessShowRsp(pRsp, tb, db);
+}
 
-  if (pRsp->contLen == 0) return -1;
-  if (pRsp->code != 0) return -1;
+int32_t Testbase::ProcessShowRsp(SRpcMsg* pRsp, const char* tb, const char* db) {
+  if (showRsp != NULL) {
+    rpcFreeCont(showRsp);
+    showRsp = NULL;
+  }
+
+  // RPC errors may have no body. Report them before decoding so callers that
+  // only check GetShowRows() cannot mistake a failed request for an empty table.
+  if (pRsp->code != 0) {
+    int32_t code = pRsp->code;
+    ADD_FAILURE() << "SendShowReq db:" << db << " table:" << tb << " code:" << code << " ("
+                  << tstrerror(code) << ") contLen:" << pRsp->contLen;
+    rpcFreeCont(pRsp->pCont);
+    pRsp->pCont = nullptr;
+    return code;
+  }
+  if (pRsp->pCont == nullptr || pRsp->contLen < (int32_t)sizeof(SRetrieveMetaTableRsp)) {
+    ADD_FAILURE() << "SendShowReq db:" << db << " table:" << tb
+                  << " invalid response body, contLen:" << pRsp->contLen;
+    rpcFreeCont(pRsp->pCont);
+    pRsp->pCont = nullptr;
+    return TSDB_CODE_INVALID_MSG;
+  }
 
   showRsp = (SRetrieveMetaTableRsp*)pRsp->pCont;
+  pRsp->pCont = nullptr;  // owned by showRsp until the next show or Cleanup
   showRsp->handle = htobe64(showRsp->handle);  // show Id
   showRsp->useconds = htobe64(showRsp->useconds);
   showRsp->numOfRows = htonl(showRsp->numOfRows);
   showRsp->compLen = htonl(showRsp->compLen);
-  if (showRsp->numOfRows <= 0) return -1;
-
   return 0;
 }
 

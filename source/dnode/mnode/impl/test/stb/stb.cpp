@@ -10,6 +10,7 @@
  */
 
 #include "sut.h"
+#include <gtest/gtest-spi.h>
 #include "tcompression.h"
 #include "tcol.h"
 #include "mndDef.h"
@@ -399,7 +400,7 @@ TEST_F(MndTestStb, 01_Create_Show_Meta_Drop_Restart_Stb) {
   }
 
   {
-    test.SendShowReq(TSDB_MGMT_TABLE_STB, "ins_stables", dbname);
+    ASSERT_EQ(test.SendShowReq(TSDB_MGMT_TABLE_STB, "ins_stables", dbname), 0);
     EXPECT_EQ(test.GetShowRows(), 1);
   }
 
@@ -477,11 +478,11 @@ TEST_F(MndTestStb, 01_Create_Show_Meta_Drop_Restart_Stb) {
     tFreeSTableMetaRsp(&metaRsp);
   }
 
-  // restart
+  // Restart() reconnects the client; the embedded mnode remains running.
   test.Restart();
 
   {
-    test.SendShowReq(TSDB_MGMT_TABLE_STB, "ins_stables", dbname);
+    ASSERT_EQ(test.SendShowReq(TSDB_MGMT_TABLE_STB, "ins_stables", dbname), 0);
     EXPECT_EQ(test.GetShowRows(), 1);
   }
 
@@ -500,7 +501,7 @@ TEST_F(MndTestStb, 01_Create_Show_Meta_Drop_Restart_Stb) {
   }
 
   {
-    test.SendShowReq(TSDB_MGMT_TABLE_STB, "ins_stables", dbname);
+    ASSERT_EQ(test.SendShowReq(TSDB_MGMT_TABLE_STB, "ins_stables", dbname), 0);
     EXPECT_EQ(test.GetShowRows(), 0);
   }
 
@@ -512,6 +513,80 @@ TEST_F(MndTestStb, 01_Create_Show_Meta_Drop_Restart_Stb) {
     ASSERT_EQ(pRsp->code, 0);
     rpcFreeCont(pRsp->pCont);
   }
+}
+
+// A missing system table produces an RPC error without a body. Exercise that
+// response after a client restart, including clearing a previous valid result
+// and issuing another valid request after the error.
+TEST_F(MndTestStb, Show_Error_After_Client_Restart) {
+  ASSERT_EQ(test.SendShowReq(TSDB_MGMT_TABLE_CLUSTER, "ins_cluster", ""), 0);
+  ASSERT_EQ(test.GetShowRows(), 1);
+  test.Restart();
+
+  SRetrieveTableReq req = {0};
+  strcpy(req.tb, "ins_missing_stb_test");
+  int32_t contLen = tSerializeSRetrieveTableReq(NULL, 0, &req);
+  void*   pReq = rpcMallocCont(contLen);
+  ASSERT_NE(pReq, nullptr);
+  tSerializeSRetrieveTableReq(pReq, contLen, &req);
+  SRpcMsg* pRsp = test.SendReq(TDMT_MND_SYSTABLE_RETRIEVE, pReq, contLen);
+  int32_t rspCode = pRsp->code;
+  int32_t rspLen = pRsp->contLen;
+  // A zero-byte wire response may still own an RPC receive buffer.
+  rpcFreeCont(pRsp->pCont);
+  pRsp->pCont = nullptr;
+  ASSERT_EQ(rspCode, TSDB_CODE_PAR_TABLE_NOT_EXIST);
+  EXPECT_EQ(rspLen, 0);
+
+  int32_t code = 0;
+  EXPECT_NONFATAL_FAILURE(code = test.SendShowReq(TSDB_MGMT_TABLE_STB, req.tb, ""), "table:ins_missing_stb_test");
+  EXPECT_EQ(code, TSDB_CODE_PAR_TABLE_NOT_EXIST);
+  EXPECT_EQ(test.GetShowRows(), 0);
+  ASSERT_EQ(test.SendShowReq(TSDB_MGMT_TABLE_CLUSTER, "ins_cluster", ""), 0);
+  EXPECT_EQ(test.GetShowRows(), 1);
+}
+
+TEST(ShowResponseTest, EmptyBodiesClearRowsAndReportErrors) {
+  class ShowResponseTestbase : public Testbase {
+   public:
+    using Testbase::ProcessShowRsp;
+  };
+  ShowResponseTestbase test;
+  SRpcMsg rsp = {0};
+  rsp.contLen = sizeof(SRetrieveMetaTableRsp);
+  rsp.pCont = rpcMallocCont(rsp.contLen);
+  ASSERT_NE(rsp.pCont, nullptr);
+  memset(rsp.pCont, 0, rsp.contLen);
+  static_cast<SRetrieveMetaTableRsp*>(rsp.pCont)->numOfRows = htonl(1);
+  ASSERT_EQ(test.ProcessShowRsp(&rsp, "ins_cluster", ""), 0);
+  EXPECT_EQ(test.GetShowRows(), 1);
+  EXPECT_EQ(rsp.pCont, nullptr);
+
+  rsp = {};
+  rsp.code = TSDB_CODE_PAR_TABLE_NOT_EXIST;
+  int32_t code = 0;
+  EXPECT_NONFATAL_FAILURE(
+      code = test.ProcessShowRsp(&rsp, "ins_missing_stb_test", ""),
+      "table:ins_missing_stb_test");
+  EXPECT_EQ(code, TSDB_CODE_PAR_TABLE_NOT_EXIST);
+  EXPECT_EQ(test.GetShowRows(), 0);
+  EXPECT_EQ(rsp.pCont, nullptr);
+
+  rsp.pCont = rpcMallocCont(0);
+  ASSERT_NE(rsp.pCont, nullptr);
+  EXPECT_NONFATAL_FAILURE(
+      code = test.ProcessShowRsp(&rsp, "ins_missing_stb_test", ""),
+      "table:ins_missing_stb_test");
+  EXPECT_EQ(code, TSDB_CODE_PAR_TABLE_NOT_EXIST);
+  EXPECT_EQ(test.GetShowRows(), 0);
+  EXPECT_EQ(rsp.pCont, nullptr);
+
+  rsp.code = 0;
+  EXPECT_NONFATAL_FAILURE(
+      code = test.ProcessShowRsp(&rsp, "ins_cluster", ""),
+      "invalid response body");
+  EXPECT_EQ(code, TSDB_CODE_INVALID_MSG);
+  EXPECT_EQ(test.GetShowRows(), 0);
 }
 
 TEST_F(MndTestStb, 02_Alter_Stb_AddTag) {
