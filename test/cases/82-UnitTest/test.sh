@@ -83,10 +83,41 @@ ulimit -n 1048576 2>/dev/null || ulimit -n 65536 2>/dev/null || true
 CTEST_EXCLUDE='timerTest|cunit_test|pcre*|example*|clientTest|connectOptionsTest|tmqTest|taoscTest|cosTest|tcs_test|osFileTests|idxFstTest|sessionTest|streamTriggerTaskTest'
 CTEST_JOBS="${CTEST_PARALLEL:-8}"
 
-pgrep taosd >/dev/null 2>&1 || build/bin/taosd >/dev/null 2>&1 &
-sleep 10
-
 ctest_log="unit-test.log"
+
+daemon_log="taosd-unit-test.log"
+start_taosd() {
+    if pgrep -x taosd >/dev/null 2>&1; then
+        echo "[unit-test] reusing existing taosd"
+        return 0
+    fi
+    echo "[unit-test] starting taosd"
+    build/bin/taosd >"${daemon_log}" 2>&1 &
+}
+
+wait_taosd_ready() {
+    local deadline=$((SECONDS + 120))
+    while (( SECONDS < deadline )); do
+        if ! pgrep -x taosd >/dev/null 2>&1; then
+            echo "[unit-test] taosd exited before becoming ready"
+            cat "${daemon_log}" 2>/dev/null || true
+            return 1
+        fi
+        if build/bin/taos -s "select server_status()" >/dev/null 2>&1; then
+            echo "[unit-test] taosd is ready"
+            return 0
+        fi
+        sleep 1
+    done
+    echo "[unit-test] taosd did not become ready within 120s"
+    cat "${daemon_log}" 2>/dev/null || true
+    return 1
+}
+
+start_taosd
+if ! wait_taosd_ready; then
+    exit 1
+fi
 echo "[unit-test] ctest -j${CTEST_JOBS} --timeout 900"
 ctest -E "${CTEST_EXCLUDE}" --output-on-failure --timeout 900 -j"${CTEST_JOBS}" 2>&1 | tee "$ctest_log"
 ctest_ret=${PIPESTATUS[0]}
@@ -121,7 +152,13 @@ run_serial() {
 }
 
 run_serial clientTest
-run_serial connectOptionsTest
+# CTest may take several minutes; verify the service again before tests that
+# open a real client connection rather than relying on the startup probe.
+if ! wait_taosd_ready; then
+    overall=1
+else
+    run_serial connectOptionsTest
+fi
 run_serial sessionTest
 run_serial timerTest
 run_serial streamTriggerTaskTest

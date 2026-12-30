@@ -56,8 +56,22 @@ class TestBenchmarkCommandline:
         sc.dnodeStopAll()
         time.sleep(2)
         sc.dnodeStart(1)
-        time.sleep(2)
-        
+        # Coverage sanitizer builds can take longer than the fixed delay to
+        # restore the database after the node comes back. Poll the database
+        # state before issuing the first data query.
+        deadline = time.monotonic() + (180 if os.environ.get("CI_ASAN_BUILD") == "1" else 60)
+        last_error = None
+        while time.monotonic() < deadline:
+            try:
+                tdSql.query("select status from information_schema.ins_databases where name='test'", queryTimes=1)
+                if tdSql.queryRows and str(tdSql.queryResult[0][0]).lower() == "ready":
+                    break
+            except Exception as error:
+                last_error = error
+            time.sleep(1)
+        else:
+            tdLog.exit(f"database test did not become ready after dnode restart: {last_error}")
+
         sql = "select count(*) from test.meters"
         tdSql.checkDataLoop(0, 0, 10, sql)
 

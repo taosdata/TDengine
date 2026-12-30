@@ -54,6 +54,12 @@ class CoverageFqXnodeRunnerTests(unittest.TestCase):
         self.assertIn("prepare_taosadapter_source", build)
         self.assertIn("build_taosadapter.sh", build)
 
+    def test_unit_test_runner_waits_for_taosd_before_connection_tests(self):
+        text = (TEST_DIR / "cases" / "82-UnitTest" / "test.sh").read_text(encoding="utf-8")
+        self.assertIn("wait_taosd_ready", text)
+        self.assertIn('build/bin/taos -s "select server_status()"', text)
+        self.assertIn("taosd did not become ready within 120s", text)
+
     def test_coverage_retries_transient_cluster_and_benchmark_timeouts(self):
         text = COVERAGE_FUNC.read_text(encoding="utf-8")
         self.assertIn("Sync leader is restoring", text)

@@ -21,6 +21,7 @@ import platform
 import subprocess
 import psutil
 import time
+import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from ..util.file import dict2toml, dict2file
 from ..util.remote import Remote
@@ -87,6 +88,15 @@ class TaosAdapter:
             # many cases never touch the adapter and must keep running.
             self._verify_started(node, taosadapter_path, nodeDict)
 
+    def _adapter_ready(self, nodeDict):
+        config = nodeDict["spec"]["adapter_config"]
+        port = config.get("port", 6041)
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/-/ping", timeout=2) as response:
+                return response.status == 200
+        except Exception:
+            return False
+
     def _adapter_log_tail(self, node, nodeDict, lines=50):
         log_dir = nodeDict["spec"]["adapter_config"]["log"]["path"]
         cmd = (f'f=$(ls -t {log_dir}/taosadapter*.log 2>/dev/null | head -n1); '
@@ -104,11 +114,22 @@ class TaosAdapter:
                f'if ps -ef | grep -F "$p" | grep -v grep >/dev/null; then running=yes; break; fi; '
                f'sleep 1; done; echo $running')
         out = (self._remote.cmd(node, cmd) or "").strip()
-        if not out.endswith("yes"):
+        process_running = out.endswith("yes")
+        if process_running and node in ("localhost", self._local_host):
+            ready = False
+            for _ in range(retries):
+                if self._adapter_ready(nodeDict):
+                    ready = True
+                    break
+                time.sleep(1)
+        else:
+            ready = process_running
+
+        if not ready:
             tail = self._adapter_log_tail(node, nodeDict)
-            self.logger.error(f"taosadapter is not running after startup on {node} "
+            self.logger.error(f"taosadapter is not ready after startup on {node} "
                               f"(config: {nodeDict['spec']['config_file']}, expected process: {pattern}); "
-                              f"cases that need the REST/WebSocket port will fail:\n{tail}")
+                              f"cases that need the REST/WebSocket port may fail:\n{tail}")
 
     def configure_and_start(self, tmp_dir, nodeDict):
         config_dir, config_file = os.path.split(nodeDict["spec"]["config_file"])
