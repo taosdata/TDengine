@@ -55,6 +55,8 @@ class Testbase {
   char       dataPath[PATH_MAX] = {0};
 
  public:
+  // Returns the RPC/protocol error and records a GTest failure on error.
+  // A successful empty result returns zero, with GetShowRows() == 0.
   int32_t SendShowReq(int8_t showType, const char* tb, const char* db);
   int32_t GetShowRows();
 
@@ -73,8 +75,11 @@ class Testbase {
   const char* GetShowBinary(int32_t row, int32_t col);
 #endif
 
+ protected:
+  int32_t ProcessShowRsp(SRpcMsg* pRsp, const char* tb, const char* db);
+
  private:
-  SRetrieveMetaTableRsp* showRsp;
+  SRetrieveMetaTableRsp* showRsp = nullptr;
 };
 
 #if 0
