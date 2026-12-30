@@ -310,8 +310,14 @@ def pytest_command_args(command, timeout=None):
     # --clean is registered by test/conftest.py.  A case outside the test tree
     # (the packaging installer check lives in ../packaging) is collected with
     # rootdir=source/taos-community, where that conftest is never loaded, so
-    # pytest rejects the option ("unrecognized arguments: --clean").
-    if len(arguments) < 2 or not (arguments[1].startswith("..") or os.path.isabs(arguments[1])):
+    # pytest rejects the option ("unrecognized arguments: --clean").  The same
+    # happens when --confcutdir excludes test/conftest.py from collection.
+    confcutdir = any(
+        argument == "--confcutdir" or argument.startswith("--confcutdir=")
+        for argument in arguments
+    )
+    outside = len(arguments) < 2 or arguments[1].startswith("..") or os.path.isabs(arguments[1])
+    if not (confcutdir or outside):
         result.append("--clean")
     return result
 

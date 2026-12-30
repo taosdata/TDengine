@@ -32,7 +32,12 @@ from fabric2 import Connection
 from shutil import which
 import signal
 from pathlib import Path
-from .win_process import start_taosd_windows, stop_taosd_windows, force_stop_taosd_windows
+from .win_process import (
+    cmdline_uses_config_dir,
+    force_stop_taosd_windows,
+    start_taosd_windows,
+    stop_taosd_windows,
+)
 
 # self
 from ..log import *
@@ -717,15 +722,13 @@ class TDDnode:
                         )
                         if self.valgrind and proc.info["name"]:
                             name_match = "valgrind" in proc.info["name"]
-                        if name_match:
-                            if proc.info["cmdline"] and any(
-                                f"dnode{self.index}" in str(arg).replace("\\", "/").strip('"').split("/")
-                                for arg in proc.info["cmdline"]
-                            ):
-                                still_running = True
-                                tdLog.error(
-                                    f"taosd process (pid={proc.info['pid']}) for dnode{self.index} still running after stop!"
-                                )
+                        if name_match and cmdline_uses_config_dir(
+                            proc.info["cmdline"], self.cfgDir
+                        ):
+                            still_running = True
+                            tdLog.error(
+                                f"taosd process (pid={proc.info['pid']}) for dnode{self.index} still running after stop!"
+                            )
                     except Exception:
                         continue
                 if not still_running:
