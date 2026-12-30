@@ -320,6 +320,7 @@ class TestAggGroupConcat:
         """
         self._overflow_clean_error()
         self._stream_out_col_clamp()
+        self._stream_out_col_clamp_nchar()
         tdStream.dropAllStreamsAndDbs()
 
     def _overflow_clean_error(self):
@@ -367,6 +368,37 @@ class TestAggGroupConcat:
             raise Exception("test_value_array column not found in stream output table")
 
         tdLog.info("test_stream_out_col_clamp passed")
+
+    def _stream_out_col_clamp_nchar(self):
+        self._prepare_db("db_gc_stream_nchar")
+
+        tdSql.execute("CREATE STABLE s_nchar (ts TIMESTAMP, v DOUBLE, s NCHAR(16)) TAGS (tb INT)")
+
+        tdSql.query("select * from information_schema.ins_snodes")
+        if tdSql.queryRows == 0:
+            tdSql.execute("create snode on dnode 1")
+
+        tdSql.execute("CREATE STREAM s2 COUNT_WINDOW(10) FROM s_nchar PARTITION BY tbname INTO output_nchar AS SELECT LAST(ts) AS ts, AVG(v) AS avg_v, GROUP_CONCAT(s, ',') AS gc_s FROM s_nchar")
+
+        # an NCHAR output column must stay a whole number of characters wide, and the clamp has
+        # to keep the widest valid width that still fits the row:
+        # (65531 - 8 - 8 - VARSTR_HEADER_SIZE) / TSDB_NCHAR_SIZE = 16378 characters
+        tdSql.query("desc output_nchar")
+        for i in range(tdSql.queryRows):
+            if tdSql.getData(i, 0) == "gc_s":
+                chars = tdSql.getData(i, 2)
+                assert chars == 16378, f"NCHAR group_concat out col should keep 16378 chars, got {chars}"
+                break
+        else:
+            raise Exception("gc_s column not found in stream output table")
+
+        # the clamped width is usable: a value of exactly 16378 characters fits, one more does not
+        tdSql.execute("create table t_nchar_bound (ts TIMESTAMP, gc_s NCHAR(16378))")
+        tdSql.execute(f"insert into t_nchar_bound values(1700400000000, '{'a' * 16378}')")
+        tdSql.error(f"insert into t_nchar_bound values(1700400001000, '{'a' * 16379}')",
+                    expectErrInfo="Value too long", fullMatched=False)
+
+        tdLog.info("test_stream_out_col_clamp_nchar passed")
 
 
     def test_nchar_result_width(self):

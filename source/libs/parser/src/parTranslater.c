@@ -33257,19 +33257,25 @@ static int32_t createStreamReqSetDefaultOutCols(STranslateContext* pCxt,
         if (nodeType(pTmp) == QUERY_NODE_FUNCTION &&
             ((SFunctionNode*)pTmp)->funcType == FUNCTION_TYPE_GROUP_CONCAT &&
             (TSDB_DATA_TYPE_VARCHAR == pOutCol->dataType.type || TSDB_DATA_TYPE_NCHAR == pOutCol->dataType.type)) {
-          // keep at least one character of payload; an NCHAR width must stay a whole number of
-          // TSDB_NCHAR_SIZE bytes, so round the reduction up to that unit and never cut a character
-          int32_t reducible = pOutCol->dataType.bytes - VARSTR_HEADER_SIZE - 1;
-          int32_t reduce = rowSize - TSDB_MAX_BYTES_PER_ROW;
+          // cut the column down to what the row can hold, but never below one character of payload.
+          // an NCHAR width must be a whole number of TSDB_NCHAR_SIZE bytes after the header, so the
+          // remaining payload is rounded down to keep the widest valid column that still fits.
+          int32_t excess = rowSize - TSDB_MAX_BYTES_PER_ROW;
+          int32_t newBytes = pOutCol->dataType.bytes - excess;
+          int32_t minBytes = VARSTR_HEADER_SIZE + 1;
           if (TSDB_DATA_TYPE_NCHAR == pOutCol->dataType.type) {
-            reducible = pOutCol->dataType.bytes - VARSTR_HEADER_SIZE - TSDB_NCHAR_SIZE;
-            reduce = ((reduce + TSDB_NCHAR_SIZE - 1) / TSDB_NCHAR_SIZE) * TSDB_NCHAR_SIZE;
+            int32_t payload = newBytes > VARSTR_HEADER_SIZE
+                                  ? ((newBytes - VARSTR_HEADER_SIZE) / TSDB_NCHAR_SIZE) * TSDB_NCHAR_SIZE
+                                  : 0;
+            newBytes = VARSTR_HEADER_SIZE + payload;
+            minBytes = VARSTR_HEADER_SIZE + TSDB_NCHAR_SIZE;
           }
-          if (reduce > reducible) {
-            reduce = reducible;
+          if (newBytes < minBytes) {
+            newBytes = minBytes;
           }
+          int32_t reduce = pOutCol->dataType.bytes - newBytes;
           if (reduce > 0) {
-            pOutCol->dataType.bytes -= reduce;
+            pOutCol->dataType.bytes = newBytes;
             rowSize -= reduce;
           }
         }
