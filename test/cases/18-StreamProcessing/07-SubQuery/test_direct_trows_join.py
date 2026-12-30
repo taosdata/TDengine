@@ -13,7 +13,11 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program. If not, see <http://www.gnu.org/licenses/>.
 
-from new_test_framework.utils import clusterComCheck, tdLog, tdSql, tdStream
+import time
+from pathlib import Path
+
+from new_test_framework.utils import clusterComCheck, tdDnodes, tdLog, tdSql, tdStream
+from new_test_framework.utils.log_reader import LogReader
 
 
 class TestDirectTrowsJoin:
@@ -654,6 +658,52 @@ class TestDirectTrowsJoin:
         )
         print("direct trows live window ......................... [ passed ]")
 
+    def stop_and_wait(self, stream):
+        tdSql.query(
+            "select stream_id from information_schema.ins_streams "
+            f"where db_name = database() and stream_name = '{stream}'"
+        )
+        tdSql.checkRows(1)
+        stream_id = tdSql.getData(0, 0)
+        # Stopped hides tasks on the mnode before in-flight writes finish. On this
+        # single dnode, the stream is removed only after its last task exits.
+        logs = LogReader([str(Path(tdDnodes.getDnodeDir(1)) / "log" / "taosdlog.[0-9]*")])
+        tdSql.execute(f"stop stream {stream}", queryTimes=1)
+        tdStream.waitStreamStatus("direct_trows_join", stream, "Stopped")
+        marker = f" {stream_id} stream removed from streamGrpHash "
+        deadline = time.monotonic() + 60
+        while marker not in logs.read():
+            if time.monotonic() >= deadline:
+                raise AssertionError(f"Timed out waiting for {stream} ({stream_id}) to unload on dnode 1")
+            time.sleep(0.1)
+
+    def stop_and_clear(self, stream, output):
+        self.stop_and_wait(stream)
+        tdSql.execute(f"delete from {output}", queryTimes=1)
+        tdSql.query(f"select * from {output}", queryTimes=1)
+        tdSql.checkRows(0)
+
+    def recalculate_and_wait(self, stream, start, end):
+        # START can replay input. Only a new manual request can satisfy this check.
+        jobs = (
+            "select recalc_id, status, message from information_schema.ins_stream_recalculates "
+            f"where stream_name = '{stream}'"
+        )
+        tdSql.query(jobs, queryTimes=1)
+        previous = {row[0] for row in tdSql.queryResult}
+        tdSql.execute(f"recalculate stream {stream} from '{start}' to '{end}'", queryTimes=1)
+        deadline = time.monotonic() + 120
+        while True:
+            tdSql.query(jobs, queryTimes=1)
+            current = [row for row in tdSql.queryResult if row[0] not in previous]
+            if current:
+                assert len(current) == 1 and current[0][1] != "Failed", (stream, current)
+                if current[0][1] == "Finished":
+                    return
+            if time.monotonic() >= deadline:
+                raise AssertionError(f"Manual recalculation timed out for {stream}: {current}")
+            time.sleep(0.2)
+
     def do_recalculation(self):
         tdSql.query(
             "select a.ts, cast(a.v*10+b.v as int), a.v, b.v "
@@ -662,21 +712,14 @@ class TestDirectTrowsJoin:
         )
         tdSql.checkRows(12)
         expected = list(tdSql.queryResult)
-        tdSql.execute("stop stream s_cross")
-        tdSql.execute("delete from out_cross")
-        tdSql.query("select * from out_cross")
-        tdSql.checkRows(0)
+        self.stop_and_clear("s_cross", "out_cross")
         tdSql.execute("start stream s_cross")
         tdStream.checkStreamStatus("s_cross")
-        tdSql.execute(
-            "recalculate stream s_cross from '2026-01-01 00:00:00' "
-            "to '2026-01-01 00:00:20'"
-        )
-        tdSql.checkResultsByFunc(
-            sql="select * from out_cross order by 1, 2",
-            func=lambda: tdSql.queryResult == expected,
-        )
-        tdSql.execute("stop stream s_cross")
+        self.recalculate_and_wait("s_cross", "2026-01-01 00:00:00", "2026-01-01 00:00:20")
+        tdSql.query("select * from out_cross order by 1, 2")
+        tdSql.checkRows(12)
+        assert tdSql.queryResult == expected
+        self.stop_and_wait("s_cross")
         tdSql.execute("start stream s_cross")
         tdStream.checkStreamStatus("s_cross")
         tdSql.query("select * from out_cross order by 1, 2")
@@ -904,7 +947,7 @@ class TestDirectTrowsJoin:
             sql=output,
             func=lambda: tdSql.queryResult == [(10101, 101, 10), (10202, 102, 20)],
         )
-        tdSql.execute("stop stream s_rekey")
+        self.stop_and_wait("s_rekey")
         tdSql.execute("insert into trig_rekey values ('2026-06-01 00:00:01',3,101)")
         tdSql.execute("insert into dim_rekey values ('2026-06-01 00:00:02',2,22)")
         tdSql.query(
@@ -916,18 +959,16 @@ class TestDirectTrowsJoin:
         assert expected == [(10103, 101, 30), (10202, 102, 22)]
         tdSql.execute("start stream s_rekey")
         tdStream.checkStreamStatus("s_rekey")
-        recalc = "recalculate stream s_rekey from '2026-06-01 00:00:00' to '2026-06-01 00:00:10'"
-        tdSql.execute(recalc)
-        tdSql.checkResultsByFunc(
-            sql=output,
-            func=lambda: tdSql.queryResult == [(10101, 101, 10)] + expected,
-        )
-        tdSql.execute("stop stream s_rekey")
-        tdSql.execute("delete from out_rekey")
+        start, end = "2026-06-01 00:00:00", "2026-06-01 00:00:10"
+        self.recalculate_and_wait("s_rekey", start, end)
+        tdSql.query(output)
+        assert tdSql.queryResult == [(10101, 101, 10)] + expected
+        self.stop_and_clear("s_rekey", "out_rekey")
         tdSql.execute("start stream s_rekey")
         tdStream.checkStreamStatus("s_rekey")
-        tdSql.execute(recalc)
-        tdSql.checkResultsByFunc(sql=output, func=lambda: tdSql.queryResult == expected)
+        self.recalculate_and_wait("s_rekey", start, end)
+        tdSql.query(output)
+        assert tdSql.queryResult == expected
         print("direct trows changed keys retain old output ........ [ passed ]")
 
     def test_direct_trows_join(self):
