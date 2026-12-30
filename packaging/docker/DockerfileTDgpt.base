@@ -17,10 +17,10 @@ RUN apt-get -o Acquire::Check-Valid-Until=false -o Acquire::Check-Date=false upd
 # Use CPU-only torch/tensorflow in this image (no CUDA dependency)
 # Install torch/tensorflow first, then install requirements to avoid dependency override/conflicts
 RUN if [ "$ARCH" = "arm64" ]; then \
-        TORCH_PKG="torch"; \
+        TORCH_PKG="torch==2.4.1"; \
         TENSORFLOW_PKG="tensorflow"; \
     else \
-        TORCH_PKG="torch==2.3.1+cpu"; \
+        TORCH_PKG="torch==2.4.1+cpu"; \
         TENSORFLOW_PKG="tensorflow-cpu==2.15.0"; \
     fi && \
     PIP_INDEX_ARG="${PIP_INDEX_URL:+-i ${PIP_INDEX_URL}}" && \
@@ -30,6 +30,7 @@ RUN if [ "$ARCH" = "arm64" ]; then \
                 -r /tmp/requirements_docker.txt \
                 ${PIP_INDEX_ARG} && \
     python3 -B -c "from pyod.models.copod import COPOD; from pyod.models.ecod import ECOD; from pyod.models.hbos import HBOS; from pyod.models.iforest import IForest; from pyod.models.pca import PCA" && \
+    python3 -B -c "from pyod.models.ae1svm import AE1SVM; from pyod.models.alad import ALAD; from pyod.models.deep_svdd import DeepSVDD" && \
     pip3 install --no-cache-dir accelerate==0.34.2 ${PIP_INDEX_ARG} && \
     (find /usr/local/lib/python3.10 -depth -type d \( -name '__pycache__' -o -name 'tests' \) -exec rm -rf {} + 2>/dev/null || true)
 
@@ -79,7 +80,7 @@ RUN python3.10 -m venv --system-site-packages $VIRTUAL_ENV && \
     if [ "$ARCH" = "arm64" ]; then \
         TORCH_PKG="torch==2.4.1"; \
     else \
-        TORCH_PKG="torch==2.3.1+cpu"; \
+        TORCH_PKG="torch==2.4.1+cpu"; \
     fi && \
     pip3 install --no-cache-dir $TORCH_PKG --index-url $TORCH_INDEX && \
     pip3 install --no-cache-dir uni2ts flask ${PIP_INDEX_ARG} && \

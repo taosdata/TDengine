@@ -23,6 +23,7 @@ from pathlib import Path
 import joblib
 
 from lib.conf import Configure
+from lib.dynamic import pyod_support
 from lib.errors import NotFoundDynamicModelError
 from lib.log import AppLogger
 from lib.service_registry import loader
@@ -400,7 +401,19 @@ def _save_pkl_model(raw_model_name, model_dir, config_file_path, model_config, m
 
     # Verify pkl file is readable and contains valid format
     try:
+        if str(model_config.get("algo", "")).lower() in pyod_support.PYOD_ALGOS:
+            # Reject unsupported editions and version mismatches before joblib
+            # tries to import torch/pyod classes and fails with an ImportError.
+            reason = pyod_support.check_deploy_config(model_config)
+            if reason:
+                raise ValueError(reason)
+
         data = joblib.load(pkl_file_path)
+
+        if str(model_config.get("algo", "")).lower() in pyod_support.PYOD_ALGOS:
+            # Same rules the detector applies per request, so a model that
+            # cannot be scored is refused here and not at its first detection.
+            pyod_support.validate_deploy(model_config, data)
 
         # Validate format: either direct model or dict with 'model' key
         if isinstance(data, dict) and "model" in data:
@@ -422,13 +435,15 @@ def _save_pkl_model(raw_model_name, model_dir, config_file_path, model_config, m
         return None  # Success
 
     except Exception as e:
+        module = pyod_support.non_public_module(e)
+        message = pyod_support.NON_PUBLIC_PATH_MESSAGE.format(module=module) if module else str(e)
         AppLogger.error(
-            "Error verifying model %s pkl file: %s", raw_model_name, str(e)
+            "Error verifying model %s pkl file: %s", raw_model_name, message
         )
         safely_remove_file(config_file_path, raw_model_name, "config file")
         safely_remove_file(pkl_file_path, raw_model_name, "pkl file")
         return (
-            {"status": "error", "error": f"Invalid model pkl file: {e!s}"},
+            {"status": "error", "error": f"Invalid model pkl file: {message}"},
             400,
         )
 
@@ -638,6 +653,9 @@ def do_undeploy_dynamic_model(request):
 
     try:
         loader.unregister_dynamic_service(model_name)
+        # Free the cached torch model of this worker; other workers drop theirs
+        # when the pickle's key changes or the bounded cache evicts it.
+        pyod_support.model_cache.evict_under(model_subdir)
 
         # Try to remove new subdirectory structure first
         dir_removed = safely_remove_directory(model_subdir, model_name)
