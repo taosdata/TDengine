@@ -963,13 +963,16 @@ static bool matchTriggerTable(SStreamTriggerReaderInfo* sStreamReaderInfo, int64
   }
 }
 
-static bool uidInTableList(SStreamTriggerReaderInfo* sStreamReaderInfo, int64_t suid, int64_t uid, uint64_t* id) {
+// Caller holds the reader latch. A pending pre-filter writer blocks even a nested read.
+static bool uidInTableListLocked(SStreamTriggerReaderInfo* sStreamReaderInfo, int64_t suid, int64_t uid, uint64_t* id) {
   int32_t ret = false;
   if (!matchTriggerTable(sStreamReaderInfo, suid, uid)) {
     goto end;
   }
   if (sStreamReaderInfo->tableType == TD_SUPER_TABLE) {
-    if (qStreamGetTableListNum(sStreamReaderInfo) == 0) goto end;
+    const StreamTableListInfo* tables =
+        sStreamReaderInfo->isVtableStream ? &sStreamReaderInfo->vSetTableList : &sStreamReaderInfo->tableList;
+    if (taosArrayGetSize(tables->pTableList) == 0) goto end;
   }
   *id = qStreamGetGroupIdFromOrigin(sStreamReaderInfo, uid);
   if (*id == -1) goto end;
@@ -981,7 +984,10 @@ end:
 }
 
 static bool uidInTableListOrigin(SStreamTriggerReaderInfo* sStreamReaderInfo, int64_t suid, int64_t uid, uint64_t* id) {
-  return uidInTableList(sStreamReaderInfo, suid, uid, id);
+  taosRLockLatch(&sStreamReaderInfo->lock);
+  bool ret = uidInTableListLocked(sStreamReaderInfo, suid, uid, id);
+  taosRUnLockLatch(&sStreamReaderInfo->lock);
+  return ret;
 }
 
 static bool uidInTableListSet(SStreamTriggerReaderInfo* sStreamReaderInfo, int64_t suid, int64_t uid, uint64_t* id, bool isCalc) {
@@ -994,7 +1000,7 @@ static bool uidInTableListSet(SStreamTriggerReaderInfo* sStreamReaderInfo, int64
       ret = true;
     }
   } else {
-    ret = uidInTableList(sStreamReaderInfo, suid, uid, id);
+    ret = uidInTableListLocked(sStreamReaderInfo, suid, uid, id);
   }
 
 end:

@@ -2820,6 +2820,31 @@ TEST_F(VnodeStreamGroupRetirementTest, RecheckKeepsRepublishedNullRollupPath) {
   EXPECT_EQ(0, taosHashGetValueSize(path));
 }
 
+TEST_F(VnodeStreamWalRecoveryTest, SuperTableWalLookupDoesNotReenterReaderLatch) {
+  reader_.isVtableStream = false;
+  reader_.tableType = TSDB_SUPER_TABLE;
+  reader_.suid = 123;
+  reader_.triggerTableSchema = schema_;
+  reader_.pVnode = &vnode_;
+  ASSERT_EQ(0, qStreamSetTableList(&reader_.tableList, 101, 101));
+  append(0, 101, {0}, CV_FLAG_VALUE, reader_.suid);
+
+  // This request runs on one thread. A second read under the same latch would
+  // deadlock if a history pre-filter writer queued between the two reads.
+  static int readerLocks;
+  readerLocks = 0;
+  stub_.set(taosRLockLatch, +[](SRWLatch *latch) {
+    if (latch == &gPullReaderInfo->lock) {
+      ++readerLocks;
+      EXPECT_EQ(0, atomic_load_32(latch));
+    }
+    while (taosRTryLockLatch(latch) != 0) std::this_thread::yield();
+  });
+  request(STRIGGER_PULL_WAL_CALC_DATA_NEW, {0}, 0, {0}, {101});
+  stub_.reset(taosRLockLatch);
+  EXPECT_GT(readerLocks, 0);
+}
+
 class VnodeStreamPhysicalTagBatchTest : public VnodeStreamWalRecoveryTest,
                                        public testing::WithParamInterface<int32_t> {};
 
