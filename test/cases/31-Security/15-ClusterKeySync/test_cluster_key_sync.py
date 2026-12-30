@@ -20,6 +20,8 @@ the scenarios need per-node control over key generation, stop and restart.
 """
 
 import glob
+import hashlib
+import json
 import os
 import shutil
 import signal
@@ -46,8 +48,9 @@ def _find_bin(name):
 
 
 class Node:
-    def __init__(self, base, idx, extra_cfg=""):
+    def __init__(self, base, idx, extra_cfg="", encrypt_config=True):
         self.idx = idx
+        self.encrypt_config = encrypt_config
         self.port = BASE_PORT + (idx - 1) * 100
         self.dir = os.path.join(base, f"n{idx}")
         self.cfg = os.path.join(self.dir, "cfg")
@@ -66,8 +69,21 @@ class Node:
         return os.path.join(self.data, "dnode", "config")
 
     def gen_keys(self):
-        subprocess.run([TAOSK, "-c", self.cfg, "--encrypt-server", "--encrypt-database", "--encrypt-config",
-                        "--encrypt-metadata", "--encrypt-data"], check=True, capture_output=True, timeout=60)
+        args = [TAOSK, "-c", self.cfg, "--encrypt-server", "--encrypt-database",
+                "--encrypt-metadata", "--encrypt-data"]
+        if self.encrypt_config:
+            args.append("--encrypt-config")
+        subprocess.run(args, check=True, capture_output=True, timeout=60)
+
+    def replace_keys(self):
+        assert not self.alive(), "stop the node before replacing keys"
+        # Preserve identity and config snapshots; replacement scenarios keep CFG_KEY disabled.
+        assert not self.encrypt_config, "key replacement requires readable startup metadata"
+        for name in ("master.bin", "derived.bin", MARKER):
+            path = Path(self.keydir) / name
+            if path.exists():
+                path.unlink()
+        self.gen_keys()
 
     def start(self):
         self.proc = subprocess.Popen([TAOSD, "-c", self.cfg], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -111,6 +127,22 @@ class Node:
         except subprocess.TimeoutExpired:
             return False
 
+    def wait_identity(self, require_dnode_info=False, timeout=90):
+        dnode_dir = Path(self.data) / "dnode"
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            assert self.alive(), f"dnode{self.idx} exited before persisting its identity"
+            try:
+                identity = json.loads((dnode_dir / "dnode.json").read_text())
+                info_ready = not require_dnode_info or (dnode_dir / "dnode.info").stat().st_size > 0
+                if identity.get("dnodeId") == self.idx and identity.get("clusterId") and info_ready:
+                    return identity
+            except (FileNotFoundError, json.JSONDecodeError):
+                # Status responses may still be creating the local identity.
+                pass
+            time.sleep(1)
+        raise AssertionError(f"dnode{self.idx} did not persist its startup metadata")
+
 
 TAOSD = _find_bin("taosd")
 TAOSK = _find_bin("taosk")
@@ -125,7 +157,9 @@ def _sql(node, sql):
 def _wait_ready(node, count, timeout=90):
     end = time.time() + timeout
     while time.time() < end:
-        if _sql(node, "select count(*) from information_schema.ins_dnodes where status='ready'").count(str(count)):
+        output = _sql(node, "select count(*) from information_schema.ins_dnodes where status='ready'")
+        # Match the complete single-column result, excluding the query timing.
+        if any(line.strip().strip("|").strip() == str(count) for line in output.splitlines()):
             return True
         time.sleep(2)
     return False
@@ -141,9 +175,9 @@ def work():
     shutil.rmtree(d, ignore_errors=True)
 
 
-def _three_nodes_with_own_keys(d, nodes):
+def _three_nodes_with_own_keys(d, nodes, encrypt_config=True):
     for i in (1, 2, 3):
-        n = Node(d, i)
+        n = Node(d, i, encrypt_config=encrypt_config)
         n.gen_keys()
         nodes.append(n)
     nodes[0].start()
@@ -190,7 +224,8 @@ class TestClusterKeySync:
 
         The old logic only compared keyVersion and left a same-version but different-content key
         alone, allowing a persistent split. After replacing dnode 2's key files and restarting,
-        it must receive the authority's keys and produce a new backup.
+        it must receive the authority's keys and produce a new backup. Config encryption is
+        disabled from the first start so retained node metadata is readable before key sync.
 
         Catalog:
             - Security
@@ -205,21 +240,41 @@ class TestClusterKeySync:
             - 2026-11-30 xiao-77 Created for taosk startup key sync
 
         """
+        self.do_restart_forces_sync_even_if_version_equal(work)
+
+    def do_restart_forces_sync_even_if_version_equal(self, work):
         d, nodes = work
-        _three_nodes_with_own_keys(d, nodes)
+        # All nodes must omit CFG_KEY: startup sync also copies the authority's config key.
+        _three_nodes_with_own_keys(d, nodes, encrypt_config=False)
         fp = nodes[0].marker()
         assert fp and len(fp) == 64
         n2 = nodes[1]
+        authority_identity = nodes[0].wait_identity()
+        # The same binary creates dnode.info before dnode.json unless its build skips it.
+        require_dnode_info = (Path(nodes[0].data) / "dnode" / "dnode.info").is_file()
+        persisted_identity = n2.wait_identity(require_dnode_info=require_dnode_info)
+        assert persisted_identity["clusterId"] == authority_identity["clusterId"]
         n2.stop()
         n2.proc.wait()
-        # The config snapshot written by the previous run is encrypted with the cluster keys;
-        # the freshly generated keys are loaded before startup key sync runs, so the old
-        # global/local/stype files would fail to decrypt during dmMain's config load.
-        for f in ("master.bin", "derived.bin", MARKER, "global.json", "local.json", "stype.json"):
-            p = os.path.join(n2.keydir, f)
-            if os.path.exists(p):
-                os.remove(p)
-        n2.gen_keys()
+        dnode_dir = Path(n2.data) / "dnode"
+        identity_path = dnode_dir / "dnode.json"
+        identity = json.loads(identity_path.read_text())
+        for field in ("dnodeId", "clusterId"):
+            assert identity[field] == persisted_identity[field], f"shutdown changed {field}"
+        # Config snapshots depend on which config responses arrived before shutdown.
+        metadata_paths = [identity_path]
+        info_path = dnode_dir / "dnode.info"
+        if require_dnode_info or info_path.exists():
+            metadata_paths.append(info_path)
+        metadata_paths.extend(path for path in Path(n2.keydir).glob("*.json"))
+        # Keep non-sensitive digests so failures never dump persisted config contents.
+        metadata = {}
+        for path in metadata_paths:
+            assert path.stat().st_size > 0, f"empty startup metadata: {path.name}"
+            metadata[path] = hashlib.sha256(path.read_bytes()).digest()
+        n2.replace_keys()
+        for path, digest in metadata.items():
+            assert hashlib.sha256(path.read_bytes()).digest() == digest, f"key replacement changed {path.name}"
         assert n2.marker() is None
         before = len(n2.backups())
         # Keep earlier logs for diagnostics without matching a previous startup.
@@ -246,6 +301,10 @@ class TestClusterKeySync:
         )
         assert len(n2.backups()) == before + 1
         assert n2.alive()
+        restarted_identity = json.loads(identity_path.read_text())
+        for field in ("dnodeId", "clusterId"):
+            assert restarted_identity[field] == identity[field], f"restart changed {field}"
+        print("same-version key replacement ......................... [ passed ]")
 
     def test_authority_is_not_mnode_leader_dependent(self, work):
         """Cluster fingerprint stays stable across full restarts regardless of which node leads mnode.
@@ -375,6 +434,7 @@ class TestClusterKeySync:
 
         With keySyncBackupKeep set to 2, after four cycles of overwrite the number of backup
         sets on disk must not exceed 2, confirming that the oldest backups are pruned.
+        Config encryption stays disabled so each replacement can reach startup key sync.
 
         Catalog:
             - Security
@@ -389,23 +449,30 @@ class TestClusterKeySync:
             - 2026-11-30 xiao-77 Created for taosk startup key sync
 
         """
+        self.do_backup_retention(work)
+
+    def do_backup_retention(self, work):
         d, nodes = work
         for i in (1, 2):
-            n = Node(d, i, extra_cfg="keySyncBackupKeep 2\n" if i == 2 else "")
+            n = Node(d, i, extra_cfg="keySyncBackupKeep 2\n" if i == 2 else "", encrypt_config=False)
             n.gen_keys()
             nodes.append(n)
         nodes[0].start()
         assert nodes[0].wait_log("this dnode is the key authority")
         n2 = nodes[1]
-        for _ in range(4):
+        fp = nodes[0].marker()
+        assert fp and len(fp) == 64
+        for cycle in range(4):
             n2.start()
-            assert n2.wait_log("startup key sync", 60)
+            assert n2.wait_log("The daemon initialized successfully", 60)
+            assert n2.alive()
+            assert n2.marker() == fp
+            assert len(n2.backups()) == min(cycle + 1, 2)
             n2.stop()
             n2.proc.wait()
-            for f in ("master.bin", "derived.bin", MARKER):
-                p = os.path.join(n2.keydir, f)
-                if os.path.exists(p):
-                    os.remove(p)
-            n2.gen_keys()
+            n2.replace_keys()
+            shutil.move(n2.log, n2.log + f".cycle{cycle}")
+            os.makedirs(n2.log)
             time.sleep(1.1)  # backup names carry a one-second timestamp
         assert len(n2.backups()) <= 2
+        print("key backup retention ......................... [ passed ]")
