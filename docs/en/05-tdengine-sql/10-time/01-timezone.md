@@ -389,7 +389,7 @@ INTERVAL(2w)   -- bi-weekly window
 
 `CREATE STREAM` writes the timezone and first day of week into the stream definition. After that, natural time boundaries such as day, week, month, quarter, and year are calculated from those two values. Stop then start, process restart, failover, and dump then restore all keep the values saved at creation. Changing the current connection, client, or server timezone does not change an existing stream. Query statements and `SET TIMEZONE` / `SET FIRST_DAY_OF_WEEK` keep their existing behavior. `CREATE TSMA` does not use the configuration described in this section.
 
-For stream syntax, see [Stream Syntax](../../07-stream-processing/reference/create-stream.md).
+For stream syntax, see [Stream Syntax](../../07-stream-processing/07-reference/01-create-stream.md).
 
 ### Specify Timezone and First Day of Week for a Stream
 

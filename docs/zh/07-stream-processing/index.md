@@ -33,7 +33,7 @@ CREATE STREAM motor_current_1m INTERVAL(1m)
 - `%%tbname` 指向当前电表的子表。`WHERE` 从窗口起点 `_twstart` 开始取数，不含终点 `_twend`。因此 `AVG(current)` 只用 8 A 和 12 A 求平均。
 - `INTO motor_current_report` 指定报表读取的结果表。`_twstart` 是这一分钟的起始时间，例如 10:00:00。
 
-如果建流前这一分钟已经有读数，查询子表时也会读到它们。只想统计建流后收到的读数时，参见 [历史数据计算](processing/history.md#history-minute)。
+如果建流前这一分钟已经有读数，查询子表时也会读到它们。只想统计建流后收到的读数时，参见 [历史数据计算](03-processing/04-history.md#history-minute)。
 
 </details>
 
@@ -69,7 +69,7 @@ TDengine 从 `v3.3.7.0` 起支持本章介绍的流计算框架。具体功能�
 
 ![设备状态表中 1 号电机的停机记录决定何时计算，电表读数表提供停机前 5 分钟的电流。流可以把平均电流 8 A 写入结果表，也可以随通知发送。](../assets/stream-trigger-calculation.svg)
 
-这里，设备状态表是 **触发表**，电表读数表是 **计算的数据源**。你可以在计算查询中指定要读取的表、列和时间范围，也可以读取其他数据库中的表。计算结果可以写入结果表，也可以随通知发送，或同时采用这两种方式。参见[停机时读取前 5 分钟电流的 SQL](triggers/count.md#one-row)。
+这里，设备状态表是 **触发表**，电表读数表是 **计算的数据源**。你可以在计算查询中指定要读取的表、列和时间范围，也可以读取其他数据库中的表。计算结果可以写入结果表，也可以随通知发送，或同时采用这两种方式。参见[停机时读取前 5 分钟电流的 SQL](02-triggers/08-count.md#one-row)。
 
 ## 适用场景
 
@@ -79,7 +79,7 @@ TDengine 从 `v3.3.7.0` 起支持本章介绍的流计算框架。具体功能�
 | 报表与大屏 | 每小时汇总各车间的产量，大屏直接读取汇总结果，避免每次刷新都扫描生产明细。 |
 | 异常告警 | 根据连续上报的温度读数，在电机温度持续高于 80 °C 达 5 分钟时发送通知。 |
 | 设备运行统计 | 根据水泵的启动和停机记录，统计每次运行的起止时间和持续时长。 |
-| 多路数据对齐 | 将分别采集的直流电压和电流按时间对齐，再相乘得到功率。参见 [虚拟表与时间对齐](sources/time-align.md)。 |
+| 多路数据对齐 | 将分别采集的直流电压和电流按时间对齐，再相乘得到功率。参见 [虚拟表与时间对齐](01-sources/03-time-align.md)。 |
 
 这些任务可以直接在 TDengine 中用 SQL 定义，无需为此另行部署流处理系统。报表通常可以等窗口结束再计算。若大屏需要更早刷新，可以在窗口内多次计算，代价是增加计算负载。如果设备断网后补传数据，还需要决定等多久，以及迟到的读数是否需要修正已有结果。
 
@@ -89,11 +89,11 @@ TDengine 从 `v3.3.7.0` 起支持本章介绍的流计算框架。具体功能�
 
 | 要解决的问题 | 参阅 |
 | --- | --- |
-| 哪些读数参与触发？每台设备要单独建流吗？ | [触发源与预过滤](sources/trigger-source.md)、[触发分组与层级汇总](sources/grouping.md) |
-| 应该用哪种触发方式？ | [触发方式对照](triggers/comparison.md)、[触发事件与时机](processing/trigger-events.md) |
-| 建流语句怎么写，哪些选项可以一起用？ | [完整建流语法 CREATE STREAM](reference/create-stream.md)、[STREAM_OPTIONS 选项索引](reference/stream-options.md)、[触发方式与选项支持矩阵](reference/support-matrix.md) |
-| 如何选取计算数据、保存结果或发送通知？ | [计算查询与数据范围](results/calculation.md)、[结果表与输出子表](results/output-tables.md)、[事件通知](results/notifications.md)、[通知持久化](results/notification-persistence.md) |
-| 如何处理建流前的数据和设备补传的读数？ | [历史数据计算](processing/history.md)、[乱序与迟到数据](processing/late-data.md) |
-| 如何修正历史报表，升级后如何更新计算计划？ | [手动重算](operations/manual-recalculation.md)、[重载流计算计划](operations/reload.md) |
-| 如何降低计算开销？ | [流计算 SQL 性能指南](performance.md) |
-| 如何查看运行情况、排查没有结果的原因？ | [运行指标](operations/metrics.md)、[故障诊断](operations/troubleshooting.md) |
+| 哪些读数参与触发？每台设备要单独建流吗？ | [触发源与预过滤](01-sources/01-trigger-source.md)、[触发分组与层级汇总](01-sources/02-grouping.md) |
+| 应该用哪种触发方式？ | [触发方式对照](02-triggers/01-comparison.md)、[触发事件与时机](03-processing/01-trigger-events.md) |
+| 建流语句怎么写，哪些选项可以一起用？ | [完整建流语法](07-reference/01-create-stream.md)、[流选项索引](07-reference/02-stream-options.md)、[触发方式与选项矩阵](07-reference/04-support-matrix.md) |
+| 如何选取计算数据、保存结果或发送通知？ | [计算查询与数据范围](04-results/01-calculation.md)、[结果表与输出子表](04-results/03-output-tables.md)、[事件通知](04-results/04-notifications.md)、[通知持久化](04-results/06-notification-persistence.md) |
+| 如何处理建流前的数据和设备补传的读数？ | [历史数据计算](03-processing/04-history.md)、[乱序与迟到数据](03-processing/02-late-data.md) |
+| 如何修正历史报表，升级后如何更新计算计划？ | [手动重算](06-operations/03-manual-recalculation.md)、[重载流计算计划](06-operations/04-reload.md) |
+| 如何降低计算开销？ | [流计算性能指南](05-performance.md) |
+| 如何查看运行情况、排查没有结果的原因？ | [运行指标](06-operations/06-metrics.md)、[故障诊断](06-operations/07-troubleshooting.md) |

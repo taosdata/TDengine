@@ -704,7 +704,7 @@ Provides stream-processing task names, databases, status, `snode` distribution, 
 | 14  | `runner_result_latency_avg_1m_ms` | DOUBLE | Average time for Runners to form results during the latest complete 60-second window, in milliseconds |
 | 15  | `history_progress_pct` | INT      | Historical-data processing progress, from 0 to 100 |
 
-The one-minute metrics are `NULL` until a task has produced its first complete 60-second window. A stream that references an external data source has no WAL progress, so `realtime_lag_ms` is `NULL`. If historical-data processing is not enabled, `history_progress_pct` is `NULL`. For interpretation and troubleshooting guidance, see [Observability and Troubleshooting](../../07-stream-processing/operations/metrics.md).
+The one-minute metrics are `NULL` until a task has produced its first complete 60-second window. A stream that references an external data source has no WAL progress, so `realtime_lag_ms` is `NULL`. If historical-data processing is not enabled, `history_progress_pct` is `NULL`. For interpretation and troubleshooting guidance, see [Observability and Troubleshooting](../../07-stream-processing/06-operations/06-metrics.md).
 
 ## INS_STREAM_RECALCULATES
 

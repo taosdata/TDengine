@@ -357,7 +357,7 @@ FROM d1001;
 INSERT INTO d1002 ARCHIVE VALUES (NOW, 10.3, 219, 0.31);
 ```
 
-For how stream processing handles archive writes, see [Archive Writes](../../07-stream-processing/processing/history.md#archive-writes).
+For how stream processing handles archive writes, see [Archive Writes](../../07-stream-processing/03-processing/04-history.md#archive-writes).
 
 ## Insert into a Supertable
 

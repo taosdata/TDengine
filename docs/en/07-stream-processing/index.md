@@ -33,7 +33,7 @@ CREATE STREAM motor_current_1m INTERVAL(1m)
 - `%%tbname` refers to the current meter's subtable. The `WHERE` clause includes the window start (`_twstart`) and excludes the end (`_twend`), so `AVG(current)` averages only 8 A and 12 A.
 - `INTO motor_current_report` saves the result in the table used by the report. `_twstart` gives the start of the minute, in this case 10:00:00.
 
-If the subtable already contained readings for this minute when you created the stream, the query includes them. To include only new arrivals, see [Historical Data Processing](processing/history.md#history-minute).
+If the subtable already contained readings for this minute when you created the stream, the query includes them. To include only new arrivals, see [Historical Data Processing](03-processing/04-history.md#history-minute).
 
 </details>
 
@@ -69,7 +69,7 @@ A status table records a row each time a motor starts or stops. When motor 1 sto
 
 ![The stop record for motor 1 in the status table triggers a query of the previous five minutes of meter readings. The stream can save the 8 A average, send it in a notification, or do both.](../assets/stream-trigger-calculation.svg)
 
-Here, the status table is the **trigger table** and the meter readings are the **input to the calculation**. The query can select its own tables, columns, and time range. It can even read tables in another database. The stream can write results to a table, send them in notifications, or do both. See the [SQL for the five minutes before a stop](triggers/count.md#one-row).
+Here, the status table is the **trigger table** and the meter readings are the **input to the calculation**. The query can select its own tables, columns, and time range. It can even read tables in another database. The stream can write results to a table, send them in notifications, or do both. See the [SQL for the five minutes before a stop](02-triggers/08-count.md#one-row).
 
 ## Use cases
 
@@ -79,7 +79,7 @@ Here, the status table is the **trigger table** and the meter readings are the *
 | Reports and dashboards | Total each workshop's production every hour. A dashboard can read the totals without scanning production records on every refresh. |
 | Alerts | Use successive temperature readings to send a notification when a motor has stayed above 80 °C for five minutes. |
 | Equipment runtime | Use pump start and stop records to calculate the start time, end time, and duration of each run. |
-| Time alignment | Align separately sampled DC voltage and current readings by time, then multiply them to calculate power. See [Virtual Tables and Time Alignment](sources/time-align.md). |
+| Time alignment | Align separately sampled DC voltage and current readings by time, then multiply them to calculate power. See [Virtual Tables and Time Alignment](01-sources/03-time-align.md). |
 
 You can define these tasks in SQL in TDengine without deploying a separate stream processing system. Reports can often wait for a window to close. If a dashboard needs earlier updates, you can run the calculation several times per window at the cost of additional processing. When devices reconnect and send buffered readings, decide how long to wait and whether late readings should update existing results.
 
@@ -89,11 +89,11 @@ You can define these tasks in SQL in TDengine without deploying a separate strea
 
 | Question | Where to look |
 | --- | --- |
-| Which readings trigger the stream? Do I need one stream per device? | [Trigger Sources and Pre-filtering](sources/trigger-source.md), [Trigger Groups and Hierarchical Rollups](sources/grouping.md) |
-| Which trigger should I use? | [Compare Trigger Types](triggers/comparison.md), [Trigger Events and Timing](processing/trigger-events.md) |
-| How do I write a stream definition and check which options work together? | [CREATE STREAM Syntax](reference/create-stream.md), [STREAM_OPTIONS Index](reference/stream-options.md), [Trigger and Option Support Matrix](reference/support-matrix.md) |
-| How do I choose the input rows, store results, or send notifications? | [Calculation Queries and Input Rows](results/calculation.md), [Result Tables and Output Subtables](results/output-tables.md), [Event Notifications](results/notifications.md), [Notification Persistence](results/notification-persistence.md) |
-| What about existing data and readings sent after a device reconnects? | [Historical Data Processing](processing/history.md), [Out-of-Order and Late Data](processing/late-data.md) |
-| How do I correct a report or update plans after an upgrade? | [Manual Recalculation](operations/manual-recalculation.md), [Reload a Stream Plan](operations/reload.md) |
-| How do I reduce the cost of a calculation? | [Stream SQL Performance Guide](performance.md) |
-| How do I check a stream and find out why it has no results? | [Runtime Metrics](operations/metrics.md), [Troubleshooting](operations/troubleshooting.md) |
+| Which readings trigger the stream? Do I need one stream per device? | [Trigger Sources and Pre-filtering](01-sources/01-trigger-source.md), [Trigger Groups and Hierarchical Rollups](01-sources/02-grouping.md) |
+| Which trigger should I use? | [Compare Trigger Types](02-triggers/01-comparison.md), [Trigger Events and Timing](03-processing/01-trigger-events.md) |
+| How do I write a stream definition and check which options work together? | [CREATE STREAM Syntax](07-reference/01-create-stream.md), [STREAM_OPTIONS Index](07-reference/02-stream-options.md), [Support Matrix](07-reference/04-support-matrix.md) |
+| How do I choose the input rows, store results, or send notifications? | [Calculation Queries and Input Rows](04-results/01-calculation.md), [Result Tables and Output Subtables](04-results/03-output-tables.md), [Event Notifications](04-results/04-notifications.md), [Notification Persistence](04-results/06-notification-persistence.md) |
+| What about existing data and readings sent after a device reconnects? | [Historical Data Processing](03-processing/04-history.md), [Out-of-Order and Late Data](03-processing/02-late-data.md) |
+| How do I correct a report or update plans after an upgrade? | [Manual Recalculation](06-operations/03-manual-recalculation.md), [Reload a Stream Plan](06-operations/04-reload.md) |
+| How do I reduce the cost of a calculation? | [Stream SQL Performance Guide](05-performance.md) |
+| How do I check a stream and find out why it has no results? | [Runtime Metrics](06-operations/06-metrics.md), [Troubleshooting](06-operations/07-troubleshooting.md) |
