@@ -56,7 +56,7 @@ TDengine 的读缓存机制专为高频实时查询场景设计，尤其适用�
 
 `CACHESIZE`、`CACHESHARDBITS` 仍可解析以保持兼容，但不再分配读缓存内存；`sLastCache*` 系列参数已废弃，不再生效。系统表 [`INS_LAST_CACHE_STATS`](../05-tdengine-sql/09-system-info/01-meta.md#ins_last_cache_stats) 仍保留，但其中的旧统计字段固定为 0。
 
-关于读缓存的配置步骤与效果验证，请看 [读缓存](../05-tdengine-sql/04-data-query/09-cache-query.md)；`LAST` / `LAST_ROW` 函数语义见 [LAST](../05-tdengine-sql/04-data-query/03-function.md#last)、[LAST_ROW](../05-tdengine-sql/04-data-query/03-function.md#last_row)；实现说明见 [整体架构：last/last_row 缓存](./01-arch.md#lastlast_row-缓存)。
+关于读缓存的配置步骤与效果验证，请看 [读缓存](../05-tdengine-sql/04-data-query/09-cache-query.md)；`LAST` / `LAST_ROW` 函数语义见 [LAST](../05-tdengine-sql/04-data-query/03-function/08-selection.md#last)、[LAST_ROW](../05-tdengine-sql/04-data-query/03-function/08-selection.md#last_row)；实现说明见 [整体架构：last/last_row 缓存](./01-arch.md#lastlast_row-缓存)。
 
 ### 升级后重建读缓存
 

@@ -50,7 +50,7 @@ The `->` operator can retrieve values by key from JSON type columns. The left si
 
 ## Set Operators
 
-Set operators combine the results of two queries into one result. Queries containing set operators are called compound queries. In compound queries, the number of expressions in the select list of each query must match, and the result type must conform to that of the first query, with subsequent query result types being convertible to the first query's result type, following the same rules as the [CAST](./03-function.md#cast) function.
+Set operators combine the results of two queries into one result. Queries containing set operators are called compound queries. In compound queries, the number of expressions in the select list of each query must match, and the result type must conform to that of the first query, with subsequent query result types being convertible to the first query's result type, following the same rules as the [CAST](./03-function/05-conversion-and-comparison.md#cast) function.
 
 TDengine supports `UNION ALL` and `UNION` operators. UNION ALL combines the results of the queries and returns them without eliminating duplicates. UNION combines and returns the results of the queries after eliminating duplicates. In the same SQL statement, a maximum of 100 set operators are supported. For more usage, see [UNION Clause](./01-query.md#union-clause).
 
@@ -114,7 +114,7 @@ MATCH/REGEXP/RLIKE and NMATCH/NOT REGEXP/NOT RLIKE conditions use regular expres
 
 - Supports POSIX regular expressions; see [Regular Expression Filtering](./01-query.md#regular-expression-filtering) for details.
 - When MATCH matches a regular expression, it returns TRUE. When NMATCH does not match a regular expression, it returns TRUE.
-- `RLIKE` is a synonym of `REGEXP`, supported since v3.4.5.0, and shares the implementation of `MATCH`. If either operand is `NULL`, the result is `NULL`, and so is `NOT RLIKE`. The operator form has no `match_type`; use [REGEXP_LIKE](./03-function.md#regexp_like) for case-insensitive and other options.
+- `RLIKE` is a synonym of `REGEXP`, supported since v3.4.5.0, and shares the implementation of `MATCH`. If either operand is `NULL`, the result is `NULL`, and so is `NOT RLIKE`. The operator form has no `match_type`; use [REGEXP_LIKE](./03-function/03-string.md#regexp_like) for case-insensitive and other options.
 - `RLIKE` is a keyword, but `rlike` can still be used unquoted as a database, table, column or tag name. The one exception is a column alias without `AS` that directly follows an expression: `SELECT c rlike FROM t` is parsed as the operator and fails with a syntax error. Write `AS rlike` or `` `rlike` `` instead.
 - The result type is `BOOL` and is displayed as `true` / `false`, not `1` / `0` as in MySQL. Use `CAST(... AS INT)` when an integer is needed.
 - Regular-expression filtering applies only to table names (`tbname`) and `BINARY` / `NCHAR` values. See [Regular Expression Filtering](./01-query.md#regular-expression-filtering).

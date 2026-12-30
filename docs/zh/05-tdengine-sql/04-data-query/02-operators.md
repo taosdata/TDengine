@@ -145,7 +145,7 @@ WHERE info CONTAINS 'fw';
 
 ## 集合运算符
 
-集合运算符将两个查询的结果合并为一个结果。包含集合运算符的查询称为复合查询。复合查询中，各查询选择列表的表达式数量必须一致；结果类型以第一条查询为准，后续查询的结果类型必须可转换到第一条查询的结果类型，转换规则同 [CAST](03-function.md#cast) 函数。
+集合运算符将两个查询的结果合并为一个结果。包含集合运算符的查询称为复合查询。复合查询中，各查询选择列表的表达式数量必须一致；结果类型以第一条查询为准，后续查询的结果类型必须可转换到第一条查询的结果类型，转换规则同 [CAST](03-function/05-conversion-and-comparison.md#cast) 函数。
 
 TDengine 支持 `UNION ALL` 和 `UNION`。`UNION ALL` 合并结果集且不去重；`UNION` 合并结果集并去重。同一条 SQL 语句中，集合运算符最多支持 100 个。更多用法参见 [UNION 子句](01-query.md#union-子句)。
 
@@ -300,7 +300,7 @@ WHERE tbname LIKE 'd\_%';
 
 - 支持符合 POSIX 规范的正则表达式，具体参见 [Regular Expressions](https://pubs.opengroup.org/onlinepubs/9699919799/basedefs/V1_chap09.html)。
 - `MATCH` / `REGEXP` / `RLIKE` 在匹配时返回 `TRUE`；`NMATCH` / `NOT REGEXP` / `NOT RLIKE` 在不匹配时返回 `TRUE`。
-- `RLIKE` 是 `REGEXP` 的同义写法，`v3.4.5.0` 起支持，与 `MATCH` 使用同一实现；任一运算数为 `NULL` 时结果为 `NULL`，`NOT RLIKE` 同样为 `NULL`。运算符形式不支持 `match_type`，需要不区分大小写等选项时使用 [REGEXP_LIKE](03-function.md#regexp_like)。
+- `RLIKE` 是 `REGEXP` 的同义写法，`v3.4.5.0` 起支持，与 `MATCH` 使用同一实现；任一运算数为 `NULL` 时结果为 `NULL`，`NOT RLIKE` 同样为 `NULL`。运算符形式不支持 `match_type`，需要不区分大小写等选项时使用 [REGEXP_LIKE](03-function/03-string.md#regexp_like)。
 - `RLIKE` 成为关键字，数据库、表、列、标签等名称仍可使用 `rlike` 而无需反引号。唯一的例外是紧跟表达式、不带 `AS` 的列别名，例如 `SELECT c rlike FROM t` 会被解析为运算符并报语法错误，需写成 `AS rlike` 或 `` `rlike` ``。
 - 结果类型为 `BOOL`，显示为 `true` / `false`，与 MySQL 返回 `1` / `0` 不同，需要整数时使用 `CAST(... AS INT)`。
 - 只能针对表名（`tbname`）以及 `BINARY` / `NCHAR` 类型值进行正则表达式过滤。详见 [正则表达式过滤](01-query.md#正则表达式过滤)。

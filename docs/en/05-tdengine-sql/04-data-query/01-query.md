@@ -826,7 +826,7 @@ INTERVAL(1h);
 
 ## TABLE(...) Table Function Data Source
 
-`TABLE` uses the result of a table function as a query table source. A table function returns a row set; its parameters are defined by the specific function. For the available functions, their parameters, and output columns, see [Functions](./03-function.md#table-functions).
+`TABLE` uses the result of a table function as a query table source. A table function returns a row set; its parameters are defined by the specific function. For the available functions, their parameters, and output columns, see [Functions](./03-function/11-table.md#table-functions).
 
 ### Syntax
 
@@ -836,7 +836,7 @@ TABLE (table_function_call)
 
 ### Description
 
-- `TABLE(...)` is the fixed form of a table function data source. The table function call inside the parentheses (function name, parameter count, parameter types, and syntax) is defined by the specific table function. See [Functions](./03-function.md#table-functions).
+- `TABLE(...)` is the fixed form of a table function data source. The table function call inside the parentheses (function name, parameter count, parameter types, and syntax) is defined by the specific table function. See [Functions](./03-function/11-table.md#table-functions).
 - The table function result can be given a table alias for referencing its columns in a `JOIN` or subquery. For example, write an alias `a` after `TABLE(...)` and reference columns as `a.column`.
 - `TABLE(...)` can appear only in the `FROM` clause. It can be used as a `FROM` table source, one side of a `JOIN`, the `FROM` of a subquery, and one side of a `UNION`.
 - The row set returned by a table function can participate in `WHERE`, `GROUP BY`, aggregate functions, windows, `ORDER BY`, `LIMIT`, and other query operations.
@@ -859,7 +859,7 @@ LIMIT 3;
 
 ## INTERP
 
-The INTERP clause is a dedicated syntax for the [INTERP function](./03-function.md#interp). When an SQL statement contains an INTERP clause, it can only query the INTERP function and cannot be used with other functions. Additionally, the INTERP clause cannot be used simultaneously with window clauses (window_clause) or group by clauses (group_by_clause). The INTERP function must be used with the RANGE, EVERY, and FILL clauses.
+The INTERP clause is a dedicated syntax for the [INTERP function](./03-function/09-time-series.md#interp). When an SQL statement contains an INTERP clause, it can only query the INTERP function and cannot be used with other functions. Additionally, the INTERP clause cannot be used simultaneously with window clauses (window_clause) or group by clauses (group_by_clause). The INTERP function must be used with the RANGE, EVERY, and FILL clauses.
 
 - The output time range for INTERP is specified by the RANGE(timestamp1, timestamp2) field, which must satisfy timestamp1 \<= timestamp2. Here, timestamp1 is the start value of the output time range, i.e., if the conditions for interpolation are met at timestamp1, then timestamp1 is the first record output, and timestamp2 is the end value of the output time range, i.e., the timestamp of the last record output cannot be greater than timestamp2.
 - INTERP determines the number of results within the output time range based on the EVERY(time_unit) field, starting from timestamp1 and interpolating at fixed intervals of time (time_unit value). The time_unit options are listed in [Time Units](../01-datatype.md#time-units), supporting milliseconds through weeks only (months/quarters/years not allowed). For example, EVERY(500a) will interpolate the specified data every 500 milliseconds.
@@ -1292,7 +1292,7 @@ WHERE ts >= '2024-01-01 00:00:00'
   AND ts < '2024-02-01 00:00:00';
 ```
 
-Here, [NOW()](./03-function.md#now) returns the current time, [TODAY()](./03-function.md#today) returns midnight of the current date, and [TIMETRUNCATE()](./03-function.md#timetruncate) truncates a timestamp to a given unit. Parsing and display of time strings depend on the connection timezone; see [Timezone](../10-time/01-timezone.md).
+Here, [NOW()](./03-function/04-datetime.md#now) returns the current time, [TODAY()](./03-function/04-datetime.md#today) returns midnight of the current date, and [TIMETRUNCATE()](./03-function/04-datetime.md#timetruncate) truncates a timestamp to a given unit. Parsing and display of time strings depend on the connection timezone; see [Timezone](../10-time/01-timezone.md).
 
 ## Special Features
 
@@ -1482,7 +1482,7 @@ When you query a physical or virtual table directly, the system time column (the
 
 When the outer query reads from a subquery and the subquery result has no system time column, or that column is unordered, TDengine automatically selects the first `TIMESTAMP` column in the output as a **self-selected timeline**.
 
-If the input contains no `TIMESTAMP` column, the query enters no-timeline mode. `FIRST`, `LAST`, `LAST_ROW`, `DIFF`, `CSUM`, `MAVG`, `STATECOUNT`, `LAG`, `LEAD`, `FILL_FORWARD`, and `UNIQUE` run in input-row order. Functions and window operators that need a time value, a time difference, time weighting, or a window boundary still report an error, including `DERIVATIVE`, `TWA`, `ELAPSED`, `STATEDURATION`, `INTERP`, and `INTERVAL`. Use an explicit `ORDER BY` in the subquery when the row order must be stable. See [Sequential Analysis Functions](./03-function.md#sequential-analysis-functions) for each function, and [UNIQUE](./03-function.md#unique) for `UNIQUE`.
+If the input contains no `TIMESTAMP` column, the query enters no-timeline mode. `FIRST`, `LAST`, `LAST_ROW`, `DIFF`, `CSUM`, `MAVG`, `STATECOUNT`, `LAG`, `LEAD`, `FILL_FORWARD`, and `UNIQUE` run in input-row order. Functions and window operators that need a time value, a time difference, time weighting, or a window boundary still report an error, including `DERIVATIVE`, `TWA`, `ELAPSED`, `STATEDURATION`, `INTERP`, and `INTERVAL`. Use an explicit `ORDER BY` in the subquery when the row order must be stable. See [Sequential Analysis Functions](./03-function/09-time-series.md#sequential-analysis-functions) for each function, and [UNIQUE](./03-function/08-selection.md#unique) for `UNIQUE`.
 
 ```sql
 -- Subquery does not output the system time column ts; event_time becomes the self-selected timeline

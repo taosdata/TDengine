@@ -398,7 +398,7 @@ All names in TDengine (including database names and table names) are case-sensit
 
 ### 4.4 How can I calculate the time difference between two consecutive write records?
 
-Use the `DIFF` function to view the difference between two consecutive records in a time or numeric column. See [DIFF](../05-tdengine-sql/04-data-query/03-function.md#diff).
+Use the `DIFF` function to view the difference between two consecutive records in a time or numeric column. See [DIFF](../05-tdengine-sql/04-data-query/03-function/09-time-series.md#diff).
 
 ### 4.5 Which is faster: querying child-table data from a supertable with TAG filters, or querying the child table directly?
 

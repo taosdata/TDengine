@@ -344,7 +344,7 @@ WHERE _ts >= '2026-11-20T00:00:00Z' AND _ts < '2026-11-20T01:00:00Z'
 INTERVAL(1m) FILL(PREV);
 ```
 
-前值填充和线性插值会改变看板和下游计算，不能只因为名称相同就认为完全等价。完整语义统一见 [数据查询](../../../05-tdengine-sql/04-data-query/01-query.md) 和 [函数](../../../05-tdengine-sql/04-data-query/03-function.md)。
+前值填充和线性插值会改变看板和下游计算，不能只因为名称相同就认为完全等价。完整语义统一见 [数据查询](../../../05-tdengine-sql/04-data-query/01-query.md) 和 [函数](../../../05-tdengine-sql/04-data-query/03-function/index.mdx)。
 
 ## 7. 追平与业务切换 {#追平与业务切换}
 

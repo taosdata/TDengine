@@ -15,8 +15,8 @@ Read cache is mainly used with the following two aggregate functions. Their sema
 
 | Function | Semantics (summary) | Full reference |
 | --- | --- | --- |
-| `LAST` | The last non-NULL value written for a column (can be taken per column) | [LAST](./03-function.md#last) |
-| `LAST_ROW` | The last row of a table / supertable (column values on that row may be NULL) | [LAST_ROW](./03-function.md#last_row) |
+| `LAST` | The last non-NULL value written for a column (can be taken per column) | [LAST](./03-function/08-selection.md#last) |
+| `LAST_ROW` | The last row of a table / supertable (column values on that row may be NULL) | [LAST_ROW](./03-function/08-selection.md#last_row) |
 
 The difference is in NULL handling:
 
@@ -196,7 +196,7 @@ PARTITION BY tbname;
 
 ## Related Documents
 
-- [LAST](./03-function.md#last) / [LAST_ROW](./03-function.md#last_row): function semantics
+- [LAST](./03-function/08-selection.md#last) / [LAST_ROW](./03-function/08-selection.md#last_row): function semantics
 - [CACHEMODEL](../02-ddl/01-database.md#cachemodel): parameter details
 - [REBUILD DATABASE](../02-ddl/01-database.md#rebuild-last-cache): rebuild commands and parameters
 - [SHOW REBUILDS](../09-system-info/03-show.md#show-rebuilds): rebuild job progress

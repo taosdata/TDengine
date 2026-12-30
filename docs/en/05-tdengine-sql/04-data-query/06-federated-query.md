@@ -568,7 +568,7 @@ Refers to regular tables in MySQL / PostgreSQL / SQL Server / Oracle that lack a
 | Used in virtual tables | **Supports explicit time selection** | When a source object has a column mapped to `TIMESTAMP`, use [`REFERENCE`](../02-ddl/04-virtualtable.md#select-an-external-time-column) to select a time column from an external table or view. Direct external column paths retain the primary-key time column requirement |
 | Ordinary `JOIN` with timeline tables | **Supported** | Can join on business keys alone; the `ON` condition does not need to include the primary timestamp column |
 
-When an external table without a primary key is used as input to [TIME_ALIGN](./03-function.md#time_align), it follows view input: interpolation uses the output row order, a `TIMESTAMP` column is not required, the time range parameter has no effect, and the `LINEAR` method is not supported. An external table with a primary key follows table input and supports `PREV`, `NEXT`, and `LINEAR`.
+When an external table without a primary key is used as input to [TIME_ALIGN](./03-function/11-table.md#time_align), it follows view input: interpolation uses the output row order, a `TIMESTAMP` column is not required, the time range parameter has no effect, and the `LINEAR` method is not supported. An external table with a primary key follows table input and supports `PREV`, `NEXT`, and `LINEAR`.
 
 Examples of **queries that do not depend on a timeline**:
 

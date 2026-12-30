@@ -1,0 +1,321 @@
+---
+sidebar_label: 函数列表
+title: 内置函数
+description: 内置函数分类、语法与使用说明
+---
+
+import FunctionHashRedirect from './_hash-redirect.jsx';
+
+<FunctionHashRedirect />
+
+TDengine 提供丰富的内置函数。使用前请先阅读 [分类与使用规则](./01-classification-and-rules.md)，了解标量、聚合、集合、窗口、表函数和管道函数的区别，以及函数的嵌套与并列共存规则。
+
+按函数名查找时，可以使用浏览器的页内查找，或下表中的链接跳转到函数说明。
+
+## [分类与使用规则](./01-classification-and-rules.md)
+
+函数分类、管道函数、嵌套规则、并列共存规则，以及标量与管道函数共存时的唯一性约束。
+
+## [数学函数](./02-math.md)
+
+| 函数 | 分类 |
+| :--- | :--- |
+| [ABS](./02-math.md#abs) | 标量函数 |
+| [ACOS](./02-math.md#acos) | 标量函数 |
+| [ASIN](./02-math.md#asin) | 标量函数 |
+| [ATAN](./02-math.md#atan) | 标量函数 |
+| [BIT_COUNT](./02-math.md#bit_count) | 标量函数 |
+| [BIN](./02-math.md#bin) | 标量函数 |
+| [CEIL](./02-math.md#ceil) | 标量函数 |
+| [CORR](./02-math.md#corr) | 聚合函数 |
+| [COS](./02-math.md#cos) | 标量函数 |
+| [DEGREES](./02-math.md#degrees) | 标量函数 |
+| [EXP](./02-math.md#exp) | 标量函数 |
+| [FORMAT](./02-math.md#format) | 标量函数 |
+| [FLOOR](./02-math.md#floor) | 标量函数 |
+| [GREATEST](./02-math.md#greatest) | 标量函数 |
+| [LEAST](./02-math.md#least) | 标量函数 |
+| [LN](./02-math.md#ln) | 标量函数 |
+| [LOG](./02-math.md#log) | 标量函数 |
+| [LOG2](./02-math.md#log2) | 标量函数 |
+| [LOG10](./02-math.md#log10) | 标量函数 |
+| [MOD](./02-math.md#mod) | 标量函数 |
+| [OCT](./02-math.md#oct) | 标量函数 |
+| [CONV](./02-math.md#conv) | 标量函数 |
+| [PI](./02-math.md#pi) | 标量函数 |
+| [POW](./02-math.md#pow) | 标量函数 |
+| [RADIANS](./02-math.md#radians) | 标量函数 |
+| [RAND](./02-math.md#rand) | 标量函数 |
+| [ROUND](./02-math.md#round) | 标量函数 |
+| [SIGN](./02-math.md#sign) | 标量函数 |
+| [SIN](./02-math.md#sin) | 标量函数 |
+| [SQRT](./02-math.md#sqrt) | 标量函数 |
+| [TAN](./02-math.md#tan) | 标量函数 |
+| [COT](./02-math.md#cot) | 标量函数 |
+| [TRUNCATE](./02-math.md#truncate) | 标量函数 |
+| [FACTORIAL](./02-math.md#factorial) | 标量函数 |
+
+## [字符串函数](./03-string.md)
+
+| 函数 | 分类 |
+| :--- | :--- |
+| [ASCII](./03-string.md#ascii) | 标量函数 |
+| [CHAR](./03-string.md#char) | 标量函数 |
+| [STRCMP](./03-string.md#strcmp) | 标量函数 |
+| [BIT_LENGTH](./03-string.md#bit_length) | 标量函数 |
+| [CHAR_LENGTH](./03-string.md#char_length) | 标量函数 |
+| [CHARACTER_LENGTH](./03-string.md#character_length) | 标量函数 |
+| [CONCAT](./03-string.md#concat) | 标量函数 |
+| [CONCAT_WS](./03-string.md#concat_ws) | 标量函数 |
+| [EXPORT_SET](./03-string.md#export_set) | 标量函数 |
+| [FIND_IN_SET](./03-string.md#find_in_set) | 标量函数 |
+| [LENGTH](./03-string.md#length) | 标量函数 |
+| [OCTET_LENGTH](./03-string.md#octet_length) | 标量函数 |
+| [LIKE_IN_SET](./03-string.md#like_in_set) | 标量函数 |
+| [LOWER](./03-string.md#lower) | 标量函数 |
+| [LTRIM](./03-string.md#ltrim) | 标量函数 |
+| [POSITION](./03-string.md#position) | 标量函数 |
+| [REGEXP_EXTRACT](./03-string.md#regexp_extract) | 标量函数 |
+| [REGEXP_IN_SET](./03-string.md#regexp_in_set) | 标量函数 |
+| [REGEXP_LIKE](./03-string.md#regexp_like) | 标量函数 |
+| [REGEXP_SUBSTR](./03-string.md#regexp_substr) | 标量函数 |
+| [REGEXP_INSTR](./03-string.md#regexp_instr) | 标量函数 |
+| [REGEXP_REPLACE](./03-string.md#regexp_replace) | 标量函数 |
+| [REPEAT](./03-string.md#repeat) | 标量函数 |
+| [REPLACE](./03-string.md#replace) | 标量函数 |
+| [RTRIM](./03-string.md#rtrim) | 标量函数 |
+| [SUBSTRING/SUBSTR](./03-string.md#substringsubstr) | 标量函数 |
+| [SUBSTRING_INDEX](./03-string.md#substring_index) | 标量函数 |
+| [TRIM](./03-string.md#trim) | 标量函数 |
+| [UPPER](./03-string.md#upper) | 标量函数 |
+| [SPACE](./03-string.md#space) | 标量函数 |
+| [REVERSE](./03-string.md#reverse) | 标量函数 |
+| [QUOTE](./03-string.md#quote) | 标量函数 |
+| [MID](./03-string.md#mid) | 标量函数 |
+| [RPAD](./03-string.md#rpad) | 标量函数 |
+| [LPAD](./03-string.md#lpad) | 标量函数 |
+| [LOCATE](./03-string.md#locate) | 标量函数 |
+| [RIGHT](./03-string.md#right) | 标量函数 |
+| [LEFT](./03-string.md#left) | 标量函数 |
+| [UCASE](./03-string.md#ucase) | 标量函数 |
+| [LCASE](./03-string.md#lcase) | 标量函数 |
+| [INSTR](./03-string.md#instr) | 标量函数 |
+| [INSERT](./03-string.md#insert) | 标量函数 |
+| [FIELD](./03-string.md#field) | 标量函数 |
+| [ELT](./03-string.md#elt) | 标量函数 |
+
+## [时间和日期函数](./04-datetime.md)
+
+| 函数 | 分类 |
+| :--- | :--- |
+| [ADDTIME](./04-datetime.md#addtime) | 标量函数 |
+| [CURDATE](./04-datetime.md#curdate) | 标量函数 |
+| [CURRENT_DATE](./04-datetime.md#current_date) | 标量函数 |
+| [CURRENT_TIME](./04-datetime.md#current_time) | 标量函数 |
+| [CURRENT_TIMESTAMP](./04-datetime.md#current_timestamp) | 标量函数 |
+| [CURTIME](./04-datetime.md#curtime) | 标量函数 |
+| [DATE](./04-datetime.md#date) | 标量函数 |
+| [TIME](./04-datetime.md#time) | 标量函数 |
+| [DATE_FORMAT](./04-datetime.md#date_format) | 标量函数 |
+| [DATEDIFF](./04-datetime.md#datediff) | 标量函数 |
+| [DATE_ADD](./04-datetime.md#date_add) | 标量函数 |
+| [DATE_SUB](./04-datetime.md#date_sub) | 标量函数 |
+| [GET_FORMAT](./04-datetime.md#get_format) | 标量函数 |
+| [MAKEDATE](./04-datetime.md#makedate) | 标量函数 |
+| [MAKETIME](./04-datetime.md#maketime) | 标量函数 |
+| [SUBDATE](./04-datetime.md#subdate) | 标量函数 |
+| [TIME_FORMAT](./04-datetime.md#time_format) | 标量函数 |
+| [SEC_TO_TIME](./04-datetime.md#sec_to_time) | 标量函数 |
+| [DAY](./04-datetime.md#day) | 标量函数 |
+| [DAYNAME](./04-datetime.md#dayname) | 标量函数 |
+| [DAYOFMONTH](./04-datetime.md#dayofmonth) | 标量函数 |
+| [DAYOFWEEK](./04-datetime.md#dayofweek) | 标量函数 |
+| [DAYOFYEAR](./04-datetime.md#dayofyear) | 标量函数 |
+| [EXTRACT](./04-datetime.md#extract) | 标量函数 |
+| [FROM_DAYS](./04-datetime.md#from_days) | 标量函数 |
+| [FROM_UNIXTIME](./04-datetime.md#from_unixtime) | 标量函数 |
+| [HOUR](./04-datetime.md#hour) | 标量函数 |
+| [LOCALTIME](./04-datetime.md#localtime) | 标量函数 |
+| [LOCALTIMESTAMP](./04-datetime.md#localtimestamp) | 标量函数 |
+| [MICROSECOND](./04-datetime.md#microsecond) | 标量函数 |
+| [LAST_DAY](./04-datetime.md#last_day) | 标量函数 |
+| [MINUTE](./04-datetime.md#minute) | 标量函数 |
+| [MONTH](./04-datetime.md#month) | 标量函数 |
+| [MONTHNAME](./04-datetime.md#monthname) | 标量函数 |
+| [NOW](./04-datetime.md#now) | 标量函数 |
+| [PERIOD_ADD](./04-datetime.md#period_add) | 标量函数 |
+| [PERIOD_DIFF](./04-datetime.md#period_diff) | 标量函数 |
+| [QUARTER](./04-datetime.md#quarter) | 标量函数 |
+| [SECOND](./04-datetime.md#second) | 标量函数 |
+| [STR_TO_DATE](./04-datetime.md#str_to_date) | 标量函数 |
+| [SUBTIME](./04-datetime.md#subtime) | 标量函数 |
+| [TIMESTAMP](./04-datetime.md#timestamp) | 标量函数 |
+| [SYSDATE](./04-datetime.md#sysdate) | 标量函数 |
+| [TIMEDIFF](./04-datetime.md#timediff) | 标量函数 |
+| [TIMESTAMPADD](./04-datetime.md#timestampadd) | 标量函数 |
+| [TIMESTAMPDIFF](./04-datetime.md#timestampdiff) | 标量函数 |
+| [TIMETRUNCATE](./04-datetime.md#timetruncate) | 标量函数 |
+| [TIMEZONE](./04-datetime.md#timezone) | 标量函数 |
+| [TO_DAYS](./04-datetime.md#to_days) | 标量函数 |
+| [TO_SECONDS](./04-datetime.md#to_seconds) | 标量函数 |
+| [TIME_TO_SEC](./04-datetime.md#time_to_sec) | 标量函数 |
+| [CONVERT_TZ](./04-datetime.md#convert_tz) | 标量函数 |
+| [TODAY](./04-datetime.md#today) | 标量函数 |
+| [UNIX_TIMESTAMP](./04-datetime.md#unix_timestamp) | 标量函数 |
+| [WEEK](./04-datetime.md#week) | 标量函数 |
+| [WEEKDAY](./04-datetime.md#weekday) | 标量函数 |
+| [WEEKOFYEAR](./04-datetime.md#weekofyear) | 标量函数 |
+| [YEAR](./04-datetime.md#year) | 标量函数 |
+| [YEARWEEK](./04-datetime.md#yearweek) | 标量函数 |
+
+## [类型转换与比较函数](./05-conversion-and-comparison.md)
+
+| 函数 | 分类 |
+| :--- | :--- |
+| [CAST](./05-conversion-and-comparison.md#cast) | 标量函数 |
+| [TO_CHAR](./05-conversion-and-comparison.md#to_char) | 标量函数 |
+| [TO_ISO8601](./05-conversion-and-comparison.md#to_iso8601) | 标量函数 |
+| [TO_JSON](./05-conversion-and-comparison.md#to_json) | 标量函数 |
+| [TO_TIMESTAMP](./05-conversion-and-comparison.md#to_timestamp) | 标量函数 |
+| [TO_UNIXTIMESTAMP](./05-conversion-and-comparison.md#to_unixtimestamp) | 标量函数 |
+| [IF](./05-conversion-and-comparison.md#if) | 标量函数 |
+| [IFNULL](./05-conversion-and-comparison.md#ifnull) | 标量函数 |
+| [NVL](./05-conversion-and-comparison.md#nvl) | 标量函数 |
+| [NULLIF](./05-conversion-and-comparison.md#nullif) | 标量函数 |
+| [NVL2](./05-conversion-and-comparison.md#nvl2) | 标量函数 |
+
+## [数据安全与编解码](./06-security-and-codec.md)
+
+| 函数 | 分类 |
+| :--- | :--- |
+| [TO_BASE64](./06-security-and-codec.md#to_base64) | 标量函数 |
+| [FROM_BASE64](./06-security-and-codec.md#from_base64) | 标量函数 |
+| [HEX](./06-security-and-codec.md#hex) | 标量函数 |
+| [UNHEX](./06-security-and-codec.md#unhex) | 标量函数 |
+| [CRC32](./06-security-and-codec.md#crc32) | 标量函数 |
+| [MD5](./06-security-and-codec.md#md5) | 标量函数 |
+| [SHA1 / SHA](./06-security-and-codec.md#sha1--sha) | 标量函数 |
+| [SHA2](./06-security-and-codec.md#sha2) | 标量函数 |
+| [MASK_FULL](./06-security-and-codec.md#mask_full) | 标量函数 |
+| [MASK_PARTIAL](./06-security-and-codec.md#mask_partial) | 标量函数 |
+| [MASK_NONE](./06-security-and-codec.md#mask_none) | 标量函数 |
+| [SM4_ENCRYPT](./06-security-and-codec.md#sm4_encrypt) | 标量函数 |
+| [SM4_DECRYPT](./06-security-and-codec.md#sm4_decrypt) | 标量函数 |
+| [AES_ENCRYPT](./06-security-and-codec.md#aes_encrypt) | 标量函数 |
+| [AES_DECRYPT](./06-security-and-codec.md#aes_decrypt) | 标量函数 |
+
+## [统计聚合函数](./07-aggregate.md)
+
+| 函数 | 分类 |
+| :--- | :--- |
+| [AVG](./07-aggregate.md#avg) | 聚合函数 |
+| [COUNT](./07-aggregate.md#count) | 聚合函数 |
+| [BIT_AND](./07-aggregate.md#bit_and) | 聚合函数 |
+| [BIT_OR](./07-aggregate.md#bit_or) | 聚合函数 |
+| [BIT_XOR](./07-aggregate.md#bit_xor) | 聚合函数 |
+| [LEASTSQUARES](./07-aggregate.md#leastsquares) | 聚合函数 |
+| [SUM](./07-aggregate.md#sum) | 聚合函数 |
+| [STDDEV](./07-aggregate.md#stddev) | 聚合函数 |
+| [STD](./07-aggregate.md#std) | 聚合函数 |
+| [STDDEV_POP](./07-aggregate.md#stddev_pop) | 聚合函数 |
+| [STDDEV_SAMP](./07-aggregate.md#stddev_samp) | 聚合函数 |
+| [VARIANCE](./07-aggregate.md#variance) | 聚合函数 |
+| [VAR_POP](./07-aggregate.md#var_pop) | 聚合函数 |
+| [VAR_SAMP](./07-aggregate.md#var_samp) | 聚合函数 |
+| [SPREAD](./07-aggregate.md#spread) | 聚合函数 |
+| [APERCENTILE](./07-aggregate.md#apercentile) | 聚合函数 |
+| [HYPERLOGLOG](./07-aggregate.md#hyperloglog) | 聚合函数 |
+| [PERCENTILE](./07-aggregate.md#percentile) | 聚合函数 |
+| [GROUP_CONCAT](./07-aggregate.md#group_concat) | 聚合函数 |
+| [HISTOGRAM](./07-aggregate.md#histogram) | 集合函数 |
+
+## [选择函数](./08-selection.md)
+
+| 函数 | 分类 |
+| :--- | :--- |
+| [BOTTOM](./08-selection.md#bottom) | 管道集合函数 |
+| [COLS](./08-selection.md#cols) | 管道集合函数 |
+| [FIRST](./08-selection.md#first) | 管道聚合函数 |
+| [LAST](./08-selection.md#last) | 管道聚合函数 |
+| [LAST_ROW](./08-selection.md#last_row) | 管道聚合函数 |
+| [MAX](./08-selection.md#max) | 管道聚合函数 |
+| [MIN](./08-selection.md#min) | 管道聚合函数 |
+| [MODE](./08-selection.md#mode) | 管道聚合函数 |
+| [SAMPLE](./08-selection.md#sample) | 管道集合函数 |
+| [SAMPLE_M4](./08-selection.md#sample_m4) | 管道集合函数 |
+| [TAIL](./08-selection.md#tail) | 管道集合函数 |
+| [TOP](./08-selection.md#top) | 管道集合函数 |
+| [UNIQUE](./08-selection.md#unique) | 管道集合函数 |
+
+## [时序计算函数](./09-time-series.md)
+
+| 函数 | 分类 |
+| :--- | :--- |
+| [CSUM](./09-time-series.md#csum) | 管道集合函数 |
+| [DERIVATIVE](./09-time-series.md#derivative) | 管道集合函数 |
+| [DIFF](./09-time-series.md#diff) | 管道集合函数 |
+| [FILL_FORWARD](./09-time-series.md#fill_forward) | 管道集合函数 |
+| [LAG](./09-time-series.md#lag) | 管道集合函数 |
+| [LEAD](./09-time-series.md#lead) | 管道集合函数 |
+| [MAVG](./09-time-series.md#mavg) | 管道集合函数 |
+| [STATECOUNT](./09-time-series.md#statecount) | 管道集合函数 |
+| [STATEDURATION](./09-time-series.md#stateduration) | 管道集合函数 |
+| [ELAPSED](./09-time-series.md#elapsed) | 聚合函数 |
+| [IRATE](./09-time-series.md#irate) | 聚合函数 |
+| [TWA](./09-time-series.md#twa) | 聚合函数 |
+| [TWAVG_LINEAR/TWAVG_LOCF](./09-time-series.md#twavg_lineartwavg_locf) | 聚合函数 |
+| [TWSUM_LINEAR/TWSUM_LOCF](./09-time-series.md#twsum_lineartwsum_locf) | 聚合函数 |
+| [TWVAR_LINEAR/TWVAR_LOCF](./09-time-series.md#twvar_lineartwvar_locf) | 聚合函数 |
+| [BIT_DURATION](./09-time-series.md#bit_duration) | 聚合函数 |
+| [VALUE_CHANGES](./09-time-series.md#value_changes) | 聚合函数 |
+| [BIT_CHANGES](./09-time-series.md#bit_changes) | 聚合函数 |
+| [INTERP](./09-time-series.md#interp) | 集合函数 |
+
+## [窗口函数](./10-window.md)
+
+带 `OVER` 子句的窗口函数语法、执行顺序及限制，见 [窗口函数](../07-window-function.md)。[窗口函数](./10-window.md)一节列出只能与 `OVER` 一起使用的专用窗口函数。
+
+| 函数 | 分类 |
+| :--- | :--- |
+| [ROW_NUMBER](./10-window.md#row_number) | 窗口函数 |
+| [RANK](./10-window.md#rank) | 窗口函数 |
+| [DENSE_RANK](./10-window.md#dense_rank) | 窗口函数 |
+| [PERCENT_RANK](./10-window.md#percent_rank) | 窗口函数 |
+| [CUME_DIST](./10-window.md#cume_dist) | 窗口函数 |
+| [FIRST_VALUE](./10-window.md#first_value) | 窗口函数 |
+| [LAST_VALUE](./10-window.md#last_value) | 窗口函数 |
+| [NTH_VALUE](./10-window.md#nth_value) | 窗口函数 |
+
+## [表函数](./11-table.md)
+
+| 函数 | 分类 |
+| :--- | :--- |
+| [TIME_ALIGN](./11-table.md#time_align) | 表函数 |
+
+## [地理信息函数](./12-geometry.md)
+
+| 函数 | 分类 |
+| :--- | :--- |
+| [ST_GeomFromText](./12-geometry.md#st_geomfromtext) | 标量函数 |
+| [ST_AsText](./12-geometry.md#st_astext) | 标量函数 |
+| [ST_Contains](./12-geometry.md#st_contains) | 标量函数 |
+| [ST_ContainsProperly](./12-geometry.md#st_containsproperly) | 标量函数 |
+| [ST_Covers](./12-geometry.md#st_covers) | 标量函数 |
+| [ST_Equals](./12-geometry.md#st_equals) | 标量函数 |
+| [ST_Intersects](./12-geometry.md#st_intersects) | 标量函数 |
+| [ST_Touches](./12-geometry.md#st_touches) | 标量函数 |
+
+## [系统与元信息函数](./13-system.md)
+
+| 函数 | 分类 |
+| :--- | :--- |
+| [CLIENT_VERSION](./13-system.md#client_version) | 标量函数 |
+| [CURRENT_USER](./13-system.md#current_user) | 标量函数 |
+| [DATABASE](./13-system.md#database) | 标量函数 |
+| [SERVER_VERSION](./13-system.md#server_version) | 标量函数 |
+| [SERVER_STATUS](./13-system.md#server_status) | 标量函数 |
+| [SLEEP](./13-system.md#sleep) | 标量函数 |
+
+## PI 兼容函数
+
+PI 兼容函数的文档正在开发中，参见 [PI 测点函数](./14-pi-tag.md) 和 [PI 标量函数对照](./15-pi-scalar-mapping.md)。

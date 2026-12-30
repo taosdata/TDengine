@@ -20,7 +20,7 @@ On top of standard SQL, TDengine extends querying for time-series and IoT scenar
   Arithmetic, comparison, logical, bitwise, JSON, and set operators. See [Operators](../05-tdengine-sql/04-data-query/02-operators.md).
 
 - **Aggregation and functions**
-  Statistical aggregates such as `COUNT` / `AVG` / `MAX`, plus selection, math, time, and time-series–specific built-ins, as well as table functions. See [Functions](../05-tdengine-sql/04-data-query/03-function.md).
+  Statistical aggregates such as `COUNT` / `AVG` / `MAX`, plus selection, math, time, and time-series–specific built-ins, as well as table functions. See [Functions](../05-tdengine-sql/04-data-query/03-function/index.mdx).
 
 - **Tags and partitioning**
   Filter by tags; use `GROUP BY` / `PARTITION BY` / `tbname` / `SLIMIT` to aggregate and limit by device or tag. See [Data Querying](../05-tdengine-sql/04-data-query/01-query.md).
@@ -560,7 +560,7 @@ This chapter covers only the most common queries for a quick start. For more adv
 
 - [Data Querying](../05-tdengine-sql/04-data-query/01-query.md): `SELECT` syntax, common clauses, and examples
 - [Operators](../05-tdengine-sql/04-data-query/02-operators.md): arithmetic, bitwise, comparison, logical, and related operators
-- [Functions](../05-tdengine-sql/04-data-query/03-function.md): function categories, syntax, and usage
+- [Functions](../05-tdengine-sql/04-data-query/03-function/index.mdx): function categories, syntax, and usage
 - [Time-Series Extensions](../05-tdengine-sql/04-data-query/04-distinguished.md): time-series query features such as multiple window types
 - [Join Queries](../05-tdengine-sql/04-data-query/05-join.md): JOIN concepts, types, syntax, and limits
 - [Federated Query](../05-tdengine-sql/04-data-query/06-federated-query.md): cross-source queries, external source management, and virtual table external column references

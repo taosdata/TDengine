@@ -344,7 +344,7 @@ WHERE _ts >= '2026-11-20T00:00:00Z' AND _ts < '2026-11-20T01:00:00Z'
 INTERVAL(1m) FILL(PREV);
 ```
 
-Previous-value filling and linear interpolation change dashboards and downstream calculations. Identical names do not establish complete equivalence. See [Data Query](../../../05-tdengine-sql/04-data-query/01-query.md) and [Functions](../../../05-tdengine-sql/04-data-query/03-function.md) for full semantics.
+Previous-value filling and linear interpolation change dashboards and downstream calculations. Identical names do not establish complete equivalence. See [Data Query](../../../05-tdengine-sql/04-data-query/01-query.md) and [Functions](../../../05-tdengine-sql/04-data-query/03-function/index.mdx) for full semantics.
 
 ## 7. Catch Up and Cut Over the Workload {#catch-up-and-cut-over-the-workload}
 

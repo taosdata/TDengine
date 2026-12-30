@@ -568,7 +568,7 @@ MySQL 的索引、存储过程和触发器，PostgreSQL 的索引、序列和触
 | 放入虚拟表 | **支持显式选择时间列** | 源对象含可映射为 `TIMESTAMP` 的列时，可通过 [`REFERENCE`](../02-ddl/04-virtualtable.md#显式指定外部时间列) 为外部表或视图指定时间列。直接外部列路径沿用主键时间列要求 |
 | 与带时间线表普通 `JOIN` | **支持** | 可以只按业务键关联，不要求 `ON` 条件包含主时间戳列 |
 
-无主键外部表作为 [TIME_ALIGN](03-function.md#time_align) 的输入时按视图输入处理：按输出行序插值，不要求存在 `TIMESTAMP` 列，时间范围参数无效，且不支持 `LINEAR` 方法；有主键的外部表按表输入处理，支持 `PREV`、`NEXT` 和 `LINEAR`。
+无主键外部表作为 [TIME_ALIGN](03-function/11-table.md#time_align) 的输入时按视图输入处理：按输出行序插值，不要求存在 `TIMESTAMP` 列，时间范围参数无效，且不支持 `LINEAR` 方法；有主键的外部表按表输入处理，支持 `PREV`、`NEXT` 和 `LINEAR`。
 
 **不依赖时间线的查询**示例：
 

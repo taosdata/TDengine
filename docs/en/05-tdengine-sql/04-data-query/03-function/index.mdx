@@ -1,0 +1,318 @@
+---
+sidebar_label: Function List
+title: Functions
+description: Built-in function categories, syntax, and usage
+---
+
+import FunctionHashRedirect from './_hash-redirect.jsx';
+
+<FunctionHashRedirect />
+
+TDengine provides a rich set of built-in functions. Before using them, read [Classification and Usage Rules](./01-classification-and-rules.md) to learn the differences among scalar, aggregate, set, window, table, and pipeline functions, and the nesting and co-location rules.
+
+To look up a function by name, use the browser find-in-page feature, or follow the links in the tables below.
+
+## [Classification and Usage Rules](./01-classification-and-rules.md)
+
+Function classification, pipeline functions, nesting rules, co-location rules, and the uniqueness constraint when scalar and pipeline functions coexist.
+
+## [Mathematical Functions](./02-math.md)
+
+| Function | Classification |
+| :--- | :--- |
+| [ABS](./02-math.md#abs) | Scalar function |
+| [ACOS](./02-math.md#acos) | Scalar function |
+| [ASIN](./02-math.md#asin) | Scalar function |
+| [ATAN](./02-math.md#atan) | Scalar function |
+| [BIT_COUNT](./02-math.md#bit_count) | Scalar function |
+| [BIN](./02-math.md#bin) | Scalar function |
+| [CEIL](./02-math.md#ceil) | Scalar function |
+| [CORR](./02-math.md#corr) | Aggregate function |
+| [COS](./02-math.md#cos) | Scalar function |
+| [FLOOR](./02-math.md#floor) | Scalar function |
+| [GREATEST](./02-math.md#greatest) | Scalar function |
+| [LEAST](./02-math.md#least) | Scalar function |
+| [LOG](./02-math.md#log) | Scalar function |
+| [LOG2](./02-math.md#log2) | Scalar function |
+| [LOG10](./02-math.md#log10) | Scalar function |
+| [POW](./02-math.md#pow) | Scalar function |
+| [ROUND](./02-math.md#round) | Scalar function |
+| [SIN](./02-math.md#sin) | Scalar function |
+| [SQRT](./02-math.md#sqrt) | Scalar function |
+| [TAN](./02-math.md#tan) | Scalar function |
+| [COT](./02-math.md#cot) | Scalar function |
+| [PI](./02-math.md#pi) | Scalar function |
+| [TRUNCATE](./02-math.md#truncate) | Scalar function |
+| [FACTORIAL](./02-math.md#factorial) | Scalar function |
+| [EXP](./02-math.md#exp) | Scalar function |
+| [LN](./02-math.md#ln) | Scalar function |
+| [MOD](./02-math.md#mod) | Scalar function |
+| [OCT](./02-math.md#oct) | Scalar function |
+| [CONV](./02-math.md#conv) | Scalar function |
+| [RAND](./02-math.md#rand) | Scalar function |
+| [SIGN](./02-math.md#sign) | Scalar function |
+| [DEGREES](./02-math.md#degrees) | Scalar function |
+| [RADIANS](./02-math.md#radians) | Scalar function |
+
+## [String Functions](./03-string.md)
+
+| Function | Classification |
+| :--- | :--- |
+| [STRCMP](./03-string.md#strcmp) | Scalar function |
+| [BIT_LENGTH](./03-string.md#bit_length) | Scalar function |
+| [CHAR_LENGTH](./03-string.md#char_length) | Scalar function |
+| [CHARACTER_LENGTH](./03-string.md#character_length) | Scalar function |
+| [CONCAT](./03-string.md#concat) | Scalar function |
+| [CONCAT_WS](./03-string.md#concat_ws) | Scalar function |
+| [FORMAT](./03-string.md#format) | Scalar function |
+| [EXPORT_SET](./03-string.md#export_set) | Scalar function |
+| [FIND_IN_SET](./03-string.md#find_in_set) | Scalar function |
+| [LENGTH](./03-string.md#length) | Scalar function |
+| [OCTET_LENGTH](./03-string.md#octet_length) | Scalar function |
+| [LIKE_IN_SET](./03-string.md#like_in_set) | Scalar function |
+| [LOWER](./03-string.md#lower) | Scalar function |
+| [LTRIM](./03-string.md#ltrim) | Scalar function |
+| [REGEXP_EXTRACT](./03-string.md#regexp_extract) | Scalar function |
+| [REGEXP_IN_SET](./03-string.md#regexp_in_set) | Scalar function |
+| [REGEXP_LIKE](./03-string.md#regexp_like) | Scalar function |
+| [REGEXP_SUBSTR](./03-string.md#regexp_substr) | Scalar function |
+| [REGEXP_INSTR](./03-string.md#regexp_instr) | Scalar function |
+| [REGEXP_REPLACE](./03-string.md#regexp_replace) | Scalar function |
+| [RTRIM](./03-string.md#rtrim) | Scalar function |
+| [TRIM](./03-string.md#trim) | Scalar function |
+| [SUBSTRING/SUBSTR](./03-string.md#substringsubstr) | Scalar function |
+| [SUBSTRING_INDEX](./03-string.md#substring_index) | Scalar function |
+| [UPPER](./03-string.md#upper) | Scalar function |
+| [CHAR](./03-string.md#char) | Scalar function |
+| [ASCII](./03-string.md#ascii) | Scalar function |
+| [POSITION](./03-string.md#position) | Scalar function |
+| [REPLACE](./03-string.md#replace) | Scalar function |
+| [REPEAT](./03-string.md#repeat) | Scalar function |
+| [SPACE](./03-string.md#space) | Scalar function |
+| [REVERSE](./03-string.md#reverse) | Scalar function |
+| [QUOTE](./03-string.md#quote) | Scalar function |
+| [MID](./03-string.md#mid) | Scalar function |
+| [RPAD](./03-string.md#rpad) | Scalar function |
+| [LPAD](./03-string.md#lpad) | Scalar function |
+| [LOCATE](./03-string.md#locate) | Scalar function |
+| [RIGHT](./03-string.md#right) | Scalar function |
+| [LEFT](./03-string.md#left) | Scalar function |
+| [UCASE](./03-string.md#ucase) | Scalar function |
+| [LCASE](./03-string.md#lcase) | Scalar function |
+| [INSTR](./03-string.md#instr) | Scalar function |
+| [INSERT](./03-string.md#insert) | Scalar function |
+| [FIELD](./03-string.md#field) | Scalar function |
+| [ELT](./03-string.md#elt) | Scalar function |
+
+## [Time and Date Functions](./04-datetime.md)
+
+| Function | Classification |
+| :--- | :--- |
+| [ADDTIME](./04-datetime.md#addtime) | Scalar function |
+| [CURDATE](./04-datetime.md#curdate) | Scalar function |
+| [CURRENT_DATE](./04-datetime.md#current_date) | Scalar function |
+| [CURRENT_TIME](./04-datetime.md#current_time) | Scalar function |
+| [CURRENT_TIMESTAMP](./04-datetime.md#current_timestamp) | Scalar function |
+| [CURTIME](./04-datetime.md#curtime) | Scalar function |
+| [DATE](./04-datetime.md#date) | Scalar function |
+| [TIME](./04-datetime.md#time) | Scalar function |
+| [DATE_FORMAT](./04-datetime.md#date_format) | Scalar function |
+| [DATEDIFF](./04-datetime.md#datediff) | Scalar function |
+| [DATE_ADD](./04-datetime.md#date_add) | Scalar function |
+| [DATE_SUB](./04-datetime.md#date_sub) | Scalar function |
+| [GET_FORMAT](./04-datetime.md#get_format) | Scalar function |
+| [MAKEDATE](./04-datetime.md#makedate) | Scalar function |
+| [MAKETIME](./04-datetime.md#maketime) | Scalar function |
+| [SUBDATE](./04-datetime.md#subdate) | Scalar function |
+| [TIME_FORMAT](./04-datetime.md#time_format) | Scalar function |
+| [SEC_TO_TIME](./04-datetime.md#sec_to_time) | Scalar function |
+| [DAY](./04-datetime.md#day) | Scalar function |
+| [DAYNAME](./04-datetime.md#dayname) | Scalar function |
+| [DAYOFMONTH](./04-datetime.md#dayofmonth) | Scalar function |
+| [DAYOFWEEK](./04-datetime.md#dayofweek) | Scalar function |
+| [DAYOFYEAR](./04-datetime.md#dayofyear) | Scalar function |
+| [EXTRACT](./04-datetime.md#extract) | Scalar function |
+| [FROM_DAYS](./04-datetime.md#from_days) | Scalar function |
+| [FROM_UNIXTIME](./04-datetime.md#from_unixtime) | Scalar function |
+| [HOUR](./04-datetime.md#hour) | Scalar function |
+| [LOCALTIME](./04-datetime.md#localtime) | Scalar function |
+| [LOCALTIMESTAMP](./04-datetime.md#localtimestamp) | Scalar function |
+| [MICROSECOND](./04-datetime.md#microsecond) | Scalar function |
+| [LAST_DAY](./04-datetime.md#last_day) | Scalar function |
+| [MINUTE](./04-datetime.md#minute) | Scalar function |
+| [MONTH](./04-datetime.md#month) | Scalar function |
+| [MONTHNAME](./04-datetime.md#monthname) | Scalar function |
+| [NOW](./04-datetime.md#now) | Scalar function |
+| [PERIOD_ADD](./04-datetime.md#period_add) | Scalar function |
+| [PERIOD_DIFF](./04-datetime.md#period_diff) | Scalar function |
+| [QUARTER](./04-datetime.md#quarter) | Scalar function |
+| [SECOND](./04-datetime.md#second) | Scalar function |
+| [STR_TO_DATE](./04-datetime.md#str_to_date) | Scalar function |
+| [SUBTIME](./04-datetime.md#subtime) | Scalar function |
+| [TIMESTAMP](./04-datetime.md#timestamp) | Scalar function |
+| [SYSDATE](./04-datetime.md#sysdate) | Scalar function |
+| [TIMEDIFF](./04-datetime.md#timediff) | Scalar function |
+| [TIMESTAMPADD](./04-datetime.md#timestampadd) | Scalar function |
+| [TIMESTAMPDIFF](./04-datetime.md#timestampdiff) | Scalar function |
+| [TIMETRUNCATE](./04-datetime.md#timetruncate) | Scalar function |
+| [TIMEZONE](./04-datetime.md#timezone) | Scalar function |
+| [TO_DAYS](./04-datetime.md#to_days) | Scalar function |
+| [TO_SECONDS](./04-datetime.md#to_seconds) | Scalar function |
+| [TIME_TO_SEC](./04-datetime.md#time_to_sec) | Scalar function |
+| [CONVERT_TZ](./04-datetime.md#convert_tz) | Scalar function |
+| [TODAY](./04-datetime.md#today) | Scalar function |
+| [UNIX_TIMESTAMP](./04-datetime.md#unix_timestamp) | Scalar function |
+| [WEEK](./04-datetime.md#week) | Scalar function |
+| [WEEKDAY](./04-datetime.md#weekday) | Scalar function |
+| [WEEKOFYEAR](./04-datetime.md#weekofyear) | Scalar function |
+| [YEAR](./04-datetime.md#year) | Scalar function |
+| [YEARWEEK](./04-datetime.md#yearweek) | Scalar function |
+
+## [Conversion and Comparison Functions](./05-conversion-and-comparison.md)
+
+| Function | Classification |
+| :--- | :--- |
+| [CAST](./05-conversion-and-comparison.md#cast) | Scalar function |
+| [TO_ISO8601](./05-conversion-and-comparison.md#to_iso8601) | Scalar function |
+| [TO_JSON](./05-conversion-and-comparison.md#to_json) | Scalar function |
+| [TO_UNIXTIMESTAMP](./05-conversion-and-comparison.md#to_unixtimestamp) | Scalar function |
+| [TO_CHAR](./05-conversion-and-comparison.md#to_char) | Scalar function |
+| [TO_TIMESTAMP](./05-conversion-and-comparison.md#to_timestamp) | Scalar function |
+| [IF](./05-conversion-and-comparison.md#if) | Scalar function |
+| [IFNULL](./05-conversion-and-comparison.md#ifnull) | Scalar function |
+| [NVL](./05-conversion-and-comparison.md#nvl) | Scalar function |
+| [NULLIF](./05-conversion-and-comparison.md#nullif) | Scalar function |
+| [NVL2](./05-conversion-and-comparison.md#nvl2) | Scalar function |
+
+## [Data Security and Codec Functions](./06-security-and-codec.md)
+
+| Function | Classification |
+| :--- | :--- |
+| [TO_BASE64](./06-security-and-codec.md#to_base64) | Scalar function |
+| [FROM_BASE64](./06-security-and-codec.md#from_base64) | Scalar function |
+| [HEX](./06-security-and-codec.md#hex) | Scalar function |
+| [UNHEX](./06-security-and-codec.md#unhex) | Scalar function |
+| [MD5](./06-security-and-codec.md#md5) | Scalar function |
+| [SHA1 / SHA](./06-security-and-codec.md#sha1--sha) | Scalar function |
+| [SHA2](./06-security-and-codec.md#sha2) | Scalar function |
+| [CRC32](./06-security-and-codec.md#crc32) | Scalar function |
+| [MASK_FULL](./06-security-and-codec.md#mask_full) | Scalar function |
+| [MASK_PARTIAL](./06-security-and-codec.md#mask_partial) | Scalar function |
+| [MASK_NONE](./06-security-and-codec.md#mask_none) | Scalar function |
+| [SM4_ENCRYPT](./06-security-and-codec.md#sm4_encrypt) | Scalar function |
+| [SM4_DECRYPT](./06-security-and-codec.md#sm4_decrypt) | Scalar function |
+| [AES_ENCRYPT](./06-security-and-codec.md#aes_encrypt) | Scalar function |
+| [AES_DECRYPT](./06-security-and-codec.md#aes_decrypt) | Scalar function |
+
+## [Statistical Aggregate Functions](./07-aggregate.md)
+
+| Function | Classification |
+| :--- | :--- |
+| [AVG](./07-aggregate.md#avg) | Aggregate function |
+| [COUNT](./07-aggregate.md#count) | Aggregate function |
+| [BIT_AND](./07-aggregate.md#bit_and) | Aggregate function |
+| [BIT_OR](./07-aggregate.md#bit_or) | Aggregate function |
+| [BIT_XOR](./07-aggregate.md#bit_xor) | Aggregate function |
+| [SUM](./07-aggregate.md#sum) | Aggregate function |
+| [LEASTSQUARES](./07-aggregate.md#leastsquares) | Aggregate function |
+| [STDDEV/STDDEV_POP/STD](./07-aggregate.md#stddevstddev_popstd) | Aggregate function |
+| [STDDEV_SAMP](./07-aggregate.md#stddev_samp) | Aggregate function |
+| [VARIANCE/VAR_POP](./07-aggregate.md#variancevar_pop) | Aggregate function |
+| [VAR_SAMP](./07-aggregate.md#var_samp) | Aggregate function |
+| [SPREAD](./07-aggregate.md#spread) | Aggregate function |
+| [APERCENTILE](./07-aggregate.md#apercentile) | Aggregate function |
+| [HYPERLOGLOG](./07-aggregate.md#hyperloglog) | Aggregate function |
+| [PERCENTILE](./07-aggregate.md#percentile) | Aggregate function |
+| [GROUP_CONCAT](./07-aggregate.md#group_concat) | Aggregate function |
+| [HISTOGRAM](./07-aggregate.md#histogram) | Set function |
+
+## [Selection Functions](./08-selection.md)
+
+| Function | Classification |
+| :--- | :--- |
+| [BOTTOM](./08-selection.md#bottom) | Pipeline set function |
+| [FIRST](./08-selection.md#first) | Pipeline aggregate function |
+| [LAST](./08-selection.md#last) | Pipeline aggregate function |
+| [LAST_ROW](./08-selection.md#last_row) | Pipeline aggregate function |
+| [MAX](./08-selection.md#max) | Pipeline aggregate function |
+| [MIN](./08-selection.md#min) | Pipeline aggregate function |
+| [MODE](./08-selection.md#mode) | Pipeline aggregate function |
+| [SAMPLE](./08-selection.md#sample) | Pipeline set function |
+| [SAMPLE_M4](./08-selection.md#sample_m4) | Pipeline set function |
+| [TAIL](./08-selection.md#tail) | Pipeline set function |
+| [TOP](./08-selection.md#top) | Pipeline set function |
+| [UNIQUE](./08-selection.md#unique) | Pipeline set function |
+| [COLS](./08-selection.md#cols) | Pipeline set function |
+
+## [Time-Series Functions](./09-time-series.md)
+
+| Function | Classification |
+| :--- | :--- |
+| [CSUM](./09-time-series.md#csum) | Pipeline set function |
+| [DERIVATIVE](./09-time-series.md#derivative) | Pipeline set function |
+| [DIFF](./09-time-series.md#diff) | Pipeline set function |
+| [FILL_FORWARD](./09-time-series.md#fill_forward) | Pipeline set function |
+| [MAVG](./09-time-series.md#mavg) | Pipeline set function |
+| [STATECOUNT](./09-time-series.md#statecount) | Pipeline set function |
+| [STATEDURATION](./09-time-series.md#stateduration) | Pipeline set function |
+| [LAG](./09-time-series.md#lag) | Pipeline set function |
+| [LEAD](./09-time-series.md#lead) | Pipeline set function |
+| [ELAPSED](./09-time-series.md#elapsed) | Aggregate function |
+| [IRATE](./09-time-series.md#irate) | Aggregate function |
+| [TWA](./09-time-series.md#twa) | Aggregate function |
+| [TWAVG_LINEAR/TWAVG_LOCF](./09-time-series.md#twavg_lineartwavg_locf) | Aggregate function |
+| [TWSUM_LINEAR/TWSUM_LOCF](./09-time-series.md#twsum_lineartwsum_locf) | Aggregate function |
+| [TWVAR_LINEAR/TWVAR_LOCF](./09-time-series.md#twvar_lineartwvar_locf) | Aggregate function |
+| [BIT_DURATION](./09-time-series.md#bit_duration) | Aggregate function |
+| [VALUE_CHANGES](./09-time-series.md#value_changes) | Aggregate function |
+| [BIT_CHANGES](./09-time-series.md#bit_changes) | Aggregate function |
+| [INTERP](./09-time-series.md#interp) | Set function |
+
+## [Window Functions](./10-window.md)
+
+For the syntax, execution order, and restrictions of window functions with an `OVER` clause, see [Window Functions](../07-window-function.md). This page lists the dedicated window functions that can be used only with `OVER`.
+
+| Function | Classification |
+| :--- | :--- |
+| [ROW_NUMBER](./10-window.md#row_number) | Window function |
+| [RANK](./10-window.md#rank) | Window function |
+| [DENSE_RANK](./10-window.md#dense_rank) | Window function |
+| [PERCENT_RANK](./10-window.md#percent_rank) | Window function |
+| [CUME_DIST](./10-window.md#cume_dist) | Window function |
+| [FIRST_VALUE](./10-window.md#first_value) | Window function |
+| [LAST_VALUE](./10-window.md#last_value) | Window function |
+| [NTH_VALUE](./10-window.md#nth_value) | Window function |
+
+## [Table Functions](./11-table.md)
+
+| Function | Classification |
+| :--- | :--- |
+| [TIME_ALIGN](./11-table.md#time_align) | Table function |
+
+## [Geometry Functions](./12-geometry.md)
+
+| Function | Classification |
+| :--- | :--- |
+| [ST_GeomFromText](./12-geometry.md#st_geomfromtext) | Scalar function |
+| [ST_AsText](./12-geometry.md#st_astext) | Scalar function |
+| [ST_Intersects](./12-geometry.md#st_intersects) | Scalar function |
+| [ST_Equals](./12-geometry.md#st_equals) | Scalar function |
+| [ST_Touches](./12-geometry.md#st_touches) | Scalar function |
+| [ST_Covers](./12-geometry.md#st_covers) | Scalar function |
+| [ST_Contains](./12-geometry.md#st_contains) | Scalar function |
+| [ST_ContainsProperly](./12-geometry.md#st_containsproperly) | Scalar function |
+
+## [System and Metadata Functions](./13-system.md)
+
+| Function | Classification |
+| :--- | :--- |
+| [DATABASE](./13-system.md#database) | Scalar function |
+| [CLIENT_VERSION](./13-system.md#client_version) | Scalar function |
+| [SERVER_VERSION](./13-system.md#server_version) | Scalar function |
+| [SERVER_STATUS](./13-system.md#server_status) | Scalar function |
+| [CURRENT_USER](./13-system.md#current_user) | Scalar function |
+| [SLEEP](./13-system.md#sleep) | Scalar function |
+
+## PI-Compatible Functions
+
+Documentation for PI-compatible functions is under development. See [PI Tag Functions](./14-pi-tag.md) and [PI Scalar Function Mapping](./15-pi-scalar-mapping.md).

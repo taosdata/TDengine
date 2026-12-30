@@ -860,7 +860,7 @@ INTERVAL(1h);
 
 ## TABLE(...) 表函数数据源
 
-`TABLE` 将表函数的计算结果作为查询表源。表函数返回一个行集，其参数由具体函数定义；具体函数列表、参数和输出列见 [内置函数](03-function.md#表函数)。
+`TABLE` 将表函数的计算结果作为查询表源。表函数返回一个行集，其参数由具体函数定义；具体函数列表、参数和输出列见 [内置函数](03-function/11-table.md#表函数)。
 
 ### 语法
 
@@ -870,7 +870,7 @@ TABLE (table_function_call)
 
 ### 说明
 
-- `TABLE(...)` 是表函数数据源的固定写法；括号内的表函数调用（函数名、参数个数、参数类型和写法）由具体表函数定义，详见 [内置函数](03-function.md#表函数)。
+- `TABLE(...)` 是表函数数据源的固定写法；括号内的表函数调用（函数名、参数个数、参数类型和写法）由具体表函数定义，详见 [内置函数](03-function/11-table.md#表函数)。
 - 可以为表函数结果指定表别名，用于 `JOIN` 或子查询中引用列，例如在 `TABLE(...)` 后写别名 `a`，再用 `a.column` 引用列。
 - `TABLE(...)` 只能出现在 `FROM` 子句中，可以用于 `FROM` 表源、`JOIN` 的一侧、子查询的 `FROM` 和 `UNION` 的一侧。
 - 表函数返回的行集可以继续参与 `WHERE`、`GROUP BY`、聚合函数、窗口、`ORDER BY`、`LIMIT` 等查询操作。
@@ -893,7 +893,7 @@ LIMIT 3;
 
 ## INTERP 子句
 
-`interp` 子句是 [INTERP 函数](03-function.md#interp) 的专用语法。当 SQL 语句中存在 `interp` 子句时，只能查询 `INTERP` 函数，不能与其他函数一起使用；同时 `interp` 子句也不能与窗口子句（`window_clause`）、分组子句（`group_by_clause`）同时使用。`INTERP` 需要与 `RANGE`、`EVERY` 和 `FILL` 子句一起使用。
+`interp` 子句是 [INTERP 函数](03-function/09-time-series.md#interp) 的专用语法。当 SQL 语句中存在 `interp` 子句时，只能查询 `INTERP` 函数，不能与其他函数一起使用；同时 `interp` 子句也不能与窗口子句（`window_clause`）、分组子句（`group_by_clause`）同时使用。`INTERP` 需要与 `RANGE`、`EVERY` 和 `FILL` 子句一起使用。
 
 - INTERP 的输出时间范围根据 RANGE(timestamp1, timestamp2) 字段来指定，需满足 timestamp1 \<= timestamp2。其中 timestamp1 为输出时间范围的起始值，即如果 timestamp1 时刻符合插值条件则 timestamp1 为输出的第一条记录，timestamp2 为输出时间范围的结束值，即输出的最后一条记录的 timestamp 不能大于 timestamp2。
 - INTERP 根据 EVERY(time_unit) 字段来确定输出时间范围内的结果条数，即从 timestamp1 开始每隔固定长度的时间（time_unit 值）进行插值，time_unit 参见 [时间单位](../01-datatype.md#时间单位)（仅支持毫秒至周，不支持月/季/年）。例如 EVERY(500a) 将对于指定数据每 500 毫秒间隔进行一次插值。
@@ -1326,7 +1326,7 @@ WHERE ts >= '2024-01-01 00:00:00'
   AND ts < '2024-02-01 00:00:00';
 ```
 
-其中，[NOW()](03-function.md#now) 返回当前时间，[TODAY()](03-function.md#today) 返回当前日期零点，[TIMETRUNCATE()](03-function.md#timetruncate) 用于按指定时间单位截断时间戳。时间字符串的解析和显示受当前连接时区影响，详见 [时区](../10-time/01-timezone.md)。
+其中，[NOW()](03-function/04-datetime.md#now) 返回当前时间，[TODAY()](03-function/04-datetime.md#today) 返回当前日期零点，[TIMETRUNCATE()](03-function/04-datetime.md#timetruncate) 用于按指定时间单位截断时间戳。时间字符串的解析和显示受当前连接时区影响，详见 [时区](../10-time/01-timezone.md)。
 
 ## 无 FROM 的特殊查询
 
@@ -1477,7 +1477,7 @@ FROM meters;
 
 当外层查询的输入来自子查询，且子查询结果中不存在系统时间列、或系统时间列不有序时，系统会自动选择输出列中第一个 `TIMESTAMP` 类型列作为 **自选时间线**。
 
-如果不存在任何 `TIMESTAMP` 列，查询进入 **无时间线** 模式，按输入行序计算。`FIRST`、`LAST`、`LAST_ROW`、`DIFF`、`CSUM`、`MAVG`、`STATECOUNT`、`LAG`、`LEAD`、`FILL_FORWARD` 和 `UNIQUE` 按输入行顺序计算。需要时间值、时间差、时间加权或窗口边界的函数和窗口算子仍然报错，例如 `DERIVATIVE`、`TWA`、`ELAPSED`、`STATEDURATION`、`INTERP` 和 `INTERVAL`。需要稳定行序时，在子查询中显式使用 `ORDER BY`。各函数的具体行为见 [序列分析函数](./03-function.md#序列分析函数)，`UNIQUE` 见 [UNIQUE](./03-function.md#unique)。
+如果不存在任何 `TIMESTAMP` 列，查询进入 **无时间线** 模式，按输入行序计算。`FIRST`、`LAST`、`LAST_ROW`、`DIFF`、`CSUM`、`MAVG`、`STATECOUNT`、`LAG`、`LEAD`、`FILL_FORWARD` 和 `UNIQUE` 按输入行顺序计算。需要时间值、时间差、时间加权或窗口边界的函数和窗口算子仍然报错，例如 `DERIVATIVE`、`TWA`、`ELAPSED`、`STATEDURATION`、`INTERP` 和 `INTERVAL`。需要稳定行序时，在子查询中显式使用 `ORDER BY`。各函数的具体行为见 [序列分析函数](./03-function/09-time-series.md#序列分析函数)，`UNIQUE` 见 [UNIQUE](./03-function/08-selection.md#unique)。
 
 ```sql
 -- 子查询未输出系统时间列 ts，event_time 成为自选时间线

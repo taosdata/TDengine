@@ -12,7 +12,7 @@ TDengine provides the following time-series correlation analysis capabilities: P
 CORR(expr1, expr2)
 ```
 
-`CORR` calculates the Pearson correlation coefficient between two time series. For details, see [Built-In Functions](../../05-tdengine-sql/04-data-query/03-function.md#corr).
+`CORR` calculates the Pearson correlation coefficient between two time series. For details, see [Built-In Functions](../../05-tdengine-sql/04-data-query/03-function/02-math.md#corr).
 
 :::note
 

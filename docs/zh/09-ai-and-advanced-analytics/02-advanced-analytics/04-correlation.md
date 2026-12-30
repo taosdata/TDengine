@@ -12,7 +12,7 @@ TDengine 提供时间序列相关分析能力：皮尔森相关系数 `CORR` 自
 CORR(expr1, expr2)
 ```
 
-计算两个时间序列的皮尔森相关系数，该系数反映两个序列的线性相关性。关于 `CORR` 函数的细节请参阅 [内置函数](../../05-tdengine-sql/04-data-query/03-function.md#corr)。
+计算两个时间序列的皮尔森相关系数，该系数反映两个序列的线性相关性。关于 `CORR` 函数的细节请参阅 [内置函数](../../05-tdengine-sql/04-data-query/03-function/02-math.md#corr)。
 
 > 说明：`CORR` 函数不需要 TDgpt 支持，可直接使用。
 
