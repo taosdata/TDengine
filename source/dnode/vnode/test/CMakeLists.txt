@@ -58,6 +58,18 @@ DEP_ext_gtest(bseTest)
 IF(TD_LINUX)
     add_test(NAME bse_open_failure
              COMMAND bseTest --gtest_filter=bseTest.openFailureWithMissingParent)
+    add_test(NAME bse_snapshot_header_only_current
+             COMMAND bseTest --gtest_filter=bseCase.snapshotHeaderOnlyCurrentTest)
+    add_test(NAME bse_cache_put_ref_survives_eviction
+             COMMAND bseTest --gtest_filter=bseCacheCase.blockCachePutRefSurvivesEviction)
+    add_test(NAME bse_cache_put_replaces_existing_key
+             COMMAND bseTest --gtest_filter=bseCacheCase.blockCachePutReplacesExistingKey)
+    add_test(NAME bse_commit_without_new_data
+             COMMAND bseTest --gtest_filter=bseCase.commitWithoutNewData)
+    add_test(NAME bse_empty_batch_commit
+             COMMAND bseTest --gtest_filter=bseCase.emptyBatchCommitTest)
+    add_test(NAME bse_table_rotation_append
+             COMMAND bseTest --gtest_filter=bseCase.tableRotationAppendTest)
 ENDIF()
 TARGET_LINK_LIBRARIES(
          bseTest

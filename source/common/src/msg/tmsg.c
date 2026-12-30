@@ -26783,16 +26783,9 @@ void tDestroySubmitReq(SSubmitReq2 *pReq, int32_t flag) {
 
   taosArrayDestroy(pReq->aSubmitTbData);
   pReq->aSubmitTbData = NULL;
-
-  if (pReq->aSubmitBlobData != NULL) {
-    int32_t nSubmitBlobData = TARRAY_SIZE(pReq->aSubmitBlobData);
-    for (int32_t i = 0; i < nSubmitBlobData; i++) {
-      SBlobSet *pBlobData = taosArrayGetP(pReq->aSubmitBlobData, i);
-      tBlobSetDestroy(pBlobData);
-    }
-    taosArrayDestroy(pReq->aSubmitBlobData);
-    pReq->aSubmitBlobData = NULL;
-  }
+  // blob ownership: each SSubmitTbData is the sole owner of its pBlobSet and
+  // tDestroySubmitTbData above already freed it (the old aSubmitBlobData registry
+  // double-freed the same SBlobSet and was removed together with the field).
 }
 
 int32_t tEncodeSSubmitRsp2(SEncoder *pCoder, const SSubmitRsp2 *pRsp) {

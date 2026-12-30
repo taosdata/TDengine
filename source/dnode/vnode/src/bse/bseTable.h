@@ -115,6 +115,14 @@ typedef struct {
   int8_t    level;
 } STableCommitInfo;
 typedef struct {
+  SSeqRange range;
+  int64_t size;
+  int32_t level;
+  int64_t   timestamp;
+  char    name[TSDB_FILENAME_LEN];
+} SBseLiveFileInfo;
+
+typedef struct {
   char    name[TSDB_FILENAME_LEN];
   int32_t blockCap;
 
@@ -124,6 +132,11 @@ typedef struct {
   SSeqRange range;
   int64_t   timestamp;
   SBse     *pBse;
+
+  // set when a temp meta file has been fully written + fsynced and waits for its publish
+  // rename into place; cleared once the rename (and readerEpoch bump) succeeded
+  int8_t           pendingMeta;
+  SBseLiveFileInfo pendingInfo;
 } SBTableMeta;
 
 typedef struct {
@@ -169,19 +182,30 @@ typedef struct {
   int64_t timestamp;
 } STableReader;
 
-typedef struct {
-  SSeqRange range;
-  int64_t size;
-  int32_t level;
-  int64_t   timestamp;
-  char    name[TSDB_FILENAME_LEN];
-} SBseLiveFileInfo;
+// commit helpers shared with the table rotation path (bseTableMgt.c):
+// bseCommitMeta requires the caller to hold pBse->rwlock (write); bseSkipCommit has no
+// locking requirement
+int32_t bseCommitMeta(SBse *pBse, SBseLiveFileInfo *pInfo, SArray **ppLiveFile);
+int8_t  bseSkipCommit(SBse *pBse, SBseLiveFileInfo *info);
 
 int32_t tableBuilderOpen(int64_t timestamp, STableBuilder **pBuilder, SBse *pBse);
 int32_t tableBuilderPut(STableBuilder *p, SBseBatch *pBatch);
 int32_t tableBuilderGet(STableBuilder *p, int64_t seq, uint8_t **value, int32_t *len);
 int32_t tableBuilderFlush(STableBuilder *p, int8_t type, int8_t immuTable);
-int32_t tableBuilderCommit(STableBuilder *p, SBseLiveFileInfo *pInfo);
+// split commit phases so the slow part runs without the builder-mgt lock:
+// tableBuilderCommitFlush under the write lock, then tableBuilderCollectMeta +
+// tableBuilderCommitPrepareMeta (writes + fsyncs the temp meta, sets pendingMeta) with no
+// lock; the caller publishes the prepared meta under pBse->rwlock write, calls
+// bseTableMgtCommitFinish (which runs tableBuilderClearImmuMemTable under the builder
+// lock) and then rewrites CURRENT in the same critical section, so readers never lose the
+// memtable before the new meta is visible.
+int32_t tableBuilderCommitFlush(STableBuilder *p, int64_t *pCommitSize);
+// takes ownership of the SMetaBlock array built from p's immutable memtable; *ppMetaBlock
+// must be NULL on entry and the caller owns (destroys) the returned array
+int32_t tableBuilderCollectMeta(STableBuilder *p, SArray **ppMetaBlock);
+int32_t tableBuilderCommitPrepareMeta(STableBuilder *p, SArray *pMetaBlock, int64_t commitSize,
+                                      SBseLiveFileInfo *pInfo);
+int32_t tableBuilderClearImmuMemTable(STableBuilder *p);
 void    tableBuilderClose(STableBuilder *p, int8_t commited);
 int32_t tableBuilderTruncFile(STableBuilder *p, int64_t size);
 
@@ -192,7 +216,10 @@ void    tableReaderClose(STableReader *p);
 int32_t tableReaderGetMeta(STableReader *p, SArray **pMeta);
 
 int32_t tableMetaOpen(char *name, SBTableMeta **pMeta, void *pMetaMgt);
-int32_t tableMetaCommit(SBTableMeta *pMeta, SArray *pBlock);
+// split meta commit: Prepare writes and fsyncs the temp meta file (live meta untouched),
+// Publish renames temp over live, bumps readerEpoch and fsyncs the directory
+int32_t tableMetaCommitPrepare(SBTableMeta *pMeta, SArray *pBlock);
+int32_t tableMetaCommitPublish(SBTableMeta *pMeta);
 int32_t tableMetaAppend(SBTableMeta *pMeta, SMetaBlock *pBlock);
 int32_t tableMetaWriterAppendBlock(SBtableMetaWriter *pMeta, SArray *pBlock);
 int32_t tableMetaReaderLoadBlockMeta(SBtableMetaReader *pMeta, int64_t seq, SMetaBlock *pBlock);

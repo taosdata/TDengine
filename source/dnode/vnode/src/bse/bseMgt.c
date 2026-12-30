@@ -380,6 +380,7 @@ int32_t bseInitLock(SBse *pBse) {
   (void)taosThreadRwlockAttrDestroy(&attr);
 
   (void)taosThreadMutexInit(&pBse->mutex, NULL);
+  (void)taosThreadMutexInit(&pBse->commitMetaMutex, NULL);
   return 0;
 }
 
@@ -496,6 +497,7 @@ void bseClose(SBse *pBse) {
   bseBatchMgtCleanup(pBse->batchMgt);
 
   taosArrayDestroy(pBse->commitInfo.pFileList);
+  (void)taosThreadMutexDestroy(&pBse->commitMetaMutex);
   (void)taosThreadMutexDestroy(&pBse->mutex);
   (void)taosThreadRwlockDestroy(&pBse->rwlock);
 
@@ -520,28 +522,30 @@ int32_t bseGet(SBse *pBse, uint64_t seq, uint8_t **pValue, int32_t *len) {
   return code;
 }
 
+// the batch is consumed by this call in all cases: recycled back to the batch pool on
+// success, destroyed on failure. the caller must not touch pBatch afterwards.
 int32_t bseCommitBatch(SBse *pBse, SBseBatch *pBatch) {
   int32_t code = 0;
   int32_t lino = 0;
   (void)taosThreadMutexLock(&pBse->mutex);
   pBatch->commited = 1;
 
-  while (!BSE_QUEUE_IS_EMPTY(&pBse->batchMgt->queue)) {
-    bsequeue *h = BSE_QUEUE_HEAD(&pBse->batchMgt->queue);
-
-    SBseBatch *p = BSE_QUEUE_DATA(h, SBseBatch, node);
-    if (p->commited == 1) {
-      BSE_QUEUE_REMOVE(&p->node);
-
-      code = bseTableMgtAppend(pBse->pTableMgt, pBatch);
-      TSDB_CHECK_CODE(code, lino, _error);
-
-      code = bseRecycleBatchImpl(pBse->batchMgt, p);
-      TSDB_CHECK_CODE(code, lino, _error);
-    } else {
-      break;
-    }
+  code = bseTableMgtAppend(pBse->pTableMgt, pBatch);
+  if (code != TSDB_CODE_SUCCESS) {
+    // the batch data is not reachable any more, destroy it instead of leaving an
+    // orphan entry in the batch queue
+    bseBatchDestroy(pBatch);
+    TSDB_CHECK_CODE(code, lino, _error);
   }
+
+  // bseRecycleBatchImpl consumes the batch in both outcomes: it either queues it back to
+  // the pool or destroys it when the queue push fails (bseBatchMgtRecycle). Destroying it
+  // here again would double free. The append already deep-copied the rows into the
+  // builder memtables (see tableBuilderPut/blockAppendBatch), so nothing else references
+  // the batch.
+  code = bseRecycleBatchImpl(pBse->batchMgt, pBatch);
+  TSDB_CHECK_CODE(code, lino, _error);
+
 _error:
   if (code != 0) {
     bseError("vgId:%d failed to append batch at line %d since %s", BSE_VGID(pBse), lino, tstrerror(code));
@@ -552,19 +556,54 @@ _error:
 
 int32_t bseReload(SBse *pBse) {
   int32_t code = 0;
-  int32_t lino = 0;
 
   (void)taosThreadMutexLock(&pBse->mutex);
+  // serialize with commit prepare/publish and rotate (same order as rotation:
+  // pBse->mutex -> commitMetaMutex -> rwlock)
+  (void)taosThreadMutexLock(&pBse->commitMetaMutex);
+
+  // exclude readers while the whole table set and commit info are rebuilt
+  (void)taosThreadRwlockWrlock(&pBse->rwlock);
   code = bseClear(pBse);
-  TSDB_CHECK_CODE(code, lino, _error);
-
-  code = bseRecover(pBse, 1);
-  TSDB_CHECK_CODE(code, lino, _error);
-
-_error:
-  if (code != 0) {
-    bseError("vgId:%d failed to reload bse at line %d since %s", BSE_VGID(pBse), lino, tstrerror(code));
+  if (code == TSDB_CODE_SUCCESS) {
+    // the recover path below appends to pFileList, reset it first or every entry
+    // duplicates. If bseClear itself fails the old commit info stays intact and the
+    // engine keeps serving the pre-reload state. Once bseRecover runs, though, the old
+    // state is already gone (tables destroyed, list cleared): a recover failure must not
+    // leave an EMPTY list behind - that would silently masquerade as a freshly emptied
+    // engine. Destroy the list and leave it NULL instead: bseGetTableIdBySeq and
+    // bseGetAliveFileList (hence every commit via bseCommitMeta) fail fast on NULL,
+    // bseClose tolerates it, and a later bseReload rebuilds it from CURRENT again.
+    if (pBse->commitInfo.pFileList == NULL) {
+      // a previous reload failed and marked the engine unusable: rebuild the list before
+      // recovering (bseDeserialCommitInfo appends into it)
+      pBse->commitInfo.pFileList = taosArrayInit(64, sizeof(SBseLiveFileInfo));
+    } else {
+      taosArrayClear(pBse->commitInfo.pFileList);
+    }
+    if (pBse->commitInfo.pFileList == NULL) {
+      // array (re)alloc failed: same unusable-engine marking as a recover failure below
+      code = terrno != 0 ? terrno : TSDB_CODE_OUT_OF_MEMORY;
+      pBse->commitInfoDirty = 1;
+    } else {
+      code = bseRecover(pBse, 1);
+      if (code != TSDB_CODE_SUCCESS) {
+        taosArrayDestroy(pBse->commitInfo.pFileList);
+        pBse->commitInfo.pFileList = NULL;
+        // engine unusable: let the next commit fail in the dirty pre-loop instead of
+        // publishing a new meta with no CURRENT file list to serialize
+        pBse->commitInfoDirty = 1;
+      } else {
+        pBse->commitInfoDirty = 0;
+      }
+    }
   }
+  (void)taosThreadRwlockUnlock(&pBse->rwlock);
+
+  if (code != 0) {
+    bseError("vgId:%d failed to reload bse since %s", BSE_VGID(pBse), tstrerror(code));
+  }
+  (void)taosThreadMutexUnlock(&pBse->commitMetaMutex);
   (void)taosThreadMutexUnlock(&pBse->mutex);
   return code;
 }
@@ -636,8 +675,10 @@ static int32_t bseBatchMgtRecycle(SBatchMgt *pBatchMgt, SBseBatch *pBatch) {
   bseBatchClear(pBatch);
 
   if (taosArrayPush(pBatchMgt->pBatchList, &pBatch) == NULL) {
+    // owns pBatch on failure too: the batch memory is released here and the caller must
+    // not use or destroy it afterwards
+    code = (terrno != 0 ? terrno : TSDB_CODE_OUT_OF_MEMORY);
     bseBatchDestroy(pBatch);
-    code = terrno;
   }
   if (code != 0) {
     bseError("vgId:%d failed to recycle batch since %s", BSE_VGID((SBse *)pBatchMgt->pBse), tstrerror(code));
@@ -741,7 +782,7 @@ int32_t bseBatchInit(SBse *pBse, SBseBatch **pBatch, int32_t nKeys) {
   *pBatch = p;
 _error:
   if (code != 0) {
-    bseError("vgId:%d failed to build batch since %s", BSE_VGID((SBse *)p->pBse), tstrerror(code));
+    bseError("vgId:%d failed to build batch since %s", BSE_VGID(pBse), tstrerror(code));
     bseBatchDestroy(p);
   }
   return code;
@@ -889,6 +930,16 @@ int32_t bseGenCommitInfo(SBse *pBse, SArray *pFileSet) {
     TSDB_CHECK_CODE(code, lino, _error);
   }
 
+  // taosWriteCfgFile renames CURRENT.tmp over CURRENT internally; fsync the directory so
+  // the rename itself survives a crash. The rename already took effect, so a dir-fsync
+  // failure is a durability concern only - same as the meta commit publish: failing here would
+  // wedge every later commit on filesystems where fsync(O_DIRECTORY) returns EINVAL
+  // (NFS, some overlay mounts), and vnodeCommit propagates bseCommit failures
+  int32_t fsyncCode = taosFsyncDirectory(pBse->path);
+  if (fsyncCode != 0 && fsyncCode != TSDB_CODE_OPS_NOT_SUPPORT) {
+    bseWarn("vgId:%d failed to fsync dir after CURRENT rename since %s", BSE_VGID(pBse), tstrerror(fsyncCode));
+  }
+
 _error:
   if (code != 0) {
     bseError("vgId:%d failed to gen commit info since %s", BSE_VGID(pBse), tstrerror(code));
@@ -918,28 +969,42 @@ _error:
   return code;
 }
 
-int32_t bseUpdateCommitInfo(SBse *pBse, SBseLiveFileInfo *pInfo, SArray **ppResult) {
+// caller must hold pBse->rwlock (write): the commit file list is guarded by the rwlock so
+// that readers (bseGet) can walk it under the read lock without taking pBse->mutex
+static int32_t bseUpdateCommitInfoImpl(SBse *pBse, SBseLiveFileInfo *pInfo, SArray **ppResult) {
   int32_t code = 0;
   int32_t lino = 0;
 
-  (void)taosThreadMutexLock(&pBse->mutex);
-
   SBseCommitInfo *pCommit = &pBse->commitInfo;
 
-  int32_t fileListSize = taosArrayGetSize(pCommit->pFileList);
-  if (fileListSize == 0) {
-    if (taosArrayPush(pCommit->pFileList, pInfo) == NULL) {
-      TSDB_CHECK_CODE(code = terrno, lino, _error);
+  if (pCommit->pFileList == NULL) {
+    // a failed reload left the commit list unusable: fail fast instead of pushing into NULL
+    TSDB_CHECK_CODE(code = TSDB_CODE_INVALID_CFG, lino, _error);
+  }
+
+  // update the entry of the committed table in place, and only ever move it forward:
+  // bseCommit and table rotation are serialized by commitMetaMutex, but keep the monotonic
+  // guard as a defensive check - overwriting a newer entry with an older info would
+  // regress the CURRENT file and recovery would truncate live data. Unknown tables are
+  // appended.
+  SBseLiveFileInfo *pExist = NULL;
+  for (int32_t i = 0; i < taosArrayGetSize(pCommit->pFileList); i++) {
+    SBseLiveFileInfo *pInfo2 = taosArrayGet(pCommit->pFileList, i);
+    if (pInfo2->timestamp == pInfo->timestamp) {
+      pExist = pInfo2;
+      break;
     }
-  } else {
-    SBseLiveFileInfo *pLast = taosArrayGetLast(pCommit->pFileList);
-    if (pLast->timestamp == pInfo->timestamp) {
-      *pLast = *pInfo;
+  }
+
+  if (pExist != NULL) {
+    if (pInfo->size >= pExist->size) {
+      *pExist = *pInfo;
     } else {
-      if (taosArrayPush(pCommit->pFileList, pInfo) == NULL) {
-        TSDB_CHECK_CODE(code = terrno, lino, _error);
-      }
+      bseWarn("vgId:%d skip stale commit info of table %" PRId64 ": size %" PRId64 " < %" PRId64, BSE_VGID(pBse),
+              pInfo->timestamp, pInfo->size, pExist->size);
     }
+  } else if (taosArrayPush(pCommit->pFileList, pInfo) == NULL) {
+    TSDB_CHECK_CODE(code = terrno, lino, _error);
   }
 
   code = bseGetAliveFileList(pBse, ppResult, 0);
@@ -949,8 +1014,57 @@ _error:
   if (code != 0) {
     bseError("vgId:%d failed to update commit info since %s", BSE_VGID(pBse), tstrerror(code));
   }
+  return code;
+}
 
-  (void)taosThreadMutexUnlock(&pBse->mutex);
+// caller must hold pBse->rwlock (write): update the commit file list and persist the
+// CURRENT file atomically wrt table rotation and other committers
+int32_t bseCommitMeta(SBse *pBse, SBseLiveFileInfo *pInfo, SArray **ppLiveFile) {
+  int32_t code = 0;
+  int32_t lino = 0;
+
+  // mark dirty before touching the in-memory list: any failure below leaves CURRENT out
+  // of sync with commitInfo and the next commit must rewrite it before preparing again
+  pBse->commitInfoDirty = 1;
+  code = bseUpdateCommitInfoImpl(pBse, pInfo, ppLiveFile);
+  TSDB_CHECK_CODE(code, lino, _error);
+
+  code = bseCommitDo(pBse, *ppLiveFile);
+  TSDB_CHECK_CODE(code, lino, _error);
+  pBse->commitInfoDirty = 0;
+
+_error:
+  if (code != 0) {
+    bseError("vgId:%d failed to commit meta at line %d since %s", BSE_VGID(pBse), lino, tstrerror(code));
+  }
+  return code;
+}
+
+// caller must hold pBse->rwlock (write) and pBse->commitMetaMutex
+int32_t bseCommitInfoFlushDirty(SBse *pBse) {
+  int32_t code = 0;
+  int32_t lino = 0;
+  SArray *pLiveFile = NULL;
+
+  if (pBse == NULL) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  if (!pBse->commitInfoDirty) {
+    return 0;
+  }
+
+  code = bseGetAliveFileList(pBse, &pLiveFile, 0);
+  TSDB_CHECK_CODE(code, lino, _error);
+
+  code = bseCommitDo(pBse, pLiveFile);
+  TSDB_CHECK_CODE(code, lino, _error);
+  pBse->commitInfoDirty = 0;
+
+_error:
+  if (code != 0) {
+    bseError("vgId:%d failed to flush dirty commit info since %s", BSE_VGID(pBse), tstrerror(code));
+  }
+  taosArrayDestroy(pLiveFile);
   return code;
 }
 
@@ -960,24 +1074,37 @@ int32_t bseGetAliveFileList(SBse *pBse, SArray **pFileList, int8_t lock) {
 
   SArray *p = taosArrayInit(4, sizeof(SBseLiveFileInfo));
   if (p == NULL) {
-    TSDB_CHECK_CODE(code = terrno, lino, _error);
+    // fail BEFORE the lock is taken: the _error path unlocks conditionally on `lock` and
+    // would unlock an rwlock this thread never acquired. taosArrayInit's allocation
+    // failure path returns NULL WITHOUT setting terrno - default it explicitly or this
+    // would return 0 (fake success) with the out-params untouched
+    code = (terrno != 0) ? terrno : TSDB_CODE_OUT_OF_MEMORY;
+    bseError("vgId:%d failed to init alive file list array since %s", BSE_VGID(pBse), tstrerror(code));
+    return code;
   }
 
   if (lock) {
-    (void)taosThreadMutexLock(&pBse->mutex);
+    (void)taosThreadRwlockRdlock(&pBse->rwlock);
   }
 
   if (taosArrayAddAll(p, pBse->commitInfo.pFileList) == NULL) {
-    TSDB_CHECK_CODE(code = terrno, lino, _error);
+    // same defaulting as the init branch above: the realloc failure inside AddAll does
+    // not set terrno either, and returning 0 here would hand out an empty list as
+    // success (serialized into CURRENT it would wipe every data file on restart)
+    code = (terrno != 0) ? terrno : TSDB_CODE_OUT_OF_MEMORY;
+    TSDB_CHECK_CODE(code, lino, _error);
   }
 
   *pFileList = p;
 _error:
   if (code != 0) {
+    // never hand out an empty/partial list as success: callers may serialize it into the
+    // CURRENT file, and a restart would then delete every data file not listed in it
+    taosArrayDestroy(p);
     bseError("vgId:%d failed to get alive file list since %s", BSE_VGID(pBse), tstrerror(code));
   }
   if (lock) {
-    (void)taosThreadMutexUnlock(&pBse->mutex);
+    (void)taosThreadRwlockUnlock(&pBse->rwlock);
   }
   return code;
 }
@@ -998,19 +1125,76 @@ int32_t bseCommit(SBse *pBse) {
   int64_t st = taosGetTimestampMs();
   SArray *pLiveFile = NULL;
 
-  SBseLiveFileInfo info = {0};
-  code = bseTableMgtCommit(pBse->pTableMgt, &info);
-  TSDB_CHECK_CODE(code, line, _error);
+  // serialize prepare -> publish with table rotation and other bseCommit calls: the temp
+  // meta file is per table and must not be overwritten before it is published
+  (void)taosThreadMutexLock(&pBse->commitMetaMutex);
 
-  if (bseSkipCommit(pBse, &info)) {
-    goto _error;
+  // finish a dirty CURRENT or a meta commit prepared by an earlier failed bseCommit
+  // before a new prepare can overwrite its temp meta file
+  if (pBse->commitInfoDirty || bseTableMgtHasPendingMeta(pBse->pTableMgt)) {
+    SBseLiveFileInfo pendingInfo = {0};
+    int8_t           hasPending = 0;
+
+    (void)taosThreadRwlockWrlock(&pBse->rwlock);
+    code = bseCommitInfoFlushDirty(pBse);
+    if (code == TSDB_CODE_SUCCESS) {
+      code = bseTableMgtPublishPendingMeta(pBse->pTableMgt, &pendingInfo, &hasPending);
+    }
+    if (code == TSDB_CODE_SUCCESS && hasPending) {
+      code = bseTableMgtCommitFinish(pBse->pTableMgt);
+      if (code == TSDB_CODE_SUCCESS && !bseSkipCommit(pBse, &pendingInfo)) {
+        code = bseCommitMeta(pBse, &pendingInfo, &pLiveFile);
+      }
+    }
+    (void)taosThreadRwlockUnlock(&pBse->rwlock);
+    taosArrayDestroy(pLiveFile);
+    pLiveFile = NULL;
+    TSDB_CHECK_CODE(code, line, _error);
   }
 
-  code = bseUpdateCommitInfo(pBse, &info, &pLiveFile);
-  TSDB_CHECK_CODE(code, line, _error);
+  do {
+    int8_t moreData = 0;
+    // bseTableMgtCommit fills this, but CURRENT only follows a successfully published
+    // pending meta (pendingInfo), never this raw prepare result
+    SBseLiveFileInfo unusedInfo = {0};
+    SBseLiveFileInfo pendingInfo = {0};
+    int8_t hasPending = 0;
 
-  code = bseCommitDo(pBse, pLiveFile);
-  TSDB_CHECK_CODE(code, line, _error);
+    // phase 1/2 under the read lock: flush the immutable memtable, fsync the data file and
+    // prepare (write + fsync) the temp meta file. The live meta file is not changed here,
+    // so concurrent readers and snapshot file reads keep seeing the old committed state
+    (void)taosThreadRwlockRdlock(&pBse->rwlock);
+    code = bseTableMgtCommit(pBse->pTableMgt, &unusedInfo, &moreData);
+    (void)taosThreadRwlockUnlock(&pBse->rwlock);
+    TSDB_CHECK_CODE(code, line, _error);
+
+    // publish under the write lock: rename the prepared meta over the live one and rewrite
+    // CURRENT in the same critical section, so a snapshot capture can never observe a new
+    // meta with an old CURRENT (or the reverse)
+    (void)taosThreadRwlockWrlock(&pBse->rwlock);
+    code = bseTableMgtPublishPendingMeta(pBse->pTableMgt, &pendingInfo, &hasPending);
+    if (code == TSDB_CODE_SUCCESS) {
+      // consume the immutable memtable only after the meta is visible on disk; clearing it
+      // earlier would make concurrent readers fall back to a live meta that does not yet
+      // contain this commit's data blocks
+      code = bseTableMgtCommitFinish(pBse->pTableMgt);
+    }
+    // publish is the only source of truth: only advance CURRENT when a pending meta was
+    // actually renamed into place (a concurrent reload could not clear it without the
+    // same rwlock/commitMetaMutex, but keep this structurally safe)
+    if (code == TSDB_CODE_SUCCESS && hasPending && !bseSkipCommit(pBse, &pendingInfo)) {
+      code = bseCommitMeta(pBse, &pendingInfo, &pLiveFile);
+    }
+    (void)taosThreadRwlockUnlock(&pBse->rwlock);
+    taosArrayDestroy(pLiveFile);
+    pLiveFile = NULL;
+    TSDB_CHECK_CODE(code, line, _error);
+
+    // a drained immutable memtable leaves the active memtable pending for one more pass
+    if (!moreData) {
+      break;
+    }
+  } while (true);
 
 _error:
   cost = taosGetTimestampMs() - st;
@@ -1021,6 +1205,7 @@ _error:
     bseError("vgId:%d failed to commit at line %d since %s", BSE_VGID(pBse), line, tstrerror(code));
   }
   taosArrayDestroy(pLiveFile);
+  (void)taosThreadMutexUnlock(&pBse->commitMetaMutex);
 
   return code;
 }

@@ -163,6 +163,9 @@ void bseBuildDataName(int64_t ts, char *name) {
   snprintf(name, BSE_FILE_FULL_LEN, "%" PRId64 ".%s", ts, BSE_DATA_SUFFIX);
 }
 
+// NOTE: the caller must hold pBse->rwlock (read or write). The commit file list is guarded
+// by that rwlock; taking pBse->mutex here would invert the lock order (writers acquire
+// pBse->mutex before the rwlock) and could deadlock against table rotation.
 int32_t bseGetTableIdBySeq(SBse *pBse, int64_t seq, int64_t *timestamp) {
   int32_t code = 0;
   int32_t lino = 0;
@@ -172,7 +175,6 @@ int32_t bseGetTableIdBySeq(SBse *pBse, int64_t seq, int64_t *timestamp) {
     return TSDB_CODE_INVALID_CFG;
   }
 
-  (void)taosThreadMutexLock(&pBse->mutex);
   if (pBse->commitInfo.pFileList == NULL) {
     TAOS_CHECK_GOTO(TSDB_CODE_INVALID_CFG, &lino, _error);
   }
@@ -188,6 +190,5 @@ int32_t bseGetTableIdBySeq(SBse *pBse, int64_t seq, int64_t *timestamp) {
 
   *timestamp = tts;
 _error:
-  (void)taosThreadMutexUnlock(&pBse->mutex);
   return code;
 }

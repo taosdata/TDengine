@@ -1884,6 +1884,51 @@ _error:
   return code;
 }
 
+// move the blob entries referenced by the rows of aRowP from pSrc into pDst, re-patching
+// each row's inline seq to the seq it received in pDst. Rows with NULL/EMPTY blob cells get
+// placeholder entries in pDst (no lookup in pSrc). pSrc may be NULL when the rows can only
+// carry placeholders.
+int32_t tRowTransferBlobSet(SArray *aRowP, STSchema *pTSchema, SBlobSet *pSrc, SBlobSet *pDst) {
+  int32_t code = 0;
+
+  int32_t colBlobIdx = -1;
+  for (int32_t i = 0; i < pTSchema->numOfCols; i++) {
+    if (IS_STR_DATA_BLOB(pTSchema->columns[i].type)) {
+      colBlobIdx = i;
+      break;
+    }
+  }
+  if (colBlobIdx < 0) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+
+  int32_t nRow = TARRAY_SIZE(aRowP);
+  for (int32_t i = 0; i < nRow; i++) {
+    SRow   *pRow = (SRow *)taosArrayGetP(aRowP, i);
+    SColVal colVal = {0};
+    if (pRow == NULL) {
+      // a NULL row still occupies a row slot: push a placeholder so the blob set keeps one
+      // entry per row (the server-side encoder pairs blob entries with rows by position)
+      code = tBlobSetTransferTo(NULL, pDst, &colVal);
+      TAOS_CHECK_RETURN(code);
+      continue;
+    }
+
+    code = tRowGet(pRow, pTSchema, colBlobIdx, &colVal);
+    TAOS_CHECK_RETURN(code);
+
+    if (!COL_VAL_IS_NULL(&colVal) && colVal.value.pData != NULL && pSrc == NULL) {
+      // a real seq that no source set can resolve
+      return TSDB_CODE_INVALID_PARA;
+    }
+
+    code = tBlobSetTransferTo(pSrc, pDst, &colVal);
+    TAOS_CHECK_RETURN(code);
+  }
+
+  return code;
+}
+
 static int32_t tRowRebuildBlob(SArray *aRowP, STSchema *pTSchema, SBlobSet *pBlob) {
   int32_t code = 0;
   int32_t   nRow = TARRAY_SIZE(aRowP);
@@ -1908,17 +1953,21 @@ static int32_t tRowRebuildBlob(SArray *aRowP, STSchema *pTSchema, SBlobSet *pBlo
 
   for (int32_t i = 0; i < nRow; i++) {
     SColVal *pColVal = tRowIterNext(aIter[i]);
-    do {
-      if (COL_VAL_IS_VALUE(pColVal) || COL_VAL_IS_NULL(pColVal)) {
-        if (IS_STR_DATA_BLOB(pColVal->value.type)) {
-          if (taosArrayPush(aColVal, pColVal) == NULL) {
-            code = terrno;
-            TAOS_CHECK_GOTO(code, &lino, _error);
-          }
-          break;
+    while (pColVal != NULL) {
+      if (IS_STR_DATA_BLOB(pColVal->value.type)) {
+        // push the blob cell whatever its flag: VALUE transfers the payload, NULL and
+        // NONE (pData == NULL) become placeholder entries in tBlobSetTransferTo. One
+        // entry per row keeps blob set size == row count, the invariant
+        // tEncodeSSubmitTbData enforces; skipping NONE rows here would undercount when
+        // a merged row set contains rows whose blob column was never bound.
+        if (taosArrayPush(aColVal, pColVal) == NULL) {
+          code = terrno;
+          TAOS_CHECK_GOTO(code, &lino, _error);
         }
+        break;
       }
-    } while ((pColVal = tRowIterNext(aIter[i])) != NULL);
+      pColVal = tRowIterNext(aIter[i]);
+    }
   }
 
   code = tBlobSetCreate(pBlob->cap, pBlob->type, &pTempBlob);
@@ -1936,7 +1985,7 @@ static int32_t tRowRebuildBlob(SArray *aRowP, STSchema *pTSchema, SBlobSet *pBlo
 
 _error:
   if (code != 0) {
-    uError("tRowRebuildBlob failed at line %d, code %d", code, lino);
+    uError("tRowRebuildBlob failed at line %d, code %d", lino, code);
   }
 
   if (aIter) {
@@ -6473,6 +6522,61 @@ _exit:
   return 0;
 }
 
+// Rebuild pBlob so that it contains exactly one entry per remaining row of the
+// (already merged) column data, mirroring the row-format tRowRebuildBlob.
+// Blob column cells hold u64 seq references into the old blob set; each row's
+// referenced blob is re-pushed into a fresh blob set and the new seq is
+// written back in place, while NULL/empty cells get empty placeholder entries.
+static int32_t tColDataRebuildBlobSet(SArray *colDataArr, SBlobSet *pBlob) {
+  int32_t   code = 0;
+  int32_t   lino = 0;
+  SBlobSet *pTempBlob = NULL;
+
+  SColData *pBlobCol = NULL;
+  for (int32_t i = 0; i < taosArrayGetSize(colDataArr); i++) {
+    SColData *pCol = taosArrayGet(colDataArr, i);
+    if (IS_STR_DATA_BLOB(pCol->type)) {
+      pBlobCol = pCol;
+      break;
+    }
+  }
+  if (pBlobCol == NULL || pBlob == NULL) return code;
+
+  code = tBlobSetCreate(pBlob->cap, pBlob->type, &pTempBlob);
+  TAOS_CHECK_GOTO(code, &lino, _exit);
+
+  for (int32_t iVal = 0; iVal < pBlobCol->nVal; iVal++) {
+    SColVal cv = {0};
+    code = tColDataGetValue(pBlobCol, iVal, &cv);
+    TAOS_CHECK_GOTO(code, &lino, _exit);
+
+    if (cv.flag == CV_FLAG_NULL) {
+      code = addEmptyItemToBlobSet(pTempBlob, TSDB_DATA_BLOB_NULL_VALUE, NULL);
+    } else if (cv.flag == CV_FLAG_VALUE && cv.value.nData > 0) {
+      // value.pData points into the column storage (8-byte seq);
+      // tBlobSetTransferTo re-pushes the blob and writes the new seq in place
+      code = tBlobSetTransferTo(pBlob, pTempBlob, &cv);
+    } else if (cv.flag == CV_FLAG_NONE || (cv.flag == CV_FLAG_VALUE && cv.value.nData == 0)) {
+      // no value at this row, or an empty blob value: keep the per-row placeholder
+      code = addEmptyItemToBlobSet(pTempBlob, TSDB_DATA_BLOB_EMPTY_VALUE, NULL);
+    } else {
+      // an unknown flag must not be silently coerced into a placeholder: it means the
+      // column storage is in a state this rebuild does not understand
+      code = TSDB_CODE_INVALID_PARA;
+    }
+    TAOS_CHECK_GOTO(code, &lino, _exit);
+  }
+
+  tBlobSetSwap(pBlob, pTempBlob);
+
+_exit:
+  if (code) {
+    uError("tColDataRebuildBlobSet failed at line %d, code %d", lino, code);
+  }
+  tBlobSetDestroy(pTempBlob);
+  return code;
+}
+
 int32_t tColDataSortMergeWithBlob(SArray **arr, SBlobSet *pBlob) {
   SArray   *colDataArr = *arr;
   int32_t   nColData = TARRAY_SIZE(colDataArr);
@@ -6510,10 +6614,12 @@ int32_t tColDataSortMergeWithBlob(SArray **arr, SBlobSet *pBlob) {
       doMerge = 1;
     }
   }
-  if (doMerge || doSort) {
-    return TSDB_CODE_BLOB_NOT_SUPPORT;
-  }
   // sort -------
+  // Sorting itself is safe for the seq references held in the blob column
+  // cells (they move with the rows), BUT the blob set entries are paired with
+  // rows BY POSITION on the server side (vnodeSubmitSubColBlobData writes the
+  // bse sequence of entry i into blob cell i in order), so once the row order
+  // changes the blob set MUST be rebuilt below to follow the new row order.
   if (doSort) {
     TAOS_CHECK_RETURN(tColDataSort(aColData, nColData));
   }
@@ -6534,8 +6640,21 @@ int32_t tColDataSortMergeWithBlob(SArray **arr, SBlobSet *pBlob) {
   }
 
   // merge -------
+  // Duplicate timestamps collapse to the last row (same semantics as the
+  // row-format tRowMergeWithBlob). tColDataMerge keeps the winning row's seq
+  // in the blob column but drops the losing rows without shrinking the blob
+  // set. Rebuilding afterwards also re-syncs the blob set entry order with
+  // the final row order (required by the position-based server-side pairing)
+  // and keeps the entry count equal to the row count
+  // (tEncodeSSubmitTbData enforces this).
   if (doMerge) {
     int32_t code = tColDataMerge(arr);
+    if (code) return code;
+    colDataArr = *arr;  // tColDataMerge replaces the array with a new one
+  }
+
+  if (doSort || doMerge) {
+    int32_t code = tColDataRebuildBlobSet(colDataArr, pBlob);
     if (code) return code;
   }
 
