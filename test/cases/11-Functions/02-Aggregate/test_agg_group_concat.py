@@ -319,9 +319,28 @@ class TestAggGroupConcat:
 
         """
         self._overflow_clean_error()
+        self._declared_width_bound()
         self._stream_out_col_clamp()
         self._stream_out_col_clamp_nchar()
         tdStream.dropAllStreamsAndDbs()
+
+    def _declared_width_bound(self):
+        self._prepare_db("db_gc_declared")
+
+        # group_concat may not build a value wider than its declared result column (65517 bytes,
+        # that is 65515 payload bytes for varchar)
+        tdSql.execute("create table t_fit (ts timestamp, v varchar(65515))")
+        tdSql.execute(f"insert into t_fit values(1700400000000, '{'a' * 65515}')")
+        tdSql.query("select group_concat(v, ',') from t_fit")
+        tdSql.checkRows(1)
+        assert len(tdSql.getData(0, 0)) == 65515
+
+        tdSql.execute("create table t_over (ts timestamp, v varchar(65516))")
+        tdSql.execute(f"insert into t_over values(1700400000000, '{'a' * 65516}')")
+        tdSql.error("select group_concat(v, ',') from t_over",
+                    expectErrInfo="Query buffer limit has reached", fullMatched=False)
+
+        tdLog.info("test_declared_width_bound passed")
 
     def _overflow_clean_error(self):
         self._prepare_db("db_gc_toobig")

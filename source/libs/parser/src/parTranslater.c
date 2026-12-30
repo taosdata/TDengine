@@ -33276,6 +33276,15 @@ static int32_t createStreamReqSetDefaultOutCols(STranslateContext* pCxt,
           int32_t reduce = pOutCol->dataType.bytes - newBytes;
           if (reduce > 0) {
             pOutCol->dataType.bytes = newBytes;
+            // narrow the calculation result as well, so GROUP_CONCAT refuses to build a value the
+            // (narrower) output column could not store instead of writing a row that cannot be read
+            ((SExprNode*)pTmp)->resType.bytes = newBytes;
+            if (ppResultCols != NULL) {
+              SColumnDefNode* pResult = (SColumnDefNode*)nodesListGetNode(*ppResultCols, idx);
+              if (NULL != pResult) {
+                pResult->dataType.bytes = newBytes;
+              }
+            }
             rowSize -= reduce;
           }
         }
