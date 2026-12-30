@@ -39,6 +39,8 @@ STOP STREAM [IF EXISTS] [db_name.]stream_name;
 
 停止状态会保留，直到显式执行 `START STREAM`。停止和启动命令都可加 `IF EXISTS`，此时流不存在也会返回成功。省略它时，流不存在会报错。
 
+`STOP STREAM` 返回成功后，系统异步停止各节点上的任务。即使 `ins_streams` 已显示 `Stopped`，且 `ins_stream_tasks` 已查不到该流的任务，已分发的计算仍可能写入结果表。此时立即执行 `DELETE`，刚删除的行可能再次出现。
+
 ## 停流期间写入的读数会怎样？
 
 假设 [电机电流报表](../index.md) 已经处理到 2026 年 1 月 1 日 10:01:00。执行下面的命令暂停报表。设备仍可写入源表。

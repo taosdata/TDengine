@@ -39,6 +39,8 @@ STOP STREAM [IF EXISTS] [db_name.]stream_name;
 
 The stream stays stopped until you issue `START STREAM`. With `IF EXISTS`, both commands succeed if the stream is absent. Without it, a missing stream produces an error.
 
+Tasks on individual nodes stop asynchronously. After `STOP STREAM` succeeds, work already dispatched can still write to the output table, even when `ins_streams` shows `Stopped` and `ins_stream_tasks` lists no tasks for the stream. If you run `DELETE` immediately, deleted rows can reappear.
+
 ## What happens to readings written during a pause?
 
 Suppose the [motor current report](../index.md) has processed data through 10:01:00 on January 1, 2026. Pause the stream with the following command. The meters can keep writing to the source table.
