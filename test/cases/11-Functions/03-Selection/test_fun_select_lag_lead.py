@@ -273,7 +273,8 @@ class TestFunSelectLagLead:
         tdSql.checkData(0, 0, -9223372036854775808)
         tdSql.query("select lead(ub, 1, 18446744073709551615) from ct_num order by ts")
         tdSql.checkRows(3)
-        tdSql.checkData(1, 0, 2)
+        tdSql.checkData(0, 0, 2)
+        tdSql.checkData(1, 0, 3)
 
         tdSql.error("select lag(b, 1, -9223372036854775809) from ct_num")
         tdSql.error("select lead(ub, 1, 18446744073709551616) from ct_num")
