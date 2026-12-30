@@ -36,7 +36,7 @@ class TestFunSelectLagLead:
         tdSql.execute("create table ct_decimal(ts timestamp, vd decimal(10, 5))")
         tdSql.execute(
             "create table ct_num(ts timestamp, i int, b bigint, ti tinyint, "
-            "uti tinyint unsigned, ui int unsigned)"
+            "uti tinyint unsigned, ui int unsigned, ub bigint unsigned)"
         )
 
         tdSql.execute(
@@ -80,9 +80,9 @@ class TestFunSelectLagLead:
         )
         tdSql.execute(
             "insert into ct_num values"
-            "('2025-01-01 00:00:01', 1, 1, 1, 1, 1)"
-            "('2025-01-01 00:00:02', 2, 2, 2, 2, 2)"
-            "('2025-01-01 00:00:03', 3, 3, 3, 3, 3)"
+            "('2025-01-01 00:00:01', 1, 1, 1, 1, 1, 1)"
+            "('2025-01-01 00:00:02', 2, 2, 2, 2, 2, 2)"
+            "('2025-01-01 00:00:03', 3, 3, 3, 3, 3, 3)"
         )
 
     def _case_lag_basic(self):
@@ -267,6 +267,16 @@ class TestFunSelectLagLead:
         tdSql.error("select lag(uti, 1, 256) from ct_num")
         tdSql.error("select lag(uti, 1, -1) from ct_num")
         tdSql.error("select lag(ui, 1, 4294967296) from ct_num")
+
+        tdSql.query("select lag(b, 1, -9223372036854775808) from ct_num order by ts")
+        tdSql.checkRows(3)
+        tdSql.checkData(0, 0, -9223372036854775808)
+        tdSql.query("select lead(ub, 1, 18446744073709551615) from ct_num order by ts")
+        tdSql.checkRows(3)
+        tdSql.checkData(1, 0, 2)
+
+        tdSql.error("select lag(b, 1, -9223372036854775809) from ct_num")
+        tdSql.error("select lead(ub, 1, 18446744073709551616) from ct_num")
 
     def _case_geometry_type(self):
         tdSql.query("select _rowts, lag(vg, 1), lead(vg, 1) from ct_geo order by ts")
@@ -647,7 +657,7 @@ class TestFunSelectLagLead:
         9. Validate lag/lead with null inputs, descending timelines, empty results, and large offsets on small inputs.
         10. Validate lag/lead support GEOMETRY input type.
         11. Validate non-NULL default values for GEOMETRY and DECIMAL input types.
-        12. Validate integer default values outside the input type range are rejected.
+        12. Validate integer default values outside the input type range or the 64-bit literal bounds are rejected.
 
         Since: v3.4.0.0
 
