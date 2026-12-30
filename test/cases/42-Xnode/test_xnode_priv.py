@@ -36,6 +36,8 @@ from new_test_framework.utils import tdDnodes, tdLog, tdSql
 TSDB_CODE_MND_NO_RIGHTS = 0x0303
 TSDB_CODE_MND_INVALID_TOKEN_NAME = 0x034C
 TSDB_CODE_MND_XNODE_OWNED_BY_OTHER_CLUSTER = 0x8028
+# Invalid message when job is owned by a task in deleting state (async cleanup owns the job)
+TSDB_CODE_MND_XNODE_INVALID_MSG = 0x8006
 XNODED_CI_MOCK_MODE = "priv"
 
 
@@ -341,7 +343,7 @@ class TestXnodePriv:
 
     def _assert_xnode_job_denied(self, job_id: int, xnode_id: int):
         tdSql.error(
-            f"ALTER XNODE JOB {job_id} SET status 'running'",
+            f"ALTER XNODE JOB {job_id} SET config 'denied'",
             expectedErrno=TSDB_CODE_MND_NO_RIGHTS,
         )
         tdSql.error(
@@ -406,6 +408,16 @@ class TestXnodePriv:
         except:
             pass
         return 1
+
+    def _assert_xnode_task_dropping(self, name: str, *, allow_removed=False):
+        rows = tdSql.query(
+            f"SHOW XNODE TASKS WHERE name = '{name}'", row_tag=True
+        )
+        if allow_removed and not rows:
+            return
+        assert len(rows) == 1, f"Expected one deleting task {name}, got {len(rows)}"
+        status, reason = rows[0][7:9]
+        assert status == "deleting", f"Task {name}: expected deleting, got {status}, reason: {reason}"
 
     # =============================================================================
     # Section 1: System-level Privileges - XNode Management
@@ -1126,6 +1138,7 @@ class TestXnodePriv:
         """
         self._create_test_user()
         self._cleanup_xnode_resources()
+        tdSql.execute("CREATE XNODE 'localhost:6055'", queryTimes=1)
 
         test_db = f"test_{self.suffix}"
         zgc_db = f"zgc_{self.suffix}"
@@ -1262,7 +1275,7 @@ class TestXnodePriv:
         2. Drop the task and the default token
         3. Verify another user cannot create a token with that name
         4. Verify root cannot create that token for another user either
-        5. Create the database sink task again and verify the token owner
+        5. Create another database sink task and verify the recreated token's owner
 
         Since: v3.5.0.0
 
@@ -1278,23 +1291,33 @@ class TestXnodePriv:
         other = f"other{self.suffix}"
         target_db = f"reserved_token_{self.suffix}"
         task = f"reserved_token_{self.suffix}"
+        recreate_task = f"reserved_token_recreate_{self.suffix}"
+
+        self._cleanup_xnode_resources()
+        tdSql.execute("CREATE XNODE 'localhost:6055'", queryTimes=1)
+        nodes = tdSql.query("SHOW XNODES", row_tag=True)
+        node_ids = [row[0] for row in nodes if row[1] == "localhost:6055"]
+        assert len(node_ids) == 1, f"Expected one XNode at localhost:6055, got {node_ids}"
+        xnode_id = node_ids[0]
 
         tdSql.execute(f"CREATE USER `{owner}` PASS '{self.test_pass}'", queryTimes=1)
         tdSql.execute(f"CREATE USER `{other}` PASS '{self.test_pass}'", queryTimes=1)
         tdSql.execute(f"CREATE DATABASE `{target_db}`", queryTimes=1)
         tdSql.execute(f"GRANT CREATE XNODE TASK TO `{owner}`", queryTimes=1)
-        xnode_id = self._get_xnode_id()
-        create_task = (
-            f"CREATE XNODE TASK '{task}' "
-            f"FROM 'taos://root:taosdata@localhost:6030/{target_db}' "
-            f"TO DATABASE `{target_db}` WITH STATUS 'created' XNODE_ID {xnode_id}"
-        )
+
+        def create_task_sql(name):
+            return (
+                f"CREATE XNODE TASK '{name}' "
+                f"FROM 'taos://root:taosdata@localhost:6030/{target_db}' "
+                f"TO DATABASE `{target_db}` WITH STATUS 'created' XNODE_ID {xnode_id}"
+            )
+
         token_query = (
             "SELECT name, `user` FROM information_schema.ins_tokens "
             f"WHERE name LIKE '__xnode_%__' AND `user` IN ('{owner}', '{other}')"
         )
 
-        assert self._expect_success(create_task, user=owner, passwd=self.test_pass)
+        assert self._expect_success(create_task_sql(task), user=owner, passwd=self.test_pass)
         token_rows = tdSql.query(token_query, row_tag=True)
         assert len(token_rows) == 1
         token_name, token_owner = token_rows[0]
@@ -1316,12 +1339,14 @@ class TestXnodePriv:
         )
         assert len(tdSql.query(token_query, row_tag=True)) == 0
 
-        assert self._expect_success(create_task, user=owner, passwd=self.test_pass)
+        # The dropped task name remains reserved until the controller finishes
+        # asynchronous cleanup; a new database sink recreates the same owner token.
+        assert self._expect_success(create_task_sql(recreate_task), user=owner, passwd=self.test_pass)
         token_rows = tdSql.query(token_query, row_tag=True)
         assert len(token_rows) == 1
         assert tuple(token_rows[0]) == (token_name, owner)
 
-        tdSql.execute(f"DROP XNODE TASK '{task}'", queryTimes=1)
+        tdSql.execute(f"DROP XNODE TASK '{recreate_task}'", queryTimes=1)
         tdSql.execute(f"DROP TOKEN {token_name}", queryTimes=1)
         tdSql.execute(f"DROP USER `{owner}`", queryTimes=1)
         tdSql.execute(f"DROP USER `{other}`", queryTimes=1)
@@ -2018,7 +2043,7 @@ class TestXnodePriv:
 
         # ALTER privilege alone is enough for a change that leaves the sink untouched.
         result = self._expect_success(
-            f"ALTER XNODE TASK 'task_{self.suffix}' WITH status 'running'",
+            f"ALTER XNODE TASK 'task_{self.suffix}' WITH parser 'parser_json'",
             user=self.test_user,
             passwd=self.test_pass,
         )
@@ -2230,7 +2255,7 @@ class TestXnodePriv:
         try:
             tdSql.execute(f"START XNODE TASK 'task_{self.suffix}'", queryTimes=1)
             tdSql.execute(f"STOP XNODE TASK 'task_{self.suffix}'", queryTimes=1)
-            tdSql.execute(f"ALTER XNODE TASK 'task_{self.suffix}' WITH status 'paused'", queryTimes=1)
+            tdSql.execute(f"ALTER XNODE TASK 'task_{self.suffix}' WITH parser 'creator_parser'", queryTimes=1)
         finally:
             tdSql.connect(user=self.super_user, password=self.super_pass)
 
@@ -2411,7 +2436,7 @@ class TestXnodePriv:
                 queryTimes=1,
             )
             tdSql.execute(
-                f"ALTER XNODE JOB {job_id} SET status 'running'", queryTimes=1
+                f"ALTER XNODE JOB {job_id} SET config 'authorized'", queryTimes=1
             )
         finally:
             tdSql.connect(
@@ -2453,6 +2478,7 @@ class TestXnodePriv:
                 password=self.super_pass,
             )
 
+        self._assert_xnode_task_dropping(privileged_task)
         tdSql.connect(
             host=self.host,
             port=self.port,
@@ -2462,8 +2488,7 @@ class TestXnodePriv:
         try:
             self._assert_xnode_job_denied(job_id, xnode_id)
             tdSql.execute(f"DROP XNODE JOB WHERE id = {job_id}", queryTimes=1)
-            # The job is gone, so the filter matches nothing and rebalance must
-            # report it instead of succeeding silently.
+            # The job still exists but is not visible to the recreated user.
             tdSql.error(
                 f"REBALANCE XNODE JOB WHERE id = {job_id}",
                 expectErrInfo="No xnode job matches the condition",
@@ -2478,14 +2503,16 @@ class TestXnodePriv:
 
         rows = tdSql.query(f"SHOW XNODE JOBS WHERE id = {job_id}", row_tag=True)
         assert len(rows) == 1
-        tdSql.execute(f"DROP XNODE JOB {job_id}", queryTimes=1)
+        # DROP XNODE TASK is asynchronous: while the parent task is deleting,
+        # direct job deletion fails closed and controller cleanup owns it.
+        tdSql.error(
+            f"DROP XNODE JOB {job_id}",
+            expectedErrno=TSDB_CODE_MND_XNODE_INVALID_MSG,
+        )
 
         tdSql.execute(f"DROP XNODE TASK '{root_task}'", queryTimes=1)
         for task_name in (privileged_task, root_task):
-            rows = tdSql.query(
-                f"SHOW XNODE TASKS WHERE name = '{task_name}'", row_tag=True
-            )
-            assert len(rows) == 0
+            self._assert_xnode_task_dropping(task_name, allow_removed=True)
 
         self._cleanup_xnode_resources()
         tdSql.execute(f"DROP USER {self.test_user}", queryTimes=1)
@@ -2503,8 +2530,8 @@ class TestXnodePriv:
         3. Delete and recreate the task creator with the same username
         4. Reject implicit task and job access from the recreated user
         5. Allow explicit task privileges to manage the associated job
-        6. Reject normal-user access after the job becomes orphaned
-        7. Allow root to inspect and delete the orphan job
+        6. Reject normal-user job operations while the parent task is deleting
+        7. Allow root to inspect, and fail closed on direct job cleanup during task deletion
 
         Catalog:
             - Xnode
@@ -2930,10 +2957,11 @@ class TestXnodePriv:
 
         # Update job with ALTER on task
         result = self._expect_success(
-            f"ALTER XNODE JOB {job_id} SET status 'running'",
+            f"ALTER XNODE JOB {job_id} SET config 'updated'",
             user=self.test_user,
             passwd=self.test_pass
         )
+        assert result, "ALTER on task should allow updating the job"
 
         # Cleanup
         self._cleanup_xnode_resources()
@@ -3138,14 +3166,14 @@ class TestXnodePriv:
 
         tdLog.success("Test 7.6 passed: Rebalancing job requires task ALTER privilege")
 
-    def test_orphan_job_privilege_check(self):
-        """Test case 7.7: Orphan job operations remain fail-closed
+    def test_job_privileges_during_task_deletion(self):
+        """Test case 7.7: Restrict job operations while the parent task is deleting
 
         1. Create test databases, xnode, task and job as superuser
-        2. Delete the associated task to create an orphan job
+        2. Drop the parent task and verify that its status is deleting
         3. Reject direct job operations from a normal user
-        4. Filter the orphan job from normal-user batch operations
-        5. Allow root to inspect and delete the orphan job
+        4. Filter the job from normal-user batch operations
+        5. Verify root can inspect the job but cannot drop it directly
 
         Since: v3.4.1.0
 
@@ -3157,6 +3185,9 @@ class TestXnodePriv:
             - 2026-03-24 Created
             - 2026-08-27 Codex Changed orphan job checks to fail-closed
         """
+        self.do_job_privileges_during_task_deletion()
+
+    def do_job_privileges_during_task_deletion(self):
         self._create_test_user()
         self._cleanup_xnode_resources()
         tdSql.execute(
@@ -3190,13 +3221,13 @@ class TestXnodePriv:
         rows = tdSql.query(f"SHOW XNODE JOBS WHERE task_id = {task_id}", row_tag=True)
         job_id = rows[0][0]
         tdSql.execute(f"DROP XNODE TASK {task_id}", queryTimes=1)
+        self._assert_xnode_task_dropping(f"task_{self.suffix}")
 
         tdSql.connect(user=self.test_user, password=self.test_pass)
         try:
             self._assert_xnode_job_denied(job_id, xnode_id)
             tdSql.execute(f"DROP XNODE JOB WHERE id = {job_id}", queryTimes=1)
-            # The task and its job are gone; the filter matches nothing, so the
-            # command must report it instead of succeeding silently.
+            # The job still exists but is filtered out for this user.
             tdSql.error(
                 f"REBALANCE XNODE JOB WHERE id = {job_id}",
                 expectErrInfo="No xnode job matches the condition",
@@ -3206,16 +3237,21 @@ class TestXnodePriv:
 
         rows = tdSql.query(f"SHOW XNODE JOBS WHERE id = {job_id}", row_tag=True)
         assert len(rows) == 1
-        tdSql.execute(f"DROP XNODE JOB {job_id}", queryTimes=1)
+        # Task deletion is asynchronous; controller cleanup owns the job while
+        # the parent task is in deleting state, so direct root drop is rejected.
+        tdSql.error(
+            f"DROP XNODE JOB {job_id}",
+            expectedErrno=TSDB_CODE_MND_XNODE_INVALID_MSG,
+        )
         rows = tdSql.query(f"SHOW XNODE JOBS WHERE id = {job_id}", row_tag=True)
-        assert len(rows) == 0
+        assert len(rows) == 1
 
         # Cleanup
         self._cleanup_xnode_resources()
         tdSql.execute(f"DROP DATABASE {test_db}", queryTimes=1)
         tdSql.execute(f"DROP DATABASE {zgc_db}", queryTimes=1)
 
-        tdLog.success("Test 7.7 passed: Orphan job operations remain fail-closed")
+        tdLog.success("Test 7.7 passed: Job operations restricted during parent task deletion")
 
     def test_show_jobs_permission_filter(self):
         """Test case 7.8: SHOW XNODE JOBS filters by task permissions
