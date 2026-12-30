@@ -706,6 +706,7 @@ int32_t mndInitCq(SMnode *mnode) {
     mndSetMsgHandle(mnode, TDMT_MND_CQ_SUBSCRIBE_CONFIRM, mndProcessCqSubscribeConfirmReq);
     mndSetMsgHandle(mnode, TDMT_MND_CQ_SUBSCRIBE_STATUS, mndProcessCqSubscribeStatusReq);
     mndSetMsgHandle(mnode, TDMT_MND_CQ_SUBSCRIBE_ABORT, mndProcessCqSubscribeAbortReq);
+    mndSetMsgHandle(mnode, TDMT_MND_CQ_EXPIRE_TIMER, mndProcessCqExpireTimer);
     mndSetMsgHandle(mnode, TDMT_MND_CQ_POSITION, mndProcessCqPositionReq);
     mndSetMsgHandle(mnode, TDMT_MND_CQ_COMMIT, mndProcessCqCommitReq);
     mndSetMsgHandle(mnode, TDMT_MND_CQ_SEEK_TOPIC, mndProcessCqSeekTopicReq);

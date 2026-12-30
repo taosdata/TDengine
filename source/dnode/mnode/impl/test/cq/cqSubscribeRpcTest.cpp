@@ -4,6 +4,8 @@
  * SPDX-License-Identifier: AGPL-3.0-or-later
  */
 
+#include <thread>
+
 #include "sut.h"
 #include "stub.h"
 #include "tcq.h"
@@ -18,7 +20,33 @@
 
 #ifdef CQ_TEST_TOPIC_CAPTURE
 static std::atomic<SMnode *> subscribeTestMnode{nullptr};
+static constexpr int64_t firstBatchOpId = INT64_MAX - 100;
+static constexpr int32_t batchOpCount = 17;
+static std::atomic<int32_t> firstExpiryBatch{0};
+static std::atomic<bool> observeExpiryBatch{false};
 extern "C" int32_t mndInitCq(SMnode *mnode);
+extern "C" void mndDoTimerCheckStatus(SMnode *mnode, int64_t ms);
+
+static int32_t countAbortedBatchOps(SMnode *mnode) {
+  int32_t aborted = 0;
+  for (int64_t opId = firstBatchOpId; opId < firstBatchOpId + batchOpCount; ++opId) {
+    auto *op = static_cast<SCqSubscribeOp *>(sdbAcquire(mnode->pSdb, SDB_CQ_SUBSCRIBE_OP, &opId));
+    if (op == nullptr) continue;
+    sdbReadLock(mnode->pSdb, SDB_CQ_SUBSCRIBE_OP);
+    aborted += op->stage == CQ_SUB_OP_ABORT;
+    sdbUnLock(mnode->pSdb, SDB_CQ_SUBSCRIBE_OP);
+    sdbRelease(mnode->pSdb, op);
+  }
+  return aborted;
+}
+
+static int32_t observeExpiryTimer(SRpcMsg *request) {
+  int32_t code = mndProcessCqExpireTimer(request);
+  if (observeExpiryBatch.load() && firstExpiryBatch.load() == 0) {
+    firstExpiryBatch.store(countAbortedBatchOps(static_cast<SMnode *>(request->info.node)));
+  }
+  return code;
+}
 
 static Stub subscribeTestStub;
 // cpp-stub patches the entry at run time, so the fixture works on every platform instead of
@@ -27,7 +55,10 @@ static int32_t subscribeTestCaptureMndInit(SMnode *mnode) {
   subscribeTestStub.reset(mndInitCq);
   int32_t code = mndInitCq(mnode);
   subscribeTestStub.set(mndInitCq, subscribeTestCaptureMndInit);
-  if (code == 0) subscribeTestMnode.store(mnode);
+  if (code == 0) {
+    mndSetMsgHandle(mnode, TDMT_MND_CQ_EXPIRE_TIMER, observeExpiryTimer);
+    subscribeTestMnode.store(mnode);
+  }
   return code;
 }
 #endif
@@ -1366,7 +1397,7 @@ TEST_F(CqSubscribeRpcTest, ExpirePendingOperationWithoutConsumerRow) {
   tstrncpy(prepare.cgroup, "expire_op_only_group", sizeof(prepare.cgroup));
   prepare.requestSeq = 30;
   prepare.newSetVersion = 1;
-  prepare.expiresAtMs = taosGetTimestampMs() + 500;
+  prepare.expiresAtMs = taosGetTimestampMs() + CQ_PENDING_MAX_MS;
   prepare.sessionTimeoutMs = 10000;
   prepare.maxPollIntervalMs = 20000;
   prepare.topics = topics;
@@ -1393,8 +1424,19 @@ TEST_F(CqSubscribeRpcTest, ExpirePendingOperationWithoutConsumerRow) {
   ASSERT_EQ(sdbWriteWithoutFree(mnode->pSdb, raw), 0);
   taosThreadMutexUnlock(&mnode->pSdb->filelock);
   sdbFreeRaw(raw);
-  taosMsleep(600);
-  mndCqExpirePendingOps(mnode);
+  auto expire = [](SMnode *node, void *arg) -> int32_t {
+    const auto *id = static_cast<const int64_t *>(arg);
+    auto *op = static_cast<SCqSubscribeOp *>(sdbAcquire(node->pSdb, SDB_CQ_SUBSCRIBE_OP, id));
+    if (op == nullptr) return terrno;
+    sdbWriteLock(node->pSdb, SDB_CQ_SUBSCRIBE_OP);
+    op->expiresAtMs = taosGetTimestampMs() - 1;
+    sdbUnLock(node->pSdb, SDB_CQ_SUBSCRIBE_OP);
+    sdbRelease(node->pSdb, op);
+    std::thread timer([node] { mndDoTimerCheckStatus(node, tsStatusTimeoutMs); });
+    timer.join();
+    return 0;
+  };
+  ASSERT_EQ(mnode->runXnodeWrite(mnode->msgCb.mgmt, expire, &opId), 0);
   for (int32_t attempt = 0; attempt < 50; ++attempt) {
     auto *op = static_cast<SCqSubscribeOp *>(sdbAcquire(mnode->pSdb, SDB_CQ_SUBSCRIBE_OP, &opId));
     if (op != nullptr && op->stage == CQ_SUB_OP_ABORT) {
@@ -1589,7 +1631,7 @@ TEST_F(CqSubscribeRpcTest, ExpiredPendingOperationIsPersistentlyAborted) {
   tstrncpy(prepare.cgroup, "expired_group", sizeof(prepare.cgroup));
   prepare.requestSeq = 16;
   prepare.newSetVersion = 1;
-  prepare.expiresAtMs = taosGetTimestampMs() + 500;
+  prepare.expiresAtMs = taosGetTimestampMs() + CQ_PENDING_MAX_MS;
   prepare.sessionTimeoutMs = 10000;
   prepare.maxPollIntervalMs = 20000;
   prepare.topics = topics;
@@ -1603,25 +1645,47 @@ TEST_F(CqSubscribeRpcTest, ExpiredPendingOperationIsPersistentlyAborted) {
   EXPECT_EQ(resultCode(response), 0);
   taosArrayDestroy(topics);
 
-  taosMsleep(600);
 #ifdef CQ_TEST_TOPIC_CAPTURE
   SMnode *mnode = subscribeTestMnode.load();
   ASSERT_NE(mnode, nullptr);
-  mndCqExpirePendingOps(mnode);
+  ASSERT_NE(mnode->runXnodeWrite, nullptr);
+  auto checkTimer = [](SMnode *node, void *arg) -> int32_t {
+    const auto *id = static_cast<const int64_t *>(arg);
+    auto *op = static_cast<SCqSubscribeOp *>(sdbAcquire(node->pSdb, SDB_CQ_SUBSCRIBE_OP, id));
+    if (op == nullptr) return terrno;
+    sdbWriteLock(node->pSdb, SDB_CQ_SUBSCRIBE_OP);
+    op->expiresAtMs = taosGetTimestampMs() - 1;
+    sdbUnLock(node->pSdb, SDB_CQ_SUBSCRIBE_OP);
+
+    std::thread timer([node] { mndDoTimerCheckStatus(node, tsStatusTimeoutMs); });
+    timer.join();
+
+    sdbReadLock(node->pSdb, SDB_CQ_SUBSCRIBE_OP);
+    EXPECT_EQ(op->stage, CQ_SUB_OP_PENDING);
+    sdbUnLock(node->pSdb, SDB_CQ_SUBSCRIBE_OP);
+    sdbRelease(node->pSdb, op);
+    return 0;
+  };
+  ASSERT_EQ(mnode->runXnodeWrite(mnode->msgCb.mgmt, checkTimer, &opId), 0);
 #endif
   SCqSubscribeStatusReq status{};
   status.protocolVersion = CQ_PROTOCOL_VERSION;
   status.consumerId = prepare.consumerId;
   status.requestSeq = prepare.requestSeq;
   status.opId = opId;
-  response = send(TDMT_MND_CQ_SUBSCRIBE_STATUS, &status, tSerializeSCqSubscribeStatusReq);
-  ASSERT_NE(response, nullptr);
-  ASSERT_EQ(response->code, 0);
-  SCqSubscribeStatusRsp statusRsp{};
-  ASSERT_EQ(tDeserializeSCqSubscribeStatusRsp(response->pCont, response->contLen, &statusRsp), 0);
-  EXPECT_EQ(statusRsp.stage, CQ_SUB_OP_ABORT);
-  tFreeSCqSubscribeConfirmRsp(&statusRsp);
-  EXPECT_EQ(resultCode(response), 0);
+  int32_t stage = CQ_SUB_OP_PENDING;
+  for (int32_t attempt = 0; attempt < 60 && stage == CQ_SUB_OP_PENDING; ++attempt) {
+    response = send(TDMT_MND_CQ_SUBSCRIBE_STATUS, &status, tSerializeSCqSubscribeStatusReq);
+    ASSERT_NE(response, nullptr);
+    ASSERT_EQ(response->code, 0);
+    SCqSubscribeStatusRsp statusRsp{};
+    ASSERT_EQ(tDeserializeSCqSubscribeStatusRsp(response->pCont, response->contLen, &statusRsp), 0);
+    stage = statusRsp.stage;
+    tFreeSCqSubscribeConfirmRsp(&statusRsp);
+    EXPECT_EQ(resultCode(response), 0);
+    if (stage == CQ_SUB_OP_PENDING) taosMsleep(100);
+  }
+  EXPECT_EQ(stage, CQ_SUB_OP_ABORT);
 
   SArray *retryTopics = taosArrayInit(1, sizeof(SCqSubscribeTopic));
   ASSERT_NE(retryTopics, nullptr);
@@ -1637,6 +1701,59 @@ TEST_F(CqSubscribeRpcTest, ExpiredPendingOperationIsPersistentlyAborted) {
   EXPECT_EQ(resultCode(response), 0);
   taosArrayDestroy(retryTopics);
 }
+
+#ifdef CQ_TEST_TOPIC_CAPTURE
+TEST_F(CqSubscribeRpcTest, ExpiryYieldsAfterOneBatch) {
+  SMnode *mnode = subscribeTestMnode.load();
+  ASSERT_NE(mnode, nullptr);
+  auto seedAndQueue = [](SMnode *node, void *) -> int32_t {
+    const int64_t future = taosGetTimestampMs() + CQ_PENDING_MAX_MS;
+    for (int64_t opId = firstBatchOpId; opId < firstBatchOpId + batchOpCount; ++opId) {
+      SCqSubscribeOp op{};
+      int32_t code = mndCqInitSubscribeOp(&op, opId, 1, "root", opId, "expiry_batch", 1, CQ_SUB_OP_PENDING, future);
+      if (code != 0) return code;
+      SSdbRaw *raw = mndCqSubscribeOpActionEncode(&op);
+      if (raw == nullptr) return TSDB_CODE_OUT_OF_MEMORY;
+      code = sdbSetRawStatus(raw, SDB_STATUS_READY);
+      if (code == 0) code = sdbWriteWithoutFree(node->pSdb, raw);
+      sdbFreeRaw(raw);
+      if (code != 0) return code;
+    }
+
+    const int64_t expired = taosGetTimestampMs() - 1;
+    std::vector<SCqSubscribeOp *> ops;
+    for (int64_t opId = firstBatchOpId; opId < firstBatchOpId + batchOpCount; ++opId) {
+      auto *op = static_cast<SCqSubscribeOp *>(sdbAcquire(node->pSdb, SDB_CQ_SUBSCRIBE_OP, &opId));
+      if (op == nullptr) {
+        for (auto *held : ops) sdbRelease(node->pSdb, held);
+        return terrno;
+      }
+      ops.push_back(op);
+    }
+    firstExpiryBatch.store(0);
+    observeExpiryBatch.store(true);
+    sdbWriteLock(node->pSdb, SDB_CQ_SUBSCRIBE_OP);
+    for (auto *op : ops) op->expiresAtMs = expired;
+    sdbUnLock(node->pSdb, SDB_CQ_SUBSCRIBE_OP);
+    for (auto *op : ops) sdbRelease(node->pSdb, op);
+    std::thread timer([node] { mndDoTimerCheckStatus(node, tsStatusTimeoutMs); });
+    timer.join();
+    return 0;
+  };
+
+  ASSERT_EQ(mnode->runXnodeWrite(mnode->msgCb.mgmt, seedAndQueue, nullptr), 0);
+  int32_t aborted = 0;
+  for (int32_t attempt = 0; attempt < 100; ++attempt) {
+    aborted = countAbortedBatchOps(mnode);
+    if (aborted == batchOpCount && firstExpiryBatch.load() != 0) break;
+    taosMsleep(100);
+  }
+  observeExpiryBatch.store(false);
+  EXPECT_GT(firstExpiryBatch.load(), 0);
+  EXPECT_LT(firstExpiryBatch.load(), batchOpCount);
+  EXPECT_EQ(aborted, batchOpCount);
+}
+#endif
 
 TEST_F(CqSubscribeRpcTest, CqCommitPersistsOwnerScopedSavedOffset) {
   const char *topicName = "1.cq_commit_rpc";

@@ -40,6 +40,8 @@ static bool mndCqTextValid(const char *text, size_t capacity, bool required) {
   return text != NULL && (!required || text[0] != '\0') && memchr(text, '\0', capacity) != NULL;
 }
 
+static void mndCqFreeConsumerOpIds(void *value) { taosArrayDestroy(*(SArray **)value); }
+
 static int32_t mndCqEnsureSubscriptionIndex(SMnode *mnode) {
   if (mnode == NULL) return TSDB_CODE_INVALID_PARA;
   if (mnode->cqSubscriptionIndex != NULL) return 0;
@@ -63,6 +65,7 @@ static int32_t mndCqEnsureSubscriptionIndex(SMnode *mnode) {
     taosMemoryFree(index);
     return TSDB_CODE_OUT_OF_MEMORY;
   }
+  taosHashSetFreeFp(index->consumerIndex, mndCqFreeConsumerOpIds);
   mnode->cqSubscriptionIndex = index;
   return 0;
 }
@@ -479,16 +482,17 @@ static int32_t mndCqSubscriptionClassify(const SSdb *sdb, const SSdbRaw *raw, in
   return 0;
 }
 
-static int32_t mndCqIndexConsumerLocked(SCqSubscriptionIndex *index, int64_t consumerId, int32_t delta) {
-  int32_t count = 0;
-  int32_t *stored = taosHashGet(index->consumerIndex, &consumerId, sizeof(consumerId));
-  if (stored != NULL) count = *stored;
-  count += delta;
-  if (count <= 0) {
-    taosHashRemove(index->consumerIndex, &consumerId, sizeof(consumerId));
-    return 0;
-  }
-  return taosHashPut(index->consumerIndex, &consumerId, sizeof(consumerId), &count, sizeof(count));
+static int32_t mndCqIndexConsumerLocked(SCqSubscriptionIndex *index, int64_t consumerId, int64_t opId) {
+  SArray **stored = taosHashGet(index->consumerIndex, &consumerId, sizeof(consumerId));
+  if (stored != NULL) return taosArrayPush(*stored, &opId) == NULL ? TSDB_CODE_OUT_OF_MEMORY : 0;
+
+  SArray *opIds = taosArrayInit(2, sizeof(opId));
+  if (opIds == NULL) return TSDB_CODE_OUT_OF_MEMORY;
+  int32_t code = taosArrayPush(opIds, &opId) == NULL
+                     ? TSDB_CODE_OUT_OF_MEMORY
+                     : taosHashPut(index->consumerIndex, &consumerId, sizeof(consumerId), &opIds, sizeof(opIds));
+  if (code != 0) taosArrayDestroy(opIds);
+  return code;
 }
 
 int32_t mndCqRetainSubscribeOpIndex(SMnode *mnode, const SCqSubscribeOp *op) {
@@ -516,7 +520,7 @@ int32_t mndCqRetainSubscribeOpIndex(SMnode *mnode, const SCqSubscribeOp *op) {
     mError("CQ operation:%" PRId64 " failed to retain request index, consumer:%" PRId64, op->opId, op->consumerId);
     return TSDB_CODE_OUT_OF_MEMORY;
   }
-  if (mndCqIndexConsumerLocked(index, op->consumerId, 1) != 0) {
+  if (mndCqIndexConsumerLocked(index, op->consumerId, op->opId) != 0) {
     taosHashRemove(index->operationIndex, &op->opId, sizeof(op->opId));
     taosHashRemove(index->requestIndex, &request, sizeof(request));
     taosThreadMutexUnlock(&index->lock);
@@ -541,7 +545,19 @@ int32_t mndCqFoldSubscribeOpIndex(SMnode *mnode, int64_t opId) {
   SCqOperationIndexValue copy = *value;
   taosHashRemove(index->operationIndex, &opId, sizeof(opId));
   taosHashRemove(index->requestIndex, &copy.request, sizeof(copy.request));
-  (void)mndCqIndexConsumerLocked(index, copy.consumerId, -1);
+  SArray **stored = taosHashGet(index->consumerIndex, &copy.consumerId, sizeof(copy.consumerId));
+  if (stored != NULL) {
+    SArray *opIds = *stored;
+    for (size_t pos = 0; pos < taosArrayGetSize(opIds); ++pos) {
+      if (*(const int64_t *)taosArrayGet(opIds, pos) == opId) {
+        taosArrayRemove(opIds, pos);
+        break;
+      }
+    }
+    if (taosArrayGetSize(opIds) == 0) {
+      taosHashRemove(index->consumerIndex, &copy.consumerId, sizeof(copy.consumerId));
+    }
+  }
   taosThreadMutexUnlock(&index->lock);
   return 0;
 }
@@ -551,10 +567,25 @@ int32_t mndCqHasRetainedConsumerOp(SMnode *mnode, int64_t consumerId) {
   SCqSubscriptionIndex *index = mnode->cqSubscriptionIndex;
   if (index == NULL) return TSDB_CODE_MND_CONSUMER_NOT_READY;
   taosThreadMutexLock(&index->lock);
-  int32_t *count = taosHashGet(index->consumerIndex, &consumerId, sizeof(consumerId));
-  bool retained = count != NULL && *count > 0;
+  bool retained = taosHashGet(index->consumerIndex, &consumerId, sizeof(consumerId)) != NULL;
   taosThreadMutexUnlock(&index->lock);
   return retained ? 1 : 0;
+}
+
+int32_t mndCqCopyConsumerOpIds(SMnode *mnode, int64_t consumerId, SArray **opIds) {
+  SCqSubscriptionIndex *index = mnode->cqSubscriptionIndex;
+  *opIds = NULL;
+  if (index == NULL) return TSDB_CODE_MND_CONSUMER_NOT_READY;
+
+  taosThreadMutexLock(&index->lock);
+  SArray **stored = taosHashGet(index->consumerIndex, &consumerId, sizeof(consumerId));
+  int32_t code = 0;
+  if (stored != NULL) {
+    *opIds = taosArrayDup(*stored, NULL);
+    if (*opIds == NULL) code = TSDB_CODE_OUT_OF_MEMORY;
+  }
+  taosThreadMutexUnlock(&index->lock);
+  return code;
 }
 
 int32_t mndCqHasPendingConsumerOp(SMnode *mnode, int64_t consumerId) {

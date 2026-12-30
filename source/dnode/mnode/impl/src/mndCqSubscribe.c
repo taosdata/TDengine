@@ -829,20 +829,19 @@ static int32_t mndCqSubscribeValidateOpTopics(SRpcMsg *request, const SCqSubscri
 
 static int32_t mndCqSubscribePruneTerminalOps(SMnode *mnode, STrans *transaction, int64_t consumerId,
                                               int64_t keepLatest, int64_t keepPublished) {
-  void *iter = NULL;
-  SCqSubscribeOp *op = NULL;
-  int32_t code = 0;
-  while ((iter = sdbFetch(mnode->pSdb, SDB_CQ_SUBSCRIBE_OP, iter, (void **)&op)) != NULL) {
-    if (op->consumerId == consumerId && op->stage != CQ_SUB_OP_PENDING && op->opId != keepLatest &&
-        op->opId != keepPublished) {
+  SArray *opIds = NULL;
+  int32_t code = mndCqCopyConsumerOpIds(mnode, consumerId, &opIds);
+  for (size_t pos = 0; code == 0 && pos < taosArrayGetSize(opIds); ++pos) {
+    const int64_t *opId = taosArrayGet(opIds, pos);
+    if (*opId == keepLatest || *opId == keepPublished) continue;
+    SCqSubscribeOp *op = sdbAcquire(mnode->pSdb, SDB_CQ_SUBSCRIBE_OP, opId);
+    if (op == NULL) continue;
+    if (op->consumerId == consumerId && op->stage != CQ_SUB_OP_PENDING) {
       code = mndCqSubscribeAppendRaw(transaction, mndCqSubscribeOpActionEncode(op), SDB_STATUS_DROPPED);
-      if (code != 0) {
-        sdbRelease(mnode->pSdb, op);
-        break;
-      }
     }
     sdbRelease(mnode->pSdb, op);
   }
+  taosArrayDestroy(opIds);
   return code;
 }
 
@@ -1130,59 +1129,141 @@ _exit:
   return code;
 }
 
-void mndCqExpirePendingOps(SMnode *mnode) {
-  if (mnode == NULL || mnode->pSdb == NULL) return;
+#define MND_CQ_EXPIRY_BATCH_SIZE 16
+
+static bool mndCqOpExpired(const SCqSubscribeOp *op, int64_t now) {
+  return op->stage == CQ_SUB_OP_PENDING && op->expiresAtMs > 0 && op->expiresAtMs <= now;
+}
+
+static bool mndCqCollectExpiredOp(SMnode *mnode, void *object, void *deadline, void *ids, void *result) {
+  (void)mnode;
+  const SCqSubscribeOp *op = object;
+  if (!mndCqOpExpired(op, *(const int64_t *)deadline)) return true;
+  if (taosArrayPush(ids, &op->opId) != NULL) return true;
+  *(int32_t *)result = TSDB_CODE_OUT_OF_MEMORY;
+  return false;
+}
+
+static int32_t mndCqPostExpirySweep(SMnode *mnode, void *sweep, int32_t length) {
+  SRpcMsg msg = {.msgType = TDMT_MND_CQ_EXPIRE_TIMER, .pCont = sweep, .contLen = length, .info.notFreeAhandle = 1};
+  return tmsgPutToQueue(&mnode->msgCb, WRITE_QUEUE, &msg);
+}
+
+void mndCqQueueExpiredOps(SMnode *mnode) {
+  if (atomic_val_compare_exchange_8(&mnode->cqExpiryQueued, 0, 1) != 0) return;
+
+  int32_t code = 0;
   int64_t now = taosGetTimestampMs();
-  void *iter = NULL;
-  SCqSubscribeOp *op = NULL;
-  while ((iter = sdbFetch(mnode->pSdb, SDB_CQ_SUBSCRIBE_OP, iter, (void **)&op))) {
-    bool expire = op->stage == CQ_SUB_OP_PENDING && op->expiresAtMs > 0 && op->expiresAtMs <= now;
-    if (!expire) {
-      sdbRelease(mnode->pSdb, op);
-      continue;
-    }
-    STrans *transaction = mndTransCreate(mnode, TRN_POLICY_RETRY, TRN_CONFLICT_GLOBAL, NULL, "cq-subscribe-expire");
-    int32_t code = transaction == NULL ? terrno : mndTransCheckConflict(mnode, transaction);
-    if (code == 0) code = mndCqSubscribeApplyTopics(mnode, op, transaction, true);
-    SCqSubscribeOp updated = *op;
-    updated.stage = CQ_SUB_OP_ABORT;
-    if (code == 0) code = mndCqSubscribeAppendRaw(transaction, mndCqSubscribeOpActionEncode(&updated), SDB_STATUS_READY);
-    SMqConsumerObj *consumer = NULL;
-    SMqConsumerObj *consumerNext = NULL;
-    if (code == 0) code = mndAcquireConsumer(mnode, op->consumerId, &consumer);
-    if (code == TSDB_CODE_MND_CONSUMER_NOT_EXIST) {
-      code = 0;
-      consumer = NULL;
-    }
-    if (code == 0) {
-      code = consumer == NULL
-                 ? 0
-                 : tNewSMqConsumerObj(consumer->consumerId, consumer->cgroup, CONSUMER_CQ_RECEIPT, NULL, NULL,
-                                      &consumerNext);
-    }
-    if (code == 0 && consumer != NULL) {
-      code = mndCqSubscribePopulateReceipt(consumer, consumerNext, op, CQ_SUB_OP_ABORT);
-    }
-    if (code == 0 && consumerNext != NULL) code = mndSetConsumerCommitLogs(transaction, consumerNext);
-    if (code == 0) {
-      int64_t keepLatest = consumerNext == NULL ? op->opId : consumerNext->cqLatestOpId;
-      int64_t keepPublished = consumerNext == NULL ? 0 : consumerNext->cqLastPublishedOpId;
-      code = mndCqSubscribePruneTerminalOps(mnode, transaction, op->consumerId, keepLatest, keepPublished);
-    }
-    if (code == 0) {
-      code = mndTransPrepare(mnode, transaction);
-      if (code == 0) code = TSDB_CODE_ACTION_IN_PROGRESS;
-    }
-    if (code != 0 && code != TSDB_CODE_ACTION_IN_PROGRESS) {
-      mError("CQ op:%" PRId64 " expiry failed, code:%s", op->opId, tstrerror(code));
-    } else {
-      mDebug("CQ op:%" PRId64 " expired and was aborted", op->opId);
-    }
-    if (consumer != NULL) mndReleaseConsumer(mnode, consumer);
-    tDeleteSMqConsumerObj(consumerNext);
-    mndTransDrop(transaction);
+  SArray *opIds = taosArrayInit(MND_CQ_EXPIRY_BATCH_SIZE, sizeof(int64_t));
+  char *sweep = NULL;
+  if (opIds == NULL) {
+    code = TSDB_CODE_OUT_OF_MEMORY;
+    goto _exit;
+  }
+  sdbTraverse(mnode->pSdb, SDB_CQ_SUBSCRIBE_OP, mndCqCollectExpiredOp, &now, opIds, &code);
+  size_t count = taosArrayGetSize(opIds);
+  if (code != 0 || count == 0) goto _exit;
+  if (count > INT32_MAX / sizeof(int64_t) - 1) {
+    code = TSDB_CODE_OUT_OF_MEMORY;
+    goto _exit;
+  }
+
+  int64_t next = 0;
+  int32_t length = (int32_t)(sizeof(next) + count * sizeof(int64_t));
+  sweep = rpcMallocCont(length);
+  if (sweep == NULL) {
+    code = TSDB_CODE_OUT_OF_MEMORY;
+    goto _exit;
+  }
+  memcpy(sweep, &next, sizeof(next));
+  memcpy(sweep + sizeof(next), taosArrayGet(opIds, 0), count * sizeof(int64_t));
+  mTrace("queuing %zu expired CQ subscription operations", count);
+  if ((code = mndCqPostExpirySweep(mnode, sweep, length)) == 0) {
+    taosArrayDestroy(opIds);
+    return;
+  }
+
+_exit:
+  atomic_store_8(&mnode->cqExpiryQueued, 0);
+  taosArrayDestroy(opIds);
+  if (code != 0) mWarn("failed to queue CQ subscription expiry sweep since %s", tstrerror(code));
+}
+
+static void mndCqExpirePendingOp(SMnode *mnode, SCqSubscribeOp *op) {
+  STrans *transaction = mndTransCreate(mnode, TRN_POLICY_RETRY, TRN_CONFLICT_GLOBAL, NULL, "cq-subscribe-expire");
+  int32_t code = transaction == NULL ? terrno : mndTransCheckConflict(mnode, transaction);
+  if (code == 0) code = mndCqSubscribeApplyTopics(mnode, op, transaction, true);
+  SCqSubscribeOp updated = *op;
+  updated.stage = CQ_SUB_OP_ABORT;
+  if (code == 0) code = mndCqSubscribeAppendRaw(transaction, mndCqSubscribeOpActionEncode(&updated), SDB_STATUS_READY);
+  SMqConsumerObj *consumer = NULL;
+  SMqConsumerObj *consumerNext = NULL;
+  if (code == 0) code = mndAcquireConsumer(mnode, op->consumerId, &consumer);
+  if (code == TSDB_CODE_MND_CONSUMER_NOT_EXIST) {
+    code = 0;
+    consumer = NULL;
+  }
+  if (code == 0 && consumer != NULL) {
+    code = tNewSMqConsumerObj(consumer->consumerId, consumer->cgroup, CONSUMER_CQ_RECEIPT, NULL, NULL, &consumerNext);
+    if (code == 0) code = mndCqSubscribePopulateReceipt(consumer, consumerNext, op, CQ_SUB_OP_ABORT);
+  }
+  if (code == 0 && consumerNext != NULL) code = mndSetConsumerCommitLogs(transaction, consumerNext);
+  if (code == 0) {
+    int64_t keepLatest = consumerNext == NULL ? op->opId : consumerNext->cqLatestOpId;
+    int64_t keepPublished = consumerNext == NULL ? 0 : consumerNext->cqLastPublishedOpId;
+    code = mndCqSubscribePruneTerminalOps(mnode, transaction, op->consumerId, keepLatest, keepPublished);
+  }
+  if (code == 0) code = mndTransPrepare(mnode, transaction);
+  if (code != 0) {
+    mError("CQ op:%" PRId64 " expiry failed, code:%s", op->opId, tstrerror(code));
+  } else {
+    mDebug("CQ op:%" PRId64 " expiry transaction submitted", op->opId);
+  }
+  if (consumer != NULL) mndReleaseConsumer(mnode, consumer);
+  tDeleteSMqConsumerObj(consumerNext);
+  mndTransDrop(transaction);
+}
+
+int32_t mndProcessCqExpireTimer(SRpcMsg *request) {
+  SMnode *mnode = request->info.node;
+  int32_t code = 0;
+  char *sweep = request->pCont;
+  int64_t next = 0;
+  int64_t idBytes = (int64_t)request->contLen - (int64_t)sizeof(next);
+  int64_t count = idBytes / (int64_t)sizeof(int64_t);
+  if (!mndWriteContextActive()) {
+    mError("CQ subscription expiry timer received outside mnode-write");
+    code = TSDB_CODE_INTERNAL_ERROR;
+    goto _exit;
+  }
+  if (sweep != NULL && idBytes > 0) memcpy(&next, sweep, sizeof(next));
+  if (sweep == NULL || idBytes <= 0 || idBytes % (int64_t)sizeof(int64_t) != 0 || next < 0 || next >= count) {
+    mError("invalid CQ subscription expiry sweep, length:%d", request->contLen);
+    code = TSDB_CODE_INVALID_MSG;
+    goto _exit;
+  }
+
+  int64_t end = TMIN(next + MND_CQ_EXPIRY_BATCH_SIZE, count);
+  mTrace("processing CQ expiry candidates from %" PRId64 " to %" PRId64, next, end);
+  for (; next < end; ++next) {
+    int64_t opId;
+    memcpy(&opId, sweep + sizeof(next) + next * sizeof(opId), sizeof(opId));
+    SCqSubscribeOp *op = sdbAcquire(mnode->pSdb, SDB_CQ_SUBSCRIBE_OP, &opId);
+    if (op == NULL) continue;
+    if (mndCqOpExpired(op, taosGetTimestampMs())) mndCqExpirePendingOp(mnode, op);
     sdbRelease(mnode->pSdb, op);
   }
+  if (next < count) {
+    memcpy(sweep, &next, sizeof(next));
+    request->pCont = NULL;
+    code = mndCqPostExpirySweep(mnode, sweep, request->contLen);
+    if (code == 0) return 0;
+    mWarn("failed to requeue CQ subscription expiry sweep since %s", tstrerror(code));
+  }
+
+_exit:
+  atomic_store_8(&mnode->cqExpiryQueued, 0);
+  return code;
 }
 
 int32_t mndProcessCqSubscribeConfirmReq(SRpcMsg *request) {

@@ -153,6 +153,8 @@ int32_t mndProcessCqSubscribePrepareReq(SRpcMsg *request);
 int32_t mndProcessCqSubscribeConfirmReq(SRpcMsg *request);
 int32_t mndProcessCqSubscribeStatusReq(SRpcMsg *request);
 int32_t mndProcessCqSubscribeAbortReq(SRpcMsg *request);
+int32_t mndProcessCqExpireTimer(SRpcMsg *request);
+void    mndCqQueueExpiredOps(SMnode *mnode);
 int32_t mndProcessCqPositionReq(SRpcMsg *request);
 int32_t mndProcessCqCommitReq(SRpcMsg *request);
 int32_t mndProcessCqSeekTopicReq(SRpcMsg *request);
@@ -181,6 +183,7 @@ int32_t mndCqRebuildSubscriptionIndex(SMnode *mnode);
 int32_t mndCqRetainSubscribeOpIndex(SMnode *mnode, const SCqSubscribeOp *op);
 int32_t mndCqFoldSubscribeOpIndex(SMnode *mnode, int64_t opId);
 int32_t mndCqHasRetainedConsumerOp(SMnode *mnode, int64_t consumerId);
+int32_t mndCqCopyConsumerOpIds(SMnode *mnode, int64_t consumerId, SArray **opIds);
 int32_t mndCqHasPendingConsumerOp(SMnode *mnode, int64_t consumerId);
 int32_t mndCqLookupSubscribeOpIdByRequest(SMnode *mnode, int32_t accountId, int64_t consumerId,
                                           int64_t requestSeq, int64_t *opId);
@@ -193,7 +196,6 @@ int32_t mndCqRetireConsumerForGroupDrop(SMnode *mnode, STrans *transaction, cons
                                         const char *topic, const char *group);
 int32_t mndCqRetireConsumerForTopicDrop(SMnode *mnode, STrans *transaction, const SMqConsumerObj *consumer,
                                         const char *topic);
-void    mndCqExpirePendingOps(SMnode *mnode);
 int32_t mndCqBuildEffectiveView(SMnode *mnode, int64_t consumerId, SCqEffectiveView **view);
 void    mndCqFreeEffectiveView(SCqEffectiveView *view);
 int32_t mndCqRegisterSubscriptionTables(SMnode *mnode);
