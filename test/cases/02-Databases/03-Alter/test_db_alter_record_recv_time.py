@@ -15,6 +15,7 @@
 
 import os
 import shutil
+import subprocess
 import tempfile
 import time
 
@@ -823,9 +824,9 @@ class TestDbAlterRecordRecvTime:
         outdir = os.path.join(tmpdir, 'out')
         dump = etool.taosDumpFile()
         try:
-            assert os.system(f'"{dump}" -D rrt_dump -o "{outdir}"') == 0
+            assert subprocess.run([dump, '-D', 'rrt_dump', '-o', outdir]).returncode == 0
             tdSql.execute('drop database rrt_dump')
-            assert os.system(f'"{dump}" -i "{outdir}"') == 0
+            assert subprocess.run([dump, '-i', outdir]).returncode == 0
 
             tdSql.query('show create stable rrt_dump.s1')
             assert 'RECORD_RECV_TIME 1' in str(tdSql.getData(0, 1))

@@ -271,6 +271,7 @@ class TestBenchmarkTmqCancel(unittest.TestCase):
         process.terminate.assert_not_called()
         process.kill.assert_not_called()
 
+    @unittest.skipUnless(os.name == "posix", "POSIX cancellation stage signals required")
     def test_forbidden_stage_markers_accept_multiple_values(self):
         # Exercise the actual scenario's markers, including every consumer ID.
         scenarios = []
@@ -301,6 +302,7 @@ class TestBenchmarkTmqCancel(unittest.TestCase):
                         [unittest.mock.call(signal.SIGSTOP), unittest.mock.call(signal.SIGCONT)],
                     )
 
+    @unittest.skipUnless(os.name == "posix", "POSIX cancellation stage signals required")
     def test_active_cancellation_preserves_five_consumers(self):
         scenarios = []
         def cancel(command, **kwargs):
@@ -342,6 +344,7 @@ class TestBenchmarkTmqCancel(unittest.TestCase):
             with self.assertRaisesRegex(AssertionError, "did not reach cancel stage"):
                 self.case.waitForOutput(process, None, markers)
 
+    @unittest.skipUnless(os.name == "posix", "POSIX cancellation stage signals required")
     def test_active_consumer_snapshot_allows_cancellation(self):
         process = Mock(pid=123, args=["benchmark"])
         process.poll.side_effect = [None, 1]
@@ -366,6 +369,7 @@ class TestBenchmarkTmqCancel(unittest.TestCase):
         process.terminate.assert_not_called()
         process.kill.assert_not_called()
 
+    @unittest.skipUnless(os.name == "posix", "POSIX cancellation stage signals required")
     def test_stage_marker_limit_rejects_completed_initialization(self):
         process = Mock(pid=123, args=["benchmark"])
         process.poll.return_value = None

@@ -491,6 +491,20 @@ function Get-PgPort {
     }
 }
 
+function Get-ExecutablePathFromCommandLine {
+    param([string]$CommandLine)
+    if ([string]::IsNullOrWhiteSpace($CommandLine)) { return $null }
+    $command = $CommandLine.Trim()
+    if ($command.StartsWith('"')) {
+        $end = $command.IndexOf('"', 1)
+        if ($end -gt 1) { return $command.Substring(1, $end - 1) }
+        return $null
+    }
+    if ($command -imatch '^(.+?\.exe)(?=\s|$)') { return $Matches[1].Trim() }
+    if ($command -match '^([^\s]+)') { return $Matches[1] }
+    return $null
+}
+
 function Get-ListeningInstallBase {
     param([int]$Port, [string]$ProcessName)
     try {
@@ -500,10 +514,16 @@ function Get-ListeningInstallBase {
             if (-not $owner -or $owner -eq 0) { continue }
             $proc = Get-CimInstance Win32_Process -Filter ("ProcessId={0}" -f [int]$owner) `
                 -ErrorAction SilentlyContinue
-            if (-not $proc -or [string]::IsNullOrEmpty($proc.ExecutablePath)) { continue }
-            if ($proc.Name -ne $ProcessName) { continue }
-            $binDir = Split-Path $proc.ExecutablePath -Parent
-            if ((Split-Path $binDir -Leaf) -eq 'bin') {
+            if (-not $proc) { continue }
+            $exePath = if (-not [string]::IsNullOrEmpty($proc.ExecutablePath)) {
+                $proc.ExecutablePath
+            } else {
+                Get-ExecutablePathFromCommandLine $proc.CommandLine
+            }
+            if (-not $exePath) { continue }
+            if ((Split-Path $exePath -Leaf) -ine $ProcessName) { continue }
+            $binDir = Split-Path $exePath -Parent
+            if ((Split-Path $binDir -Leaf) -ieq 'bin') {
                 return ((Split-Path $binDir -Parent).Trim())
             }
         }
@@ -511,16 +531,72 @@ function Get-ListeningInstallBase {
     return $null
 }
 
+function Get-PgListenerBaseFromPidFile {
+    param([int]$Port, [string]$Ver, [string[]]$Roots)
+    $owners = @()
+    try {
+        $owners = @(Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue |
+            ForEach-Object { [int]$_.OwningProcess } |
+            Where-Object { $_ -gt 0 } | Select-Object -Unique)
+    } catch { return $null }
+    if ($owners.Count -eq 0) { return $null }
+    foreach ($root in $Roots) {
+        if ([string]::IsNullOrWhiteSpace($root)) { continue }
+        $candidate = [IO.Path]::GetFullPath((Join-Path $root "pg\$Ver")).TrimEnd('\', '/').Replace('/', '\')
+        $pidFile = Join-Path $candidate 'data\postmaster.pid'
+        if (-not (Test-Path -LiteralPath $pidFile -PathType Leaf)) { continue }
+        try {
+            $lines = @(Get-Content -LiteralPath $pidFile -ErrorAction Stop)
+            if ($lines.Count -lt 1) { continue }
+            $listenerPid = 0
+            if (-not [int]::TryParse(([string]$lines[0]).Trim(), [ref]$listenerPid)) { continue }
+            if ($owners -notcontains $listenerPid) { continue }
+            if ($lines.Count -ge 4) {
+                $pidPort = 0
+                if (-not [int]::TryParse(([string]$lines[3]).Trim(), [ref]$pidPort) -or
+                    $pidPort -ne $Port) { continue }
+            }
+            return $candidate
+        } catch { }
+    }
+    return $null
+}
+
+function Get-ListeningOwnerSummary {
+    param([int]$Port)
+    $items = @()
+    try {
+        $owners = @(Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue |
+            Select-Object -ExpandProperty OwningProcess -Unique)
+        foreach ($owner in $owners) {
+            if (-not $owner) { continue }
+            $proc = Get-CimInstance Win32_Process -Filter ("ProcessId={0}" -f [int]$owner) `
+                -ErrorAction SilentlyContinue
+            if ($proc) {
+                $items += ("pid={0} name={1} exe={2}" -f $owner, $proc.Name, $proc.ExecutablePath)
+            } else {
+                $items += ("pid={0}" -f $owner)
+            }
+        }
+    } catch { }
+    if ($items.Count -eq 0) { return 'no listener owner resolved' }
+    return ($items -join '; ')
+}
+
 function Get-OwnedListeningInstallBase {
     param([int]$Port, [string]$ProcessName, [string]$Engine, [string]$Ver)
-    $base = Get-ListeningInstallBase $Port $ProcessName
-    if (-not $base) {
-        throw "Cannot identify the test $Engine listener on port $Port; refusing to reset or restart it"
-    }
     $roots = @($FqBase)
     if ($env:PROGRAMDATA) { $roots += Join-Path $env:PROGRAMDATA 'taostest\fq' }
     if ($env:LOCALAPPDATA) { $roots += Join-Path $env:LOCALAPPDATA 'taostest\fq' }
     if ($env:SystemDrive) { $roots += Join-Path ($env:SystemDrive + '\') 'ci-tools\windows-ci-runtime\fq' }
+    $base = Get-ListeningInstallBase $Port $ProcessName
+    if (-not $base -and $Engine -eq 'pg') {
+        $base = Get-PgListenerBaseFromPidFile $Port $Ver $roots
+    }
+    if (-not $base) {
+        $diagnostic = Get-ListeningOwnerSummary $Port
+        throw "Cannot identify the test $Engine listener on port $Port; refusing to reset or restart it ($diagnostic)"
+    }
     $actual = [IO.Path]::GetFullPath($base).TrimEnd('\', '/').Replace('/', '\')
     $owned = $false
     foreach ($root in $roots) {

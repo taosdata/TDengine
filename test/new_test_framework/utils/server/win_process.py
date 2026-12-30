@@ -43,6 +43,32 @@ def _resolve_stop_timeout(default_timeout):
         return default_timeout
 
 
+def _normalize_config_path(path, windows=None):
+    text = str(path).strip().strip('"')
+    if windows is None:
+        windows = os.name == "nt" or "\\" in text or ntpath.splitdrive(text)[0] != ""
+    if windows:
+        return ntpath.normcase(ntpath.normpath(text))
+    return os.path.normpath(text)
+
+
+def cmdline_uses_config_dir(cmdline, config_dir, windows=None):
+    """Return True only when cmdline starts taosd with exactly config_dir via -c."""
+    if not cmdline or not config_dir:
+        return False
+    match_key = _normalize_config_path(config_dir, windows)
+    for index, argument in enumerate(cmdline):
+        if argument == "-c" and index + 1 < len(cmdline):
+            config = cmdline[index + 1]
+        elif argument.startswith("-c") and len(argument) > 2:
+            config = argument[2:]
+        else:
+            continue
+        if _normalize_config_path(config, windows) == match_key:
+            return True
+    return False
+
+
 def _send_ctrl_break_event(pid):
     """Send CTRL_BREAK inside the private console created for this taosd."""
     # os.kill can terminate the target when GenerateConsoleCtrlEvent fails.
@@ -230,7 +256,6 @@ def _find_taosd_pid(dnode_index=None, config_dir=None):
     - config_dir: 在 cmdline 中匹配 config 目录路径（精确）
     - dnode_index: 在 cmdline 中匹配 dnode{index}（兼容）
     """
-    match_key = ntpath.normcase(ntpath.normpath(config_dir.strip('"'))) if config_dir else None
     # 先只按 name 快速过滤，避免遍历所有进程的 cmdline（Windows 上获取 cmdline 很慢）
     for proc in psutil.process_iter(['pid', 'name']):
         try:
@@ -240,19 +265,14 @@ def _find_taosd_pid(dnode_index=None, config_dir=None):
             cmdline = proc.cmdline()
             if not cmdline:
                 continue
-            for index, argument in enumerate(cmdline):
-                if argument == '-c' and index + 1 < len(cmdline):
-                    config = cmdline[index + 1]
-                elif argument.startswith('-c') and len(argument) > 2:
-                    config = argument[2:]
-                else:
-                    continue
-                config = ntpath.normcase(ntpath.normpath(config.strip('"')))
-                if match_key is not None:
-                    if config == match_key:
-                        return proc.info['pid']
-                elif dnode_index is not None and f'dnode{dnode_index}' in config.split('\\'):
+            if config_dir is not None:
+                if cmdline_uses_config_dir(cmdline, config_dir):
                     return proc.info['pid']
+            elif dnode_index is not None and any(
+                f'dnode{dnode_index}' in str(arg).replace("\\", "/").strip('"').split("/")
+                for arg in cmdline
+            ):
+                return proc.info['pid']
         except (psutil.NoSuchProcess, psutil.AccessDenied):
             continue
     return None

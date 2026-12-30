@@ -645,6 +645,8 @@ function Test-PortOpen { param($Port) return $true }
 function Get-MysqlPort { param($Ver) return 13306 }
 function Get-PgPort { param($Ver) return 15437 }
 function Get-ListeningInstallBase { param($Port, $ProcessName) return $script:Candidate }
+function Get-PgListenerBaseFromPidFile { param($Port, $Ver, $Roots) return $null }
+function Get-ListeningOwnerSummary { param($Port) return 'fixture' }
 function Test-Path { param($LiteralPath, $PathType) return (-not $script:MissingFile) }
 function Reset-MysqlEnv { param($Ver, $Port, $Base) $script:Mutations += 'mysql-reset' }
 function Install-MysqlTimeZones { param($Ver, $Port, $Base) $script:Mutations += 'mysql-timezones' }
@@ -691,6 +693,88 @@ Write-Output 'Listener ownership regressions passed'
                 stderr=subprocess.STDOUT, text=True, timeout=60)
         self.assertEqual(result.returncode, 0, result.stdout)
         self.assertIn("Listener ownership regressions passed", result.stdout)
+
+    @unittest.skipUnless(os.name == "nt" and shutil.which("powershell.exe"), "Windows PowerShell is required")
+    def test_listener_identity_uses_command_line_and_postgres_pid_file(self):
+        source = (Path(__file__).parents[1] /
+                  "cases/09-DataQuerying/19-FederatedQuery/ensure_ext_env.ps1")
+        program = r'''
+param([string]$Source)
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+$tokens = $null; $parseErrors = $null
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($Source, [ref]$tokens, [ref]$parseErrors)
+if ($parseErrors.Count) { throw ($parseErrors | Out-String) }
+foreach ($name in @('Get-ExecutablePathFromCommandLine', 'Get-ListeningInstallBase',
+                    'Get-PgListenerBaseFromPidFile')) {
+    $definition = $ast.FindAll({ param($node)
+        $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name
+    }, $false)
+    if ($definition.Count -ne 1) { throw "Missing $name" }
+    Invoke-Expression $definition[0].Extent.Text
+}
+function Get-NetTCPConnection { param($LocalPort, $State, $ErrorAction) return $script:Connections }
+function Get-CimInstance { param($ClassName, $Filter, $ErrorAction) return $script:Process }
+function Test-Path { param($LiteralPath, $PathType) return $script:PidExists }
+function Get-Content { param($LiteralPath, $ErrorAction) return $script:PidLines }
+$exe = 'C:\ci-tools\windows-ci-runtime\fq\pg\18.6\bin\postgres.exe'
+if ((Get-ExecutablePathFromCommandLine ('"' + $exe + '" -D C:\data')) -ne $exe) {
+    throw 'Quoted command line did not resolve the executable'
+}
+if ((Get-ExecutablePathFromCommandLine ($exe + ' -D C:\data')) -ne $exe) {
+    throw 'Unquoted command line did not resolve the executable'
+}
+if ((Get-ExecutablePathFromCommandLine 'C:\Program Files\PostgreSQL\18\bin\postgres.exe -D C:\data') -ne
+    'C:\Program Files\PostgreSQL\18\bin\postgres.exe') {
+    throw 'Unquoted command line with spaces did not resolve the executable'
+}
+if ($null -ne (Get-ExecutablePathFromCommandLine '')) { throw 'Empty command line resolved a path' }
+$script:Connections = @([pscustomobject]@{ OwningProcess = 4242 })
+$script:Process = [pscustomobject]@{
+    Name = 'postgres.exe'; ExecutablePath = $null; CommandLine = ('"' + $exe + '" -D C:\data')
+}
+$resolved = Get-ListeningInstallBase 15437 'postgres.exe'
+if (-not $resolved -or
+    $resolved.Replace('/', '\').TrimEnd('\') -ine 'C:\ci-tools\windows-ci-runtime\fq\pg\18.6') {
+    throw 'Command-line-only listener was not identified'
+}
+$script:Process = [pscustomobject]@{
+    Name = $null; ExecutablePath = 'C:\ci-tools\windows-ci-runtime\fq\pg\18.6\bin\postgres.exe'; CommandLine = $null
+}
+if (-not (Get-ListeningInstallBase 15437 'postgres.exe')) {
+    throw 'Executable-path listener was not identified'
+}
+$script:Process = [pscustomobject]@{
+    Name = 'notepad.exe'; ExecutablePath = $null; CommandLine = '"C:\Windows\notepad.exe"'
+}
+if ($null -ne (Get-ListeningInstallBase 15437 'postgres.exe')) {
+    throw 'Foreign executable matched the PostgreSQL listener'
+}
+$roots = @('C:\fixture\fq')
+$script:Connections = @([pscustomobject]@{ OwningProcess = 4242 })
+$script:PidExists = $true
+$script:PidLines = @('4242', 'C:\fixture\fq\pg\18.6\data', 'fixture', '15437')
+$base = Get-PgListenerBaseFromPidFile 15437 '18.6' $roots
+if ($base -ine 'C:\fixture\fq\pg\18.6') { throw 'PostgreSQL pid file did not identify the base' }
+$script:PidLines = @('9999', 'C:\fixture\fq\pg\18.6\data', 'fixture', '15437')
+if ($null -ne (Get-PgListenerBaseFromPidFile 15437 '18.6' $roots)) {
+    throw 'PostgreSQL pid file accepted a different listener pid'
+}
+$script:PidLines = @('4242', 'C:\fixture\fq\pg\18.6\data', 'fixture', '15438')
+if ($null -ne (Get-PgListenerBaseFromPidFile 15437 '18.6' $roots)) {
+    throw 'PostgreSQL pid file accepted a different listener port'
+}
+Write-Output 'Listener identity regressions passed'
+'''
+        with tempfile.TemporaryDirectory() as directory:
+            script = Path(directory) / "test-fq-listener-identity.ps1"
+            script.write_text(program, encoding="utf-8")
+            result = subprocess.run(
+                [shutil.which("powershell.exe"), "-NoProfile", "-ExecutionPolicy", "Bypass",
+                 "-File", str(script), str(source)], stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT, text=True, timeout=60)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("Listener identity regressions passed", result.stdout)
 
     @unittest.skipUnless(shutil.which("powershell.exe") or shutil.which("pwsh"), "PowerShell is required")
     def test_exited_process_race_is_benign_but_stop_failures_propagate(self):
@@ -2203,6 +2287,16 @@ class TestWindowsCaseUtils(unittest.TestCase):
         inside = pytest_command_args("pytest cases/a.py", timeout=3600)
         self.assertIn("--clean", inside)
 
+    def test_clean_option_is_skipped_with_confcutdir(self):
+        # --confcutdir prevents test/conftest.py from loading, so --clean is
+        # rejected even though the case path is inside the test tree.
+        command = ("pytest --confcutdir=new_test_framework/tests "
+                   "new_test_framework/tests/test_benchmark_tmq_cancel.py")
+        self.assertNotIn("--clean", pytest_command_args(command, timeout=600))
+        separate = ("pytest --confcutdir new_test_framework/tests "
+                    "new_test_framework/tests/test_benchmark_tmq_cancel.py")
+        self.assertNotIn("--clean", pytest_command_args(separate, timeout=600))
+
     def test_case_log_lookup_tolerates_the_environment_hash(self):
         from run_windows_ci import match_pytest_log_name
         command = "pytest ../packaging/test_fq_oracle_install_windows.py"
@@ -2272,6 +2366,46 @@ class TestWindowsCaseUtils(unittest.TestCase):
         self.assertTrue(any("19-FederatedQuery/" in command for command in selected))
         self.assertTrue(any("/03-ExtSource/" in command for command in selected))
         self.assertTrue(any("/test_fs_" in command for command in selected))
+
+
+class TestWindowsTaosdCmdlineMatching(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        path = Path(__file__).parents[1] / "new_test_framework/utils/server/win_process.py"
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        functions = [node for node in tree.body if isinstance(node, ast.FunctionDef)
+                     and node.name in {"_normalize_config_path", "cmdline_uses_config_dir"}]
+        namespace = {"os": os, "ntpath": ntpath}
+        exec(compile(ast.Module(body=functions, type_ignores=[]), str(path), "exec"), namespace)
+        cls.cmdline_uses_config_dir = staticmethod(namespace["cmdline_uses_config_dir"])
+
+    def test_exact_config_dir_matching(self):
+        cfg = r"C:\runner\test\path\dnode2\cfg"
+        self.assertTrue(self.cmdline_uses_config_dir([r"build\bin\taosd.exe", "-c", cfg], cfg))
+        self.assertTrue(self.cmdline_uses_config_dir(["taosd.exe", "-c" + cfg], cfg))
+        self.assertTrue(self.cmdline_uses_config_dir(
+            ["taosd.exe", "-c", '"' + cfg + r"\\." + '"'], cfg))
+        self.assertTrue(self.cmdline_uses_config_dir(
+            ["taosd.exe", "-c", '"C:\\Runner\\Test\\Path\\dnode2\\cfg"'], cfg))
+
+    def test_other_process_mentioning_dnode2_does_not_match(self):
+        cfg = r"C:\runner\test\path\dnode2\cfg"
+        self.assertFalse(self.cmdline_uses_config_dir(
+            ["taosd.exe", "-c", r"C:\runner\test\path\dnode20\cfg"], cfg))
+        self.assertFalse(self.cmdline_uses_config_dir(
+            ["taosd.exe", "-c", r"C:\runner\test\path\dnode2\cfg2"], cfg))
+        self.assertFalse(self.cmdline_uses_config_dir(
+            ["taosd.exe", "-c", r"D:\other\dnode2\cfg"], cfg))
+        self.assertFalse(self.cmdline_uses_config_dir(
+            ["taosd.exe", "-c", r"C:\runner\test\path\dnode1\cfg", "--note=dnode2"], cfg))
+
+    def test_empty_cmdline_and_posix_case_sensitivity(self):
+        cfg = "/tmp/work/Test/dnode2/cfg"
+        self.assertFalse(self.cmdline_uses_config_dir(None, cfg))
+        self.assertFalse(self.cmdline_uses_config_dir(["taosd", "-c", cfg], ""))
+        self.assertTrue(self.cmdline_uses_config_dir(["taosd", "-c", cfg], cfg))
+        self.assertFalse(self.cmdline_uses_config_dir(
+            ["taosd", "-c", "/tmp/work/test/dnode2/cfg"], cfg))
 
 
 class TestWindowsFrameworkPortability(unittest.TestCase):

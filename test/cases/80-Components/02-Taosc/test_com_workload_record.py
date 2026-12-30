@@ -46,6 +46,20 @@ DIR_CFG = "workloadRecordDir"
 BUF_CFG = "workloadRecordBufferSize"
 
 
+def _bin_file(bin_dir, name):
+    return os.path.join(bin_dir, name + (".exe" if os.name == "nt" else ""))
+
+
+def _resolve_bin_path():
+    env_bin = os.environ.get("TAOS_BIN_PATH")
+    if env_bin:
+        return env_bin
+    build_path = tdCom.getBuildPath()
+    if build_path:
+        return os.path.join(build_path, "build", "bin")
+    return ""
+
+
 class TestWorkloadRecord:
     """Client workload recording -- config, capture contract, ordering, fail-open."""
 
@@ -55,10 +69,9 @@ class TestWorkloadRecord:
     def setup_class(cls):
         tdLog.debug(f"start to execute {__file__}")
         cls.configReady = False
-        cls.buildPath = tdCom.getBuildPath()
-        cls.binPath = os.path.join(cls.buildPath, "build", "bin")
-        cls.taos = os.path.join(cls.binPath, "taos")
-        cls.replay = os.path.join(cls.binPath, "taosreplay")
+        cls.binPath = _resolve_bin_path()
+        cls.taos = _bin_file(cls.binPath, "taos") if cls.binPath else ""
+        cls.replay = _bin_file(cls.binPath, "taosreplay") if cls.binPath else ""
         cls.tmpDirs = []
         cls.probe_error = None
         sharedCfg = os.path.join(tdCom.getClientCfgPath(), "taos.cfg")
@@ -110,8 +123,8 @@ class TestWorkloadRecord:
             pytest.fail(f"failed to probe {RECORD_CFG} support: {self.probe_error}")
         if not self.supported:
             pytest.skip(f"{RECORD_CFG} unsupported: recorder not implemented in this build")
-        if not os.path.isfile(self.taos):
-            pytest.fail(f"taos client not found at expected build path: {self.taos}")
+        if not self.taos or not os.path.isfile(self.taos):
+            pytest.fail(f"taos client not found at expected build path: {self.taos or '<unset>'}")
 
     def _require_replay(self):
         self._require()
@@ -255,7 +268,7 @@ class TestWorkloadRecord:
         3. Reserved values 2/255 and out-of-range treated as off
         4. Directory default/custom/unwritable
         5. Buffer size boundaries 16/4096 accepted, 15/4097 rejected
-        6. Directory 0700 and file 0600 permissions
+        6. Directory 0700 and file 0600 permissions (POSIX)
         7. changing cfg after a client exits cannot retroactively record its calls
 
         Since: v3.4.3
@@ -295,11 +308,14 @@ class TestWorkloadRecord:
         assert segs, "workloadRecord=1 produced no .wlr segment"
 
         # CFG011 -- permissions
-        assert stat.S_IMODE(os.stat(d).st_mode) == 0o700, "record dir must be 0700"
-        for name in self._session_files(d):
-            p = os.path.join(d, name)
-            if os.path.isfile(p):
-                assert stat.S_IMODE(os.stat(p).st_mode) == 0o600, f"{name} must be 0600"
+        if os.name != "nt":
+            assert stat.S_IMODE(os.stat(d).st_mode) == 0o700, "record dir must be 0700"
+            for name in self._session_files(d):
+                p = os.path.join(d, name)
+                if os.path.isfile(p):
+                    assert stat.S_IMODE(os.stat(p).st_mode) == 0o600, f"{name} must be 0600"
+        else:
+            tdLog.info("CFG011 skipped on Windows: POSIX mode bits are not supported")
 
         # CFG004/CFG005 -- reserved modes are IN range, so they reach the recorder,
         # which logs WLR_E_CONFIG and stays off. The client still starts normally.
@@ -341,18 +357,21 @@ class TestWorkloadRecord:
 
         # CFG009 -- unwritable directory: no recording, business continues. Root can
         # bypass mode bits, so this sub-check is meaningful only for an unprivileged uid.
-        if os.geteuid() != 0:
-            d = self._new_dir(mode=0o500)
-            self._write_cfg(**{RECORD_CFG: 1, DIR_CFG: d})
-            try:
-                rc, _, _ = self._run_client("show databases;")
-            finally:
-                self._restore_cfg()
-                os.chmod(d, 0o755)
-            assert rc == 0, "unwritable record dir must not break the client (fail-open)"
-            assert self._segments(d) == [], "no segments expected in unwritable dir"
+        if os.name != "nt":
+            if os.geteuid() != 0:
+                d = self._new_dir(mode=0o500)
+                self._write_cfg(**{RECORD_CFG: 1, DIR_CFG: d})
+                try:
+                    rc, _, _ = self._run_client("show databases;")
+                finally:
+                    self._restore_cfg()
+                    os.chmod(d, 0o755)
+                assert rc == 0, "unwritable record dir must not break the client (fail-open)"
+                assert self._segments(d) == [], "no segments expected in unwritable dir"
+            else:
+                tdLog.info("CFG009 skipped: root can write through directory mode 0500")
         else:
-            tdLog.info("CFG009 skipped: root can write through directory mode 0500")
+            tdLog.info("CFG009 skipped on Windows: POSIX directory permissions are not enforced")
 
         # A completed client cannot retroactively record calls when the config
         # is changed. This does not test hot reload in a running client.
@@ -434,7 +453,7 @@ class TestWorkloadRecord:
         """
         self._require()
 
-        validator = os.path.join(self.binPath, "wlrSegmentReadTest")
+        validator = _bin_file(self.binPath, "wlrSegmentReadTest")
         if not os.path.isfile(validator):
             pytest.skip("wlrSegmentReadTest not built (needs BUILD_TEST=ON)")
 
