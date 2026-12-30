@@ -797,7 +797,11 @@ int32_t createFunction(const char* pName, SNodeList* pParameterList, SFunctionNo
 }
 
 static void resetOutputChangedFunc(SFunctionNode *pFunc, const SFunctionNode* pSrcFunc) {
-  if (funcMgtBuiltins[pFunc->funcId].type == FUNCTION_TYPE_LAST_MERGE) {
+  // the translate function re-declares the widest possible result; a source function whose width
+  // was already sized down (a stream output clamp narrows GROUP_CONCAT) must carry that width to
+  // its partial/merge copies, or they would accept results the output column cannot hold
+  if (funcMgtBuiltins[pFunc->funcId].type == FUNCTION_TYPE_LAST_MERGE ||
+      FUNCTION_TYPE_GROUP_CONCAT == pSrcFunc->funcType) {
     pFunc->node.resType = pSrcFunc->node.resType;
     return;
   }

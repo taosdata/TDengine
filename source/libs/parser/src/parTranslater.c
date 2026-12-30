@@ -33237,7 +33237,10 @@ static int32_t createStreamReqSetDefaultOutCols(STranslateContext* pCxt,
     index++;
   }
 
-  if (!pColExists && pStmt->pCols) {
+  // a calc-notify-only stream has no output table, so there is no row budget to fit into and its
+  // calculation columns must keep the width GROUP_CONCAT declares
+  bool hasOutTable = pStmt->targetDbName[0] != '\0' || pStmt->targetTabName[0] != '\0';
+  if (hasOutTable && !pColExists && pStmt->pCols) {
     // GROUP_CONCAT declares its result as wide as the maximum field length, which can push the
     // auto-derived output row over TSDB_MAX_BYTES_PER_ROW and get the stream rejected (#34504).
     // Clamp such columns to what the output row can actually hold; a real value that still exceeds

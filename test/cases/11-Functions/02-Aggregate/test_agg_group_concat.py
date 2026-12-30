@@ -322,7 +322,27 @@ class TestAggGroupConcat:
         self._declared_width_bound()
         self._stream_out_col_clamp()
         self._stream_out_col_clamp_nchar()
+        self._notify_only_width()
         tdStream.dropAllStreamsAndDbs()
+
+    def _notify_only_width(self):
+        self._prepare_db("db_gc_notify_only")
+        tdSql.execute("create table src (ts timestamp, a varchar(16), b varchar(16))")
+
+        tdSql.query("select * from information_schema.ins_snodes")
+        if tdSql.queryRows == 0:
+            tdSql.execute("create snode on dnode 1")
+
+        # a calc-notify-only stream has no output table, so its group_concat columns must keep the
+        # width they declare instead of being clamped to an output row budget
+        tdSql.query("describe create stream s_notify count_window(1) from src stream_options(CALC_NOTIFY_ONLY) notify('ws://localhost:12345') on(window_close) as select last(ts) as ts, group_concat(a, ',') as ga, group_concat(b, ',') as gb from src")
+        widths = {}
+        for i in range(tdSql.queryRows):
+            widths[tdSql.getData(i, 0)] = tdSql.getData(i, 2)
+        assert widths.get("ga") == 65515, f"notify-only group_concat column must not be clamped, got {widths}"
+        assert widths.get("gb") == 65515, f"notify-only group_concat column must not be clamped, got {widths}"
+
+        tdLog.info("test_notify_only_width passed")
 
     def _declared_width_bound(self):
         self._prepare_db("db_gc_declared")
