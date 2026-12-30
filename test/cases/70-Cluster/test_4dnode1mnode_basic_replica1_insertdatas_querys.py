@@ -28,12 +28,13 @@ class Test4dnode1mnodeBasicReplica1InsertdatasQuerys:
         tdLog.debug(f"start to excute {__file__}")
         cls.mnode_list = {}
         cls.dnode_list = {}
-        cls.ts = 1483200000000
         cls.db_name ='testdb'
         cls.replicaVar = 1 
         cls.vgroups = 1
         cls.tb_nums = 10 
         cls.row_nums = 100
+        # Keep all rows in the recent past within the default KEEP window.
+        cls.ts = int(time.time() * 1000) - cls.row_nums * 1000
         cls.query_times = 10  
 
     def check_setup_cluster_status(self):
@@ -270,7 +271,7 @@ class Test4dnode1mnodeBasicReplica1InsertdatasQuerys:
         5. Create 1 super table and 1 normal table
         6. Create 5 subtables using super table
         7. Ensure above tables created success
-        8. Insert each subtable 100 rows data
+        8. Insert 100 rows into each of 10 subtables using a runtime timestamp baseline
         9. Ensure above insert success by query
         10. Check vgroups info , ensure each vgroup only has 1 leader role
         11. Wait for database readiness and schema creation before querying stables
