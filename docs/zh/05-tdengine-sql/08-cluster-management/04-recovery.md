@@ -30,7 +30,7 @@ KILL TRANSACTION trans_id;
 
 `trans_id` 可通过 [`SHOW TRANSACTIONS`](../09-system-info/03-show.md#show-transactions) 获取。
 
-取消流重载前，请确认事务阶段和 `killable` 列。要取消整个批次，请使用父事务 ID。若单流事务已进入确认旧触发器恢复的阶段，此命令可能使流停在旧计划上。详见[重载流计算计划](../../07-stream-processing/operations/reload.md#cancel)。
+取消流重载前，请确认事务阶段和 `killable` 列。要取消整个批次，请使用父事务 ID。若单流事务已进入确认旧触发器恢复的阶段，此命令可能使流停在旧计划上。详见[重载流计算计划](../../07-stream-processing/06-operations/04-reload.md#cancel)。
 
 ## 重置客户端缓存
 

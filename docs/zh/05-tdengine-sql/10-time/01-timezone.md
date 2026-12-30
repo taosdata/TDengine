@@ -374,7 +374,7 @@ INTERVAL(2w)   -- 双周窗口
 
 `CREATE STREAM` 会把时区和一周起始日写入流定义。之后日、周、月、季、年等自然时间边界都按这两项计算。停止后再启动、进程重启、故障切换、导出后再恢复，都继续使用创建时保存的值。修改当前连接、客户端或服务端的时区，不会改变已经创建的流。查询语句以及 `SET TIMEZONE`、`SET FIRST_DAY_OF_WEEK` 的既有行为不变。`CREATE TSMA` 不使用本节的配置方式。
 
-建流语法见 [建流语法](../../07-stream-processing/reference/create-stream.md)。
+建流语法见 [建流语法](../../07-stream-processing/07-reference/01-create-stream.md)。
 
 ### 为流指定时区和一周起始日
 

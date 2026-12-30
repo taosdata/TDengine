@@ -750,7 +750,7 @@ EVENT_WINDOW START WITH c1 > 0 END WITH c2 < 10 TRUE_FOR(5s, START(COUNT 2), END
 
 **按时长开窗的完整数据示例**
 
-使用[流计算 TRUE_FOR 配置示例](../../07-stream-processing/triggers/event.md#true_for-配置示例)中的 `true_for_demo.sensor` 表及七行输入数据，可以直接查询：
+使用[流计算 TRUE_FOR 配置示例](../../07-stream-processing/02-triggers/07-event.md#true_for-配置示例)中的 `true_for_demo.sensor` 表及七行输入数据，可以直接查询：
 
 ```sql
 SELECT
