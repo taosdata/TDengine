@@ -337,7 +337,7 @@ From the client application's perspective, the following factors should be consi
    - Parameter binding writes are more efficient than raw SQL writes, as they avoid SQL parsing.  
    - SQL writes without automatic table creation are more efficient than those with automatic table creation, as the latter requires frequent table existence checks.  
    - SQL writes are more efficient than schema-less writes, as schema-less writes enable automatic table creation and dynamic schema changes.  
-6. **Order Preservation**: Data for the same sub-table must be submitted in ascending order of timestamps. Out-of-order data causes additional sorting operations on the server, impacting write performance.  
+6. **Order Preservation**: Data for the same sub-table must be submitted in ascending order of timestamps. Out-of-order data causes additional sorting operations on the server, impacting write performance. For how to find out-of-order data, see [Analyzing Out-of-Order Writes](../12-operations-and-tooling/02-operations/13-analysis-and-debug/07-disorder-analysis.md).  
 7. **Enabling Compression**: When network bandwidth is a bottleneck or there is significant data duplication, enabling compression can effectively improve overall performance.  
 
 Client applications should fully and appropriately utilize these factors. For example, choosing parameter binding, pre-creating sub-tables, writing to a single table (or sub-table) in each batch, and configuring batch size and concurrent thread count through testing to achieve the optimal write speed for the current system.  

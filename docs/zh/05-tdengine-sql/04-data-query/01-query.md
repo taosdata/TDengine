@@ -614,7 +614,7 @@ SELECT COUNT(*) FROM meters
     AND _recv_time < '2026-11-20 01:00:00';
 ```
 
-- 接收时间与数据自身的时间戳 `ts` 无关：`ts` 由写入端决定，实时写入时二者接近，历史数据补录时可能相差很大；判断链路延迟时应同时限定 `ts` 与 `_recv_time` 的范围。
+- 接收时间与数据自身的时间戳 `ts` 无关：`ts` 由写入端决定，实时写入时二者接近，历史数据补录时可能相差很大；判断链路延迟时应同时限定 `ts` 与 `_recv_time` 的范围。查询示例见 [乱序数据分析与排查](../../12-operations-and-tooling/02-operations/13-analysis-and-debug/07-disorder-analysis.md)。
 - 同一写入请求内所有行的取值相同；相同主键覆盖写入时，更新为新请求的接收时间。
 - 开启之前写入的历史行读出 `NULL`。
 - `SELECT *`、`DESCRIBE` 不显示该列；隐藏列由服务端生成，用户不能写入。

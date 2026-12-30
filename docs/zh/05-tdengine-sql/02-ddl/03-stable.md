@@ -276,7 +276,7 @@ SELECT tbname, ts, _recv_time FROM meters
   WHERE _recv_time >= '2026-11-20 00:00:00' AND _recv_time < '2026-11-20 01:00:00';
 ```
 
-开启后，该超级表及其全部子表写入的每一行都会记录一个服务端接收时间，可通过伪列 `_recv_time` 查询。接收时间与数据自身的时间戳 `ts` 无关，历史补录数据的 `_recv_time - ts` 不代表链路延迟；开启之前写入的历史行读出 `NULL`。开启或关闭超级表选项时，各 vgroup 依次生效，变更完成后再查询或对账。
+开启后，该超级表及其全部子表写入的每一行都会记录一个服务端接收时间，可通过伪列 `_recv_time` 查询。接收时间与数据自身的时间戳 `ts` 无关，历史补录数据的 `_recv_time - ts` 不代表链路延迟；开启之前写入的历史行读出 `NULL`。开启或关闭超级表选项时，各 vgroup 依次生效，变更完成后再查询或对账。如需用接收时间排查乱序，见 [乱序数据分析与排查](../../12-operations-and-tooling/02-operations/13-analysis-and-debug/07-disorder-analysis.md)。
 
 ### 超级表查询
 
