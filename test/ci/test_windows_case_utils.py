@@ -34,6 +34,7 @@ from windows_case_utils import (
     selection_contains_fq, FQ_SMOKE_CASES, windows_task_manifest, windows_fq_task_manifest,
     is_pytest_collection_skip,
     is_pytest_only_skip,
+    xnode_mock_mode,
 )
 
 
@@ -1021,7 +1022,11 @@ class TestVisualStudioEnvironment(unittest.TestCase):
                          "fail": Mock(side_effect=RuntimeError("missing environment"))}
             exec(compile(ast.Module(body=[function], type_ignores=[]), str(source), "exec"), namespace)
             actual = namespace["visual_studio_environment"]()
-        self.assertEqual(actual, {"PATH": payload["Path"], "CI_MERGE_REQUEST_DESCRIPTION": description})
+        self.assertEqual(actual, {
+            "PATH": payload["Path"],
+            "CI_MERGE_REQUEST_DESCRIPTION": description,
+            "WIN_VCVARS": str(vcvars),
+        })
         self.assertNotIn("MB_CUR_MAX", actual)
 
 
@@ -2032,8 +2037,39 @@ class TestWindowsCaseUtils(unittest.TestCase):
                 self.assertFalse(is_federated_query_command("pytest " + path))
                 self.assertTrue(is_federated_query_command(
                     "env FQ_REQUIRED_SERVICES=mysql pytest " + path))
-        for path in ("cases/42-Xnode/test_xnode.py", "cases/81-Tools/05-Valgrind/test_valgrind_basic1.py"):
-            self.assertTrue(is_excluded_command("pytest " + path, exclusions, "full"))
+        self.assertFalse(is_excluded_command(
+            "pytest cases/42-Xnode/test_xnode.py", exclusions, "full"))
+        self.assertTrue(is_excluded_command(
+            "pytest cases/81-Tools/05-Valgrind/test_valgrind_basic1.py", exclusions, "full"))
+
+    def test_xnode_mock_mode_is_read_from_the_selected_case(self):
+        with tempfile.TemporaryDirectory() as directory:
+            test_dir = Path(directory)
+            case_dir = test_dir / "cases" / "42-Xnode"
+            case_dir.mkdir(parents=True)
+            (case_dir / "test_mock.py").write_text(
+                'XNODED_CI_MOCK_MODE = "busy"\n',
+                encoding="utf-8",
+            )
+            (case_dir / "test_plain.py").write_text(
+                "def test_plain():\n    pass\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(
+                xnode_mock_mode("pytest cases/42-Xnode/test_mock.py", test_dir),
+                "busy",
+            )
+            self.assertEqual(
+                xnode_mock_mode(
+                    "pytest cases/42-Xnode/test_mock.py::TestXnode::test_case",
+                    test_dir,
+                ),
+                "busy",
+            )
+            self.assertEqual(
+                xnode_mock_mode("pytest cases/42-Xnode/test_plain.py", test_dir),
+                "",
+            )
 
     def test_explicit_windows_task_file_is_bounded_to_ci(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -2254,12 +2290,14 @@ class TestWindowsFrameworkPortability(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             sim, saved = root / "sim", root / "saved"
-            for node in ("dnode1", "dnode2"):
+            for node in ("dnode1", "dnode2", "psim"):
                 for section in ("cfg", "log", "data"):
                     (sim / node / section).mkdir(parents=True)
                 (sim / node / "cfg/taos.cfg").write_text("firstEp localhost:6030")
                 (sim / node / "log/taosdlog.0").write_text("SHOW db.streams received")
                 (sim / node / "data/sdb.data").write_bytes(b"database payload")
+            (sim / "psim-other/log").mkdir(parents=True)
+            (sim / "psim-other/log/unrelated.log").write_text("another client")
             outside = root / "other-task.log"
             outside.write_text("unrelated server")
             if os.name != "nt":
@@ -2267,15 +2305,16 @@ class TestWindowsFrameworkPortability(unittest.TestCase):
                 (sim / "dnode1/log/data-alias").symlink_to(sim / "dnode1/data", target_is_directory=True)
             preserve(str(sim), str(saved))
             shutil.rmtree(sim)
-            self.assertEqual(len(list(saved.rglob("*.*"))), 4)
-            for node in ("dnode1", "dnode2"):
+            self.assertEqual(len(list(saved.rglob("*.*"))), 6)
+            for node in ("dnode1", "dnode2", "psim"):
                 self.assertEqual((saved / node / "log/taosdlog.0").read_text(), "SHOW db.streams received")
                 self.assertTrue((saved / node / "cfg/taos.cfg").is_file())
                 self.assertFalse((saved / node / "data").exists())
             self.assertFalse((saved / "dnode1/log/unrelated.log").exists())
+            self.assertFalse((saved / "psim-other").exists())
             with patch.object(shutil, "copy2", side_effect=PermissionError("locked diagnostic")):
                 preserve(str(saved), str(root / "locked"))
-            self.assertEqual(logger.warning.call_count, 4)
+            self.assertEqual(logger.warning.call_count, 6)
             preserve(str(root / "missing"), str(root / "unused"))
 
     def test_startup_log_follows_replacement_and_truncation(self):
@@ -2707,6 +2746,29 @@ class TestWindowsForceStop(unittest.TestCase):
 
 
 class TestWindowsFinalization(unittest.TestCase):
+    def test_crash_artifacts_preserve_current_dumps_without_truncation(self):
+        import run_windows_ci as ci
+
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            bin_dir = root / "bin"
+            bin_dir.mkdir()
+            stale = bin_dir / "taosd_20261215_010000.dmp"
+            stale.write_bytes(b"old dump")
+            os.utime(stale, (1, 1))
+            (bin_dir / "taos_20261216_010000.dmp").write_bytes(b"other executable")
+            dump = bin_dir / "taosd_20261216_010000.dmp"
+            data = bytes(range(256)) * 16
+            dump.write_bytes(data)
+            stack = bin_dir / "taosd_20261216_010000_stack.log"
+            stack.write_bytes(b"ExceptionCode: 0xC0000005")
+            runner = root / "runner"
+
+            ci.preserve_taosd_crash_files(bin_dir, runner, 2)
+            self.assertEqual({p.name for p in runner.iterdir()}, {stack.name, dump.name})
+            self.assertEqual((runner / stack.name).read_bytes(), stack.read_bytes())
+            self.assertEqual((runner / dump.name).read_bytes(), data)
+
     def test_packaging_checks_receive_visual_studio_tools_and_allocator_paths(self):
         import run_windows_ci as ci
 
@@ -2754,9 +2816,11 @@ class TestWindowsFinalization(unittest.TestCase):
              patch.object(ci, "run", return_value=SimpleNamespace(returncode=0)), \
              patch.object(ci, "stop_processes", side_effect=RuntimeError("cleanup timeout")), \
              patch.object(ci, "stop_build_processes") as stop_build, \
+             patch.object(ci, "preserve_taosd_crash_files") as preserve_crash, \
              patch.object(ci, "collect_artifacts") as collect:
             self.assertEqual(ci.main(), 1)
             stop_build.assert_called_once()
+            preserve_crash.assert_called_once()
             collect.assert_called_once()
 
     def test_influx_cleanup_preserves_existing_instances_and_reused_pids(self):

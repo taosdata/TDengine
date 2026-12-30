@@ -25,6 +25,7 @@
 #include "parInt.h"
 #include "parToken.h"
 #include "parUtil.h"
+#include "tglobal.h"
 #include "tname.h"
 #include "ttime.h"
 
@@ -182,7 +183,29 @@ next_value:
     if (MATCH(TK_NK_LP)) {
       ADVANCE();
       if (!MATCH(TK_NK_RP)) {
-        RETURN_EXPECTING("`)`");
+        if (!MATCH(TK_NK_INTEGER)) {
+          RETURN_EXPECTING("`)`");
+        }
+        // Accept only fsp 0..6 here, so the fallback reports the same parameter
+        // error as the full parser instead of deferring it to translation.
+        int64_t fsp = 0;
+        bool    fspValid = token.n > 0;
+        for (int32_t i = 0; fspValid && i < token.n; ++i) {
+          if (token.z[i] < '0' || token.z[i] > '9') {
+            fspValid = false;
+          } else {
+            fsp = fsp * 10 + (token.z[i] - '0');
+            fspValid = fsp <= 6;
+          }
+        }
+        if (!fspValid) {
+          (void)snprintf(pCtx->buf, sizeof(pCtx->buf), "Invalid parameter data type : %s", "now");
+          return TSDB_CODE_FUNC_FUNTION_PARA_TYPE;
+        }
+        ADVANCE();
+        if (!MATCH(TK_NK_RP)) {
+          RETURN_EXPECTING("`)`");
+        }
       }
       ADVANCE();
     }
@@ -647,7 +670,7 @@ static int32_t analyseSemantic(SParseContext* pCxt, SQuery* pQuery, SParseMetaCa
     code = translate(pCxt, pQuery, pMetaCache);
   }
   if (TSDB_CODE_SUCCESS == code) {
-    code = calculateConstant(pCxt, pQuery);
+    code = calculateConstant(pCxt, pQuery, NULL);
   }
   return code;
 }
@@ -831,11 +854,225 @@ int32_t qParseSql(SParseContext* pCxt, SQuery** pQuery) {
   return code;
 }
 
+/*
+ * A column-range sample is requested only when parallel execution is enabled and the statement
+ * groups or partitions by exactly one plain ordinary column of one native table, or orders by
+ * one plain ascending ordinary column. The sampled domain then decides, at plan time, between
+ * the value-range and the hash output routing, and gives a multi-task sort one shared domain.
+ */
+static bool paraHintEnablesParallel(const SSelectStmt* pSelect) {
+  if (NULL == pSelect->pHint) {
+    return false;
+  }
+  SNode* pNode = NULL;
+  FOREACH(pNode, pSelect->pHint) {
+    if (NULL == pNode || QUERY_NODE_HINT != nodeType(pNode)) {
+      continue;
+    }
+    const SHintNode* pHint = (const SHintNode*)pNode;
+    if (HINT_PARA_CONTROL == pHint->option && NULL != pHint->value) {
+      const SParaControlHint* pControl = (const SParaControlHint*)pHint->value;
+      if (pControl->enabled) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+static const SColumnNode* paraSingleGroupKey(const SSelectStmt* pSelect) {
+  if (NULL != pSelect->pWindow || NULL != pSelect->pWindowList) {
+    return NULL;
+  }
+  if (NULL != pSelect->pGroupByList) {
+    if (1 != LIST_LENGTH(pSelect->pGroupByList)) {
+      return NULL;
+    }
+    SNode* pSetNode = nodesListGetNode(pSelect->pGroupByList, 0);
+    if (NULL == pSetNode || QUERY_NODE_GROUPING_SET != nodeType(pSetNode)) {
+      return NULL;
+    }
+    const SGroupingSetNode* pSet = (const SGroupingSetNode*)pSetNode;
+    if (GP_TYPE_NORMAL != pSet->groupingSetType || NULL == pSet->pParameterList ||
+        1 != LIST_LENGTH(pSet->pParameterList)) {
+      return NULL;
+    }
+    SNode* pExpr = nodesListGetNode(pSet->pParameterList, 0);
+    return (NULL != pExpr && QUERY_NODE_COLUMN == nodeType(pExpr)) ? (const SColumnNode*)pExpr : NULL;
+  }
+  if (NULL != pSelect->pPartitionByList) {
+    if (1 != LIST_LENGTH(pSelect->pPartitionByList)) {
+      return NULL;
+    }
+    SNode* pExpr = nodesListGetNode(pSelect->pPartitionByList, 0);
+    return (NULL != pExpr && QUERY_NODE_COLUMN == nodeType(pExpr)) ? (const SColumnNode*)pExpr : NULL;
+  }
+  return NULL;
+}
+
+/* A plain ascending single-column ORDER BY of an ungrouped, unwindowed SELECT. */
+static const SColumnNode* paraSingleOrderKey(const SSelectStmt* pSelect) {
+  if (NULL != pSelect->pWindow || NULL != pSelect->pWindowList || NULL != pSelect->pGroupByList ||
+      NULL != pSelect->pPartitionByList || NULL != pSelect->pLimit || NULL != pSelect->pSlimit) {
+    return NULL;
+  }
+  if (NULL == pSelect->pOrderByList || 1 != LIST_LENGTH(pSelect->pOrderByList)) {
+    return NULL;
+  }
+  SNode* pNode = nodesListGetNode(pSelect->pOrderByList, 0);
+  if (NULL == pNode || QUERY_NODE_ORDER_BY_EXPR != nodeType(pNode)) {
+    return NULL;
+  }
+  const SOrderByExprNode* pOrder = (const SOrderByExprNode*)pNode;
+  if (ORDER_ASC != pOrder->order || NULL == pOrder->pExpr ||
+      QUERY_NODE_COLUMN != nodeType(pOrder->pExpr)) {
+    return NULL;
+  }
+  const SColumnNode* pKey = (const SColumnNode*)pOrder->pExpr;
+  if (COLUMN_TYPE_TAG == pKey->colType || '\0' == pKey->colName[0]) {
+    return NULL;
+  }
+  return pKey;
+}
+
+/*
+ * Find the plain single-column group/partition key (or ascending ORDER BY key) of this SELECT,
+ * or of a derived table it reads from. A subquery wrapper (projection/scalar layer) hides the
+ * grouping table from the outer SELECT, but the flattened plan still groups that same
+ * base-table column; requesting its range lets a multi-vgroup scan use value-range sharding
+ * for the inner aggregate. The sort key request gives a multi-task scan one shared domain for
+ * value-range sort bounds.
+ */
+static bool paraFindColumnRangeTarget(const SSelectStmt* pSelect, const SColumnNode** ppKey,
+                                      const SRealTableNode** ppTable, bool* pSortKey) {
+  if (NULL == pSelect || NULL != pSelect->pSubQueries) {
+    return false;
+  }
+  const SColumnNode* pKey = paraSingleGroupKey(pSelect);
+  if (NULL != pKey && COLUMN_TYPE_TAG != pKey->colType && '\0' != pKey->colName[0] &&
+      NULL != pSelect->pFromTable && QUERY_NODE_REAL_TABLE == nodeType(pSelect->pFromTable)) {
+    *ppKey = pKey;
+    *ppTable = (const SRealTableNode*)pSelect->pFromTable;
+    *pSortKey = false;
+    return true;
+  }
+  const SColumnNode* pOrderKey = paraSingleOrderKey(pSelect);
+  if (NULL != pOrderKey && NULL != pSelect->pFromTable &&
+      QUERY_NODE_REAL_TABLE == nodeType(pSelect->pFromTable)) {
+    *ppKey = pOrderKey;
+    *ppTable = (const SRealTableNode*)pSelect->pFromTable;
+    *pSortKey = true;
+    return true;
+  }
+  if (NULL != pSelect->pFromTable && QUERY_NODE_TEMP_TABLE == nodeType(pSelect->pFromTable)) {
+    const STempTableNode* pTemp = (const STempTableNode*)pSelect->pFromTable;
+    if (NULL != pTemp->pSubquery && QUERY_NODE_SELECT_STMT == nodeType(pTemp->pSubquery)) {
+      return paraFindColumnRangeTarget((const SSelectStmt*)pTemp->pSubquery, ppKey, ppTable, pSortKey);
+    }
+  }
+  return false;
+}
+
+/* Locate the first real table in a FROM tree and report whether the statement joins sources. */
+static bool paraFindJoinTable(const SNode* pFrom, const SRealTableNode** ppTable, bool* pHasJoin) {
+  if (NULL == pFrom) {
+    return false;
+  }
+  if (QUERY_NODE_REAL_TABLE == nodeType((SNode*)pFrom)) {
+    if (NULL == *ppTable) {
+      *ppTable = (const SRealTableNode*)pFrom;
+    }
+    return true;
+  }
+  if (QUERY_NODE_TEMP_TABLE == nodeType((SNode*)pFrom)) {
+    const STempTableNode* pTemp = (const STempTableNode*)pFrom;
+    if (NULL != pTemp->pSubquery && QUERY_NODE_SELECT_STMT == nodeType(pTemp->pSubquery)) {
+      return paraFindJoinTable(((const SSelectStmt*)pTemp->pSubquery)->pFromTable, ppTable, pHasJoin);
+    }
+    return false;
+  }
+  if (QUERY_NODE_JOIN_TABLE == nodeType((SNode*)pFrom)) {
+    const SJoinTableNode* pJoin = (const SJoinTableNode*)pFrom;
+    *pHasJoin = true;
+    bool left = paraFindJoinTable(pJoin->pLeft, ppTable, pHasJoin);
+    bool right = paraFindJoinTable(pJoin->pRight, ppTable, pHasJoin);
+    return left || right;
+  }
+  return false;
+}
+
+static int32_t addColumnRangeReq(SParseContext* pCxt, SQuery* pQuery, struct SCatalogReq* pCatalogReq) {
+  if (NULL == pQuery || NULL == pCatalogReq || NULL == pQuery->pRoot ||
+      QUERY_NODE_SELECT_STMT != nodeType(pQuery->pRoot)) {
+    return TSDB_CODE_SUCCESS;
+  }
+  SSelectStmt* pSelect = (SSelectStmt*)pQuery->pRoot;
+  if (NULL != pSelect->pSubQueries || (!tsQueryParaAutoEnable && !paraHintEnablesParallel(pSelect))) {
+    return TSDB_CODE_SUCCESS;
+  }
+  const SColumnNode* pKey = NULL;
+  const SRealTableNode* pRealTable = NULL;
+  const char*        rangeCol = NULL;
+  bool               sortKeyTarget = false;
+  bool               timeRangeTarget = false;
+  if (paraFindColumnRangeTarget(pSelect, &pKey, &pRealTable, &sortKeyTarget)) {
+    rangeCol = pKey->colName;
+  } else if (NULL != pSelect->pWindow && NULL != pSelect->pFromTable) {
+    /*
+     * A super-table merge join rewrites its scan producer into aligned time windows. Request
+     * the primary timestamp domain so the planner can place the interior windows on the data
+     * instead of splitting the unbounded scan range evenly. Tables whose timestamp column is
+     * not named ts simply return no sample and leave the duration-anchored fallback.
+     */
+    bool hasJoin = false;
+    if (!paraFindJoinTable(pSelect->pFromTable, &pRealTable, &hasJoin) || !hasJoin ||
+        NULL == pRealTable) {
+      return TSDB_CODE_SUCCESS;
+    }
+    rangeCol = "ts";
+    timeRangeTarget = true;
+  } else {
+    return TSDB_CODE_SUCCESS;
+  }
+  const STableNode* pTable = &pRealTable->table;
+  if (NULL != pRealTable->pMeta &&
+      (pRealTable->pMeta->virtualStb ||
+       TSDB_VIRTUAL_NORMAL_TABLE == pRealTable->pMeta->tableType ||
+       TSDB_VIRTUAL_CHILD_TABLE == pRealTable->pMeta->tableType)) {
+    return TSDB_CODE_SUCCESS;
+  }
+  const char*       db = pTable->dbName[0] != '\0' ? pTable->dbName : pCxt->db;
+  if (NULL == db || '\0' == db[0] || '\0' == pTable->tableName[0]) {
+    return TSDB_CODE_SUCCESS;
+  }
+
+  if (NULL == pCatalogReq->pTableRanges) {
+    pCatalogReq->pTableRanges = taosArrayInit(1, sizeof(STableRangeReq));
+    if (NULL == pCatalogReq->pTableRanges) {
+      return terrno;
+    }
+  }
+
+  STableRangeReq req = {0};
+  toName(pCxt->acctId, db, pTable->tableName, &req.name);
+  tstrncpy(req.colName, rangeCol, sizeof(req.colName));
+  req.flags = TABLE_COLUMN_RANGE_FLAG_DISTINCT |
+              (sortKeyTarget ? TABLE_COLUMN_RANGE_FLAG_SORT_KEY : 0) |
+              (timeRangeTarget ? TABLE_COLUMN_RANGE_FLAG_TIME_RANGE : 0);
+  if (NULL == taosArrayPush(pCatalogReq->pTableRanges, &req)) {
+    return terrno;
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
 static int32_t parseQuerySyntax(SParseContext* pCxt, SQuery** pQuery, struct SCatalogReq* pCatalogReq) {
   SParseMetaCache metaCache = {0};
   int32_t         code = parseSqlSyntax(pCxt, pQuery, &metaCache);
   if (TSDB_CODE_SUCCESS == code) {
     code = buildCatalogReq(&metaCache, pCatalogReq);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    code = addColumnRangeReq(pCxt, *pQuery, pCatalogReq);
   }
   destoryParseMetaCache(&metaCache, true);
   return code;
@@ -934,6 +1171,7 @@ void destoryCatalogReq(SCatalogReq* pCatalogReq) {
   taosArrayDestroy(pCatalogReq->pVStbRefDbs);
   taosArrayDestroy(pCatalogReq->pExtSourceCheck);
   taosArrayDestroy(pCatalogReq->pExtTableMeta);
+  taosArrayDestroy(pCatalogReq->pTableRanges);
 }
 
 void tfreeSParseQueryRes(void* p) {
@@ -1123,15 +1361,9 @@ static int32_t setValueByBindParam2(SValueNode* pVal, TAOS_STMT2_BIND* pParam, v
     case TSDB_DATA_TYPE_TIMESTAMP: {
       // Auto-detect source precision from the magnitude of the int64 value.
       //
-      // The raw (unconverted) value is stored together with the detected source
-      // precision in pVal->node.resType.precision.  The actual conversion to the
-      // DB's target precision is deferred to translateValueImpl(), which runs
-      // after the statement is fully translated and SSelectStmt::precision is set.
       int64_t tsVal = *(int64_t*)pParam->buffer;
       pVal->node.resType.type = TSDB_DATA_TYPE_TIMESTAMP;
       pVal->node.resType.bytes = tDataTypes[TSDB_DATA_TYPE_TIMESTAMP].bytes;
-      // deferred; normalized to statement precision during translateWhere(),
-      // before getQueryTimeRange derives pSelect->timeRange
       pVal->node.resType.precision = inferTimestampPrecision(tsVal);
       pVal->datum.i = tsVal;
       *(int64_t*)&pVal->typeData = tsVal;
@@ -1172,9 +1404,7 @@ int32_t qStmtBindParams2(SQuery* pQuery, TAOS_STMT2_BIND* pParams, int32_t colId
     code = setValueByBindParam2((SValueNode*)taosArrayGetP(pQuery->pPlaceholderValues, colIdx), pParams, charsetCxt);
   }
 
-  if (TSDB_CODE_SUCCESS == code && (colIdx < 0 || colIdx + 1 == pQuery->placeholderNum)) {
-    code = qStmtRefreshQuery2(pQuery);
-  }
+  // The caller refreshes the executable tree once the complete batch is bound.
   return code;
 }
 
@@ -1216,7 +1446,7 @@ int32_t qStmtParseQuerySql(SParseContext* pCxt, SQuery* pQuery, SMetaData* pMeta
 
   code = translate(pCxt, pQuery, &metaCache);
   if (TSDB_CODE_SUCCESS == code) {
-    code = calculateConstant(pCxt, pQuery);
+    code = calculateConstant(pCxt, pQuery, NULL);
   }
   destoryParseMetaCache(&metaCache, false);
   return code;

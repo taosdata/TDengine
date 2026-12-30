@@ -381,6 +381,124 @@ TEST(StreamTriggerMergerTest, DestroyDoesNotCallBorrowedSourceOps) {
 
 }  // namespace
 
+class StreamHistoryTimestampUnionTest : public ::testing::Test {
+ protected:
+  void TearDown() override {
+    stVtableMergerDestroy(&merger_);
+    taosArrayDestroy(refs_);
+    for (auto *metas : metas_) taosArrayDestroy(metas);
+  }
+
+  SSDataBlock *makeBlock(const std::vector<int64_t> &times) {
+    SSDataBlock *block = nullptr;
+    EXPECT_EQ(0, createDataBlock(&block));
+    SColumnInfoData ts = createColumnInfoData(TSDB_DATA_TYPE_TIMESTAMP, sizeof(int64_t), PRIMARYKEY_TIMESTAMP_COL_ID);
+    EXPECT_EQ(0, blockDataAppendColInfo(block, &ts));
+    EXPECT_EQ(0, blockDataEnsureCapacity(block, times.size()));
+    auto *col = static_cast<SColumnInfoData *>(taosArrayGet(block->pDataBlock, 0));
+    for (size_t i = 0; i < times.size(); ++i) {
+      EXPECT_EQ(0, colDataSetVal(col, i, reinterpret_cast<const char *>(&times[i]), false));
+    }
+    block->info.rows = times.size();
+    return block;
+  }
+
+  void checkUnion(const std::vector<std::vector<int64_t>> &sources, const std::vector<int64_t> &expected,
+                  bool windowPresenceOnly = false, size_t expectedFetches = 0, bool withWindowPresence = false) {
+    task_.virScanTsOnly = true;
+    merger_ = static_cast<SSTriggerVtableMerger *>(taosMemoryCalloc(1, sizeof(SSTriggerVtableMerger)));
+    ASSERT_NE(nullptr, merger_);
+    SSDataBlock *out = makeBlock({});
+    SFilterInfo *filter = nullptr;
+    ASSERT_EQ(0, stVtableMergerInit(merger_, &task_, &out, &filter, 1));
+    merger_->windowPresenceOnly = windowPresenceOnly;
+    refs_ = taosArrayInit(sources.size(), sizeof(SSTriggerTableColRef));
+    auto *tables = tSimpleHashInit(sources.size(), taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT));
+    ASSERT_NE(nullptr, tables);
+    for (size_t i = 0; i < sources.size(); ++i) {
+      SSTriggerTableColRef ref{};
+      ref.otbUid = i + 1;
+      ASSERT_NE(nullptr, taosArrayPush(refs_, &ref));
+      SSTriggerTableMeta table{};
+      table.tbUid = ref.otbUid;
+      table.pMetas = taosArrayInit(1, sizeof(SSTriggerMetaData));
+      metas_.push_back(table.pMetas);
+      SSTriggerMetaData meta{};
+      meta.skey = sources[i].front();
+      meta.ekey = sources[i].back();
+      meta.nrows = sources[i].size();
+      if (withWindowPresence) {
+        meta.pPresenceTimes = sources[i].data();
+        meta.presenceCount = sources[i].size();
+      }
+      ASSERT_NE(nullptr, taosArrayPush(table.pMetas, &meta));
+      ASSERT_EQ(0, tSimpleHashPut(tables, &table.tbUid, sizeof(table.tbUid), &table, sizeof(table)));
+    }
+    STimeWindow range{expected.front(), expected.back()};
+    ASSERT_EQ(0, stVtableMergerSetMergeInfo(merger_, &range, refs_));
+    ASSERT_EQ(0, stVtableMergerSetMetaDatas(merger_, tables));
+    tSimpleHashCleanup(tables);
+
+    std::vector<int64_t> actual;
+    size_t fetched = 0;
+    while (!IS_TRIGGER_VTABLE_MERGER_EMPTY(merger_)) {
+      ASSERT_EQ(0, stVtableMergerNextDataBlock(merger_, &out));
+      if (out != nullptr) {
+        ASSERT_GT(out->info.rows, 0);
+        auto *col = static_cast<SColumnInfoData *>(taosArrayGet(out->pDataBlock, 0));
+        const auto *ts = reinterpret_cast<const int64_t *>(col->pData);
+        actual.insert(actual.end(), ts, ts + out->info.rows);
+        ASSERT_LE(actual.size(), expected.size());
+      } else if (!IS_TRIGGER_VTABLE_MERGER_EMPTY(merger_)) {
+        SSTriggerMetaData *meta = nullptr;
+        SSTriggerTableColRef *ref = nullptr;
+        ASSERT_EQ(0, stVtableMergerGetMetaToFetch(merger_, &meta, &ref));
+        ASSERT_NE(nullptr, meta);
+        ASSERT_NE(nullptr, ref);
+        ASSERT_LT(fetched++, sources.size());
+        SSDataBlock *input = makeBlock(sources.at(ref->otbUid - 1));
+        ASSERT_EQ(0, stVtableMergerBindDataBlock(merger_, &input));
+        ASSERT_EQ(nullptr, input);
+      }
+    }
+    EXPECT_EQ(windowPresenceOnly ? expectedFetches : sources.size(), fetched);
+    EXPECT_EQ(expected, actual);
+  }
+
+  SStreamTriggerTask     task_{};
+  SSTriggerVtableMerger *merger_ = nullptr;
+  SArray                *refs_ = nullptr;
+  std::vector<SArray *>  metas_;
+};
+
+TEST_F(StreamHistoryTimestampUnionTest, PreservesRepeatedTicksAndDivergingTails) {
+  checkUnion({{1, 2, 3, 3, 5, 8, 10}, {1, 2, 3, 4, 5, 8}, {2, 4, 6, 7, 8, 9}},
+             {1, 2, 3, 3, 4, 5, 6, 7, 8, 9, 10});
+}
+
+TEST_F(StreamHistoryTimestampUnionTest, WindowPresenceUsesAllTimestampsFromTheFirstRead) {
+  checkUnion({{1, 2, 8}, {5, 6, 12}, {2, 15, 39}}, {1, 2, 5, 6, 8, 12, 15, 39}, true, 0, true);
+}
+
+TEST_F(StreamHistoryTimestampUnionTest, WindowPresenceClipsTimestampsToTheHistoryRange) {
+  checkUnion({{1, 5, 8, 12, 19}, {3, 9, 25}}, {5, 8, 9, 12}, true, 0, true);
+}
+
+TEST_F(StreamHistoryTimestampUnionTest, WindowPresenceFallsBackForLegacyMetadata) {
+  checkUnion({{1, 2, 8}, {1, 8}}, {1, 2, 8}, true, 1);
+}
+
+TEST_F(StreamHistoryTimestampUnionTest, SharedRunsCrossOutputBlockBoundary) {
+  std::vector<int64_t> times;
+  for (int64_t i = 1; i <= 4100; ++i) times.push_back(i);
+  std::vector<std::vector<int64_t>> sources(9, times);
+  sources[0].resize(4095);
+  sources[1].erase(sources[1].begin() + 4095);
+  sources.back().push_back(4101);
+  times.push_back(4101);
+  checkUnion(sources, times);
+}
+
 class StreamHistoryFilteredMergerTest : public ::testing::Test {
  protected:
   void SetUp() override {
@@ -509,6 +627,28 @@ class StreamHistoryFilteredMergerTest : public ::testing::Test {
   SArray                *metas_ = nullptr;
 };
 
+TEST_F(StreamHistoryFilteredMergerTest, ResumeAfterCompleteVirtualTick) {
+  task_.useVirtualTime = true;
+  constexpr int32_t page = STREAM_RETURN_ROWS_NUM;
+  Prepare({2 * page + 1});
+  SSDataBlock *output = nullptr;
+  for (int32_t start : {1, page + 1}) {
+    ExpectFetch(start);
+    Bind(start, page, false);
+    ASSERT_EQ(0, stVtableMergerNextDataBlock(merger_, &output));
+    ASSERT_EQ(nullptr, output);
+    ASSERT_FALSE(IS_TRIGGER_VTABLE_MERGER_EMPTY(merger_));
+  }
+  ExpectFetch(2 * page + 1);
+  Bind(2 * page + 1, 1, true);
+  ASSERT_EQ(0, stVtableMergerNextDataBlock(merger_, &output));
+  ASSERT_NE(nullptr, output);
+  EXPECT_EQ(1, output->info.rows);
+  auto *original = static_cast<SSTriggerMetaData *>(taosArrayGet(metas_, 0));
+  EXPECT_EQ(1, original->skey);
+  EXPECT_EQ(2 * page + 1, original->ekey);
+}
+
 TEST_F(StreamHistoryFilteredMergerTest, MultipleRawBatchesShareOneMetadataInterval) {
   Prepare({6});
   SSDataBlock *first = MakeBlock(1, 3, false);
@@ -631,17 +771,17 @@ class StreamRealtimeFilteredMergerTest : public StreamHistoryFilteredMergerTest 
     ASSERT_FALSE(HasFatalFailure());
     realtime_ = static_cast<SSTriggerNewVtableMerger *>(taosMemoryCalloc(1, sizeof(SSTriggerNewVtableMerger)));
     ASSERT_NE(realtime_, nullptr);
+    task_.pVirtTrigBlock = merger_->pDataBlock;
     ASSERT_EQ(stNewVtableMergerInit(realtime_, &task_, merger_->pDataBlock, pseudoCols_, condition_), 0);
     input_ = MakeBlock(1, 8193, true);
     ASSERT_NE(input_, nullptr);
-    ASSERT_EQ(taosObjPoolInit(&metaPool_, 1, sizeof(SSTriggerMetaData)), 0);
+    ASSERT_EQ(taosObjPoolInit(&metaPool_, 1, sizeof(SSTriggerWalMeta)), 0);
     ASSERT_EQ(taosObjPoolInit(&tablePool_, 1, sizeof(SSTriggerVirtualTableSliceRef)), 0);
     ASSERT_EQ(taosObjListInit(&metaList_, &metaPool_), 0);
     ASSERT_EQ(taosObjListInit(&tables_, &tablePool_), 0);
-    SSTriggerMetaData meta = {};
+    SSTriggerWalMeta meta = {};
     meta.skey = 1;
     meta.ekey = 8193;
-    meta.nrows = 8193;
     ASSERT_EQ(taosObjListAppend(&metaList_, &meta), 0);
     SSTriggerVirtualTableSliceRef table = {};
     table.virtualUid = 2;
@@ -699,6 +839,142 @@ TEST_F(StreamRealtimeFilteredMergerTest, ReleasesSkippedFilterResultsAndReturnsF
   EXPECT_EQ(*reinterpret_cast<const int64_t *>(colDataGetData(ts, start)), 8193);
   ASSERT_EQ(stNewVtableMergerNextDataBlock(realtime_, &output, &start, &end), 0);
   EXPECT_EQ(output, nullptr);
+}
+
+class StreamStateOriginMergerTest : public StreamRealtimeFilteredMergerTest {
+ protected:
+  void SetUp() override {
+    task_.triggerType = STREAM_TRIGGER_STATE;
+    task_.stateStartTrueForInfo.trueForType = TRUE_FOR_COUNT_ONLY;
+    task_.stateStartTrueForInfo.count = 2;
+    StreamRealtimeFilteredMergerTest::SetUp();
+  }
+};
+
+TEST_F(StreamStateOriginMergerTest, FilterKeepsOriginAlignedWithOutputRow) {
+  ASSERT_TRUE(realtime_->trackRowOrigins);
+  SSDataBlock *output = nullptr;
+  int32_t start = 0, end = 0;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, stNewVtableMergerNextDataBlock(realtime_, &output, &start, &end));
+  ASSERT_NE(nullptr, output);
+  ASSERT_EQ(1, end - start);
+  ASSERT_EQ(1, taosArrayGetSize(realtime_->pRowOrigins));
+  const auto *origin = static_cast<const SSTriggerVtableRowOrigin *>(taosArrayGet(realtime_->pRowOrigins, 0));
+  ASSERT_NE(nullptr, origin);
+  EXPECT_EQ(0, origin->rowIndex);
+  EXPECT_EQ(0, origin->version);
+  EXPECT_EQ(STRIGGER_READER_KIND_EXTERNAL, origin->readerKey.readerKind);
+  EXPECT_EQ(1U, origin->readerKey.stableReaderId);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, stNewVtableMergerNextDataBlock(realtime_, &output, &start, &end));
+  EXPECT_EQ(nullptr, output);
+  EXPECT_EQ(0, taosArrayGetSize(realtime_->pRowOrigins));
+}
+
+TEST_F(StreamStateOriginMergerTest, CalcMergerDoesNotTrackTriggerOrigins) {
+  auto *calc = static_cast<SSTriggerNewVtableMerger *>(taosMemoryCalloc(1, sizeof(SSTriggerNewVtableMerger)));
+  ASSERT_NE(nullptr, calc);
+  SSDataBlock *calcShape = MakeBlock(0, 0, false);
+  ASSERT_NE(nullptr, calcShape);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, stNewVtableMergerInit(calc, &task_, calcShape, pseudoCols_, nullptr));
+  EXPECT_FALSE(calc->trackRowOrigins);
+  EXPECT_EQ(nullptr, calc->pRowOrigins);
+  stNewVtableMergerDestroy(&calc);
+  blockDataDestroy(calcShape);
+}
+
+TEST_F(StreamStateOriginMergerTest, SameTimestampRetainsBothReaderOrigins) {
+  SSDataBlock *second = MakeBlock(8193, 1, true);
+  ASSERT_NE(nullptr, second);
+  SSTriggerReaderDataKey secondKey = stTriggerReaderDataKey(STRIGGER_READER_KIND_EXTERNAL, 2, 2);
+  SSTriggerVirtualTableSliceRef table = {};
+  table.virtualUid = 2;
+  table.readerKey = secondKey;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, taosObjListAppend(&tables_, &table));
+  SSTriggerTableColRef ref = *static_cast<SSTriggerTableColRef *>(taosArrayGet(refs_, 0));
+  ref.readerKey = secondKey;
+  ASSERT_NE(nullptr, taosArrayPush(refs_, &ref));
+  SSTriggerDataSlice slice = {};
+  slice.pDataBlock = second;
+  slice.endIdx = 1;
+  ASSERT_EQ(TSDB_CODE_SUCCESS,
+            tSimpleHashPut(slices_, &secondKey, sizeof(secondKey), &slice, sizeof(slice)));
+  ASSERT_EQ(TSDB_CODE_SUCCESS,
+            tSimpleHashPut(metaHash_, &secondKey, sizeof(secondKey), &metaList_, sizeof(metaList_)));
+
+  stNewVtableMergerReset(realtime_);
+  STimeWindow range = {};
+  range.skey = 1;
+  range.ekey = 8193;
+  ASSERT_EQ(TSDB_CODE_SUCCESS,
+            stNewVtableMergerSetData(realtime_, 2, 0, -1, &range, &tables_, refs_, metaHash_, slices_, nullptr,
+                                    false));
+  SSDataBlock *output = nullptr;
+  int32_t start = 0, end = 0;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, stNewVtableMergerNextDataBlock(realtime_, &output, &start, &end));
+  ASSERT_NE(nullptr, output);
+  ASSERT_EQ(1, end - start);
+  ASSERT_EQ(2, taosArrayGetSize(realtime_->pRowOrigins));
+  bool foundFirst = false, foundSecond = false;
+  for (int32_t index = 0; index < 2; ++index) {
+    const auto *origin = static_cast<const SSTriggerVtableRowOrigin *>(taosArrayGet(realtime_->pRowOrigins, index));
+    EXPECT_EQ(0, origin->rowIndex);
+    foundFirst |= origin->readerKey.stableReaderId == 1;
+    foundSecond |= origin->readerKey.stableReaderId == 2;
+  }
+  EXPECT_TRUE(foundFirst);
+  EXPECT_TRUE(foundSecond);
+  stNewVtableMergerReset(realtime_);
+  blockDataDestroy(second);
+}
+
+TEST_F(StreamStateOriginMergerTest, InternalWalOriginUsesVersionColumnAfterFilter) {
+  stNewVtableMergerReset(realtime_);
+  blockDataDestroy(input_);
+  input_ = MakeBlock(1, 8193, true);
+  ASSERT_NE(nullptr, input_);
+  SColumnInfoData version = createColumnInfoData(TSDB_DATA_TYPE_BIGINT, sizeof(int64_t), 2);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, blockDataAppendColInfo(input_, &version));
+  auto *versionCol = static_cast<SColumnInfoData *>(taosArrayGet(input_->pDataBlock, 2));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, colInfoDataEnsureCapacity(versionCol, 8193, false));
+  for (int32_t row = 0; row < 8193; ++row) {
+    int64_t walVersion = 17;
+    ASSERT_EQ(TSDB_CODE_SUCCESS,
+              colDataSetVal(versionCol, row, reinterpret_cast<const char *>(&walVersion), false));
+  }
+
+  SSTriggerReaderDataKey readerKey = stTriggerReaderDataKey(STRIGGER_READER_KIND_INTERNAL, 7, 1);
+  auto *table = static_cast<SSTriggerVirtualTableSliceRef *>(taosObjListGetHead(&tables_));
+  table->readerKey = readerKey;
+  auto *ref = static_cast<SSTriggerTableColRef *>(taosArrayGet(refs_, 0));
+  ref->readerKey = readerKey;
+  ref->otbVgId = 9;
+  auto *meta = static_cast<SSTriggerWalMeta *>(taosObjListGetHead(&metaList_));
+  meta->ver = 17;
+  SSTriggerDataSlice slice = {};
+  slice.pDataBlock = input_;
+  slice.endIdx = 8193;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, tSimpleHashPut(slices_, &readerKey, sizeof(readerKey), &slice, sizeof(slice)));
+  ASSERT_EQ(TSDB_CODE_SUCCESS,
+            tSimpleHashPut(metaHash_, &readerKey, sizeof(readerKey), &metaList_, sizeof(metaList_)));
+
+  STimeWindow range = {};
+  range.skey = 1;
+  range.ekey = 8193;
+  ASSERT_EQ(TSDB_CODE_SUCCESS,
+            stNewVtableMergerSetData(realtime_, 2, 0, -1, &range, &tables_, refs_, metaHash_, slices_, nullptr,
+                                    false));
+  SSDataBlock *output = nullptr;
+  int32_t start = 0, end = 0;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, stNewVtableMergerNextDataBlock(realtime_, &output, &start, &end));
+  ASSERT_NE(nullptr, output);
+  ASSERT_EQ(1, end - start);
+  ASSERT_EQ(1, taosArrayGetSize(realtime_->pRowOrigins));
+  const auto *origin = static_cast<const SSTriggerVtableRowOrigin *>(taosArrayGet(realtime_->pRowOrigins, 0));
+  ASSERT_NE(nullptr, origin);
+  EXPECT_EQ(0, origin->rowIndex);
+  EXPECT_EQ(17, origin->version);
+  EXPECT_EQ(9, origin->vgId);
+  EXPECT_EQ(STRIGGER_READER_KIND_INTERNAL, origin->readerKey.readerKind);
 }
 
 int main(int argc, char **argv) {
@@ -813,10 +1089,10 @@ TEST_F(StreamPeriodSnapshotSorterTest, WalVersionsDeduplicateOnlyTheSamePhysical
   block->info.rows = 4;
   SObjPool pool{};
   SObjList metas{};
-  ASSERT_EQ(0, taosObjPoolInit(&pool, 3, sizeof(SSTriggerMetaData)));
+  ASSERT_EQ(0, taosObjPoolInit(&pool, 3, sizeof(SSTriggerWalMeta)));
   ASSERT_EQ(0, taosObjListInit(&metas, &pool));
   for (int ver = 1; ver <= 3; ++ver) {
-    SSTriggerMetaData meta = {};
+    SSTriggerWalMeta meta = {};
     meta.skey = meta.ekey = 1;
     meta.ver = ver;
     ASSERT_EQ(0, taosObjListAppend(&metas, &meta));
@@ -863,10 +1139,10 @@ TEST_F(StreamPeriodSnapshotSorterTest, MergesPresentCellsAcrossVersionsOfTheSame
   input->info.rows = 6;
   SObjPool pool{};
   SObjList metas{};
-  ASSERT_EQ(0, taosObjPoolInit(&pool, 3, sizeof(SSTriggerMetaData)));
+  ASSERT_EQ(0, taosObjPoolInit(&pool, 3, sizeof(SSTriggerWalMeta)));
   ASSERT_EQ(0, taosObjListInit(&metas, &pool));
   for (int ver = 1; ver <= 3; ++ver) {
-    SSTriggerMetaData meta{};
+    SSTriggerWalMeta meta{};
     meta.skey = meta.ekey = 1;
     meta.ver = ver;
     ASSERT_EQ(0, taosObjListAppend(&metas, &meta));
@@ -1249,7 +1525,8 @@ class StreamAlignedMergerTest : public ::testing::Test {
 
   SColumnInfoData *column(int slot) { return static_cast<SColumnInfoData *>(taosArrayGet(block->pDataBlock, slot)); }
 
-  void expectFilteredRows(uint64_t uid, int ts, int temperature, int quality, int rawCount) {
+  void expectFilteredRows(uint64_t uid, int ts, int temperature, int quality, int rawCount,
+                          bool checkOrigins = false) {
     ASSERT_EQ(0, stTimeAlignRegisterTable(state, uid, 1));
     SSTimeAlignSeed *seed = nullptr;
     SArray          *bounds = taosArrayInit(1, sizeof(SSTimeAlignSourceBound));
@@ -1290,11 +1567,29 @@ class StreamAlignedMergerTest : public ::testing::Test {
     addEquality(quality, 1);
     addEquality(rawCount, 100);
     ASSERT_EQ(0, filterInitFromNode(predicate, &filter, 0, nullptr));
-    ASSERT_EQ(0, stVtableMergerAlignBlock(state, slots, uid, ts, filter, block, nullptr, 0));
+    SArray* origins = checkOrigins ? taosArrayInit(2, sizeof(SSTriggerVtableRowOrigin)) : nullptr;
+    if (checkOrigins) {
+      ASSERT_NE(nullptr, origins);
+      for (int32_t row = 0; row < 2; ++row) {
+        SSTriggerVtableRowOrigin origin = {};
+        origin.rowIndex = row;
+        origin.version = row + 10;
+        ASSERT_NE(nullptr, taosArrayPush(origins, &origin));
+      }
+    }
+    ASSERT_EQ(0, stVtableMergerAlignBlock(state, slots, uid, ts, filter, block, nullptr, 0, origins));
     ASSERT_EQ(1, block->info.rows);
     EXPECT_TRUE(colDataIsNull_s(column(temperature), 0));
     EXPECT_EQ(1000, *reinterpret_cast<const int64_t *>(colDataGetData(column(ts), 0)));
     EXPECT_EQ(100, *reinterpret_cast<const int32_t *>(colDataGetData(column(rawCount), 0)));
+    if (checkOrigins) {
+      ASSERT_EQ(1, taosArrayGetSize(origins));
+      const auto* origin = static_cast<const SSTriggerVtableRowOrigin*>(taosArrayGet(origins, 0));
+      ASSERT_NE(nullptr, origin);
+      EXPECT_EQ(0, origin->rowIndex);
+      EXPECT_EQ(11, origin->version);
+    }
+    taosArrayDestroy(origins);
     filterFreeInfo(filter);
     filter = nullptr;
     nodesDestroyNode(predicate);
@@ -1305,6 +1600,8 @@ class StreamAlignedMergerTest : public ::testing::Test {
 };
 
 TEST_F(StreamAlignedMergerTest, FilterConsumesAlignedRows) { expectFilteredRows(43, 0, 1, 2, 3); }
+
+TEST_F(StreamAlignedMergerTest, FilterKeepsSourceOfSecondRow) { expectFilteredRows(44, 0, 1, 2, 3, true); }
 
 TEST_F(StreamAlignedMergerTest, HistoryAndRealtimeSlotsAgree) {
   ASSERT_NO_FATAL_FAILURE(expectFilteredRows(16, 2, 0, 1, 3));
@@ -1340,3 +1637,21 @@ TEST_F(StreamAlignedMergerTest, FailedMiddleColumnCopyDoesNotPublishPartialRawSl
   blockDataDestroy(extracted);
 }
 }  // namespace
+
+TEST_F(StreamPeriodSnapshotSorterTest, RejectsSliceBeyondReusedWalBlockRows) {
+  SSDataBlock *block = nullptr;
+  ASSERT_EQ(0, createDataBlock(&block));
+  auto column = createColumnInfoData(TSDB_DATA_TYPE_TIMESTAMP, sizeof(int64_t), 1);
+  ASSERT_EQ(0, blockDataAppendColInfo(block, &column));
+  ASSERT_EQ(0, blockDataEnsureCapacity(block, 3));
+  block->info.rows = 3;
+  SSTriggerDataSlice slice = {};
+  slice.pDataBlock = block;
+  slice.endIdx = 6;
+  auto key = stTriggerReaderDataKey(STRIGGER_READER_KIND_INTERNAL, 7, 17);
+  STimeWindow range = {TSKEY_MIN, TSKEY_MAX};
+  EXPECT_EQ(TSDB_CODE_INVALID_PARA,
+            stNewTimestampSorterSetData(sorter_, &key, 0, -1, &range, nullptr, &slice, false));
+  EXPECT_FALSE(sorter_->inUse);
+  blockDataDestroy(block);
+}

@@ -126,11 +126,22 @@ if [ "$EXEC_OPTON" = "start" ]; then
   fi
   
 else
+  STOP_TIMEOUT=${TD_TEST_STOP_TIMEOUT:-120}
+  if ! [[ "$STOP_TIMEOUT" =~ ^[1-9][0-9]*$ ]]; then
+    echo "invalid TD_TEST_STOP_TIMEOUT: $STOP_TIMEOUT" >&2
+    exit 1
+  fi
+  STOP_DEADLINE=$((SECONDS + STOP_TIMEOUT))
   #relative path
   RCFG_DIR=sim/$NODE_NAME/cfg
   PID=`ps -efww | grep taosd | grep $RCFG_DIR | grep -v grep | awk '{print $2}'`
   while [ -n "$PID" ]
   do
+    if (( SECONDS >= STOP_DEADLINE )); then
+      echo "timed out stopping $NODE_NAME after ${STOP_TIMEOUT}s; remaining PID: $PID; logs: $LOG_DIR" >&2
+      ps -p "$(echo "$PID" | paste -sd, -)" -o pid,ppid,stat,args >&2
+      exit 1
+    fi
     if [ "$SIGNAL" = "SIGKILL" ]; then
       echo try to kill by signal SIGKILL
       kill -9 $PID

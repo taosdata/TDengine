@@ -34,6 +34,8 @@ typedef enum {
   TRANS_STOP_FUNC_SOD_ROLE_CHECK = 7,
   TRANS_STOP_FUNC_STREAM_RECALC = 8,
   TRANS_STOP_FUNC_STREAM_LIFECYCLE = 9,
+  TRANS_STOP_FUNC_STREAM_DROP_BATCH = 10,
+  TRANS_STOP_FUNC_STREAM_CREATE_MARKER = 11,
 } ETrnFunc;
 
 typedef enum {
@@ -76,6 +78,16 @@ void    mndCleanupTrans(SMnode *pMnode);
 STrans *mndAcquireTrans(SMnode *pMnode, int32_t transId);
 void    mndReleaseTrans(SMnode *pMnode, STrans *pTrans);
 
+// The management worker sets this non-persistent thread-local context around every item consumed by
+// the single mnode-write worker. XNode transaction entry points use it as a production fail-closed
+// guard; it is not an ownership flag and must never be serialized or used as a lifecycle state.
+bool mndWriteContextEnter(void);
+void mndWriteContextLeave(bool previous);
+bool mndWriteContextActive(void);
+
+// NOTE: mndTransCreate (and the following prepare/execute calls) MUST be called on the mnode write thread only.
+// From any other thread, post a message to the mnode write queue and create the trans in its handler.
+// See the comment at the definition in mndTrans.c for details.
 STrans *mndTransCreate(SMnode *pMnode, ETrnPolicy policy, ETrnConflct conflict, const SRpcMsg *pReq,
                        const char *opername);
 void    mndTransDrop(STrans *pTrans);
@@ -85,6 +97,7 @@ int32_t mndTransAppendRedolog(STrans *pTrans, SSdbRaw *pRaw);
 int32_t mndTransAppendGroupRedolog(STrans *pTrans, SSdbRaw *pRaw, int32_t groupId);
 int32_t mndTransAppendUndolog(STrans *pTrans, SSdbRaw *pRaw);
 int32_t mndTransAppendCommitlog(STrans *pTrans, SSdbRaw *pRaw);
+int32_t mndTransAppendCommitAction(STrans *pTrans, STransAction *pAction);
 int32_t mndTransAppendNullLog(STrans *pTrans);
 
 int32_t mndTransAppendRedoAction(STrans *pTrans, STransAction *pAction);
@@ -92,6 +105,7 @@ int32_t mndTransAppendUndoAction(STrans *pTrans, STransAction *pAction);
 void    mndTransSetRpcRsp(STrans *pTrans, void *pCont, int32_t contLen);
 void    mndTransSetCb(STrans *pTrans, ETrnFunc startFunc, ETrnFunc stopFunc, void *param, int32_t paramLen);
 void    mndTransSetDbName(STrans *pTrans, const char *dbname, const char *stbname);
+int32_t mndTransAddConflictDb(STrans *pTrans, const char *dbname);
 void    mndTransSetUserData(STrans *pTrans, void* data, int32_t dataLen);
 void    mndTransAddArbGroupId(STrans *pTrans, int32_t groupId);
 void    mndTransSetSerial(STrans *pTrans);
@@ -116,10 +130,21 @@ int32_t mndTransPrepare(SMnode *pMnode, STrans *pTrans);
 // Optional pSyncStarted is false until sync proposal is attempted. True does not imply success.
 int32_t mndTransPrepareWithSyncStatus(SMnode *pMnode, STrans *pTrans, bool *pSyncStarted);
 int32_t mndTransProcessRsp(SRpcMsg *pRsp);
+bool    mndReloadStepWasSkipped(const STransAction *action);
+int32_t mndRecordReloadStepResult(STransAction *action, const SRpcMsg *rsp);
+void    mndCopyReloadStepResult(STransAction *old, const STransAction *next);
 void    mndTransPullup(SMnode *pMnode);
 int32_t mndKillTrans(SMnode *pMnode, STrans *pTrans);
+#define MND_RELOAD_FORWARD_WAIT_MS 120000
+#define MND_RELOAD_ROLLBACK_REPLY_MS 30000
+#define MND_RELOAD_ACTION_RETRY_MS 30000
+int32_t mndRequestReloadCancel(SMnode *pMnode, STrans *pTrans);
+int32_t mndPersistReloadRecoveryStop(SMnode *mnode, const STrans *trans);
 void    mndTransExecute(SMnode *pMnode, STrans *pTrans, bool notSend);
 void    mndTransRefresh(SMnode *pMnode, STrans *pTrans);
+// Apply the committed row locally. Only mnode-write may advance XNode
+// decisions or reply to clients. Do not publish an apply index on failure.
+int32_t mndTransApplySync(SMnode *pMnode, STrans *pTrans);
 int32_t mndSetRpcInfoForDbTrans(SMnode *pMnode, SRpcMsg *pMsg, EOperType oper, const char *dbname);
 
 SSdbRaw *mndTransEncode(STrans *pTrans);

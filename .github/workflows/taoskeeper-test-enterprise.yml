@@ -20,6 +20,7 @@ on:
     branches:
       - "main"
       - "3.0"
+      - "dev"
       - "3.3.6"
     paths:
       - "tools/keeper/**"
@@ -28,6 +29,7 @@ on:
     branches:
       - "main"
       - "3.0"
+      - "dev"
       - "3.3.6"
     paths:
       - "tools/keeper/**"
@@ -52,14 +54,29 @@ jobs:
           sudo apt update -y
           sudo apt install -y build-essential cmake libgeos-dev
 
+      - name: Select TDengine nightly package
+        run: |
+          branch="${{ github.base_ref }}"
+          if [ -z "$branch" ]; then
+            branch="${{ github.ref_name }}"
+          fi
+          case "$branch" in
+            main) package="tsdb-nightly-main-linux-x64" ;;
+            dev) package="tsdb-nightly-dev-linux-x64" ;;
+            *) package="tsdb-nightly-3.0" ;;
+          esac
+          echo "TDENGINE_NIGHTLY_PACKAGE=$package" >> "$GITHUB_ENV"
+
       - name: Get TDengine
-        run: wget "${{ secrets.NIGHTLY_TDENGINE_ENTERPRISE_BASE_URL }}/tsdb-nightly-3.0.tar.gz?v=$(date +%s)" -O tsdb-nightly-3.0.tar.gz
+        env:
+          NIGHTLY_BASE_URL: ${{ secrets.NIGHTLY_TDENGINE_ENTERPRISE_BASE_URL }}
+        run: wget "${NIGHTLY_BASE_URL%/}/${TDENGINE_NIGHTLY_PACKAGE}.tar.gz?v=$(date +%s)" -O "${TDENGINE_NIGHTLY_PACKAGE}.tar.gz"
 
       - name: Install TDengine
         run: |
-          tar -zxf tsdb-nightly-3.0.tar.gz
-          rm -rf tsdb-nightly-3.0.tar.gz
-          cd tsdb-nightly-3.0
+          tar -zxf "${TDENGINE_NIGHTLY_PACKAGE}.tar.gz"
+          rm -f "${TDENGINE_NIGHTLY_PACKAGE}.tar.gz"
+          cd "${TDENGINE_NIGHTLY_PACKAGE}"
           sudo ./install.sh
 
       - name: Create taos.cfg

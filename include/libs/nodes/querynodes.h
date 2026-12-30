@@ -103,6 +103,7 @@ typedef struct SColumnNode {
   int32_t     resIdx;
   bool        hasDep;
   bool        hasRef;
+  bool        isDerivedPrimaryTs;  // Set for a derived parser timeline.
   union {
     uint8_t flags;
     struct {
@@ -178,6 +179,13 @@ typedef struct STargetNode {
 #define VALUE_FLAG_DEFERRED_QDURATION (1 << 7)
 #define VALUE_FLAG_DEFERRED_QUERY_TIME \
   (VALUE_FLAG_DEFERRED_QSTART | VALUE_FLAG_DEFERRED_QEND | VALUE_FLAG_DEFERRED_QDURATION)
+// The literal retains its SQL spelling until its context determines conversion.
+// Legacy signed tag values may include the sign in literal as well as in flag.
+#define VALUE_FLAG_BINARY_LITERAL         (1 << 9)
+#define VALUE_FLAG_BINARY_LITERAL_NUMERIC (1 << 10)
+#define VALUE_FLAG_BINARY_LITERAL_NEGATIVE (1 << 11)
+// A constant folded from an expression containing a binary literal.
+#define VALUE_FLAG_BINARY_LITERAL_RESULT   (1 << 12)
 
 #define IS_DURATION_VAL(_flag)    ((_flag)&VALUE_FLAG_IS_DURATION)
 #define IS_TIME_OFFSET_VAL(_flag) ((_flag)&VALUE_FLAG_IS_TIME_OFFSET)
@@ -204,6 +212,29 @@ typedef struct SValueNode {
   timezone_t tz;
   void*      charsetCxt;
 } SValueNode;
+
+static inline bool nodesIsByteBinaryLiteral(const SNode* pNode) {
+  if (pNode == NULL || nodeType(pNode) != QUERY_NODE_VALUE) return false;
+  const SValueNode* pValue = (const SValueNode*)pNode;
+  int8_t type = pValue->node.resType.type;
+  return (pValue->flag & (VALUE_FLAG_BINARY_LITERAL | VALUE_FLAG_BINARY_LITERAL_RESULT)) &&
+         (type == TSDB_DATA_TYPE_VARBINARY || IS_STR_DATA_BLOB(type));
+}
+
+static inline bool nodesIsBinaryLiteralDatum(const SValueNode* pNode) {
+  int8_t type = pNode->node.resType.type;
+  return nodeType(pNode) == QUERY_NODE_VALUE && pNode->translate && !pNode->isNull &&
+         (pNode->flag & (VALUE_FLAG_BINARY_LITERAL | VALUE_FLAG_BINARY_LITERAL_RESULT)) &&
+         (type == TSDB_DATA_TYPE_VARCHAR || type == TSDB_DATA_TYPE_NCHAR ||
+          type == TSDB_DATA_TYPE_VARBINARY || IS_STR_DATA_BLOB(type));
+}
+
+static inline bool nodesIsBinaryLiteralDecimal(const SValueNode* pNode) {
+  int8_t type = pNode->node.resType.type;
+  return nodeType(pNode) == QUERY_NODE_VALUE && pNode->translate && !pNode->isNull &&
+         (pNode->flag & (VALUE_FLAG_BINARY_LITERAL | VALUE_FLAG_BINARY_LITERAL_RESULT)) &&
+         (type == TSDB_DATA_TYPE_DECIMAL || type == TSDB_DATA_TYPE_DECIMAL64);
+}
 
 typedef struct SRemoteValueNode {
   SValueNode val;
@@ -269,6 +300,7 @@ typedef struct SCorrelatedSubqueryNode {
 } SCorrelatedSubqueryNode;
 
 #define VALUELIST_FLAG_VAL_UNSET      (1 << 0)
+#define VALUELIST_FLAG_TIMESTAMP_KEY  (1 << 1)
 
 
 typedef struct SRemoteListBounds {
@@ -370,6 +402,7 @@ typedef enum EHintOption {
   HINT_NO_CONCURRENT_LAST_SCAN,
   HINT_NO_GROUP_KEY_REUSE,
   HINT_NO_DECORRELATE,
+  HINT_PARA_CONTROL,
 } EHintOption;
 
 // A Hint parameter keeps the original token type and text for later consumers.
@@ -379,17 +412,118 @@ typedef struct SHintParam {
   char*    value;
 } SHintParam;
 
+typedef enum {
+  PARA_INPUT_AUTO = 0,
+  PARA_INPUT_TABLE,
+  PARA_INPUT_GROUP,
+  PARA_INPUT_TIME,
+  PARA_INPUT_DURATION,
+  PARA_INPUT_FILESET,
+  PARA_INPUT_STORAGE,
+  PARA_INPUT_COLUMN,
+  PARA_INPUT_TAG,
+  PARA_INPUT_UID,
+  PARA_INPUT_TBNAME,
+  /* Full-tree dimension names. Only KEY_HASH has an execution path in this milestone. */
+  PARA_INPUT_KEY_HASH,
+  PARA_INPUT_KEY_RANGE,
+  PARA_INPUT_TAG_VALUE,
+  PARA_INPUT_TAG_INDEX,
+  PARA_INPUT_BLOCK_RANGE,
+  PARA_INPUT_PARTITION_OUTPUT,
+} EParaInputDimension;
+
+/* Rule-local values for PARA_CONTROL. Each has* bit records whether the
+ * corresponding trailing argument was written rather than inherited. */
+typedef struct {
+  bool                hasMaxParaCount;
+  int32_t             maxParaCount;
+  bool                hasDimension;
+  EParaInputDimension dimension;
+  bool                hasMethod;
+  EParaExecMethod     method;
+  bool                hasForce;
+  bool                force;
+  bool                hasOutputMode;
+  EOutputShardMode    outputMode;
+  bool                hasFetchMode;
+  EParaFetchMode      fetchMode;
+  bool                hasAllowAdjust;
+  bool                allowAdjust;
+  /*
+   * Split this operator from its input subtree: the operator keeps its own stage and the input
+   * runs as a separate fragment, wherever a split path for this operator exists. It is a
+   * property of the operator, so it is written as one of the operator's own rule arguments.
+   */
+  bool                hasSplit;
+  bool                split;
+  /*
+   * Generic operator-local option string carried as one trailing rule argument
+   * ("key=value;key=value", optionally quoted). It keeps one-off knobs out of the positional
+   * grammar: the planner recognizes the keys it needs and ignores the rest, so new options do
+   * not change the rule syntax. Recognized today:
+   *   lo=<int64>;hi=<int64>        override the value-range domain of an aggregate key_range rule
+   *   bounds=<int64>,<int64>,...   explicit interior range boundaries (implies the shard count)
+   */
+  bool                hasOptionText;
+  char                optionText[1024];
+} SParaOperatorControl;
+
+typedef enum {
+  PARA_HINT_OPERATOR_SCAN = 0,
+  PARA_HINT_OPERATOR_INTERVAL,
+  PARA_HINT_OPERATOR_WINDOW,
+  PARA_HINT_OPERATOR_AGGREGATE,
+  PARA_HINT_OPERATOR_SORT,
+  PARA_HINT_OPERATOR_DISTINCT,
+  PARA_HINT_OPERATOR_JOIN,
+  PARA_HINT_OPERATOR_EXCHANGE,
+  PARA_HINT_OPERATOR_LOCAL_MERGE,
+  PARA_HINT_OPERATOR_PARTITION,
+} EParaHintOperator;
+
+/* Parsed operator rule kept in the PARA_CONTROL AST. pOrdinals owns
+ * SArray<int32_t>; allOperators and pOrdinals are mutually exclusive. */
+typedef struct {
+  EParaHintOperator     operatorType;
+  bool                  allOperators;
+  SArray*               pOrdinals;
+  SParaOperatorControl  control;
+} SParaOperatorRuleHint;
+
+typedef struct {
+  int32_t             paramNum;
+  bool                specified;
+  bool                enabled;
+  int32_t             requestedParaCount;
+  EParaInputDimension dimension;
+  EParaExecMethod     method;
+  bool                force;
+  EOutputShardMode    outputMode;
+  EParaFetchMode      fetchMode;
+  bool                allowAdjust;
+  bool                forceDownstreamSameNode;
+  char*               rawRules;
+  SArray*             pOperatorRules;  // SArray<SParaOperatorRuleHint>
+} SParaControlHint;
+
 typedef struct SHintNode {
   ENodeType   type;
   EHintOption option;
   // SArray<SHintParam>; owned by this node and NULL when no parameters exist.
   SArray* pParams;
+  // Owned option-specific payload. Currently used by HINT_PARA_CONTROL.
+  void* value;
 } SHintNode;
 
 #define OPERATOR_FLAG_NEGATIVE_OP      (1 << 0)
 #define OPERATOR_FLAG_BANG_NE          (1 << 1)  // original source was !=, not <>
 #define OPERATOR_FLAG_XNODE_TEXT_BLOB  (1 << 1)
 #define OPERATOR_FLAG_STREAM_EXT_JOIN_AUTO_RANGE (1 << 2)
+#define OPERATOR_FLAG_TIMESTAMP_COMPARE (1 << 3)
+#define OPERATOR_FLAG_TRUE_ONLY_FILTER           (1 << 4)
+#define OPERATOR_FLAG_BINARY_LITERAL_COMPARE     (1 << 5)
+#define OPERATOR_FLAG_BINARY_LITERAL_RESULT      (1 << 6)
 
 typedef struct SOperatorNode {
   SExprNode     node;  // QUERY_NODE_OPERATOR
@@ -470,12 +604,17 @@ typedef struct SFunctionNode {
   int32_t    udfBufSize;
   bool       hasPk;
   int32_t    pkBytes;
+  int32_t    sampleParamIdx;  // Shared SAMPLE input for this subsidiary.
   bool       hasOriginalFunc;
   bool                        ignoreResultRowCount;  // Synthesized keys carry values without producing aggregate rows.
   int32_t    originalFuncId;
   ETrimType  trimType;
   bool       dual; // whether select stmt without from stmt, true for without.
   bool       isDistinct; // DISTINCT modifier in function arg, e.g. COUNT(DISTINCT col)
+  // The function was produced by rewriting COUNT(*)/COUNT(<non-null constant>) from a row count.
+  // Its result is exactly the number of input rows even though its argument now names a
+  // primary timestamp (the parser rewrites such counts to count(ts) for scan optimization).
+  bool       isCountStar;
   timezone_t tz;
   char       tzName[TD_TIMEZONE_LEN]; // IANA timezone name (for serialization to taosd)
   bool       tzAllocated;             // true if tz was allocated by us and must be freed
@@ -540,6 +679,7 @@ typedef struct STempTableNode {
   // TIME_ALIGN over a view/derived table.
   SArray*    pAlignCols;  // SArray<SAlignOutCol>
   bool       outputRaw;
+  bool       fromVstExpansion;  // generated from a non-leaf virtual super table's leaves
 } STempTableNode;
 
 typedef struct STextTableNode {
@@ -595,6 +735,7 @@ typedef struct SPlaceHolderTableNode {
 typedef enum EAlignMethod {
   ALIGN_METHOD_PREV = 1,
   ALIGN_METHOD_NEXT = 2,
+  ALIGN_METHOD_LINEAR = 3,
 } EAlignMethod;
 
 typedef struct SAlignOutCol {
@@ -614,6 +755,7 @@ typedef struct SVirtualTableNode {
   SNodeList*         refTables;
   SArray*            pExtSourceNames;  // SArray<char*> external source names (super table path)
   bool               hasReferenceBinding;
+  bool               sameRefPrecision;  // all source DB precisions verified during stream translation
   bool               hasFilterCond;  // any child column or referenced leaf has a saved external filter
   // TIME_ALIGN: when pAlignCols != NULL the table is the output of TABLE(TIME_ALIGN(...)).
   SArray*            pAlignCols;     // SArray<SAlignOutCol>; method is PREV or NEXT
@@ -798,6 +940,7 @@ typedef struct SIntervalWindowNode {
   SNode*      pFill;
   STimeWindow timeRange;
   void*       timezone;
+  SNodeList*  pSourceCols; // SColumnNode list used to select trigger sources
 } SIntervalWindowNode;
 
 typedef struct SEventWindowNode {
@@ -857,6 +1000,7 @@ typedef struct SSlidingWindowNode {
   ENodeType type;
   SNode*    pSlidingVal;
   SNode*    pOffset;
+  SNodeList* pSourceCols; // SColumnNode list used to select trigger sources
 } SSlidingWindowNode;
 
 typedef struct SExternalWindowNode {
@@ -1027,6 +1171,7 @@ typedef struct STimeRangeNode {
   SNode*    pStart;
   SNode*    pEnd;
   bool      needCalc;
+  SNodeList* pAlignRangeCols;  // finite PREV rules for the raw source range
 } STimeRangeNode;
 
 typedef struct SExtWinTimeWindow {
@@ -1038,11 +1183,25 @@ typedef struct SExtWinTimeWindow {
 typedef enum ESubQueryType {
   E_SUB_QUERY_NOT_SET = 0,
   E_SUB_QUERY_SCALAR = 1,
-  E_SUB_QUERY_COLUMN,
+  E_SUB_QUERY_COLUMN,  // Older clients send this for every membership comparison. Preserve all rows in order.
   E_SUB_QUERY_TABLE,
   E_SUB_QUERY_ROWNUM,
   E_SUB_QUERY_ROW,
+  E_SUB_QUERY_COLUMN_NEG,
+  E_SUB_QUERY_COLUMN_DEDUP,  // The planner verified that duplicate removal preserves the consumer's hash.
+  E_SUB_QUERY_COLUMN_DEDUP_SAT = 8,
+  E_SUB_QUERY_COLUMN_IN_TRUE_ONLY,
+  E_SUB_QUERY_COLUMN_IN_SAT_TRUE_ONLY,
+  E_SUB_QUERY_COLUMN_NOT_IN_TRUE_ONLY,
+  E_SUB_QUERY_COLUMN_NOT_IN_SAT_TRUE_ONLY,
+  E_SUB_QUERY_COLUMN_NEG_ALL_TRUE_ONLY,
+  E_SUB_QUERY_COLUMN_NEG_ANY_TRUE_ONLY,
 } ESubQueryType;
+
+// These producers permit duplicate elimination. Legacy COLUMN can depend on insertion order.
+static inline bool subqueryCanPreprocessColumn(ESubQueryType type) {
+  return type >= E_SUB_QUERY_COLUMN_NEG && type <= E_SUB_QUERY_COLUMN_NEG_ANY_TRUE_ONLY;
+}
 
 typedef struct SSelectStmt {
   SExprNode       node;
@@ -1083,6 +1242,7 @@ typedef struct SSelectStmt {
   int32_t         multiRowsFuncKParam;
   int32_t         mavgFuncKParam;          // K param for MAVG coexistence check (0 = no MAVG seen)
   bool            hasNonLocalSubQ;
+  bool            hasSampleSelectors;
   int32_t         timeLineFromOrderBy;
   bool            isEmptyResult;
   // TIME_ALIGN over a view: keep the view's whole projection list so the
@@ -1234,6 +1394,7 @@ typedef struct SInsertStmt {
   SNodeList* pCols;
   SNode*     pQuery;
   uint8_t    precision;
+  bool       archive;  // INSERT INTO ... ARCHIVE SELECT: real-time streams ignore the written rows
 } SInsertStmt;
 
 typedef struct SVgDataBlocks {
@@ -1388,6 +1549,7 @@ bool nodesIsBitwiseOp(const SOperatorNode* pOp);
 bool nodesExprHasColumn(SNode* pNode);
 bool nodesExprsHasColumn(SNodeList* pList);
 bool nodesExprHasCorrelation(SNode* pNode);
+bool nodesExprHasBinaryLiteral(SNode* pNode);
 bool nodesExprsHasCorrelation(SNodeList* pList);
 
 typedef struct SExternalBindingContext {

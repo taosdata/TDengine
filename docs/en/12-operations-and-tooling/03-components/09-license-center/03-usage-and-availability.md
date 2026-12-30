@@ -39,3 +39,4 @@ How long connected TSDB / IDMP keep running if CLS is briefly unavailable depend
 - [License Center Reference](./index.md)
 - [Deploy and Activate](./01-deploy-and-activate.md)
 - [Quotas and Slots](./02-quota-and-slots.md)
+- [Time-Series Point Counting](./04-timeseries.md)

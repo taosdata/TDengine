@@ -156,6 +156,7 @@ typedef struct SParseContext {
     };
   };
   const char* svrVer;
+  bool        streamTriggerSourceCols;
   SArray*     pTableMetaPos;    // sql table pos => catalog data pos
   SArray*     pTableVgroupPos;  // sql table pos => catalog data pos
   int64_t     allocatorId;
@@ -188,6 +189,11 @@ typedef struct SParseContext {
   // that the client can keep the legacy TSDB_CODE_TSC_STMT_TBNAME_ERROR mapping
   // only for statements without a concrete table name.
   uint8_t     stmtTbNameFlag;
+  struct SReloadVstRefs* reloadVstRefs;  // Owned by the current reload compilation.
+  const char* reloadStreamDb;  // Persisted stream database, used only for an unqualified legacy stream name.
+  char* reloadUnboundTable;   // Optional legacy syntax-pass buffer for the first unqualified table name.
+  int32_t (*reloadViewExists)(void* param, const SName* name, bool* exists);
+  void* reloadViewParam;      // Borrowed by the synchronous legacy database lookup.
 } SParseContext;
 
 // Fill the connection info used by catalog requests from the parse context, including the txn-local
@@ -209,6 +215,9 @@ typedef struct SPureInsertParserCtx {
 } SPureInsertParserCtx;
 
 int32_t qParseSql(SParseContext* pCxt, SQuery** pQuery);
+struct SCMCreateStreamReq;
+int32_t qCompileStreamForReload(SParseContext* context, const struct SCMCreateStreamReq* original,
+                                struct SCMCreateStreamReq* result);
 bool    qIsLiteralSql(const char* pStr);
 
 // NOTE: only for insert into [db.]? (...) values (...)
@@ -277,6 +286,7 @@ int32_t qBuildStmtTagFields(void* pBlock, void* boundTags, int32_t* fieldNum, TA
 int32_t qBindStmtTagsValue(void* pBlock, void* boundTags, int64_t suid, const char* sTableName, char* tName,
                            TAOS_MULTI_BIND* bind, char* msgBuf, int32_t msgBufLen, void* charsetCxt);
 int32_t qBuildUpdateStmtColFields(void* pBlock, int32_t* fieldNum, TAOS_FIELD_E** fields, SSHashObj* parsedCols);
+// Binds values only; refresh the executable tree after all parameters are bound.
 int32_t qStmtBindParams2(SQuery* pQuery, TAOS_STMT2_BIND* pParams, int32_t colIdx, void* charsetCxt);
 int32_t qStmtRefreshQuery2(SQuery* pQuery);
 int32_t qBindStmtStbColsValue2(void* pBlock, SArray* pCols, SSHashObj* parsedCols, TAOS_STMT2_BIND* bind, char* msgBuf,
@@ -340,6 +350,8 @@ typedef struct SParseMetaCache {
   SHashObj* pExtSources;      // key is sourceName (varchar), element is SMetaRes* -> SExtSourceInfo*
   SHashObj* pExtTableMetaReq; // key is ext-table composite key, element is SExtTableMetaReq
   SHashObj* pExtTableMeta;    // key is ext-table composite key, element is SMetaRes* -> SExtTableMeta*
+
+  bool deferMissingVtableSources;
 } SParseMetaCache;
 
 int32_t collectMetaKey(SParseContext* pParseCxt, SQuery* pQuery, SParseMetaCache* pMetaCache);

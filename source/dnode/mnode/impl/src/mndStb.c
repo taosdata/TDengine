@@ -75,6 +75,7 @@ static int32_t  mndRetrieveStb(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBlo
 static int32_t  mndRetrieveStbCol(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBlock, int32_t rows);
 static int32_t  mndRetrieveVstableInherits(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBlock, int32_t rows);
 static void     mndCancelGetNextStb(SMnode *pMnode, void *pIter);
+static void     mndCancelGetNextVstableInherits(SMnode *pMnode, void *pIter);
 static int32_t  mndProcessTableCfgReq(SRpcMsg *pReq);
 static int32_t  mndAlterStbImp(SMnode *pMnode, SRpcMsg *pReq, SDbObj *pDb, SStbObj *pStb, bool needRsp,
                                void *alterOriData, int32_t alterOriDataLen, SArray *pCheckNames, SStbObj *pOldStb);
@@ -145,7 +146,7 @@ int32_t mndInitStb(SMnode *pMnode) {
   mndAddShowFreeIterHandle(pMnode, TSDB_MGMT_TABLE_COL, mndCancelGetNextStb);
 
   mndAddShowRetrieveHandle(pMnode, TSDB_MGMT_TABLE_VSTABLE_INHERITS, mndRetrieveVstableInherits);
-  mndAddShowFreeIterHandle(pMnode, TSDB_MGMT_TABLE_VSTABLE_INHERITS, mndCancelGetNextStb);
+  mndAddShowFreeIterHandle(pMnode, TSDB_MGMT_TABLE_VSTABLE_INHERITS, mndCancelGetNextVstableInherits);
 
   return sdbSetTable(pMnode->pSdb, table);
 }
@@ -847,8 +848,9 @@ static FORCE_INLINE int32_t schemaExColIdCompare(const void *colId, const void *
   return 0;
 }
 
-void *mndBuildVCreateStbReq(SMnode *pMnode, SVgObj *pVgroup, SStbObj *pStb, int32_t *pContLen, void *alterOriData,
-                            int32_t alterOriDataLen, txn_id_t wireTxnId) {
+static void *mndBuildVCreateStbReqInternal(SMnode *pMnode, SVgObj *pVgroup, SStbObj *pStb, int32_t *pContLen,
+                                         void *alterOriData, int32_t alterOriDataLen, txn_id_t wireTxnId,
+                                         bool preserveTxnAcrossTerms) {
   SEncoder       encoder = {0};
   int32_t        contLen;
   SName          name = {0};
@@ -872,6 +874,7 @@ void *mndBuildVCreateStbReq(SMnode *pMnode, SVgObj *pVgroup, SStbObj *pStb, int3
   req.secureDelete = pStb->secureDelete;
   req.securityLevel = pStb->securityLevel;
   req.txnId = wireTxnId;  // batch-meta-txn: VNode marks STB as PRE_CREATE/PRE_ALTER
+  req.preserveTxnAcrossTerms = preserveTxnAcrossTerms;
 
   // todo
   req.schemaRow.nCols = pStb->numOfColumns;
@@ -945,6 +948,11 @@ _err:
   taosMemoryFreeClear(req.rsmaParam.funcIds);
   taosMemoryFreeClear(req.colCmpr.pColCmpr);
   return NULL;
+}
+
+void *mndBuildVCreateStbReq(SMnode *pMnode, SVgObj *pVgroup, SStbObj *pStb, int32_t *pContLen, void *alterOriData,
+                           int32_t alterOriDataLen, txn_id_t wireTxnId) {
+  return mndBuildVCreateStbReqInternal(pMnode, pVgroup, pStb, pContLen, alterOriData, alterOriDataLen, wireTxnId, false);
 }
 
 static void *mndBuildVDropStbReq(SMnode *pMnode, SVgObj *pVgroup, SStbObj *pStb, int32_t *pContLen) {
@@ -1199,6 +1207,8 @@ int32_t mndCheckCreateStbReq(SMCreateStbReq *pCreate) {
       SFieldWithOptions *pField = taosArrayGet(pCreate->pColumns, i);
       rowLen += pField->bytes;
     }
+    // the hidden RECORD_RECV_TIME column takes part of the row length
+    if (pCreate->recordRecvTime == RECV_TIME_ON && !pCreate->virtualStb) rowLen += TSDB_RECV_TIME_COL_BYTES;
     int32_t maxBytesPerRow = pCreate->virtualStb ? TSDB_MAX_BYTES_PER_ROW_VIRTUAL : TSDB_MAX_BYTES_PER_ROW;
     if (rowLen > maxBytesPerRow) {
       mError("stb:%s, create row length %d exceeds limit %d", pCreate->name, rowLen, maxBytesPerRow);
@@ -1411,6 +1421,7 @@ static int32_t mndSetCreateStbRedoActions(SMnode *pMnode, STrans *pTrans, SDbObj
   SVgObj *pVgroup = NULL;
   void   *pIter = NULL;
   int32_t contLen;
+  bool    preserveTxnAcrossTerms = pStb->txnId != 0 && pTrans->originRpcType == TDMT_MND_CREATE_STREAM_NOTIFY_PERSIST;
   // CREATE_STB broadcasts the same schema to every vgroup in the DB, and the
   // trans treats those as one parallel group. A single non-zero groupId (2) is
   // enough to satisfy TRN_EXEC_GROUP_PARALLEL (which rejects groupId 0); the
@@ -1426,7 +1437,8 @@ static int32_t mndSetCreateStbRedoActions(SMnode *pMnode, STrans *pTrans, SDbObj
       continue;
     }
 
-    void *pReq = mndBuildVCreateStbReq(pMnode, pVgroup, pStb, &contLen, NULL, 0, pStb->txnId);
+    void *pReq =
+        mndBuildVCreateStbReqInternal(pMnode, pVgroup, pStb, &contLen, NULL, 0, pStb->txnId, preserveTxnAcrossTerms);
     if (pReq == NULL) {
       sdbCancelFetch(pSdb, pIter);
       sdbRelease(pSdb, pVgroup);
@@ -1444,6 +1456,10 @@ static int32_t mndSetCreateStbRedoActions(SMnode *pMnode, STrans *pTrans, SDbObj
     action.acceptableCode = TSDB_CODE_TDB_STB_ALREADY_EXIST;
     action.retryCode = TSDB_CODE_TDB_STB_NOT_EXIST;
     action.groupId = groupId;
+    if (preserveTxnAcrossTerms) {
+      mDebug("trans:%d preparing super table %s on vgId:%d across coordinator terms", pTrans->id, pStb->name,
+             pVgroup->vgId);
+    }
     mInfo("trans:%d, add create stb to redo action", pTrans->id);
     if ((code = mndTransAppendRedoAction(pTrans, &action)) != 0) {
       taosMemoryFree(pReq);
@@ -1568,6 +1584,7 @@ int32_t mndBuildStbFromReq(SMnode *pMnode, SStbObj *pDst, SMCreateStbReq *pCreat
   pDst->keep = pCreate->keep;
   pDst->virtualStb = pCreate->virtualStb;
   pDst->secureDelete = pCreate->secureDelete;
+  pDst->recordRecvTime = pCreate->recordRecvTime;
   pDst->txnId = pCreate->txnId;  // batch-meta-txn: mark STB as txn-owned (invisible to other sessions)
   pDst->txnStatus = (pCreate->txnId != 0) ? META_TXN_PRE_CREATE : META_TXN_NORMAL;
   pCreate->pFuncs = NULL;
@@ -1627,7 +1644,7 @@ int32_t mndBuildStbFromReq(SMnode *pMnode, SStbObj *pDst, SMCreateStbReq *pCreat
 
   // Virtual stb: cap nextColId below TSDB_VCHILD_OWN_COL_ID_BASE so vstb-assigned colIds
   // can never collide with vchild own (extension) colIds allocated from that base upwards.
-  int32_t maxColId = pDst->virtualStb ? TSDB_VCHILD_OWN_COL_ID_BASE : 0x7fff;
+  int32_t maxColId = pDst->virtualStb ? TSDB_VCHILD_OWN_COL_ID_BASE : TSDB_RECV_TIME_COL_ID;
   if (pDst->nextColId < 0 || pDst->nextColId >= maxColId - pDst->numOfColumns - pDst->numOfTags) {
     code = TSDB_CODE_OUT_OF_RANGE;
     TAOS_RETURN(code);
@@ -1684,6 +1701,19 @@ int32_t mndBuildStbFromReq(SMnode *pMnode, SStbObj *pDst, SMCreateStbReq *pCreat
     for (int32_t i = 0; i < pDst->numOfColumns; ++i) {
       SFieldWithOptions * pField = taosArrayGet(pCreate->pColumns, i);
       pDst->pExtSchemas[i].typeMod = pField->typeMod;
+    }
+  }
+
+  // RECORD_RECV_TIME: when RECORD_RECV_TIME is on at creation, the hidden column is part of the first schema
+  {
+    if (pCreate->recordRecvTime == RECV_TIME_ON && !pDst->virtualStb) {
+      int32_t n = pDst->numOfColumns;
+      if (n + 1 + pDst->numOfTags > TSDB_MAX_COLUMNS_NON_VIRTUAL) {
+        TAOS_RETURN(TSDB_CODE_MND_TOO_MANY_COLUMNS);
+      }
+      code = tAppendRecvTimeColumn(&pDst->pColumns, &pDst->pCmpr, &pDst->pExtSchemas, n);
+      if (code != 0) TAOS_RETURN(code);
+      pDst->numOfColumns = n + 1;
     }
   }
   TAOS_RETURN(code);
@@ -1963,7 +1993,11 @@ static int32_t mndCreateStb(SMnode *pMnode, SRpcMsg *pReq, SMCreateStbReq *pCrea
     goto _OVER;
   }
   SSIdx idx = {0};
-  if (mndAcquireGlobalIdx(pMnode, fullIdxName, SDB_IDX, &idx) == 0 && idx.pIdx != NULL) {
+  if (mndAcquireGlobalIdx(pMnode, fullIdxName, SDB_IDX, &idx) != 0) {
+    code = TSDB_CODE_MND_TAG_INDEX_ALREADY_EXIST;
+    goto _OVER;
+  }
+  if (idx.pIdx != NULL) {
     code = TSDB_CODE_MND_TAG_INDEX_ALREADY_EXIST;
     mndReleaseIdx(pMnode, idx.pIdx);
     goto _OVER;
@@ -2060,7 +2094,7 @@ static int32_t mndBuildAuditStb(SMnode *pMnode, SStbObj *pDst, SDbObj *pDb) {
 
   // Virtual stb: cap nextColId below TSDB_VCHILD_OWN_COL_ID_BASE (audit stb is never
   // virtual, so this keeps the legacy 0x7fff cap here; see mndBuildStbFromCreate).
-  int32_t maxColId = pDst->virtualStb ? TSDB_VCHILD_OWN_COL_ID_BASE : 0x7fff;
+  int32_t maxColId = pDst->virtualStb ? TSDB_VCHILD_OWN_COL_ID_BASE : TSDB_RECV_TIME_COL_ID;
   if (pDst->nextColId < 0 || pDst->nextColId >= maxColId - pDst->numOfColumns - pDst->numOfTags) {
     code = TSDB_CODE_OUT_OF_RANGE;
     TAOS_RETURN(code);
@@ -2163,7 +2197,11 @@ int32_t mndCreateAuditStb(SMnode *pMnode, SDbObj *pDb, SUserObj *pOperUser, STra
   }
 
   SSIdx idx = {0};
-  if (mndAcquireGlobalIdx(pMnode, fullIdxName, SDB_IDX, &idx) == 0 && idx.pIdx != NULL) {
+  if (mndAcquireGlobalIdx(pMnode, fullIdxName, SDB_IDX, &idx) != 0) {
+    code = TSDB_CODE_MND_TAG_INDEX_ALREADY_EXIST;
+    goto _OVER;
+  }
+  if (idx.pIdx != NULL) {
     code = TSDB_CODE_MND_TAG_INDEX_ALREADY_EXIST;
     mndReleaseIdx(pMnode, idx.pIdx);
     goto _OVER;
@@ -2324,7 +2362,7 @@ static int32_t mndProcessTrimDbTimer(SRpcMsg *pReq) {
     if (code != 0) {
       mError("vgId:%d, timer failed to send vnode-trim request to vnode since 0x%x", pVgroup->vgId, code);
     } else {
-      mInfo("vgId:%d, timer send vnode-trim request to vnode, time:%" PRIi64 " ms", pVgroup->vgId, trimReq.tw.ekey);
+      mDebug("vgId:%d, timer send vnode-trim request to vnode, time:%" PRIi64 " ms", pVgroup->vgId, trimReq.tw.ekey);
     }
     sdbRelease(pSdb, pVgroup);
   }
@@ -2344,7 +2382,10 @@ static int32_t mndFindSuperTableTagIndex(const SStbObj *pStb, const char *tagNam
 }
 
 static int32_t mndFindSuperTableColumnIndex(const SStbObj *pStb, const char *colName) {
-  for (int32_t col = 0; col < pStb->numOfColumns; col++) {
+  // the hidden RECORD_RECV_TIME column is internal and always the last one, never matched by name
+  int32_t nUserCols = pStb->numOfColumns;
+  if (HAS_RECV_TIME_COL(pStb->pColumns, nUserCols)) nUserCols--;
+  for (int32_t col = 0; col < nUserCols; col++) {
     if (strcmp(pStb->pColumns[col].name, colName) == 0) {
       return col;
     }
@@ -2453,8 +2494,12 @@ static int32_t mndValidateStbAlterSchema(const SStbObj *pStb, const SMCreateStbR
   }
   // (4) no existing column may be dropped, EXCEPT for TAOX/TAOX_OLD cross-cluster
   //     replication which legitimately replays ALTER STABLE ... DROP COLUMN.
+  //     The hidden RECORD_RECV_TIME column is internal and never part of the request, so it is skipped.
+  // the hidden column is always the last one, so it is excluded through the loop upper bound
+  bool    hasRecvCol = HAS_RECV_TIME_COL(pStb->pColumns, pStb->numOfColumns);
+  int32_t nUserCols = hasRecvCol ? pStb->numOfColumns - 1 : pStb->numOfColumns;
   if (!allowDrop) {
-    for (int32_t i = 0; i < pStb->numOfColumns; ++i) {
+    for (int32_t i = 0; i < nUserCols; ++i) {
       if (!colFound[i]) {
         mError("stb:%s, create-as-alter drops existing column %s, which is not allowed for source %d",
                pStb->name, pStb->pColumns[i].name, (int)createReq->source);
@@ -2462,6 +2507,10 @@ static int32_t mndValidateStbAlterSchema(const SStbObj *pStb, const SMCreateStbR
         goto _OVER;
       }
     }
+  }
+  // the hidden RECORD_RECV_TIME column is not in the request but still takes row length
+  if (hasRecvCol) {
+    rowLen += TSDB_RECV_TIME_COL_BYTES;
   }
   // (5) total row length budget.
   if (rowLen > maxBytesPerRow) {
@@ -2553,7 +2602,10 @@ static int32_t mndBuildStbFromAlter(SStbObj *pStb, SStbObj *pDst, SMCreateStbReq
 
   pDst->source = createReq->source;
   pDst->updateTime = taosGetTimestampMs();
-  pDst->numOfColumns = createReq->numOfColumns;
+  // RECORD_RECV_TIME: the request never carries the hidden column, keep it as the last column of pDst
+  bool hasRecvCol = HAS_RECV_TIME_COL(pStb->pColumns, pStb->numOfColumns);
+  int32_t nReqCols = createReq->numOfColumns;
+  pDst->numOfColumns = nReqCols + (hasRecvCol ? 1 : 0);
   pDst->numOfTags = createReq->numOfTags;
   pDst->pColumns = taosMemoryCalloc(1, pDst->numOfColumns * sizeof(SSchema));
   pDst->pTags = taosMemoryCalloc(1, pDst->numOfTags * sizeof(SSchema));
@@ -2566,13 +2618,13 @@ static int32_t mndBuildStbFromAlter(SStbObj *pStb, SStbObj *pDst, SMCreateStbReq
   }
 
   // Virtual stb: cap nextColId below TSDB_VCHILD_OWN_COL_ID_BASE (see mndBuildStbFromCreate).
-  int32_t maxColId = pDst->virtualStb ? TSDB_VCHILD_OWN_COL_ID_BASE : 0x7fff;
+  int32_t maxColId = pDst->virtualStb ? TSDB_VCHILD_OWN_COL_ID_BASE : TSDB_RECV_TIME_COL_ID;
   if (pDst->nextColId < 0 || pDst->nextColId >= maxColId - pDst->numOfColumns - pDst->numOfTags) {
     code = TSDB_CODE_OUT_OF_RANGE;
     TAOS_RETURN(code);
   }
 
-  for (int32_t i = 0; i < pDst->numOfColumns; ++i) {
+  for (int32_t i = 0; i < nReqCols; ++i) {
     SFieldWithOptions *pField = taosArrayGet(createReq->pColumns, i);
     SSchema           *pSchema = &pDst->pColumns[i];
     pSchema->type = pField->type;
@@ -2600,7 +2652,7 @@ static int32_t mndBuildStbFromAlter(SStbObj *pStb, SStbObj *pDst, SMCreateStbReq
       pSchema->colId = pDst->nextColId++;
     }
   }
-  for (int32_t i = 0; i < pDst->numOfColumns; i++) {
+  for (int32_t i = 0; i < nReqCols; i++) {
     SColCmpr          *p = pDst->pCmpr + i;
     SFieldWithOptions *pField = taosArrayGet(createReq->pColumns, i);
     SSchema           *pSchema = &pDst->pColumns[i];
@@ -2618,6 +2670,11 @@ static int32_t mndBuildStbFromAlter(SStbObj *pStb, SStbObj *pDst, SMCreateStbReq
     if (pField->flags & COL_HAS_TYPE_MOD) {
       pDst->pExtSchemas[i].typeMod = pField->typeMod;
     }
+  }
+  if (hasRecvCol) {
+    int32_t last = pDst->numOfColumns - 1;
+    pDst->pColumns[last] = pStb->pColumns[pStb->numOfColumns - 1];
+    pDst->pCmpr[last] = pStb->pCmpr[pStb->numOfColumns - 1];
   }
   pDst->tagVer = createReq->tagVer;
   pDst->colVer = createReq->colVer;
@@ -3065,7 +3122,8 @@ int32_t mndAllocStbSchemas(const SStbObj *pOld, SStbObj *pNew) {
 }
 
 static int32_t mndUpdateTableOptions(const SStbObj *pOld, SStbObj *pNew, char *pComment, int32_t commentLen,
-                                     int32_t ttl, int64_t keep, int8_t secureDelete, int8_t securityLevel) {
+                                     int32_t ttl, int64_t keep, int8_t secureDelete, int8_t securityLevel,
+                                     int8_t recordRecvTime) {
   int32_t code = 0;
   if (commentLen > 0) {
     pNew->commentLen = commentLen;
@@ -3092,6 +3150,24 @@ static int32_t mndUpdateTableOptions(const SStbObj *pOld, SStbObj *pNew, char *p
     pNew->secureDelete = secureDelete;
   }
 
+  // -1: not specified in this ALTER; 0 off, 1 on
+  bool changeRecvCol = false;
+  bool addRecvCol = false;
+  if (recordRecvTime == RECV_TIME_OFF || recordRecvTime == RECV_TIME_ON) {
+    if (pOld->virtualStb) {
+      TAOS_RETURN(TSDB_CODE_PAR_INVALID_TABLE_OPTION);
+    }
+    pNew->recordRecvTime = recordRecvTime;
+
+    // The hidden column exists in the schema exactly when the option is on, so compare against the schema.
+    bool hasRecvCol = HAS_RECV_TIME_COL(pOld->pColumns, pOld->numOfColumns);
+    bool want = (recordRecvTime == RECV_TIME_ON);
+    if (want != hasRecvCol) {
+      changeRecvCol = true;
+      addRecvCol = want;
+    }
+  }
+
   if (securityLevel >= 0 && (uint8_t)securityLevel != pOld->securityLevel) {
     pNew->securityLevel = (uint8_t)securityLevel;
     pNew->colVer++;  // bump version to invalidate client catalog cache only when changed
@@ -3100,10 +3176,29 @@ static int32_t mndUpdateTableOptions(const SStbObj *pOld, SStbObj *pNew, char *p
   if ((code = mndAllocStbSchemas(pOld, pNew)) != 0) {
     TAOS_RETURN(code);
   }
+
+  if (changeRecvCol) {
+    if (addRecvCol) {
+      if (pOld->numOfColumns + 1 + pOld->numOfTags > TSDB_MAX_COLUMNS_NON_VIRTUAL) {
+        TAOS_RETURN(TSDB_CODE_MND_TOO_MANY_COLUMNS);
+      }
+      int32_t n = pOld->numOfColumns;
+      int32_t rowLen = TSDB_RECV_TIME_COL_BYTES;
+      for (int32_t i = 0; i < n; ++i) rowLen += pOld->pColumns[i].bytes;
+      if (rowLen > TSDB_MAX_BYTES_PER_ROW) TAOS_RETURN(TSDB_CODE_PAR_INVALID_ROW_LENGTH);
+      code = tAppendRecvTimeColumn(&pNew->pColumns, &pNew->pCmpr, &pNew->pExtSchemas, n);
+      if (code != 0) TAOS_RETURN(code);
+      pNew->numOfColumns = n + 1;
+    } else {
+      // pNew arrays were allocated with the old column count above, only the logical count shrinks
+      pNew->numOfColumns = pOld->numOfColumns - 1;
+    }
+    pNew->colVer++;
+  }
   TAOS_RETURN(code);
 }
 
-static int32_t mndAddSuperTableTag(const SStbObj *pOld, SStbObj *pNew, SArray *pFields, int32_t ntags) {
+int32_t mndAddSuperTableTag(const SStbObj *pOld, SStbObj *pNew, SArray *pFields, int32_t ntags) {
   int32_t code = 0;
   if (pOld->numOfTags + ntags > TSDB_MAX_TAGS) {
     code = TSDB_CODE_MND_TOO_MANY_TAGS;
@@ -3127,7 +3222,7 @@ static int32_t mndAddSuperTableTag(const SStbObj *pOld, SStbObj *pNew, SArray *p
   }
 
   // Virtual stb: cap nextColId below TSDB_VCHILD_OWN_COL_ID_BASE (see mndBuildStbFromCreate).
-  int32_t maxColId = pOld->virtualStb ? TSDB_VCHILD_OWN_COL_ID_BASE : 0x7fff;
+  int32_t maxColId = pOld->virtualStb ? TSDB_VCHILD_OWN_COL_ID_BASE : TSDB_RECV_TIME_COL_ID;
   if (pNew->nextColId < 0 || pNew->nextColId >= maxColId - ntags) {
     code = TSDB_CODE_OUT_OF_RANGE;
     TAOS_RETURN(code);
@@ -3154,7 +3249,7 @@ static int32_t mndAddSuperTableTag(const SStbObj *pOld, SStbObj *pNew, SArray *p
     pSchema->bytes = pField->bytes;
     pSchema->type = pField->type;
     memcpy(pSchema->name, pField->name, TSDB_COL_NAME_LEN);
-    if (pNew->nextColId > INT16_MAX) {
+    if (pNew->nextColId >= TSDB_RECV_TIME_COL_ID) {
       code = TSDB_CODE_MND_EXCEED_MAX_COL_ID;
       TAOS_RETURN(code);
     }
@@ -3177,7 +3272,7 @@ static int32_t mndCheckAlterColForTSma(SMnode *pMnode, const char *stbFullName, 
     pIter = sdbFetch(pSdb, SDB_SMA, pIter, (void **)&pSma);
     if (pIter == NULL) break;
 
-    mInfo("tsma:%s, check tag and column modifiable, stb:%s suid:%" PRId64 " colId:%d, sql:%s", pSma->name, stbFullName,
+    mDebug("tsma:%s, check tag and column modifiable, stb:%s suid:%" PRId64 " colId:%d, sql:%s", pSma->name, stbFullName,
           suid, colId, pSma->sql);
 
     if (isTag) {
@@ -3220,10 +3315,10 @@ static int32_t mndCheckAlterColForTSma(SMnode *pMnode, const char *stbFullName, 
     SNode *pNode = NULL;
     FOREACH(pNode, pNodeList) {
       SColumnNode *pCol = (SColumnNode *)pNode;
-      mInfo("tsma:%s, check colId:%d tableId:%" PRId64, pSma->name, pCol->colId, pCol->tableId);
+      mDebug("tsma:%s, check colId:%d tableId:%" PRId64, pSma->name, pCol->colId, pCol->tableId);
 
       if ((pCol->tableId != suid) && (pSma->stbUid != suid)) {
-        mInfo("tsma:%s, check colId:%d passed", pSma->name, pCol->colId);
+        mDebug("tsma:%s, check colId:%d passed", pSma->name, pCol->colId);
         goto NEXT;
       }
       if ((pCol->colId) > 0 && (pCol->colId == colId)) {
@@ -3235,7 +3330,7 @@ static int32_t mndCheckAlterColForTSma(SMnode *pMnode, const char *stbFullName, 
         sdbCancelFetch(pSdb, pIter);
         TAOS_RETURN(code);
       }
-      mInfo("tsma:%s, check colId:%d passed", pSma->name, pCol->colId);
+      mDebug("tsma:%s, check colId:%d passed", pSma->name, pCol->colId);
     }
 
   NEXT:
@@ -3584,7 +3679,7 @@ static int32_t mndUpdateSuperTableColumnCompress(SMnode *pMnode, const SStbObj *
 
   TAOS_RETURN(code);
 }
-static int32_t mndAddSuperTableColumn(const SStbObj *pOld, SStbObj *pNew, const SMAlterStbReq* pReq, int32_t ncols,
+int32_t mndAddSuperTableColumn(const SStbObj *pOld, SStbObj *pNew, const SMAlterStbReq* pReq, int32_t ncols,
                                       int8_t withCompress) {
   int32_t code = 0;
   int32_t maxColumns = pOld->virtualStb ? TSDB_MAX_COLUMNS : TSDB_MAX_COLUMNS_NON_VIRTUAL;
@@ -3607,8 +3702,21 @@ static int32_t mndAddSuperTableColumn(const SStbObj *pOld, SStbObj *pNew, const 
 
   TAOS_CHECK_RETURN(mndAllocStbSchemas(pOld, pNew));
 
+  // RECORD_RECV_TIME: the hidden receive-time column must stay last. New columns take its place and it is put back
+  // behind them at the end.
+  bool       hasRecvCol = HAS_RECV_TIME_COL(pOld->pColumns, pOld->numOfColumns);
+  int32_t    base = hasRecvCol ? pOld->numOfColumns - 1 : pOld->numOfColumns;
+  SSchema    recvSchema = {0};
+  SColCmpr   recvCmpr = {0};
+  SExtSchema recvExt = {0};
+  if (hasRecvCol) {
+    recvSchema = pNew->pColumns[base];
+    recvCmpr = pNew->pCmpr[base];
+    if (pNew->pExtSchemas) recvExt = pNew->pExtSchemas[base];
+  }
+
   // Virtual stb: cap nextColId below TSDB_VCHILD_OWN_COL_ID_BASE (see mndBuildStbFromCreate).
-  int32_t maxColId = pOld->virtualStb ? TSDB_VCHILD_OWN_COL_ID_BASE : 0x7fff;
+  int32_t maxColId = pOld->virtualStb ? TSDB_VCHILD_OWN_COL_ID_BASE : TSDB_RECV_TIME_COL_ID;
   if (pNew->nextColId < 0 || pNew->nextColId >= maxColId - ncols) {
     code = TSDB_CODE_OUT_OF_RANGE;
     TAOS_RETURN(code);
@@ -3632,20 +3740,20 @@ static int32_t mndAddSuperTableColumn(const SStbObj *pOld, SStbObj *pNew, const 
         TAOS_RETURN(code);
       }
 
-      SSchema *pSchema = &pNew->pColumns[pOld->numOfColumns + i];
+      SSchema *pSchema = &pNew->pColumns[base + i];
       pSchema->bytes = pField->bytes;
       pSchema->type = pField->type;
       // ALTER STB does not carry field flags on the wire; added columns use block SMA by default.
       pSchema->flags = pField->flags | COL_SMA_ON;
       memcpy(pSchema->name, pField->name, TSDB_COL_NAME_LEN);
-      if (pNew->nextColId > INT16_MAX) {
+      if (pNew->nextColId >= TSDB_RECV_TIME_COL_ID) {
         code = TSDB_CODE_MND_EXCEED_MAX_COL_ID;
         TAOS_RETURN(code);
       }
       pSchema->colId = pNew->nextColId;
       pNew->nextColId++;
 
-      SColCmpr *pCmpr = &pNew->pCmpr[pOld->numOfColumns + i];
+      SColCmpr *pCmpr = &pNew->pCmpr[base + i];
       pCmpr->id = pSchema->colId;
       uint32_t nc = pField->compress;
       code = validAndNormalizeColCmprByType(pSchema->type, &nc);
@@ -3670,20 +3778,20 @@ static int32_t mndAddSuperTableColumn(const SStbObj *pOld, SStbObj *pNew, const 
         TAOS_RETURN(code);
       }
 
-      SSchema *pSchema = &pNew->pColumns[pOld->numOfColumns + i];
+      SSchema *pSchema = &pNew->pColumns[base + i];
       pSchema->bytes = pField->bytes;
       pSchema->type = pField->type;
       // ALTER STB does not carry field flags on the wire; added columns use block SMA by default.
       pSchema->flags = pField->flags | COL_SMA_ON;
       memcpy(pSchema->name, pField->name, TSDB_COL_NAME_LEN);
-      if (pNew->nextColId > INT16_MAX) {
+      if (pNew->nextColId >= TSDB_RECV_TIME_COL_ID) {
         code = TSDB_CODE_MND_EXCEED_MAX_COL_ID;
         TAOS_RETURN(code);
       }
       pSchema->colId = pNew->nextColId;
       pNew->nextColId++;
 
-      SColCmpr *pCmpr = &pNew->pCmpr[pOld->numOfColumns + i];
+      SColCmpr *pCmpr = &pNew->pCmpr[base + i];
       pCmpr->id = pSchema->colId;
       pCmpr->alg = createDefaultColCmprByType(pSchema->type);
       mInfo("stb:%s, start to add column %s", pNew->name, pSchema->name);
@@ -3696,7 +3804,7 @@ static int32_t mndAddSuperTableColumn(const SStbObj *pOld, SStbObj *pNew, const 
   // then dereference NULL on information_schema.ins_columns, crashing the mnode.
   int32_t nTypeMods = (pReq->pTypeMods != NULL) ? (int32_t)taosArrayGetSize(pReq->pTypeMods) : 0;
   for (int32_t i = 0; i < ncols; ++i) {
-    SSchema *pSchema = &pNew->pColumns[pOld->numOfColumns + i];
+    SSchema *pSchema = &pNew->pColumns[base + i];
     if (IS_DECIMAL_TYPE(pSchema->type)) {
       if (i >= nTypeMods || !mndIsValidDecimalTypeMod(pSchema->type, *(STypeMod *)taosArrayGet(pReq->pTypeMods, i))) {
         code = TSDB_CODE_MND_INVALID_STB_OPTION;
@@ -3714,15 +3822,22 @@ static int32_t mndAddSuperTableColumn(const SStbObj *pOld, SStbObj *pNew, const 
       if (!pNew->pExtSchemas) TAOS_RETURN(terrno);
     }
     if (pOld->pExtSchemas) {
-      memcpy(pNew->pExtSchemas, pOld->pExtSchemas, pOld->numOfColumns * sizeof(SExtSchema));
+      memcpy(pNew->pExtSchemas, pOld->pExtSchemas, base * sizeof(SExtSchema));
     }
     if (taosArrayGetSize(pReq->pTypeMods) > 0) {
       // copy added column ext schema
       for (int32_t i = 0; i < ncols; ++i) {
-        pNew->pColumns[pOld->numOfColumns + i].flags |= COL_HAS_TYPE_MOD;
-        pNew->pExtSchemas[pOld->numOfColumns + i].typeMod = *(STypeMod *)taosArrayGet(pReq->pTypeMods, i);
+        pNew->pColumns[base + i].flags |= COL_HAS_TYPE_MOD;
+        pNew->pExtSchemas[base + i].typeMod = *(STypeMod *)taosArrayGet(pReq->pTypeMods, i);
       }
     }
+  }
+
+  if (hasRecvCol) {
+    int32_t last = pNew->numOfColumns - 1;
+    pNew->pColumns[last] = recvSchema;
+    pNew->pCmpr[last] = recvCmpr;
+    if (pNew->pExtSchemas) pNew->pExtSchemas[last] = recvExt;
   }
 
   pNew->colVer++;
@@ -3742,7 +3857,9 @@ static int32_t mndDropSuperTableColumn(SMnode *pMnode, const SStbObj *pOld, SStb
     TAOS_RETURN(code);
   }
 
-  if (pOld->numOfColumns == 2) {
+  // the hidden receive time column is not a user column: ts + one more user column is the minimum
+  int32_t numOfUserCols = pOld->numOfColumns - (HAS_RECV_TIME_COL(pOld->pColumns, pOld->numOfColumns) ? 1 : 0);
+  if (numOfUserCols <= 2) {
     code = TSDB_CODE_PAR_INVALID_DROP_COL;
     TAOS_RETURN(code);
   }
@@ -4007,6 +4124,17 @@ static int32_t mndBuildStbSchemaImp(SMnode *pMnode, SDbObj *pDb, SStbObj *pStb, 
     mndStreamUpdateTagsRefFlag(pMnode, pStb->uid, &pRsp->pSchemas[pStb->numOfColumns], pStb->numOfTags);
   }
 
+  // The hidden receive-time column is internal: strip it from the table meta returned to clients so SELECT *,
+  // DESCRIBE and STMT binding never see it. It is always the last column, tags follow it in pSchemas.
+  // The client learns that the column exists through recordRecvTime, so the parser can resolve _recv_time.
+  pRsp->recordRecvTime = 0;
+  if (HAS_RECV_TIME_COL(pStb->pColumns, pStb->numOfColumns)) {
+    memmove(&pRsp->pSchemas[pStb->numOfColumns - 1], &pRsp->pSchemas[pStb->numOfColumns],
+            sizeof(SSchema) * pStb->numOfTags);
+    pRsp->numOfColumns = pStb->numOfColumns - 1;
+    pRsp->recordRecvTime = 1;
+  }
+
   for (int32_t i = 0; i < pStb->numOfColumns; i++) {
     SColCmpr   *pCmpr = &pStb->pCmpr[i];
     SSchemaExt *pSchEx = &pRsp->pSchemaExt[i];
@@ -4070,6 +4198,14 @@ static int32_t mndBuildStbCfgImp(SMnode *pMnode, SDbObj *pDb, SStbObj *pStb, con
     pSchema->bytes = pSrcSchema->bytes;
   }
 
+  // The hidden receive-time column is internal: strip it from the cfg returned to clients (SHOW CREATE, DESCRIBE).
+  // It is always the last column, tags follow it in pSchemas.
+  if (HAS_RECV_TIME_COL(pStb->pColumns, pStb->numOfColumns)) {
+    memmove(&pRsp->pSchemas[pStb->numOfColumns - 1], &pRsp->pSchemas[pStb->numOfColumns],
+            sizeof(SSchema) * pStb->numOfTags);
+    pRsp->numOfColumns = pStb->numOfColumns - 1;
+  }
+
   if (pStb->numOfFuncs > 0) {
     pRsp->pFuncs = taosArrayDup(pStb->pFuncs, NULL);
   }
@@ -4089,6 +4225,7 @@ static int32_t mndBuildStbCfgImp(SMnode *pMnode, SDbObj *pDb, SStbObj *pStb, con
   pRsp->pColRefs = NULL;
   pRsp->secureDelete = pStb->secureDelete;
   pRsp->securityLevel = pStb->securityLevel;
+  pRsp->recordRecvTime = pStb->recordRecvTime;  // 0 off, 1 on
 
   // VST inheritance info
   pRsp->numParents = pStb->numParents;
@@ -5176,7 +5313,8 @@ static int32_t mndApplyAlterStbAction(SMnode *pMnode, SStbObj *pBase, SStbObj *p
       return mndUpdateSuperTableColumnCompress(pMnode, pBase, pNew, pAlter->pFields, pAlter->numOfFields);
     case TSDB_ALTER_TABLE_UPDATE_OPTIONS: {
       int32_t optCode = mndUpdateTableOptions(pBase, pNew, pAlter->comment, pAlter->commentLen, pAlter->ttl,
-                                              pAlter->keep, pAlter->secureDelete, pAlter->securityLevel);
+                                              pAlter->keep, pAlter->secureDelete, pAlter->securityLevel,
+                                              pAlter->recordRecvTime);
 #ifdef TD_ENTERPRISE
       // MAC: STB security_level must not be below DB security_level
       if (optCode == 0 && pDb != NULL && pAlter->securityLevel >= 0 &&
@@ -6090,12 +6228,21 @@ _exit:
  * Append DROP STB actions to an existing Trans (used for txn commit/rollback).
  * Adds SDB prepare+commit logs + VNode DROP STB redo actions to pTrans, without creating a new Trans.
  */
-int32_t mndAppendDropStbToTrans(SMnode *pMnode, STrans *pTrans, const char *stbName) {
+int32_t mndAppendDropStbToTrans(SMnode *pMnode, STrans *pTrans, const char *stbName, tb_uid_t uid, txn_id_t txnId) {
   int32_t  code = 0;
   SStbObj *pStb = mndAcquireStb(pMnode, (char *)stbName);
   if (pStb == NULL) {
     mWarn("stb:%s, not found in SDB, skip drop", stbName);
     return TSDB_CODE_SUCCESS;  // idempotent
+  }
+
+  taosRLockLatch(&pStb->lock);
+  bool matches = pStb->uid == uid && pStb->txnId == txnId;
+  taosRUnLockLatch(&pStb->lock);
+  if (!matches) {
+    mndReleaseStb(pMnode, pStb);
+    mDebug("stb:%s uid:%" PRId64 " txn:%" PRId64 " no longer matches the pending drop", stbName, uid, txnId);
+    return TSDB_CODE_SUCCESS;
   }
 
   SDbObj *pDb = mndAcquireDbByStb(pMnode, stbName);
@@ -6674,13 +6821,13 @@ static int32_t mndProcessTableMetaReq(SRpcMsg *pReq) {
   TAOS_CHECK_GOTO(tDeserializeSTableInfoReq(pReq->pCont, pReq->contLen, &infoReq), NULL, _OVER);
 
   if (0 == strcmp(infoReq.dbFName, TSDB_INFORMATION_SCHEMA_DB)) {
-    mInfo("information_schema table:%s.%s, start to retrieve meta", infoReq.dbFName, infoReq.tbName);
+    mDebug("information_schema table:%s.%s, start to retrieve meta", infoReq.dbFName, infoReq.tbName);
     TAOS_CHECK_GOTO(mndBuildInsTableSchema(pMnode, infoReq.dbFName, infoReq.tbName, sysinfo, &metaRsp), NULL, _OVER);
   } else if (0 == strcmp(infoReq.dbFName, TSDB_PERFORMANCE_SCHEMA_DB)) {
-    mInfo("performance_schema table:%s.%s, start to retrieve meta", infoReq.dbFName, infoReq.tbName);
+    mDebug("performance_schema table:%s.%s, start to retrieve meta", infoReq.dbFName, infoReq.tbName);
     TAOS_CHECK_GOTO(mndBuildPerfsTableSchema(pMnode, infoReq.dbFName, infoReq.tbName, &metaRsp), NULL, _OVER);
   } else {
-    mInfo("stb:%s.%s, start to retrieve meta", infoReq.dbFName, infoReq.tbName);
+    mDebug("stb:%s.%s, start to retrieve meta", infoReq.dbFName, infoReq.tbName);
     // batch-meta-txn: hide PRE_CREATE/PRE_CREATE_DROP STBs from other sessions.
     // PRE_ALTER and PRE_DROP remain visible (redo-log model  -  schema unchanged until COMMIT).
     {
@@ -6779,13 +6926,13 @@ static int32_t mndProcessTableCfgReq(SRpcMsg *pReq) {
   char dbName[TSDB_DB_NAME_LEN] = {0};
   TAOS_CHECK_GOTO(mndExtractShortDbNameFromDbFullName(cfgReq.dbFName, dbName), NULL, _OVER);
   if (0 == strcmp(dbName, TSDB_INFORMATION_SCHEMA_DB)) {
-    mInfo("information_schema table:%s.%s, start to retrieve cfg", cfgReq.dbFName, cfgReq.tbName);
+    mDebug("information_schema table:%s.%s, start to retrieve cfg", cfgReq.dbFName, cfgReq.tbName);
     TAOS_CHECK_GOTO(mndBuildInsTableCfg(pMnode, cfgReq.dbFName, cfgReq.tbName, &cfgRsp), NULL, _OVER);
   } else if (0 == strcmp(dbName, TSDB_PERFORMANCE_SCHEMA_DB)) {
-    mInfo("performance_schema table:%s.%s, start to retrieve cfg", cfgReq.dbFName, cfgReq.tbName);
+    mDebug("performance_schema table:%s.%s, start to retrieve cfg", cfgReq.dbFName, cfgReq.tbName);
     TAOS_CHECK_GOTO(mndBuildPerfsTableCfg(pMnode, cfgReq.dbFName, cfgReq.tbName, &cfgRsp), NULL, _OVER);
   } else {
-    mInfo("stb:%s.%s, start to retrieve cfg", cfgReq.dbFName, cfgReq.tbName);
+    mDebug("stb:%s.%s, start to retrieve cfg", cfgReq.dbFName, cfgReq.tbName);
     TAOS_CHECK_GOTO(mndBuildStbCfg(pMnode, cfgReq.dbFName, cfgReq.tbName, cfgReq.txnId, &cfgRsp), NULL, _OVER);
   }
 
@@ -6994,24 +7141,82 @@ void mndExtractTbNameFromStbFullName(const char *stbFullName, char *dst, int32_t
   }
 }
 
+// Positions of the expensive columns in userStbsSchema.
+#define MND_STB_COMMENT_COL_IDX   6
+#define MND_STB_WATERMARK_COL_IDX 7
+#define MND_STB_MAX_DELAY_COL_IDX 8
+#define MND_STB_ROLLUP_COL_IDX    9
+#define MND_STB_OWNER_COL_IDX     13
+
+// Build the SDB_STB key "<acct>.<db>.<stb>" for a point lookup. pShow->db carries the full
+// database name "<acct>.<db>" and pShow->filterTb carries a bare super table name. Reject
+// empty or over-long components and any embedded path delimiter so the constructed key can
+// only address the table named in the request.
+static bool mndBuildStbPointLookupKey(const char *dbFName, const char *tbName, char *key, int32_t keyLen) {
+  if (dbFName == NULL || tbName == NULL || key == NULL) return false;
+
+  int32_t dbLen = (int32_t)strlen(dbFName);
+  int32_t tbLen = (int32_t)strlen(tbName);
+  if (dbLen <= 0 || dbLen >= TSDB_DB_FNAME_LEN) return false;
+  if (tbLen <= 0 || tbLen >= TSDB_TABLE_NAME_LEN) return false;
+
+  // Exactly one delimiter separating a non-empty account name/id from a non-empty db name.
+  const char *dot = strchr(dbFName, TS_PATH_DELIMITER[0]);
+  if (dot == NULL || dot == dbFName || dot[1] == '\0') return false;
+  if (strchr(dot + 1, TS_PATH_DELIMITER[0]) != NULL) return false;
+
+  // filterTb is a bare table name: no embedded delimiter.
+  if (strchr(tbName, TS_PATH_DELIMITER[0]) != NULL) return false;
+
+  int32_t n = snprintf(key, keyLen, "%s.%s", dbFName, tbName);
+  return n > 0 && n < keyLen;
+}
+
+// The user uid -> name map used by ins_stables lives in pShow->pShowCache so it is built
+// once and reused across pages instead of being rebuilt for every page.
+static void mndFreeStbShowCache(void *p) {
+  tSimpleHashCleanup((SSHashObj *)p);
+}
+
 static int32_t mndRetrieveStb(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBlock, int32_t rows) {
   SMnode    *pMnode = pReq->info.node;
   SSdb      *pSdb = pMnode->pSdb;
   int32_t    numOfRows = 0;
   SStbObj   *pStb = NULL;
   SUserObj  *pOperUser = NULL;
-  SSHashObj *pUidNames = NULL;
+  SSHashObj *pUidNames = (SSHashObj *)pShow->pShowCache;
+  bool       uidNamesCached = (pUidNames != NULL);
   int32_t    cols = 0;
   int32_t    lino = 0;
   int32_t    code = 0;
   char       objFName[TSDB_OBJ_FNAME_LEN + 1] = {0};
   bool       showAll = false;
   SStbObj    txnView = {0};  // txn view of the current row, see mndBuildStbTxnView
+  bool       needComment = mndShowColRequested(pShow, MND_STB_COMMENT_COL_IDX);
+  bool       needWatermark = mndShowColRequested(pShow, MND_STB_WATERMARK_COL_IDX);
+  bool       needMaxDelay = mndShowColRequested(pShow, MND_STB_MAX_DELAY_COL_IDX);
+  bool       needRollup = mndShowColRequested(pShow, MND_STB_ROLLUP_COL_IDX);
+  bool       needOwner = mndShowColRequested(pShow, MND_STB_OWNER_COL_IDX);
+  // The executor pushes a single `stable_name = 'x'` equality into filterTb; db_name may be
+  // pushed into pShow->db on the SELECT path. When both are present, acquire the one super
+  // table directly instead of scanning every stb in the cluster.
+  char       pointKey[TSDB_TABLE_FNAME_LEN] = {0};
+  bool       pointLookup = mndBuildStbPointLookupKey(pShow->db, pShow->filterTb, pointKey, sizeof(pointKey));
+  bool       pointFetched = false;
 
   SDbObj *pDb = NULL;
   if (strlen(pShow->db) > 0) {
     pDb = mndAcquireDb(pMnode, pShow->db);
-    if (pDb == NULL) return terrno;
+    if (pDb == NULL) {
+      // A database name pushed down from a WHERE equality must behave like the traversal
+      // path did before db_name was pushed: a missing or not-ready database yields no rows
+      // and no error. SHOW STABLES FROM <db> keeps returning its original error.
+      if (pShow->filterTb[0] != '\0') {
+        terrno = 0;
+        return 0;
+      }
+      return terrno;
+    }
   }
 
   if ((code = mndAcquireUser(pMnode, RPC_MSG_USER(pReq), &pOperUser)) != 0) {
@@ -7025,8 +7230,30 @@ static int32_t mndRetrieveStb(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBloc
                                                        pDb ? pDb->name : objFName, false));
 
   while (numOfRows < rows) {
-    pShow->pIter = sdbFetch(pSdb, SDB_STB, pShow->pIter, (void **)&pStb);
-    if (pShow->pIter == NULL) break;
+    if (pointLookup) {
+      if (pointFetched || pShow->pointConsumed) break;
+      pointFetched = true;
+      pStb = sdbAcquire(pSdb, SDB_STB, pointKey);
+      if (pStb == NULL) {
+        // Missing or not-ready means an empty result, not an error (design 5.12.2).
+        terrno = 0;
+        pShow->pointConsumed = true;
+        break;
+      }
+      pShow->pointConsumed = true;
+    } else {
+      pShow->pIter = sdbFetch(pSdb, SDB_STB, pShow->pIter, (void **)&pStb);
+      if (pShow->pIter == NULL) break;
+    }
+
+    // Compare the bare stable name before any row is built. filterTb only holds a single
+    // equality value, so a mismatch can be skipped without copying the row into the block.
+    char stbName[TSDB_TABLE_NAME_LEN + VARSTR_HEADER_SIZE] = {0};
+    mndExtractTbNameFromStbFullName(pStb->name, &stbName[VARSTR_HEADER_SIZE], TSDB_TABLE_NAME_LEN);
+    if (pShow->filterTb[0] && strcmp(pShow->filterTb, &stbName[VARSTR_HEADER_SIZE]) != 0) {
+      sdbRelease(pSdb, pStb);
+      continue;
+    }
 
     if (pDb != NULL && pStb->dbUid != pDb->uid) {
       sdbRelease(pSdb, pStb);
@@ -7076,9 +7303,6 @@ static int32_t mndRetrieveStb(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBloc
 
     SName name = {0};
 
-    char stbName[TSDB_TABLE_NAME_LEN + VARSTR_HEADER_SIZE] = {0};
-    mndExtractTbNameFromStbFullName(pCur->name, &stbName[VARSTR_HEADER_SIZE], TSDB_TABLE_NAME_LEN);
-
     if (!showAll && (mndCheckObjPrivilegeRecF(pMnode, pOperUser, PRIV_CM_SHOW, PRIV_OBJ_TBL, pCur->ownerId, pCur->db,
                                               &stbName[VARSTR_HEADER_SIZE]) ||
                      mndCheckDbPrivilegeByName(pMnode, RPC_MSG_USER(pReq), RPC_MSG_TOKEN(pReq), MND_OPER_USE_DB,
@@ -7104,8 +7328,13 @@ static int32_t mndRetrieveStb(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBloc
     RETRIEVE_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, (const char *)&pCur->createdTime, false), pStb, &lino,
                         _ERROR);
 
+    // the hidden receive-time column is internal and always last: report the user column count only
+    int32_t nVisibleCols = pCur->numOfColumns;
+    if (HAS_RECV_TIME_COL(pCur->pColumns, nVisibleCols)) {
+      nVisibleCols--;
+    }
     pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
-    RETRIEVE_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, (const char *)&pCur->numOfColumns, false), pStb, &lino,
+    RETRIEVE_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, (const char *)&nVisibleCols, false), pStb, &lino,
                         _ERROR);
 
     pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
@@ -7116,7 +7345,9 @@ static int32_t mndRetrieveStb(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBloc
                         _ERROR);  // number of tables
 
     pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
-    if (pCur->commentLen > 0) {
+    if (!needComment) {
+      colDataSetNULL(pColInfo, numOfRows);
+    } else if (pCur->commentLen > 0) {
       // A row written before the mnode started validating commentLen can hold a longer comment:
       // cap the copy at the payload capacity so that such a row is rendered (and can therefore be
       // listed, found and dropped) instead of overflowing this stack buffer.
@@ -7137,21 +7368,27 @@ static int32_t mndRetrieveStb(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBloc
       colDataSetNULL(pColInfo, numOfRows);
     }
 
-    char watermark[64 + VARSTR_HEADER_SIZE] = {0};
-    (void)snprintf(varDataVal(watermark), sizeof(watermark) - VARSTR_HEADER_SIZE, "%" PRId64 "a,%" PRId64 "a",
-                   pCur->watermark[0], pCur->watermark[1]);
-    varDataSetLen(watermark, strlen(varDataVal(watermark)));
+    pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
+    if (needWatermark) {
+      char watermark[64 + VARSTR_HEADER_SIZE] = {0};
+      (void)snprintf(varDataVal(watermark), sizeof(watermark) - VARSTR_HEADER_SIZE, "%" PRId64 "a,%" PRId64 "a",
+                     pCur->watermark[0], pCur->watermark[1]);
+      varDataSetLen(watermark, strlen(varDataVal(watermark)));
+      RETRIEVE_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, (const char *)watermark, false), pStb, &lino, _ERROR);
+    } else {
+      colDataSetNULL(pColInfo, numOfRows);
+    }
 
     pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
-    RETRIEVE_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, (const char *)watermark, false), pStb, &lino, _ERROR);
-
-    char maxDelay[64 + VARSTR_HEADER_SIZE] = {0};
-    (void)snprintf(varDataVal(maxDelay), sizeof(maxDelay) - VARSTR_HEADER_SIZE, "%" PRId64 "a,%" PRId64 "a",
-                   pCur->maxdelay[0], pCur->maxdelay[1]);
-    varDataSetLen(maxDelay, strlen(varDataVal(maxDelay)));
-
-    pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
-    RETRIEVE_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, (const char *)maxDelay, false), pStb, &lino, _ERROR);
+    if (needMaxDelay) {
+      char maxDelay[64 + VARSTR_HEADER_SIZE] = {0};
+      (void)snprintf(varDataVal(maxDelay), sizeof(maxDelay) - VARSTR_HEADER_SIZE, "%" PRId64 "a,%" PRId64 "a",
+                     pCur->maxdelay[0], pCur->maxdelay[1]);
+      varDataSetLen(maxDelay, strlen(varDataVal(maxDelay)));
+      RETRIEVE_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, (const char *)maxDelay, false), pStb, &lino, _ERROR);
+    } else {
+      colDataSetNULL(pColInfo, numOfRows);
+    }
 
     // Build the comma-separated list of rollup function names. The list is stored in sdb and was
     // historically accepted from the wire unvalidated, so it may hold more/longer names than the
@@ -7159,31 +7396,34 @@ static int32_t mndRetrieveStb(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBloc
     // the old counter was decremented by strlen(funcName) even when strncat copied fewer bytes,
     // so once the buffer filled up it went negative and, converted to the size_t bound of strncat,
     // turned every following append into an unbounded write past the end of this stack buffer.
-    char    rollup[160 + VARSTR_HEADER_SIZE] = {0};
-    int32_t rollupNum = (int32_t)taosArrayGetSize(pCur->pFuncs);
-    char   *rollupVal = varDataVal(rollup);
-    // One byte of the content area is reserved for the terminating '\0'.
-    int32_t rollupCap = (int32_t)sizeof(rollup) - VARSTR_HEADER_SIZE - 1;
-    int32_t rollupLen = 0;
-    for (int32_t i = 0; i < rollupNum; ++i) {
-      char *funcName = taosArrayGet(pCur->pFuncs, i);
-      // Bound the scan to the element size so a name that lost its terminator cannot overrun.
-      int32_t nameLen = (int32_t)strnlen(funcName, TSDB_FUNC_NAME_LEN - 1);
-      int32_t sepLen = (i == 0) ? 0 : 2;  // ", " precedes every name but the first
-      // Stop at the first name that no longer fits; never write a partial one.
-      if (rollupLen + sepLen + nameLen > rollupCap) break;
-      if (sepLen > 0) {
-        memcpy(rollupVal + rollupLen, ", ", sepLen);
-        rollupLen += sepLen;
-      }
-      memcpy(rollupVal + rollupLen, funcName, nameLen);
-      rollupLen += nameLen;
-    }
-    rollupVal[rollupLen] = '\0';
-    varDataSetLen(rollup, rollupLen);
-
     pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
-    RETRIEVE_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, (const char *)rollup, false), pStb, &lino, _ERROR);
+    if (needRollup) {
+      char    rollup[160 + VARSTR_HEADER_SIZE] = {0};
+      int32_t rollupNum = (int32_t)taosArrayGetSize(pCur->pFuncs);
+      char   *rollupVal = varDataVal(rollup);
+      // One byte of the content area is reserved for the terminating '\0'.
+      int32_t rollupCap = (int32_t)sizeof(rollup) - VARSTR_HEADER_SIZE - 1;
+      int32_t rollupLen = 0;
+      for (int32_t i = 0; i < rollupNum; ++i) {
+        char *funcName = taosArrayGet(pCur->pFuncs, i);
+        // Bound the scan to the element size so a name that lost its terminator cannot overrun.
+        int32_t nameLen = (int32_t)strnlen(funcName, TSDB_FUNC_NAME_LEN - 1);
+        int32_t sepLen = (i == 0) ? 0 : 2;  // ", " precedes every name but the first
+        // Stop at the first name that no longer fits; never write a partial one.
+        if (rollupLen + sepLen + nameLen > rollupCap) break;
+        if (sepLen > 0) {
+          memcpy(rollupVal + rollupLen, ", ", sepLen);
+          rollupLen += sepLen;
+        }
+        memcpy(rollupVal + rollupLen, funcName, nameLen);
+        rollupLen += nameLen;
+      }
+      rollupVal[rollupLen] = '\0';
+      varDataSetLen(rollup, rollupLen);
+      RETRIEVE_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, (const char *)rollup, false), pStb, &lino, _ERROR);
+    } else {
+      colDataSetNULL(pColInfo, numOfRows);
+    }
 
     pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
     if (pColInfo) {
@@ -7202,13 +7442,20 @@ static int32_t mndRetrieveStb(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBloc
 
     pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
     if (pColInfo) {
-      if (!pUidNames) {
-        TAOS_CHECK_GOTO(mndBuildUidNamesHash(pMnode, &pUidNames), &lino, _OVER);
+      if (needOwner) {
+        if (!pUidNames) {
+          RETRIEVE_CHECK_GOTO(mndBuildUidNamesHash(pMnode, &pUidNames), pStb, &lino, _ERROR);
+          pShow->pShowCache = pUidNames;
+          pShow->freeShowCache = mndFreeStbShowCache;
+          uidNamesCached = true;
+        }
+        const char *ownerName = tSimpleHashGet(pUidNames, (const char *)&pCur->ownerId, sizeof(pCur->ownerId));
+        char        owner[TSDB_USER_LEN + VARSTR_HEADER_SIZE] = {0};
+        STR_WITH_MAXSIZE_TO_VARSTR(owner, ownerName ? ownerName : "[unknown]", sizeof(owner));
+        RETRIEVE_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, (const char *)owner, false), pStb, &lino, _ERROR);
+      } else {
+        colDataSetNULL(pColInfo, numOfRows);
       }
-      const char *ownerName = tSimpleHashGet(pUidNames, (const char *)&pCur->ownerId, sizeof(pCur->ownerId));
-      char        owner[TSDB_USER_LEN + VARSTR_HEADER_SIZE] = {0};
-      STR_WITH_MAXSIZE_TO_VARSTR(owner, ownerName ? ownerName : "[unknown]", sizeof(owner));
-      RETRIEVE_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, (const char *)owner, false), pStb, &lino, _ERROR);
     }
 
     pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
@@ -7245,7 +7492,8 @@ _ERROR:
 _OVER:
   mndClearStbTxnView(&txnView);
   pShow->numOfRows += numOfRows;
-  tSimpleHashCleanup(pUidNames);
+  // Anything stored in pShowCache is owned by the show object and freed by its destructor.
+  if (!uidNamesCached) tSimpleHashCleanup(pUidNames);
   return numOfRows;
 }
 
@@ -7370,12 +7618,20 @@ static int32_t mndRetrieveStbCol(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pB
   SMnode  *pMnode = pReq->info.node;
   SSdb    *pSdb = pMnode->pSdb;
   SStbObj *pStb = NULL;
+  SDbObj  *pDb = NULL;
   SStbObj  txnView = {0};  // txn view of the current super table, see mndBuildStbTxnView
   int32_t  numOfRows = 0;
   int32_t  lino = 0;
   int32_t  code = 0;
 
   buildWhichDBs = determineBuildColForWhichDBs(pShow->db);
+
+  // When the executor pushed both the database name and a single table_name equality, the
+  // mnode part of ins_columns only needs that one super table's columns (MR-3b).
+  char pointKey[TSDB_TABLE_FNAME_LEN] = {0};
+  bool pointLookup = (buildWhichDBs & BUILD_COL_FOR_USER_DB) &&
+                     mndBuildStbPointLookupKey(pShow->db, pShow->filterTb, pointKey, sizeof(pointKey));
+  bool pointFetched = false;
 
   if (!pShow->sysDbRsp) {
     numOfRows = buildSysDbColsInfo(pBlock, buildWhichDBs, pShow->filterTb);
@@ -7384,7 +7640,6 @@ static int32_t mndRetrieveStbCol(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pB
   }
 
   if (buildWhichDBs & BUILD_COL_FOR_USER_DB) {
-    SDbObj *pDb = NULL;
     if (strlen(pShow->db) > 0) {
       pDb = mndAcquireDb(pMnode, pShow->db);
       if (pDb == NULL && TSDB_CODE_MND_DB_NOT_EXIST != terrno && pBlock->info.rows == 0) return terrno;
@@ -7395,7 +7650,17 @@ static int32_t mndRetrieveStbCol(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pB
     bool fetch = pShow->restore ? false : true;
     pShow->restore = false;
     while (numOfRows < rows) {
-      if (fetch) {
+      if (pointLookup) {
+        if (pointFetched || pShow->pointConsumed) break;
+        pointFetched = true;
+        pStb = sdbAcquire(pSdb, SDB_STB, pointKey);
+        if (pStb == NULL) {
+          // Not a super table or not present: emit no rows and no error (design 5.12.2).
+          terrno = 0;
+          pShow->pointConsumed = true;
+          break;
+        }
+      } else if (fetch) {
         pShow->pIter = sdbFetch(pSdb, SDB_STB, pShow->pIter, (void **)&pStb);
         if (pShow->pIter == NULL) break;
       } else {
@@ -7433,15 +7698,34 @@ static int32_t mndRetrieveStbCol(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pB
       RETRIEVE_CHECK_GOTO(mndBuildStbTxnView(pMnode, pStb, pShow->txnId, &txnView, &applied), pStb, &lino, _OVER);
       SStbObj *pCur = applied ? &txnView : pStb;  // pStb stays the sdb object to release
 
-      if ((numOfRows + pCur->numOfColumns) > rows) {
-        pShow->restore = true;
+      // the hidden receive-time column is internal and always last: never list it in ins_columns
+      int32_t nVisibleCols = pCur->numOfColumns;
+      if (HAS_RECV_TIME_COL(pCur->pColumns, nVisibleCols)) {
+        nVisibleCols--;
+      }
+
+      if ((numOfRows + nVisibleCols) > rows) {
         if (numOfRows == 0) {
-          mError("mndRetrieveStbCol failed to get stable cols since buf:%d less than result:%d, stable name:%s, db:%s",
-                 rows, pCur->numOfColumns, pCur->name, pCur->db);
+          // A single super table with more columns than the page capacity must
+          // not produce a zero-row page: the executor treats a zero-row page as
+          // the end of the retrieve and silently drops the remaining columns.
+          // Grow the block so all columns of this super table fit in one page.
+          int32_t grownRows = nVisibleCols;
+          int32_t growCode = blockDataEnsureCapacity(pBlock, grownRows);
+          if (growCode != TSDB_CODE_SUCCESS) {
+            code = growCode;
+            lino = __LINE__;
+            if (applied) mndClearStbTxnView(&txnView);
+            sdbRelease(pSdb, pStb);
+            goto _OVER;
+          }
+          rows = grownRows;
+        } else {
+          pShow->restore = true;
+          if (applied) mndClearStbTxnView(&txnView);
+          sdbRelease(pSdb, pStb);
+          break;
         }
-        if (applied) mndClearStbTxnView(&txnView);
-        sdbRelease(pSdb, pStb);
-        break;
       }
 
       varDataSetLen(stbName, strlen(&stbName[VARSTR_HEADER_SIZE]));
@@ -7453,7 +7737,7 @@ static int32_t mndRetrieveStbCol(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pB
       RETRIEVE_CHECK_GOTO(tNameGetDbName(&name, varDataVal(db)), pStb, &lino, _OVER);
       varDataSetLen(db, strlen(varDataVal(db)));
 
-      for (int i = 0; i < pCur->numOfColumns; i++) {
+      for (int i = 0; i < nVisibleCols; i++) {
         int32_t          cols = 0;
         SColumnInfoData *pColInfo = taosArrayGet(pBlock->pDataBlock, cols++);
         RETRIEVE_CHECK_GOTO(colDataSetVal(pColInfo, numOfRows, (const char *)stbName, false), pStb, &lino, _OVER);
@@ -7516,13 +7800,14 @@ static int32_t mndRetrieveStbCol(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pB
                             &lino, _OVER);
         numOfRows++;
       }
+      // The capacity check above either fits every column of this stable into
+      // this page (growing it when the page is otherwise empty) or defers the
+      // stable with pShow->restore before the column loop. Reaching here means
+      // the whole stable was emitted, so the point object is consumed.
+      if (pointLookup) pShow->pointConsumed = true;
 
       if (applied) mndClearStbTxnView(&txnView);
       sdbRelease(pSdb, pStb);
-    }
-
-    if (pDb != NULL) {
-      mndReleaseDb(pMnode, pDb);
     }
   }
 
@@ -7534,18 +7819,41 @@ _ERROR:
          __FUNCTION__, lino, tstrerror(code));
 
 _OVER:
+  if (pDb != NULL) {
+    mndReleaseDb(pMnode, pDb);
+    pDb = NULL;
+  }
   mndClearStbTxnView(&txnView);
   pShow->numOfRows += numOfRows;
+  if (code != TSDB_CODE_SUCCESS) {
+    mError("failed to mndRetrieveStbCol at line:%d, rows:%d since %s", lino, numOfRows, tstrerror(code));
+    return code;
+  }
   return numOfRows;
 }
 
 // Retrieve inheritance relationships for ins_vstable_inherits system table
+// Cross-page cursor for ins_vstable_inherits. A single virtual super table can
+// expand to many parent rows (1:N); keep the acquired child and the index of
+// the next un-emitted parent so a page boundary does not drop rows.
+typedef struct {
+  void    *pStbIter;    // SDB_STB iterator of the current child super table
+  SStbObj *pCurStb;     // acquired current child super table, or NULL
+  int8_t   nextParent;  // next parent index to emit for pCurStb
+} SVstableInheritIter;
+
 static int32_t mndRetrieveVstableInherits(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBlock, int32_t rows) {
   SMnode  *pMnode = pReq->info.node;
   SSdb    *pSdb = pMnode->pSdb;
   int32_t  numOfRows = 0;
-  SStbObj *pStb = NULL;
   int32_t  code = 0;
+
+  SVstableInheritIter *pCursor = (SVstableInheritIter *)pShow->pIter;
+  if (pCursor == NULL) {
+    pCursor = taosMemoryCalloc(1, sizeof(SVstableInheritIter));
+    if (pCursor == NULL) return TSDB_CODE_OUT_OF_MEMORY;
+    pShow->pIter = pCursor;
+  }
 
   // Build uid -> shortName hash map once, avoiding O(C*P*N) inner sdbFetch loops.
   SHashObj *pNameMap = taosHashInit(256, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT), false, HASH_NO_LOCK);
@@ -7561,13 +7869,19 @@ static int32_t mndRetrieveVstableInherits(SRpcMsg *pReq, SShowObj *pShow, SSData
   }
 
   while (numOfRows < rows) {
-    pShow->pIter = sdbFetch(pSdb, SDB_STB, pShow->pIter, (void **)&pStb);
-    if (pShow->pIter == NULL) break;
+    if (pCursor->pCurStb == NULL) {
+      pCursor->pStbIter = sdbFetch(pSdb, SDB_STB, pCursor->pStbIter, (void **)&pCursor->pCurStb);
+      if (pCursor->pStbIter == NULL) break;
+      pCursor->nextParent = 0;
 
-    if (pStb->numParents <= 0) {
-      sdbRelease(pSdb, pStb);
-      continue;
+      if (pCursor->pCurStb->numParents <= 0) {
+        sdbRelease(pSdb, pCursor->pCurStb);
+        pCursor->pCurStb = NULL;
+        continue;
+      }
     }
+
+    SStbObj *pStb = pCursor->pCurStb;
 
     // Extract child db name and table name
     char childDbName[TSDB_DB_FNAME_LEN] = {0};
@@ -7575,7 +7889,8 @@ static int32_t mndRetrieveVstableInherits(SRpcMsg *pReq, SShowObj *pShow, SSData
     mndExtractShortDbNameFromStbFullName(pStb->name, childDbName);
     mndExtractTbNameFromStbFullName(pStb->name, childStbName, TSDB_TABLE_NAME_LEN);
 
-    for (int8_t i = 0; i < pStb->numParents && numOfRows < rows; ++i) {
+    int8_t i = pCursor->nextParent;
+    for (; i < pStb->numParents && numOfRows < rows; ++i) {
       // Look up parent name from hash map: O(1) instead of O(N) sdbFetch scan
       char parentName[TSDB_TABLE_NAME_LEN] = {0};
       char *pName = pNameMap ? (char *)taosHashGet(pNameMap, &pStb->parentSuids[i], sizeof(int64_t)) : NULL;
@@ -7632,12 +7947,38 @@ static int32_t mndRetrieveVstableInherits(SRpcMsg *pReq, SShowObj *pShow, SSData
 
       numOfRows++;
     }
+    pCursor->nextParent = i;
+
+    if (i < pStb->numParents) {
+      // Page is full in the middle of this child's parents: keep the acquired
+      // child and resume from nextParent on the next page.
+      break;
+    }
+
     sdbRelease(pSdb, pStb);
+    pCursor->pCurStb = NULL;
+    pCursor->nextParent = 0;
   }
 
   taosHashCleanup(pNameMap);
+
+  if (pCursor->pStbIter == NULL && pCursor->pCurStb == NULL) {
+    taosMemoryFree(pCursor);
+    pShow->pIter = NULL;
+  }
+
   pShow->numOfRows += numOfRows;
   return numOfRows;
+}
+
+static void mndCancelGetNextVstableInherits(SMnode *pMnode, void *pIter) {
+  SVstableInheritIter *pCursor = (SVstableInheritIter *)pIter;
+  if (pCursor == NULL) return;
+
+  SSdb *pSdb = pMnode->pSdb;
+  if (pCursor->pCurStb != NULL) sdbRelease(pSdb, pCursor->pCurStb);
+  if (pCursor->pStbIter != NULL) sdbCancelFetchByType(pSdb, pCursor->pStbIter, SDB_STB);
+  taosMemoryFree(pCursor);
 }
 
 static void mndCancelGetNextStb(SMnode *pMnode, void *pIter) {
@@ -7817,7 +8158,7 @@ static int32_t mndProcessCheckColRefReq(SRpcMsg *pReq) {
     TAOS_RETURN(code);
   }
 
-  mInfo("stb:%s, start to check col ref for colId:%d colName:%s", req.tbFName, req.colId, req.colName);
+  mDebug("stb:%s, start to check col ref for colId:%d colName:%s", req.tbFName, req.colId, req.colName);
 
   // Authorize before answering. The reply distinguishes "referenced by a user policy" from
   // "referenced by a role policy" for an arbitrary (table, colId), so without a check any connected
@@ -7888,7 +8229,7 @@ static int32_t mndProcessCheckColRefReq(SRpcMsg *pReq) {
   pReq->info.rspLen = rspLen;
 
   if (code == 0) {
-    mInfo("stb:%s, check col ref success, no privilege reference found", req.tbFName);
+    mDebug("stb:%s, check col ref success, no privilege reference found", req.tbFName);
   } else {
     mInfo("stb:%s, col ref referenced by privilege, rename will be rejected since %s", req.tbFName, tstrerror(code));
   }

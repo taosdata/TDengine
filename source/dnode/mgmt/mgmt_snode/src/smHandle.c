@@ -77,7 +77,8 @@ int32_t smBuildCreateReqFromJson(SJson *pJson, SDCreateSnodeReq *pReq) {
   // Read encrypted flag (optional, defaults to false for backward compatibility)
   int32_t encrypted = 0;
   if (TSDB_CODE_SUCCESS == code) {
-    code = tjsonGetIntValue(pJson, "encrypted", &encrypted);
+    tjsonGetInt32ValueFromDouble(pJson, "encrypted", encrypted, code);
+    if (code) code = tjsonGetIntValue(pJson, "encrypted", &encrypted);  // Legacy string value.
     if (TSDB_CODE_SUCCESS == code) {
       // Update global snode encrypted flag
       taosWLockLatch(&gSnode.snodeLock);
@@ -270,8 +271,10 @@ SArray *smGetMsgHandles() {
   SArray *pArray = taosArrayInit(4, sizeof(SMgmtHandle));
   if (pArray == NULL) goto _OVER;
 
-  if (dmSetMgmtHandle(pArray, TDMT_STREAM_SYNC_CHECKPOINT, smPutMsgToRunnerQueue, 0) == NULL) goto _OVER;
-  if (dmSetMgmtHandle(pArray, TDMT_STREAM_SYNC_CHECKPOINT_RSP, smPutMsgToRunnerQueue, 0) == NULL) goto _OVER;
+  if (dmSetMgmtHandle(pArray, TDMT_STREAM_RELOAD_CHECKPOINT, smPutMsgToCheckpointQueue, 0) == NULL) goto _OVER;
+  if (dmSetMgmtHandle(pArray, TDMT_STREAM_RELOAD_PROBE, smPutMsgToReloadQueue, 0) == NULL) goto _OVER;
+  if (dmSetMgmtHandle(pArray, TDMT_STREAM_SYNC_CHECKPOINT, smPutMsgToCheckpointQueue, 0) == NULL) goto _OVER;
+  if (dmSetMgmtHandle(pArray, TDMT_STREAM_SYNC_CHECKPOINT_RSP, smPutMsgToCheckpointQueue, 0) == NULL) goto _OVER;
   
   if (dmSetMgmtHandle(pArray, TDMT_STREAM_DELETE_CHECKPOINT, smPutMsgToRunnerQueue, 0) == NULL) goto _OVER;
   if (dmSetMgmtHandle(pArray, TDMT_DND_BACKUP_SNODE, smPutMsgToRunnerQueue, 0) == NULL) goto _OVER;

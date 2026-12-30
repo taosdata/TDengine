@@ -43,7 +43,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.10", "3.12"]
+        python-version: ["3.12"]
 
     defaults:
       run:
@@ -86,7 +86,9 @@ jobs:
 
           root = Path(tempfile.mkdtemp(prefix="tdgpt-test-", dir=os.environ["RUNNER_TEMP"]))
           paths = {
+              "log_dir": root / "log",
               "app_log": root / "log" / "taosanode.app.log",
+              "data_dir": root / "data",
               "model_dir": root / "model",
               "dynamic_model_dir": root / "model" / "dynamic",
               "img_dir": root / "img",

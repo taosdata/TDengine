@@ -134,20 +134,11 @@ void ActivateAttempt(SStreamRecalcTracker *tracker, int64_t gid, SStreamProgress
   EXPECT_EQ(attempt->executionOrdinal, 0);
 }
 
-void FailThroughOrdinal(SStreamRecalcTracker *tracker, SStreamRecalcAttemptRef *attempt, uint32_t ordinal,
-                        int32_t errorCode, EStreamRecalcAttemptDecision expectedDecision) {
-  ASSERT_LE(ordinal, 3U);
-  while (attempt->executionOrdinal < ordinal) {
-    SStreamRecalcAttemptOutcome outcome = {};
-    ASSERT_EQ(stRecalcTrackerRecordAttemptFailure(tracker, *attempt, errorCode, &outcome), TSDB_CODE_SUCCESS);
-    ASSERT_EQ(outcome.decision, STREAM_RECALC_ATTEMPT_RETRY);
-    ASSERT_EQ(stRecalcTrackerStartRetry(tracker, attempt->chainId, attempt), TSDB_CODE_SUCCESS);
-  }
+void FailAttempt(SStreamRecalcTracker *tracker, SStreamRecalcAttemptRef attempt, int32_t errorCode) {
   SStreamRecalcAttemptOutcome outcome = {};
-  ASSERT_EQ(stRecalcTrackerRecordAttemptFailure(tracker, *attempt, errorCode, &outcome), TSDB_CODE_SUCCESS);
-  EXPECT_EQ(outcome.decision, expectedDecision);
-  EXPECT_EQ(outcome.attempt.chainId, attempt->chainId);
-  EXPECT_EQ(outcome.attempt.executionOrdinal, ordinal);
+  ASSERT_EQ(stRecalcTrackerRecordAttemptFailure(tracker, attempt, errorCode, &outcome), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(outcome.decision, STREAM_RECALC_ATTEMPT_EXHAUSTED);
+  EXPECT_EQ(outcome.attempt.chainId, attempt.chainId);
   EXPECT_EQ(outcome.errorCode, errorCode);
 }
 
@@ -186,7 +177,7 @@ int64_t ActiveJobCount(SStreamRecalcTracker *tracker) {
 
 }  // namespace
 
-TEST(StreamRecalcTrackerTest, TwoGroupsUseWeightedProgress) {
+TEST(StreamRecalcTrackerTest, RecalcProgressCountsCompletedWorkWhileOtherGroupsWait) {
   auto tracker = MakeTracker();
   ASSERT_NE(tracker, nullptr);
   auto groups = MakeGroups({10, 20});
@@ -209,9 +200,16 @@ TEST(StreamRecalcTrackerTest, TwoGroupsUseWeightedProgress) {
   const auto *first = FindSnapshot(snapshots.get(), 7);
   ASSERT_NE(first, nullptr);
   EXPECT_EQ(first->progressPct, 50);
+  EXPECT_EQ(first->progressTenths, 500);
   EXPECT_EQ(first->status, STREAM_RECALC_STATUS_RUNNING);
 
-  ASSERT_EQ(stRecalcTrackerBeginStep(tracker.get(), 20, {100, 200}, contributors.get(), &stepId), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(stRecalcTrackerBeginStep(tracker.get(), 20, {100, 150}, contributors.get(), &stepId), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(stRecalcTrackerSetTriggerDone(tracker.get(), stepId, 0), TSDB_CODE_SUCCESS);
+  snapshots = CopySnapshots(tracker.get());
+  ASSERT_NE(FindSnapshot(snapshots.get(), 7), nullptr);
+  EXPECT_EQ(FindSnapshot(snapshots.get(), 7)->progressPct, 75);
+
+  ASSERT_EQ(stRecalcTrackerBeginStep(tracker.get(), 20, {150, 200}, contributors.get(), &stepId), TSDB_CODE_SUCCESS);
   ASSERT_EQ(stRecalcTrackerSetTriggerDone(tracker.get(), stepId, 0), TSDB_CODE_SUCCESS);
   EXPECT_EQ(ActiveJobCount(tracker.get()), 0);
   snapshots = CopySnapshots(tracker.get());
@@ -240,7 +238,7 @@ TEST(StreamRecalcTrackerTest, ConfirmedEmptyPrefixLetsLaterGroupFinish) {
   ASSERT_NE(snapshots, nullptr);
   const auto *prefix = FindSnapshot(snapshots.get(), 700);
   ASSERT_NE(prefix, nullptr);
-  EXPECT_EQ(prefix->progressPct, 60);
+  EXPECT_EQ(prefix->progressPct, 55);
   EXPECT_EQ(prefix->status, STREAM_RECALC_STATUS_RUNNING);
 
   ASSERT_EQ(stRecalcTrackerBeginStep(tracker.get(), 20, {120, 200}, contributors.get(), &stepId), TSDB_CODE_SUCCESS);
@@ -271,6 +269,78 @@ TEST(StreamRecalcTrackerTest, ConfirmedNoDataGroupFinishesWithoutStep) {
   EXPECT_EQ(finished->status, STREAM_RECALC_STATUS_FINISHED);
 }
 
+TEST(StreamRecalcTrackerTest, ConfirmedPrefixUsesFirstDataAsProgressStart) {
+  auto tracker = MakeTracker();
+  ASSERT_NE(tracker, nullptr);
+  auto groups = MakeGroups({10});
+  ASSERT_NE(groups, nullptr);
+  ASSERT_EQ(stRecalcTrackerRegisterJob(tracker.get(), 702, {0, 20000}, groups.get()), TSDB_CODE_SUCCESS);
+  auto contributors = MakeContributors(tracker.get(), {{702, 0, {0, 20000}}});
+  ASSERT_NE(contributors, nullptr);
+
+  ASSERT_EQ(stRecalcTrackerConfirmGroupPrefix(tracker.get(), 10, 10000, contributors.get()), TSDB_CODE_SUCCESS);
+  auto snapshots = CopySnapshots(tracker.get());
+  ASSERT_NE(snapshots, nullptr);
+  const auto *prefix = FindSnapshot(snapshots.get(), 702);
+  ASSERT_NE(prefix, nullptr);
+  EXPECT_EQ(prefix->progressPct, 0);
+
+  uint64_t stepId = 0;
+  ASSERT_EQ(stRecalcTrackerBeginStep(tracker.get(), 10, {10000, 20000}, contributors.get(), &stepId),
+            TSDB_CODE_SUCCESS);
+  ASSERT_EQ(stRecalcTrackerSetTriggerDone(tracker.get(), stepId, 0), TSDB_CODE_SUCCESS);
+  snapshots = CopySnapshots(tracker.get());
+  ASSERT_NE(snapshots, nullptr);
+  const auto *finished = FindSnapshot(snapshots.get(), 702);
+  ASSERT_NE(finished, nullptr);
+  EXPECT_EQ(finished->progressPct, 100);
+  EXPECT_EQ(finished->status, STREAM_RECALC_STATUS_FINISHED);
+}
+
+TEST(StreamRecalcTrackerAttemptTest, UsesActualDataBoundsAndWaitsForCompletion) {
+  auto tracker = MakeTracker();
+  auto groups = MakeGroups({10});
+  ASSERT_NE(tracker, nullptr);
+  ASSERT_NE(groups, nullptr);
+  constexpr int64_t jobId = 703;
+  const SStreamProgressRange requested = {0, 1000000};
+  ASSERT_EQ(stRecalcTrackerRegisterJob(tracker.get(), jobId, requested, groups.get()), TSDB_CODE_SUCCESS);
+  auto contributors = MakeContributors(tracker.get(), {{jobId, 0, requested}});
+  ASSERT_NE(contributors, nullptr);
+  SStreamRecalcAttemptRef attempt = {};
+  ActivateAttempt(tracker.get(), 10, requested, requested, contributors.get(), &attempt);
+  ASSERT_EQ(stRecalcTrackerSetGroupDataRange(tracker.get(), 10, {10000, 20000}, contributors.get()), TSDB_CODE_SUCCESS);
+
+  SStreamRecalcAttemptOutcome outcome = {};
+  uint64_t stepId = 0;
+  ASSERT_EQ(stRecalcTrackerBeginAttemptStep(tracker.get(), attempt, 10, {10000, 15000}, contributors.get(), &stepId),
+            TSDB_CODE_SUCCESS);
+  ASSERT_EQ(stRecalcTrackerSetAttemptTriggerDone(tracker.get(), attempt, stepId, 0, TSDB_CODE_SUCCESS, &outcome),
+            TSDB_CODE_SUCCESS);
+  auto snapshots = CopySnapshots(tracker.get());
+  const auto *snapshot = FindSnapshot(snapshots.get(), jobId);
+  ASSERT_NE(snapshot, nullptr);
+  EXPECT_EQ(snapshot->progressPct, 50);
+  EXPECT_EQ(snapshot->start, requested.start);
+  EXPECT_EQ(snapshot->end, requested.end);
+
+  ASSERT_EQ(stRecalcTrackerBeginAttemptStep(tracker.get(), attempt, 10, {15000, 20000}, contributors.get(), &stepId),
+            TSDB_CODE_SUCCESS);
+  ASSERT_EQ(stRecalcTrackerSetAttemptTriggerDone(tracker.get(), attempt, stepId, 0, TSDB_CODE_SUCCESS, &outcome),
+            TSDB_CODE_SUCCESS);
+  snapshots = CopySnapshots(tracker.get());
+  snapshot = FindSnapshot(snapshots.get(), jobId);
+  ASSERT_NE(snapshot, nullptr);
+  EXPECT_EQ(snapshot->progressPct, 99);
+  EXPECT_EQ(snapshot->status, STREAM_RECALC_STATUS_RUNNING);
+  ASSERT_EQ(stRecalcTrackerCompleteAttempt(tracker.get(), attempt, &outcome), TSDB_CODE_SUCCESS);
+  snapshots = CopySnapshots(tracker.get());
+  snapshot = FindSnapshot(snapshots.get(), jobId);
+  ASSERT_NE(snapshot, nullptr);
+  EXPECT_EQ(snapshot->progressPct, 100);
+  EXPECT_EQ(snapshot->status, STREAM_RECALC_STATUS_FINISHED);
+}
+
 TEST(StreamRecalcTrackerTest, BatchConfirmedNoDataGroupsRefreshProgressOnce) {
   auto tracker = MakeTracker();
   ASSERT_NE(tracker, nullptr);
@@ -285,8 +355,12 @@ TEST(StreamRecalcTrackerTest, BatchConfirmedNoDataGroupsRefreshProgressOnce) {
   ASSERT_NE(snapshots, nullptr);
   const auto *partial = FindSnapshot(snapshots.get(), 702);
   ASSERT_NE(partial, nullptr);
-  EXPECT_EQ(partial->progressPct, 0);
+  EXPECT_EQ(partial->progressPct, 50);
   EXPECT_EQ(partial->status, STREAM_RECALC_STATUS_RUNNING);
+  ConfirmNoDataGroups(tracker.get(), 702, {100, 200}, firstBatch.get());
+  snapshots = CopySnapshots(tracker.get());
+  ASSERT_NE(FindSnapshot(snapshots.get(), 702), nullptr);
+  EXPECT_EQ(FindSnapshot(snapshots.get(), 702)->progressTenths, 500);
 
   auto secondBatch = MakeGroups({20});
   ASSERT_NE(secondBatch, nullptr);
@@ -965,14 +1039,14 @@ TEST(StreamRecalcTrackerTest, WideRangeMathDoesNotOverflow) {
   ASSERT_EQ(stRecalcTrackerSetTriggerDone(tracker.get(), stepId, 0), TSDB_CODE_SUCCESS);
   auto snapshots = CopySnapshots(tracker.get());
   ASSERT_NE(snapshots, nullptr);
-  ASSERT_EQ(FindSnapshot(snapshots.get(), 23)->progressPct, 33);
+  ASSERT_EQ(FindSnapshot(snapshots.get(), 23)->progressTenths, 333);
 
   ASSERT_EQ(stRecalcTrackerBeginStep(tracker.get(), 20, {TSKEY_MIN, TSKEY_MAX}, contributors.get(), &stepId),
             TSDB_CODE_SUCCESS);
   ASSERT_EQ(stRecalcTrackerSetTriggerDone(tracker.get(), stepId, 0), TSDB_CODE_SUCCESS);
   snapshots = CopySnapshots(tracker.get());
   ASSERT_NE(snapshots, nullptr);
-  EXPECT_EQ(FindSnapshot(snapshots.get(), 23)->progressPct, 66);
+  EXPECT_EQ(FindSnapshot(snapshots.get(), 23)->progressTenths, 667);
   EXPECT_EQ(FindSnapshot(snapshots.get(), 23)->status, STREAM_RECALC_STATUS_RUNNING);
 
   ASSERT_EQ(stRecalcTrackerBeginStep(tracker.get(), 30, {TSKEY_MIN, TSKEY_MAX}, contributors.get(), &stepId),
@@ -1201,6 +1275,53 @@ TEST(StreamRecalcTrackerTest, ConfirmedHistoryEndStillNeedsTerminalBarrier) {
   EXPECT_EQ(historyPct, 100);
 }
 
+TEST(StreamRecalcTrackerTest, UnboundedHistoryStartsProgressAtFirstTimestamp) {
+  auto tracker = MakeTracker();
+  ASSERT_NE(tracker, nullptr);
+  ASSERT_EQ(stRecalcTrackerInitHistory(tracker.get(), true, {TSKEY_MIN, 200}, false), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(stRecalcTrackerConfirmHistoryPrefix(tracker.get(), 100), TSDB_CODE_SUCCESS);
+
+  bool historyValid = false;
+  int32_t historyPct = -1;
+  ASSERT_NE(CopySnapshots(tracker.get(), &historyValid, &historyPct), nullptr);
+  EXPECT_TRUE(historyValid);
+  EXPECT_EQ(historyPct, 0);
+
+  ASSERT_EQ(stRecalcTrackerCommitHistoryThrough(tracker.get(), 125, false), TSDB_CODE_SUCCESS);
+  ASSERT_NE(CopySnapshots(tracker.get(), &historyValid, &historyPct), nullptr);
+  EXPECT_EQ(historyPct, 25);
+
+  ASSERT_EQ(stRecalcTrackerInitHistory(tracker.get(), true, {TSKEY_MIN, 200}, false), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(stRecalcTrackerConfirmHistoryPrefix(tracker.get(), 150), TSDB_CODE_SUCCESS);
+  ASSERT_NE(CopySnapshots(tracker.get(), &historyValid, &historyPct), nullptr);
+  EXPECT_EQ(historyPct, 50);
+
+  ASSERT_EQ(stRecalcTrackerCommitHistoryThrough(tracker.get(), 200, false), TSDB_CODE_SUCCESS);
+  ASSERT_NE(CopySnapshots(tracker.get(), &historyValid, &historyPct), nullptr);
+  EXPECT_EQ(historyPct, 99);
+
+  ASSERT_EQ(stRecalcTrackerCommitHistoryThrough(tracker.get(), 200, true), TSDB_CODE_SUCCESS);
+  ASSERT_NE(CopySnapshots(tracker.get(), &historyValid, &historyPct), nullptr);
+  EXPECT_EQ(historyPct, 100);
+}
+
+TEST(StreamRecalcTrackerTest, EmptyUnboundedHistoryWaitsForTerminalBarrier) {
+  auto tracker = MakeTracker();
+  ASSERT_NE(tracker, nullptr);
+  ASSERT_EQ(stRecalcTrackerInitHistory(tracker.get(), true, {TSKEY_MIN, 200}, false), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(stRecalcTrackerConfirmHistoryPrefix(tracker.get(), 200), TSDB_CODE_SUCCESS);
+
+  bool historyValid = false;
+  int32_t historyPct = -1;
+  ASSERT_NE(CopySnapshots(tracker.get(), &historyValid, &historyPct), nullptr);
+  EXPECT_TRUE(historyValid);
+  EXPECT_EQ(historyPct, 0);
+
+  ASSERT_EQ(stRecalcTrackerCommitHistoryThrough(tracker.get(), 200, true), TSDB_CODE_SUCCESS);
+  ASSERT_NE(CopySnapshots(tracker.get(), &historyValid, &historyPct), nullptr);
+  EXPECT_EQ(historyPct, 100);
+}
+
 TEST(StreamRecalcTrackerTest, PartialHistoryFrontierCannotFinish) {
   auto tracker = MakeTracker();
   ASSERT_NE(tracker, nullptr);
@@ -1253,6 +1374,7 @@ TEST(StreamRecalcTrackerTest, DebugJobsContainOnlyActiveWithFixedGroupCount) {
   EXPECT_EQ(job->snapshot.status, STREAM_RECALC_STATUS_RUNNING);
   EXPECT_EQ(job->fixedGroupCount, 2);
   EXPECT_EQ(job->terminalAtMs, 0);
+  EXPECT_EQ(job->snapshot.finishTimeMs, 0);
 }
 
 TEST(StreamRecalcTrackerTest, TerminalEventsAreTakenExactlyOnce) {
@@ -1270,6 +1392,7 @@ TEST(StreamRecalcTrackerTest, TerminalEventsAreTakenExactlyOnce) {
   EXPECT_EQ(terminal->snapshot.status, STREAM_RECALC_STATUS_FINISHED);
   EXPECT_EQ(terminal->snapshot.progressPct, 100);
   EXPECT_GT(terminal->terminalAtMs, 0);
+  EXPECT_EQ(terminal->snapshot.finishTimeMs, terminal->terminalAtMs);
 
   terminals = nullptr;
   ASSERT_EQ(stRecalcTrackerTakeTerminalEvents(tracker.get(), &terminals), TSDB_CODE_SUCCESS);
@@ -1310,7 +1433,7 @@ TEST(StreamRecalcTrackerAttemptTest, FirstErrorClosesAllNewRegistration) {
   ASSERT_EQ(stRecalcTrackerSetAttemptTriggerDone(fixture.tracker.get(), fixture.attempt, stepId, 0, TSDB_CODE_SUCCESS,
                                                  &outcome),
             TSDB_CODE_SUCCESS);
-  EXPECT_EQ(outcome.decision, STREAM_RECALC_ATTEMPT_RETRY);
+  EXPECT_EQ(outcome.decision, STREAM_RECALC_ATTEMPT_EXHAUSTED);
   EXPECT_EQ(outcome.errorCode, TSDB_CODE_INTERNAL_ERROR);
 }
 
@@ -1334,7 +1457,7 @@ TEST(StreamRecalcTrackerAttemptTest, FirstErrorCancelsUnissuedRunnerReservations
   ASSERT_EQ(stRecalcTrackerCompleteAttemptRunner(fixture.tracker.get(), fixture.attempt, stepId, 21, TSDB_CODE_SUCCESS,
                                                  &outcome),
             TSDB_CODE_SUCCESS);
-  EXPECT_EQ(outcome.decision, STREAM_RECALC_ATTEMPT_RETRY);
+  EXPECT_EQ(outcome.decision, STREAM_RECALC_ATTEMPT_EXHAUSTED);
   EXPECT_EQ(outcome.errorCode, TSDB_CODE_OUT_OF_MEMORY);
 }
 
@@ -1366,7 +1489,7 @@ TEST(StreamRecalcTrackerAttemptTest, ReaderErrorCompletesItsTokenAndWaitsForRunn
   ASSERT_EQ(stRecalcTrackerCompleteAttemptRunner(fixture.tracker.get(), fixture.attempt, stepId, runnerToken,
                                                  TSDB_CODE_SUCCESS, &outcome),
             TSDB_CODE_SUCCESS);
-  EXPECT_EQ(outcome.decision, STREAM_RECALC_ATTEMPT_RETRY);
+  EXPECT_EQ(outcome.decision, STREAM_RECALC_ATTEMPT_EXHAUSTED);
   EXPECT_EQ(outcome.errorCode, TSDB_CODE_RPC_TIMEOUT);
 }
 
@@ -1395,7 +1518,7 @@ TEST(StreamRecalcTrackerAttemptTest, ReaderErrorBeforeTriggerDoneWaitsForProduce
   ASSERT_EQ(stRecalcTrackerSetAttemptTriggerDone(fixture.tracker.get(), fixture.attempt, stepId, 0, TSDB_CODE_SUCCESS,
                                                  &outcome),
             TSDB_CODE_SUCCESS);
-  EXPECT_EQ(outcome.decision, STREAM_RECALC_ATTEMPT_RETRY);
+  EXPECT_EQ(outcome.decision, STREAM_RECALC_ATTEMPT_EXHAUSTED);
   EXPECT_EQ(outcome.errorCode, TSDB_CODE_RPC_TIMEOUT);
 }
 
@@ -1415,11 +1538,11 @@ TEST(StreamRecalcTrackerAttemptTest, TimeoutIsAnOrdinaryErrorCompletion) {
   ASSERT_EQ(stRecalcTrackerCompleteAttemptRunner(fixture.tracker.get(), fixture.attempt, stepId, 41,
                                                  TSDB_CODE_RPC_TIMEOUT, &outcome),
             TSDB_CODE_SUCCESS);
-  EXPECT_EQ(outcome.decision, STREAM_RECALC_ATTEMPT_RETRY);
+  EXPECT_EQ(outcome.decision, STREAM_RECALC_ATTEMPT_EXHAUSTED);
   EXPECT_EQ(outcome.errorCode, TSDB_CODE_RPC_TIMEOUT);
 }
 
-TEST(StreamRecalcTrackerAttemptTest, DuplicateAndLateTokensCannotCompleteNewAttempt) {
+TEST(StreamRecalcTrackerAttemptTest, DuplicateAndLateTokensCannotCompleteNextStep) {
   AttemptFixture fixture;
   fixture.Activate(2005);
 
@@ -1433,12 +1556,9 @@ TEST(StreamRecalcTrackerAttemptTest, DuplicateAndLateTokensCannotCompleteNewAtte
                                                  TSDB_CODE_SUCCESS, &outcome),
             TSDB_CODE_SUCCESS);
   ASSERT_EQ(stRecalcTrackerCompleteAttemptReader(fixture.tracker.get(), fixture.attempt, oldStepId, 51,
-                                                 TSDB_CODE_RPC_TIMEOUT, &outcome),
+                                                 TSDB_CODE_SUCCESS, &outcome),
             TSDB_CODE_SUCCESS);
-  ASSERT_EQ(outcome.decision, STREAM_RECALC_ATTEMPT_RETRY);
   const SStreamRecalcAttemptRef oldAttempt = fixture.attempt;
-  ASSERT_EQ(stRecalcTrackerStartRetry(fixture.tracker.get(), fixture.attempt.chainId, &fixture.attempt),
-            TSDB_CODE_SUCCESS);
 
   uint64_t newStepId = 0;
   ASSERT_EQ(stRecalcTrackerBeginAttemptStep(fixture.tracker.get(), fixture.attempt, 10, {150, 200},
@@ -1475,68 +1595,6 @@ TEST(StreamRecalcTrackerAttemptTest, DuplicateAndLateTokensCannotCompleteNewAtte
   EXPECT_EQ(outcome.decision, STREAM_RECALC_ATTEMPT_NONE);
 }
 
-TEST(StreamRecalcTrackerAttemptTest, RetiredStepCannotImpersonateCurrentRetryOrdinal) {
-  AttemptFixture fixture;
-  fixture.Activate(20050);
-
-  uint64_t oldStepId = 0;
-  ASSERT_EQ(stRecalcTrackerBeginAttemptStep(fixture.tracker.get(), fixture.attempt, 10, {100, 150},
-                                            fixture.contributors.get(), &oldStepId),
-            TSDB_CODE_SUCCESS);
-  constexpr uint64_t oldReaderToken = 61;
-  ASSERT_EQ(stRecalcTrackerAddAttemptReader(fixture.tracker.get(), fixture.attempt, oldStepId, oldReaderToken),
-            TSDB_CODE_SUCCESS);
-  SStreamRecalcAttemptOutcome outcome = {};
-  ASSERT_EQ(stRecalcTrackerSetAttemptTriggerDone(fixture.tracker.get(), fixture.attempt, oldStepId, 0,
-                                                 TSDB_CODE_SUCCESS, &outcome),
-            TSDB_CODE_SUCCESS);
-  ASSERT_EQ(stRecalcTrackerCompleteAttemptReader(fixture.tracker.get(), fixture.attempt, oldStepId, oldReaderToken,
-                                                 TSDB_CODE_RPC_TIMEOUT, &outcome),
-            TSDB_CODE_SUCCESS);
-  ASSERT_EQ(outcome.decision, STREAM_RECALC_ATTEMPT_RETRY);
-
-  const SStreamRecalcAttemptRef oldAttempt = fixture.attempt;
-  ASSERT_EQ(stRecalcTrackerStartRetry(fixture.tracker.get(), fixture.attempt.chainId, &fixture.attempt),
-            TSDB_CODE_SUCCESS);
-
-  outcome.decision = STREAM_RECALC_ATTEMPT_EXHAUSTED;
-  EXPECT_EQ(stRecalcTrackerCompleteAttemptReader(fixture.tracker.get(), oldAttempt, oldStepId, oldReaderToken,
-                                                 TSDB_CODE_SUCCESS, &outcome),
-            TSDB_CODE_SUCCESS);
-  EXPECT_EQ(outcome.decision, STREAM_RECALC_ATTEMPT_NONE);
-  outcome.decision = STREAM_RECALC_ATTEMPT_EXHAUSTED;
-  EXPECT_EQ(stRecalcTrackerSetAttemptTriggerDone(fixture.tracker.get(), oldAttempt, oldStepId, 0, TSDB_CODE_SUCCESS,
-                                                 &outcome),
-            TSDB_CODE_SUCCESS);
-  EXPECT_EQ(outcome.decision, STREAM_RECALC_ATTEMPT_NONE);
-
-  EXPECT_EQ(stRecalcTrackerAddAttemptReader(fixture.tracker.get(), fixture.attempt, oldStepId, 62),
-            TSDB_CODE_INVALID_STATE);
-  outcome.decision = STREAM_RECALC_ATTEMPT_EXHAUSTED;
-  EXPECT_EQ(stRecalcTrackerCompleteAttemptReader(fixture.tracker.get(), fixture.attempt, oldStepId, oldReaderToken,
-                                                 TSDB_CODE_SUCCESS, &outcome),
-            TSDB_CODE_INVALID_STATE);
-  EXPECT_EQ(outcome.decision, STREAM_RECALC_ATTEMPT_NONE);
-  outcome.decision = STREAM_RECALC_ATTEMPT_EXHAUSTED;
-  EXPECT_EQ(stRecalcTrackerSetAttemptTriggerDone(fixture.tracker.get(), fixture.attempt, oldStepId, 0,
-                                                 TSDB_CODE_SUCCESS, &outcome),
-            TSDB_CODE_INVALID_STATE);
-  EXPECT_EQ(outcome.decision, STREAM_RECALC_ATTEMPT_NONE);
-
-  uint64_t currentStepId = 0;
-  ASSERT_EQ(stRecalcTrackerBeginAttemptStep(fixture.tracker.get(), fixture.attempt, 10, {150, 200},
-                                            fixture.contributors.get(), &currentStepId),
-            TSDB_CODE_SUCCESS);
-  constexpr uint64_t currentReaderToken = 63;
-  ASSERT_EQ(stRecalcTrackerAddAttemptReader(fixture.tracker.get(), fixture.attempt, currentStepId, currentReaderToken),
-            TSDB_CODE_SUCCESS);
-  outcome.decision = STREAM_RECALC_ATTEMPT_EXHAUSTED;
-  EXPECT_EQ(stRecalcTrackerCompleteAttemptReader(fixture.tracker.get(), oldAttempt, currentStepId, currentReaderToken,
-                                                 TSDB_CODE_SUCCESS, &outcome),
-            TSDB_CODE_INVALID_STATE);
-  EXPECT_EQ(outcome.decision, STREAM_RECALC_ATTEMPT_NONE);
-}
-
 TEST(StreamRecalcTrackerAttemptTest, CurrentOrdinalUnknownTokenIsIdempotentNone) {
   AttemptFixture fixture;
   fixture.Activate(20051);
@@ -1568,30 +1626,10 @@ TEST(StreamRecalcTrackerAttemptTest, CurrentOrdinalUnknownTokenIsIdempotentNone)
   EXPECT_EQ(outcome.decision, STREAM_RECALC_ATTEMPT_NONE);
 }
 
-TEST(StreamRecalcTrackerAttemptTest, OrdinalsZeroThroughTwoReturnRetry) {
-  AttemptFixture fixture;
-  fixture.Activate(2006);
-
-  for (uint32_t ordinal = 0; ordinal < 3; ++ordinal) {
-    EXPECT_EQ(fixture.attempt.executionOrdinal, ordinal);
-    SStreamRecalcAttemptOutcome outcome = {};
-    ASSERT_EQ(
-        stRecalcTrackerRecordAttemptFailure(fixture.tracker.get(), fixture.attempt, TSDB_CODE_INTERNAL_ERROR, &outcome),
-        TSDB_CODE_SUCCESS);
-    EXPECT_EQ(outcome.decision, STREAM_RECALC_ATTEMPT_RETRY);
-    EXPECT_EQ(outcome.attempt.executionOrdinal, ordinal);
-    EXPECT_EQ(outcome.errorCode, TSDB_CODE_INTERNAL_ERROR);
-    ASSERT_EQ(stRecalcTrackerStartRetry(fixture.tracker.get(), fixture.attempt.chainId, &fixture.attempt),
-              TSDB_CODE_SUCCESS);
-  }
-  EXPECT_EQ(fixture.attempt.executionOrdinal, 3);
-}
-
-TEST(StreamRecalcTrackerAttemptTest, OrdinalThreeReturnsExhausted) {
+TEST(StreamRecalcTrackerAttemptTest, RequestFailureEndsAttempt) {
   AttemptFixture fixture;
   fixture.Activate(2007);
-  FailThroughOrdinal(fixture.tracker.get(), &fixture.attempt, 3, TSDB_CODE_RPC_TIMEOUT,
-                     STREAM_RECALC_ATTEMPT_EXHAUSTED);
+  FailAttempt(fixture.tracker.get(), fixture.attempt, TSDB_CODE_RPC_TIMEOUT);
 
   auto snapshots = CopySnapshots(fixture.tracker.get());
   ASSERT_NE(snapshots, nullptr);
@@ -1599,7 +1637,7 @@ TEST(StreamRecalcTrackerAttemptTest, OrdinalThreeReturnsExhausted) {
   EXPECT_EQ(FindSnapshot(snapshots.get(), 2007)->status, STREAM_RECALC_STATUS_FAILED);
 }
 
-TEST(StreamRecalcTrackerAttemptTest, SuccessfulRetryKeepsConfirmedProgress) {
+TEST(StreamRecalcTrackerAttemptTest, FailedAttemptKeepsConfirmedProgress) {
   AttemptFixture fixture;
   fixture.Activate(2008);
 
@@ -1618,24 +1656,12 @@ TEST(StreamRecalcTrackerAttemptTest, SuccessfulRetryKeepsConfirmedProgress) {
   ASSERT_EQ(
       stRecalcTrackerRecordAttemptFailure(fixture.tracker.get(), fixture.attempt, TSDB_CODE_INTERNAL_ERROR, &outcome),
       TSDB_CODE_SUCCESS);
-  ASSERT_EQ(outcome.decision, STREAM_RECALC_ATTEMPT_RETRY);
-  ASSERT_EQ(stRecalcTrackerStartRetry(fixture.tracker.get(), fixture.attempt.chainId, &fixture.attempt),
-            TSDB_CODE_SUCCESS);
+  ASSERT_EQ(outcome.decision, STREAM_RECALC_ATTEMPT_EXHAUSTED);
   snapshots = CopySnapshots(fixture.tracker.get());
   ASSERT_NE(snapshots, nullptr);
   EXPECT_EQ(FindSnapshot(snapshots.get(), 2008)->progressPct, 50);
 
-  ASSERT_EQ(stRecalcTrackerBeginAttemptStep(fixture.tracker.get(), fixture.attempt, 10, {150, 200},
-                                            fixture.contributors.get(), &stepId),
-            TSDB_CODE_SUCCESS);
-  ASSERT_EQ(stRecalcTrackerSetAttemptTriggerDone(fixture.tracker.get(), fixture.attempt, stepId, 0, TSDB_CODE_SUCCESS,
-                                                 &outcome),
-            TSDB_CODE_SUCCESS);
-  ASSERT_EQ(stRecalcTrackerCompleteAttempt(fixture.tracker.get(), fixture.attempt, &outcome), TSDB_CODE_SUCCESS);
-  snapshots = CopySnapshots(fixture.tracker.get());
-  ASSERT_NE(snapshots, nullptr);
-  EXPECT_EQ(FindSnapshot(snapshots.get(), 2008)->progressPct, 100);
-  EXPECT_EQ(FindSnapshot(snapshots.get(), 2008)->status, STREAM_RECALC_STATUS_FINISHED);
+  EXPECT_EQ(FindSnapshot(snapshots.get(), 2008)->status, STREAM_RECALC_STATUS_FAILED);
 }
 
 TEST(StreamRecalcTrackerAttemptTest, DestroyEndsTheDeploymentEpoch) {
@@ -1667,7 +1693,7 @@ TEST(StreamRecalcTrackerAttemptTest, SharedExhaustedChainFailsEveryDependentJob)
   ASSERT_NE(contributors, nullptr);
   SStreamRecalcAttemptRef attempt = {};
   ActivateAttempt(tracker.get(), 10, {90, 210}, {100, 200}, contributors.get(), &attempt);
-  FailThroughOrdinal(tracker.get(), &attempt, 3, TSDB_CODE_RPC_TIMEOUT, STREAM_RECALC_ATTEMPT_EXHAUSTED);
+  FailAttempt(tracker.get(), attempt, TSDB_CODE_RPC_TIMEOUT);
 
   auto snapshots = CopySnapshots(tracker.get());
   ASSERT_NE(snapshots, nullptr);
@@ -1701,7 +1727,7 @@ TEST(StreamRecalcTrackerAttemptTest, UnrelatedJobContinuesAfterAnotherChainExhau
   ASSERT_EQ(
       stRecalcTrackerSetAttemptTriggerDone(tracker.get(), unrelatedAttempt, stepId, 0, TSDB_CODE_SUCCESS, &outcome),
       TSDB_CODE_SUCCESS);
-  FailThroughOrdinal(tracker.get(), &failedAttempt, 3, TSDB_CODE_INTERNAL_ERROR, STREAM_RECALC_ATTEMPT_EXHAUSTED);
+  FailAttempt(tracker.get(), failedAttempt, TSDB_CODE_INTERNAL_ERROR);
 
   auto snapshots = CopySnapshots(tracker.get());
   ASSERT_NE(snapshots, nullptr);
@@ -1741,12 +1767,72 @@ TEST(StreamRecalcTrackerAttemptTest, OneJobWaitsForAllRequiredChains) {
             TSDB_CODE_SUCCESS);
   snapshots = CopySnapshots(tracker.get());
   ASSERT_NE(snapshots, nullptr);
-  EXPECT_EQ(FindSnapshot(snapshots.get(), 2301)->progressPct, 100);
+  EXPECT_EQ(FindSnapshot(snapshots.get(), 2301)->progressTenths, 999);
   EXPECT_EQ(FindSnapshot(snapshots.get(), 2301)->status, STREAM_RECALC_STATUS_RUNNING);
   ASSERT_EQ(stRecalcTrackerCompleteAttempt(tracker.get(), second, &outcome), TSDB_CODE_SUCCESS);
   snapshots = CopySnapshots(tracker.get());
   ASSERT_NE(snapshots, nullptr);
+  EXPECT_EQ(FindSnapshot(snapshots.get(), 2301)->progressTenths, 1000);
   EXPECT_EQ(FindSnapshot(snapshots.get(), 2301)->status, STREAM_RECALC_STATUS_FINISHED);
+}
+
+TEST(StreamRecalcTrackerAttemptTest, BoundedJobConfirmsUnscannedTailAfterSuccessfulAttempt) {
+  auto tracker = MakeTracker();
+  auto groups = MakeGroups({10, 20});
+  ASSERT_NE(tracker, nullptr);
+  ASSERT_NE(groups, nullptr);
+  constexpr int64_t jobId = 2305;
+  ASSERT_EQ(stRecalcTrackerRegisterJob(tracker.get(), jobId, {100, 200}, groups.get()), TSDB_CODE_SUCCESS);
+  auto contributors = MakeContributors(tracker.get(), {{jobId, 0, {100, 200}}});
+  ASSERT_NE(contributors, nullptr);
+  SStreamRecalcAttemptRef first = {};
+  SStreamRecalcAttemptRef second = {};
+  ActivateAttempt(tracker.get(), 10, {90, 160}, {100, 200}, contributors.get(), &first);
+  ActivateAttempt(tracker.get(), 20, {90, 180}, {100, 200}, contributors.get(), &second);
+
+  SStreamRecalcAttemptOutcome outcome = {};
+  uint64_t secondStep = 0;
+  ASSERT_EQ(stRecalcTrackerBeginAttemptStep(tracker.get(), second, 20, {90, 180}, contributors.get(), &secondStep),
+            TSDB_CODE_SUCCESS);
+  ASSERT_EQ(stRecalcTrackerSetAttemptTriggerDone(tracker.get(), second, secondStep, 0, TSDB_CODE_SUCCESS, &outcome),
+            TSDB_CODE_SUCCESS);
+
+  uint64_t firstStep = 0;
+  ASSERT_EQ(stRecalcTrackerBeginAttemptStep(tracker.get(), first, 10, {90, 160}, contributors.get(), &firstStep),
+            TSDB_CODE_SUCCESS);
+  ASSERT_EQ(stRecalcTrackerAddAttemptReader(tracker.get(), first, firstStep, 1), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(stRecalcTrackerAddAttemptRunner(tracker.get(), first, firstStep, 2), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(stRecalcTrackerSetAttemptTriggerDone(tracker.get(), first, firstStep, 0, TSDB_CODE_SUCCESS, &outcome),
+            TSDB_CODE_SUCCESS);
+  EXPECT_EQ(stRecalcTrackerCompleteAttempt(tracker.get(), first, &outcome), TSDB_CODE_INVALID_STATE);
+  ASSERT_EQ(stRecalcTrackerCompleteAttemptReader(tracker.get(), first, firstStep, 1, TSDB_CODE_SUCCESS, &outcome),
+            TSDB_CODE_SUCCESS);
+  EXPECT_EQ(stRecalcTrackerCompleteAttempt(tracker.get(), first, &outcome), TSDB_CODE_INVALID_STATE);
+  ASSERT_EQ(stRecalcTrackerCompleteAttemptRunner(tracker.get(), first, firstStep, 2, TSDB_CODE_SUCCESS, &outcome),
+            TSDB_CODE_SUCCESS);
+
+  auto snapshots = CopySnapshots(tracker.get());
+  const auto* snapshot = FindSnapshot(snapshots.get(), jobId);
+  ASSERT_NE(snapshot, nullptr);
+  EXPECT_EQ(snapshot->progressPct, 70);
+  EXPECT_EQ(snapshot->status, STREAM_RECALC_STATUS_RUNNING);
+
+  ASSERT_EQ(stRecalcTrackerCompleteAttempt(tracker.get(), first, &outcome), TSDB_CODE_SUCCESS);
+  snapshots = CopySnapshots(tracker.get());
+  snapshot = FindSnapshot(snapshots.get(), jobId);
+  ASSERT_NE(snapshot, nullptr);
+  EXPECT_EQ(snapshot->progressPct, 90);
+  EXPECT_EQ(snapshot->status, STREAM_RECALC_STATUS_RUNNING);
+
+  ASSERT_EQ(stRecalcTrackerCompleteAttempt(tracker.get(), second, &outcome), TSDB_CODE_SUCCESS);
+  snapshots = CopySnapshots(tracker.get());
+  snapshot = FindSnapshot(snapshots.get(), jobId);
+  ASSERT_NE(snapshot, nullptr);
+  EXPECT_EQ(snapshot->progressPct, 100);
+  EXPECT_EQ(snapshot->status, STREAM_RECALC_STATUS_FINISHED);
+  EXPECT_EQ(snapshot->start, 100);
+  EXPECT_EQ(snapshot->end, 200);
+  EXPECT_EQ(ActiveJobCount(tracker.get()), 0);
 }
 
 TEST(StreamRecalcTrackerAttemptTest, OpenEndedJobUsesScanEndAndWaitsForReadersAndRunners) {
@@ -1798,7 +1884,7 @@ TEST(StreamRecalcTrackerAttemptTest, OpenEndedJobUsesScanEndAndWaitsForReadersAn
   EXPECT_EQ(stRecalcTrackerRegisterJob(tracker.get(), 2302, {100, TSKEY_MAX}, groups.get()), TSDB_CODE_SUCCESS);
 }
 
-TEST(StreamRecalcTrackerAttemptTest, OpenEndedGroupsKeepDistinctScanEndsAcrossRetry) {
+TEST(StreamRecalcTrackerAttemptTest, OpenEndedGroupsKeepDistinctScanEnds) {
   auto tracker = MakeTracker();
   auto groups = MakeGroups({10, 20});
   ASSERT_NE(tracker, nullptr);
@@ -1822,14 +1908,6 @@ TEST(StreamRecalcTrackerAttemptTest, OpenEndedGroupsKeepDistinctScanEndsAcrossRe
   ASSERT_NE(snapshots, nullptr);
   EXPECT_EQ(FindSnapshot(snapshots.get(), 2303)->progressPct, 25);
   EXPECT_EQ(FindSnapshot(snapshots.get(), 2303)->status, STREAM_RECALC_STATUS_RUNNING);
-  ASSERT_EQ(stRecalcTrackerRecordAttemptFailure(tracker.get(), second, TSDB_CODE_RPC_TIMEOUT, &outcome),
-            TSDB_CODE_SUCCESS);
-  ASSERT_EQ(outcome.decision, STREAM_RECALC_ATTEMPT_RETRY);
-  ASSERT_EQ(stRecalcTrackerStartRetry(tracker.get(), second.chainId, &second), TSDB_CODE_SUCCESS);
-  snapshots = CopySnapshots(tracker.get());
-  ASSERT_NE(snapshots, nullptr);
-  EXPECT_EQ(FindSnapshot(snapshots.get(), 2303)->progressPct, 25);
-
   ASSERT_EQ(stRecalcTrackerBeginAttemptStep(tracker.get(), second, 20, {90, 400}, contributors.get(), &stepId),
             TSDB_CODE_SUCCESS);
   ASSERT_EQ(stRecalcTrackerSetAttemptTriggerDone(tracker.get(), second, stepId, 0, TSDB_CODE_SUCCESS, &outcome),
@@ -1864,41 +1942,6 @@ TEST(StreamRecalcTrackerAttemptTest, OpenEndedEmptyIntersectionWaitsForAttemptCo
   EXPECT_EQ(ActiveJobCount(tracker.get()), 0);
 }
 
-TEST(StreamRecalcTrackerAttemptTest, LatestActiveRetryChainSuppliesDetail) {
-  auto tracker = MakeTracker();
-  auto groups = MakeGroups({10, 20});
-  ASSERT_NE(tracker, nullptr);
-  ASSERT_NE(groups, nullptr);
-  ASSERT_EQ(stRecalcTrackerRegisterJob(tracker.get(), 2401, {100, 200}, groups.get()), TSDB_CODE_SUCCESS);
-  auto contributors = MakeContributors(tracker.get(), {{2401, 0, {100, 200}}});
-  ASSERT_NE(contributors, nullptr);
-  SStreamRecalcAttemptRef first = {};
-  SStreamRecalcAttemptRef second = {};
-  ActivateAttempt(tracker.get(), 10, {90, 210}, {100, 200}, contributors.get(), &first);
-  ActivateAttempt(tracker.get(), 20, {90, 210}, {100, 200}, contributors.get(), &second);
-
-  SStreamRecalcAttemptOutcome outcome = {};
-  ASSERT_EQ(stRecalcTrackerRecordAttemptFailure(tracker.get(), first, TSDB_CODE_OUT_OF_MEMORY, &outcome),
-            TSDB_CODE_SUCCESS);
-  ASSERT_EQ(stRecalcTrackerRecordAttemptFailure(tracker.get(), second, TSDB_CODE_RPC_TIMEOUT, &outcome),
-            TSDB_CODE_SUCCESS);
-  ArrayPtr             snapshots;
-  RecalcDetailArrayPtr details;
-  CopySnapshotsWithDetails(tracker.get(), &snapshots, &details);
-  ASSERT_EQ(taosArrayGetSize(details.get()), 1);
-  ASSERT_NE(FindDetail(details.get(), 2401), nullptr);
-  EXPECT_EQ(FindDetail(details.get(), 2401)->retryOrdinal, 1);
-  EXPECT_EQ(FindDetail(details.get(), 2401)->errorCode, TSDB_CODE_RPC_TIMEOUT);
-
-  ASSERT_EQ(stRecalcTrackerStartRetry(tracker.get(), first.chainId, &first), TSDB_CODE_SUCCESS);
-  ASSERT_EQ(stRecalcTrackerRecordAttemptFailure(tracker.get(), first, TSDB_CODE_INTERNAL_ERROR, &outcome),
-            TSDB_CODE_SUCCESS);
-  CopySnapshotsWithDetails(tracker.get(), &snapshots, &details);
-  ASSERT_NE(FindDetail(details.get(), 2401), nullptr);
-  EXPECT_EQ(FindDetail(details.get(), 2401)->retryOrdinal, 2);
-  EXPECT_EQ(FindDetail(details.get(), 2401)->errorCode, TSDB_CODE_INTERNAL_ERROR);
-}
-
 TEST(StreamRecalcTrackerAttemptTest, ExhaustedChainWinsOverLateSuccess) {
   auto tracker = MakeTracker();
   auto groups = MakeGroups({10, 20});
@@ -1911,7 +1954,7 @@ TEST(StreamRecalcTrackerAttemptTest, ExhaustedChainWinsOverLateSuccess) {
   SStreamRecalcAttemptRef successful = {};
   ActivateAttempt(tracker.get(), 10, {90, 210}, {100, 200}, contributors.get(), &exhausted);
   ActivateAttempt(tracker.get(), 20, {90, 210}, {100, 200}, contributors.get(), &successful);
-  FailThroughOrdinal(tracker.get(), &exhausted, 3, TSDB_CODE_RPC_TIMEOUT, STREAM_RECALC_ATTEMPT_EXHAUSTED);
+  FailAttempt(tracker.get(), exhausted, TSDB_CODE_RPC_TIMEOUT);
 
   SStreamRecalcAttemptOutcome outcome = {};
   ASSERT_EQ(stRecalcTrackerCompleteAttempt(tracker.get(), successful, &outcome), TSDB_CODE_SUCCESS);
@@ -1922,39 +1965,8 @@ TEST(StreamRecalcTrackerAttemptTest, ExhaustedChainWinsOverLateSuccess) {
   RecalcDetailArrayPtr details;
   CopySnapshotsWithDetails(tracker.get(), &snapshotsWithDetails, &details);
   ASSERT_NE(FindDetail(details.get(), 2501), nullptr);
-  EXPECT_EQ(FindDetail(details.get(), 2501)->retryOrdinal, 3);
+  EXPECT_EQ(FindDetail(details.get(), 2501)->retryOrdinal, 0);
   EXPECT_EQ(FindDetail(details.get(), 2501)->errorCode, TSDB_CODE_RPC_TIMEOUT);
-}
-
-TEST(StreamRecalcTrackerAttemptTest, SuccessfulChainClearsDetailWhenNoRetryRemains) {
-  AttemptFixture fixture;
-  fixture.Activate(2601);
-
-  SStreamRecalcAttemptOutcome outcome = {};
-  ASSERT_EQ(
-      stRecalcTrackerRecordAttemptFailure(fixture.tracker.get(), fixture.attempt, TSDB_CODE_RPC_TIMEOUT, &outcome),
-      TSDB_CODE_SUCCESS);
-  ArrayPtr             snapshots;
-  RecalcDetailArrayPtr oldDetails;
-  CopySnapshotsWithDetails(fixture.tracker.get(), &snapshots, &oldDetails);
-  ASSERT_NE(FindDetail(oldDetails.get(), 2601), nullptr);
-  ASSERT_NE(FindDetail(oldDetails.get(), 2601)->errorText, nullptr);
-
-  ASSERT_EQ(stRecalcTrackerStartRetry(fixture.tracker.get(), fixture.attempt.chainId, &fixture.attempt),
-            TSDB_CODE_SUCCESS);
-  uint64_t stepId = 0;
-  ASSERT_EQ(stRecalcTrackerBeginAttemptStep(fixture.tracker.get(), fixture.attempt, 10, {100, 200},
-                                            fixture.contributors.get(), &stepId),
-            TSDB_CODE_SUCCESS);
-  ASSERT_EQ(stRecalcTrackerSetAttemptTriggerDone(fixture.tracker.get(), fixture.attempt, stepId, 0, TSDB_CODE_SUCCESS,
-                                                 &outcome),
-            TSDB_CODE_SUCCESS);
-  ASSERT_EQ(stRecalcTrackerCompleteAttempt(fixture.tracker.get(), fixture.attempt, &outcome), TSDB_CODE_SUCCESS);
-
-  RecalcDetailArrayPtr details;
-  CopySnapshotsWithDetails(fixture.tracker.get(), &snapshots, &details);
-  EXPECT_EQ(taosArrayGetSize(details.get()), 0);
-  EXPECT_NE(FindDetail(oldDetails.get(), 2601)->errorText[0], '\0');
 }
 
 TEST(StreamRecalcTrackerAttemptTest, ManyTerminalChainsAreCompactedAndOldCallbacksStayIdempotent) {
@@ -2030,6 +2042,7 @@ TEST(StreamRecalcTrackerAttemptTest, RetiredMetadataStaysExactBeyondTombstoneCap
   SStreamRecalcAttemptRef newestAttempt = {};
   uint64_t                oldestStepId = 0;
   uint64_t                oldestReaderToken = 0;
+  uint64_t                lastOldestStepId = 0;
   for (int32_t index = 0; index < chainCount; ++index) {
     const int64_t recalcId = 4000 + index;
     ASSERT_EQ(stRecalcTrackerRegisterJob(tracker.get(), recalcId, {100, 200}, groups.get()), TSDB_CODE_SUCCESS);
@@ -2049,6 +2062,16 @@ TEST(StreamRecalcTrackerAttemptTest, RetiredMetadataStaysExactBeyondTombstoneCap
     ASSERT_EQ(
         stRecalcTrackerCompleteAttemptReader(tracker.get(), attempt, stepId, readerToken, TSDB_CODE_SUCCESS, &outcome),
         TSDB_CODE_SUCCESS);
+    if (index == 0) {
+      for (int32_t slice = 0; slice < 300; ++slice) {
+        ASSERT_EQ(stRecalcTrackerBeginAttemptStep(tracker.get(), attempt, 10, {100, 200}, contributors.get(),
+                                                  &lastOldestStepId),
+                  TSDB_CODE_SUCCESS);
+        ASSERT_EQ(stRecalcTrackerSetAttemptTriggerDone(tracker.get(), attempt, lastOldestStepId, 0,
+                                                       TSDB_CODE_SUCCESS, &outcome),
+                  TSDB_CODE_SUCCESS);
+      }
+    }
     ASSERT_EQ(stRecalcTrackerCompleteAttempt(tracker.get(), attempt, &outcome), TSDB_CODE_SUCCESS);
 
     if (index == 0) {
@@ -2064,6 +2087,10 @@ TEST(StreamRecalcTrackerAttemptTest, RetiredMetadataStaysExactBeyondTombstoneCap
                                                  TSDB_CODE_RPC_TIMEOUT, &outcome),
             TSDB_CODE_SUCCESS);
   EXPECT_EQ(outcome.decision, STREAM_RECALC_ATTEMPT_NONE);
+
+  EXPECT_EQ(stRecalcTrackerCompleteAttemptReader(tracker.get(), oldestAttempt, lastOldestStepId + 1, oldestReaderToken,
+                                                 TSDB_CODE_SUCCESS, &outcome),
+            TSDB_CODE_INVALID_STATE);
 
   SStreamRecalcAttemptRef futureAttempt = oldestAttempt;
   ++futureAttempt.executionOrdinal;

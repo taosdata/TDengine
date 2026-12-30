@@ -1541,7 +1541,7 @@ class FunTsWindowCaseHelper:
 
         for groupid in range(1, 5):
             for ws, entries in iter_interval_rows(rows_by_group[groupid]):
-                we = ws + interval_ms - 1
+                we = ws + interval_ms
                 running_sum = 0
                 state_counter = -1
                 duration_start_ts = -1
@@ -1552,7 +1552,7 @@ class FunTsWindowCaseHelper:
                             groupid,
                             ws,
                             we,
-                            interval_ms - 1,
+                            interval_ms,
                             running_sum,
                         )
                     )
@@ -1565,7 +1565,7 @@ class FunTsWindowCaseHelper:
                             groupid,
                             ws,
                             we,
-                            interval_ms - 1,
+                            interval_ms,
                             curr_value - prev_value,
                         )
                     )
@@ -1574,7 +1574,7 @@ class FunTsWindowCaseHelper:
                             groupid,
                             ws,
                             we,
-                            interval_ms - 1,
+                            interval_ms,
                             (curr_value - prev_value) / ((curr_ts - prev_ts) / 1000.0),
                         )
                     )
@@ -1583,7 +1583,7 @@ class FunTsWindowCaseHelper:
                             groupid,
                             ws,
                             we,
-                            interval_ms - 1,
+                            interval_ms,
                             (curr_value + prev_value) / 2.0,
                         )
                     )
@@ -1604,7 +1604,7 @@ class FunTsWindowCaseHelper:
                             groupid,
                             ws,
                             we,
-                            interval_ms - 1,
+                            interval_ms,
                             state_counter,
                         )
                     )
@@ -1613,7 +1613,7 @@ class FunTsWindowCaseHelper:
                             groupid,
                             ws,
                             we,
-                            interval_ms - 1,
+                            interval_ms,
                             state_duration,
                         )
                     )
@@ -1621,7 +1621,7 @@ class FunTsWindowCaseHelper:
         for table_name in sorted(rows_by_table.keys()):
             groupid = int(table_name[1])
             for ws, entries in iter_interval_rows(rows_by_table[table_name]):
-                we = ws + interval_ms - 1
+                we = ws + interval_ms
                 running_sum = 0
                 for _, value in entries:
                     running_sum += value
@@ -1631,7 +1631,7 @@ class FunTsWindowCaseHelper:
                             groupid,
                             ws,
                             we,
-                            interval_ms - 1,
+                            interval_ms,
                             running_sum,
                         )
                     )

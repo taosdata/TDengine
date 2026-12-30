@@ -25,6 +25,30 @@
 extern "C" {
 #endif
 
+typedef struct SHashKey128 {
+  uint64_t lo;
+  uint64_t hi;
+} SHashKey128;
+
+SHashKey128 taosHash128(const void *data, size_t len);
+
+#define TAOS_COMPACT_KEY_BYTES 16
+
+// data borrows the input or points into bytes until the table copies the key.
+// A full 128-bit collision is treated as equality within the same prefix.
+typedef struct SCompactHashKey {
+  const void *data;
+  size_t      len;
+  char        bytes[sizeof(uint64_t) + TAOS_COMPACT_KEY_BYTES];
+} SCompactHashKey;
+
+// Use a fixed prefix length per index: zero or sizeof(uint64_t). The prefix
+// is both retained and hashed. Pass only encoded keys to the matching hash.
+int32_t taosEncodeHashKey(const void *raw, size_t len, size_t prefixLen,
+                          SCompactHashKey *key);
+uint32_t taosCompactKeyHash(const char *data, uint32_t len);
+uint32_t taosPrefixedKeyHash(const char *data, uint32_t len);
+
 typedef uint32_t (*_hash_fn_t)(const char *, uint32_t);
 typedef int32_t (*_equal_fn_t)(const void *, const void *, size_t len);
 typedef void (*_hash_before_fn_t)(void *);

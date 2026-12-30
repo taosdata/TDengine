@@ -98,6 +98,7 @@ class TestStreamSubqueryPerEvent:
         Since: v3.4.0.0
 
         Labels: common,ci,integration,functional
+
         Jira: None
 
         History:
@@ -113,6 +114,131 @@ class TestStreamSubqueryPerEvent:
             self.ExistsPerEvent(),
         ]
         tdStream.checkAll(streams)
+
+    def test_subquery_multiple_vgroups(self):
+        """Compare stream subqueries across three vgroups with ordinary queries.
+
+        Compare projections, aggregates, ORDER BY LIMIT, IN, and EXISTS with
+        ordinary queries. Change lookup rows and verify real-time calculation
+        and manual recalculation of a previous window.
+
+        Since: v3.4.4.2
+
+        Labels: common,ci,integration,functional
+
+        History:
+            - 2026-12-04 Codex Added cross-vgroup stream subquery coverage
+        """
+        self.do_subquery_multiple_vgroups()
+
+    def do_subquery_multiple_vgroups(self):
+        source = f"tsqsource{_run_id}"
+        lookup = f"tsqlookup{_run_id}"
+        day1, day2, day3, day4 = ("2026-05-01", "2026-05-02", "2026-05-03", "2026-05-04")
+        tdSql.execute(f"create database {source} vgroups 1 buffer 8 keep 3650")
+        tdSql.execute(f"create database {lookup} vgroups 3 buffer 8 keep 3650")
+        tdSql.execute(f"create stable {source}.readings (ts timestamp, reading int) tags (lookup_key int)")
+        tdSql.execute(f"create table {source}.reading_a using {source}.readings tags (42)")
+        tdSql.execute(f"create stable {lookup}.filters (ts timestamp, lookup_key int, cutoff int) tags (part int)")
+        for start in range(0, 512, 8):
+            tdSql.execute("create table " + " ".join(
+                f"{lookup}.f{i} using {lookup}.filters tags ({i})" for i in range(start, start + 8)
+            ))
+            tdSql.query("select table_name, vgroup_id from information_schema.ins_tables "
+                        f"where db_name='{lookup}' and stable_name='filters'")
+            parts = {vgroup: table for table, vgroup in tdSql.queryResult}
+            if len(parts) == 3:
+                break
+        else:
+            raise AssertionError(f"Expected tables on 3 vgroups in {lookup} after 512 children, found {parts}")
+        first, second, third = sorted(parts.values())
+
+        tdSql.execute(
+            f"insert into {lookup}.{first} values ('{day1} 01:00:00', 77, 100) "
+            f"{lookup}.{second} values ('{day1} 01:00:00', 42, 15) ('{day1} 02:00:00', 77, 100) "
+            f"('{day1} 03:00:00', 77, 100) "
+            f"{lookup}.{third} values ('{day1} 01:00:00', 77, 100) ('{day1} 02:00:00', 77, 100) "
+            f"('{day1} 04:00:00', 77, 15)"
+        )
+        tdSql.execute(
+            f"insert into {lookup}.{first} values ('{day1} 05:00:00', 88, 10) "
+            f"{lookup}.{second} values ('{day1} 05:00:00', 88, 20) "
+            f"{lookup}.{third} values ('{day1} 05:00:00', 88, 20)"
+        )
+        tdSql.execute(
+            f"insert into {source}.reading_a values "
+            f"('{day1} 08:00:00', 10) ('{day1} 09:00:00', 20) ('{day2} 12:00:00', 0)"
+        )
+        tdSql.execute(f"flush database {source}")
+
+        filters = f"{lookup}.filters"
+        cases = {
+            "scalar_pick": (f"reading > (select cutoff from {filters} where lookup_key = %%2)", 20),
+            "scalar_count": (f"reading - 4 > (select count(*) from {filters} where lookup_key = 77)", 20),
+            "scalar_sum": (f"reading > (select sum(cutoff)/50 from {filters} where lookup_key = 77)", 20),
+            "scalar_last": (f"reading > (select last(cutoff) from {filters} where lookup_key = 77)", 20),
+            "scalar_limit": (
+                f"reading > (select cutoff from {filters} where lookup_key = 77 order by ts desc limit 1)",
+                20,
+            ),
+            "in_list": (f"reading in (select cutoff from {filters} where lookup_key = 88)", 30),
+            "in_distinct": (f"reading in (select distinct cutoff from {filters} where lookup_key = 88)", 30),
+            "in_grouped": (f"reading in (select min(cutoff) from {filters} where lookup_key = 88 group by part)", 30),
+            "any_match": (f"reading > any (select cutoff from {filters} where lookup_key = 77)", 20),
+            "nested_last": (
+                f"reading > (select last(cutoff) from {filters} "
+                f"where lookup_key = (select max(lookup_key) from {filters} where lookup_key <= 77))",
+                20,
+            ),
+            "nested_in": (
+                f"reading in (select cutoff from {filters} where lookup_key = 88 "
+                f"and cutoff in (select cutoff from {filters} where lookup_key = 88 and cutoff = 20))",
+                20,
+            ),
+            "union_in": (
+                f"reading in (select cutoff from {filters} where lookup_key = 88 and cutoff = 10 "
+                f"union all select cutoff from {filters} where lookup_key = 88 and cutoff = 20)",
+                30,
+            ),
+            "exists_match": (f"exists (select cutoff from {filters} where lookup_key = 77 and cutoff = 15)", 30),
+        }
+        for name, (predicate, expected) in cases.items():
+            query_predicate = predicate.replace("%%2", "42")
+            tdSql.checkResultsByArray(
+                f"select sum(reading) from {source}.reading_a where ts >= '{day1}' and ts < '{day2}' "
+                f"and {query_predicate}",
+                [(expected,)],
+            )
+            tdSql.execute(
+                f"create stream {source}.{name} interval(1d) sliding(1d) from {source}.readings "
+                f"partition by tbname, lookup_key stream_options(fill_history | max_delay(3s)) "
+                f"into {source}.out_{name} as select _twstart as ts, sum(reading) as result from %%tbname "
+                f"where ts >= _twstart and ts < _twend and {predicate}"
+            )
+
+        def check_result(name, day, value):
+            tdSql.checkResultsByArray(
+                f"select sum(result) from {source}.out_{name} where ts = '{day} 00:00:00'",
+                [(value,)],
+                retry=60,
+            )
+
+        for name, (_, expected) in cases.items():
+            check_result(name, day1, expected)
+
+        tdSql.execute(
+            f"insert into {lookup}.{second} values ('{day1} 01:00:00', 42, 5) "
+            f"{lookup}.{third} values ('{day1} 04:00:00', 77, 5)"
+        )
+        tdSql.execute(
+            f"insert into {source}.reading_a values "
+            f"('{day3} 08:00:00', 7) ('{day3} 09:00:00', 8) ('{day4} 12:00:00', 0)"
+        )
+        for name in ("scalar_pick", "scalar_last"):
+            check_result(name, day3, 15)
+            tdSql.execute(f"recalculate stream {source}.{name} from '{day1}' to '{day2}'")
+            check_result(name, day1, 30)
+        print("cross-vgroup stream subqueries ................ [ passed ]")
 
     class WhereSubqueryDynamic(StreamCheckItem):
         def __init__(self):

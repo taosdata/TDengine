@@ -20,6 +20,7 @@
 #include "tdTestSeam.h"
 #include "taoserror.h"
 #include "tcompare.h"
+#include "libs/transport/trpc.h"
 #include "tgeosctx.h"
 #include "tlog.h"
 #include "ttrace.h"
@@ -28,6 +29,14 @@
 #define QUEUE_THRESHOLD (1000 * 1000)
 
 typedef void *(*ThreadFp)(void *param);
+
+static uint64_t tQueryAutoQWorkerQueryId(const void* item) {
+  const SRpcMsg* pMsg = item;
+  /* The transport layer records the client query id before the message enters
+   * a worker queue.  Queue scheduling must not deserialize arbitrary RPC
+   * bodies merely to choose the next FIFO head. */
+  return NULL == pMsg || pMsg->info.qId <= 0 ? 0 : (uint64_t)pMsg->info.qId;
+}
 
 int32_t tQWorkerInit(SQWorkerPool *pool) {
   int32_t code = taosOpenQset(&pool->qset);
@@ -164,13 +173,13 @@ STaosQueue *tQWorkerAllocQueue(SQWorkerPool *pool, void *ahandle, FItem fp) {
   }
 
   (void)taosThreadMutexUnlock(&pool->mutex);
-  uInfo("worker:%s, queue:%p is allocated, ahandle:%p", pool->name, queue, ahandle);
+  uDebug("worker:%s, queue:%p is allocated, ahandle:%p", pool->name, queue, ahandle);
 
   return queue;
 }
 
 void tQWorkerFreeQueue(SQWorkerPool *pool, STaosQueue *queue) {
-  uInfo("worker:%s, queue:%p is freed", pool->name, queue);
+  uDebug("worker:%s, queue:%p is freed", pool->name, queue);
   taosCloseQueue(queue);
 }
 
@@ -329,13 +338,13 @@ STaosQueue *tAutoQWorkerAllocQueue(SAutoQWorkerPool *pool, void *ahandle, FItem 
   }
 
   (void)taosThreadMutexUnlock(&pool->mutex);
-  uInfo("worker:%s, queue:%p is allocated, ahandle:%p", pool->name, queue, ahandle);
+  uDebug("worker:%s, queue:%p is allocated, ahandle:%p", pool->name, queue, ahandle);
 
   return queue;
 }
 
 void tAutoQWorkerFreeQueue(SAutoQWorkerPool *pool, STaosQueue *queue) {
-  uInfo("worker:%s, queue:%p is freed", pool->name, queue);
+  uDebug("worker:%s, queue:%p is freed", pool->name, queue);
   taosCloseQueue(queue);
 }
 
@@ -481,13 +490,13 @@ _OVER:
     while (worker->pid <= 0) taosMsleep(10);
 
     taosQueueSetThreadId(queue, worker->pid);
-    uInfo("worker:%s, queue:%p is allocated, ahandle:%p thread:%08" PRId64, pool->name, queue, ahandle, worker->pid);
+    uDebug("worker:%s, queue:%p is allocated, ahandle:%p thread:%08" PRId64, pool->name, queue, ahandle, worker->pid);
     return queue;
   }
 }
 
 void tWWorkerFreeQueue(SWWorkerPool *pool, STaosQueue *queue) {
-  uInfo("worker:%s, queue:%p is freed", pool->name, queue);
+  uDebug("worker:%s, queue:%p is freed", pool->name, queue);
   taosCloseQueue(queue);
 }
 
@@ -529,6 +538,7 @@ int32_t tSingleWorkerInit(SSingleWorker *pWorker, const SSingleWorkerCfg *pCfg) 
       pPool->name = pCfg->name;
       pPool->min = pCfg->min;
       pPool->max = pCfg->max;
+      pPool->preferContinuousQuery = pCfg->preferContinuousQuery;
       pPool->stopNoWaitQueue = pCfg->stopNoWaitQueue;
       pPool->threadCategory = pCfg->threadCategory;
       pWorker->pool = pPool;
@@ -709,7 +719,11 @@ static void *tQueryAutoQWorkerThreadFp(SQueryAutoQWorker *worker) {
   uDebug("worker:%s:%d is running, thread:%08" PRId64, pool->name, worker->id, worker->pid);
 
   while (1) {
-    if (taosReadQitemFromQset(pool->qset, (void **)&msg, &qinfo) == 0) {
+    int32_t read = pool->preferContinuousQuery
+                       ? taosReadQitemFromQsetForQuery(pool->qset, (void**)&msg, &qinfo, &pool->querySchedule,
+                                                        tQueryAutoQWorkerQueryId)
+                       : taosReadQitemFromQset(pool->qset, (void**)&msg, &qinfo);
+    if (read <= 0) {
       uInfo("worker:%s:%d qset:%p, got no message and exiting, thread:%08" PRId64, pool->name, worker->id, pool->qset,
             worker->pid);
       break;
@@ -921,6 +935,9 @@ int32_t tQueryAutoQWorkerInit(SQueryAutoQWorkerPool *pool) {
   (void)taosThreadMutexInit(&pool->backupLock, NULL);
   (void)taosThreadMutexInit(&pool->waitingAfterBlockLock, NULL);
   (void)taosThreadMutexInit(&pool->waitingBeforeProcessMsgLock, NULL);
+  if (pool->preferContinuousQuery) {
+    taosInitRWLatch(&pool->querySchedule.lock);
+  }
 
   (void)taosThreadCondInit(&pool->waitingBeforeProcessMsgCond, NULL);
   (void)taosThreadCondInit(&pool->waitingAfterBlockCond, NULL);
@@ -1107,7 +1124,7 @@ STaosQueue *tQueryAutoQWorkerAllocQueue(SQueryAutoQWorkerPool *pool, void *ahand
   }
 
   (void)taosThreadMutexUnlock(&pool->poolLock);
-  uInfo("worker:%s, queue:%p is allocated, ahandle:%p", pool->name, queue, ahandle);
+  uDebug("worker:%s, queue:%p is allocated, ahandle:%p", pool->name, queue, ahandle);
 
   return queue;
 }
@@ -1290,7 +1307,7 @@ int32_t tDispatchWorkerAllocQueue(SDispatchWorkerPool *pPool, void *ahandle, FIt
   }
 
   (void)taosThreadMutexUnlock(&pPool->poolLock);
-  if (code == 0) uInfo("worker:%s, queue:%p is allocated, ahandle:%p", pPool->name, pWorker->queue, ahandle);
+  if (code == 0) uDebug("worker:%s, queue:%p is allocated, ahandle:%p", pPool->name, pWorker->queue, ahandle);
   return code;
 }
 

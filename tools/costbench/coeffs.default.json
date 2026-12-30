@@ -1,0 +1,32 @@
+{
+  "version": 1,
+  "envHash": 0,
+  "env": "initial defaults; regenerate with costbench.py",
+  "policy": {
+    "startupTaskUs": 200.0,
+    "startupParaUs": 50.0,
+    "handoffLocalUsPerBlock": 0.5,
+    "handoffCopyUsPerBlock": 2.0,
+    "handoffCopyUsPerByte": 0.001,
+    "handoffNetUsPerBlock": 10.0,
+    "handoffNetUsPerByte": 0.01,
+    "netRttUs": 200.0,
+    "targetRowsPerPara": 100000.0,
+    "cutMargin": 1.2,
+    "minStageWorkUs": 50.0,
+    "skewDefault": 1.2
+  },
+  "ops": [
+    {"opType": "QUERY_NODE_LOGIC_PLAN_SCAN", "usPerInputRow": 0.05, "usPerOutputRow": 0.0, "usPerBlock": 5.0, "usPerGroup": 0.0, "startupUs": 20.0, "memBytesPerRow": 0.0, "defaultSelectivity": 1.0, "defaultExpansion": 1.0},
+    {"opType": "QUERY_NODE_LOGIC_PLAN_PROJECT", "usPerInputRow": 0.01, "usPerOutputRow": 0.0, "usPerBlock": 1.0, "usPerGroup": 0.0, "startupUs": 5.0, "memBytesPerRow": 0.0, "defaultSelectivity": 0.5, "defaultExpansion": 1.0},
+    {"opType": "QUERY_NODE_LOGIC_PLAN_AGG", "usPerInputRow": 0.05, "usPerOutputRow": 0.0, "usPerBlock": 2.0, "usPerGroup": 0.2, "startupUs": 10.0, "memBytesPerRow": 0.0, "defaultSelectivity": 1.0, "defaultExpansion": 1.0},
+    {"opType": "QUERY_NODE_LOGIC_PLAN_WINDOW", "usPerInputRow": 0.05, "usPerOutputRow": 0.0, "usPerBlock": 2.0, "usPerGroup": 0.1, "startupUs": 10.0, "memBytesPerRow": 0.0, "defaultSelectivity": 1.0, "defaultExpansion": 1.0},
+    {"opType": "QUERY_NODE_LOGIC_PLAN_SORT", "usPerInputRow": 0.2, "usPerOutputRow": 0.0, "usPerBlock": 4.0, "usPerGroup": 0.0, "startupUs": 20.0, "memBytesPerRow": 0.0, "defaultSelectivity": 1.0, "defaultExpansion": 1.0},
+    {"opType": "QUERY_NODE_LOGIC_PLAN_JOIN", "usPerInputRow": 0.1, "usPerOutputRow": 0.0, "usPerBlock": 4.0, "usPerGroup": 0.0, "startupUs": 30.0, "memBytesPerRow": 0.0, "defaultSelectivity": 1.0, "defaultExpansion": 1.0},
+    {"opType": "QUERY_NODE_LOGIC_PLAN_PARTITION", "usPerInputRow": 0.02, "usPerOutputRow": 0.0, "usPerBlock": 2.0, "usPerGroup": 0.0, "startupUs": 10.0, "memBytesPerRow": 0.0, "defaultSelectivity": 1.0, "defaultExpansion": 1.0},
+    {"opType": "QUERY_NODE_LOGIC_PLAN_EXCHANGE", "usPerInputRow": 0.0, "usPerOutputRow": 0.0, "usPerBlock": 5.0, "usPerGroup": 0.0, "startupUs": 10.0, "memBytesPerRow": 0.0, "defaultSelectivity": 1.0, "defaultExpansion": 1.0},
+    {"opType": "QUERY_NODE_LOGIC_PLAN_MERGE", "usPerInputRow": 0.02, "usPerOutputRow": 0.0, "usPerBlock": 2.0, "usPerGroup": 0.0, "startupUs": 10.0, "memBytesPerRow": 0.0, "defaultSelectivity": 1.0, "defaultExpansion": 1.0},
+    {"opType": "QUERY_NODE_LOGIC_PLAN_INDEF_ROWS_FUNC", "usPerInputRow": 0.02, "usPerOutputRow": 0.0, "usPerBlock": 2.0, "usPerGroup": 0.0, "startupUs": 10.0, "memBytesPerRow": 0.0, "defaultSelectivity": 1.0, "defaultExpansion": 1.0},
+    {"opType": "QUERY_NODE_LOGIC_PLAN_INTERP_FUNC", "usPerInputRow": 0.02, "usPerOutputRow": 0.0, "usPerBlock": 2.0, "usPerGroup": 0.0, "startupUs": 10.0, "memBytesPerRow": 0.0, "defaultSelectivity": 1.0, "defaultExpansion": 1.0}
+  ]
+}

@@ -214,6 +214,15 @@ int metaUpdateMetaRsp(tb_uid_t uid, char *tbName, SSchemaWrapper *pSchema, const
 
   memcpy(pMetaRsp->pSchemas, pSchema->pSchema, pSchema->nCols * sizeof(SSchema));
 
+  // RECORD_RECV_TIME: the hidden receive-time column (always last) is internal. Strip it from the response and
+  // tell the client through recordRecvTime that it exists. pSchemas/pSchemaExt keep their full size, only the
+  // reported column count shrinks, so callers filling pSchemaExt by colCmpr stay in bounds.
+  pMetaRsp->recordRecvTime = 0;
+  if (HAS_RECV_TIME_COL(pMetaRsp->pSchemas, pMetaRsp->numOfColumns)) {
+    pMetaRsp->numOfColumns--;
+    pMetaRsp->recordRecvTime = 1;
+  }
+
   return metaFillRspSchemaExt(pSchema, pExtSchemas, pMetaRsp->pSchemaExt);
 }
 
@@ -1070,6 +1079,7 @@ static int metaDropTableByUid(SMeta *pMeta, tb_uid_t uid, int *type, tb_uid_t *p
     metaError("vgId:%d, failed to delete name idx:%s uid:%" PRId64 " since %s", TD_VID(pMeta->pVnode), e.name, e.uid,
               tstrerror(ret));
   }
+  atomic_add_fetch_64(&pMeta->tableEntryGen, 1);
   ret = tdbTbDelete(pMeta->pUidIdx, &uid, sizeof(uid), pMeta->txn);
   if (ret < 0) {
     metaError("vgId:%d, failed to delete uid idx:%s uid:%" PRId64 " since %s", TD_VID(pMeta->pVnode), e.name, e.uid,
@@ -1408,3 +1418,16 @@ int32_t metaGetColCmpr(SMeta *pMeta, tb_uid_t uid, SHashObj **ppColCmprObj) {
 // refactor later
 void *metaGetIdx(SMeta *pMeta) { return pMeta->pTagIdx; }
 void *metaGetIvtIdx(SMeta *pMeta) { return pMeta->pTagIvtIdx; }
+
+// Search the JSON tag index under the meta read lock: "compact ... meta_only" closes and reopens it (metaCloseStorage())
+// under the write lock. The search stays inside the index library and does not take the meta lock again.
+int32_t metaJsonIndexSearch(void *pVnode, SIndexJsonMultiTermQuery *pQuery, SArray *pUids) {
+  SMeta  *pMeta = ((SVnode *)pVnode)->pMeta;
+  int32_t code = TSDB_CODE_INVALID_PARA;  // no index: the caller falls back to a scan
+  metaRLock(pMeta);
+  if (pMeta->pTagIvtIdx != NULL) {
+    code = indexJsonSearch(pMeta->pTagIvtIdx, pQuery, pUids);
+  }
+  metaULock(pMeta);
+  return code;
+}

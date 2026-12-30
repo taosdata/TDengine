@@ -29,7 +29,7 @@
 #   UDF_OUT=/path/to/output     output directory (default: /tmp/udf)
 #
 # The generated libraries follow the names used by the documentation, for
-# example bit_and.c -> libbitand.so and perm_entropy.c -> libperm_entropy.so.
+# example bitand.c -> libbitand.so and perm_entropy.c -> libperm_entropy.so.
 
 set -e
 
@@ -75,10 +75,7 @@ fi
 for src in "${udf_dir}"/*.c; do
   [ -f "${src}" ] || continue
   name=$(basename "${src}" .c)
-  case "${name}" in
-    bit_and) lib=libbitand.so ;;
-    *)       lib="lib${name}.so" ;;
-  esac
+  lib="lib${name}.so"
 
   echo "compile udf ${name} -> ${lib}"
   # All -I directories are passed unconditionally: gcc silently ignores ones

@@ -334,6 +334,7 @@ typedef struct STableOptions {
   SValueNode* pKeepNode;
   int32_t     keep;
   int8_t      secureDelete;
+  int8_t      recordRecvTime;  // RECORD_RECV_TIME: 0 off (default on create), 1 on; ALTER uses -1 for "not specified"
 } STableOptions;
 
 typedef struct SColumnOptions {
@@ -1044,6 +1045,12 @@ typedef struct SShowCompactsStmt {
   ENodeType type;
 } SShowCompactsStmt;
 
+typedef struct SRebuildLastCacheStmt {
+  ENodeType type;
+  char      dbName[TSDB_DB_NAME_LEN];
+  int8_t    source;
+} SRebuildLastCacheStmt;
+
 typedef struct SShowBackupsStmt {
   ENodeType type;
 } SShowBackupsStmt;
@@ -1211,8 +1218,18 @@ typedef struct SShowValidateVirtualTable {
   void* pDbCfg;  // SDbCfgInfo
 
   void* pTableCfg;  // STableCfg
-  int8_t superTable; 
+  int8_t superTable;
+  SNode* pLikePattern;  // NULL when LIKE not specified; matched against virtual_col_name
 } SShowValidateVirtualTable;
+
+#define DESCRIBE_STREAM_RESULT_COLS 6
+extern const SSchema describeStreamResultSchema[DESCRIBE_STREAM_RESULT_COLS];
+
+typedef struct SDescribeStreamStmt {
+  ENodeType  type;
+  SNode*     pCreate;
+  SNodeList* pResultCols;
+} SDescribeStreamStmt;
 
 typedef struct SDescribeStmt {
   ENodeType   type;
@@ -1258,6 +1275,11 @@ typedef struct SStreamNotifyOptions {
   SNode*     pWhere;
   int64_t    eventType;
   int64_t    notifyType;
+  // NOTIFY_PERSIST clause. hasNotifyPersist is set whenever the clause is written, hasNotifyDb
+  // distinguishes a bare clause (rejected when translating) from one carrying a database name.
+  bool       hasNotifyPersist;
+  bool       hasNotifyDb;
+  char       notifyDb[TSDB_DB_NAME_LEN];
 } SStreamNotifyOptions;
 
 typedef struct SStreamSqlSpan {
@@ -1300,6 +1322,12 @@ typedef struct SDropStreamStmt {
   SNodeList* pStreamList;  // list of SStreamNode for batch drop
 } SDropStreamStmt;
 
+typedef struct SReloadStreamStmt {
+  ENodeType type;
+  char      dbName[TSDB_DB_NAME_LEN];
+  char      streamName[TSDB_STREAM_NAME_LEN];
+} SReloadStreamStmt;
+
 typedef struct SPauseStreamStmt {
   ENodeType type;
   char      streamDbName[TSDB_DB_NAME_LEN];
@@ -1320,6 +1348,7 @@ typedef struct SRecalcStreamStmt {
   char      streamDbName[TSDB_DB_NAME_LEN];
   char      streamName[TSDB_TABLE_NAME_LEN];
   SNode*    pRange;
+  bool      notifyHistory;
 } SRecalcStreamStmt;
 
 typedef struct SCreateFunctionStmt {

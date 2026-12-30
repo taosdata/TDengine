@@ -1204,7 +1204,6 @@ static int32_t mndRetrieveRsma(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBlo
   int32_t          bufLen = 0;
   char            *pBuf = NULL;
   char            *qBuf = NULL;
-  void            *pIter = NULL;
   SSdb            *pSdb = pMnode->pSdb;
   SColumnInfoData *pColInfo = NULL;
   SUserObj        *pUser = NULL;
@@ -1214,17 +1213,20 @@ static int32_t mndRetrieveRsma(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBlo
 #ifdef TD_ENTERPRISE
   pBuf = tmp;
   bufLen = sizeof(tmp) - VARSTR_HEADER_SIZE;
-  if (pShow->numOfRows < 1) {
-    TAOS_CHECK_EXIT(mndAcquireUser(pMnode, (RPC_MSG_USER(pReq)), &pUser));
-    (void)snprintf(objFName, sizeof(objFName), "%d.*", pUser->acctId);
-    int32_t objLevel = privObjGetLevel(PRIV_OBJ_RSMA);
-    showAll =
-        (0 == mndCheckSysObjPrivilege(pMnode, pUser, RPC_MSG_TOKEN(pReq), PRIV_CM_SHOW, PRIV_OBJ_RSMA, 0, objFName,
-                                      objLevel == 0 ? NULL : "*"));  // 1.*.*
+  TAOS_CHECK_EXIT(mndAcquireUser(pMnode, (RPC_MSG_USER(pReq)), &pUser));
+  (void)snprintf(objFName, sizeof(objFName), "%d.*", pUser->acctId);
+  int32_t objLevel = privObjGetLevel(PRIV_OBJ_RSMA);
+  showAll =
+      (0 == mndCheckSysObjPrivilege(pMnode, pUser, RPC_MSG_TOKEN(pReq), PRIV_CM_SHOW, PRIV_OBJ_RSMA, 0, objFName,
+                                    objLevel == 0 ? NULL : "*"));  // 1.*.*
 
-    SRsmaObj *pObj = NULL;
-    int32_t   index = 0;
-    while ((pIter = sdbFetch(pSdb, SDB_RSMA, pIter, (void **)&pObj))) {
+  // func_list is at position 7 in rsmaSchema; skip the per-row stb acquire when not requested.
+  bool needFuncList = mndShowColRequested(pShow, 7);
+
+  SRsmaObj *pObj = NULL;
+  while (numOfRows < rows) {
+    pShow->pIter = sdbFetch(pSdb, SDB_RSMA, pShow->pIter, (void **)&pObj);
+    if (pShow->pIter == NULL) break;
       if (!showAll) {
         if (mndCheckObjPrivilegeRecF(pMnode, pUser, PRIV_CM_SHOW, PRIV_OBJ_RSMA, pObj->ownerId, pObj->dbFName,
                                      objLevel == 0 ? NULL : pObj->name)) {  // 1.db1.rsma1
@@ -1238,10 +1240,10 @@ static int32_t mndRetrieveRsma(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBlo
       qBuf = POINTER_SHIFT(pBuf, VARSTR_HEADER_SIZE);
       TAOS_UNUSED(snprintf(qBuf, bufLen, "%s", pObj->name));
       varDataSetLen(pBuf, strlen(pBuf + VARSTR_HEADER_SIZE));
-      COL_DATA_SET_VAL_GOTO(pBuf, false, pObj, pIter, _exit);
+      COL_DATA_SET_VAL_GOTO(pBuf, false, pObj, pShow->pIter, _exit);
 
       if ((pColInfo = taosArrayGet(pBlock->pDataBlock, ++cols))) {
-        COL_DATA_SET_VAL_GOTO((const char *)(&pObj->uid), false, pObj, pIter, _exit);
+        COL_DATA_SET_VAL_GOTO((const char *)(&pObj->uid), false, pObj, pShow->pIter, _exit);
       }
 
       if ((pColInfo = taosArrayGet(pBlock->pDataBlock, ++cols))) {
@@ -1249,14 +1251,14 @@ static int32_t mndRetrieveRsma(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBlo
         const char *db = strchr(pObj->dbFName, '.');
         TAOS_UNUSED(snprintf(qBuf, bufLen, "%s", db ? db + 1 : pObj->dbFName));
         varDataSetLen(pBuf, strlen(qBuf));
-        COL_DATA_SET_VAL_GOTO(pBuf, false, pObj, pIter, _exit);
+        COL_DATA_SET_VAL_GOTO(pBuf, false, pObj, pShow->pIter, _exit);
       }
 
       if ((pColInfo = taosArrayGet(pBlock->pDataBlock, ++cols))) {
         qBuf = POINTER_SHIFT(pBuf, VARSTR_HEADER_SIZE);
         TAOS_UNUSED(snprintf(qBuf, bufLen, "%s", pObj->tbName));
         varDataSetLen(pBuf, strlen(qBuf));
-        COL_DATA_SET_VAL_GOTO(pBuf, false, pObj, pIter, _exit);
+        COL_DATA_SET_VAL_GOTO(pBuf, false, pObj, pShow->pIter, _exit);
       }
 
       if ((pColInfo = taosArrayGet(pBlock->pDataBlock, ++cols))) {
@@ -1271,11 +1273,11 @@ static int32_t mndRetrieveRsma(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBlo
           TAOS_UNUSED(snprintf(qBuf, bufLen, "UNKNOWN"));
         }
         varDataSetLen(pBuf, strlen(qBuf));
-        COL_DATA_SET_VAL_GOTO(pBuf, false, pObj, pIter, _exit);
+        COL_DATA_SET_VAL_GOTO(pBuf, false, pObj, pShow->pIter, _exit);
       }
 
       if ((pColInfo = taosArrayGet(pBlock->pDataBlock, ++cols))) {
-        COL_DATA_SET_VAL_GOTO((const char *)&pObj->createdTime, false, pObj, pIter, _exit);
+        COL_DATA_SET_VAL_GOTO((const char *)&pObj->createdTime, false, pObj, pShow->pIter, _exit);
       }
 
       if ((pColInfo = taosArrayGet(pBlock->pDataBlock, ++cols))) {
@@ -1287,17 +1289,20 @@ static int32_t mndRetrieveRsma(SRpcMsg *pReq, SShowObj *pShow, SSDataBlock *pBlo
               snprintf(qBuf + tmpLen, bufLen - tmpLen, ",%" PRIi64 "%c", pObj->interval[1], pObj->intervalUnit));
         }
         varDataSetLen(pBuf, strlen(qBuf));
-        COL_DATA_SET_VAL_GOTO(pBuf, false, pObj, pIter, _exit);
+        COL_DATA_SET_VAL_GOTO(pBuf, false, pObj, pShow->pIter, _exit);
       }
 
       if ((pColInfo = taosArrayGet(pBlock->pDataBlock, ++cols))) {
-        mndRetrieveRsmaFuncList(pMnode, pObj, pBuf, bufLen);
-        COL_DATA_SET_VAL_GOTO(pBuf, false, pObj, pIter, _exit);
+        if (needFuncList) {
+          mndRetrieveRsmaFuncList(pMnode, pObj, pBuf, bufLen);
+          COL_DATA_SET_VAL_GOTO(pBuf, false, pObj, pShow->pIter, _exit);
+        } else {
+          colDataSetNULL(pColInfo, numOfRows);
+        }
       }
 
       sdbRelease(pSdb, pObj);
       ++numOfRows;
-    }
   }
 
   pShow->numOfRows += numOfRows;

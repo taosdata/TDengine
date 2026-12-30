@@ -733,6 +733,11 @@ TEST(StreamWindowPlanTest, validatesPureSlidingAndStateCapabilities) {
   layer(stateLeaf.get(), 1)->trigger.stateWin.trueForDuration = 1;
   layer(stateLeaf.get(), 1)->trigger.stateWin.zeroth = dupText("[{\"NodeType\":2}]");
   EXPECT_EQ(TSDB_CODE_SUCCESS, tValidateStreamWindowPlan(stateLeaf.get(), &ctx));
+  layer(stateLeaf.get(), 1)->trigger.stateWin.endTrueForCount = 2;
+  EXPECT_NE(TSDB_CODE_SUCCESS, tValidateStreamWindowPlan(stateLeaf.get(), &ctx));
+  layer(stateLeaf.get(), 1)->trigger.stateWin.endTrueForCount = 0;
+  layer(state.get(), 0)->trigger.stateWin.startTrueForCount = 2;
+  EXPECT_NE(TSDB_CODE_SUCCESS, tValidateStreamWindowPlan(state.get(), &ctx));
 }
 
 TEST(StreamWindowPlanTest, rejectsMultiStartEventOnlyWhenNonLeaf) {
@@ -1838,6 +1843,8 @@ TEST(StreamWindowPlanTest, heartbeatPreservesSingleLayerGoldenBytes) {
 }
 
 static_assert(offsetof(SSTriggerCalcParam, notifyType) == 40, "SSTriggerCalcParam::notifyType offset changed");
+static_assert(sizeof(void*) != 8 || sizeof(SSTriggerCalcParam) == 120,
+              "SSTriggerCalcParam layout should use 120 bytes on 64-bit targets");
 
 SStreamContextPolicyEntry makeContextPolicyEntry(int64_t gid, int32_t paramIndex, int8_t contextPolicy) {
   SStreamContextPolicyEntry entry = {};
@@ -4352,22 +4359,26 @@ template <typename MeasureCpuTicks>
 void expectLinearProjectionScaling(MeasureCpuTicks measureCpuTicks) {
   constexpr int32_t kSmallCount = 4096;
   constexpr int32_t kLargeCount = 8192;
-  std::array<double, 5> smallTicks = {};
-  std::array<double, 5> largeTicks = {};
+  std::array<double, 11> ratios = {};
 
-  // Warm both sizes, then use paired samples to limit allocator and CI load noise.
   measureCpuTicks(kSmallCount);
   measureCpuTicks(kLargeCount);
-  for (size_t i = 0; i < smallTicks.size(); ++i) {
-    smallTicks[i] = measureCpuTicks(kSmallCount);
-    largeTicks[i] = measureCpuTicks(kLargeCount);
+  for (size_t sample = 0; sample < ratios.size(); ++sample) {
+    double small;
+    double large;
+    if (sample % 2 == 0) {
+      small = measureCpuTicks(kSmallCount);
+      large = measureCpuTicks(kLargeCount);
+    } else {
+      large = measureCpuTicks(kLargeCount);
+      small = measureCpuTicks(kSmallCount);
+    }
+    ASSERT_GT(small, 0);
+    ASSERT_GT(large, 0);
+    ratios[sample] = large / small;
   }
-  std::sort(smallTicks.begin(), smallTicks.end());
-  std::sort(largeTicks.begin(), largeTicks.end());
-  const double smallMedianTicks = smallTicks[smallTicks.size() / 2];
-  const double large = largeTicks[largeTicks.size() / 2];
-  ASSERT_GT(smallMedianTicks, 0);
-  EXPECT_LT(large, smallMedianTicks * 3.25);
+  std::sort(ratios.begin(), ratios.end());
+  EXPECT_LT(ratios[ratios.size() / 2], 3.25) << ::testing::PrintToString(ratios);
 }
 
 TEST(StreamPreparedFetchContextTest, MissingNodeDoesNotPublishSelection) {
@@ -5817,6 +5828,57 @@ TEST(StreamAncestorContextTest, SingleLayerFetchGoldenUnchanged) {
   EXPECT_EQ(std::vector<uint8_t>(reinterpret_cast<const uint8_t*>(golden),
                                  reinterpret_cast<const uint8_t*>(golden) + sizeof(golden) - 1),
             bytes);
+}
+
+TEST(StreamAlignVtbRefTest, BatchPreservesVirtualColumnsAndAcceptsLegacyRequests) {
+  SStreamVtbRefReq lookups[2] = {};
+  tstrncpy(lookups[0].req.tbName, "pressure", sizeof(lookups[0].req.tbName));
+  tstrncpy(lookups[1].req.tbName, "temperature", sizeof(lookups[1].req.tbName));
+  tstrncpy(lookups[0].virtualColName, "ds", sizeof(lookups[0].virtualColName));
+  tstrncpy(lookups[1].virtualColName, "temp", sizeof(lookups[1].virtualColName));
+  SSysTableScanVtbRefReq legacyLookup[] = {lookups[0].req, lookups[1].req};
+  SArray                 refs = {};
+  refs.size = refs.capacity = 2;
+  SSysTableScanOperatorParam scan = {&refs};
+  SOperatorParam             op = {};
+  op.opType = QUERY_NODE_PHYSICAL_PLAN_SYSTABLE_SCAN;
+  op.value = &scan;
+  SResFetchReq source = {};
+  source.pOpParam = &op;
+
+  for (bool named : {false, true}) {
+    refs.elemSize = named ? sizeof(lookups[0]) : sizeof(legacyLookup[0]);
+    refs.pData = named ? static_cast<void*>(lookups) : static_cast<void*>(legacyLookup);
+    auto         bytes = serializeFetchRequest(source, false, false);
+    const size_t offset = frameOffset(bytes, SRES_FETCH_VTB_REF_COLUMNS_FRAME_MAGIC);
+    EXPECT_EQ(named, offset < bytes.size());
+    for (bool badCount : {false, true}) {
+      if (badCount && !named) continue;
+      if (badCount) writeU32(&bytes, offset + 2 * sizeof(uint32_t) + 2 * sizeof(uint16_t), 1);
+      FetchRequestGuard decoded;
+      int32_t           code = tDeserializeSResFetchReq(bytes.data(), bytes.size(), &decoded.request);
+      EXPECT_EQ(badCount ? TSDB_CODE_INVALID_MSG : TSDB_CODE_SUCCESS, code);
+      /*
+       * The decoder releases the partial operator parameter when the frame fails validation,
+       * so pOpParam is only present for a successfully decoded request.
+       */
+      if (code == 0) {
+        ASSERT_NE(nullptr, decoded.request.pOpParam);
+        auto* result = static_cast<SSysTableScanOperatorParam*>(decoded.request.pOpParam->value);
+        ASSERT_NE(nullptr, result);
+        ASSERT_EQ(refs.elemSize, result->pVtbRefReqs->elemSize);
+        for (int i = 0; i < 2; ++i) {
+          const auto* req = static_cast<const SSysTableScanVtbRefReq*>(taosArrayGet(result->pVtbRefReqs, i));
+          EXPECT_STREQ(lookups[i].req.tbName, req->tbName);
+          if (named) {
+            EXPECT_STREQ(lookups[i].virtualColName, reinterpret_cast<const SStreamVtbRefReq*>(req)->virtualColName);
+          }
+        }
+      }
+      /* The decoded request owns the operator parameter (and the ref array inside it);
+       * FetchRequestGuard destroys them when the iteration's request goes out of scope. */
+    }
+  }
 }
 
 TEST(StreamFetchResetModeTest, AbsentFrameKeepsLegacyBytesAndDefaultsFresh) {
@@ -8197,6 +8259,42 @@ TEST_F(StreamWalDataCodecTest, EmptyResponseDoesNotRequireSchemaOrSlices) {
   ASSERT_EQ(TSDB_CODE_SUCCESS, tDeserializeSStreamWalDataResponse(bytes.data(), len, &response, nullptr));
   EXPECT_EQ(3, response.ver);
   EXPECT_EQ(4, response.verTime);
+}
+
+TEST_F(StreamWalDataCodecTest, IncompleteFlagRoundTripAndCorruptTailsAreRejected) {
+  SSTriggerWalNewRsp incomplete = {};
+  incomplete.ver = 11;
+  incomplete.verTime = 12;
+  incomplete.walScanIncomplete = true;
+  const int32_t incompleteLen = tSerializeSStreamWalDataResponse(nullptr, 0, &incomplete);
+  ASSERT_GT(incompleteLen, 0);
+  std::vector<char> incompleteBytes(incompleteLen);
+  ASSERT_EQ(incompleteLen, tSerializeSStreamWalDataResponse(incompleteBytes.data(), incompleteLen, &incomplete));
+  SSTriggerWalNewRsp decoded = {};
+  ASSERT_EQ(TSDB_CODE_SUCCESS,
+            tDeserializeSStreamWalDataResponse(incompleteBytes.data(), incompleteLen, &decoded, nullptr));
+  EXPECT_TRUE(decoded.walScanIncomplete);
+  taosArrayDestroy(decoded.groupInfos);
+
+  SSTriggerWalNewRsp legacy = {};
+  legacy.ver = 21;
+  legacy.verTime = 22;
+  const int32_t legacyLen = tSerializeSStreamWalDataResponse(nullptr, 0, &legacy);
+  ASSERT_GT(legacyLen, 0);
+  std::vector<char> truncatedCount(legacyLen + 1);
+  ASSERT_EQ(legacyLen, tSerializeSStreamWalDataResponse(truncatedCount.data(), legacyLen, &legacy));
+  truncatedCount[legacyLen] = 0;
+  const int32_t truncatedPayloadLen = legacyLen + 1 - static_cast<int32_t>(sizeof(int32_t));
+  memcpy(truncatedCount.data(), &truncatedPayloadLen, sizeof(truncatedPayloadLen));
+  SSTriggerWalNewRsp truncatedDst = {};
+  EXPECT_NE(TSDB_CODE_SUCCESS,
+            tDeserializeSStreamWalDataResponse(truncatedCount.data(), truncatedCount.size(), &truncatedDst, nullptr));
+
+  std::vector<char> illegalFlag = incompleteBytes;
+  illegalFlag.back() = static_cast<char>(0xff);
+  SSTriggerWalNewRsp illegalDst = {};
+  EXPECT_NE(TSDB_CODE_SUCCESS,
+            tDeserializeSStreamWalDataResponse(illegalFlag.data(), illegalFlag.size(), &illegalDst, nullptr));
 }
 
 }  // namespace

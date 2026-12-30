@@ -417,8 +417,8 @@ class TestStreamRollupMgmt:
         """
 
         self.prepare_recover_data()
-        for i in range(5):
-            tdSql.execute(f"insert into t1 values ({1700000000000 + i * 100}, 1.0)")
+        for ms in range(995, 1000):
+            tdSql.execute(f"insert into t1 values ('2025-01-01 00:59:59.{ms}', 1.0)")
         self.create_recover_rollup_stream(
             "s_fh", "rs_fh", "stream_options(max_delay(3s)|fill_history('1970-01-01 00:00:00'))"
         )
@@ -441,8 +441,8 @@ class TestStreamRollupMgmt:
         """
 
         self.prepare_recover_data()
-        tdSql.execute("insert into t1 values (1700000000000, 1.0)")
-        tdSql.execute("insert into t1 values (1700000001000, 2.0)")
+        tdSql.execute("insert into t1 values ('2025-01-01 00:00:00', 1.0)")
+        tdSql.execute("insert into t1 values ('2025-01-01 00:59:59.999', 2.0)")
         tdSql.execute(
             "create stream s_fh_fetch interval(1h) sliding(1h) from meters "
             "rollup by location stream_options(max_delay(3s)|fill_history('1970-01-01 00:00:00')) into rs_fh_fetch "

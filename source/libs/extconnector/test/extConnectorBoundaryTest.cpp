@@ -32,6 +32,7 @@ extern "C" {
 #include "extConnectorInt.h"
 #include "extDialect.h"
 #ifdef TD_ENTERPRISE
+#include "extInfluxHttpCommon.h"
 #include "extInfluxV1.h"
 #endif
 #include "decimal.h"
@@ -868,7 +869,7 @@ TEST(ExtConnectorValueConvertTest, TimeIntervalAndDecimalOverflowNeverRoundForEa
     EXPECT_EQ("0.01", getDecimal128(column.get(), 5));
     ASSERT_EQ(TSDB_CODE_SUCCESS,
               extValueConvert(provider, TSDB_DATA_TYPE_DECIMAL, "0e-1000", 7, column.get(), 6));
-    EXPECT_EQ("0", getDecimal128(column.get(), 6));
+    EXPECT_EQ("0.00", getDecimal128(column.get(), 6));
   }
 }
 
@@ -1093,3 +1094,37 @@ TEST(InfluxCapabilities, IndependentBitAndRestrictedGrammar) {
     EXPECT_EQ(0U, fqClauseTransformCapBitmap((EExtClauseKind)clause));
   }
 }
+
+#ifdef TD_ENTERPRISE
+TEST(InfluxRedactSecret, PreservesTextWithoutSecret) {
+  char out[128] = {0};
+  extInfluxRedactSecret("secret-token", "invalid token: upstream rejected", out, (int32_t)sizeof(out));
+  EXPECT_STREQ("invalid token: upstream rejected", out);
+}
+
+TEST(InfluxRedactSecret, RedactsEveryOccurrence) {
+  char out[128] = {0};
+  extInfluxRedactSecret("apiv3_secret", "invalid token apiv3_secret (Bearer apiv3_secret)", out,
+                        (int32_t)sizeof(out));
+  EXPECT_STREQ("invalid token *** (Bearer ***)", out);
+  EXPECT_EQ(nullptr, strstr(out, "apiv3_secret"));
+}
+
+TEST(InfluxRedactSecret, EmptyOrNullSecretCopiesSrc) {
+  char out[64] = {0};
+  extInfluxRedactSecret("", "plain error", out, (int32_t)sizeof(out));
+  EXPECT_STREQ("plain error", out);
+  extInfluxRedactSecret(nullptr, "plain error", out, (int32_t)sizeof(out));
+  EXPECT_STREQ("plain error", out);
+  extInfluxRedactSecret("secret", nullptr, out, (int32_t)sizeof(out));
+  EXPECT_STREQ("", out);
+}
+
+TEST(InfluxRedactSecret, TruncatesSafely) {
+  char out[8] = {0};
+  extInfluxRedactSecret("secret", "a secret b secret c", out, (int32_t)sizeof(out));
+  EXPECT_EQ('\0', out[sizeof(out) - 1]);
+  EXPECT_STREQ("a *** b", out);
+  extInfluxRedactSecret("secret", "anything", nullptr, 0);
+}
+#endif

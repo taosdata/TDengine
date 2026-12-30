@@ -224,7 +224,8 @@ class TestTxnConsumerMixedSnapshotWal:
         tdSql.execute("create table stb_mix (ts timestamp, score int) tags (region varchar(32))")
 
         # Historical batch: committed BEFORE the stream exists.
-        t0 = "2025-01-01T00:00:00"
+        # Each partition's sample reaches the last millisecond of its one-second window.
+        t0 = "2025-01-01T00:00:00.999"
         tdSql.execute("BEGIN")
         tdSql.execute("create table ct_mix_hist using stb_mix tags('hist')")
         tdSql.execute("COMMIT")
@@ -242,9 +243,13 @@ class TestTxnConsumerMixedSnapshotWal:
             f"FROM %%trows"
         )
         tdLog.info("mB1: stream created with FILL_HISTORY covering ct_mix_hist")
+        tdSql.checkResultsByArray(
+            f"SELECT src_tbname, first_score FROM {DB}.{STREAM_RESULT}",
+            [("ct_mix_hist", 10)], retry=30,
+        )
 
         # Live batch: committed AFTER the stream exists, later timestamp.
-        t1 = "2025-01-01T00:00:05"
+        t1 = "2025-01-01T00:00:05.999"
         tdSql.execute("BEGIN")
         tdSql.execute("create table ct_mix_live using stb_mix tags('live')")
         tdSql.execute("COMMIT")
@@ -296,7 +301,9 @@ class TestTxnConsumerMixedSnapshotWal:
         2. stream_fill_history_plus_live_batch
 
         Since: v3.3.6.0
+
         Labels: common,ci
+
         Jira: TD-XXXXX
         """
         self.mA1_backlog_catchup_races_live_commits()

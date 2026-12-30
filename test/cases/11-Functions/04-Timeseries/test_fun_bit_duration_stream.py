@@ -75,3 +75,76 @@ class TestBitDurationStream:
             tdSql.checkData(0, column, value)
         tdSql.execute("drop stream bd")
         tdSql.execute(f"drop database {db}")
+
+    def do_virtual_secondary_timestamp(self):
+        db = "bd_virtual_ts"
+        tdSql.execute(f"create database {db} vgroups 1 buffer 8")
+        tdSql.execute(f"use {db}")
+        try:
+            tdSql.execute("create table states (ts timestamp, active bool)")
+            tdSql.execute("create table doors (ts timestamp, closed bool)")
+            tdSql.execute("create table readings (ts timestamp, pressure int)")
+            tdSql.execute("create table events (ts timestamp, opened timestamp)")
+            tdSql.execute(
+                "create stable vst (ts timestamp, active bool, closed bool, pressure int, opened timestamp) "
+                "tags (id int) virtual 1"
+            )
+            tdSql.execute(
+                f"create vtable v1 (active from {db}.states.active, closed from {db}.doors.closed, "
+                f"pressure from {db}.readings.pressure, opened from {db}.events.opened) using vst tags (1)"
+            )
+            tdSql.execute(
+                "create stream bd_ts state_window(active) extend(1) from vst partition by tbname "
+                "stream_options(watermark(20s) | max_delay(30s)) into result as "
+                "select _twstart as w, count(opened) as events_n, avg(pressure) as mean_p, "
+                "bit_duration(cast(closed = 0 as bool)) as open_ms, count(*) as n "
+                "from %%tbname where ts >= _twstart and ts <= _twend"
+            )
+            tdStream.checkStreamStatus("bd_ts")
+            tdSql.checkResultsByFunc(
+                "select node_id from information_schema.ins_stream_tasks "
+                "where stream_name = 'bd_ts' and type = 'Reader' and status = 'Running'",
+                lambda: tdSql.getRows() > 0,
+                retry=30,
+            )
+
+            # Write the calculation sources before advancing the trigger watermark.
+            # The first window has no events. The second has two equal event values at distinct keys.
+            start = 1735689600000
+            tdSql.execute(f"insert into events values ({start + 2000}, {start}) ({start + 3000}, {start})")
+            doors = " ".join(f"({start + i * 500}, {int(i % 4 >= 2)})" for i in range(8))
+            readings = " ".join(f"({start + i * 500}, {i})" for i in range(8))
+            tdSql.execute(f"insert into doors values {doors} readings values {readings}")
+            tdSql.execute(
+                f"insert into states values ({start}, 0) ({start + 2000}, 1) "
+                f"({start + 4000}, 0) ({start + 30000}, 1)"
+            )
+            tdSql.checkResultsByArray(
+                f"select cast(w as bigint), events_n, mean_p, open_ms, n from result where w < {start + 4000} order by w",
+                [[start, 0, 1.5, 1000, 4], [start + 2000, 2, 5.5, 1000, 4]],
+                retry=30,
+            )
+        finally:
+            tdSql.execute("drop stream if exists bd_ts")
+            tdSql.execute(f"drop database {db}")
+        print("Virtual stream secondary timestamp [passed]")
+
+    def test_virtual_secondary_timestamp(self):
+        """Use the primary timeline when a virtual stream also reads an event timestamp.
+
+        1. Align independent sources in two closed state windows.
+        2. Check row counts and durations with missing and repeated event timestamps.
+
+        Catalog:
+            - Functions/TimeSeries/Stream
+
+        Since: v3.4.4.5
+
+        Labels: common,ci,integration,functional
+
+        Jira: None
+
+        History:
+            - 2026-12-16 Codex Added virtual stream timestamp alignment regression
+        """
+        self.do_virtual_secondary_timestamp()

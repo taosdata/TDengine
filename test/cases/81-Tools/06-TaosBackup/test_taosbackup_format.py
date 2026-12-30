@@ -1032,3 +1032,94 @@ class TestTaosBackupFormat:
         tdSql.execute(f"drop database if exists {dst_v2}")
 
         tdLog.info("test_taosbackup_decimal_stmt1_auto_upgrade .. [passed]")
+
+    # -----------------------------------------------------------------------
+    # Fresh backup into a reused output path
+    # -----------------------------------------------------------------------
+
+    def test_taosbackup_fresh_backup_cleans_stale_data(self):
+        """taosBackup fresh backup must not leave stale data files behind
+
+        A fresh (non -C) backup into an output path that already holds an older
+        backup must replace it. Otherwise stale data files (another format's
+        .dat/.par, or child tables that no longer exist) stay in the data
+        directory and restore enumerates more data files than the dump has
+        child tables, failing with 0x8000A013 (TSDB_CODE_BCK_CHILD_TABLE_MISSING).
+
+        1. Create 4 child tables, backup as parquet into outdir.
+        2. Drop 2 child tables, add an unrelated reports_data_archive/ marker.
+        3. Fresh backup of the same db as binary into the same outdir.
+        4. Restore must succeed with only the 2 remaining child tables / rows;
+           stale .par files are gone and the unrelated directory is preserved.
+
+        Since: v3.0.0.0
+
+        Labels: common,ci
+
+        History:
+            - 2026-12-24 Alex Duan Created for defect 7233694678
+
+        """
+        src_db = "fmt_reuse_src"
+        dst_db = "fmt_reuse_dst"
+        stb    = "meters"
+        tmpdir = "./taosbackuptest/tmpdir_reuse"
+        self.makeDir(tmpdir)
+
+        tdLog.info("=== setup: create 4 child tables, backup parquet ===")
+        tdSql.execute(f"drop database if exists {src_db}")
+        tdSql.execute(f"drop database if exists {dst_db}")
+        tdSql.execute(
+            f"create database {src_db} vgroups 1 replica 1 precision 'ms'"
+        )
+        tdSql.execute(
+            f"create stable {src_db}.{stb} (ts timestamp, v int) tags (tid int)"
+        )
+        for i in range(4):
+            tdSql.execute(
+                f"create table {src_db}.t{i} using {src_db}.{stb} tags({i})"
+            )
+            tdSql.execute(f"insert into {src_db}.t{i} values(now(), {i})")
+
+        rlist = etool.taosdump(f"-F parquet -D {src_db} -o {tmpdir}")
+        output = "\n".join(rlist) if rlist else ""
+        if "SUCCESS" not in output:
+            tdLog.exit(f"first (parquet) backup failed:\n{output[:600]}")
+
+        # An unrelated directory that merely contains "_data" in its name must
+        # survive the fresh-backup cleanup; only generated data dirs may go.
+        marker_dir = os.path.join(tmpdir, src_db, "reports_data_archive")
+        marker_file = os.path.join(marker_dir, "keep.txt")
+        os.makedirs(marker_dir, exist_ok=True)
+        with open(marker_file, "w") as f:
+            f.write("keep\n")
+
+        tdLog.info("=== shrink table set, re-backup binary into same path ===")
+        tdSql.execute(f"drop table {src_db}.t2")
+        tdSql.execute(f"drop table {src_db}.t3")
+        rlist = etool.taosdump(f"-F binary -D {src_db} -o {tmpdir}")
+        output = "\n".join(rlist) if rlist else ""
+        if "SUCCESS" not in output:
+            tdLog.exit(f"fresh (binary) backup failed:\n{output[:600]}")
+
+        if not os.path.exists(marker_file):
+            tdLog.exit("fresh backup removed unrelated reports_data_archive/ directory")
+        data_dir = os.path.join(tmpdir, src_db, f"{stb}_data0")
+        stale = [f for f in os.listdir(data_dir) if f.endswith(".par")] if os.path.isdir(data_dir) else []
+        if stale:
+            tdLog.exit(f"fresh backup left stale parquet data files: {stale}")
+
+        tdLog.info("=== restore must not see stale files ===")
+        rlist = etool.taosdump(f'-W "{src_db}={dst_db}" -i {tmpdir}')
+        output = "\n".join(rlist) if rlist else ""
+        if "SUCCESS" not in output:
+            tdLog.exit(f"restore failed on reused output path:\n{output[:800]}")
+
+        tdSql.query(f"select count(*) from {dst_db}.{stb}")
+        tdSql.checkData(0, 0, 2)
+        tdSql.query(f"select sum(v) from {dst_db}.{stb}")
+        tdSql.checkData(0, 0, 1)
+
+        tdSql.execute(f"drop database if exists {src_db}")
+        tdSql.execute(f"drop database if exists {dst_db}")
+        tdLog.info("test_taosbackup_fresh_backup_cleans_stale_data .. [passed]")

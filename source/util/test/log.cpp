@@ -26,6 +26,11 @@
 #endif
 #include <stdlib.h>
 #include <time.h>
+#if !defined(WINDOWS)
+#include <signal.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 #include <random>
 #include <os.h>
 #include <taoserror.h>
@@ -371,6 +376,270 @@ static void *taosLogCrashReportFunc(void *param) {
   printf("%s:%d end\n", __func__, __LINE__);
   return NULL;
 }
+#if !defined(WINDOWS)
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
+
+extern char **environ;
+
+static const int32_t kSyncLogRows = 5000;
+
+static void syncLogSigurgHandler(int sig) { (void)sig; }
+
+static void *syncLogWriterThread(void *param) {
+  (void)param;
+  for (int32_t i = 0; i < kSyncLogRows; ++i) {
+    taosPrintLog("UTL INFO  ", DEBUG_INFO, DEBUG_FILE, "row %d", i);
+  }
+  return NULL;
+}
+
+static bool syncLogGetSelfPath(char *buf, size_t size) {
+#if defined(__APPLE__) || defined(_TD_DARWIN_64)
+  uint32_t len = (uint32_t)size;
+  return _NSGetExecutablePath(buf, &len) == 0;
+#else
+  ssize_t n = readlink("/proc/self/exe", buf, size - 1);
+  if (n <= 0 || (size_t)n >= size) return false;
+  buf[n] = 0;
+  return true;
+#endif
+}
+
+TEST(log, sync_concurrent_write_survives_signals) {
+  const int32_t kThreads = 12;
+  /* Run the scenario in a fresh copy of this test binary filtered to this
+   * test so the process starts with the default FILE outputType regardless of
+   * gtest test order (existing misc test leaves outputType overridden and
+   * original tlog has no API to reset it to FILE). */
+  if (getenv("TD_LOG_SYNC_DIRECT") == NULL) {
+    taosCloseLog();
+    char exePath[PATH_MAX] = {0};
+    ASSERT_TRUE(syncLogGetSelfPath(exePath, sizeof(exePath)));
+    /* Pre-build argv/envp before fork: the child only calls async-signal-safe
+     * execve/_exit (no malloc/setenv between fork and exec). A fresh process
+     * avoids inheriting outputType overridden by misc under arbitrary gtest
+     * order (original tlog has no API to reset outputType back to FILE). */
+    size_t envCount = 0;
+    while (environ[envCount] != NULL) envCount++;
+    char **envp = (char **)taosMemoryCalloc(envCount + 2, sizeof(char *));
+    char **argv = (char **)taosMemoryCalloc(3, sizeof(char *));
+    if (envp == NULL || argv == NULL) {
+      taosMemoryFree(argv);
+      taosMemoryFree(envp);
+      FAIL() << "failed to allocate execve argv/envp";
+      return;
+    }
+    for (size_t i = 0; i < envCount; ++i) envp[i] = environ[i];
+    envp[envCount] = (char *)"TD_LOG_SYNC_DIRECT=1";
+    envp[envCount + 1] = NULL;
+    argv[0] = exePath;
+    argv[1] = (char *)"--gtest_filter=log.sync_concurrent_write_survives_signals";
+    argv[2] = NULL;
+    pid_t pid = fork();
+    if (pid == 0) {
+      execve(exePath, argv, envp);
+      _exit(127);
+    }
+    int   status = 0;
+    pid_t waited = (pid >= 0) ? waitpid(pid, &status, 0) : -1;
+    taosMemoryFree(argv);
+    taosMemoryFree(envp);
+    ASSERT_GE(pid, 0);
+    ASSERT_EQ(waited, pid);
+    if (WIFSIGNALED(status)) {
+      FAIL() << "child killed by signal " << WTERMSIG(status);
+      return;
+    }
+    ASSERT_TRUE(WIFEXITED(status));
+    if (WEXITSTATUS(status) == 127) {
+      FAIL() << "execve failed for " << exePath;
+      return;
+    }
+    EXPECT_EQ(WEXITSTATUS(status), 0);
+    return;
+  }
+
+  alarm(15);
+  struct sigaction sa;
+  memset(&sa, 0, sizeof(sa));
+  sa.sa_handler = syncLogSigurgHandler;
+  sigemptyset(&sa.sa_mask);
+  sa.sa_flags = 0;
+  ASSERT_EQ(sigaction(SIGURG, &sa, NULL), 0);
+
+  char logDir[PATH_MAX] = {0};
+  taosGetTmpfilePath(TD_TMP_DIR_PATH, "logSyncSignalTest", logDir);
+  ASSERT_EQ(taosMkDir(logDir), 0);
+  tstrncpy(tsLogDir, logDir, PATH_MAX);
+  tsAsyncLog = false;
+  tsNumOfLogLines = 10000000;
+  ASSERT_EQ(taosInitLog("syncLog", 1, false), 0);
+  uDebugFlag = 143;
+
+  TdThread tids[kThreads];
+  for (int32_t i = 0; i < kThreads; ++i) {
+    ASSERT_EQ(taosThreadCreate(&tids[i], NULL, syncLogWriterThread, NULL), 0);
+  }
+  for (int32_t round = 0; round < 100; ++round) {
+    taosMsleep(1);
+    for (int32_t i = 0; i < kThreads; ++i) {
+      (void)taosThreadKill(tids[i], SIGURG);
+    }
+  }
+  for (int32_t i = 0; i < kThreads; ++i) {
+    ASSERT_EQ(taosThreadJoin(tids[i], NULL), 0);
+  }
+  taosCloseLog();
+
+  char logFile[PATH_MAX + 32] = {0};
+  snprintf(logFile, sizeof(logFile), "%s/syncLog.0", logDir);
+  int64_t logSize = 0;
+  ASSERT_EQ(taosStatFile(logFile, &logSize, NULL, NULL), 0);
+  ASSERT_GT(logSize, 0);
+
+  /* Verify all concurrent writes landed: count "row " lines in the whole
+   * file and require exactly kThreads * kRows matches. */
+  TdFilePtr pFile = taosOpenFile(logFile, TD_FILE_READ);
+  ASSERT_NE(pFile, nullptr);
+  char *contents = (char *)taosMemoryCalloc(1, (size_t)logSize + 1);
+  if (contents == NULL) {
+    (void)taosCloseFile(&pFile);
+    FAIL() << "failed to allocate log contents buffer";
+    return;
+  }
+  int64_t nRead = taosReadFile(pFile, contents, logSize);
+  (void)taosCloseFile(&pFile);
+  ASSERT_EQ(nRead, logSize);
+  size_t      rowCount = 0;
+  const char *pScan = contents;
+  while ((pScan = strstr(pScan, "row ")) != nullptr) {
+    rowCount++;
+    pScan += 4;
+  }
+  EXPECT_EQ(rowCount, (size_t)(kThreads * kSyncLogRows));
+  taosMemoryFree(contents);
+
+  taosRemoveDir(logDir);
+  alarm(0);
+}
+
+static bool logTestFileContains(const char *path, const char *needle) {
+  int64_t size = 0;
+  if (taosStatFile(path, &size, NULL, NULL) != 0 || size <= 0) {
+    return false;
+  }
+  TdFilePtr pFile = taosOpenFile(path, TD_FILE_READ);
+  if (pFile == nullptr) {
+    return false;
+  }
+  char *contents = (char *)taosMemoryCalloc(1, (size_t)size + 1);
+  if (contents == nullptr) {
+    (void)taosCloseFile(&pFile);
+    return false;
+  }
+  int64_t nRead = taosReadFile(pFile, contents, size);
+  (void)taosCloseFile(&pFile);
+  bool found = nRead > 0 && strstr(contents, needle) != nullptr;
+  taosMemoryFree(contents);
+  return found;
+}
+
+static void logFlushTestChildRun(const char *mode) {
+  const char *logDir = getenv("TD_LOG_FLUSH_TEST_DIR");
+  if (logDir == nullptr) {
+    _exit(2);
+  }
+  bool        doFlush = (strcmp(mode, "flush") == 0);
+  const char *logName = doFlush ? "flushTest" : "noFlushTest";
+
+  tstrncpy(tsLogDir, logDir, PATH_MAX);
+  tsAsyncLog = true;
+  uDebugFlag = 143;
+  if (taosInitLog(logName, 1, false) != 0) {
+    _exit(3);
+  }
+
+  // Wait until the async log thread is between two polling intervals so this
+  // process can exit before its own 25ms poll wakes up.
+  taosMsleep(110);
+  taosPrintLog("TSD FATAL ", DEBUG_FATAL, 255, "fatal-log-preserved-by-flush");
+  if (doFlush) {
+    taosFlushLog();
+  }
+  // Simulate exit() without flushing the async log buffer.
+  _exit(0);
+}
+
+static int logFlushTestSpawn(const char *exePath, const char *filter) {
+  pid_t pid = fork();
+  if (pid == 0) {
+    char *argv[] = {(char *)exePath, (char *)filter, nullptr};
+    execve(exePath, argv, environ);
+    _exit(127);
+  }
+  if (pid < 0) {
+    return -1;
+  }
+  int status = 0;
+  if (waitpid(pid, &status, 0) != pid) {
+    return -1;
+  }
+  if (WIFSIGNALED(status)) {
+    return 128 + WTERMSIG(status);
+  }
+  if (!WIFEXITED(status)) {
+    return -1;
+  }
+  return WEXITSTATUS(status);
+}
+
+// Fatal logs must survive process exit when the fatal path flushes the logger.
+// The no-flush child models the old exit() path and loses the line, while the
+// flush child models the fixed path and keeps it.
+TEST(log, flush_log_before_exit) {
+  const char *mode = getenv("TD_LOG_FLUSH_TEST_MODE");
+  if (mode != nullptr) {
+    logFlushTestChildRun(mode);
+    return;
+  }
+
+  char logDir[PATH_MAX] = {0};
+  taosGetTmpfilePath(TD_TMP_DIR_PATH, "logFlushTest", logDir);
+  ASSERT_EQ(taosMkDir(logDir), 0) << terrstr();
+
+  char exePath[PATH_MAX] = {0};
+  ASSERT_TRUE(syncLogGetSelfPath(exePath, sizeof(exePath)));
+  const char *filter = "--gtest_filter=log.flush_log_before_exit";
+
+  auto spawnChild = [&](const char *childMode) {
+    if (setenv("TD_LOG_FLUSH_TEST_DIR", logDir, 1) != 0 ||
+        setenv("TD_LOG_FLUSH_TEST_MODE", childMode, 1) != 0) {
+      unsetenv("TD_LOG_FLUSH_TEST_DIR");
+      unsetenv("TD_LOG_FLUSH_TEST_MODE");
+      return -1;
+    }
+    int rc = logFlushTestSpawn(exePath, filter);
+    unsetenv("TD_LOG_FLUSH_TEST_DIR");
+    unsetenv("TD_LOG_FLUSH_TEST_MODE");
+    return rc;
+  };
+
+  EXPECT_EQ(spawnChild("noflush"), 0);
+  char noFlushLog[PATH_MAX + 32] = {0};
+  snprintf(noFlushLog, sizeof(noFlushLog), "%s/noFlushTest.0", logDir);
+  EXPECT_FALSE(logTestFileContains(noFlushLog, "fatal-log-preserved-by-flush"));
+
+  EXPECT_EQ(spawnChild("flush"), 0);
+  char flushLog[PATH_MAX + 32] = {0};
+  snprintf(flushLog, sizeof(flushLog), "%s/flushTest.0", logDir);
+  EXPECT_TRUE(logTestFileContains(flushLog, "fatal-log-preserved-by-flush"));
+
+  taosRemoveDir(logDir);
+}
+#endif
+
 TEST(log, misc) {
   // taosInitLog
   char path[PATH_MAX] = {0};

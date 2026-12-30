@@ -23,9 +23,11 @@ import numpy as np
 from lib.dynamic.algo.detector import BaseModelAnomalyDetector
 from lib.dynamic.model_loader import ModelLoader
 from lib.log import AppLogger
-
-# catch22 produces unreliable features below this length.
-_MIN_SERIES_LENGTH = 50
+from lib.taosanalytics.algo.diagnosis.features import (
+    CATCH22_FEATURE_NAMES,
+    MIN_SERIES_LENGTH,
+    series_features,
+)
 
 
 class BaseModelSeriesDiagnosisScorer(ABC):
@@ -74,27 +76,27 @@ class BaseModelSeriesDiagnosisScorer(ABC):
 
     def _validate_series(self, series: list) -> None:
         n = len(series) if series is not None else 0
-        if n < _MIN_SERIES_LENGTH:
+        if n < MIN_SERIES_LENGTH:
             raise ValueError(
-                f"Series too short for diagnosis: got {n}, need >= {_MIN_SERIES_LENGTH}"
+                f"Series too short for diagnosis: got {n}, need >= {MIN_SERIES_LENGTH}"
             )
-        # Reject NaN, ±Inf, and None — all produce meaningless catch22 features.
+        # Reject NaN, ±Inf, and None — all produce meaningless features.
         if any(v is None or not np.isfinite(float(v)) for v in series):
             raise ValueError("Series contains NaN, ±Inf, or None values")
 
     def _extract_features(self, series: list) -> list:
-        """Extract catch22 features, replacing NaN/Inf with 0.0."""
-        try:
-            import pycatch22
-        except ImportError as exc:
-            raise RuntimeError(
-                "pycatch22 is not available; install it to use series diagnosis"
-            ) from exc
-        raw = pycatch22.catch22_all(series)["values"]
-        return [
-            0.0 if v is None or not np.isfinite(v) else float(v)
-            for v in raw
-        ]
+        """Extract the features the model was trained on (catch22 by default).
+
+        The same extractor backs the built-in dataset models, so a model trained
+        for one path sees identical features in the other.
+        """
+        info = self.model_info or {}
+        # The model declares the layout it was trained on. Without a declaration
+        # it is catch22 only under the legacy constant-series policy, which is
+        # what TDmodel assumes for models trained before the summary group.
+        feature_fns = info.get("feature_fns") or CATCH22_FEATURE_NAMES
+        zero_constant = info.get("catch22_policy", "legacy") == "zero_constant"
+        return series_features(series, feature_fns, zero_constant)
 
     def _apply_preprocessing(self, X: np.ndarray) -> np.ndarray:
         """Apply fill/standardization pipeline stored alongside the model pkl."""
@@ -139,7 +141,7 @@ class BaseModelSeriesDiagnosisScorer(ABC):
 
 
 class IsolationForestSeriesDiagnosisScorer(BaseModelSeriesDiagnosisScorer):
-    """Isolation Forest scorer using catch22 features.
+    """Isolation Forest scorer using the feature layout declared in the model config.
 
     decision_function returns positive for inliers and negative for outliers;
     negated here so higher score = more anomalous.
@@ -164,7 +166,7 @@ class IsolationForestSeriesDiagnosisScorer(BaseModelSeriesDiagnosisScorer):
 
 
 class OCSVMSeriesDiagnosisScorer(BaseModelSeriesDiagnosisScorer):
-    """One-Class SVM scorer using catch22 features.
+    """One-Class SVM scorer using the feature layout declared in the model config.
 
     decision_function returns positive for inliers and negative for outliers;
     negated here so higher score = more anomalous.

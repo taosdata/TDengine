@@ -44,6 +44,7 @@
 #include "filterInt.h"
 #include "nodes.h"
 #include "scalar.h"
+#include "sclInt.h"
 #include "stub.h"
 #include "taos.h"
 #include "tcompare.h"
@@ -52,6 +53,7 @@
 #include "tglobal.h"
 #include "thash.h"
 #include "tlog.h"
+#include "ttime.h"
 #include "tvariant.h"
 
 namespace {
@@ -1250,6 +1252,91 @@ TEST(scalarOrRangeTest, unsupportedAndTermsDoNotExhaustOrBudget) {
   EXPECT_FALSE(keep);
   filterFreeInfo(filter);
   nodesDestroyNode(condition);
+}
+
+TEST(scalarOrRangeTest, crossPrecisionTimestampBounds) {
+  struct RangeCase {
+    EOperatorType operation;
+    int8_t columnPrecision;
+    int8_t valuePrecision;
+    int64_t value;
+    int64_t start;
+    int64_t end;
+  };
+  const RangeCase cases[] = {
+      {OP_TYPE_GREATER_EQUAL, 1, 0, 1700000000000LL, 1700000000000000LL, INT64_MAX},
+      {OP_TYPE_LOWER_EQUAL, 1, 0, 1700000120000LL, INT64_MIN, 1700000120000000LL},
+      {OP_TYPE_GREATER_EQUAL, 0, 1, 1001, 2, INT64_MAX},
+      {OP_TYPE_LOWER_EQUAL, 0, 1, 1001, INT64_MIN, 1},
+      {OP_TYPE_GREATER_THAN, 0, 1, -1001, -1, INT64_MAX},
+      {OP_TYPE_LOWER_THAN, 0, 1, -1001, INT64_MIN, -2},
+      {OP_TYPE_GREATER_THAN, 0, 1, 1000, 2, INT64_MAX},
+      {OP_TYPE_LOWER_THAN, 0, 1, -1000, INT64_MIN, -2},
+      {OP_TYPE_EQUAL, 0, 1, 1001, INT64_MAX, INT64_MIN},
+      {OP_TYPE_NOT_EQUAL, 0, 1, -1001, INT64_MIN, INT64_MAX},
+      {OP_TYPE_GREATER_EQUAL, 2, 0, INT64_MIN, INT64_MIN, INT64_MAX},
+      {OP_TYPE_LOWER_EQUAL, 2, 0, INT64_MAX, INT64_MIN, INT64_MAX},
+      {OP_TYPE_GREATER_EQUAL, 2, 0, INT64_MAX, INT64_MAX, INT64_MIN},
+      {OP_TYPE_LOWER_EQUAL, 2, 0, INT64_MIN, INT64_MAX, INT64_MIN},
+  };
+  for (const auto& testCase : cases) {
+    SCOPED_TRACE(testCase.value);
+    SNode *condition = flttTimestampPredicate(testCase.operation, testCase.value);
+    ASSERT_NE(condition, nullptr);
+    auto *operation = reinterpret_cast<SOperatorNode *>(condition);
+    operation->flag |= OPERATOR_FLAG_TIMESTAMP_COMPARE;
+    reinterpret_cast<SExprNode *>(operation->pLeft)->resType.precision = testCase.columnPrecision;
+    reinterpret_cast<SExprNode *>(operation->pRight)->resType.precision = testCase.valuePrecision;
+    reinterpret_cast<SValueNode *>(operation->pRight)->translate = true;
+    STimeWindow window = {};
+    bool strict = true;
+    ASSERT_EQ(filterGetTimeRange(condition, &window, &strict, nullptr), TSDB_CODE_SUCCESS);
+    EXPECT_EQ(window.skey, testCase.start);
+    EXPECT_EQ(window.ekey, testCase.end);
+    nodesDestroyNode(condition);
+  }
+}
+
+TEST(scalarOrRangeTest, timestampBoundMatchesExactComparison) {
+  const int64_t ticks[] = {INT64_MIN, -1000001, -1000000, -1001, -1000, -999,
+                           -2, -1, 0, 1, 2, 999, 1000, 1001, 1000000, 1000001,
+                           INT64_MAX};
+  const EOperatorType ops[] = {OP_TYPE_GREATER_EQUAL, OP_TYPE_GREATER_THAN,
+                               OP_TYPE_LOWER_EQUAL, OP_TYPE_LOWER_THAN,
+                               OP_TYPE_EQUAL, OP_TYPE_NOT_EQUAL};
+  auto matches = [](EOperatorType op, int32_t cmp) {
+    switch (op) {
+      case OP_TYPE_GREATER_EQUAL: return cmp >= 0;
+      case OP_TYPE_GREATER_THAN: return cmp > 0;
+      case OP_TYPE_LOWER_EQUAL: return cmp <= 0;
+      case OP_TYPE_LOWER_THAN: return cmp < 0;
+      case OP_TYPE_EQUAL: return cmp == 0;
+      case OP_TYPE_NOT_EQUAL: return cmp != 0;
+      default: return false;
+    }
+  };
+  for (int8_t keyPrec = 0; keyPrec <= TSDB_TIME_PRECISION_NANO; ++keyPrec) {
+    for (int8_t prec = 0; prec <= TSDB_TIME_PRECISION_NANO; ++prec) {
+      for (auto op : ops) {
+        for (auto value : ticks) {
+          SSclTimestampBound bound = {op, value, SCL_BOUND_VALUE};
+          ASSERT_EQ(sclNormalizeTimestampBound(keyPrec, prec, &bound), 0);
+          for (auto key : ticks) {
+            int32_t cmp = 0;
+            ASSERT_EQ(compareTimestampPrecision(key, keyPrec, value, prec,
+                                                &cmp), 0);
+            int32_t local = (key > bound.value) - (key < bound.value);
+            bool match = bound.kind == SCL_BOUND_FULL ||
+                         (bound.kind == SCL_BOUND_VALUE &&
+                          matches(bound.op, local));
+            EXPECT_EQ(match, matches(op, cmp))
+                << key << "@" << int(keyPrec) << " op " << op << " "
+                << value << "@" << int(prec);
+          }
+        }
+      }
+    }
+  }
 }
 
 TEST(scalarOrRangeTest, timeWindowIsConservativeAndNotStrict) {
@@ -2726,6 +2813,73 @@ class RemoteListRangeTest : public testing::Test {
   }
 };
 
+// Exercise the dense and nullable paths against the same accumulated bounds.
+template <typename T>
+static void checkRemoteBounds(int8_t type, T low, T middle, T high) {
+  SCOPED_TRACE(static_cast<int>(type));
+  SRemoteValueListNode list = {};
+  list.node.resType.type = list.targetType = type;
+  SColumnInfoData col = createColumnInfoData(type, sizeof(T), 1);
+  T values[] = {high, middle, low};
+  col.pData = reinterpret_cast<char *>(values);
+  char bitmap = 0;
+  col.nullbitmap = &bitmap;
+  col.hasNull = true;
+  for (int i = 0; i < 3; ++i) colDataSetNull_f(&bitmap, i);
+  char id[] = "bounds";
+  EXPECT_EQ(0, scalarBuildRemoteListHash(id, &list, &col, 3));
+  EXPECT_EQ(TSDB_DATA_TYPE_NULL, list.bounds.type);
+
+  colDataClearNull_f(&bitmap, 1);
+  EXPECT_EQ(0, scalarBuildRemoteListHash(id, &list, &col, 3));
+  EXPECT_EQ(type, list.bounds.type);
+  EXPECT_EQ(0, memcmp(&middle, list.bounds.min, sizeof(T)));
+  EXPECT_EQ(0, memcmp(&middle, list.bounds.max, sizeof(T)));
+  col.hasNull = false;
+  EXPECT_EQ(0, scalarBuildRemoteListHash(id, &list, &col, 3));
+  EXPECT_EQ(0, memcmp(&low, list.bounds.min, sizeof(T)));
+  EXPECT_EQ(0, memcmp(&high, list.bounds.max, sizeof(T)));
+  taosHashCleanup(list.pHashFilter);
+}
+
+TEST(remoteListBounds, orderedTypesAcrossDenseAndNullableBatches) {
+  checkRemoteBounds<int8_t>(TSDB_DATA_TYPE_TINYINT, INT8_MIN, 0, INT8_MAX);
+  checkRemoteBounds<int16_t>(TSDB_DATA_TYPE_SMALLINT, INT16_MIN, 0, INT16_MAX);
+  checkRemoteBounds<int32_t>(TSDB_DATA_TYPE_INT, INT32_MIN, 0, INT32_MAX);
+  checkRemoteBounds<int64_t>(TSDB_DATA_TYPE_BIGINT, INT64_MIN, 0, INT64_MAX);
+  checkRemoteBounds<int64_t>(TSDB_DATA_TYPE_TIMESTAMP, -1, 0, INT64_MAX);
+  checkRemoteBounds<int64_t>(TSDB_DATA_TYPE_DECIMAL64, -123, 0, 456);
+  checkRemoteBounds<uint8_t>(TSDB_DATA_TYPE_UTINYINT, 1, 2, UINT8_MAX);
+  checkRemoteBounds<uint16_t>(TSDB_DATA_TYPE_USMALLINT, 1, 2, UINT16_MAX);
+  checkRemoteBounds<uint32_t>(TSDB_DATA_TYPE_UINT, 1, 2, UINT32_MAX);
+  checkRemoteBounds<uint64_t>(TSDB_DATA_TYPE_UBIGINT, 1, 2, UINT64_MAX);
+  struct DecimalWords {
+    uint64_t low;
+    int64_t high;
+  };
+  checkRemoteBounds<DecimalWords>(TSDB_DATA_TYPE_DECIMAL, {UINT64_MAX, -2}, {0, 1}, {1, 1});
+}
+
+TEST(remoteListBounds, overflowingBatchDoesNotPublishOrReplaceExtrema) {
+  SRemoteValueListNode list = {};
+  list.node.resType.type = list.targetType = TSDB_DATA_TYPE_TINYINT;
+  SColumnInfoData col = createColumnInfoData(TSDB_DATA_TYPE_INT, sizeof(int32_t), 1);
+  int32_t value = 128;
+  col.pData = reinterpret_cast<char *>(&value);
+  char id[] = "bounds";
+  EXPECT_EQ(0, scalarBuildRemoteListHash(id, &list, &col, 1));
+  EXPECT_TRUE(list.droppedKey);
+  EXPECT_EQ(TSDB_DATA_TYPE_NULL, list.bounds.type);
+  value = -4;
+  EXPECT_EQ(0, scalarBuildRemoteListHash(id, &list, &col, 1));
+  value = -129;
+  EXPECT_EQ(0, scalarBuildRemoteListHash(id, &list, &col, 1));
+  EXPECT_EQ(TSDB_DATA_TYPE_TINYINT, list.bounds.type);
+  EXPECT_EQ(-4, GET_INT8_VAL(list.bounds.min));
+  EXPECT_EQ(-4, GET_INT8_VAL(list.bounds.max));
+  taosHashCleanup(list.pHashFilter);
+}
+
 TEST_F(RemoteListRangeTest, publishAfterLastBatchAndRebuildAfterInvalidation) {
   init(OP_TYPE_IN);
   const int64_t large = INT64_C(9007199254740993);
@@ -2910,4 +3064,101 @@ TEST_F(RemoteListRangeTest, nullTestsUseCountsAlongsideRemoteRange) {
   stats[0].numOfNull = 101;
   ASSERT_EQ(filterRangeExecute(filter, stats, 2, 100, &keep), 0);
   EXPECT_TRUE(keep);  // Invalid count cannot rule out a matching label.
+}
+
+TEST(scalarModeTest, verdict_matches_optimizer_path) {
+  struct Case {
+    EOperatorType op;
+    int32_t       colType;
+    int32_t       valType;
+    bool          expectScalar;
+  };
+  const Case cases[] = {
+      {OP_TYPE_EQUAL, TSDB_DATA_TYPE_VARCHAR, TSDB_DATA_TYPE_VARCHAR, false},
+      {OP_TYPE_LIKE, TSDB_DATA_TYPE_VARCHAR, TSDB_DATA_TYPE_VARCHAR, false},
+      {OP_TYPE_NOT_EQUAL, TSDB_DATA_TYPE_VARCHAR, TSDB_DATA_TYPE_VARCHAR, true},
+      {OP_TYPE_NOT_LIKE, TSDB_DATA_TYPE_VARCHAR, TSDB_DATA_TYPE_VARCHAR, true},
+      {OP_TYPE_EQUAL, TSDB_DATA_TYPE_INT, TSDB_DATA_TYPE_BIGINT, true},
+  };
+  for (const Case &c : cases) {
+    SNode *pLeft = NULL;
+    SNode *pRight = NULL;
+    SNode *pOp = NULL;
+    char   vbuf[64] = {0};
+    int64_t ival = 1;
+    int32_t colBytes = c.colType == TSDB_DATA_TYPE_INT ? 4 : (c.colType == TSDB_DATA_TYPE_BIGINT ? 8 : 192);
+    STR_TO_VARSTR(vbuf, "x");
+    void *val = IS_VAR_DATA_TYPE(c.valType) ? (void *)vbuf : (void *)&ival;
+    ASSERT_EQ(flttMakeColumnNode(&pLeft, NULL, c.colType, colBytes, 0, NULL), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(flttMakeValueNode(&pRight, c.valType, val), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(flttMakeOpNode(&pOp, c.op, TSDB_DATA_TYPE_BOOL, pLeft, pRight), TSDB_CODE_SUCCESS);
+    SFilterInfo *pFilter = NULL;
+    ASSERT_EQ(filterInitFromNode(pOp, &pFilter, 0, NULL), TSDB_CODE_SUCCESS);
+    EXPECT_EQ(filterIsScalarMode(pFilter), c.expectScalar) << "op=" << c.op << " col=" << c.colType;
+    filterFreeInfo(pFilter);
+    nodesDestroyNode(pOp);
+  }
+}
+
+TEST(scalarModeTest, nchar_literal_on_varchar_is_not_scalar) {
+  SNode *pLeft = NULL;
+  SNode *pRight = NULL;
+  SNode *pOp = NULL;
+  char     nbuf[64] = {0};
+  uint32_t ncharCh = 0x78u;  // UCS-4 'x'
+  varDataSetLen(nbuf, 4);
+  memcpy(varDataVal(nbuf), &ncharCh, 4);
+  ASSERT_EQ(flttMakeColumnNode(&pLeft, NULL, TSDB_DATA_TYPE_VARCHAR, 192, 0, NULL), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(flttMakeValueNode(&pRight, TSDB_DATA_TYPE_NCHAR, nbuf), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(flttMakeOpNode(&pOp, OP_TYPE_EQUAL, TSDB_DATA_TYPE_BOOL, pLeft, pRight), TSDB_CODE_SUCCESS);
+  SFilterInfo *pFilter = NULL;
+  ASSERT_EQ(filterInitFromNode(pOp, &pFilter, 0, NULL), TSDB_CODE_SUCCESS);
+  EXPECT_FALSE(filterIsScalarMode(pFilter));
+  filterFreeInfo(pFilter);
+  nodesDestroyNode(pOp);
+}
+
+TEST(scalarModeTest, in_list_limit_forces_scalar) {
+  for (int32_t n = 3; n <= 11; n += 8) {
+    SNode     *pLeft = NULL;
+    SNode     *pList = NULL;
+    SNode     *pOp = NULL;
+    SNodeList *pNodeList = NULL;
+    ASSERT_EQ(flttMakeColumnNode(&pLeft, NULL, TSDB_DATA_TYPE_VARCHAR, 192, 0, NULL), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(nodesMakeList(&pNodeList), TSDB_CODE_SUCCESS);
+    for (int32_t i = 0; i < n; ++i) {
+      char  b[32] = {0};
+      char  dbuf[64] = {0};
+      SNode *pV = NULL;
+      snprintf(b, sizeof(b), "v%d", i);
+      STR_TO_VARSTR(dbuf, b);
+      ASSERT_EQ(flttMakeValueNode(&pV, TSDB_DATA_TYPE_VARCHAR, dbuf), TSDB_CODE_SUCCESS);
+      ASSERT_EQ(nodesListStrictAppend(pNodeList, pV), TSDB_CODE_SUCCESS);
+    }
+    ASSERT_EQ(flttMakeListNode(&pList, pNodeList, TSDB_DATA_TYPE_VARCHAR), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(flttMakeOpNode(&pOp, OP_TYPE_IN, TSDB_DATA_TYPE_BOOL, pLeft, pList), TSDB_CODE_SUCCESS);
+    SFilterInfo *pFilter = NULL;
+    ASSERT_EQ(filterInitFromNode(pOp, &pFilter, 0, NULL), TSDB_CODE_SUCCESS);
+    EXPECT_EQ(filterIsScalarMode(pFilter), n > 10);
+    filterFreeInfo(pFilter);
+    nodesDestroyNode(pOp);
+  }
+}
+
+TEST(scalarModeTest, convert_value_to_column_representation) {
+  char src[64] = {0};
+  STR_TO_VARSTR(src, "abc");
+  SNode *pV = NULL;
+  ASSERT_EQ(flttMakeValueNode(&pV, TSDB_DATA_TYPE_VARCHAR, src), TSDB_CODE_SUCCESS);
+
+  void   *pBuf = NULL;
+  int32_t len = 0;
+  ASSERT_EQ(scalarConvertValueToColumn((SValueNode *)pV, TSDB_DATA_TYPE_VARCHAR, 0, &pBuf, &len),
+            TSDB_CODE_SUCCESS);
+  ASSERT_NE(pBuf, nullptr);
+  EXPECT_EQ(len, (int32_t)varDataTLen((char *)pBuf));
+  EXPECT_EQ(varDataLen((char *)pBuf), 3);
+  EXPECT_EQ(memcmp(varDataVal((char *)pBuf), "abc", 3), 0);
+  taosMemoryFree(pBuf);
+  nodesDestroyNode(pV);
 }

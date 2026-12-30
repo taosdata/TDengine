@@ -16,12 +16,12 @@
  */
 
 #include "executorInt.h"
+#include "executil.h"
 #include "operator.h"
 #include "querytask.h"
 #include "tdatablock.h"
 #include "tsimplehash.h"
 #include "tsort.h"
-#include "thash.h"
 #include "ttime.h"
 #include "tcompare.h"
 #include "tglobal.h"
@@ -61,6 +61,21 @@ typedef struct SDistinctFilterInfo {
   bool            curPartValid;    // whether curGroupId/curWindow are initialized
 } SDistinctFilterInfo;
 
+// Hash input and sorted replay must include the same NULL marker. Zero is
+// a valid non-NULL value, including in global (unpartitioned) plans.
+static int32_t appendDistinctValue(SDistinctFilterInfo* pInfo, int32_t offset,
+                                   const char* data, bool isVarType) {
+  pInfo->keyBuf[offset++] = data == NULL;
+  if (data == NULL) return offset;
+
+  int32_t len = isVarType ? varDataTLen(data) : pInfo->colBytes;
+  if (len <= 0 || len > pInfo->keyBufSize - offset) {
+    return 0;  // taosEncodeHashKey rejects incomplete keys.
+  }
+  memcpy(pInfo->keyBuf + offset, data, len);
+  return offset + len;
+}
+
 // Build composite key into pInfo->keyBuf, return key length
 static int32_t buildDistinctKey(SDistinctFilterInfo* pInfo, SColumnInfoData* pDistCol,
                                 SColumnInfoData* pTsCol, uint64_t groupId, int32_t rowIdx,
@@ -79,17 +94,10 @@ static int32_t buildDistinctKey(SDistinctFilterInfo* pInfo, SColumnInfoData* pDi
     offset += sizeof(uint64_t);
   }
 
-  bool distNull = colDataIsNull_s(pDistCol, rowIdx);
-  pInfo->keyBuf[offset++] = distNull ? 1 : 0;
-  if (!distNull) {
-    const char* data = colDataGetData(pDistCol, rowIdx);
-    int32_t     dataLen = isVarType ? varDataTLen(data) : pInfo->colBytes;
-    if (offset + dataLen <= pInfo->keyBufSize) {
-      memcpy(pInfo->keyBuf + offset, data, dataLen);
-      offset += dataLen;
-    }
-  }
-  return offset;
+  const char* data = colDataIsNull_s(pDistCol, rowIdx)
+                         ? NULL
+                         : colDataGetData(pDistCol, rowIdx);
+  return appendDistinctValue(pInfo, offset, data, isVarType);
 }
 
 // Fetch callback for sort handle  -  pulls blocks from our downstream operator
@@ -200,20 +208,12 @@ static int32_t buildDistinctKeyFromTuple(SDistinctFilterInfo* pInfo, STupleHandl
     offset += sizeof(uint64_t);
   }
 
-  bool distNull = tsortIsNullVal(pTupleHandle, pInfo->distinctColSlotId);
-  pInfo->keyBuf[offset++] = distNull ? 1 : 0;
-  if (!distNull) {
-    void* pVal = NULL;
+  void* pVal = NULL;
+  if (!tsortIsNullVal(pTupleHandle, pInfo->distinctColSlotId)) {
     tsortGetValue(pTupleHandle, pInfo->distinctColSlotId, &pVal);
-    if (pVal != NULL) {
-      int32_t dataLen = isVarType ? varDataTLen(pVal) : pInfo->colBytes;
-      if (offset + dataLen <= pInfo->keyBufSize) {
-        memcpy(pInfo->keyBuf + offset, pVal, dataLen);
-        offset += dataLen;
-      }
-    }
+    if (pVal == NULL) return 0;
   }
-  return offset;
+  return appendDistinctValue(pInfo, offset, pVal, isVarType);
 }
 
 // Update the prev sort key tracker
@@ -329,6 +329,9 @@ static int32_t doDistinctFilterSpillEmitPartitioned(SOperatorInfo* pOperator, SS
     }
 
     int32_t keyLen = buildDistinctKeyFromTuple(pInfo, pTupleHandle, isVarType);
+    SCompactHashKey key;
+    code = taosEncodeHashKey(pInfo->keyBuf, keyLen, 0, &key);
+    if (code != TSDB_CODE_SUCCESS) T_LONG_JMP(pTaskInfo->env, code);
 
     bool groupChanged = pInfo->curPartValid && pInfo->hasGroup && (partGroup != pInfo->curGroupId);
 
@@ -348,9 +351,10 @@ static int32_t doDistinctFilterSpillEmitPartitioned(SOperatorInfo* pOperator, SS
       pInfo->curWindow = windowStart;
       pInfo->curPartValid = true;
 
-      if (tSimpleHashGet(pInfo->pHashSet, pInfo->keyBuf, keyLen) == NULL) {
+      if (tSimpleHashGet(pInfo->pHashSet, key.data, key.len) == NULL) {
         int32_t dummy = 0;
-        code = tSimpleHashPut(pInfo->pEmitSet, pInfo->keyBuf, keyLen, &dummy, sizeof(dummy));
+        code = tSimpleHashPut(pInfo->pEmitSet, key.data, key.len, &dummy,
+                              sizeof(dummy));
         if (code != TSDB_CODE_SUCCESS) T_LONG_JMP(pTaskInfo->env, code);
         code = tsortGetSortedDataBlock(pInfo->pSortHandle, &pInfo->pEmitBlock);
         if (code != TSDB_CODE_SUCCESS) T_LONG_JMP(pTaskInfo->env, code);
@@ -372,14 +376,15 @@ static int32_t doDistinctFilterSpillEmitPartitioned(SOperatorInfo* pOperator, SS
     }
 
     // Dedup against the current partition and the pre-spill hash phase.
-    if (tSimpleHashGet(pInfo->pEmitSet, pInfo->keyBuf, keyLen) != NULL) {
+    if (tSimpleHashGet(pInfo->pEmitSet, key.data, key.len) != NULL) {
       continue;
     }
-    if (tSimpleHashGet(pInfo->pHashSet, pInfo->keyBuf, keyLen) != NULL) {
+    if (tSimpleHashGet(pInfo->pHashSet, key.data, key.len) != NULL) {
       continue;
     }
     int32_t dummy = 0;
-    code = tSimpleHashPut(pInfo->pEmitSet, pInfo->keyBuf, keyLen, &dummy, sizeof(dummy));
+    code = tSimpleHashPut(pInfo->pEmitSet, key.data, key.len, &dummy,
+                          sizeof(dummy));
     if (code != TSDB_CODE_SUCCESS) T_LONG_JMP(pTaskInfo->env, code);
 
     if (pInfo->pEmitBlock == NULL) {
@@ -452,7 +457,13 @@ static int32_t doDistinctFilterSpillEmit(SOperatorInfo* pOperator, SSDataBlock**
     }
 
     // Check if already emitted during hash phase
-    void* exist = tSimpleHashGet(pInfo->pHashSet, pInfo->keyBuf, keyLen);
+    SCompactHashKey key;
+    code = taosEncodeHashKey(pInfo->keyBuf, keyLen, 0, &key);
+    if (code != TSDB_CODE_SUCCESS) {
+      blockDataDestroy(pBlock);
+      T_LONG_JMP(pTaskInfo->env, code);
+    }
+    void* exist = tSimpleHashGet(pInfo->pHashSet, key.data, key.len);
     if (exist != NULL) {
       code = updatePrevSortKey(pInfo, keyLen);
       if (code != TSDB_CODE_SUCCESS) {
@@ -658,30 +669,20 @@ static int32_t doDistinctFilter(SOperatorInfo* pOperator, SSDataBlock** ppRes) {
     bool    isVarType = IS_VAR_DATA_TYPE(pInfo->colType);
 
     for (int32_t i = 0; i < numRows; i++) {
-      int32_t keyLen;
-
-      if (pInfo->hasInterval || pInfo->hasGroup) {
-        keyLen = buildDistinctKey(pInfo, pDistCol, pTsCol, pBlock->info.id.groupId, i, isVarType);
-      } else {
-        // Simple key: just the distinct column value (global dedup)
-        int64_t nullMarker = 0;
-        if (colDataIsNull_s(pDistCol, i)) {
-          memcpy(pInfo->keyBuf, &nullMarker, isVarType ? sizeof(nullMarker) : pInfo->colBytes);
-          keyLen = isVarType ? sizeof(nullMarker) : pInfo->colBytes;
-        } else {
-          const char* data = colDataGetData(pDistCol, i);
-          keyLen = isVarType ? varDataTLen(data) : pInfo->colBytes;
-          if (keyLen > pInfo->keyBufSize) {
-            keyLen = pInfo->keyBufSize;
-          }
-          memcpy(pInfo->keyBuf, data, keyLen);
-        }
+      int32_t keyLen = buildDistinctKey(pInfo, pDistCol, pTsCol,
+                                        pBlock->info.id.groupId, i, isVarType);
+      SCompactHashKey key;
+      code = taosEncodeHashKey(pInfo->keyBuf, keyLen, 0, &key);
+      if (code != TSDB_CODE_SUCCESS) {
+        taosMemoryFree(pKeep);
+        T_LONG_JMP(pTaskInfo->env, code);
       }
 
-      void* exist = tSimpleHashGet(pInfo->pHashSet, pInfo->keyBuf, keyLen);
+      void* exist = tSimpleHashGet(pInfo->pHashSet, key.data, key.len);
       if (exist == NULL) {
         int32_t dummy = 0;
-        code = tSimpleHashPut(pInfo->pHashSet, pInfo->keyBuf, keyLen, &dummy, sizeof(dummy));
+        code = tSimpleHashPut(pInfo->pHashSet, key.data, key.len, &dummy,
+                              sizeof(dummy));
         if (code != TSDB_CODE_SUCCESS) {
           taosMemoryFree(pKeep);
           T_LONG_JMP(pTaskInfo->env, code);
@@ -807,6 +808,10 @@ int32_t createDistinctFilterOperatorInfo(SOperatorInfo* downstream, SDistinctFil
   // value, which for VAR data types can reach TSDB_MAX_FIELD_LEN.
   int32_t keyPrefixLen = sizeof(int64_t) /* interval window start */ +
                          sizeof(uint64_t) /* group id */ + 1 /* null marker */;
+  if (pInfo->colBytes < 0 || pInfo->colBytes > INT32_MAX - keyPrefixLen) {
+    code = TSDB_CODE_QRY_INVALID_MSG;
+    goto _error;
+  }
   pInfo->keyBufSize = pInfo->colBytes + keyPrefixLen;
   if (pInfo->keyBufSize < 4096) {
     pInfo->keyBufSize = 4096;
@@ -817,7 +822,7 @@ int32_t createDistinctFilterOperatorInfo(SOperatorInfo* downstream, SDistinctFil
     goto _error;
   }
 
-  pInfo->pHashSet = tSimpleHashInit(1024, MurmurHash3_32);
+  pInfo->pHashSet = tSimpleHashInit(1024, taosCompactKeyHash);
   if (pInfo->pHashSet == NULL) {
     code = terrno;
     goto _error;
@@ -825,7 +830,7 @@ int32_t createDistinctFilterOperatorInfo(SOperatorInfo* downstream, SDistinctFil
 
   // Per-partition dedup set used by the INTERVAL / GROUP BY spill emit path.
   if (pInfo->hasInterval || pInfo->hasGroup) {
-    pInfo->pEmitSet = tSimpleHashInit(1024, MurmurHash3_32);
+    pInfo->pEmitSet = tSimpleHashInit(1024, taosCompactKeyHash);
     if (pInfo->pEmitSet == NULL) {
       code = terrno;
       goto _error;

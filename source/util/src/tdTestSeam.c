@@ -38,6 +38,8 @@ void *gTdSeam_taosArrayAddBatch = NULL;
 void *gTdSeam_tdbTbcNext = NULL;
 void *gTdSeam_tdbTbcMoveTo = NULL;
 void *gTdSeam_tdbTbcMoveToNext = NULL;
+void *gTdSeam_tdbTbcMoveToPrev = NULL;
+void *gTdSeam_tdbTbcGet = NULL;
 
 void *gTdSeam_metaFetchEntryByUid = NULL;
 void *gTdSeam_metaFetchEntryFree = NULL;
@@ -51,10 +53,14 @@ void *gTdSeam_metaTxnMetaGet = NULL;
 void *gTdSeam_metaTxnMetaUpsert = NULL;
 void *gTdSeam_metaMarkTableTxnStatus = NULL;
 void *gTdSeam_metaBumpVtableGen = NULL;
+void *gTdSeam_metaBumpVtableSuidGen = NULL;
 void *gTdSeam_metaTagFilterCachesClearAll = NULL;
 void *gTdSeam_metaTagFilterCachesClearSuid = NULL;
 void *gTdSeam_metaRLock = NULL;
 void *gTdSeam_metaULock = NULL;
+void *gTdSeam_metaGetNameIdxUid = NULL;
+void *gTdSeam_metaCreateTable2 = NULL;
+void *gTdSeam_metaTxnIdxUpsert = NULL;
 
 void *gTdSeam_vnodeAsync = NULL;
 
@@ -80,6 +86,7 @@ void *gTdSeam_qNeedReset = NULL;
 void *gTdSeam_qResetTableScan = NULL;
 void *gTdSeam_qFinishReaderGroupRead = NULL;
 void *gTdSeam_qSetTaskId = NULL;
+void *gTdSeam_asyncSendMsgToServer = NULL;
 void *gTdSeam_qEnableReaderGroupOutput = NULL;
 void *gTdSeam_qUpdateOperatorParam = NULL;
 void *gTdSeam_qSetStreamGen = NULL;

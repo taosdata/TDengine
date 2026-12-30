@@ -222,7 +222,7 @@ int vnodeCommitInfo(const char *dir) {
     return code;
   }
 
-  vInfo("vnode info is committed, dir:%s", dir);
+  vDebug("vnode info is committed, dir:%s", dir);
   return 0;
 }
 
@@ -346,8 +346,8 @@ static int32_t vnodeCommit(void *arg) {
   // commit
   METRICS_TIMING_BLOCK(pVnode->writeMetrics.commit_time, METRIC_LEVEL_HIGH, {
     if ((code = vnodeCommitImpl(pInfo))) {
-      vFatal("vgId:%d, failed to commit vnode since %s", TD_VID(pVnode), terrstr());
-      taosMsleep(100);
+      vFatal("vgId:%d, failed to commit vnode, code:0x%x, err:%s", TD_VID(pVnode), code, tstrerror(code));
+      taosFlushLog();
       exit(EXIT_FAILURE);
       goto _exit;
     }
@@ -388,7 +388,7 @@ _exit:
     taosMemoryFree(pInfo);
     vError("vgId:%d %s failed at line %d since %s" PRId64, TD_VID(pVnode), __func__, lino, tstrerror(code));
   } else {
-    vInfo("vgId:%d, vnode async commit done, commitId:%" PRId64 " term:%" PRId64 " applied:%" PRId64 " forceTrim:%d",
+    vDebug("vgId:%d, vnode async commit done, commitId:%" PRId64 " term:%" PRId64 " applied:%" PRId64 " forceTrim:%d",
           TD_VID(pVnode), pVnode->state.commitID, pVnode->state.applyTerm, pVnode->state.applied, forceTrim);
   }
   return code;
@@ -416,7 +416,7 @@ _exit:
   if (code) {
     vError("vgId:%d, %s failed at line %d since %s", TD_VID(pVnode), __func__, lino, tstrerror(code));
   } else {
-    vInfo("vgId:%d, sync commit end", TD_VID(pVnode));
+    vDebug("vgId:%d, sync commit end", TD_VID(pVnode));
   }
 
   return code;
@@ -448,12 +448,11 @@ static int vnodeCommitImpl(SCommitInfo *pInfo) {
   code = tsdbCommitBegin(pVnode->pTsdb, pInfo);
   TSDB_CHECK_CODE(code, lino, _exit);
 
-  if (!TSDB_CACHE_NO(pVnode->config)) {
-    METRICS_TIMING_BLOCK(pVnode->writeMetrics.last_cache_commit_time, METRIC_LEVEL_HIGH,
-                         { code = tsdbCacheCommit(pVnode->pTsdb); });
-    METRICS_UPDATE(pVnode->writeMetrics.last_cache_commit_count, METRIC_LEVEL_HIGH, 1);
-    TSDB_CHECK_CODE(code, lino, _exit);
-  }
+  /* the last/last_row store is maintained regardless of CACHEMODEL */
+  METRICS_TIMING_BLOCK(pVnode->writeMetrics.last_cache_commit_time, METRIC_LEVEL_HIGH,
+                       { code = tsdbCacheCommit(pVnode->pTsdb); });
+  METRICS_UPDATE(pVnode->writeMetrics.last_cache_commit_count, METRIC_LEVEL_HIGH, 1);
+  TSDB_CHECK_CODE(code, lino, _exit);
 
   // blob storage engine commit
   code = bseCommit(pVnode->pBse);
@@ -481,7 +480,7 @@ _exit:
   if (code) {
     vError("vgId:%d, %s failed at line %d since %s", TD_VID(pVnode), __func__, lino, tstrerror(code));
   } else {
-    vInfo("vgId:%d, commit end", TD_VID(pVnode));
+    vDebug("vgId:%d, commit end", TD_VID(pVnode));
   }
   return code;
 }

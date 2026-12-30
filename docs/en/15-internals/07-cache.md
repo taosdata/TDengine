@@ -14,7 +14,7 @@ For read-cache configuration steps and verification examples, see [Read Cache](.
 | Type | Role | Key parameters | Typical scenarios | See also |
 | --- | --- | --- | --- | --- |
 | Write cache | Prioritize newly written data in cache; batch-flush earliest data when the threshold is reached | `BUFFER`, `VGROUPS` | Recent read/write, write throughput | Below, [BUFFER](../05-tdengine-sql/02-ddl/01-database.md#buffer) |
-| Read cache | Cache the most recent subtable data to accelerate current-value queries | `CACHEMODEL`, `CACHESIZE` | `LAST`, `LAST_ROW` | [Read Cache](../05-tdengine-sql/04-data-query/09-cache-query.md), below |
+| Read cache | Cache the most recent subtable data to accelerate current-value queries | `CACHEMODEL` | `LAST`, `LAST_ROW` | [Read Cache](../05-tdengine-sql/04-data-query/09-cache-query.md), below |
 | Metadata cache | Cache metadata previously accessed by the vnode | `PAGES`, `PAGESIZE` | Metadata access | Below, [PAGES](../05-tdengine-sql/02-ddl/01-database.md#pages) |
 | File system cache | WAL sequential appends rely on the file system cache; `fsync` controls when data is forced to disk | `WAL_LEVEL`, `WAL_FSYNC_PERIOD` | Write performance vs. durability | Below, [WAL_LEVEL](../05-tdengine-sql/02-ddl/01-database.md#wal_level) |
 
@@ -43,40 +43,38 @@ The larger the cache, the better, but increasing the cache beyond a certain thre
 
 ## Read Cache
 
-TDengine's read cache mechanism is specifically designed for high-frequency real-time query scenarios, particularly suitable for IoT and IIoT businesses that need to keep real-time track of device status. In these scenarios, users are often most concerned with the latest data, such as the current readings or status of the devices.
+TDengine's read cache is designed for high-frequency real-time queries, especially in IoT and IIoT scenarios where users need the latest device status. In these scenarios, users care most about the latest data, such as a device's current reading or status.
 
-By setting the cachemodel parameter, TDengine users can flexibly choose the suitable cache mode, including caching the latest row of data, the most recent non-NULL value of each column, or caching both row and column data. This flexibility allows TDengine to provide precise optimization based on specific business needs, especially prominent in IoT scenarios, helping users quickly access the latest status of devices.
+By setting `CACHEMODEL`, users can cache the latest row, the latest non-NULL value of each column, or both. Starting with `v3.4.5`, the read cache is persisted and does not need to be warmed up after a restart.
 
-| `CACHEMODEL` | Cached content | Primarily accelerates |
+| `CACHEMODEL` | Cached content | Main acceleration |
 | --- | --- | --- |
-| `none` | No caching (default) | — |
-| `last_row` | Most recent row of each subtable | `LAST_ROW` |
-| `last_value` | Most recent non-NULL value of each column | `LAST` when not affected by `WHERE`, `ORDER BY`, `GROUP BY`, `INTERVAL`, and similar |
-| `both` | Both the most recent row and the most recent column values | `LAST_ROW` and `LAST` under the conditions above |
+| `none` | Do not use the read cache (default) | — |
+| `last_row` | Latest row of each subtable | `LAST_ROW` |
+| `last_value` | Latest non-NULL value of each column | `LAST` without `WHERE`, `ORDER BY`, `GROUP BY`, `INTERVAL`, or similar modifiers |
+| `both` | Both the latest row and the latest column values | `LAST_ROW` and `LAST` under the conditions above |
 
-This design not only reduces query response latency but also effectively alleviates the I/O pressure on the storage system. In high-concurrency scenarios, the read cache helps the system maintain higher throughput, ensuring the stability of query performance. With TDengine's read cache, users no longer need to integrate external cache systems like Redis, avoiding system architecture complexity and significantly reducing maintenance and deployment costs.
+`CACHESIZE` and `CACHESHARDBITS` are still accepted for compatibility, but they no longer allocate read-cache memory. The `sLastCache*` parameters are deprecated and have no effect. The [`INS_LAST_CACHE_STATS`](../05-tdengine-sql/09-system-info/01-meta.md#ins_last_cache_stats) system table is retained, but its legacy statistics fields are fixed at zero.
 
-Furthermore, TDengine's read cache mechanism can also be flexibly adjusted according to actual business scenarios. In scenarios where data access hotspots are concentrated on the latest records, this built-in cache can significantly enhance user experience, making the acquisition of key data faster and more efficient. Compared to traditional caching solutions, this seamlessly integrated caching strategy not only simplifies the development process but also provides higher performance assurance for users.
+For configuration steps and verification examples, see [Read Cache](../05-tdengine-sql/04-data-query/09-cache-query.md). For `LAST` / `LAST_ROW` semantics, see [LAST](../05-tdengine-sql/04-data-query/03-function.md#last) and [LAST_ROW](../05-tdengine-sql/04-data-query/03-function.md#last_row). For implementation details, see [Architecture: last/last_row Cache](./01-arch.md#lastlast_row-cache).
 
-For more detailed information about TDengine's read cache, see [Read Cache](../05-tdengine-sql/04-data-query/09-cache-query.md). For `LAST` / `LAST_ROW` semantics, see [LAST](../05-tdengine-sql/04-data-query/03-function.md#last) and [LAST_ROW](../05-tdengine-sql/04-data-query/03-function.md#last_row). For LRU, lazy loading, and related mechanisms, see [Architecture: last/last_row Cache](./01-arch.md#lastlast_row-cache).
+### Rebuild the Read Cache After an Upgrade
 
-### Read Cache Engine Parameters
+Historical data written by older versions is not loaded into the current read cache automatically. Queries still return correct results through the raw-data fallback, but with higher latency. Run a database-level rebuild:
 
-When `CACHEMODEL` is not `none`, in addition to the in-memory LRU cache described above, each `vnode` also opens a dedicated RocksDB instance as a persistent last-cache engine. It serves `last`/`last_row` queries when the in-memory cache misses or after a restart. This engine's behavior can be tuned with the following dnode-level parameters (set in `taos.cfg`; see the [Configuration Parameter Scope Comparison Table](../12-operations-and-tooling/03-components/10-config-scope.md)):
+```sql
+REBUILD DATABASE power LAST CACHE;
+```
 
-| Parameter | Default | Range | Description |
-| --- | --- | --- | --- |
-| `sLastCacheWriteBufferSize` | 8 (MB) | [1, 1048576] | Write-buffer size per memtable |
-| `sLastCacheMaxWriteBufferNumber` | 2 | [1, 64] | Maximum number of memtables that can coexist |
-| `sLastCacheBackgroundThreads` | 2 | [1, 256] | Number of flush/compaction background threads; each `vnode` owns its own thread pool of this size |
-| `sLastCacheBloomFilterBits` | 10 | [0, 32] | Bloom-filter bits per key, reducing unnecessary SST file reads on point lookups; 0 disables it |
-| `sLastCacheMaxOpenFiles` | -1 | [-1, 1048576] | Maximum number of open file descriptors; -1 means unlimited |
-| `sLastCacheCompressionType` | `none` | Depends on compression libraries linked at build time | Compression algorithm |
-| `sLastCacheOptionsOverride` | empty | Raw RocksDB options string | Overrides the parameters above; lowest priority, intended for advanced use |
+Rebuild jobs support progress monitoring and cancellation:
 
-All of these parameters, except for the block-cache capacity controlled by `CACHESIZE`, are bound once into the underlying RocksDB `Options` when the database instance is opened. Changing them requires restarting the `dnode` (or at least reopening the affected `vnode`s), so they are marked as lazily applied (`_LAZY`) in the configuration system. The only setting that takes effect immediately, without a restart, is the block-cache capacity adjusted via `ALTER DATABASE ... CACHESIZE ...`: `CACHESIZE` is split evenly between the in-memory LRU cache and this RocksDB engine's block cache (each gets half), so total memory usage stays approximately `CACHESIZE` instead of doubling, and both are resized in place through RocksDB's capacity-resize API.
+```sql
+SHOW REBUILDS;
+SHOW REBUILD 1;
+KILL REBUILD 1;
+```
 
-You can observe this engine's runtime state per `vgroup` — including block-cache capacity and usage, memtable sizes, flush/compaction backlog, write-throttling rate, and SST file statistics — through the [`INS_LAST_CACHE_STATS`](../05-tdengine-sql/09-system-info/01-meta.md#ins_last_cache_stats) system table, to verify the effect of a parameter change or to diagnose write/query latency issues.
+Cancellation or failure does not destroy the existing read cache. Progress is available through `SHOW REBUILD` or the [`INS_LAST_CACHE_BUILDS`](../05-tdengine-sql/09-system-info/01-meta.md#ins_last_cache_builds) and [`INS_LAST_CACHE_BUILD_DETAILS`](../05-tdengine-sql/09-system-info/01-meta.md#ins_last_cache_build_details) system tables.
 
 ## Metadata Cache
 

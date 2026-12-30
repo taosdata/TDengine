@@ -236,6 +236,7 @@ static int32_t columnNodeCopy(const SColumnNode* pSrc, SColumnNode* pDst) {
   COPY_SCALAR_FIELD(resIdx);
   COPY_SCALAR_FIELD(hasDep);
   COPY_SCALAR_FIELD(hasRef);
+  COPY_SCALAR_FIELD(isDerivedPrimaryTs);
   COPY_SCALAR_FIELD(flags);
   COPY_SCALAR_FIELD(alignSpanValue);
   COPY_SCALAR_FIELD(alignSpanUnit);
@@ -467,12 +468,14 @@ static int32_t functionNodeCopy(const SFunctionNode* pSrc, SFunctionNode* pDst) 
   COPY_SCALAR_FIELD(hasPk);
   COPY_SCALAR_FIELD(pkBytes);
   COPY_SCALAR_FIELD(hasOriginalFunc);
+  COPY_SCALAR_FIELD(sampleParamIdx);
   COPY_SCALAR_FIELD(ignoreResultRowCount);
   COPY_SCALAR_FIELD(originalFuncId);
   COPY_SCALAR_FIELD(trimType);
   COPY_OBJECT_FIELD(srcFuncInputType, sizeof(SDataType));
   COPY_SCALAR_FIELD(tz);
   COPY_SCALAR_FIELD(isDistinct);
+  COPY_SCALAR_FIELD(isCountStar);
   COPY_CHAR_ARRAY_FIELD(tzName);
   // Do not share the timezone handle. The clone initializes its own handle
   // lazily when the function is evaluated.
@@ -581,6 +584,7 @@ static int32_t tempTableNodeCopy(const STempTableNode* pSrc, STempTableNode* pDs
     if (NULL == pDst->pAlignCols) return terrno;
   }
   COPY_SCALAR_FIELD(outputRaw);
+  COPY_SCALAR_FIELD(fromVstExpansion);
   return TSDB_CODE_SUCCESS;
 }
 
@@ -768,11 +772,13 @@ static int32_t sessionWindowNodeCopy(const SSessionWindowNode* pSrc, SSessionWin
 }
 
 static int32_t intervalWindowNodeCopy(const SIntervalWindowNode* pSrc, SIntervalWindowNode* pDst) {
+  pDst->pSourceCols = NULL;
   CLONE_NODE_FIELD(pCol);
   CLONE_NODE_FIELD(pInterval);
   CLONE_NODE_FIELD(pOffset);
   CLONE_NODE_FIELD(pSliding);
   CLONE_NODE_FIELD(pSOffset);
+  CLONE_NODE_LIST_FIELD(pSourceCols);
   CLONE_NODE_FIELD(pFill);
   COPY_OBJECT_FIELD(timeRange, sizeof(STimeWindow));
   pDst->timezone = NULL;
@@ -806,6 +812,9 @@ static int32_t streamNotifyOptionsCopy(const SStreamNotifyOptions* pSrc, SStream
   CLONE_NODE_FIELD(pWhere);
   COPY_SCALAR_FIELD(eventType);
   COPY_SCALAR_FIELD(notifyType);
+  COPY_SCALAR_FIELD(hasNotifyPersist);
+  COPY_SCALAR_FIELD(hasNotifyDb);
+  COPY_CHAR_ARRAY_FIELD(notifyDb);
   return TSDB_CODE_SUCCESS;
 }
 
@@ -907,11 +916,51 @@ static SArray* hintParamsClone(const SArray* pSrc) {
 static int32_t copyHintParams(const SHintNode* pSrc, SHintNode* pDst) {
   if (NULL == pSrc->pParams) {
     pDst->pParams = NULL;
-    return TSDB_CODE_SUCCESS;
+  } else {
+    pDst->pParams = hintParamsClone(pSrc->pParams);
+    if (NULL == pDst->pParams) {
+      return terrno;
+    }
   }
-  pDst->pParams = hintParamsClone(pSrc->pParams);
-  if (NULL == pDst->pParams) {
-    return terrno;
+  if (HINT_PARA_CONTROL == pSrc->option && NULL != pSrc->value) {
+    const SParaControlHint* src = (const SParaControlHint*)pSrc->value;
+    SParaControlHint* dst = taosMemoryCalloc(1, sizeof(*dst));
+    if (NULL == dst) return terrno;
+    *dst = *src;
+    if (src->rawRules != NULL) {
+      dst->rawRules = taosStrdup(src->rawRules);
+      if (dst->rawRules == NULL) {
+        taosMemoryFree(dst);
+        return terrno;
+      }
+    }
+    if (src->pOperatorRules != NULL) {
+      dst->pOperatorRules = taosArrayInit(taosArrayGetSize(src->pOperatorRules), sizeof(SParaOperatorRuleHint));
+      if (NULL == dst->pOperatorRules) {
+        taosMemoryFree(dst->rawRules);
+        taosMemoryFree(dst);
+        return terrno;
+      }
+      for (int32_t i = 0; i < taosArrayGetSize(src->pOperatorRules); ++i) {
+        const SParaOperatorRuleHint* srcRule = taosArrayGet(src->pOperatorRules, i);
+        SParaOperatorRuleHint        dstRule = *srcRule;
+        dstRule.pOrdinals = srcRule->pOrdinals == NULL ? NULL : taosArrayDup(srcRule->pOrdinals, NULL);
+        if ((srcRule->pOrdinals != NULL && NULL == dstRule.pOrdinals) ||
+            NULL == taosArrayPush(dst->pOperatorRules, &dstRule)) {
+          taosArrayDestroy(dstRule.pOrdinals);
+          for (int32_t j = 0; j < taosArrayGetSize(dst->pOperatorRules); ++j) {
+            SParaOperatorRuleHint* pRule = taosArrayGet(dst->pOperatorRules, j);
+            taosArrayDestroy(pRule->pOrdinals);
+          }
+          taosArrayDestroy(dst->pOperatorRules);
+          taosMemoryFree(dst->rawRules);
+          taosMemoryFree(dst);
+          return terrno;
+        }
+      }
+    }
+    pDst->value = dst;
+    return TSDB_CODE_SUCCESS;
   }
   return TSDB_CODE_SUCCESS;
 }
@@ -964,6 +1013,7 @@ static int32_t virtualTableNodeCopy(const SVirtualTableNode * pSrc, SVirtualTabl
   COPY_SCALAR_FIELD(placeholderType);
   COPY_SCALAR_FIELD(hasFilterCond);
   COPY_SCALAR_FIELD(hasReferenceBinding);
+  COPY_SCALAR_FIELD(sameRefPrecision);
   CLONE_OBJECT_FIELD(pMeta, tableMetaClone);
   CLONE_OBJECT_FIELD(pVgroupList, vgroupsInfoClone);
   CLONE_NODE_LIST_FIELD(refTables);
@@ -989,6 +1039,7 @@ static int32_t timeRangeNodeCopy(const STimeRangeNode* pSrc, STimeRangeNode* pDs
   COPY_SCALAR_FIELD(type);
   CLONE_NODE_FIELD(pStart);
   CLONE_NODE_FIELD(pEnd);
+  CLONE_NODE_LIST_FIELD(pAlignRangeCols);
   COPY_SCALAR_FIELD(needCalc);
   return TSDB_CODE_SUCCESS;
 }
@@ -1110,6 +1161,14 @@ static int32_t alterTableStmtCopy(const SAlterTableStmt* pSrc, SAlterTableStmt* 
 }
 
 static int32_t logicNodeCopy(const SLogicNode* pSrc, SLogicNode* pDst) {
+  COPY_OBJECT_FIELD(paraPlan, sizeof(SParaOperatorPlanInfo));
+  pDst->paraPlan.para.pRangeBounds = NULL;
+  pDst->paraPlan.para.pRangeBoundsOwned = false;
+  if (pSrc->paraPlan.para.pRangeBounds != NULL) {
+    pDst->paraPlan.para.pRangeBounds = taosArrayDup(pSrc->paraPlan.para.pRangeBounds, NULL);
+    if (NULL == pDst->paraPlan.para.pRangeBounds) return terrno;
+    pDst->paraPlan.para.pRangeBoundsOwned = true;
+  }
   CLONE_NODE_LIST_FIELD(pTargets);
   CLONE_NODE_FIELD(pConditions);
   CLONE_NODE_LIST_FIELD(pChildren);
@@ -1139,6 +1198,10 @@ static STimeWindow* timeWindowClone(const STimeWindow* pSrc) {
   return pDst;
 }
 
+static SArray* alignSeedColsClone(const SArray* pSrc) {
+  return taosArrayDup(pSrc, NULL);
+}
+
 static int32_t logicScanCopy(const SScanLogicNode* pSrc, SScanLogicNode* pDst) {
   COPY_BASE_OBJECT_FIELD(node, logicNodeCopy);
   CLONE_NODE_LIST_FIELD(pScanCols);
@@ -1147,10 +1210,15 @@ static int32_t logicScanCopy(const SScanLogicNode* pSrc, SScanLogicNode* pDst) {
   COPY_SCALAR_FIELD(tableType);
   COPY_SCALAR_FIELD(tableId);
   COPY_SCALAR_FIELD(stableId);
+  COPY_SCALAR_FIELD(tableHasPk);
   CLONE_OBJECT_FIELD(pVgroupList, vgroupsInfoClone);
   COPY_SCALAR_FIELD(scanType);
   COPY_OBJECT_FIELD(scanSeq[0], sizeof(uint8_t) * 2);
   COPY_SCALAR_FIELD(twoPassRescanSource);
+  COPY_SCALAR_FIELD(temporalCarry);
+  COPY_SCALAR_FIELD(temporalWinExpand);
+  COPY_SCALAR_FIELD(temporalWinBeginOffset);
+  COPY_SCALAR_FIELD(temporalWinEndOffset);
   COPY_OBJECT_FIELD(scanRange, sizeof(STimeWindow));
   CLONE_OBJECT_FIELD(pExtScanRange, timeWindowClone);
   COPY_SCALAR_FIELD(interpMode);
@@ -1165,6 +1233,10 @@ static int32_t logicScanCopy(const SScanLogicNode* pSrc, SScanLogicNode* pDst) {
   CLONE_NODE_LIST_FIELD(pDynamicScanFuncs);
   COPY_SCALAR_FIELD(dataRequired);
   COPY_SCALAR_FIELD(lastScanType);
+  COPY_SCALAR_FIELD(alignSourceRange);
+  COPY_SCALAR_FIELD(alignSeedMode);
+  CLONE_OBJECT_FIELD(pAlignSeedPrevCols, alignSeedColsClone);
+  CLONE_OBJECT_FIELD(pAlignSeedNextCols, alignSeedColsClone);
   COPY_SCALAR_FIELD(intervalLimit);
   COPY_SCALAR_FIELD(interval);
   COPY_SCALAR_FIELD(offset);
@@ -1191,6 +1263,7 @@ static int32_t logicScanCopy(const SScanLogicNode* pSrc, SScanLogicNode* pDst) {
   COPY_SCALAR_FIELD(onlyMetaCtbIdx);
   COPY_SCALAR_FIELD(filesetDelimited);
   COPY_SCALAR_FIELD(isCountByTag);
+  CLONE_NODE_LIST_FIELD(pEmptyGroupTags);
   CLONE_OBJECT_FIELD(pFuncTypes, functParamClone);
   COPY_SCALAR_FIELD(paraTablesSort);
   COPY_SCALAR_FIELD(smallDataTsSort);
@@ -1237,7 +1310,9 @@ static int32_t logicVirtualScanCopy(const SVirtualScanLogicNode * pSrc, SVirtual
   COPY_SCALAR_FIELD(deferredScanPathDone);
   COPY_SCALAR_FIELD(canDeferSources);
   COPY_SCALAR_FIELD(hasReferenceBinding);
+  COPY_SCALAR_FIELD(sameRefPrecision);
   COPY_SCALAR_FIELD(scanAllCols);
+  COPY_SCALAR_FIELD(prunedDataScan);
   CLONE_NODE_LIST_FIELD(pScanCols);
   CLONE_NODE_LIST_FIELD(pScanPseudoCols);
   CLONE_NODE_LIST_FIELD(pAlignCols);
@@ -1284,6 +1359,9 @@ static int32_t logicJoinCopy(const SJoinLogicNode* pSrc, SJoinLogicNode* pDst) {
   COPY_SCALAR_FIELD(seqWinGroup);
   COPY_SCALAR_FIELD(grpJoin);
   COPY_SCALAR_FIELD(multiGroupJoin);
+  COPY_SCALAR_FIELD(countOnly);
+  COPY_SCALAR_FIELD(countOnlyTsSet);
+  COPY_SCALAR_FIELD(countOnlyTsCounted);
   COPY_SCALAR_FIELD(joinAlgoHint);
   COPY_SCALAR_FIELD(batchScanHint);
   COPY_SCALAR_FIELD(noPrimKeyEqCond);
@@ -1311,6 +1389,7 @@ static int32_t logicAggCopy(const SAggLogicNode* pSrc, SAggLogicNode* pDst) {
   COPY_SCALAR_FIELD(isPartTb);
   COPY_SCALAR_FIELD(hasGroup);
   COPY_SCALAR_FIELD(concurrentLastScan);
+  COPY_SCALAR_FIELD(partialAgg);
   return TSDB_CODE_SUCCESS;
 }
 
@@ -1362,17 +1441,20 @@ static int32_t logicVnodeModifCopy(const SVnodeModifyLogicNode* pSrc, SVnodeModi
   CLONE_OBJECT_FIELD(pVgroupList, vgroupsInfoClone);
   CLONE_NODE_LIST_FIELD(pInsertCols);
   COPY_SCALAR_FIELD(deleteRangeMode);
+  COPY_SCALAR_FIELD(archive);
   return TSDB_CODE_SUCCESS;
 }
 
 static int32_t logicExchangeCopy(const SExchangeLogicNode* pSrc, SExchangeLogicNode* pDst) {
   COPY_BASE_OBJECT_FIELD(node, logicNodeCopy);
+  COPY_OBJECT_FIELD(paraContract, sizeof(SExchangeParaContract));
   COPY_SCALAR_FIELD(srcStartGroupId);
   COPY_SCALAR_FIELD(srcEndGroupId);
   COPY_SCALAR_FIELD(seqRecvData);
   COPY_SCALAR_FIELD(dynTbname);
   COPY_SCALAR_FIELD(fastInterval);
   COPY_SCALAR_FIELD(localBlockExchange);
+  COPY_SCALAR_FIELD(broadcastSources);
   return TSDB_CODE_SUCCESS;
 }
 
@@ -1390,6 +1472,7 @@ static int32_t logicMergeCopy(const SMergeLogicNode* pSrc, SMergeLogicNode* pDst
   COPY_SCALAR_FIELD(ignoreGroupId);
   COPY_SCALAR_FIELD(inputWithGroupId);
   COPY_SCALAR_FIELD(outerGroupPhaseMode);
+  COPY_SCALAR_FIELD(localBlockExchange);
   return TSDB_CODE_SUCCESS;
 }
 
@@ -1409,6 +1492,7 @@ static int32_t logicWindowCopy(const SWindowLogicNode* pSrc, SWindowLogicNode* p
   CLONE_NODE_FIELD(pTspk);
   CLONE_NODE_FIELD(pTsEnd);
   CLONE_NODE_LIST_FIELD(pStateExprs);
+  CLONE_NODE_LIST_FIELD(pStateZeroths);
   CLONE_NODE_FIELD(pStartCond);
   CLONE_NODE_FIELD(pEndCond);
   COPY_SCALAR_FIELD(trueForType);
@@ -1508,6 +1592,7 @@ static int32_t logicPartitionCopy(const SPartitionLogicNode* pSrc, SPartitionLog
   CLONE_NODE_LIST_FIELD(pAggFuncs);
   CLONE_NODE_LIST_FIELD(pInterpPreSplitPartitionKeys);
   CLONE_NODE_LIST_FIELD(pInterpPreSplitGroupTags);
+  COPY_SCALAR_FIELD(partitionFirstAgg);
   COPY_SCALAR_FIELD(interpPreSplitGroupSort);
   COPY_SCALAR_FIELD(phasedMode);
   COPY_SCALAR_FIELD(extWinGroupBatch);
@@ -1590,6 +1675,19 @@ static int32_t logicGroupCacheCopy(const SGroupCacheLogicNode* pSrc, SGroupCache
   return TSDB_CODE_SUCCESS;
 }
 
+static int32_t physiNodeCopy(const SPhysiNode* pSrc, SPhysiNode* pDst);
+
+static int32_t physiGroupCacheCopy(const SGroupCachePhysiNode* pSrc, SGroupCachePhysiNode* pDst) {
+  COPY_BASE_OBJECT_FIELD(node, physiNodeCopy);
+  COPY_SCALAR_FIELD(grpColsMayBeNull);
+  COPY_SCALAR_FIELD(grpByUid);
+  COPY_SCALAR_FIELD(globalGrp);
+  COPY_SCALAR_FIELD(batchFetch);
+  COPY_SCALAR_FIELD(twoPassMode);
+  CLONE_NODE_LIST_FIELD(pGroupCols);
+  return TSDB_CODE_SUCCESS;
+}
+
 static int32_t logicDynQueryCtrlCopy(const SDynQueryCtrlLogicNode* pSrc, SDynQueryCtrlLogicNode* pDst) {
   COPY_BASE_OBJECT_FIELD(node, logicNodeCopy);
   COPY_SCALAR_FIELD(dynTbname);
@@ -1604,6 +1702,7 @@ static int32_t logicDynQueryCtrlCopy(const SDynQueryCtrlLogicNode* pSrc, SDynQue
   COPY_SCALAR_FIELD(vtbScan.isSuperTable);
   COPY_SCALAR_FIELD(vtbScan.hasLocalTag);
   COPY_SCALAR_FIELD(vtbScan.useTagScan);
+  COPY_SCALAR_FIELD(vtbScan.numValueCols);
   COPY_SCALAR_FIELD(vtbScan.rversion);
   COPY_SCALAR_FIELD(vtbScan.suid);
   COPY_SCALAR_FIELD(vtbScan.uid);
@@ -1641,6 +1740,14 @@ static int32_t logicSubplanCopy(const SLogicSubplan* pSrc, SLogicSubplan* pDst) 
 }
 
 static int32_t physiNodeCopy(const SPhysiNode* pSrc, SPhysiNode* pDst) {
+  COPY_OBJECT_FIELD(paraPlan, sizeof(SParaOperatorPlanInfo));
+  pDst->paraPlan.para.pRangeBounds = NULL;
+  pDst->paraPlan.para.pRangeBoundsOwned = false;
+  if (pSrc->paraPlan.para.pRangeBounds != NULL) {
+    pDst->paraPlan.para.pRangeBounds = taosArrayDup(pSrc->paraPlan.para.pRangeBounds, NULL);
+    if (NULL == pDst->paraPlan.para.pRangeBounds) return terrno;
+    pDst->paraPlan.para.pRangeBoundsOwned = true;
+  }
   CLONE_NODE_FIELD_EX(pOutputDataBlockDesc, SDataBlockDescNode*);
   CLONE_NODE_FIELD(pConditions);
   CLONE_NODE_LIST_FIELD(pChildren);
@@ -1650,6 +1757,7 @@ static int32_t physiNodeCopy(const SPhysiNode* pSrc, SPhysiNode* pDst) {
   COPY_SCALAR_FIELD(resultDataOrder);
   COPY_SCALAR_FIELD(dynamicOp);
   COPY_SCALAR_FIELD(forceCreateNonBlockingOptr);
+  COPY_SCALAR_FIELD(blockHandoff);
   return TSDB_CODE_SUCCESS;
 }
 
@@ -1662,8 +1770,35 @@ static int32_t physiScanCopy(const SScanPhysiNode* pSrc, SScanPhysiNode* pDst) {
   COPY_SCALAR_FIELD(tableType);
   COPY_OBJECT_FIELD(tableName, sizeof(SName));
   COPY_SCALAR_FIELD(groupOrderScan);
+  COPY_SCALAR_FIELD(virtualStableScan);
   COPY_SCALAR_FIELD(outputTsPrecision);
   COPY_SCALAR_FIELD(useTriggerTableList);
+  CLONE_NODE_FIELD(pTagCond);
+  CLONE_NODE_FIELD(pTagIndexCond);
+  COPY_SCALAR_FIELD(tagCondOnScans);
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t physiExchangeCopy(const SExchangePhysiNode* pSrc, SExchangePhysiNode* pDst) {
+  COPY_BASE_OBJECT_FIELD(node, physiNodeCopy);
+  COPY_OBJECT_FIELD(paraContract, sizeof(SExchangeParaContract));
+  COPY_SCALAR_FIELD(srcStartGroupId);
+  COPY_SCALAR_FIELD(srcEndGroupId);
+  CLONE_NODE_LIST_FIELD(pSrcEndPoints);
+  COPY_SCALAR_FIELD(grpSingleChannel);
+  COPY_SCALAR_FIELD(singleSrc);
+  COPY_SCALAR_FIELD(seqRecvData);
+  COPY_SCALAR_FIELD(dynTbname);
+  COPY_SCALAR_FIELD(fastInterval);
+  COPY_SCALAR_FIELD(localBlockExchange);
+  COPY_SCALAR_FIELD(broadcastSources);
+  COPY_SCALAR_FIELD(filterSourcesByShard);
+  if (NULL != pSrc->childrenVgIds) {
+    pDst->childrenVgIds = taosArrayDup(pSrc->childrenVgIds, NULL);
+    if (NULL == pDst->childrenVgIds) {
+      return terrno;
+    }
+  }
   return TSDB_CODE_SUCCESS;
 }
 
@@ -1674,6 +1809,7 @@ static int32_t physiVirtualTableScanCopy(const SVirtualScanPhysiNode* pSrc, SVir
   CLONE_NODE_LIST_FIELD(pGroupTags);
   COPY_SCALAR_FIELD(groupSort);
   COPY_SCALAR_FIELD(scanAllCols);
+  COPY_SCALAR_FIELD(prunedDataScan);
   CLONE_NODE_LIST_FIELD(pTargets);
   CLONE_NODE_LIST_FIELD(pTags);
   CLONE_NODE_FIELD(pSubtable);
@@ -1832,6 +1968,8 @@ static int32_t extTableNodeCopy(const SExtTableNode* pSrc, SExtTableNode* pDst) 
 static int32_t physiTagScanCopy(const STagScanPhysiNode* pSrc, STagScanPhysiNode* pDst) {
   COPY_BASE_OBJECT_FIELD(scan, physiScanCopy);
   COPY_SCALAR_FIELD(onlyMetaCtbIdx);
+  CLONE_NODE_LIST_FIELD(pGroupTags);
+  COPY_SCALAR_FIELD(groupSort);
   return TSDB_CODE_SUCCESS;
 }
 
@@ -1859,12 +1997,20 @@ static int32_t physiTableScanCopy(const STableScanPhysiNode* pSrc, STableScanPhy
   COPY_SCALAR_FIELD(interpFillMode);
   CLONE_NODE_FIELD(pTimeRange);
   CLONE_NODE_FIELD(pExtTimeRange);
+  CLONE_NODE_FIELD(pPrimaryCond);
   COPY_SCALAR_FIELD(ratio);
   COPY_SCALAR_FIELD(dataRequired);
   COPY_SCALAR_FIELD(lastScanType);
+  COPY_SCALAR_FIELD(alignSourceRange);
+  COPY_SCALAR_FIELD(alignSeedMode);
+  CLONE_OBJECT_FIELD(pAlignSeedPrevCols, alignSeedColsClone);
+  CLONE_OBJECT_FIELD(pAlignSeedNextCols, alignSeedColsClone);
   COPY_SCALAR_FIELD(intervalLimit);
   CLONE_NODE_LIST_FIELD(pDynamicScanFuncs);
   CLONE_NODE_LIST_FIELD(pGroupTags);
+  COPY_SCALAR_FIELD(groupSort);
+  CLONE_NODE_LIST_FIELD(pTags);
+  CLONE_NODE_FIELD(pSubtable);
   COPY_SCALAR_FIELD(interval);
   COPY_SCALAR_FIELD(offset);
   COPY_SCALAR_FIELD(sliding);
@@ -1875,11 +2021,18 @@ static int32_t physiTableScanCopy(const STableScanPhysiNode* pSrc, STableScanPhy
   COPY_SCALAR_FIELD(triggerType);
   COPY_SCALAR_FIELD(watermark);
   COPY_SCALAR_FIELD(igExpired);
+  COPY_SCALAR_FIELD(assignBlockUid);
+  COPY_SCALAR_FIELD(igCheckUpdate);
   COPY_SCALAR_FIELD(filesetDelimited);
   COPY_SCALAR_FIELD(needCountEmptyTable);
+  CLONE_NODE_LIST_FIELD(pEmptyGroupTags);
   COPY_SCALAR_FIELD(paraTablesSort);
   COPY_SCALAR_FIELD(smallDataTsSort);
   COPY_SCALAR_FIELD(twoPassRescanSource);
+  COPY_SCALAR_FIELD(temporalCarry);
+  COPY_SCALAR_FIELD(temporalWinExpand);
+  COPY_SCALAR_FIELD(temporalWinBeginOffset);
+  COPY_SCALAR_FIELD(temporalWinEndOffset);
   COPY_SCALAR_FIELD(firstDayOfWeek);
   CLONE_TIMEZONE_FIELD();
   return TSDB_CODE_SUCCESS;
@@ -1936,6 +2089,7 @@ static int32_t physiAggCopy(const SAggPhysiNode* pSrc, SAggPhysiNode* pDst) {
   COPY_SCALAR_FIELD(hasCountLikeFunc);
   COPY_SCALAR_FIELD(hasMixedDistinct);
   COPY_SCALAR_FIELD(numDistinctFuncs);
+  COPY_SCALAR_FIELD(partialAgg);
   return TSDB_CODE_SUCCESS;
 }
 
@@ -1998,6 +2152,9 @@ static int32_t physiExternalCopy(const SExternalWindowPhysiNode* pSrc, SExternal
   CLONE_NODE_FIELD(pSubquery);
   COPY_SCALAR_FIELD(broadcastInputReusable);
   COPY_SCALAR_FIELD(broadcastReaderBatch);
+  COPY_SCALAR_FIELD(extWinRowStart);
+  COPY_SCALAR_FIELD(extWinRowCount);
+  COPY_SCALAR_FIELD(timeRangePushDownTarget);
   return TSDB_CODE_SUCCESS;
 }
 
@@ -2055,6 +2212,36 @@ static int32_t physiHashJoinCopy(const SHashJoinPhysiNode* pSrc, SHashJoinPhysiN
   CLONE_NODE_FIELD(pColEqCond);
   CLONE_NODE_FIELD(pTagEqCond);
   COPY_SCALAR_FIELD(multiGroupJoin);
+  COPY_SCALAR_FIELD(countOnly);
+  COPY_SCALAR_FIELD(countSlotId);
+  COPY_SCALAR_FIELD(countOnlyTsSet);
+  COPY_SCALAR_FIELD(countOnlyTsCounted);
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t physiMergeJoinCopy(const SSortMergeJoinPhysiNode* pSrc, SSortMergeJoinPhysiNode* pDst) {
+  COPY_BASE_OBJECT_FIELD(node, physiNodeCopy);
+  COPY_SCALAR_FIELD(joinType);
+  COPY_SCALAR_FIELD(subType);
+  CLONE_NODE_FIELD(pWindowOffset);
+  CLONE_NODE_FIELD(pJLimit);
+  COPY_SCALAR_FIELD(asofOpType);
+  CLONE_NODE_FIELD(leftPrimExpr);
+  CLONE_NODE_FIELD(rightPrimExpr);
+  COPY_SCALAR_FIELD(leftPrimSlotId);
+  COPY_SCALAR_FIELD(rightPrimSlotId);
+  CLONE_NODE_LIST_FIELD(pEqLeft);
+  CLONE_NODE_LIST_FIELD(pEqRight);
+  CLONE_NODE_FIELD(pPrimKeyCond);
+  CLONE_NODE_FIELD(pColEqCond);
+  CLONE_NODE_FIELD(pColOnCond);
+  CLONE_NODE_FIELD(pFullOnCond);
+  CLONE_NODE_LIST_FIELD(pTargets);
+  COPY_OBJECT_FIELD(inputStat, sizeof(SQueryStat) * 2);
+  COPY_SCALAR_FIELD(seqWinGroup);
+  COPY_SCALAR_FIELD(grpJoin);
+  COPY_SCALAR_FIELD(countOnly);
+  COPY_SCALAR_FIELD(countSlotId);
   return TSDB_CODE_SUCCESS;
 }
 
@@ -2073,6 +2260,74 @@ static int32_t physiPartitionCopy(const SPartitionPhysiNode* pSrc, SPartitionPhy
   COPY_SCALAR_FIELD(extWinGroupBatch);
   COPY_SCALAR_FIELD(needBlockOutputTsOrder);
   COPY_SCALAR_FIELD(tsSlotId);
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t physiMergeCopy(const SMergePhysiNode* pSrc, SMergePhysiNode* pDst) {
+  COPY_BASE_OBJECT_FIELD(node, physiNodeCopy);
+  COPY_SCALAR_FIELD(type);
+  CLONE_NODE_LIST_FIELD(pMergeKeys);
+  CLONE_NODE_LIST_FIELD(pTargets);
+  COPY_SCALAR_FIELD(numOfChannels);
+  COPY_SCALAR_FIELD(numOfSubplans);
+  COPY_SCALAR_FIELD(srcGroupId);
+  COPY_SCALAR_FIELD(srcEndGroupId);
+  COPY_SCALAR_FIELD(groupSort);
+  COPY_SCALAR_FIELD(ignoreGroupId);
+  COPY_SCALAR_FIELD(inputWithGroupId);
+  COPY_SCALAR_FIELD(localBlockExchange);
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t physiDynQueryCtrlCopy(const SDynQueryCtrlPhysiNode* pSrc, SDynQueryCtrlPhysiNode* pDst) {
+  COPY_BASE_OBJECT_FIELD(node, physiNodeCopy);
+  COPY_SCALAR_FIELD(qType);
+  COPY_SCALAR_FIELD(dynTbname);
+
+  COPY_SCALAR_FIELD(stbJoin.batchFetch);
+  for (int32_t i = 0; i < 2; ++i) {
+    pDst->stbJoin.vgSlot[i] = pSrc->stbJoin.vgSlot[i];
+    pDst->stbJoin.uidSlot[i] = pSrc->stbJoin.uidSlot[i];
+    pDst->stbJoin.srcScan[i] = pSrc->stbJoin.srcScan[i];
+  }
+
+  COPY_SCALAR_FIELD(vtbScan.batchProcessChild);
+  COPY_SCALAR_FIELD(vtbScan.hasPartition);
+  COPY_SCALAR_FIELD(vtbScan.scanAllCols);
+  COPY_SCALAR_FIELD(vtbScan.isSuperTable);
+  COPY_SCALAR_FIELD(vtbScan.hasLocalTag);
+  COPY_CHAR_ARRAY_FIELD(vtbScan.dbName);
+  COPY_CHAR_ARRAY_FIELD(vtbScan.tbName);
+  COPY_SCALAR_FIELD(vtbScan.suid);
+  COPY_SCALAR_FIELD(vtbScan.uid);
+  COPY_SCALAR_FIELD(vtbScan.rversion);
+  COPY_SCALAR_FIELD(vtbScan.accountId);
+  COPY_OBJECT_FIELD(vtbScan.mgmtEpSet, sizeof(SEpSet));
+  CLONE_NODE_LIST_FIELD(vtbScan.pScanCols);
+  CLONE_NODE_LIST_FIELD(vtbScan.pOrgVgIds);
+  CLONE_NODE_FIELD(vtbScan.pTagFilterCond);
+  CLONE_NODE_LIST_FIELD(vtbScan.pRefTagCols);
+  COPY_SCALAR_FIELD(vtbScan.tagRefSourceSuid);
+  COPY_SCALAR_FIELD(vtbScan.tagRefSourceColId);
+  COPY_SCALAR_FIELD(vtbScan.tagRefSourceColType);
+  COPY_CHAR_ARRAY_FIELD(vtbScan.tagRefTerminalColName);
+
+  COPY_SCALAR_FIELD(vtbWindow.wstartSlotId);
+  COPY_SCALAR_FIELD(vtbWindow.wendSlotId);
+  COPY_SCALAR_FIELD(vtbWindow.wdurationSlotId);
+  COPY_SCALAR_FIELD(vtbWindow.isVstb);
+  COPY_SCALAR_FIELD(vtbWindow.extendOption);
+  CLONE_NODE_LIST_FIELD(vtbWindow.pTargets);
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t physiSortCopy(const SSortPhysiNode* pSrc, SSortPhysiNode* pDst) {
+  COPY_BASE_OBJECT_FIELD(node, physiNodeCopy);
+  CLONE_NODE_LIST_FIELD(pExprs);
+  CLONE_NODE_LIST_FIELD(pSortKeys);
+  CLONE_NODE_LIST_FIELD(pTargets);
+  COPY_SCALAR_FIELD(calcGroupId);
+  COPY_SCALAR_FIELD(excludePkCol);
   return TSDB_CODE_SUCCESS;
 }
 
@@ -2099,6 +2354,36 @@ static int32_t physiDispatchCopy(const SDataDispatcherNode* pSrc, SDataDispatche
   return TSDB_CODE_SUCCESS;
 }
 
+static int32_t physiSharderCopy(const SDataSharderNode* pSrc, SDataSharderNode* pDst) {
+  COPY_BASE_OBJECT_FIELD(sink, dataSinkNodeCopy);
+  COPY_SCALAR_FIELD(localBlockExchange);
+  COPY_SCALAR_FIELD(dynamicSchema);
+  COPY_SCALAR_FIELD(outputMode);
+  COPY_SCALAR_FIELD(outputShardCount);
+  COPY_SCALAR_FIELD(inputShardCount);
+  COPY_SCALAR_FIELD(rangeKeySlot);
+  COPY_SCALAR_FIELD(rangeKeyType);
+  COPY_SCALAR_FIELD(rangeBoundsSampled);
+  COPY_SCALAR_FIELD(shardOrderedOutput);
+  COPY_SCALAR_FIELD(replayOutput);
+  COPY_SCALAR_FIELD(rangeDomainValid);
+  COPY_SCALAR_FIELD(rangeDomainLo);
+  COPY_SCALAR_FIELD(rangeDomainHi);
+  if (NULL != pSrc->pGroupKeySlots) {
+    pDst->pGroupKeySlots = taosArrayDup(pSrc->pGroupKeySlots, NULL);
+    if (NULL == pDst->pGroupKeySlots) {
+      return terrno;
+    }
+  }
+  if (NULL != pSrc->pRangeBounds) {
+    pDst->pRangeBounds = taosArrayDup(pSrc->pRangeBounds, NULL);
+    if (NULL == pDst->pRangeBounds) {
+      return terrno;
+    }
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
 static int32_t physiQueryInserterCopy(const SQueryInserterNode* pSrc, SQueryInserterNode* pDst) {
   COPY_BASE_OBJECT_FIELD(sink, dataSinkNodeCopy);
   CLONE_NODE_LIST_FIELD(pCols);
@@ -2109,6 +2394,7 @@ static int32_t physiQueryInserterCopy(const SQueryInserterNode* pSrc, SQueryInse
   COPY_SCALAR_FIELD(vgId);
   COPY_OBJECT_FIELD(epSet, sizeof(SEpSet));
   COPY_SCALAR_FIELD(explain);
+  COPY_SCALAR_FIELD(archive);
   return TSDB_CODE_SUCCESS;
 }
 
@@ -2144,6 +2430,27 @@ static int32_t physiSubplanCopy(const SSubplan* pSrc, SSubplan* pDst) {
   CLONE_NODE_FIELD(pDataSink);
   CLONE_NODE_FIELD(pTagCond);
   CLONE_NODE_FIELD(pTagIndexCond);
+  COPY_OBJECT_FIELD(para, sizeof(SParaExecDesc));
+  pDst->para.pRangeBounds = NULL;
+  pDst->para.pRangeBoundsOwned = false;
+  if (NULL != pSrc->para.pGroupKeySlots) {
+    pDst->para.pGroupKeySlots = taosArrayDup(pSrc->para.pGroupKeySlots, NULL);
+    if (NULL == pDst->para.pGroupKeySlots) return terrno;
+  }
+  if (NULL != pSrc->para.pRangeBounds) {
+    pDst->para.pRangeBounds = taosArrayDup(pSrc->para.pRangeBounds, NULL);
+    if (NULL == pDst->para.pRangeBounds) return terrno;
+    pDst->para.pRangeBoundsOwned = true;
+  }
+  if (NULL != pSrc->pLocalMergeContract) {
+    pDst->pLocalMergeContract = taosMemoryCalloc(1, sizeof(*pDst->pLocalMergeContract));
+    if (NULL == pDst->pLocalMergeContract) return terrno;
+    *pDst->pLocalMergeContract = *pSrc->pLocalMergeContract;
+    if (NULL != pSrc->pLocalMergeContract->pProducerIds) {
+      pDst->pLocalMergeContract->pProducerIds = taosArrayDup(pSrc->pLocalMergeContract->pProducerIds, NULL);
+      if (NULL == pDst->pLocalMergeContract->pProducerIds) return terrno;
+    }
+  }
   //STREAMTODO pVTables
   COPY_SCALAR_FIELD(showRewrite);
   COPY_SCALAR_FIELD(isView);
@@ -2151,6 +2458,10 @@ static int32_t physiSubplanCopy(const SSubplan* pSrc, SSubplan* pDst) {
   COPY_SCALAR_FIELD(dynamicRowThreshold);
   COPY_SCALAR_FIELD(rowsThreshold);
   COPY_SCALAR_FIELD(processOneBlock);
+  COPY_SCALAR_FIELD(streamSubquery);
+  COPY_SCALAR_FIELD(streamScalarSubquery);
+  COPY_SCALAR_FIELD(streamRunnerDeploys);
+  COPY_SCALAR_FIELD(streamRunnerReplicas);
   COPY_SCALAR_FIELD(delayFreeTask);
   COPY_SCALAR_FIELD(requiresAncestorContext);
   COPY_SCALAR_FIELD(inheritedMultiGroupJoin);
@@ -2194,7 +2505,14 @@ static int32_t downstreamSourceCopy(const SDownstreamSourceNode* pSrc, SDownstre
   COPY_SCALAR_FIELD(fetchMsgType);
   COPY_SCALAR_FIELD(localExec);
   COPY_SCALAR_FIELD(producerQueryId);
+  COPY_SCALAR_FIELD(outputShardId);
+  COPY_SCALAR_FIELD(exchangeId);
+  COPY_SCALAR_FIELD(outputShardVersion);
+  COPY_SCALAR_FIELD(routeId);
+  COPY_SCALAR_FIELD(routeVersion);
+  COPY_OBJECT_FIELD(sourceRange, sizeof(SParaRange));
   COPY_SCALAR_FIELD(allowFollowerRead);
+  COPY_SCALAR_FIELD(blockHandoff);
   return TSDB_CODE_SUCCESS;
 }
 
@@ -2243,6 +2561,7 @@ static int32_t selectStmtCopy(const SSelectStmt* pSrc, SSelectStmt* pDst) {
   COPY_SCALAR_FIELD(selectFuncNum);
   COPY_SCALAR_FIELD(returnRows);
   COPY_SCALAR_FIELD(multiRowsFuncKParam);
+  COPY_SCALAR_FIELD(hasSampleSelectors);
   COPY_SCALAR_FIELD(hasNonLocalSubQ);
   COPY_SCALAR_FIELD(hasGenericAnalysisFunc);
   COPY_SCALAR_FIELD(isEmptyResult);
@@ -2529,6 +2848,12 @@ static void rebindStreamCreateTimeInfo(SCreateStreamStmt* pStmt) {
   rebindStreamCreateTimeQuery(pStmt->pQuery, pStmt->pTimeInfo);
 }
 
+static int32_t describeStreamStmtCopy(const SDescribeStreamStmt* pSrc, SDescribeStreamStmt* pDst) {
+  CLONE_NODE_FIELD(pCreate);
+  CLONE_NODE_LIST_FIELD(pResultCols);
+  return TSDB_CODE_SUCCESS;
+}
+
 static int32_t createStreamStmtCopy(const SCreateStreamStmt* pSrc, SCreateStreamStmt* pDst) {
   COPY_CHAR_ARRAY_FIELD(streamDbName);
   COPY_CHAR_ARRAY_FIELD(streamName);
@@ -2782,8 +3107,22 @@ int32_t nodesCloneNode(const SNode* pNode, SNode** ppNode) {
     case QUERY_NODE_SHOW_XNODE_JOBS_STMT:
       code = showStmtCopy((const SShowStmt*)pNode, (SShowStmt*)pDst);
       break;
+    case QUERY_NODE_SHOW_VALIDATE_VTABLE_STMT: {
+      // pDbCfg/pTableCfg are translation-time cache objects and are not owned by this node, so they are
+      // intentionally left NULL here. Copy only the parse-time fields.
+      const SShowValidateVirtualTable* pSrcStmt = (const SShowValidateVirtualTable*)pNode;
+      SShowValidateVirtualTable*       pDstStmt = (SShowValidateVirtualTable*)pDst;
+      tstrncpy(pDstStmt->dbName, pSrcStmt->dbName, sizeof(pDstStmt->dbName));
+      tstrncpy(pDstStmt->tableName, pSrcStmt->tableName, sizeof(pDstStmt->tableName));
+      pDstStmt->superTable = pSrcStmt->superTable;
+      code = nodesCloneNode(pSrcStmt->pLikePattern, &pDstStmt->pLikePattern);
+      break;
+    }
     case QUERY_NODE_SELECT_STMT:
       code = selectStmtCopy((const SSelectStmt*)pNode, (SSelectStmt*)pDst);
+      break;
+    case QUERY_NODE_DESCRIBE_STREAM_STMT:
+      code = describeStreamStmtCopy((const SDescribeStreamStmt*)pNode, (SDescribeStreamStmt*)pDst);
       break;
     case QUERY_NODE_CREATE_STREAM_STMT:
       code = createStreamStmtCopy((const SCreateStreamStmt*)pNode, (SCreateStreamStmt*)pDst);
@@ -2858,6 +3197,9 @@ int32_t nodesCloneNode(const SNode* pNode, SNode** ppNode) {
     case QUERY_NODE_LOGIC_SUBPLAN:
       code = logicSubplanCopy((const SLogicSubplan*)pNode, (SLogicSubplan*)pDst);
       break;
+    case QUERY_NODE_PHYSICAL_PLAN_GROUP_CACHE:
+      code = physiGroupCacheCopy((const SGroupCachePhysiNode*)pNode, (SGroupCachePhysiNode*)pDst);
+      break;
     case QUERY_NODE_PHYSICAL_PLAN_TAG_SCAN:
       code = physiTagScanCopy((const STagScanPhysiNode*)pNode, (STagScanPhysiNode*)pDst);
       break;
@@ -2881,7 +3223,6 @@ int32_t nodesCloneNode(const SNode* pNode, SNode** ppNode) {
     case QUERY_NODE_PHYSICAL_PLAN_HASH_AGG:
       code = physiAggCopy((const SAggPhysiNode*)pNode, (SAggPhysiNode*)pDst);
       break;
-    case QUERY_NODE_PHYSICAL_PLAN_EXTERNAL_WINDOW:
     case QUERY_NODE_PHYSICAL_PLAN_HASH_EXTERNAL:
     case QUERY_NODE_PHYSICAL_PLAN_MERGE_ALIGNED_EXTERNAL:
       code = physiExternalCopy((const SExternalWindowPhysiNode*)pNode, (SExternalWindowPhysiNode*)pDst);
@@ -2895,6 +3236,16 @@ int32_t nodesCloneNode(const SNode* pNode, SNode** ppNode) {
     case QUERY_NODE_PHYSICAL_PLAN_INTERP_FUNC:
       code = physiInterpFuncCopy((const SInterpFuncPhysiNode*)pNode,
                                  (SInterpFuncPhysiNode*)pDst);
+      break;
+    case QUERY_NODE_PHYSICAL_PLAN_MERGE:
+      code = physiMergeCopy((const SMergePhysiNode*)pNode, (SMergePhysiNode*)pDst);
+      break;
+    case QUERY_NODE_PHYSICAL_PLAN_DYN_QUERY_CTRL:
+      code = physiDynQueryCtrlCopy((const SDynQueryCtrlPhysiNode*)pNode, (SDynQueryCtrlPhysiNode*)pDst);
+      break;
+    case QUERY_NODE_PHYSICAL_PLAN_SORT:
+    case QUERY_NODE_PHYSICAL_PLAN_GROUP_SORT:
+      code = physiSortCopy((const SSortPhysiNode*)pNode, (SSortPhysiNode*)pDst);
       break;
     case QUERY_NODE_PHYSICAL_PLAN_VIRTUAL_TABLE_SCAN:
       code = physiVirtualTableScanCopy((const SVirtualScanPhysiNode*)pNode, (SVirtualScanPhysiNode*)pDst);
@@ -2915,14 +3266,27 @@ int32_t nodesCloneNode(const SNode* pNode, SNode** ppNode) {
     case QUERY_NODE_PHYSICAL_PLAN_PROJECT:
       code = physiProjectCopy((const SProjectPhysiNode*)pNode, (SProjectPhysiNode*)pDst);
       break;
+    case QUERY_NODE_PHYSICAL_PLAN_EXCHANGE:
+      code = physiExchangeCopy((const SExchangePhysiNode*)pNode, (SExchangePhysiNode*)pDst);
+      break;
+    case QUERY_NODE_PHYSICAL_PLAN_MERGE_JOIN:
+      code = physiMergeJoinCopy((const SSortMergeJoinPhysiNode*)pNode, (SSortMergeJoinPhysiNode*)pDst);
+      break;
     case QUERY_NODE_PHYSICAL_PLAN_HASH_JOIN:
+    case QUERY_NODE_PHYSICAL_PLAN_THETA_JOIN:
+      /* SThetaJoinPhysiNode is an SHashJoinPhysiNode; a theta join was previously not cloned at
+       * all, so a parallel shard clone lost the node's whole payload (output descriptor above
+       * all) and the executor rejected the shard. */
       code = physiHashJoinCopy((const SHashJoinPhysiNode*)pNode, (SHashJoinPhysiNode*)pDst);
       break;
     case QUERY_NODE_PHYSICAL_PLAN_WINDOW_FUNC:
       code = physiWindowFuncCopy((const SWindowFuncPhysiNode*)pNode, (SWindowFuncPhysiNode*)pDst);
       break;
-    case QUERY_NODE_PHYSICAL_PLAN_DISPATCH:  
+    case QUERY_NODE_PHYSICAL_PLAN_DISPATCH:
       code = physiDispatchCopy((const SDataDispatcherNode*)pNode, (SDataDispatcherNode*)pDst);
+      break;
+    case QUERY_NODE_PHYSICAL_PLAN_SHARDER:
+      code = physiSharderCopy((const SDataSharderNode*)pNode, (SDataSharderNode*)pDst);
       break;
     case QUERY_NODE_PHYSICAL_PLAN_QUERY_INSERT:
       code = physiQueryInserterCopy((const SQueryInserterNode*)pNode, (SQueryInserterNode*)pDst);

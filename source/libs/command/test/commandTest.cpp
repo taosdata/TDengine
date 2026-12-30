@@ -281,6 +281,159 @@ TEST(ExplainVerboseInfoTest, TableScanRejectsShortBlobAndAcceptsCompleteBlob) {
   }
 }
 
+TEST(ExplainBlockHandoffTest, RowCarriesThePlannedModeNextToTheObservedCount) {
+  // The row exists so an end-to-end run can tell "planned copy, nothing to transfer" apart from
+  // "planned transfer that never fired". Both report a zero count, and only the mode separates
+  // them -- so the mode has to be printed, and it has to be the plan's decision rather than a
+  // guess derived from the count.
+  struct Case {
+    EBlockHandoffMode mode;
+    uint64_t          count;
+    const char*       expected;
+  };
+  const Case cases[] = {
+      {BLOCK_HANDOFF_COPY, 0, "handoff=copy:0"},
+      {BLOCK_HANDOFF_TRANSFER, 0, "handoff=transfer:0"},
+      {BLOCK_HANDOFF_TRANSFER, 7, "handoff=transfer:7"},
+      // Not reachable through a validated plan; printed as itself rather than as a plausible
+      // mode so an undecided plan cannot pass for a decided one.
+      {BLOCK_HANDOFF_UNSET, 0, "handoff=unset:0"},
+  };
+
+  for (const Case& c : cases) {
+    SQueryPlan* plan = nullptr;
+    SSubplan* subplan = nullptr;
+    SNodeListNode* level = nullptr;
+    SPhysiNode* project = nullptr;
+    SDataBlockDescNode* desc = nullptr;
+    ASSERT_EQ(nodesMakeNode(QUERY_NODE_PHYSICAL_PLAN, reinterpret_cast<SNode**>(&plan)), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(nodesMakeNode(QUERY_NODE_PHYSICAL_SUBPLAN, reinterpret_cast<SNode**>(&subplan)), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(nodesMakeNode(QUERY_NODE_NODE_LIST, reinterpret_cast<SNode**>(&level)), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(nodesMakeNode(QUERY_NODE_PHYSICAL_PLAN_PROJECT, reinterpret_cast<SNode**>(&project)), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(nodesMakeNode(QUERY_NODE_DATABLOCK_DESC, reinterpret_cast<SNode**>(&desc)), TSDB_CODE_SUCCESS);
+    plan->numOfSubplans = 1;
+    plan->explainInfo.mode = EXPLAIN_MODE_ANALYZE;
+    subplan->id.groupId = 1;
+    project->blockHandoff = c.mode;
+    project->pOutputDataBlockDesc = desc;
+    ASSERT_EQ(nodesMakeList(&reinterpret_cast<SProjectPhysiNode*>(project)->pProjections), TSDB_CODE_SUCCESS);
+    desc->totalRowSize = sizeof(int32_t);
+    desc->outputRowSize = sizeof(int32_t);
+    subplan->pNode = project;
+    ASSERT_EQ(nodesListMakeStrictAppend(&level->pNodeList, reinterpret_cast<SNode*>(subplan)), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(nodesListMakeStrictAppend(&plan->pSubplans, reinterpret_cast<SNode*>(level)), TSDB_CODE_SUCCESS);
+
+    SExplainCtx* ctx = nullptr;
+    ASSERT_EQ(qExecExplainBegin(plan, &ctx, taosGetTimestampUs()), TSDB_CODE_SUCCESS);
+    SExplainRsp stats = {};
+    stats.numOfPlans = 1;
+    stats.subplanInfo = static_cast<SExplainExecInfo*>(taosMemoryCalloc(1, sizeof(SExplainExecInfo)));
+    ASSERT_NE(stats.subplanInfo, nullptr);
+    stats.subplanInfo[0].numOfBlockHandoffs = c.count;
+    SRetrieveTableRsp* response = nullptr;
+    ASSERT_EQ(qExplainUpdateExecInfo(ctx, qExplainGetCurrPlan(ctx, -1), &stats, 1, &response), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(qExecExplainEnd(ctx, &response), TSDB_CODE_SUCCESS);
+    ASSERT_NE(response, nullptr);
+
+    SSDataBlock block = {};
+    const char* pEnd = nullptr;
+    ASSERT_EQ(blockDecode(&block, response->data + PAYLOAD_PREFIX_LEN, &pEnd), TSDB_CODE_SUCCESS);
+    auto* pColumn = static_cast<SColumnInfoData*>(taosArrayGet(block.pDataBlock, 0));
+    std::string result;
+    for (int32_t i = 0; i < block.info.rows; ++i) {
+      char* pValue = colDataGetData(pColumn, i);
+      result.append(varDataVal(pValue), varDataLen(pValue));
+      result.push_back('\n');
+    }
+    EXPECT_NE(result.find(c.expected), std::string::npos) << "missing " << c.expected << " in:\n" << result;
+
+    blockDataFreeRes(&block);
+    taosMemoryFree(response);
+    qExplainFreeCtx(ctx);
+    nodesDestroyNode(reinterpret_cast<SNode*>(plan));
+  }
+}
+
+TEST(ExplainBlockHandoffTest, RowCarriesTheRecycleCountersOnlyWhereTheyMeanSomething) {
+  // `handoff=transfer:3` proves blocks left the operator. It cannot say whether any of them came
+  // back or whether a returned block was ever reused. The returned/reused suffix is what closes
+  // that loop, so it has to be printed exactly where the counts are non-zero -- and nowhere else,
+  // because the pool is task-scoped and every other operator would repeat the producer's numbers.
+  struct Case {
+    uint64_t    handoffs;
+    uint64_t    returned;
+    uint64_t    reused;
+    const char* present;  // must appear
+    const char* absent;   // must not appear
+  };
+  const Case cases[] = {
+      // Nothing handed off: no suffix at all, not even " returned=0 reused=0".
+      {0, 0, 0, "handoff=transfer:0", "returned="},
+      // Handed off and every block came home, some of them reused.
+      {3, 3, 2, "handoff=transfer:3 returned=3 reused=2", nullptr},
+      // Handed off, none came home: the suffix must show the shortfall rather than hide it.
+      {5, 4, 0, "returned=4 reused=0", nullptr},
+  };
+
+  for (const Case& c : cases) {
+    SQueryPlan* plan = nullptr;
+    SSubplan* subplan = nullptr;
+    SNodeListNode* level = nullptr;
+    SPhysiNode* project = nullptr;
+    SDataBlockDescNode* desc = nullptr;
+    ASSERT_EQ(nodesMakeNode(QUERY_NODE_PHYSICAL_PLAN, reinterpret_cast<SNode**>(&plan)), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(nodesMakeNode(QUERY_NODE_PHYSICAL_SUBPLAN, reinterpret_cast<SNode**>(&subplan)), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(nodesMakeNode(QUERY_NODE_NODE_LIST, reinterpret_cast<SNode**>(&level)), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(nodesMakeNode(QUERY_NODE_PHYSICAL_PLAN_PROJECT, reinterpret_cast<SNode**>(&project)), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(nodesMakeNode(QUERY_NODE_DATABLOCK_DESC, reinterpret_cast<SNode**>(&desc)), TSDB_CODE_SUCCESS);
+    plan->numOfSubplans = 1;
+    plan->explainInfo.mode = EXPLAIN_MODE_ANALYZE;
+    subplan->id.groupId = 1;
+    project->blockHandoff = BLOCK_HANDOFF_TRANSFER;
+    project->pOutputDataBlockDesc = desc;
+    ASSERT_EQ(nodesMakeList(&reinterpret_cast<SProjectPhysiNode*>(project)->pProjections), TSDB_CODE_SUCCESS);
+    desc->totalRowSize = sizeof(int32_t);
+    desc->outputRowSize = sizeof(int32_t);
+    subplan->pNode = project;
+    ASSERT_EQ(nodesListMakeStrictAppend(&level->pNodeList, reinterpret_cast<SNode*>(subplan)), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(nodesListMakeStrictAppend(&plan->pSubplans, reinterpret_cast<SNode*>(level)), TSDB_CODE_SUCCESS);
+
+    SExplainCtx* ctx = nullptr;
+    ASSERT_EQ(qExecExplainBegin(plan, &ctx, taosGetTimestampUs()), TSDB_CODE_SUCCESS);
+    SExplainRsp stats = {};
+    stats.numOfPlans = 1;
+    stats.subplanInfo = static_cast<SExplainExecInfo*>(taosMemoryCalloc(1, sizeof(SExplainExecInfo)));
+    ASSERT_NE(stats.subplanInfo, nullptr);
+    stats.subplanInfo[0].numOfBlockHandoffs = c.handoffs;
+    stats.subplanInfo[0].numOfBlockReturns = c.returned;
+    stats.subplanInfo[0].numOfBlockPoolHits = c.reused;
+    SRetrieveTableRsp* response = nullptr;
+    ASSERT_EQ(qExplainUpdateExecInfo(ctx, qExplainGetCurrPlan(ctx, -1), &stats, 1, &response), TSDB_CODE_SUCCESS);
+    ASSERT_EQ(qExecExplainEnd(ctx, &response), TSDB_CODE_SUCCESS);
+    ASSERT_NE(response, nullptr);
+
+    SSDataBlock block = {};
+    const char* pEnd = nullptr;
+    ASSERT_EQ(blockDecode(&block, response->data + PAYLOAD_PREFIX_LEN, &pEnd), TSDB_CODE_SUCCESS);
+    auto* pColumn = static_cast<SColumnInfoData*>(taosArrayGet(block.pDataBlock, 0));
+    std::string result;
+    for (int32_t i = 0; i < block.info.rows; ++i) {
+      char* pValue = colDataGetData(pColumn, i);
+      result.append(varDataVal(pValue), varDataLen(pValue));
+      result.push_back('\n');
+    }
+    EXPECT_NE(result.find(c.present), std::string::npos) << "missing " << c.present << " in:\n" << result;
+    if (c.absent != nullptr) {
+      EXPECT_EQ(result.find(c.absent), std::string::npos) << "unexpected " << c.absent << " in:\n" << result;
+    }
+
+    blockDataFreeRes(&block);
+    taosMemoryFree(response);
+    qExplainFreeCtx(ctx);
+    nodesDestroyNode(reinterpret_cast<SNode*>(plan));
+  }
+}
+
 TEST(ExplainVerboseInfoTest, MergeAndGroupSortRejectShortBlobAndAcceptCompleteBlob) {
   for (ENodeType nodeType : {QUERY_NODE_PHYSICAL_PLAN_MERGE, QUERY_NODE_PHYSICAL_PLAN_GROUP_SORT}) {
     for (int32_t length : {0, 1, static_cast<int32_t>(sizeof(SSortExecInfo))}) {
@@ -341,6 +494,71 @@ namespace {
 
 using QueryPtr = std::unique_ptr<SQuery, decltype(&qDestroyQuery)>;
 using FilterCase = std::tuple<int8_t, EExtSourceType>;
+
+TEST(DescribeResultSchemaTest, StreamProjectionRows) {
+  struct Row {
+    const char* field;
+    SDataType   type;
+    const char* typeName;
+    int         length;
+    int         precision;
+    int         scale;
+  };
+  const Row rows[] = {
+      {"window_start", {TSDB_DATA_TYPE_TIMESTAMP, TSDB_TIME_PRECISION_MILLI, 0, 8}, "TIMESTAMP", 8, 3, -1},
+      {"sample_count", {TSDB_DATA_TYPE_BIGINT, 0, 0, 8}, "BIGINT", 8, -1, -1},
+      {"amount", {TSDB_DATA_TYPE_DECIMAL64, 12, 4, 8}, "DECIMAL", 8, 12, 4},
+      {"quantity", {TSDB_DATA_TYPE_DECIMAL64, 12, 0, 8}, "DECIMAL", 8, 12, 0},
+      {"large", {TSDB_DATA_TYPE_DECIMAL, 30, 9, 16}, "DECIMAL", 16, 30, 9},
+      {"label", {TSDB_DATA_TYPE_NCHAR, 0, 0, 4 * TSDB_NCHAR_SIZE + VARSTR_HEADER_SIZE}, "NCHAR", 4, -1, -1},
+      {"text", {TSDB_DATA_TYPE_VARCHAR, 0, 0, 12 + VARSTR_HEADER_SIZE}, "VARCHAR", 12, -1, -1},
+      {"micro", {TSDB_DATA_TYPE_TIMESTAMP, TSDB_TIME_PRECISION_MICRO, 0, 8}, "TIMESTAMP", 8, 6, -1},
+      {"nano", {TSDB_DATA_TYPE_TIMESTAMP, TSDB_TIME_PRECISION_NANO, 0, 8}, "TIMESTAMP", 8, 9, -1},
+  };
+  SDescribeStreamStmt stmt = {};
+  stmt.type = QUERY_NODE_DESCRIBE_STREAM_STMT;
+  auto freeMemory = [](void* ptr) { taosMemoryFree(ptr); };
+  auto execute = [&]() {
+    SRetrieveTableRsp* rsp = nullptr;
+    EXPECT_EQ(qExecCommand(nullptr, true, 0, reinterpret_cast<SNode*>(&stmt), &rsp, 0, nullptr), TSDB_CODE_SUCCESS);
+    return std::unique_ptr<SRetrieveTableRsp, decltype(freeMemory)>(rsp, freeMemory);
+  };
+  auto empty = execute();
+  ASSERT_NE(empty.get(), nullptr);
+  EXPECT_EQ(htobe64(empty->numOfRows), 0);
+  EXPECT_EQ(ntohl(empty->numOfCols), 6);
+  for (const Row& row : rows) {
+    SColumnDefNode* col = nullptr;
+    ASSERT_EQ(nodesMakeNode(QUERY_NODE_COLUMN_DEF, reinterpret_cast<SNode**>(&col)), TSDB_CODE_SUCCESS);
+    tstrncpy(col->colName, row.field, sizeof(col->colName));
+    col->dataType = row.type;
+    ASSERT_EQ(nodesListMakeStrictAppend(&stmt.pResultCols, reinterpret_cast<SNode*>(col)), TSDB_CODE_SUCCESS);
+  }
+  std::unique_ptr<SNodeList, decltype(&nodesDestroyList)> list(stmt.pResultCols, nodesDestroyList);
+  auto                                                    rsp = execute();
+  ASSERT_NE(rsp.get(), nullptr);
+  SSDataBlock block = {};
+  ASSERT_EQ(
+      blockDecodeBounded(&block, rsp->data + PAYLOAD_PREFIX_LEN, ntohl(rsp->payloadLen) - PAYLOAD_PREFIX_LEN, nullptr),
+      TSDB_CODE_SUCCESS);
+  EXPECT_EQ(block.info.rows, sizeof(rows) / sizeof(rows[0]));
+  for (int i = 0; i < block.info.rows; ++i) {
+    const Row& row = rows[i];
+    auto       column = [&](int idx) { return static_cast<SColumnInfoData*>(taosArrayGet(block.pDataBlock, idx)); };
+    for (int j = 0; j < 2; ++j) {
+      char* str = colDataGetData(column(j), i);
+      EXPECT_EQ(std::string(varDataVal(str), varDataLen(str)), j == 0 ? row.field : row.typeName);
+    }
+    EXPECT_EQ(GET_INT32_VAL(colDataGetData(column(2), i)), row.length);
+    for (int j = 3; j <= 4; ++j) {
+      int value = j == 3 ? row.precision : row.scale;
+      EXPECT_EQ(colDataIsNull_s(column(j), i), value < 0);
+      if (value >= 0) EXPECT_EQ(GET_INT32_VAL(colDataGetData(column(j), i)), value);
+    }
+    EXPECT_EQ(*colDataGetData(column(5), i), row.type.type == TSDB_DATA_TYPE_TIMESTAMP);
+  }
+  blockDataFreeRes(&block);
+}
 
 TEST(DescribeResultSchemaTest, MatchesParserForEveryTableLayout) {
   auto freeMemory = [](void* ptr) { taosMemoryFree(ptr); };

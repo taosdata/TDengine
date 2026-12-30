@@ -60,7 +60,16 @@ class TestJoinCondition:
                     f"sin( {tbname}.{num_col} )",
                 )
             )
-            query_condition.extend( f"{tbname}.{num_col} + {tbname}.{num_col_1} " for num_col_1 in NUM_COL )
+            # These suites exercise join/where/group/having shapes, not arithmetic
+            # typing. Integer arithmetic now stays in 64 bits and reports an error
+            # when the exact result does not fit (MySQL-aligned), so the boundary
+            # rows of BINT_COL would overflow here; compute in DOUBLE explicitly to
+            # keep the original numeric behaviour. Arithmetic typing and overflow
+            # are covered by cases/10-Operators/01-Arithmetic.
+            query_condition.extend(
+                f"cast( {tbname}.{num_col} as double ) + cast( {tbname}.{num_col_1} as double ) "
+                for num_col_1 in NUM_COL
+            )
 
         query_condition.append(''' "test1234!@#$%^&*():'><?/.,][}{" ''')
 

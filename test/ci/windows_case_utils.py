@@ -243,6 +243,43 @@ def parse_case_line(line):
     return pytest_cmd, timeout
 
 
+def pytest_case_environment(command):
+    """Retain task-local env assignments stripped with the POSIX wrapper."""
+    environment = {}
+    for argument in shlex.split(command):
+        if argument in ("pytest", "./ci/pytest.sh", "ci/pytest.sh"):
+            break
+        if argument == "env":
+            continue
+        name, separator, value = argument.partition("=")
+        if separator and name.isidentifier():
+            environment[name] = value
+    return environment
+
+
+XNODE_MOCK_MODE_PATTERN = re.compile(
+    r'^XNODED_CI_MOCK_MODE\s*=\s*"(syntax|priv|busy)"\s*$',
+    re.MULTILINE,
+)
+
+
+def xnode_mock_mode(command, test_dir):
+    """Return the xnode mock mode declared by the selected pytest file."""
+    for argument in shlex.split(command)[1:]:
+        path = re.sub(r",[0-9]+$", "", argument).split("::", 1)[0]
+        if not path.endswith(".py"):
+            continue
+        case_file = Path(test_dir) / path
+        if not case_file.is_file():
+            continue
+        match = XNODE_MOCK_MODE_PATTERN.search(
+            case_file.read_text(encoding="utf-8", errors="replace"),
+        )
+        if match:
+            return match.group(1)
+    return ""
+
+
 def case_log_prefix(command):
     """Case-file part of a pytest log name (the part before the env hash)."""
     return shlex.split(command)[1].rsplit("/", 1)[-1].split("::", 1)[0]

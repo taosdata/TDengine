@@ -90,7 +90,7 @@ class TestFunctionNull:
 
     def function_for_null_data(self, dbname="testdb"):
 
-        function_names = ["abs" , "floor" , "ceil" , "round"]
+        function_names = ["abs" , "floor" , "ceil" , "ceiling" , "round"]
 
         for function_name in function_names:
 
@@ -245,6 +245,7 @@ class TestFunctionNull:
              - abs
              - floor
              - ceil
+             - ceiling
              - round 
              - sin
              - cos
@@ -259,6 +260,7 @@ class TestFunctionNull:
         Since: v3.0.0.0
 
         Labels: common,ci,integration,functional
+
         Jira: None
 
         History:
@@ -277,4 +279,62 @@ class TestFunctionNull:
         self.function_for_null_data()
 
         #tdSql.close()
+
+    def test_ceiling_decimal_and_ceil_consistency(self):
+        """Verify CEILING semantics for NULL, negative, DECIMAL and CEIL consistency.
+
+        1. Create a table with DECIMAL(10,2) and DOUBLE columns, insert positive, negative and NULL values.
+        2. Verify CEILING(NULL), CEILING(1.23) and CEILING(-1.23).
+        3. Verify DECIMAL input is rejected by CEILING and CEIL in the same way.
+        4. Verify CEILING equals CEIL for supported DOUBLE rows.
+
+        Since: v3.5.0.0
+
+        Labels: common,ci,integration,functional
+
+        Jira: None
+
+        History:
+            - 2026-12-01 Initial version for the CEILING synonym feature.
+        """
+        dbname = "testdb"
+        tdSql.prepare()
+        tdLog.printNoPrefix("==========step1:create table ==============")
+        tdSql.execute(f"use {dbname}")
+        tdSql.execute(
+            f"create table if not exists {dbname}.t_ceiling_consistency "
+            "(ts timestamp, c1 decimal(10,2), c2 double)"
+        )
+        tdSql.execute(
+            f"insert into {dbname}.t_ceiling_consistency values "
+            "( '2020-01-01 01:01:01.000', 1.23, 1.23 ) "
+            "( '2020-01-01 01:01:02.000', -1.23, -1.23 ) "
+            "( '2020-01-01 01:01:03.000', NULL, NULL )"
+        )
+
+        tdLog.printNoPrefix("==========step2:verify NULL handling ==============")
+        tdSql.query(f"select ceiling(NULL) from {dbname}.t_ceiling_consistency")
+        tdSql.checkRows(3)
+        tdSql.checkData(0, 0, None)
+
+        tdLog.printNoPrefix("==========step3:verify positive/negative literals ==============")
+        tdSql.query(f"select ceiling(1.23) from {dbname}.t_ceiling_consistency")
+        tdSql.checkData(0, 0, 2)
+        tdSql.query(f"select ceiling(-1.23) from {dbname}.t_ceiling_consistency")
+        tdSql.checkData(0, 0, -1)
+
+        tdLog.printNoPrefix("==========step4:verify DECIMAL consistency ==============")
+        # CEIL and CEILING share the same parameter rules: DECIMAL is rejected by both.
+        tdSql.error(f"select ceil(c1) from {dbname}.t_ceiling_consistency")
+        tdSql.error(f"select ceiling(c1) from {dbname}.t_ceiling_consistency")
+
+        tdLog.printNoPrefix("==========step5:verify CEILING equals CEIL ==============")
+        tdSql.query(
+            f"select ceiling(c2), ceil(c2) from {dbname}.t_ceiling_consistency order by ts"
+        )
+        tdSql.checkRows(3)
+        for col in (0, 1):
+            tdSql.checkData(0, col, 2.0)
+            tdSql.checkData(1, col, -1.0)
+            tdSql.checkData(2, col, None)
 

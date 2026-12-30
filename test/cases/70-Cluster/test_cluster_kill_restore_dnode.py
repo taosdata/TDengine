@@ -103,8 +103,6 @@ class TestClusterKillRestoreDnode:
         else:
             raise TimeoutError(f"restore transaction {tranId} did not finish after kill")
 
-        self.basic.restore_dnode_exec(2)
-
     def wait_restore_transaction(self, restore, timeout=60):
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:

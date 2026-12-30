@@ -657,7 +657,7 @@ SQL: select ts, c_money from fq03_src_p.public.all_types order by ts
 RESULT:
 ts|c_money
 2024-01-01 00:00:00+00:00|12.34
-2024-01-01 00:01:00+00:00|0
+2024-01-01 00:01:00+00:00|0.00
 2024-01-01 00:02:00+00:00|NULL
 ---
 ### CASE-01p[POS] STEP-022 QUERY

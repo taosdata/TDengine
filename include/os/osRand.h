@@ -33,6 +33,11 @@ extern "C" {
 void     taosSeedRand(uint32_t seed);
 uint32_t taosRand(void);
 uint32_t taosRandR(uint32_t* pSeed);
+// Thread-local, lock-free RNG. Use this instead of taosRand() on any per-write hot path that may be
+// called concurrently by many threads (e.g. per-vnode write/apply workers): glibc's rand() serializes
+// all callers through a single process-wide lock, which turns into a lock-convoy once the number of
+// concurrently-calling threads approaches the core count (see tsdbGetOrCreateTbData in tsdbMemTable.c).
+uint32_t taosRandTL(void);
 void     taosRandStr(char* str, int32_t size);
 void     taosRandStr2(char* str, int32_t size);
 

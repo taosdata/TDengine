@@ -87,7 +87,6 @@ static int create_topic() {
         taos_free_result(res);
         if (g_arguments->terminate) {
             infoPrint("%s\n", "user cancel , so exit testing.");
-            taos_free_result(res);
             closeBenchConn(conn);
             return -1;
         }

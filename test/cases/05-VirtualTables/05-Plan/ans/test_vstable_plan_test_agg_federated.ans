@@ -5,11 +5,11 @@ taos> explain verbose true select sum(local_v), sum(mysql_a_v), sum(mysql_b_v), 
 =======================================================================================================================================================================================
  -> Dynamic Query Control for Virtual Stable Agg (has_partition=0 batch_process_child=1 width=32)                                                                                     |
        Output: columns=4 width=32                                                                                                                                                     |
-    -> Data Exchange 2:1 (width=804)                                                                                                                                                  |
-          Output: columns=10 width=804                                                                                                                                                |
-       -> System Table Scan on ins_virtual_child_columns (columns=10 width=804)                                                                                                       |
-             Output: columns=10 width=804                                                                                                                                             |
-    -> Aggregate (functions=4 width=32 input_order=asc)                                                                                                                               |
+    -> Data Exchange 2:1 (width=805)                                                                                                                                                  |
+          Output: columns=11 width=805                                                                                                                                                |
+       -> System Table Scan on ins_virtual_child_columns (columns=11 width=805)                                                                                                       |
+             Output: columns=11 width=805                                                                                                                                             |
+    -> Aggregate (functions=4 width=32 input_order=unknown)                                                                                                                           |
           Output: columns=4 width=32 blocking=1                                                                                                                                       |
           Merge ResBlocks: True                                                                                                                                                       |
        -> Merge (columns=4 width=32 input_order=unknown output_order=unknown mode=merge)                                                                                              |
@@ -22,13 +22,13 @@ taos> explain verbose true select sum(local_v), sum(mysql_a_v), sum(mysql_b_v), 
                 -> Table Scan on vst_local_external (columns=5 width=24 order=[asc|1 desc|0] mode=ts_order data_load=sma)                                                             |
                       Output: columns=5 width=24                                                                                                                                      |
                       Time Range: [-9223372036854775808, 9223372036854775807]                                                                                                         |
-          -> Aggregate (functions=4 width=32 input_order=asc)                                                                                                                         |
+          -> Aggregate (functions=4 width=32 input_order=unknown)                                                                                                                     |
                 Output: columns=4 width=32 blocking=1                                                                                                                                 |
                 Merge ResBlocks: False                                                                                                                                                |
              -> Federated Scan on vt_window_batch_mysql_b. (mysql) (width=24)                                                                                                         |
                    Output: columns=5 width=24                                                                                                                                         |
                    Source: 127.0.0.1:13306 user=root                                                                                                                                  |
-          -> Aggregate (functions=4 width=32 input_order=asc)                                                                                                                         |
+          -> Aggregate (functions=4 width=32 input_order=unknown)                                                                                                                     |
                 Output: columns=4 width=32 blocking=1                                                                                                                                 |
                 Merge ResBlocks: False                                                                                                                                                |
              -> Federated Scan on vt_window_batch_pg. (postgresql) (width=24)                                                                                                         |
@@ -38,15 +38,15 @@ taos> explain verbose true select sum(local_v), sum(mysql_a_v), sum(mysql_b_v), 
 taos> explain verbose true select sum(mysql_v), max(scenario) from vt_window_federated_batch.vst_tag_federated;
                                                                                       QUERY_PLAN                                                                                      |
 =======================================================================================================================================================================================
- -> Aggregate (functions=2 width=12 input_order=asc)                                                                                                                                  |
+ -> Aggregate (functions=2 width=12 input_order=unknown)                                                                                                                              |
        Output: columns=2 width=12 blocking=1                                                                                                                                          |
        Merge ResBlocks: True                                                                                                                                                          |
     -> Dynamic Query Control for Virtual Stable Agg (has_partition=0 batch_process_child=0 width=12)                                                                                  |
           Output: columns=2 width=12                                                                                                                                                  |
-       -> Data Exchange 2:1 (width=804)                                                                                                                                               |
-             Output: columns=10 width=804                                                                                                                                             |
-          -> System Table Scan on ins_virtual_child_columns (columns=10 width=804)                                                                                                    |
-                Output: columns=10 width=804                                                                                                                                          |
+       -> Data Exchange 2:1 (width=805)                                                                                                                                               |
+             Output: columns=11 width=805                                                                                                                                             |
+          -> System Table Scan on ins_virtual_child_columns (columns=11 width=805)                                                                                                    |
+                Output: columns=11 width=805                                                                                                                                          |
        -> Data Exchange 2:1 (width=12)                                                                                                                                                |
              Output: columns=2 width=12                                                                                                                                               |
           -> Tag Scan on vst_tag_federated (pseudo_columns=2 width=12)                                                                                                                |
@@ -61,7 +61,7 @@ taos> explain verbose true select sum(mysql_v), max(scenario) from vt_window_fed
                 -> Table Scan on vst_tag_federated (columns=2 pseudo_columns=2 width=24 order=[asc|1 desc|0] mode=ts_order data_load=sma)                                             |
                       Output: columns=4 width=24                                                                                                                                      |
                       Time Range: [-9223372036854775808, 9223372036854775807]                                                                                                         |
-          -> Aggregate (functions=2 width=12 input_order=asc)                                                                                                                         |
+          -> Aggregate (functions=2 width=12 input_order=unknown)                                                                                                                     |
                 Output: columns=2 width=12 blocking=1                                                                                                                                 |
                 Merge ResBlocks: False                                                                                                                                                |
              -> Federated Scan on vt_window_batch_mysql_b. (mysql) (width=24)                                                                                                         |
@@ -75,10 +75,10 @@ taos> explain verbose true select sum(local_v), sum(mysql_a_v), sum(mysql_b_v), 
        Output: columns=4 width=32                                                                                                                                                     |
     -> Dynamic Query Control for Virtual Stable Agg (has_partition=1 batch_process_child=1 width=32)                                                                                  |
           Output: columns=4 width=32                                                                                                                                                  |
-       -> Data Exchange 2:1 (width=804)                                                                                                                                               |
-             Output: columns=10 width=804                                                                                                                                             |
-          -> System Table Scan on ins_virtual_child_columns (columns=10 width=804)                                                                                                    |
-                Output: columns=10 width=804                                                                                                                                          |
+       -> Data Exchange 2:1 (width=805)                                                                                                                                               |
+             Output: columns=11 width=805                                                                                                                                             |
+          -> System Table Scan on ins_virtual_child_columns (columns=11 width=805)                                                                                                    |
+                Output: columns=11 width=805                                                                                                                                          |
        -> Partition on Column scenario (width=12)                                                                                                                                     |
              Output: columns=2 width=12                                                                                                                                               |
              Partition Key: partitions=1                                                                                                                                              |
@@ -122,10 +122,10 @@ taos> explain verbose true select sum(mysql_v), max(scenario) from vt_window_fed
           Merge ResBlocks: True                                                                                                                                                       |
        -> Dynamic Query Control for Virtual Stable Agg (has_partition=1 batch_process_child=0 width=12)                                                                               |
              Output: columns=2 width=12                                                                                                                                               |
-          -> Data Exchange 2:1 (width=804)                                                                                                                                            |
-                Output: columns=10 width=804                                                                                                                                          |
-             -> System Table Scan on ins_virtual_child_columns (columns=10 width=804)                                                                                                 |
-                   Output: columns=10 width=804                                                                                                                                       |
+          -> Data Exchange 2:1 (width=805)                                                                                                                                            |
+                Output: columns=11 width=805                                                                                                                                          |
+             -> System Table Scan on ins_virtual_child_columns (columns=11 width=805)                                                                                                 |
+                   Output: columns=11 width=805                                                                                                                                       |
           -> Partition on Column scenario (width=12)                                                                                                                                  |
                 Output: columns=2 width=12                                                                                                                                            |
                 Partition Key: partitions=1                                                                                                                                           |
@@ -155,11 +155,11 @@ taos> explain verbose true select sum(mysql_a_v), sum(mysql_b_v), sum(postgres_v
 =======================================================================================================================================================================================
  -> Dynamic Query Control for Virtual Stable Agg (has_partition=0 batch_process_child=1 width=24)                                                                                     |
        Output: columns=3 width=24                                                                                                                                                     |
-    -> Data Exchange 2:1 (width=804)                                                                                                                                                  |
-          Output: columns=10 width=804                                                                                                                                                |
-       -> System Table Scan on ins_virtual_child_columns (columns=10 width=804)                                                                                                       |
-             Output: columns=10 width=804                                                                                                                                             |
-    -> Aggregate (functions=3 width=24 input_order=asc)                                                                                                                               |
+    -> Data Exchange 2:1 (width=805)                                                                                                                                                  |
+          Output: columns=11 width=805                                                                                                                                                |
+       -> System Table Scan on ins_virtual_child_columns (columns=11 width=805)                                                                                                       |
+             Output: columns=11 width=805                                                                                                                                             |
+    -> Aggregate (functions=3 width=24 input_order=unknown)                                                                                                                           |
           Output: columns=3 width=24 blocking=1                                                                                                                                       |
           Merge ResBlocks: True                                                                                                                                                       |
        -> Merge (columns=3 width=24 input_order=unknown output_order=unknown mode=merge)                                                                                              |
@@ -172,19 +172,19 @@ taos> explain verbose true select sum(mysql_a_v), sum(mysql_b_v), sum(postgres_v
                 -> Table Scan on vst_mixed_sources (columns=4 width=20 order=[asc|1 desc|0] mode=ts_order data_load=sma)                                                              |
                       Output: columns=4 width=20                                                                                                                                      |
                       Time Range: [-9223372036854775808, 9223372036854775807]                                                                                                         |
-          -> Aggregate (functions=3 width=24 input_order=asc)                                                                                                                         |
+          -> Aggregate (functions=3 width=24 input_order=unknown)                                                                                                                     |
                 Output: columns=3 width=24 blocking=1                                                                                                                                 |
                 Merge ResBlocks: False                                                                                                                                                |
              -> Federated Scan on vt_window_batch_mysql_b. (mysql) (width=20)                                                                                                         |
                    Output: columns=4 width=20                                                                                                                                         |
                    Source: 127.0.0.1:13306 user=root                                                                                                                                  |
-          -> Aggregate (functions=3 width=24 input_order=asc)                                                                                                                         |
+          -> Aggregate (functions=3 width=24 input_order=unknown)                                                                                                                     |
                 Output: columns=3 width=24 blocking=1                                                                                                                                 |
                 Merge ResBlocks: False                                                                                                                                                |
              -> Federated Scan on vt_window_batch_pg. (postgresql) (width=20)                                                                                                         |
                    Output: columns=4 width=20                                                                                                                                         |
                    Source: 127.0.0.1:15434 user=postgres                                                                                                                              |
-          -> Aggregate (functions=3 width=24 input_order=asc)                                                                                                                         |
+          -> Aggregate (functions=3 width=24 input_order=unknown)                                                                                                                     |
                 Output: columns=3 width=24 blocking=1                                                                                                                                 |
                 Merge ResBlocks: False                                                                                                                                                |
              -> Federated Scan on vt_window_batch_mysql_a. (mysql) (width=20)                                                                                                         |
@@ -196,11 +196,11 @@ taos> explain verbose true select sum(local_v), sum(empty_v) from vt_window_fede
 =======================================================================================================================================================================================
  -> Dynamic Query Control for Virtual Stable Agg (has_partition=0 batch_process_child=1 width=16)                                                                                     |
        Output: columns=2 width=16                                                                                                                                                     |
-    -> Data Exchange 2:1 (width=804)                                                                                                                                                  |
-          Output: columns=10 width=804                                                                                                                                                |
-       -> System Table Scan on ins_virtual_child_columns (columns=10 width=804)                                                                                                       |
-             Output: columns=10 width=804                                                                                                                                             |
-    -> Aggregate (functions=2 width=16 input_order=asc)                                                                                                                               |
+    -> Data Exchange 2:1 (width=805)                                                                                                                                                  |
+          Output: columns=11 width=805                                                                                                                                                |
+       -> System Table Scan on ins_virtual_child_columns (columns=11 width=805)                                                                                                       |
+             Output: columns=11 width=805                                                                                                                                             |
+    -> Aggregate (functions=2 width=16 input_order=unknown)                                                                                                                           |
           Output: columns=2 width=16 blocking=1                                                                                                                                       |
           Merge ResBlocks: True                                                                                                                                                       |
        -> Merge (columns=2 width=16 input_order=unknown output_order=unknown mode=merge)                                                                                              |
@@ -213,7 +213,7 @@ taos> explain verbose true select sum(local_v), sum(empty_v) from vt_window_fede
                 -> Table Scan on vst_empty_branch (columns=3 width=16 order=[asc|1 desc|0] mode=ts_order data_load=sma)                                                               |
                       Output: columns=3 width=16                                                                                                                                      |
                       Time Range: [-9223372036854775808, 9223372036854775807]                                                                                                         |
-          -> Aggregate (functions=2 width=16 input_order=asc)                                                                                                                         |
+          -> Aggregate (functions=2 width=16 input_order=unknown)                                                                                                                     |
                 Output: columns=2 width=16 blocking=1                                                                                                                                 |
                 Merge ResBlocks: False                                                                                                                                                |
              -> Federated Scan on vt_window_batch_mysql_a. (mysql) (width=16)                                                                                                         |
@@ -225,11 +225,11 @@ taos> explain verbose true select sum(source_v) from vt_window_federated_batch.v
 =======================================================================================================================================================================================
  -> Dynamic Query Control for Virtual Stable Agg (has_partition=0 batch_process_child=1 width=8)                                                                                      |
        Output: columns=1 width=8                                                                                                                                                      |
-    -> Data Exchange 2:1 (width=804)                                                                                                                                                  |
-          Output: columns=10 width=804                                                                                                                                                |
-       -> System Table Scan on ins_virtual_child_columns (columns=10 width=804)                                                                                                       |
-             Output: columns=10 width=804                                                                                                                                             |
-    -> Aggregate (functions=1 width=8 input_order=asc)                                                                                                                                |
+    -> Data Exchange 2:1 (width=805)                                                                                                                                                  |
+          Output: columns=11 width=805                                                                                                                                                |
+       -> System Table Scan on ins_virtual_child_columns (columns=11 width=805)                                                                                                       |
+             Output: columns=11 width=805                                                                                                                                             |
+    -> Aggregate (functions=1 width=8 input_order=unknown)                                                                                                                            |
           Output: columns=1 width=8 blocking=1                                                                                                                                        |
           Merge ResBlocks: True                                                                                                                                                       |
        -> Merge (columns=1 width=8 input_order=unknown output_order=unknown mode=merge)                                                                                               |
@@ -242,7 +242,7 @@ taos> explain verbose true select sum(source_v) from vt_window_federated_batch.v
                 -> Table Scan on vst_single_source (columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=sma)                                                              |
                       Output: columns=2 width=12                                                                                                                                      |
                       Time Range: [-9223372036854775808, 9223372036854775807]                                                                                                         |
-          -> Aggregate (functions=1 width=8 input_order=asc)                                                                                                                          |
+          -> Aggregate (functions=1 width=8 input_order=unknown)                                                                                                                      |
                 Output: columns=1 width=8 blocking=1                                                                                                                                  |
                 Merge ResBlocks: False                                                                                                                                                |
              -> Federated Scan on vt_window_batch_mysql_a. (mysql) (width=12)                                                                                                         |
@@ -254,11 +254,11 @@ taos> explain verbose true select sum(primary_v), sum(aux_v) from vt_window_fede
 =======================================================================================================================================================================================
  -> Dynamic Query Control for Virtual Stable Agg (has_partition=0 batch_process_child=1 width=16)                                                                                     |
        Output: columns=2 width=16                                                                                                                                                     |
-    -> Data Exchange 2:1 (width=804)                                                                                                                                                  |
-          Output: columns=10 width=804                                                                                                                                                |
-       -> System Table Scan on ins_virtual_child_columns (columns=10 width=804)                                                                                                       |
-             Output: columns=10 width=804                                                                                                                                             |
-    -> Aggregate (functions=2 width=16 input_order=asc)                                                                                                                               |
+    -> Data Exchange 2:1 (width=805)                                                                                                                                                  |
+          Output: columns=11 width=805                                                                                                                                                |
+       -> System Table Scan on ins_virtual_child_columns (columns=11 width=805)                                                                                                       |
+             Output: columns=11 width=805                                                                                                                                             |
+    -> Aggregate (functions=2 width=16 input_order=unknown)                                                                                                                           |
           Output: columns=2 width=16 blocking=1                                                                                                                                       |
           Merge ResBlocks: True                                                                                                                                                       |
        -> Merge (columns=2 width=16 input_order=unknown output_order=unknown mode=merge)                                                                                              |
@@ -271,7 +271,7 @@ taos> explain verbose true select sum(primary_v), sum(aux_v) from vt_window_fede
                 -> Table Scan on vst_same_source (columns=3 width=16 order=[asc|1 desc|0] mode=ts_order data_load=sma)                                                                |
                       Output: columns=3 width=16                                                                                                                                      |
                       Time Range: [-9223372036854775808, 9223372036854775807]                                                                                                         |
-          -> Aggregate (functions=2 width=16 input_order=asc)                                                                                                                         |
+          -> Aggregate (functions=2 width=16 input_order=unknown)                                                                                                                     |
                 Output: columns=2 width=16 blocking=1                                                                                                                                 |
                 Merge ResBlocks: False                                                                                                                                                |
              -> Federated Scan on vt_window_batch_mysql_a. (mysql) (width=16)                                                                                                         |
@@ -283,11 +283,11 @@ taos> explain verbose true select avg(mysql_a_v), avg(mysql_b_v), avg(postgres_v
 =======================================================================================================================================================================================
  -> Dynamic Query Control for Virtual Stable Agg (has_partition=0 batch_process_child=1 width=24)                                                                                     |
        Output: columns=3 width=24                                                                                                                                                     |
-    -> Data Exchange 2:1 (width=804)                                                                                                                                                  |
-          Output: columns=10 width=804                                                                                                                                                |
-       -> System Table Scan on ins_virtual_child_columns (columns=10 width=804)                                                                                                       |
-             Output: columns=10 width=804                                                                                                                                             |
-    -> Aggregate (functions=3 width=24 input_order=asc)                                                                                                                               |
+    -> Data Exchange 2:1 (width=805)                                                                                                                                                  |
+          Output: columns=11 width=805                                                                                                                                                |
+       -> System Table Scan on ins_virtual_child_columns (columns=11 width=805)                                                                                                       |
+             Output: columns=11 width=805                                                                                                                                             |
+    -> Aggregate (functions=3 width=24 input_order=unknown)                                                                                                                           |
           Output: columns=3 width=24 blocking=1                                                                                                                                       |
           Merge ResBlocks: True                                                                                                                                                       |
        -> Merge (columns=3 width=174 input_order=unknown output_order=unknown mode=merge)                                                                                             |
@@ -300,19 +300,19 @@ taos> explain verbose true select avg(mysql_a_v), avg(mysql_b_v), avg(postgres_v
                 -> Table Scan on vst_mixed_sources (columns=4 width=20 order=[asc|1 desc|0] mode=ts_order data_load=data)                                                             |
                       Output: columns=4 width=20                                                                                                                                      |
                       Time Range: [-9223372036854775808, 9223372036854775807]                                                                                                         |
-          -> Aggregate (functions=3 width=174 input_order=asc)                                                                                                                        |
+          -> Aggregate (functions=3 width=174 input_order=unknown)                                                                                                                    |
                 Output: columns=3 width=174 blocking=1                                                                                                                                |
                 Merge ResBlocks: False                                                                                                                                                |
              -> Federated Scan on vt_window_batch_mysql_b. (mysql) (width=20)                                                                                                         |
                    Output: columns=4 width=20                                                                                                                                         |
                    Source: 127.0.0.1:13306 user=root                                                                                                                                  |
-          -> Aggregate (functions=3 width=174 input_order=asc)                                                                                                                        |
+          -> Aggregate (functions=3 width=174 input_order=unknown)                                                                                                                    |
                 Output: columns=3 width=174 blocking=1                                                                                                                                |
                 Merge ResBlocks: False                                                                                                                                                |
              -> Federated Scan on vt_window_batch_pg. (postgresql) (width=20)                                                                                                         |
                    Output: columns=4 width=20                                                                                                                                         |
                    Source: 127.0.0.1:15434 user=postgres                                                                                                                              |
-          -> Aggregate (functions=3 width=174 input_order=asc)                                                                                                                        |
+          -> Aggregate (functions=3 width=174 input_order=unknown)                                                                                                                    |
                 Output: columns=3 width=174 blocking=1                                                                                                                                |
                 Merge ResBlocks: False                                                                                                                                                |
              -> Federated Scan on vt_window_batch_mysql_a. (mysql) (width=20)                                                                                                         |
@@ -326,10 +326,10 @@ taos> explain verbose true select sum(mysql_a_v), sum(mysql_b_v), sum(postgres_v
        Output: columns=3 width=24                                                                                                                                                     |
     -> Dynamic Query Control for Virtual Stable Agg (has_partition=1 batch_process_child=1 width=24)                                                                                  |
           Output: columns=3 width=24                                                                                                                                                  |
-       -> Data Exchange 2:1 (width=804)                                                                                                                                               |
-             Output: columns=10 width=804                                                                                                                                             |
-          -> System Table Scan on ins_virtual_child_columns (columns=10 width=804)                                                                                                    |
-                Output: columns=10 width=804                                                                                                                                          |
+       -> Data Exchange 2:1 (width=805)                                                                                                                                               |
+             Output: columns=11 width=805                                                                                                                                             |
+          -> System Table Scan on ins_virtual_child_columns (columns=11 width=805)                                                                                                    |
+                Output: columns=11 width=805                                                                                                                                          |
        -> Partition on Column scenario (width=12)                                                                                                                                     |
              Output: columns=2 width=12                                                                                                                                               |
              Partition Key: partitions=1                                                                                                                                              |
@@ -378,11 +378,11 @@ taos> explain verbose true select round(apercentile(mysql_a_v, 50)) from vt_wind
        Merge ResBlocks: True                                                                                                                                                          |
     -> Dynamic Query Control for Virtual Stable Agg (has_partition=0 batch_process_child=1 width=8)                                                                                   |
           Output: columns=1 width=8                                                                                                                                                   |
-       -> Data Exchange 2:1 (width=804)                                                                                                                                               |
-             Output: columns=10 width=804                                                                                                                                             |
-          -> System Table Scan on ins_virtual_child_columns (columns=10 width=804)                                                                                                    |
-                Output: columns=10 width=804                                                                                                                                          |
-       -> Aggregate (functions=1 width=8 input_order=asc)                                                                                                                             |
+       -> Data Exchange 2:1 (width=805)                                                                                                                                               |
+             Output: columns=11 width=805                                                                                                                                             |
+          -> System Table Scan on ins_virtual_child_columns (columns=11 width=805)                                                                                                    |
+                Output: columns=11 width=805                                                                                                                                          |
+       -> Aggregate (functions=1 width=8 input_order=unknown)                                                                                                                         |
              Output: columns=1 width=8 blocking=1                                                                                                                                     |
              Merge ResBlocks: True                                                                                                                                                    |
           -> Merge (columns=1 width=9330 input_order=unknown output_order=unknown mode=merge)                                                                                         |
@@ -395,19 +395,19 @@ taos> explain verbose true select round(apercentile(mysql_a_v, 50)) from vt_wind
                    -> Table Scan on vst_mixed_sources (columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)                                                          |
                          Output: columns=2 width=12                                                                                                                                   |
                          Time Range: [-9223372036854775808, 9223372036854775807]                                                                                                      |
-             -> Aggregate (functions=1 width=9330 input_order=asc)                                                                                                                    |
+             -> Aggregate (functions=1 width=9330 input_order=unknown)                                                                                                                |
                    Output: columns=1 width=9330 blocking=1                                                                                                                            |
                    Merge ResBlocks: False                                                                                                                                             |
                 -> Federated Scan on vt_window_batch_mysql_b. (mysql) (width=12)                                                                                                      |
                       Output: columns=2 width=12                                                                                                                                      |
                       Source: 127.0.0.1:13306 user=root                                                                                                                               |
-             -> Aggregate (functions=1 width=9330 input_order=asc)                                                                                                                    |
+             -> Aggregate (functions=1 width=9330 input_order=unknown)                                                                                                                |
                    Output: columns=1 width=9330 blocking=1                                                                                                                            |
                    Merge ResBlocks: False                                                                                                                                             |
                 -> Federated Scan on vt_window_batch_pg. (postgresql) (width=12)                                                                                                      |
                       Output: columns=2 width=12                                                                                                                                      |
                       Source: 127.0.0.1:15434 user=postgres                                                                                                                           |
-             -> Aggregate (functions=1 width=9330 input_order=asc)                                                                                                                    |
+             -> Aggregate (functions=1 width=9330 input_order=unknown)                                                                                                                |
                    Output: columns=1 width=9330 blocking=1                                                                                                                            |
                    Merge ResBlocks: False                                                                                                                                             |
                 -> Federated Scan on vt_window_batch_mysql_a. (mysql) (width=12)                                                                                                      |
@@ -419,11 +419,11 @@ taos> explain verbose true select top(mysql_a_v, 2) from vt_window_federated_bat
 =======================================================================================================================================================================================
  -> Dynamic Query Control for Virtual Stable Agg (has_partition=0 batch_process_child=1 width=4)                                                                                      |
        Output: columns=1 width=4                                                                                                                                                      |
-    -> Data Exchange 2:1 (width=804)                                                                                                                                                  |
-          Output: columns=10 width=804                                                                                                                                                |
-       -> System Table Scan on ins_virtual_child_columns (columns=10 width=804)                                                                                                       |
-             Output: columns=10 width=804                                                                                                                                             |
-    -> Aggregate (functions=1 width=4 input_order=asc)                                                                                                                                |
+    -> Data Exchange 2:1 (width=805)                                                                                                                                                  |
+          Output: columns=11 width=805                                                                                                                                                |
+       -> System Table Scan on ins_virtual_child_columns (columns=11 width=805)                                                                                                       |
+             Output: columns=11 width=805                                                                                                                                             |
+    -> Aggregate (functions=1 width=4 input_order=unknown)                                                                                                                            |
           Output: columns=1 width=4 blocking=1                                                                                                                                        |
           Merge ResBlocks: True                                                                                                                                                       |
        -> Merge (columns=1 width=4 input_order=unknown output_order=unknown mode=merge)                                                                                               |
@@ -436,19 +436,19 @@ taos> explain verbose true select top(mysql_a_v, 2) from vt_window_federated_bat
                 -> Table Scan on vst_mixed_sources (columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)                                                             |
                       Output: columns=2 width=12                                                                                                                                      |
                       Time Range: [-9223372036854775808, 9223372036854775807]                                                                                                         |
-          -> Aggregate (functions=1 width=4 input_order=asc)                                                                                                                          |
+          -> Aggregate (functions=1 width=4 input_order=unknown)                                                                                                                      |
                 Output: columns=1 width=4 blocking=1                                                                                                                                  |
                 Merge ResBlocks: False                                                                                                                                                |
              -> Federated Scan on vt_window_batch_mysql_b. (mysql) (width=12)                                                                                                         |
                    Output: columns=2 width=12                                                                                                                                         |
                    Source: 127.0.0.1:13306 user=root                                                                                                                                  |
-          -> Aggregate (functions=1 width=4 input_order=asc)                                                                                                                          |
+          -> Aggregate (functions=1 width=4 input_order=unknown)                                                                                                                      |
                 Output: columns=1 width=4 blocking=1                                                                                                                                  |
                 Merge ResBlocks: False                                                                                                                                                |
              -> Federated Scan on vt_window_batch_pg. (postgresql) (width=12)                                                                                                         |
                    Output: columns=2 width=12                                                                                                                                         |
                    Source: 127.0.0.1:15434 user=postgres                                                                                                                              |
-          -> Aggregate (functions=1 width=4 input_order=asc)                                                                                                                          |
+          -> Aggregate (functions=1 width=4 input_order=unknown)                                                                                                                      |
                 Output: columns=1 width=4 blocking=1                                                                                                                                  |
                 Merge ResBlocks: False                                                                                                                                                |
              -> Federated Scan on vt_window_batch_mysql_a. (mysql) (width=12)                                                                                                         |
@@ -460,11 +460,11 @@ taos> explain verbose true select bottom(postgres_v, 2) from vt_window_federated
 =======================================================================================================================================================================================
  -> Dynamic Query Control for Virtual Stable Agg (has_partition=0 batch_process_child=1 width=4)                                                                                      |
        Output: columns=1 width=4                                                                                                                                                      |
-    -> Data Exchange 2:1 (width=804)                                                                                                                                                  |
-          Output: columns=10 width=804                                                                                                                                                |
-       -> System Table Scan on ins_virtual_child_columns (columns=10 width=804)                                                                                                       |
-             Output: columns=10 width=804                                                                                                                                             |
-    -> Aggregate (functions=1 width=4 input_order=asc)                                                                                                                                |
+    -> Data Exchange 2:1 (width=805)                                                                                                                                                  |
+          Output: columns=11 width=805                                                                                                                                                |
+       -> System Table Scan on ins_virtual_child_columns (columns=11 width=805)                                                                                                       |
+             Output: columns=11 width=805                                                                                                                                             |
+    -> Aggregate (functions=1 width=4 input_order=unknown)                                                                                                                            |
           Output: columns=1 width=4 blocking=1                                                                                                                                        |
           Merge ResBlocks: True                                                                                                                                                       |
        -> Merge (columns=1 width=4 input_order=unknown output_order=unknown mode=merge)                                                                                               |
@@ -477,19 +477,19 @@ taos> explain verbose true select bottom(postgres_v, 2) from vt_window_federated
                 -> Table Scan on vst_mixed_sources (columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)                                                             |
                       Output: columns=2 width=12                                                                                                                                      |
                       Time Range: [-9223372036854775808, 9223372036854775807]                                                                                                         |
-          -> Aggregate (functions=1 width=4 input_order=asc)                                                                                                                          |
+          -> Aggregate (functions=1 width=4 input_order=unknown)                                                                                                                      |
                 Output: columns=1 width=4 blocking=1                                                                                                                                  |
                 Merge ResBlocks: False                                                                                                                                                |
              -> Federated Scan on vt_window_batch_mysql_b. (mysql) (width=12)                                                                                                         |
                    Output: columns=2 width=12                                                                                                                                         |
                    Source: 127.0.0.1:13306 user=root                                                                                                                                  |
-          -> Aggregate (functions=1 width=4 input_order=asc)                                                                                                                          |
+          -> Aggregate (functions=1 width=4 input_order=unknown)                                                                                                                      |
                 Output: columns=1 width=4 blocking=1                                                                                                                                  |
                 Merge ResBlocks: False                                                                                                                                                |
              -> Federated Scan on vt_window_batch_pg. (postgresql) (width=12)                                                                                                         |
                    Output: columns=2 width=12                                                                                                                                         |
                    Source: 127.0.0.1:15434 user=postgres                                                                                                                              |
-          -> Aggregate (functions=1 width=4 input_order=asc)                                                                                                                          |
+          -> Aggregate (functions=1 width=4 input_order=unknown)                                                                                                                      |
                 Output: columns=1 width=4 blocking=1                                                                                                                                  |
                 Merge ResBlocks: False                                                                                                                                                |
              -> Federated Scan on vt_window_batch_mysql_a. (mysql) (width=12)                                                                                                         |
@@ -501,11 +501,11 @@ taos> explain verbose true select first(*) from vt_window_federated_batch.vst_mi
 =======================================================================================================================================================================================
  -> Dynamic Query Control for Virtual Stable Agg (has_partition=0 batch_process_child=1 width=24)                                                                                     |
        Output: columns=5 width=24                                                                                                                                                     |
-    -> Data Exchange 2:1 (width=804)                                                                                                                                                  |
-          Output: columns=10 width=804                                                                                                                                                |
-       -> System Table Scan on ins_virtual_child_columns (columns=10 width=804)                                                                                                       |
-             Output: columns=10 width=804                                                                                                                                             |
-    -> Aggregate (functions=5 width=24 input_order=asc)                                                                                                                               |
+    -> Data Exchange 2:1 (width=805)                                                                                                                                                  |
+          Output: columns=11 width=805                                                                                                                                                |
+       -> System Table Scan on ins_virtual_child_columns (columns=11 width=805)                                                                                                       |
+             Output: columns=11 width=805                                                                                                                                             |
+    -> Aggregate (functions=5 width=24 input_order=unknown)                                                                                                                           |
           Output: columns=5 width=24 blocking=1                                                                                                                                       |
           Merge ResBlocks: True                                                                                                                                                       |
        -> Merge (columns=5 width=474 input_order=unknown output_order=unknown mode=merge)                                                                                             |
@@ -518,19 +518,19 @@ taos> explain verbose true select first(*) from vt_window_federated_batch.vst_mi
                 -> Table Scan on vst_mixed_sources (columns=5 width=24 order=[asc|1 desc|0] mode=ts_order data_load=data)                                                             |
                       Output: columns=5 width=24                                                                                                                                      |
                       Time Range: [-9223372036854775808, 9223372036854775807]                                                                                                         |
-          -> Aggregate (functions=5 width=474 input_order=asc)                                                                                                                        |
+          -> Aggregate (functions=5 width=474 input_order=unknown)                                                                                                                    |
                 Output: columns=5 width=474 blocking=1                                                                                                                                |
                 Merge ResBlocks: False                                                                                                                                                |
              -> Federated Scan on vt_window_batch_mysql_b. (mysql) (width=24)                                                                                                         |
                    Output: columns=5 width=24                                                                                                                                         |
                    Source: 127.0.0.1:13306 user=root                                                                                                                                  |
-          -> Aggregate (functions=5 width=474 input_order=asc)                                                                                                                        |
+          -> Aggregate (functions=5 width=474 input_order=unknown)                                                                                                                    |
                 Output: columns=5 width=474 blocking=1                                                                                                                                |
                 Merge ResBlocks: False                                                                                                                                                |
              -> Federated Scan on vt_window_batch_pg. (postgresql) (width=24)                                                                                                         |
                    Output: columns=5 width=24                                                                                                                                         |
                    Source: 127.0.0.1:15434 user=postgres                                                                                                                              |
-          -> Aggregate (functions=5 width=474 input_order=asc)                                                                                                                        |
+          -> Aggregate (functions=5 width=474 input_order=unknown)                                                                                                                    |
                 Output: columns=5 width=474 blocking=1                                                                                                                                |
                 Merge ResBlocks: False                                                                                                                                                |
              -> Federated Scan on vt_window_batch_mysql_a. (mysql) (width=24)                                                                                                         |
@@ -542,11 +542,11 @@ taos> explain verbose true select last_row(*) from vt_window_federated_batch.vst
 =======================================================================================================================================================================================
  -> Dynamic Query Control for Virtual Stable Agg (has_partition=0 batch_process_child=1 width=24)                                                                                     |
        Output: columns=5 width=24                                                                                                                                                     |
-    -> Data Exchange 2:1 (width=804)                                                                                                                                                  |
-          Output: columns=10 width=804                                                                                                                                                |
-       -> System Table Scan on ins_virtual_child_columns (columns=10 width=804)                                                                                                       |
-             Output: columns=10 width=804                                                                                                                                             |
-    -> Aggregate (functions=5 width=24 input_order=asc)                                                                                                                               |
+    -> Data Exchange 2:1 (width=805)                                                                                                                                                  |
+          Output: columns=11 width=805                                                                                                                                                |
+       -> System Table Scan on ins_virtual_child_columns (columns=11 width=805)                                                                                                       |
+             Output: columns=11 width=805                                                                                                                                             |
+    -> Aggregate (functions=5 width=24 input_order=unknown)                                                                                                                           |
           Output: columns=5 width=24 blocking=1                                                                                                                                       |
           Merge ResBlocks: True                                                                                                                                                       |
        -> Merge (columns=5 width=474 input_order=unknown output_order=unknown mode=merge)                                                                                             |
@@ -559,19 +559,19 @@ taos> explain verbose true select last_row(*) from vt_window_federated_batch.vst
                 -> Table Scan on vst_mixed_sources (columns=5 width=24 order=[asc|0 desc|1] mode=ts_order data_load=data)                                                             |
                       Output: columns=5 width=24                                                                                                                                      |
                       Time Range: [-9223372036854775808, 9223372036854775807]                                                                                                         |
-          -> Aggregate (functions=5 width=474 input_order=asc)                                                                                                                        |
+          -> Aggregate (functions=5 width=474 input_order=unknown)                                                                                                                    |
                 Output: columns=5 width=474 blocking=1                                                                                                                                |
                 Merge ResBlocks: False                                                                                                                                                |
              -> Federated Scan on vt_window_batch_mysql_b. (mysql) (width=24)                                                                                                         |
                    Output: columns=5 width=24                                                                                                                                         |
                    Source: 127.0.0.1:13306 user=root                                                                                                                                  |
-          -> Aggregate (functions=5 width=474 input_order=asc)                                                                                                                        |
+          -> Aggregate (functions=5 width=474 input_order=unknown)                                                                                                                    |
                 Output: columns=5 width=474 blocking=1                                                                                                                                |
                 Merge ResBlocks: False                                                                                                                                                |
              -> Federated Scan on vt_window_batch_pg. (postgresql) (width=24)                                                                                                         |
                    Output: columns=5 width=24                                                                                                                                         |
                    Source: 127.0.0.1:15434 user=postgres                                                                                                                              |
-          -> Aggregate (functions=5 width=474 input_order=asc)                                                                                                                        |
+          -> Aggregate (functions=5 width=474 input_order=unknown)                                                                                                                    |
                 Output: columns=5 width=474 blocking=1                                                                                                                                |
                 Merge ResBlocks: False                                                                                                                                                |
              -> Federated Scan on vt_window_batch_mysql_a. (mysql) (width=24)                                                                                                         |
@@ -583,11 +583,11 @@ taos> explain verbose true select min(ts), max(ts) from vt_window_federated_batc
 =======================================================================================================================================================================================
  -> Dynamic Query Control for Virtual Stable Agg (has_partition=0 batch_process_child=1 width=16)                                                                                     |
        Output: columns=2 width=16                                                                                                                                                     |
-    -> Data Exchange 2:1 (width=804)                                                                                                                                                  |
-          Output: columns=10 width=804                                                                                                                                                |
-       -> System Table Scan on ins_virtual_child_columns (columns=10 width=804)                                                                                                       |
-             Output: columns=10 width=804                                                                                                                                             |
-    -> Aggregate (functions=2 width=16 input_order=asc)                                                                                                                               |
+    -> Data Exchange 2:1 (width=805)                                                                                                                                                  |
+          Output: columns=11 width=805                                                                                                                                                |
+       -> System Table Scan on ins_virtual_child_columns (columns=11 width=805)                                                                                                       |
+             Output: columns=11 width=805                                                                                                                                             |
+    -> Aggregate (functions=2 width=16 input_order=unknown)                                                                                                                           |
           Output: columns=2 width=16 blocking=1                                                                                                                                       |
           Merge ResBlocks: True                                                                                                                                                       |
        -> Merge (columns=2 width=16 input_order=unknown output_order=unknown mode=merge)                                                                                              |
@@ -600,19 +600,19 @@ taos> explain verbose true select min(ts), max(ts) from vt_window_federated_batc
                 -> Table Scan on vst_mixed_sources (columns=1 width=8 order=[asc|1 desc|0] mode=ts_order data_load=sma)                                                               |
                       Output: columns=1 width=8                                                                                                                                       |
                       Time Range: [-9223372036854775808, 9223372036854775807]                                                                                                         |
-          -> Aggregate (functions=2 width=16 input_order=asc)                                                                                                                         |
+          -> Aggregate (functions=2 width=16 input_order=unknown)                                                                                                                     |
                 Output: columns=2 width=16 blocking=1                                                                                                                                 |
                 Merge ResBlocks: False                                                                                                                                                |
              -> Federated Scan on vt_window_batch_mysql_b. (mysql) (width=8)                                                                                                          |
                    Output: columns=1 width=8                                                                                                                                          |
                    Source: 127.0.0.1:13306 user=root                                                                                                                                  |
-          -> Aggregate (functions=2 width=16 input_order=asc)                                                                                                                         |
+          -> Aggregate (functions=2 width=16 input_order=unknown)                                                                                                                     |
                 Output: columns=2 width=16 blocking=1                                                                                                                                 |
                 Merge ResBlocks: False                                                                                                                                                |
              -> Federated Scan on vt_window_batch_pg. (postgresql) (width=8)                                                                                                          |
                    Output: columns=1 width=8                                                                                                                                          |
                    Source: 127.0.0.1:15434 user=postgres                                                                                                                              |
-          -> Aggregate (functions=2 width=16 input_order=asc)                                                                                                                         |
+          -> Aggregate (functions=2 width=16 input_order=unknown)                                                                                                                     |
                 Output: columns=2 width=16 blocking=1                                                                                                                                 |
                 Merge ResBlocks: False                                                                                                                                                |
              -> Federated Scan on vt_window_batch_mysql_a. (mysql) (width=8)                                                                                                          |
@@ -624,11 +624,11 @@ taos> explain verbose true select hyperloglog(mysql_b_v) from vt_window_federate
 =======================================================================================================================================================================================
  -> Dynamic Query Control for Virtual Stable Agg (has_partition=0 batch_process_child=1 width=8)                                                                                      |
        Output: columns=1 width=8                                                                                                                                                      |
-    -> Data Exchange 2:1 (width=804)                                                                                                                                                  |
-          Output: columns=10 width=804                                                                                                                                                |
-       -> System Table Scan on ins_virtual_child_columns (columns=10 width=804)                                                                                                       |
-             Output: columns=10 width=804                                                                                                                                             |
-    -> Aggregate (functions=1 width=8 input_order=asc)                                                                                                                                |
+    -> Data Exchange 2:1 (width=805)                                                                                                                                                  |
+          Output: columns=11 width=805                                                                                                                                                |
+       -> System Table Scan on ins_virtual_child_columns (columns=11 width=805)                                                                                                       |
+             Output: columns=11 width=805                                                                                                                                             |
+    -> Aggregate (functions=1 width=8 input_order=unknown)                                                                                                                            |
           Output: columns=1 width=8 blocking=1                                                                                                                                        |
           Merge ResBlocks: True                                                                                                                                                       |
        -> Merge (columns=1 width=32018 input_order=unknown output_order=unknown mode=merge)                                                                                           |
@@ -641,19 +641,19 @@ taos> explain verbose true select hyperloglog(mysql_b_v) from vt_window_federate
                 -> Table Scan on vst_mixed_sources (columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)                                                             |
                       Output: columns=2 width=12                                                                                                                                      |
                       Time Range: [-9223372036854775808, 9223372036854775807]                                                                                                         |
-          -> Aggregate (functions=1 width=32018 input_order=asc)                                                                                                                      |
+          -> Aggregate (functions=1 width=32018 input_order=unknown)                                                                                                                  |
                 Output: columns=1 width=32018 blocking=1                                                                                                                              |
                 Merge ResBlocks: False                                                                                                                                                |
              -> Federated Scan on vt_window_batch_mysql_b. (mysql) (width=12)                                                                                                         |
                    Output: columns=2 width=12                                                                                                                                         |
                    Source: 127.0.0.1:13306 user=root                                                                                                                                  |
-          -> Aggregate (functions=1 width=32018 input_order=asc)                                                                                                                      |
+          -> Aggregate (functions=1 width=32018 input_order=unknown)                                                                                                                  |
                 Output: columns=1 width=32018 blocking=1                                                                                                                              |
                 Merge ResBlocks: False                                                                                                                                                |
              -> Federated Scan on vt_window_batch_pg. (postgresql) (width=12)                                                                                                         |
                    Output: columns=2 width=12                                                                                                                                         |
                    Source: 127.0.0.1:15434 user=postgres                                                                                                                              |
-          -> Aggregate (functions=1 width=32018 input_order=asc)                                                                                                                      |
+          -> Aggregate (functions=1 width=32018 input_order=unknown)                                                                                                                  |
                 Output: columns=1 width=32018 blocking=1                                                                                                                              |
                 Merge ResBlocks: False                                                                                                                                                |
              -> Federated Scan on vt_window_batch_mysql_a. (mysql) (width=12)                                                                                                         |
@@ -665,11 +665,11 @@ taos> explain verbose true select corr(state_col, mysql_a_v) from vt_window_fede
 =======================================================================================================================================================================================
  -> Dynamic Query Control for Virtual Stable Agg (has_partition=0 batch_process_child=1 width=8)                                                                                      |
        Output: columns=1 width=8                                                                                                                                                      |
-    -> Data Exchange 2:1 (width=804)                                                                                                                                                  |
-          Output: columns=10 width=804                                                                                                                                                |
-       -> System Table Scan on ins_virtual_child_columns (columns=10 width=804)                                                                                                       |
-             Output: columns=10 width=804                                                                                                                                             |
-    -> Aggregate (functions=1 width=8 input_order=asc)                                                                                                                                |
+    -> Data Exchange 2:1 (width=805)                                                                                                                                                  |
+          Output: columns=11 width=805                                                                                                                                                |
+       -> System Table Scan on ins_virtual_child_columns (columns=11 width=805)                                                                                                       |
+             Output: columns=11 width=805                                                                                                                                             |
+    -> Aggregate (functions=1 width=8 input_order=unknown)                                                                                                                            |
           Output: columns=1 width=8 blocking=1                                                                                                                                        |
           Merge ResBlocks: True                                                                                                                                                       |
        -> Merge (columns=1 width=58 input_order=unknown output_order=unknown mode=merge)                                                                                              |
@@ -682,19 +682,19 @@ taos> explain verbose true select corr(state_col, mysql_a_v) from vt_window_fede
                 -> Table Scan on vst_mixed_sources (columns=3 width=16 order=[asc|1 desc|0] mode=ts_order data_load=data)                                                             |
                       Output: columns=3 width=16                                                                                                                                      |
                       Time Range: [-9223372036854775808, 9223372036854775807]                                                                                                         |
-          -> Aggregate (functions=1 width=58 input_order=asc)                                                                                                                         |
+          -> Aggregate (functions=1 width=58 input_order=unknown)                                                                                                                     |
                 Output: columns=1 width=58 blocking=1                                                                                                                                 |
                 Merge ResBlocks: False                                                                                                                                                |
              -> Federated Scan on vt_window_batch_mysql_b. (mysql) (width=16)                                                                                                         |
                    Output: columns=3 width=16                                                                                                                                         |
                    Source: 127.0.0.1:13306 user=root                                                                                                                                  |
-          -> Aggregate (functions=1 width=58 input_order=asc)                                                                                                                         |
+          -> Aggregate (functions=1 width=58 input_order=unknown)                                                                                                                     |
                 Output: columns=1 width=58 blocking=1                                                                                                                                 |
                 Merge ResBlocks: False                                                                                                                                                |
              -> Federated Scan on vt_window_batch_pg. (postgresql) (width=16)                                                                                                         |
                    Output: columns=3 width=16                                                                                                                                         |
                    Source: 127.0.0.1:15434 user=postgres                                                                                                                              |
-          -> Aggregate (functions=1 width=58 input_order=asc)                                                                                                                         |
+          -> Aggregate (functions=1 width=58 input_order=unknown)                                                                                                                     |
                 Output: columns=1 width=58 blocking=1                                                                                                                                 |
                 Merge ResBlocks: False                                                                                                                                                |
              -> Federated Scan on vt_window_batch_mysql_a. (mysql) (width=16)                                                                                                         |
@@ -706,11 +706,11 @@ taos> explain verbose true select std(mysql_a_v), stddev_samp(mysql_a_v), var_sa
 =======================================================================================================================================================================================
  -> Dynamic Query Control for Virtual Stable Agg (has_partition=0 batch_process_child=1 width=24)                                                                                     |
        Output: columns=3 width=24                                                                                                                                                     |
-    -> Data Exchange 2:1 (width=804)                                                                                                                                                  |
-          Output: columns=10 width=804                                                                                                                                                |
-       -> System Table Scan on ins_virtual_child_columns (columns=10 width=804)                                                                                                       |
-             Output: columns=10 width=804                                                                                                                                             |
-    -> Aggregate (functions=3 width=24 input_order=asc)                                                                                                                               |
+    -> Data Exchange 2:1 (width=805)                                                                                                                                                  |
+          Output: columns=11 width=805                                                                                                                                                |
+       -> System Table Scan on ins_virtual_child_columns (columns=11 width=805)                                                                                                       |
+             Output: columns=11 width=805                                                                                                                                             |
+    -> Aggregate (functions=3 width=24 input_order=unknown)                                                                                                                           |
           Output: columns=3 width=24 blocking=1                                                                                                                                       |
           Merge ResBlocks: True                                                                                                                                                       |
        -> Merge (columns=3 width=126 input_order=unknown output_order=unknown mode=merge)                                                                                             |
@@ -723,19 +723,19 @@ taos> explain verbose true select std(mysql_a_v), stddev_samp(mysql_a_v), var_sa
                 -> Table Scan on vst_mixed_sources (columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)                                                             |
                       Output: columns=2 width=12                                                                                                                                      |
                       Time Range: [-9223372036854775808, 9223372036854775807]                                                                                                         |
-          -> Aggregate (functions=3 width=126 input_order=asc)                                                                                                                        |
+          -> Aggregate (functions=3 width=126 input_order=unknown)                                                                                                                    |
                 Output: columns=3 width=126 blocking=1                                                                                                                                |
                 Merge ResBlocks: False                                                                                                                                                |
              -> Federated Scan on vt_window_batch_mysql_b. (mysql) (width=12)                                                                                                         |
                    Output: columns=2 width=12                                                                                                                                         |
                    Source: 127.0.0.1:13306 user=root                                                                                                                                  |
-          -> Aggregate (functions=3 width=126 input_order=asc)                                                                                                                        |
+          -> Aggregate (functions=3 width=126 input_order=unknown)                                                                                                                    |
                 Output: columns=3 width=126 blocking=1                                                                                                                                |
                 Merge ResBlocks: False                                                                                                                                                |
              -> Federated Scan on vt_window_batch_pg. (postgresql) (width=12)                                                                                                         |
                    Output: columns=2 width=12                                                                                                                                         |
                    Source: 127.0.0.1:15434 user=postgres                                                                                                                              |
-          -> Aggregate (functions=3 width=126 input_order=asc)                                                                                                                        |
+          -> Aggregate (functions=3 width=126 input_order=unknown)                                                                                                                    |
                 Output: columns=3 width=126 blocking=1                                                                                                                                |
                 Merge ResBlocks: False                                                                                                                                                |
              -> Federated Scan on vt_window_batch_mysql_a. (mysql) (width=12)                                                                                                         |
@@ -747,11 +747,11 @@ taos> explain verbose true select histogram(mysql_a_v, 'user_input', '[0,20,40,6
 =======================================================================================================================================================================================
  -> Dynamic Query Control for Virtual Stable Agg (has_partition=0 batch_process_child=1 width=512)                                                                                    |
        Output: columns=1 width=512                                                                                                                                                    |
-    -> Data Exchange 2:1 (width=804)                                                                                                                                                  |
-          Output: columns=10 width=804                                                                                                                                                |
-       -> System Table Scan on ins_virtual_child_columns (columns=10 width=804)                                                                                                       |
-             Output: columns=10 width=804                                                                                                                                             |
-    -> Aggregate (functions=1 width=512 input_order=asc)                                                                                                                              |
+    -> Data Exchange 2:1 (width=805)                                                                                                                                                  |
+          Output: columns=11 width=805                                                                                                                                                |
+       -> System Table Scan on ins_virtual_child_columns (columns=11 width=805)                                                                                                       |
+             Output: columns=11 width=805                                                                                                                                             |
+    -> Aggregate (functions=1 width=512 input_order=unknown)                                                                                                                          |
           Output: columns=1 width=512 blocking=1                                                                                                                                      |
           Merge ResBlocks: True                                                                                                                                                       |
        -> Merge (columns=1 width=32018 input_order=unknown output_order=unknown mode=merge)                                                                                           |
@@ -764,19 +764,19 @@ taos> explain verbose true select histogram(mysql_a_v, 'user_input', '[0,20,40,6
                 -> Table Scan on vst_mixed_sources (columns=2 width=12 order=[asc|1 desc|0] mode=ts_order data_load=data)                                                             |
                       Output: columns=2 width=12                                                                                                                                      |
                       Time Range: [-9223372036854775808, 9223372036854775807]                                                                                                         |
-          -> Aggregate (functions=1 width=32018 input_order=asc)                                                                                                                      |
+          -> Aggregate (functions=1 width=32018 input_order=unknown)                                                                                                                  |
                 Output: columns=1 width=32018 blocking=1                                                                                                                              |
                 Merge ResBlocks: False                                                                                                                                                |
              -> Federated Scan on vt_window_batch_mysql_b. (mysql) (width=12)                                                                                                         |
                    Output: columns=2 width=12                                                                                                                                         |
                    Source: 127.0.0.1:13306 user=root                                                                                                                                  |
-          -> Aggregate (functions=1 width=32018 input_order=asc)                                                                                                                      |
+          -> Aggregate (functions=1 width=32018 input_order=unknown)                                                                                                                  |
                 Output: columns=1 width=32018 blocking=1                                                                                                                              |
                 Merge ResBlocks: False                                                                                                                                                |
              -> Federated Scan on vt_window_batch_pg. (postgresql) (width=12)                                                                                                         |
                    Output: columns=2 width=12                                                                                                                                         |
                    Source: 127.0.0.1:15434 user=postgres                                                                                                                              |
-          -> Aggregate (functions=1 width=32018 input_order=asc)                                                                                                                      |
+          -> Aggregate (functions=1 width=32018 input_order=unknown)                                                                                                                  |
                 Output: columns=1 width=32018 blocking=1                                                                                                                              |
                 Merge ResBlocks: False                                                                                                                                                |
              -> Federated Scan on vt_window_batch_mysql_a. (mysql) (width=12)                                                                                                         |
@@ -788,48 +788,48 @@ taos> explain verbose true select group_concat(mysql_v, ','), group_concat(postg
 =======================================================================================================================================================================================
  -> Dynamic Query Control for Virtual Stable Agg (has_partition=0 batch_process_child=1 width=131034)                                                                                 |
        Output: columns=2 width=131034                                                                                                                                                 |
-    -> Data Exchange 2:1 (width=804)                                                                                                                                                  |
-          Output: columns=10 width=804                                                                                                                                                |
-       -> System Table Scan on ins_virtual_child_columns (columns=10 width=804)                                                                                                       |
-             Output: columns=10 width=804                                                                                                                                             |
-    -> Aggregate (functions=2 width=131034 input_order=asc)                                                                                                                           |
+    -> Data Exchange 2:1 (width=805)                                                                                                                                                  |
+          Output: columns=11 width=805                                                                                                                                                |
+       -> System Table Scan on ins_virtual_child_columns (columns=11 width=805)                                                                                                       |
+             Output: columns=11 width=805                                                                                                                                             |
+    -> Aggregate (functions=2 width=131034 input_order=unknown)                                                                                                                       |
           Output: columns=2 width=131034 blocking=1                                                                                                                                   |
           Merge ResBlocks: True                                                                                                                                                       |
-       -> Merge (columns=3 width=131037 input_order=unknown output_order=unknown mode=merge)                                                                                          |
-             Output: columns=3 width=131037                                                                                                                                           |
+       -> Merge (columns=2 width=131034 input_order=unknown output_order=unknown mode=merge)                                                                                          |
+             Output: columns=2 width=131034                                                                                                                                           |
           -> Data Exchange 2:1 (width=131034)                                                                                                                                         |
                 Output: columns=2 width=131034                                                                                                                                        |
              -> Aggregate (functions=2 width=131034 input_order=asc)                                                                                                                  |
                    Output: columns=2 width=131034 blocking=1                                                                                                                          |
                    Merge ResBlocks: False                                                                                                                                             |
-                -> Table Scan on vst_string_federated (columns=3 width=143 order=[asc|1 desc|0] mode=ts_order data_load=data)                                                         |
-                      Output: columns=4 width=143                                                                                                                                     |
+                -> Table Scan on vst_string_federated (columns=3 width=140 order=[asc|1 desc|0] mode=ts_order data_load=data)                                                         |
+                      Output: columns=3 width=140                                                                                                                                     |
                       Time Range: [-9223372036854775808, 9223372036854775807]                                                                                                         |
-          -> Aggregate (functions=2 width=131034 input_order=asc)                                                                                                                     |
+          -> Aggregate (functions=2 width=131034 input_order=unknown)                                                                                                                 |
                 Output: columns=2 width=131034 blocking=1                                                                                                                             |
                 Merge ResBlocks: False                                                                                                                                                |
-             -> Federated Scan on vt_window_batch_pg. (postgresql) (width=143)                                                                                                        |
-                   Output: columns=4 width=143                                                                                                                                        |
+             -> Federated Scan on vt_window_batch_pg. (postgresql) (width=140)                                                                                                        |
+                   Output: columns=3 width=140                                                                                                                                        |
                    Source: 127.0.0.1:15434 user=postgres                                                                                                                              |
-          -> Aggregate (functions=2 width=131034 input_order=asc)                                                                                                                     |
+          -> Aggregate (functions=2 width=131034 input_order=unknown)                                                                                                                 |
                 Output: columns=2 width=131034 blocking=1                                                                                                                             |
                 Merge ResBlocks: False                                                                                                                                                |
-             -> Federated Scan on vt_window_batch_mysql_a. (mysql) (width=143)                                                                                                        |
-                   Output: columns=4 width=143                                                                                                                                        |
+             -> Federated Scan on vt_window_batch_mysql_a. (mysql) (width=140)                                                                                                        |
+                   Output: columns=3 width=140                                                                                                                                        |
                    Source: 127.0.0.1:13306 user=root                                                                                                                                  |
 
 taos> explain verbose true select count(mysql_v), max(scenario) from vt_window_federated_batch.vst_tag_federated;
                                                                                       QUERY_PLAN                                                                                      |
 =======================================================================================================================================================================================
- -> Aggregate (functions=2 width=12 input_order=asc)                                                                                                                                  |
+ -> Aggregate (functions=2 width=12 input_order=unknown)                                                                                                                              |
        Output: columns=2 width=12 blocking=1                                                                                                                                          |
        Merge ResBlocks: True                                                                                                                                                          |
     -> Dynamic Query Control for Virtual Stable Agg (has_partition=0 batch_process_child=0 width=12)                                                                                  |
           Output: columns=2 width=12                                                                                                                                                  |
-       -> Data Exchange 2:1 (width=804)                                                                                                                                               |
-             Output: columns=10 width=804                                                                                                                                             |
-          -> System Table Scan on ins_virtual_child_columns (columns=10 width=804)                                                                                                    |
-                Output: columns=10 width=804                                                                                                                                          |
+       -> Data Exchange 2:1 (width=805)                                                                                                                                               |
+             Output: columns=11 width=805                                                                                                                                             |
+          -> System Table Scan on ins_virtual_child_columns (columns=11 width=805)                                                                                                    |
+                Output: columns=11 width=805                                                                                                                                          |
        -> Data Exchange 2:1 (width=12)                                                                                                                                                |
              Output: columns=2 width=12                                                                                                                                               |
           -> Tag Scan on vst_tag_federated (pseudo_columns=2 width=12)                                                                                                                |
@@ -844,7 +844,7 @@ taos> explain verbose true select count(mysql_v), max(scenario) from vt_window_f
                 -> Table Scan on vst_tag_federated (columns=2 pseudo_columns=2 width=24 order=[asc|1 desc|0] mode=ts_order data_load=sma)                                             |
                       Output: columns=4 width=24                                                                                                                                      |
                       Time Range: [-9223372036854775808, 9223372036854775807]                                                                                                         |
-          -> Aggregate (functions=2 width=12 input_order=asc)                                                                                                                         |
+          -> Aggregate (functions=2 width=12 input_order=unknown)                                                                                                                     |
                 Output: columns=2 width=12 blocking=1                                                                                                                                 |
                 Merge ResBlocks: False                                                                                                                                                |
              -> Federated Scan on vt_window_batch_mysql_b. (mysql) (width=24)                                                                                                         |
@@ -861,10 +861,10 @@ taos> explain verbose true select count(mysql_v), max(scenario) from vt_window_f
           Merge ResBlocks: True                                                                                                                                                       |
        -> Dynamic Query Control for Virtual Stable Agg (has_partition=1 batch_process_child=0 width=12)                                                                               |
              Output: columns=2 width=12                                                                                                                                               |
-          -> Data Exchange 2:1 (width=804)                                                                                                                                            |
-                Output: columns=10 width=804                                                                                                                                          |
-             -> System Table Scan on ins_virtual_child_columns (columns=10 width=804)                                                                                                 |
-                   Output: columns=10 width=804                                                                                                                                       |
+          -> Data Exchange 2:1 (width=805)                                                                                                                                            |
+                Output: columns=11 width=805                                                                                                                                          |
+             -> System Table Scan on ins_virtual_child_columns (columns=11 width=805)                                                                                                 |
+                   Output: columns=11 width=805                                                                                                                                       |
           -> Partition on Column scenario (width=12)                                                                                                                                  |
                 Output: columns=2 width=12                                                                                                                                            |
                 Partition Key: partitions=1                                                                                                                                           |
@@ -892,15 +892,15 @@ taos> explain verbose true select count(mysql_v), max(scenario) from vt_window_f
 taos> explain verbose true select sum(mysql_v), max(tbname) from vt_window_federated_batch.vst_tag_federated;
                                                                                       QUERY_PLAN                                                                                      |
 =======================================================================================================================================================================================
- -> Aggregate (functions=2 width=280 input_order=asc)                                                                                                                                 |
+ -> Aggregate (functions=2 width=280 input_order=unknown)                                                                                                                             |
        Output: columns=2 width=280 blocking=1                                                                                                                                         |
        Merge ResBlocks: True                                                                                                                                                          |
     -> Dynamic Query Control for Virtual Stable Agg (has_partition=0 batch_process_child=0 width=280)                                                                                 |
           Output: columns=2 width=280                                                                                                                                                 |
-       -> Data Exchange 2:1 (width=804)                                                                                                                                               |
-             Output: columns=10 width=804                                                                                                                                             |
-          -> System Table Scan on ins_virtual_child_columns (columns=10 width=804)                                                                                                    |
-                Output: columns=10 width=804                                                                                                                                          |
+       -> Data Exchange 2:1 (width=805)                                                                                                                                               |
+             Output: columns=11 width=805                                                                                                                                             |
+          -> System Table Scan on ins_virtual_child_columns (columns=11 width=805)                                                                                                    |
+                Output: columns=11 width=805                                                                                                                                          |
        -> Data Exchange 2:1 (width=280)                                                                                                                                               |
              Output: columns=2 width=280                                                                                                                                              |
           -> Tag Scan on vst_tag_federated (pseudo_columns=2 width=280)                                                                                                               |
@@ -915,7 +915,7 @@ taos> explain verbose true select sum(mysql_v), max(tbname) from vt_window_feder
                 -> Table Scan on vst_tag_federated (columns=2 pseudo_columns=2 width=292 order=[asc|1 desc|0] mode=ts_order data_load=data)                                           |
                       Output: columns=4 width=292                                                                                                                                     |
                       Time Range: [-9223372036854775808, 9223372036854775807]                                                                                                         |
-          -> Aggregate (functions=2 width=280 input_order=asc)                                                                                                                        |
+          -> Aggregate (functions=2 width=280 input_order=unknown)                                                                                                                    |
                 Output: columns=2 width=280 blocking=1                                                                                                                                |
                 Merge ResBlocks: False                                                                                                                                                |
              -> Federated Scan on vt_window_batch_mysql_b. (mysql) (width=292)                                                                                                        |
@@ -925,15 +925,15 @@ taos> explain verbose true select sum(mysql_v), max(tbname) from vt_window_feder
 taos> explain verbose true select sum(mysql_v), max(label) from vt_window_federated_batch.vst_tag_types;
                                                                                       QUERY_PLAN                                                                                      |
 =======================================================================================================================================================================================
- -> Aggregate (functions=2 width=26 input_order=asc)                                                                                                                                  |
+ -> Aggregate (functions=2 width=26 input_order=unknown)                                                                                                                              |
        Output: columns=2 width=26 blocking=1                                                                                                                                          |
        Merge ResBlocks: True                                                                                                                                                          |
     -> Dynamic Query Control for Virtual Stable Agg (has_partition=0 batch_process_child=0 width=26)                                                                                  |
           Output: columns=2 width=26                                                                                                                                                  |
-       -> Data Exchange 2:1 (width=804)                                                                                                                                               |
-             Output: columns=10 width=804                                                                                                                                             |
-          -> System Table Scan on ins_virtual_child_columns (columns=10 width=804)                                                                                                    |
-                Output: columns=10 width=804                                                                                                                                          |
+       -> Data Exchange 2:1 (width=805)                                                                                                                                               |
+             Output: columns=11 width=805                                                                                                                                             |
+          -> System Table Scan on ins_virtual_child_columns (columns=11 width=805)                                                                                                    |
+                Output: columns=11 width=805                                                                                                                                          |
        -> Data Exchange 2:1 (width=26)                                                                                                                                                |
              Output: columns=2 width=26                                                                                                                                               |
           -> Tag Scan on vst_tag_types (pseudo_columns=2 width=26)                                                                                                                    |
@@ -948,7 +948,7 @@ taos> explain verbose true select sum(mysql_v), max(label) from vt_window_federa
                 -> Table Scan on vst_tag_types (columns=2 pseudo_columns=2 width=38 order=[asc|1 desc|0] mode=ts_order data_load=data)                                                |
                       Output: columns=4 width=38                                                                                                                                      |
                       Time Range: [-9223372036854775808, 9223372036854775807]                                                                                                         |
-          -> Aggregate (functions=2 width=26 input_order=asc)                                                                                                                         |
+          -> Aggregate (functions=2 width=26 input_order=unknown)                                                                                                                     |
                 Output: columns=2 width=26 blocking=1                                                                                                                                 |
                 Merge ResBlocks: False                                                                                                                                                |
              -> Federated Scan on vt_window_batch_mysql_b. (mysql) (width=38)                                                                                                         |
@@ -958,7 +958,7 @@ taos> explain verbose true select sum(mysql_v), max(label) from vt_window_federa
 taos> explain verbose true select sum(mysql_v + scenario) from vt_window_federated_batch.vst_tag_federated;
                                                                                       QUERY_PLAN                                                                                      |
 =======================================================================================================================================================================================
- -> Aggregate (functions=1 width=8 input_order=asc)                                                                                                                                   |
+ -> Aggregate (functions=1 width=8 input_order=unknown)                                                                                                                               |
        Output: columns=1 width=8 blocking=1                                                                                                                                           |
        Merge ResBlocks: True                                                                                                                                                          |
     -> Dynamic Query Control for Virtual Stable Scan (columns=3 origin_vgroup_num=2 width=16 input_order=asc)                                                                         |
@@ -977,15 +977,15 @@ taos> explain verbose true select sum(mysql_v + scenario) from vt_window_federat
           -> Federated Scan on vt_window_batch_mysql_b. (mysql) (width=12)                                                                                                            |
                 Output: columns=2 width=12                                                                                                                                            |
                 Source: 127.0.0.1:13306 user=root                                                                                                                                     |
-       -> Data Exchange 2:1 (width=804)                                                                                                                                               |
-             Output: columns=10 width=804                                                                                                                                             |
-          -> System Table Scan on ins_virtual_child_columns (columns=10 width=804)                                                                                                    |
-                Output: columns=10 width=804                                                                                                                                          |
+       -> Data Exchange 2:1 (width=805)                                                                                                                                               |
+             Output: columns=11 width=805                                                                                                                                             |
+          -> System Table Scan on ins_virtual_child_columns (columns=11 width=805)                                                                                                    |
+                Output: columns=11 width=805                                                                                                                                          |
 
 taos> explain verbose true select sum(local_v + mysql_a_v) from vt_window_federated_batch.vst_local_external;
                                                                                       QUERY_PLAN                                                                                      |
 =======================================================================================================================================================================================
- -> Aggregate (functions=1 width=8 input_order=asc)                                                                                                                                   |
+ -> Aggregate (functions=1 width=8 input_order=unknown)                                                                                                                               |
        Output: columns=1 width=8 blocking=1                                                                                                                                           |
        Merge ResBlocks: True                                                                                                                                                          |
     -> Dynamic Query Control for Virtual Stable Scan (columns=3 origin_vgroup_num=2 width=16 input_order=asc)                                                                         |
@@ -1003,15 +1003,15 @@ taos> explain verbose true select sum(local_v + mysql_a_v) from vt_window_federa
           -> Federated Scan on vt_window_batch_pg. (postgresql) (width=16)                                                                                                            |
                 Output: columns=3 width=16                                                                                                                                            |
                 Source: 127.0.0.1:15434 user=postgres                                                                                                                                 |
-       -> Data Exchange 2:1 (width=804)                                                                                                                                               |
-             Output: columns=10 width=804                                                                                                                                             |
-          -> System Table Scan on ins_virtual_child_columns (columns=10 width=804)                                                                                                    |
-                Output: columns=10 width=804                                                                                                                                          |
+       -> Data Exchange 2:1 (width=805)                                                                                                                                               |
+             Output: columns=11 width=805                                                                                                                                             |
+          -> System Table Scan on ins_virtual_child_columns (columns=11 width=805)                                                                                                    |
+                Output: columns=11 width=805                                                                                                                                          |
 
 taos> explain verbose true select count(*) from vt_window_federated_batch.vst_local_external;
                                                                                       QUERY_PLAN                                                                                      |
 =======================================================================================================================================================================================
- -> Aggregate (functions=1 width=8 input_order=asc)                                                                                                                                   |
+ -> Aggregate (functions=1 width=8 input_order=unknown)                                                                                                                               |
        Output: columns=1 width=8 blocking=1                                                                                                                                           |
        Merge ResBlocks: True                                                                                                                                                          |
     -> Dynamic Query Control for Virtual Stable Scan (columns=1 origin_vgroup_num=2 width=8 input_order=asc)                                                                          |
@@ -1029,15 +1029,15 @@ taos> explain verbose true select count(*) from vt_window_federated_batch.vst_lo
           -> Federated Scan on vt_window_batch_pg. (postgresql) (width=8)                                                                                                             |
                 Output: columns=1 width=8                                                                                                                                             |
                 Source: 127.0.0.1:15434 user=postgres                                                                                                                                 |
-       -> Data Exchange 2:1 (width=804)                                                                                                                                               |
-             Output: columns=10 width=804                                                                                                                                             |
-          -> System Table Scan on ins_virtual_child_columns (columns=10 width=804)                                                                                                    |
-                Output: columns=10 width=804                                                                                                                                          |
+       -> Data Exchange 2:1 (width=805)                                                                                                                                               |
+             Output: columns=11 width=805                                                                                                                                             |
+          -> System Table Scan on ins_virtual_child_columns (columns=11 width=805)                                                                                                    |
+                Output: columns=11 width=805                                                                                                                                          |
 
 taos> explain verbose true select sum(scenario) from vt_window_federated_batch.vst_tag_federated;
                                                                                       QUERY_PLAN                                                                                      |
 =======================================================================================================================================================================================
- -> Aggregate (functions=1 width=8 input_order=asc)                                                                                                                                   |
+ -> Aggregate (functions=1 width=8 input_order=unknown)                                                                                                                               |
        Output: columns=1 width=8 blocking=1                                                                                                                                           |
        Merge ResBlocks: True                                                                                                                                                          |
     -> Dynamic Query Control for Virtual Stable Scan (columns=2 origin_vgroup_num=2 width=12 input_order=asc)                                                                         |
@@ -1056,15 +1056,15 @@ taos> explain verbose true select sum(scenario) from vt_window_federated_batch.v
           -> Federated Scan on vt_window_batch_mysql_b. (mysql) (width=8)                                                                                                             |
                 Output: columns=1 width=8                                                                                                                                             |
                 Source: 127.0.0.1:13306 user=root                                                                                                                                     |
-       -> Data Exchange 2:1 (width=804)                                                                                                                                               |
-             Output: columns=10 width=804                                                                                                                                             |
-          -> System Table Scan on ins_virtual_child_columns (columns=10 width=804)                                                                                                    |
-                Output: columns=10 width=804                                                                                                                                          |
+       -> Data Exchange 2:1 (width=805)                                                                                                                                               |
+             Output: columns=11 width=805                                                                                                                                             |
+          -> System Table Scan on ins_virtual_child_columns (columns=11 width=805)                                                                                                    |
+                Output: columns=11 width=805                                                                                                                                          |
 
 taos> explain verbose true select sum(scenario + local_v + mysql_v) from vt_window_federated_batch.vst_tag_federated;
                                                                                       QUERY_PLAN                                                                                      |
 =======================================================================================================================================================================================
- -> Aggregate (functions=1 width=8 input_order=asc)                                                                                                                                   |
+ -> Aggregate (functions=1 width=8 input_order=unknown)                                                                                                                               |
        Output: columns=1 width=8 blocking=1                                                                                                                                           |
        Merge ResBlocks: True                                                                                                                                                          |
     -> Dynamic Query Control for Virtual Stable Scan (columns=4 origin_vgroup_num=2 width=20 input_order=asc)                                                                         |
@@ -1083,21 +1083,21 @@ taos> explain verbose true select sum(scenario + local_v + mysql_v) from vt_wind
           -> Federated Scan on vt_window_batch_mysql_b. (mysql) (width=16)                                                                                                            |
                 Output: columns=3 width=16                                                                                                                                            |
                 Source: 127.0.0.1:13306 user=root                                                                                                                                     |
-       -> Data Exchange 2:1 (width=804)                                                                                                                                               |
-             Output: columns=10 width=804                                                                                                                                             |
-          -> System Table Scan on ins_virtual_child_columns (columns=10 width=804)                                                                                                    |
-                Output: columns=10 width=804                                                                                                                                          |
+       -> Data Exchange 2:1 (width=805)                                                                                                                                               |
+             Output: columns=11 width=805                                                                                                                                             |
+          -> System Table Scan on ins_virtual_child_columns (columns=11 width=805)                                                                                                    |
+                Output: columns=11 width=805                                                                                                                                          |
 
 taos> explain verbose true select sum(local_v), sum(mysql_v), sum(postgres_v), sum(sqlserver_v) from vt_window_federated_batch.vst_ss_federated;
                                                                                       QUERY_PLAN                                                                                      |
 =======================================================================================================================================================================================
  -> Dynamic Query Control for Virtual Stable Agg (has_partition=0 batch_process_child=1 width=32)                                                                                     |
        Output: columns=4 width=32                                                                                                                                                     |
-    -> Data Exchange 2:1 (width=804)                                                                                                                                                  |
-          Output: columns=10 width=804                                                                                                                                                |
-       -> System Table Scan on ins_virtual_child_columns (columns=10 width=804)                                                                                                       |
-             Output: columns=10 width=804                                                                                                                                             |
-    -> Aggregate (functions=4 width=32 input_order=asc)                                                                                                                               |
+    -> Data Exchange 2:1 (width=805)                                                                                                                                                  |
+          Output: columns=11 width=805                                                                                                                                                |
+       -> System Table Scan on ins_virtual_child_columns (columns=11 width=805)                                                                                                       |
+             Output: columns=11 width=805                                                                                                                                             |
+    -> Aggregate (functions=4 width=32 input_order=unknown)                                                                                                                           |
           Output: columns=4 width=32 blocking=1                                                                                                                                       |
           Merge ResBlocks: True                                                                                                                                                       |
        -> Merge (columns=4 width=32 input_order=unknown output_order=unknown mode=merge)                                                                                              |
@@ -1110,19 +1110,19 @@ taos> explain verbose true select sum(local_v), sum(mysql_v), sum(postgres_v), s
                 -> Table Scan on vst_ss_federated (columns=5 width=24 order=[asc|1 desc|0] mode=ts_order data_load=sma)                                                               |
                       Output: columns=5 width=24                                                                                                                                      |
                       Time Range: [-9223372036854775808, 9223372036854775807]                                                                                                         |
-          -> Aggregate (functions=4 width=32 input_order=asc)                                                                                                                         |
+          -> Aggregate (functions=4 width=32 input_order=unknown)                                                                                                                     |
                 Output: columns=4 width=32 blocking=1                                                                                                                                 |
                 Merge ResBlocks: False                                                                                                                                                |
              -> Federated Scan on vt_window_batch_ss. (sqlserver) (width=24)                                                                                                          |
                    Output: columns=5 width=24                                                                                                                                         |
                    Source: 127.0.0.1:1433 user=sa                                                                                                                                     |
-          -> Aggregate (functions=4 width=32 input_order=asc)                                                                                                                         |
+          -> Aggregate (functions=4 width=32 input_order=unknown)                                                                                                                     |
                 Output: columns=4 width=32 blocking=1                                                                                                                                 |
                 Merge ResBlocks: False                                                                                                                                                |
              -> Federated Scan on vt_window_batch_mysql_b. (mysql) (width=24)                                                                                                         |
                    Output: columns=5 width=24                                                                                                                                         |
                    Source: 127.0.0.1:13306 user=root                                                                                                                                  |
-          -> Aggregate (functions=4 width=32 input_order=asc)                                                                                                                         |
+          -> Aggregate (functions=4 width=32 input_order=unknown)                                                                                                                     |
                 Output: columns=4 width=32 blocking=1                                                                                                                                 |
                 Merge ResBlocks: False                                                                                                                                                |
              -> Federated Scan on vt_window_batch_pg. (postgresql) (width=24)                                                                                                         |
@@ -1139,10 +1139,10 @@ taos> explain verbose true select max(scenario), sum(mysql_v), sum(sqlserver_v) 
           Merge ResBlocks: True                                                                                                                                                       |
        -> Dynamic Query Control for Virtual Stable Agg (has_partition=1 batch_process_child=0 width=20)                                                                               |
              Output: columns=3 width=20                                                                                                                                               |
-          -> Data Exchange 2:1 (width=804)                                                                                                                                            |
-                Output: columns=10 width=804                                                                                                                                          |
-             -> System Table Scan on ins_virtual_child_columns (columns=10 width=804)                                                                                                 |
-                   Output: columns=10 width=804                                                                                                                                       |
+          -> Data Exchange 2:1 (width=805)                                                                                                                                            |
+                Output: columns=11 width=805                                                                                                                                          |
+             -> System Table Scan on ins_virtual_child_columns (columns=11 width=805)                                                                                                 |
+                   Output: columns=11 width=805                                                                                                                                       |
           -> Partition on Column scenario (width=12)                                                                                                                                  |
                 Output: columns=2 width=12                                                                                                                                            |
                 Partition Key: partitions=1                                                                                                                                           |
@@ -1184,11 +1184,11 @@ taos> explain verbose true select sum(local_v), sum(mysql_v), sum(postgres_v), s
 =======================================================================================================================================================================================
  -> Dynamic Query Control for Virtual Stable Agg (has_partition=0 batch_process_child=1 width=32)                                                                                     |
        Output: columns=4 width=32                                                                                                                                                     |
-    -> Data Exchange 2:1 (width=804)                                                                                                                                                  |
-          Output: columns=10 width=804                                                                                                                                                |
-       -> System Table Scan on ins_virtual_child_columns (columns=10 width=804)                                                                                                       |
-             Output: columns=10 width=804                                                                                                                                             |
-    -> Aggregate (functions=4 width=32 input_order=asc)                                                                                                                               |
+    -> Data Exchange 2:1 (width=805)                                                                                                                                                  |
+          Output: columns=11 width=805                                                                                                                                                |
+       -> System Table Scan on ins_virtual_child_columns (columns=11 width=805)                                                                                                       |
+             Output: columns=11 width=805                                                                                                                                             |
+    -> Aggregate (functions=4 width=32 input_order=unknown)                                                                                                                           |
           Output: columns=4 width=32 blocking=1                                                                                                                                       |
           Merge ResBlocks: True                                                                                                                                                       |
        -> Merge (columns=4 width=32 input_order=unknown output_order=unknown mode=merge)                                                                                              |
@@ -1201,19 +1201,19 @@ taos> explain verbose true select sum(local_v), sum(mysql_v), sum(postgres_v), s
                 -> Table Scan on vst_oracle_federated (columns=5 width=28 order=[asc|1 desc|0] mode=ts_order data_load=sma)                                                           |
                       Output: columns=5 width=28                                                                                                                                      |
                       Time Range: [-9223372036854775808, 9223372036854775807]                                                                                                         |
-          -> Aggregate (functions=4 width=32 input_order=asc)                                                                                                                         |
+          -> Aggregate (functions=4 width=32 input_order=unknown)                                                                                                                     |
                 Output: columns=4 width=32 blocking=1                                                                                                                                 |
                 Merge ResBlocks: False                                                                                                                                                |
              -> Federated Scan on vt_window_batch_mysql_b. (mysql) (width=28)                                                                                                         |
                    Output: columns=5 width=28                                                                                                                                         |
                    Source: 127.0.0.1:13306 user=root                                                                                                                                  |
-          -> Aggregate (functions=4 width=32 input_order=asc)                                                                                                                         |
+          -> Aggregate (functions=4 width=32 input_order=unknown)                                                                                                                     |
                 Output: columns=4 width=32 blocking=1                                                                                                                                 |
                 Merge ResBlocks: False                                                                                                                                                |
              -> Federated Scan on vt_window_batch_oracle.TAOSDATA. (oracle) (width=28)                                                                                                |
                    Output: columns=5 width=28                                                                                                                                         |
                    Source: 127.0.0.1:18322 user=taosdata                                                                                                                              |
-          -> Aggregate (functions=4 width=32 input_order=asc)                                                                                                                         |
+          -> Aggregate (functions=4 width=32 input_order=unknown)                                                                                                                     |
                 Output: columns=4 width=32 blocking=1                                                                                                                                 |
                 Merge ResBlocks: False                                                                                                                                                |
              -> Federated Scan on vt_window_batch_pg. (postgresql) (width=28)                                                                                                         |
@@ -1230,10 +1230,10 @@ taos> explain verbose true select max(scenario), sum(mysql_v), sum(oracle_v) fro
           Merge ResBlocks: True                                                                                                                                                       |
        -> Dynamic Query Control for Virtual Stable Agg (has_partition=1 batch_process_child=0 width=20)                                                                               |
              Output: columns=3 width=20                                                                                                                                               |
-          -> Data Exchange 2:1 (width=804)                                                                                                                                            |
-                Output: columns=10 width=804                                                                                                                                          |
-             -> System Table Scan on ins_virtual_child_columns (columns=10 width=804)                                                                                                 |
-                   Output: columns=10 width=804                                                                                                                                       |
+          -> Data Exchange 2:1 (width=805)                                                                                                                                            |
+                Output: columns=11 width=805                                                                                                                                          |
+             -> System Table Scan on ins_virtual_child_columns (columns=11 width=805)                                                                                                 |
+                   Output: columns=11 width=805                                                                                                                                       |
           -> Partition on Column scenario (width=12)                                                                                                                                  |
                 Output: columns=2 width=12                                                                                                                                            |
                 Partition Key: partitions=1                                                                                                                                           |

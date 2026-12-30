@@ -655,6 +655,7 @@ class TestFunHistogram:
         1. Create a minimal numeric input table.
         2. Submit 1002 user-provided boundaries.
         3. Verify validation rejects the oversized interval array.
+        4. Verify the largest valid linear_bin spec still returns 1000 bins.
 
         Since: v3.4.0.0
 
@@ -668,3 +669,10 @@ class TestFunHistogram:
             "select histogram(value, 'USER_INPUT', "
             f"'{oversized_bins}', 0) from histogram_input"
         )
+
+        # "infinity":true turns "count" 998 into HISTOGRAM_MAX_BINS_NUM (1000) bins, which must stay valid
+        tdSql.query(
+            'select histogram(value, \'linear_bin\', '
+            '\'{"start": 0, "width": 1, "count": 998, "infinity": true}\', 0) from histogram_input'
+        )
+        tdSql.checkRows(1000)

@@ -44,6 +44,28 @@ int32_t extConnectorOpen(const SExtSourceCfg *cfg, SExtConnectorHandle **ppHandl
   return TSDB_CODE_OPS_NOT_SUPPORT;
 }
 
+void extConnectorClearLastError(void) {}
+
+int32_t extConnectorGetLastError(SExtConnectorError *pOutErr) {
+  if (pOutErr != NULL) {
+    (void)memset(pOutErr, 0, sizeof(*pOutErr));
+  }
+  return TSDB_CODE_INVALID_PARA;
+}
+
+int32_t extConnectorOpenEx(const SExtSourceCfg *cfg, SExtConnectorHandle **ppHandle,
+                           SExtConnectorError *pOutErr) {
+  if (pOutErr != NULL) {
+    (void)memset(pOutErr, 0, sizeof(*pOutErr));
+    pOutErr->tdCode = TSDB_CODE_OPS_NOT_SUPPORT;
+    if (cfg != NULL) {
+      tstrncpy(pOutErr->sourceName, cfg->source_name, sizeof(pOutErr->sourceName));
+      pOutErr->sourceType = (int8_t)cfg->source_type;
+    }
+  }
+  return extConnectorOpen(cfg, ppHandle);
+}
+
 void extConnectorClose(SExtConnectorHandle *pHandle) { (void)pHandle; }
 
 int32_t extConnectorPrepareInfluxV1Scan(SExtConnectorHandle *pHandle, const SExtInfluxScanSpec *pSpec, char **ppSQL) {
@@ -119,6 +141,33 @@ int32_t extConnectorGetTableSchema(SExtConnectorHandle *pHandle, const SExtTable
   (void)ppOut;
   uError("extConnectorGetTableSchema: operation not supported in community edition");
   return TSDB_CODE_OPS_NOT_SUPPORT;
+}
+
+int32_t extConnectorGetTableSchemaEx(SExtConnectorHandle *pHandle, const SExtTableNode *pTable,
+                                     SExtTableMeta **ppOut, SExtConnectorError *pOutErr) {
+  if (pOutErr != NULL) {
+    (void)memset(pOutErr, 0, sizeof(*pOutErr));
+    pOutErr->tdCode = TSDB_CODE_OPS_NOT_SUPPORT;
+  }
+  return extConnectorGetTableSchema(pHandle, pTable, ppOut);
+}
+
+int32_t extConnectorCheckNamespace(SExtConnectorHandle *pHandle, const char *dbName,
+                                   const char *schemaName) {
+  (void)pHandle;
+  (void)dbName;
+  (void)schemaName;
+  uError("extConnectorCheckNamespace: operation not supported in community edition");
+  return TSDB_CODE_OPS_NOT_SUPPORT;
+}
+
+int32_t extConnectorCheckNamespaceEx(SExtConnectorHandle *pHandle, const char *dbName,
+                                     const char *schemaName, SExtConnectorError *pOutErr) {
+  if (pOutErr != NULL) {
+    (void)memset(pOutErr, 0, sizeof(*pOutErr));
+    pOutErr->tdCode = TSDB_CODE_OPS_NOT_SUPPORT;
+  }
+  return extConnectorCheckNamespace(pHandle, dbName, schemaName);
 }
 
 void extConnectorFreeTableSchema(SExtTableMeta *pMeta) { (void)pMeta; }

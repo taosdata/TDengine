@@ -202,6 +202,9 @@ typedef struct SIndexMeta {
 typedef struct SExecResult {
   int32_t  code;
   bool     execDispatched;  // At least one task reached RPC/local execution.
+  // The executed plan uses parallel execution. The client enables its pipelined fetch path
+  // only for it; a serial plan keeps the original one-fetch-at-a-time implementation.
+  bool     paraExecution;
   uint64_t numOfRows;
   uint64_t numOfBytes;
   int32_t  msgType;
@@ -299,7 +302,7 @@ typedef struct STableMeta {
       // shape (normal/super + schemaExt) for parser/planner compatibility, but it does
       // not carry real TDengine column-compression metadata.
       uint8_t extSrcSynthetic : 1;
-      uint8_t reserved : 1;
+      uint8_t recordRecvTime : 1;  // RECORD_RECV_TIME is on: the hidden receive-time column exists
     };
   };
   int64_t ownerId;
@@ -462,6 +465,16 @@ typedef struct SDataBuf {
   void*    handle;
   int64_t  handleRefId;
   SEpSet*  pEpSet;
+  /* Identity of the request this message belongs to. For a request the sender may pre-set it
+   * (zero = let the transport pick); on the response it is the value the transport put in, so a
+   * client can pair responses that travelled over different connections with their requests. */
+  int64_t  reqId;
+  /* Non-zero when pData is the transport's own message buffer (rpcMallocCont): it must be
+   * released with rpcFreeCont, not taosMemoryFree. */
+  int8_t   rpcOwned;
+  /* Non-zero asks the transport to spread this request over its work threads (see
+   * SRpcHandleInfo.spreadThread). */
+  int8_t   spreadThread;
 } SDataBuf;
 
 typedef struct STargetInfo {
@@ -602,6 +615,8 @@ int32_t cleanupTaskQueue();
  * @return
  */
 int32_t taosAsyncExec(__async_exec_fn_t execFn, void* execParam, int32_t* code);
+/* FIFO on a single thread: use for work whose relative order matters (stream responses). */
+int32_t taosAsyncExecSerial(__async_exec_fn_t execFn, void* execParam, int32_t* code);
 bool    taosInAsyncTask(void);
 int32_t taosAsyncWait();
 int32_t taosAsyncRecover();

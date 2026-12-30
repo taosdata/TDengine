@@ -72,6 +72,10 @@ typedef struct SRpcHandleInfo {
   int8_t       forbiddenIp;
   int8_t       notFreeAhandle;
   int8_t       compressed;
+  /* Let the transport pick the client work thread round-robin instead of pinning the request to
+   * the thread that owns its handle. Used by fetch requests so one stream's responses are
+   * received and decoded on several threads. */
+  int8_t       spreadThread;
   int64_t      seqNum;  // msg seq
   int64_t      qId;     // queryId Get from client, other req's qId = -1;
   int32_t      refIdMgt;
@@ -79,12 +83,27 @@ typedef struct SRpcHandleInfo {
   txn_id_t     txnId;   // batch-meta-txn: non-zero when this message belongs to a transaction
 } SRpcHandleInfo;
 
+typedef struct SRpcSeg {
+  void   *pData;
+  int32_t len;
+} SRpcSeg;
+
 typedef struct SRpcMsg {
   tmsg_t         msgType;
   void          *pCont;
   int32_t        contLen;
   int32_t        code;
   SRpcHandleInfo info;
+  // Optional payload segments sent after pCont, in order. They let a result block live in several
+  // buffers: the header stays contiguous, the block's pieces are appended on the wire as is.
+  SRpcSeg       *pSegs;
+  int32_t        numSegs;
+  void         (*releaseSegs)(void *ctx);
+  void          *segsCtx;
+  int64_t        xnodeTaskCheckVersion;
+  int64_t        xnodeTaskCheckDeadline;
+  int32_t        xnodeTaskCheckId;
+  int32_t        xnodeTaskCheckAttempts;
 } SRpcMsg;
 
 #define RPC_MSG_USER(pMsg)  ((pMsg)->info.conn.user)
@@ -294,11 +313,15 @@ typedef struct SRpcHandleInfo {
   int8_t       forbiddenIp;
   int8_t       notFreeAhandle;
   int8_t       compressed;
+  /* Let the transport pick the client work thread round-robin instead of pinning the request to
+   * the thread that owns its handle. Used by fetch requests so one stream's responses are
+   * received and decoded on several threads. */
+  int8_t       spreadThread;
   int16_t      connType;
   int64_t      seq;
   int64_t      qId;
   int32_t      msgType;
-  void        *reqWithSem;
+  int64_t      syncMsgRef;  // Astra synchronous response waiter
   int32_t      refIdMgt;
 } SRpcHandleInfo;
 
@@ -310,8 +333,15 @@ typedef struct SRpcMsg {
   int32_t        type;
   void          *parent;
   SRpcHandleInfo info;
+  int64_t        xnodeTaskCheckVersion;
+  int64_t        xnodeTaskCheckDeadline;
+  int32_t        xnodeTaskCheckId;
+  int32_t        xnodeTaskCheckAttempts;
 
 } SRpcMsg;
+
+#define RPC_MSG_USER(pMsg)  ((pMsg)->info.conn.user)
+#define RPC_MSG_TOKEN(pMsg) NULL  // Astra carries the user name only.
 
 typedef void (*RpcCfp)(void *parent, SRpcMsg *, SEpSet *epset);
 typedef bool (*RpcRfp)(int32_t code, tmsg_t msgType);

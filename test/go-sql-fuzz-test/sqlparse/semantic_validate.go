@@ -428,13 +428,13 @@ func inferStaticKind(e Expr) staticKind {
 			if op == "not" {
 				return kindBool
 			}
-			if op == "minus" || op == "uplus" {
+			if op == "minus" || op == "uplus" || op == "bit_not" {
 				return kindNumber
 			}
 		case "binary":
 			op := strings.ToLower(strings.TrimSpace(string(x.Op.Bytes)))
 			switch op {
-			case "add", "sub", "mul", "div", "rem", "bit_and", "bit_or":
+			case "add", "sub", "mul", "div", "rem", "bit_and", "bit_or", "bit_xor", "bit_lshift", "bit_rshift":
 				return kindNumber
 			case "and", "or", "lt", "gt", "le", "ge", "ne", "eq", "like", "not_like", "match", "nmatch", "regexp", "not_regexp", "contains", "in", "not_in":
 				return kindBool

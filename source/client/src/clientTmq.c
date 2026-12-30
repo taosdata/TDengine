@@ -807,7 +807,14 @@ void tmqFreeImpl(void* handle) {
   }
 
   taosArrayDestroyEx(tmq->clientTopics, freeClientTopic);
-  taos_close_internal(tmq->pTscObj);
+  if (tmq->pTscObj != NULL) {
+    int64_t connId = tmq->pTscObj->id;
+    taos_close_internal(tmq->pTscObj);
+    if (tmq->connRefHeld) {
+      releaseTscObj(connId);
+      tmq->connRefHeld = 0;
+    }
+  }
 
   if (tmq->commitTimer) {
     if (!taosTmrStopA(&tmq->commitTimer)) {
@@ -827,6 +834,20 @@ void tmqFreeImpl(void* handle) {
   taosMemoryFree(tmq);
 
   tqInfoC("consumer:0x%" PRIx64 " closed", id);
+}
+
+// Release a consumer that failed to finish tmq_consumer_new(). If the consumer was
+// already inserted into the ref pool, remove that reference and let the pool's
+// callback (tmqFreeImpl) free it; freeing it directly would leave a dangling node
+// in tmqMgmt.rsetId. Otherwise free it here.
+void tmqFreeCreateFailure(tmq_t* pTmq, int32_t rsetId) {
+  if (pTmq == NULL) {
+    return;
+  }
+  if (pTmq->refId > 0 && rsetId >= 0 && taosRemoveRef(rsetId, pTmq->refId) == TSDB_CODE_SUCCESS) {
+    return;
+  }
+  tmqFreeImpl(pTmq);
 }
 
 void tmqMgmtInit(void) {
@@ -985,6 +1006,9 @@ tmq_t* tmq_consumer_new(tmq_conf_t* conf, char* errstr, int32_t errstrLen) {
       SET_ERROR_MSG_TMQ(terrstr())
       goto _failed;
     }
+    // taosConnectImpl() acquired an extra connection reference before the connection
+    // became visible to the heartbeat; ownership transfers to this consumer.
+    pTmq->connRefHeld = 1;
     tstrncpy(pTmq->user, pTmq->pTscObj->user, sizeof(pTmq->user));
     tqDebugC("consumer:0x%" PRIx64 " authenticated by token as user:%s, "
              "groupId:%s", pTmq->consumerId, pTmq->user, pTmq->groupId);
@@ -996,10 +1020,20 @@ tmq_t* tmq_consumer_new(tmq_conf_t* conf, char* errstr, int32_t errstrLen) {
       SET_ERROR_MSG_TMQ(terrstr())
       goto _failed;
     }
+    // taosConnectImpl() acquired an extra connection reference before the connection
+    // became visible to the heartbeat; ownership transfers to this consumer.
+    pTmq->connRefHeld = 1;
   }
-  
+
+  if (pTmq->pTscObj == NULL) {
+    pTmq->connRefHeld = 0;
+    SET_ERROR_MSG_TMQ("connection is null")
+    goto _failed;
+  }
+
   pTmq->refId = taosAddRef(tmqMgmt.rsetId, pTmq);
   if (pTmq->refId < 0) {
+    pTmq->refId = 0;
     SET_ERROR_MSG_TMQ("add tscObj ref failed")
     goto _failed;
   }
@@ -1021,7 +1055,7 @@ tmq_t* tmq_consumer_new(tmq_conf_t* conf, char* errstr, int32_t errstrLen) {
   return pTmq;
 
 _failed:
-  tmqFreeImpl(pTmq);
+  tmqFreeCreateFailure(pTmq, tmqMgmt.rsetId);
   return NULL;
 }
 

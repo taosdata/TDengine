@@ -16,9 +16,9 @@
 import glob
 import os
 import time
-import json
 
 from new_test_framework.utils import tdLog, tdSql, sc, tdDnodes,clusterComCheck, ci_scaled_retry
+from new_test_framework.utils.walUtil import read_current_wal_meta
 
 
 class TestWalKeepVersionTrim:
@@ -42,6 +42,7 @@ class TestWalKeepVersionTrim:
         Since: v3.3.6.31
 
         Labels: common,ci,integration,functional
+
         Jira: TS-7567
 
         History:
@@ -128,22 +129,13 @@ class TestWalKeepVersionTrim:
         
         tdLog.info(f"walPath: {walPath}")
         
-        # Find meta-ver file (exclude .tmp files, match pattern meta-ver or meta-ver*)
-        meta_ver_file = None
-        if os.path.exists(walPath):
-            for filename in os.listdir(walPath):
-                # Match meta-ver or meta-ver<number>, but not meta-ver.tmp
-                if filename.startswith("meta-ver") and not filename.endswith(".tmp"):
-                    meta_ver_file = os.path.join(walPath, filename)
-                    tdLog.info(f"Found meta-ver file: {filename}")
-                    break
-        
-        if not meta_ver_file:
-            tdLog.exit(f"meta-ver file not found in {walPath}")
-        
+        try:
+            filename, meta_data = read_current_wal_meta(walPath)
+        except FileNotFoundError as error:
+            tdLog.exit(str(error))
+            raise
 
-        with open(meta_ver_file, 'r') as f:
-            meta_data = json.load(f)
-            first_ver = int(meta_data['meta']['firstVer'])
-            tdLog.info(f"firstVer from {os.path.basename(meta_ver_file)}: {first_ver}")
-            return first_ver
+        tdLog.info(f"Found meta-ver file: {filename}")
+        first_ver = int(meta_data["meta"]["firstVer"])
+        tdLog.info(f"firstVer from {filename}: {first_ver}")
+        return first_ver

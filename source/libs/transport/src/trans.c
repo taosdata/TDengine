@@ -169,6 +169,10 @@ void* rpcOpen(const SRpcInit* pInit) {
     tInfo("SASL is not enabled for %s", pRpc->label);
   }
 
+  (void)taosThreadMutexInit(&pRpc->crcMutex, NULL);
+  (void)taosThreadCondInit(&pRpc->crcCond, NULL);
+  pRpc->crcInited = 1;
+
   pRpc->tcphandle = (*taosInitHandle[pRpc->connType])(&addr, pRpc->label, pRpc->numOfThreads, NULL, pRpc);
 
   if (pRpc->tcphandle == NULL) {
@@ -214,6 +218,12 @@ void rpcCloseImpl(void* arg) {
   SRpcInfo* pRpc = (SRpcInfo*)arg;
   if (pRpc->tcphandle != NULL) {
     (*taosCloseHandle[pRpc->connType])(pRpc->tcphandle);
+  }
+
+  if (pRpc->crcInited) {
+    (void)taosThreadCondDestroy(&pRpc->crcCond);
+    (void)taosThreadMutexDestroy(&pRpc->crcMutex);
+    pRpc->crcInited = 0;
   }
 
   transTlsCxtMgtDestroy((STlsCxtMgt*)pRpc->pTlsMgt);

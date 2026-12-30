@@ -164,11 +164,23 @@ _return:
   return code;
 }
 
+// Return -1 if the connector block is passed through without projecting it into scan slots.
+int32_t fedScanVstbTsIndex(const SFederatedScanOperatorInfo* pInfo) {
+  const SForeignScanOperatorParam* pParam = pInfo->pActiveVStbParam;
+  const SFederatedScanPhysiNode*  pScan = pInfo->pFedScanNode;
+  if (pParam == NULL || pParam->colMap == NULL || pScan == NULL || pScan->pScanCols == NULL ||
+      pScan->node.pOutputDataBlockDesc == NULL) {
+    return -1;
+  }
+  int32_t index = fedScanFindVstbOutputIndex(pScan, PRIMARYKEY_TIMESTAMP_COL_ID, true);
+  return index < 0 ? 0 : index;
+}
+
 static int32_t fedScanNormalizeVstbBlock(SFederatedScanOperatorInfo* pInfo, SSDataBlock* pInput,
                                          SSDataBlock** ppOutput) {
   SForeignScanOperatorParam* pParam = pInfo->pActiveVStbParam;
-  if (NULL == pParam || NULL == pParam->colMap || NULL == pInfo->pFedScanNode->pScanCols ||
-      NULL == pInfo->pFedScanNode->node.pOutputDataBlockDesc) {
+  int32_t                    tsOutput = fedScanVstbTsIndex(pInfo);
+  if (tsOutput < 0) {
     *ppOutput = pInput;
     return TSDB_CODE_SUCCESS;
   }
@@ -188,11 +200,7 @@ static int32_t fedScanNormalizeVstbBlock(SFederatedScanOperatorInfo* pInfo, SSDa
     colDataSetNItemsNull(pCol, 0, rows);
   }
 
-  int32_t tsOutput = fedScanFindVstbOutputIndex(pInfo->pFedScanNode, PRIMARYKEY_TIMESTAMP_COL_ID, true);
-  if (tsOutput < 0 && outputCols > 0) {
-    tsOutput = 0;
-  }
-  if (tsOutput >= 0 && taosArrayGetSize(pInput->pDataBlock) > 0) {
+  if (outputCols > 0 && taosArrayGetSize(pInput->pDataBlock) > 0) {
     SColumnInfoData* pSrc = taosArrayGet(pInput->pDataBlock, 0);
     SColumnInfoData* pDst = taosArrayGet(pOutput->pDataBlock, tsOutput);
     QUERY_CHECK_NULL(pSrc, code, lino, _return, terrno);
@@ -2034,6 +2042,18 @@ static void fedScanFormatError(SFederatedScanOperatorInfo* pInfo, int32_t code,
   }
 }
 
+// Format a connector error that happened outside the query/fetch path (open or
+// schema lookup) and copy it to the task-level buffer.  Prefetch workers share
+// the task with the main operator, which owns the buffer, so they keep the
+// message in pInfo only.
+static void fedScanSetConnectorError(SFederatedScanOperatorInfo* pInfo, SExecTaskInfo* pTaskInfo, int32_t code,
+                                     const SExtConnectorError* pErr) {
+  fedScanFormatError(pInfo, code, pErr, NULL);
+  if (!pInfo->parallelPrefetch && NULL != pTaskInfo) {
+    tstrncpy(pTaskInfo->extErrMsg, pInfo->extErrMsg, sizeof(pTaskInfo->extErrMsg));
+  }
+}
+
 // ---------------------------------------------------------------------------
 // VStb dynamic query: build SQL + column type mappings at runtime
 // ---------------------------------------------------------------------------
@@ -2067,9 +2087,9 @@ static STimeWindow fedScanGetVStbScanRange(
   return scanRange;
 }
 
-static int32_t fedScanValidateVStbCurrentMeta(SFederatedScanOperatorInfo*      pInfo,
-                                              const SForeignScanOperatorParam* pFsParam, const SExtTableMeta* pMeta,
-                                              int32_t* pTsIdx) {
+static int32_t fedScanValidateVStbCurrentMeta(
+    SFederatedScanOperatorInfo* pInfo, const SExtTableMeta* pMeta,
+    const SForeignScanOperatorParam* pFsParam, int32_t* pTsIdx, bool stream) {
   int32_t    code = TSDB_CODE_SUCCESS;
   int32_t    lino = 0;
   char       reason[256] = {0};
@@ -2092,6 +2112,24 @@ static int32_t fedScanValidateVStbCurrentMeta(SFederatedScanOperatorInfo*      p
                                                   pFsParam->filterCondJson, pFsParam->filterCondLen,
                                                   timezone, NULL, reason, sizeof(reason), pTsIdx, &binding);
   QUERY_CHECK_CODE(code, lino, _return);
+  QUERY_CHECK_CONDITION(*pTsIdx >= 0 && *pTsIdx < pMeta->numOfCols, code, lino,
+                        _return, TSDB_CODE_EXT_NO_TS_PRIMARY_KEY);
+  int8_t src = fedScanGetCondPrecision((EExtSourceType)pFedNode->sourceType,
+                                       pMeta, *pTsIdx);
+  int8_t dst = pFsParam->dstPrecision;
+  if (!isTimePrecisionCompatible(src, dst, TS_PRECISION_NO_LOSS)) {
+    const char* units[] = {TSDB_TIME_PRECISION_MILLI_STR,
+                           TSDB_TIME_PRECISION_MICRO_STR,
+                           TSDB_TIME_PRECISION_NANO_STR};
+    tsnprintf(reason, sizeof(reason),
+              "column %s precision %s exceeds virtual table precision %s",
+              pMeta->pCols[*pTsIdx].colName,
+              fedScanValidTimePrecision(src) ? units[src] : "unknown",
+              fedScanValidTimePrecision(dst) ? units[dst] : "unknown");
+    code = stream ? TSDB_CODE_STREAM_VTB_PRECISION_MISMATCH
+                  : TSDB_CODE_EXT_SCHEMA_CHANGED;
+    QUERY_CHECK_CODE(code, lino, _return);
+  }
 
 _return:
   if (NULL != timezone) {
@@ -2108,8 +2146,10 @@ _return:
   return code;
 }
 
-static int32_t fedScanBuildVStbQueryAndMappings(SFederatedScanOperatorInfo* pInfo, SForeignScanOperatorParam* pFsParam,
-                                                char** ppSQL, SExtColTypeMapping** ppMappings, int32_t* pNumMappings) {
+static int32_t fedScanBuildVStbQueryAndMappings(
+    SFederatedScanOperatorInfo* pInfo, SForeignScanOperatorParam* pFsParam,
+    char** ppSQL, SExtColTypeMapping** ppMappings, int32_t* pNumMappings,
+    bool stream) {
   int32_t                  code = TSDB_CODE_SUCCESS;
   int32_t                  lino = 0;
   SExtTableMeta*           pMeta = NULL;
@@ -2176,16 +2216,19 @@ static int32_t fedScanBuildVStbQueryAndMappings(SFederatedScanOperatorInfo* pInf
   }
 
   // Get ext table schema from remote source
-  code = extConnectorGetTableSchema(pInfo->pConnHandle, &tempExtTable, &pMeta);
+  SExtConnectorError schemaErr = {0};
+  code = extConnectorGetTableSchemaEx(pInfo->pConnHandle, &tempExtTable, &pMeta, &schemaErr);
   if (code != TSDB_CODE_SUCCESS || pMeta == NULL) {
-    qError("FederatedScan VStb: getTableSchema failed for %s.%s, code=0x%x",
-           pFsParam->dbName, pFsParam->tableName, code);
     code = code ? code : TSDB_CODE_EXT_TABLE_NOT_EXIST;
+    fedScanFormatError(pInfo, code, &schemaErr, NULL);
+    qError("FederatedScan VStb: getTableSchema failed for %s.%s, code=0x%x %s",
+           pFsParam->dbName, pFsParam->tableName, code,
+           pInfo->extErrMsg[0] != '\0' ? pInfo->extErrMsg : tstrerror(code));
     QUERY_CHECK_CODE(code, lino, _return);
   }
 
   int32_t tsIdx = -1;
-  code = fedScanValidateVStbCurrentMeta(pInfo, pFsParam, pMeta, &tsIdx);
+  code = fedScanValidateVStbCurrentMeta(pInfo, pMeta, pFsParam, &tsIdx, stream);
   QUERY_CHECK_CODE(code, lino, _return);
 
   const char* clientTimezone =
@@ -2209,36 +2252,6 @@ static int32_t fedScanBuildVStbQueryAndMappings(SFederatedScanOperatorInfo* pInf
   }
 
   int32_t numDataCols = (int32_t)taosArrayGetSize(pFsParam->colMap);
-
-  if (VTABLE_BINDING_REFERENCE != pFsParam->bindingKind &&
-      EXT_SOURCE_MYSQL != srcType && EXT_SOURCE_POSTGRESQL != srcType) {
-    // Non-relational connectors retain their existing selected timestamp key.
-    for (int32_t j = 0; j < pMeta->numOfCols; j++) {
-      SExtColumnDef* pCol = &pMeta->pCols[j];
-      if (pCol->isPrimaryKey) {
-        tsIdx = j;
-        break;
-      }
-    }
-    if (tsIdx < 0) {
-      // Fallback: use the first column (usually ts for time-series external tables)
-      tsIdx = 0;
-    }
-  }
-
-  QUERY_CHECK_CONDITION(tsIdx >= 0 && tsIdx < pMeta->numOfCols, code, lino, _return,
-                        TSDB_CODE_EXT_NO_TS_PRIMARY_KEY);
-  if ((VTABLE_BINDING_REFERENCE == pFsParam->bindingKind ||
-       EXT_SOURCE_MYSQL == srcType || EXT_SOURCE_POSTGRESQL == srcType) &&
-      fedScanValidTimePrecision(pFsParam->dstPrecision) &&
-      fedScanGetCondPrecision(srcType, pMeta, tsIdx) > pFsParam->dstPrecision) {
-    snprintf(pInfo->extErrMsg, sizeof(pInfo->extErrMsg),
-             "external column binding invalid [source=%s, table=%s.%s]: virtual table precision is lower than "
-             "the remote timestamp primary-key precision",
-             pFsParam->sourceName, pFsParam->dbName, pFsParam->tableName);
-    code = TSDB_CODE_EXT_SCHEMA_CHANGED;
-    QUERY_CHECK_CODE(code, lino, _return);
-  }
 
   // Total columns = 1 (ts) + numDataCols
   int32_t totalCols = 1 + numDataCols;
@@ -2853,14 +2866,23 @@ static int32_t fedScanPrepareInfluxV1(SFederatedScanOperatorInfo* pInfo, SExecTa
     tstrncpy(table.srcDatabase, database, sizeof(table.srcDatabase));
     tstrncpy(table.table.tableName, param->tableName, sizeof(table.table.tableName));
     tstrncpy(table.remoteTableName, param->tableName, sizeof(table.remoteTableName));
-    code = extConnectorGetTableSchema(pInfo->pConnHandle, &table, &meta);
+    SExtConnectorError schemaErr = {0};
+    code = extConnectorGetTableSchemaEx(pInfo->pConnHandle, &table, &meta, &schemaErr);
+    if (code != TSDB_CODE_SUCCESS) {
+      fedScanSetConnectorError(pInfo, pTaskInfo, code, &schemaErr);
+      goto _return;
+    }
+    int32_t tsIdx = -1;
+    bool stream = pTaskInfo->pStreamRuntimeInfo != NULL;
+    code = fedScanValidateVStbCurrentMeta(pInfo, meta, param, &tsIdx, stream);
     if (code != TSDB_CODE_SUCCESS) goto _return;
     int32_t numColumns = 1 + (int32_t)taosArrayGetSize(param->colMap);
     mappings = taosMemoryCalloc(numColumns, sizeof(*mappings));
     if (mappings == NULL) { code = TSDB_CODE_OUT_OF_MEMORY; goto _return; }
     for (int32_t i = 0; i < numColumns; ++i) {
       const SColIdNameKV* reference = i > 0 ? taosArrayGet(param->colMap, i - 1) : NULL;
-      const char* name = reference != NULL ? reference->colName : "time";
+      const char* name =
+          reference != NULL ? reference->colName : meta->pCols[tsIdx].colName;
       SExtColumnDef* column = NULL;
       for (int32_t j = 0; j < meta->numOfCols; ++j) {
         if (strcasecmp(meta->pCols[j].colName, name) == 0) { column = &meta->pCols[j]; break; }
@@ -3261,11 +3283,13 @@ _restart:  // Entry point for phase-2 re-execution in twoPassMode
            fedScanSourceTypeName(pFedNode->sourceType));
 
     // 1.2 Open connection
-    code = extConnectorOpen(&cfg, &pInfo->pConnHandle);
+    SExtConnectorError connErr = {0};
+    code = extConnectorOpenEx(&cfg, &pInfo->pConnHandle, &connErr);
     code = fedScanNormalizeInfluxAuthCode(pInfo, code);
     if (code) {
+      fedScanSetConnectorError(pInfo, pTaskInfo, code, &connErr);
       qError("FederatedScan: connect failed, source=%s host=%s:%d, code=0x%x %s",
-             cfg.source_name, cfg.host, cfg.port, code, tstrerror(code));
+             cfg.source_name, cfg.host, cfg.port, code, pInfo->extErrMsg);
       QUERY_CHECK_CODE(code, lino, _return);
     }
 
@@ -3281,6 +3305,9 @@ _restart:  // Entry point for phase-2 re-execution in twoPassMode
         SExtPushdownDiagnostic diag = {0};
         code = fedScanInfluxV1PushdownError(pInfo, code, &diag);
         fedScanRememberDiagnostic(pInfo, pTaskInfo, &diag);
+        if (!pInfo->parallelPrefetch && '\0' != pInfo->extErrMsg[0]) {
+          tstrncpy(pTaskInfo->extErrMsg, pInfo->extErrMsg, sizeof(pTaskInfo->extErrMsg));
+        }
         extConnectorClose(pInfo->pConnHandle);
         pInfo->pConnHandle = NULL;
         QUERY_CHECK_CODE(code, lino, _return);
@@ -3289,8 +3316,8 @@ _restart:  // Entry point for phase-2 re-execution in twoPassMode
     } else if (pFedNode->pRemotePlan == NULL && pInfo->pActiveVStbParam != NULL) {
       // VStb dynamic path: build SQL + col type mappings from ext table schema
       code = fedScanBuildVStbQueryAndMappings(
-          pInfo, pInfo->pActiveVStbParam,
-          &remoteSql, &pInfo->pDynColMappings, &pInfo->numDynColMappings);
+          pInfo, pInfo->pActiveVStbParam, &remoteSql, &pInfo->pDynColMappings,
+          &pInfo->numDynColMappings, pTaskInfo->pStreamRuntimeInfo != NULL);
       if (code != TSDB_CODE_SUCCESS) {
         qError("FederatedScan VStb: build query failed, source=%s, code=0x%x %s",
                cfg.source_name, code, tstrerror(code));
@@ -3587,7 +3614,8 @@ _fetchNext:
         for (int32_t r = 0; r < pBlock->info.rows; r++) {
           if (colDataIsNull_s(pColData, r)) continue;
           int64_t* p = (int64_t*)colDataGetNumData(pColData, r);
-          *p = convertTimePrecision(*p, srcPrec, dstPrec);
+          code = convertTimePrecisionChecked(*p, srcPrec, dstPrec, p);
+          QUERY_CHECK_CODE(code, lino, _return);
         }
         pColData->info.precision = dstPrec;
       }
@@ -5011,10 +5039,8 @@ static EDealRes fedScanNormalizeLocalTsLiteral(SNode* pNode, void* pContext) {
     return DEAL_RES_CONTINUE;
   }
 
-  pValue->datum.i = convertTimePrecision(pValue->datum.i, srcPrecision, dstPrecision);
-  *(int64_t*)&pValue->typeData = pValue->datum.i;
-  pValue->node.resType.precision = dstPrecision;
   pCol->node.resType.precision = dstPrecision;
+  pOp->flag |= OPERATOR_FLAG_TIMESTAMP_COMPARE;
   return DEAL_RES_CONTINUE;
 }
 
@@ -5045,6 +5071,16 @@ int32_t createFederatedScanOperatorInfo(SOperatorInfo*           pDownstream,
   // Store reference to physi node (not owned  -  lifetime managed by plan)
   pInfo->pFedScanNode = pFedScanNode;
   pInfo->underVTableScan = pFedScanNode->underVTableScan;
+  /*
+   * A TIME_RANGE shard task must apply its half-open range to the remote SQL.
+   * The connector's SQL renderer consumes this runtime range for direct
+   * federated scans as well as dynamic VStb scans.
+   */
+  if (pTaskInfo->paraRange.type == PARA_EXEC_TIME_RANGE) {
+    pInfo->runtimeTimeRange.skey = pTaskInfo->paraRange.range.timeRange.begin;
+    pInfo->runtimeTimeRange.ekey = pTaskInfo->paraRange.range.timeRange.endExclusive;
+    pInfo->hasRuntimeTimeRange = true;
+  }
   if (pFedScanNode->pRemotePlan != NULL) {
     SLogicNode* pRemoteRoot = (SLogicNode*)pFedScanNode->pRemotePlan;
     if (pRemoteRoot->pTargets == NULL || LIST_LENGTH(pRemoteRoot->pTargets) == 0) {

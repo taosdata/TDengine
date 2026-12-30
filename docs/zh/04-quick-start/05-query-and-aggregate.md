@@ -566,5 +566,5 @@ WHERE ts >= "2017-07-14 10:40:00"
 - [联邦查询](../05-tdengine-sql/04-data-query/06-federated-query.md)：跨数据源查询、外部数据源管理与虚拟表外部列引用
 - [窗口函数](../05-tdengine-sql/04-data-query/07-window-function.md)：`OVER` 子句与 SQL 标准窗口函数说明
 - [自定义函数](../05-tdengine-sql/04-data-query/08-udf.md)：创建、管理与调用用户自定义函数（UDF）
-- [读缓存](../05-tdengine-sql/04-data-query/09-cache-query.md)：通过 `CACHEMODEL` 缓存子表最近数据，加速 `LAST` / `LAST_ROW` 查询
+- [读缓存](../05-tdengine-sql/04-data-query/09-cache-query.md)：通过读缓存持久化子表最近数据，加速 `LAST` / `LAST_ROW` 查询
 - [执行计划](../05-tdengine-sql/04-data-query/10-explain.md)：使用 `EXPLAIN` / `EXPLAIN ANALYZE` 查看查询执行计划与运行期指标

@@ -62,7 +62,12 @@ static SLogicSubplan* singleCloneSubLogicPlan(SScaleOutContext* pCxt, SLogicSubp
   pDst->id.groupId = pSrc->id.groupId;
   pDst->id.subplanId = pCxt->subplanId++;
   pDst->splitFlag = pSrc->splitFlag;
+  // The pin that keeps a consumer on its child's execution node travels with the subplan. Dropping
+  // it here would leave a clone that hosts a local block exchange but is free to be scheduled
+  // anywhere, and the plan-level validation rejects exactly that.
+  pDst->execOnChildNode = pSrc->execOnChildNode;
   pDst->processOneBlock = pSrc->processOneBlock;
+  pDst->keepResultOrder = pSrc->keepResultOrder;
   pDst->dynTbname = pSrc->dynTbname;
   // Log pRemoteLogicPlan on external scans after cloning.
   if (pDst->pNode != NULL && nodeType(pDst->pNode) == QUERY_NODE_LOGIC_PLAN_SCAN &&

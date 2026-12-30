@@ -581,6 +581,46 @@ class TestVtableValidateErrmsg:
                     expectErrInfo=f"Virtual table source table does not exist: {DB_NAME}.sq0",
                     fullMatched=False)
 
+    def test_missing_source_preserves_other_precision_checks(self):
+        """Check remaining virtual child references after a source disappears
+
+        1. Drop one source and query the other child across databases.
+        2. Recreate the remaining source at a finer precision and verify
+           that the unresolved child cannot hide a precision mismatch.
+
+        Catalog:
+            - VirtualTable
+
+        Since: v3.5.0.0
+
+        Labels: virtual, precision
+
+        Jira: None
+
+        History:
+            - 2026-12-24 Tony Zhang Cover incomplete reference graphs
+        """
+        tdSql.execute(f"create database {SRC_DB_NAME} precision 'ms'")
+        tdSql.execute("create table gone (ts timestamp, v int)")
+        source = f"create table {SRC_DB_NAME}.src (ts timestamp, v int)"
+        tdSql.execute(source)
+        tdSql.execute(f"insert into {SRC_DB_NAME}.src values (now, 2)")
+        tdSql.execute(
+            "create stable vst (ts timestamp, v int) tags (id int) virtual 1"
+        )
+        tdSql.execute("create vtable c1 (v from gone.v) using vst tags (1)")
+        tdSql.execute(
+            f"create vtable c2 (v from {SRC_DB_NAME}.src.v) using vst tags (2)"
+        )
+        tdSql.execute("drop table gone")
+        tdSql.query("select v from vst where id = 2")
+        tdSql.checkRows(1)
+        tdSql.checkData(0, 0, 2)
+        tdSql.execute(f"drop database {SRC_DB_NAME}")
+        tdSql.execute(f"create database {SRC_DB_NAME} precision 'us'")
+        tdSql.execute(source)
+        tdSql.error("select v from vst", expectedErrno=0x268F)
+
     def test_query_vstb_child_source_col_drop(self):
         """Querying the virtual super table after a child's source column is dropped fails with 0x6211 instead of silent NULLs.
 

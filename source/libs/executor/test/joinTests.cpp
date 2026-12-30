@@ -200,6 +200,8 @@ typedef struct {
   SArray*  rightFilterOut;
 
   int64_t  startTsUs;
+
+  int32_t  countSlotId;
 } SJoinTestCtx;
 
 typedef struct {
@@ -207,7 +209,7 @@ typedef struct {
   SJoinTestCtx     ctx;
 } SJoinTestHistory;
 
-typedef struct {
+typedef struct SJoinTestParam {
   EJoinType joinType;
   EJoinSubType subType;
   int32_t asofOp;
@@ -217,6 +219,7 @@ typedef struct {
   bool    asc;
   bool    grpJoin;
   bool    timetruncate;
+  bool    countOnly = false;
   SExecTaskInfo* pTask;
 } SJoinTestParam;
 
@@ -928,6 +931,48 @@ SSortMergeJoinPhysiNode* createDummySortMergeJoinPhysiNode(SJoinTestParam* param
   createFilterEnd(p, param->filter);
   updateColRowInfo();
   createBlockDescNode(&p->node.pOutputDataBlockDesc);
+
+  if (param->countOnly) {
+    // Count-only runs publish one BIGINT row holding the joined row count; the slot is appended
+    // after the projected columns and read back by checkJoinCount.
+    SSlotDescNode* pSlot = NULL;
+    code = nodesMakeNode(QUERY_NODE_SLOT_DESC, (SNode**)&pSlot);
+    TD_ALWAYS_ASSERT(pSlot);
+    pSlot->slotId = jtCtx.resColNum;
+    pSlot->dataType.type = TSDB_DATA_TYPE_BIGINT;
+    pSlot->dataType.bytes = tDataTypes[TSDB_DATA_TYPE_BIGINT].bytes;
+    TD_ALWAYS_ASSERT(0 == nodesListMakeStrictAppend(&p->node.pOutputDataBlockDesc->pSlots, (SNode*)pSlot));
+    p->node.pOutputDataBlockDesc->totalRowSize += pSlot->dataType.bytes;
+    p->node.pOutputDataBlockDesc->outputRowSize += pSlot->dataType.bytes;
+    jtCtx.countSlotId = jtCtx.resColNum;
+    p->countOnly = true;
+    p->countSlotId = (int16_t)jtCtx.countSlotId;
+  }
+
+  for (int32_t side = 0; side < 2; ++side) {
+    SPhysiNode* input = nullptr;
+    code = nodesMakeNode(QUERY_NODE_PHYSICAL_PLAN_ROWSET_SOURCE,
+                         (SNode**)&input);
+    TD_ALWAYS_ASSERT(code == TSDB_CODE_SUCCESS);
+    TD_ALWAYS_ASSERT(TSDB_CODE_SUCCESS ==
+                     nodesListMakeStrictAppend(&p->node.pChildren,
+                                               (SNode*)input));
+    code = nodesMakeNode(QUERY_NODE_DATABLOCK_DESC,
+                         (SNode**)&input->pOutputDataBlockDesc);
+    TD_ALWAYS_ASSERT(code == TSDB_CODE_SUCCESS);
+    input->pOutputDataBlockDesc->dataBlockId = side;
+    for (int32_t i = 0; i < MAX_SLOT_NUM; ++i) {
+      SSlotDescNode* slot = nullptr;
+      code = nodesMakeNode(QUERY_NODE_SLOT_DESC, (SNode**)&slot);
+      TD_ALWAYS_ASSERT(code == TSDB_CODE_SUCCESS);
+      slot->slotId = i;
+      slot->dataType.type = jtInputColType[i];
+      slot->dataType.bytes = tDataTypes[jtInputColType[i]].bytes;
+      TD_ALWAYS_ASSERT(TSDB_CODE_SUCCESS ==
+                       nodesListMakeStrictAppend(
+                           &input->pOutputDataBlockDesc->pSlots, (SNode*)slot));
+    }
+  }
 
   return p;
 }
@@ -2845,6 +2890,32 @@ void checkJoinRes(SSDataBlock* pBlock) {
   }
 }
 
+void checkJoinCount(char* caseName) {
+  SSDataBlock* pBlock = NULL;
+  int32_t      code = jtCtx.pJoinOp->fpSet.getNextFn(jtCtx.pJoinOp, &pBlock);
+  TD_ALWAYS_ASSERT(TSDB_CODE_SUCCESS == code);
+  TD_ALWAYS_ASSERT(NULL != pBlock);
+  TD_ALWAYS_ASSERT(1 == pBlock->info.rows);
+
+  SColumnInfoData* pCol = (SColumnInfoData*)taosArrayGet(pBlock->pDataBlock, jtCtx.countSlotId);
+  TD_ALWAYS_ASSERT(NULL != pCol);
+  int64_t count = *(int64_t*)colDataGetData(pCol, 0);
+  if (count != jtCtx.resRows) {
+    JT_PRINTF("\n%dth TEST [%s] count mismatch: actual:%" PRId64 ", expected:%" PRId64 "\n", jtCtx.loopIdx, caseName,
+              count, jtCtx.resRows);
+    jtRes.succeed = false;
+  } else {
+    jtRes.succeed = true;
+  }
+  jtRes.rowNum = count;
+  jtRes.matchNum = count;
+
+  SSDataBlock* pNext = NULL;
+  code = jtCtx.pJoinOp->fpSet.getNextFn(jtCtx.pJoinOp, &pNext);
+  TD_ALWAYS_ASSERT(TSDB_CODE_SUCCESS == code);
+  TD_ALWAYS_ASSERT(NULL == pNext);
+}
+
 void resetForJoinRerun(int32_t dsNum, SSortMergeJoinPhysiNode* pNode, SExecTaskInfo* pTask) {
   jtCtx.leftBlkReadIdx = 0;
   jtCtx.rightBlkReadIdx = 0;
@@ -2968,14 +3039,18 @@ void runSingleTest(char* caseName, SJoinTestParam* param) {
     printOutputInfo();
 
     jtCtx.startTsUs = taosGetTimestampUs();
-    while (true) {
-      SSDataBlock* pBlock = NULL;
-      int32_t code = jtCtx.pJoinOp->fpSet.getNextFn(jtCtx.pJoinOp, &pBlock);
-      if (NULL == pBlock) {
-        checkJoinDone(caseName);
-        break;
-      } else {
-        checkJoinRes(pBlock);
+    if (param->countOnly) {
+      checkJoinCount(caseName);
+    } else {
+      while (true) {
+        SSDataBlock* pBlock = NULL;
+        int32_t code = jtCtx.pJoinOp->fpSet.getNextFn(jtCtx.pJoinOp, &pBlock);
+        if (NULL == pBlock) {
+          checkJoinDone(caseName);
+          break;
+        } else {
+          checkJoinRes(pBlock);
+        }
       }
     }
   
@@ -3028,6 +3103,42 @@ bool parseJoinTestArgs(int* argc, char** argv) {
   argv[writeIdx] = NULL;
   *argc = writeIdx;
   return true;
+}
+
+/*
+ * Count-only variant of the ordinary join tests: the same generated inputs, cond modes and
+ * filters are used, but the join publishes one row with the joined row count. The harness
+ * already computed the expected result rows (jtCtx.resRows), so the check is that the count
+ * equals that number. The loop is capped so doubling the matrix does not double the suite's
+ * runtime; the original tests keep the full loop count.
+ */
+#define JT_COUNT_MAX_LOOP 100
+
+void runJoinCountTest(char* caseName, EJoinType joinType, EJoinSubType subType, int32_t cond) {
+  SJoinTestParam param = {};
+  SExecTaskInfo* pTask = createDummyTaskInfo(caseName);
+  TD_ALWAYS_ASSERT(pTask);
+
+  param.pTask = pTask;
+  param.joinType = joinType;
+  param.subType = subType;
+  param.cond = cond;
+  param.asc = true;
+  param.grpJoin = false;
+  param.countOnly = true;
+
+  int32_t loops = TMIN(jtMaxLoop, JT_COUNT_MAX_LOOP);
+  for (jtCtx.loopIdx = 0; jtCtx.loopIdx < loops; ++jtCtx.loopIdx) {
+    param.asc = !param.asc;
+    param.filter = false;
+    runSingleTest(caseName, &param);
+
+    param.filter = true;
+    runSingleTest(caseName, &param);
+  }
+
+  printStatInfo(caseName);
+  taosMemoryFree(pTask);
 }
 
 }  // namespace
@@ -3837,3 +3948,83 @@ int main(int argc, char** argv) {
 
 
 #pragma GCC diagnosti
+
+TEST(innerJoin, countOnlyNoCondTest) {
+  runJoinCountTest("innerJoin:countOnlyNoCondTest", JOIN_TYPE_INNER, JOIN_STYPE_NONE, TEST_NO_COND);
+}
+
+TEST(innerJoin, countOnlyEqCondTest) {
+  runJoinCountTest("innerJoin:countOnlyEqCondTest", JOIN_TYPE_INNER, JOIN_STYPE_NONE, TEST_EQ_COND);
+}
+
+TEST(innerJoin, countOnlyOnCondTest) {
+  runJoinCountTest("innerJoin:countOnlyOnCondTest", JOIN_TYPE_INNER, JOIN_STYPE_NONE, TEST_ON_COND);
+}
+
+TEST(innerJoin, countOnlyFullCondTest) {
+  runJoinCountTest("innerJoin:countOnlyFullCondTest", JOIN_TYPE_INNER, JOIN_STYPE_NONE, TEST_FULL_COND);
+}
+
+TEST(leftOuterJoin, countOnlyNoCondTest) {
+  runJoinCountTest("leftOuterJoin:countOnlyNoCondTest", JOIN_TYPE_LEFT, JOIN_STYPE_OUTER, TEST_NO_COND);
+}
+
+TEST(leftOuterJoin, countOnlyEqCondTest) {
+  runJoinCountTest("leftOuterJoin:countOnlyEqCondTest", JOIN_TYPE_LEFT, JOIN_STYPE_OUTER, TEST_EQ_COND);
+}
+
+TEST(leftOuterJoin, countOnlyOnCondTest) {
+  runJoinCountTest("leftOuterJoin:countOnlyOnCondTest", JOIN_TYPE_LEFT, JOIN_STYPE_OUTER, TEST_ON_COND);
+}
+
+TEST(leftOuterJoin, countOnlyFullCondTest) {
+  runJoinCountTest("leftOuterJoin:countOnlyFullCondTest", JOIN_TYPE_LEFT, JOIN_STYPE_OUTER, TEST_FULL_COND);
+}
+
+TEST(fullOuterJoin, countOnlyNoCondTest) {
+  runJoinCountTest("fullOuterJoin:countOnlyNoCondTest", JOIN_TYPE_FULL, JOIN_STYPE_OUTER, TEST_NO_COND);
+}
+
+TEST(fullOuterJoin, countOnlyEqCondTest) {
+  runJoinCountTest("fullOuterJoin:countOnlyEqCondTest", JOIN_TYPE_FULL, JOIN_STYPE_OUTER, TEST_EQ_COND);
+}
+
+TEST(fullOuterJoin, countOnlyOnCondTest) {
+  runJoinCountTest("fullOuterJoin:countOnlyOnCondTest", JOIN_TYPE_FULL, JOIN_STYPE_OUTER, TEST_ON_COND);
+}
+
+TEST(fullOuterJoin, countOnlyFullCondTest) {
+  runJoinCountTest("fullOuterJoin:countOnlyFullCondTest", JOIN_TYPE_FULL, JOIN_STYPE_OUTER, TEST_FULL_COND);
+}
+
+TEST(leftSemiJoin, countOnlyNoCondTest) {
+  runJoinCountTest("leftSemiJoin:countOnlyNoCondTest", JOIN_TYPE_LEFT, JOIN_STYPE_SEMI, TEST_NO_COND);
+}
+
+TEST(leftSemiJoin, countOnlyEqCondTest) {
+  runJoinCountTest("leftSemiJoin:countOnlyEqCondTest", JOIN_TYPE_LEFT, JOIN_STYPE_SEMI, TEST_EQ_COND);
+}
+
+TEST(leftSemiJoin, countOnlyOnCondTest) {
+  runJoinCountTest("leftSemiJoin:countOnlyOnCondTest", JOIN_TYPE_LEFT, JOIN_STYPE_SEMI, TEST_ON_COND);
+}
+
+TEST(leftSemiJoin, countOnlyFullCondTest) {
+  runJoinCountTest("leftSemiJoin:countOnlyFullCondTest", JOIN_TYPE_LEFT, JOIN_STYPE_SEMI, TEST_FULL_COND);
+}
+
+TEST(leftAntiJoin, countOnlyNoCondTest) {
+  runJoinCountTest("leftAntiJoin:countOnlyNoCondTest", JOIN_TYPE_LEFT, JOIN_STYPE_ANTI, TEST_NO_COND);
+}
+
+TEST(leftAntiJoin, countOnlyEqCondTest) {
+  runJoinCountTest("leftAntiJoin:countOnlyEqCondTest", JOIN_TYPE_LEFT, JOIN_STYPE_ANTI, TEST_EQ_COND);
+}
+
+TEST(leftAntiJoin, countOnlyOnCondTest) {
+  runJoinCountTest("leftAntiJoin:countOnlyOnCondTest", JOIN_TYPE_LEFT, JOIN_STYPE_ANTI, TEST_ON_COND);
+}
+
+TEST(leftAntiJoin, countOnlyFullCondTest) {
+  runJoinCountTest("leftAntiJoin:countOnlyFullCondTest", JOIN_TYPE_LEFT, JOIN_STYPE_ANTI, TEST_FULL_COND);
+}

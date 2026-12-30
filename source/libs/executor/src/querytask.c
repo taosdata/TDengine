@@ -29,6 +29,7 @@
 #include "streamMsg.h"
 
 #include "executorInt.h"
+#include "blockHandoff.h"
 #include "index.h"
 #include "operator.h"
 #include "query.h"
@@ -54,6 +55,7 @@ int32_t doCreateTask(uint64_t queryId, uint64_t taskId, int32_t vgId, EOPTR_EXEC
 
   setTaskStatus(p, TASK_NOT_COMPLETED);
   p->cost.created = taosGetTimestampUs();
+  optrBlockPoolInit(&p->blockPool);
 
   p->execModel = model;
   p->stopInfo.pStopInfo = taosArrayInit(4, sizeof(SExchangeOpStopInfo));
@@ -86,9 +88,9 @@ int32_t doCreateTask(uint64_t queryId, uint64_t taskId, int32_t vgId, EOPTR_EXEC
   return TSDB_CODE_SUCCESS;
 }
 
-int32_t getTaskCode(void* pTaskInfo) { return ((SExecTaskInfo*)pTaskInfo)->code; }
+int32_t getTaskCode(void* pTaskInfo) { return atomic_load_32(&((SExecTaskInfo*)pTaskInfo)->code); }
 
-bool isTaskKilled(void* pTaskInfo) { return (0 != ((SExecTaskInfo*)pTaskInfo)->code); }
+bool isTaskKilled(void* pTaskInfo) { return getTaskCode(pTaskInfo) != TSDB_CODE_SUCCESS; }
 
 const char* qGetExtErrMsg(qTaskInfo_t tinfo) {
   if (tinfo == NULL) return NULL;
@@ -104,7 +106,7 @@ const SExtPushdownDiagnostic* qGetExtPushdownDiagnostic(qTaskInfo_t tinfo) {
   return &pTaskInfo->extPushdownDiag;
 }
 void setTaskKilled(SExecTaskInfo* pTaskInfo, int32_t rspCode) {
-  pTaskInfo->code = rspCode;
+  atomic_store_32(&pTaskInfo->code, rspCode);
   (void)stopTableScanOperator(pTaskInfo->pRoot, pTaskInfo->id.str, &pTaskInfo->storageAPI);
 }
 
@@ -118,6 +120,17 @@ void setTaskStatus(SExecTaskInfo* pTaskInfo, int8_t status) {
   }
 }
 
+
+void resetStreamScanScalarCache(STaskSubJobCtx* ctx, const SReadHandle* handle) {
+  if (ctx == NULL || !ctx->isStream) return;
+
+  // A Reader reset starts a new scan, even when recalculating the same table and window.
+  // Continuation fetches keep the task and do not reset it.
+  taosArrayDestroyP(ctx->subResCache, (FDelete)nodesDestroyNode);
+  ctx->subResCache = NULL;
+  const SStreamRuntimeInfo* rt = handle ? handle->streamRtInfo : NULL;
+  ctx->cacheStreamScalars = rt && handle->uid != 0 && !rt->funcInfo.isMultiGroupCalc && !rt->funcInfo.withExternalWindow;
+}
 
 int32_t initTaskSubJobCtx(SExecTaskInfo* pTaskInfo, SArray** subEndPoints, SReadHandle* readHandle) {
   int32_t code = 0, lino = 0;
@@ -134,6 +147,8 @@ int32_t initTaskSubJobCtx(SExecTaskInfo* pTaskInfo, SArray** subEndPoints, SRead
   ctx->pTaskInfo = pTaskInfo;
   ctx->subEndPoints = *subEndPoints;
   ctx->rpcHandle = (readHandle && readHandle->pMsgCb) ? readHandle->pMsgCb->clientRpc : NULL;
+  ctx->pSubQCache = (readHandle && readHandle->pMsgCb) ? readHandle->pMsgCb->pSubQCache : NULL;
+  ctx->pSubQScope = readHandle ? readHandle->pSubQScope : NULL;
   ctx->isStream = pTaskInfo && IS_STREAM_MODE(pTaskInfo);
   if (readHandle != NULL && readHandle->streamRtInfo != NULL) {
     ctx->streamGen = ((SStreamRuntimeInfo*)readHandle->streamRtInfo)->funcInfo.streamGen;
@@ -149,7 +164,11 @@ int32_t initTaskSubJobCtx(SExecTaskInfo* pTaskInfo, SArray** subEndPoints, SRead
   
   TAOS_CHECK_EXIT(tsem_init(&ctx->ready, 0, 0));
 
-  if (!ctx->isStream) {
+  if (ctx->isStream) {
+    resetStreamScanScalarCache(ctx, readHandle);
+  } else {
+    ctx->subCacheEntries = taosArrayInit_s(POINTER_BYTES, subJobNum);
+    TSDB_CHECK_NULL(ctx->subCacheEntries, code, lino, _exit, terrno);
     ctx->subResCache = taosArrayInit_s(POINTER_BYTES, subJobNum);
     TSDB_CHECK_NULL(ctx->subResCache, code, lino, _exit, terrno);
   }
@@ -178,8 +197,42 @@ _exit:
 
 
 
+/*
+ * True when any node of this subplan tree is planned to hand its output block over.
+ *
+ * The planner already forces COPY in stream contexts; this is the executor's half of the rule.
+ * A stream task outlives individual blocks -- it is torn down and rebuilt by the stream scheduler
+ * while a consumer may still hold a block -- so the task whose pool must take a block back cannot
+ * be assumed to exist. Rather than reason about that per block, the executor refuses such a plan.
+ */
+static bool subplanTransfersBlocks(const SPhysiNode* pNode) {
+  if (pNode == NULL) {
+    return false;
+  }
+
+  if (pNode->blockHandoff == BLOCK_HANDOFF_TRANSFER) {
+    return true;
+  }
+
+  const SNode* pChild = NULL;
+  FOREACH(pChild, pNode->pChildren) {
+    if (subplanTransfersBlocks((const SPhysiNode*)pChild)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
 int32_t createExecTaskInfo(SSubplan* pPlan, SExecTaskInfo** pTaskInfo, SReadHandle* pHandle, uint64_t taskId,
-                           int32_t vgId, char* sql, EOPTR_EXEC_MODEL model, SArray** subEndPoints, bool enableExplain) {
+                           int32_t vgId, char* sql, EOPTR_EXEC_MODEL model, SArray** subEndPoints, bool enableExplain,
+                           const SExecTaskPara* pPara) {
+  if (pPlan != NULL && model == OPTR_EXEC_MODEL_STREAM && subplanTransfersBlocks((const SPhysiNode*)pPlan->pNode)) {
+    qError("stream subplan 0x%" PRIx64 " is planned for block handoff, which a stream task cannot honour",
+           pPlan->id.queryId);
+    return TSDB_CODE_QRY_BLOCK_HANDOFF_NOT_IN_STREAM;
+  }
+
   int32_t code = doCreateTask(pPlan->id.queryId, taskId, vgId, model, &pHandle->api, pTaskInfo);
   if (*pTaskInfo == NULL || code != 0) {
       qError("%s failed at line %d, code:0x%x, error:%s, qid:0x%" PRIx64 ", "
@@ -203,6 +256,9 @@ int32_t createExecTaskInfo(SSubplan* pPlan, SExecTaskInfo** pTaskInfo, SReadHand
       code = terrno;
       qError("%s failed at line %d, code:0x%x, error:%s, task:%s, reason:copy sql",
              __func__, __LINE__, code, tstrerror(code), GET_TASKID(*pTaskInfo));
+      /* Task creation failed before a task was returned: the caller still owns the table-list
+       * slice map passed through pPara and will release it on failure. */
+      (*pTaskInfo)->pScanSlices = NULL;
       doDestroyTask(*pTaskInfo);
       (*pTaskInfo) = NULL;
       return code;
@@ -212,6 +268,17 @@ int32_t createExecTaskInfo(SSubplan* pPlan, SExecTaskInfo** pTaskInfo, SReadHand
   (*pTaskInfo)->pWorkerCb = pHandle->pWorkerCb;
   (*pTaskInfo)->pMsgCb = pHandle->pMsgCb;
   (*pTaskInfo)->pStreamRuntimeInfo = pHandle->streamRtInfo;
+  if (NULL != pPara) {
+    (*pTaskInfo)->paraId = pPara->paraId;
+    (*pTaskInfo)->inputShardId = pPara->inputShardId;
+    (*pTaskInfo)->paraGeneration = pPara->paraGeneration;
+    (*pTaskInfo)->paraRange = pPara->inputRange;
+    (*pTaskInfo)->pScanSlices = pPara->pScanSlices;
+    (*pTaskInfo)->localMergeHeader = pPara->localMergeHeader;
+    (*pTaskInfo)->localMergeMember = pPara->localMergeMember;
+    (*pTaskInfo)->localMergeProducer = pPara->localMergeProducer;
+    (*pTaskInfo)->pGrowHandle = pPara->growHandle;
+  }
   (*pTaskInfo)->enableExplain = enableExplain;
   (*pTaskInfo)->txnId = pHandle->txnId;
   if (NULL != pHandle->pCorrelationSession && NULL != pHandle->pMsgCb &&
@@ -245,6 +312,9 @@ int32_t createExecTaskInfo(SSubplan* pPlan, SExecTaskInfo** pTaskInfo, SReadHand
              __func__, __LINE__, code, tstrerror(code), GET_TASKID(*pTaskInfo),
              (*pTaskInfo)->pRoot, phyNodeType,
            pPlan->id.queryId, taskId, vgId);
+    /* Ownership of pScanSlices transfers only to a successfully created task; on failure the
+     * caller releases the map it built for this creation attempt. */
+    (*pTaskInfo)->pScanSlices = NULL;
     doDestroyTask(*pTaskInfo);
     (*pTaskInfo) = NULL;
   }
@@ -419,6 +489,8 @@ void destroySubJobCtx(STaskSubJobCtx* pCtx) {
   
   taosArrayDestroy(pCtx->subResNodes);
   taosArrayDestroyP(pCtx->subResCache, (FDelete)nodesDestroyNode);
+  taosArrayDestroyP(pCtx->subCacheEntries, (FDelete)qSubQCacheReleaseEntry);
+  taosArrayDestroyP(pCtx->extraCacheEntries, (FDelete)qSubQCacheReleaseEntry);
   taosMemoryFreeClear(pCtx);
 }
 
@@ -427,6 +499,11 @@ void doDestroyTask(SExecTaskInfo* pTaskInfo) {
   qFinishReaderGroupRead(pTaskInfo);
   destroyOperator(pTaskInfo->pRoot);
   pTaskInfo->pRoot = NULL;
+  // Only after the operator tree is gone: every producer that could still return a block has
+  // already been destroyed, so the pool owns the last references to these blocks.
+  optrBlockPoolDestroy(&pTaskInfo->blockPool);
+  qDestroyScanTableListSliceMap(pTaskInfo->pScanSlices);
+  pTaskInfo->pScanSlices = NULL;
   qClearReaderTableRanges(pTaskInfo);
 
   if (pTaskInfo->pSubJobCtx) {
@@ -446,9 +523,14 @@ void doDestroyTask(SExecTaskInfo* pTaskInfo) {
 
   taosArrayDestroyEx(pTaskInfo->pResultBlockList, freeBlock);
   taosArrayDestroy(pTaskInfo->stopInfo.pStopInfo);
-  if (!pTaskInfo->paramSet) {
-    freeOperatorParam(pTaskInfo->pOpParam, OP_GET_PARAM);
-    pTaskInfo->pOpParam = NULL;
+  /*
+   * Take the pending parameter out atomically: an execution may have just claimed it, in which
+   * case the operator chain owns it and the slot is empty here. Whatever this take returns is
+   * unconsumed and belongs to the task.
+   */
+  SOperatorParam* pPendingParam = (SOperatorParam*)atomic_exchange_ptr(&pTaskInfo->pOpParam, NULL);
+  if (NULL != pPendingParam) {
+    freeOperatorParam(pPendingParam, OP_GET_PARAM);
   }
   if (pTaskInfo->ownStreamRtInfo && pTaskInfo->pStreamRuntimeInfo != NULL) {
     SStreamRuntimeFuncInfo* pRt = &pTaskInfo->pStreamRuntimeInfo->funcInfo;

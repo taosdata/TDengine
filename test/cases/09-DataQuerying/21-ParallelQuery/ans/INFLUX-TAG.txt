@@ -1,0 +1,96 @@
+===== INFLUX-TAG-AGG_external =====
+-- SQL: SELECT /*+ PARA_CONTROL(true, 8, tag, range, false, none, concurrent, false, "aggregate(all, 8, tag, range)") */ COUNT(*), SUM(usage) FROM pq_influx_tag_src.pq_influx_tag.cpu WHERE time >= 1735689600000000000 AND time < 1735704000000000000
+33	259
+
+===== INFLUX-TAG-GRP_external =====
+-- SQL: SELECT /*+ PARA_CONTROL(true, 8, tag, range, false, none, concurrent, false, "aggregate(all, 8, tag, range)") */ host, COUNT(*), SUM(usage) FROM pq_influx_tag_src.pq_influx_tag.cpu WHERE time >= 1735689600000000000 AND time < 1735704000000000000 GROUP BY host
+	1	99
+h0	4	6
+h1	4	10
+h2	4	14
+h3	4	18
+h4	4	22
+h5	4	26
+h6	4	30
+h7	4	34
+
+===== INFLUX-TAG-SCAN_external =====
+-- SQL: SELECT /*+ PARA_CONTROL(true, 8, tag, range, false, none, concurrent, false, "scan(all, 8, tag, range)") */ time, host, usage FROM pq_influx_tag_src.pq_influx_tag.cpu WHERE time >= 1735689600000000000 AND time < 1735704000000000000
+1735689600000000000		99
+1735689600000000000	h0	0
+1735689600000000000	h1	1
+1735689600000000000	h2	2
+1735689600000000000	h3	3
+1735689600000000000	h4	4
+1735689600000000000	h5	5
+1735689600000000000	h6	6
+1735689600000000000	h7	7
+1735693200000000000	h0	1
+1735693200000000000	h1	2
+1735693200000000000	h2	3
+1735693200000000000	h3	4
+1735693200000000000	h4	5
+1735693200000000000	h5	6
+1735693200000000000	h6	7
+1735693200000000000	h7	8
+1735696800000000000	h0	2
+1735696800000000000	h1	3
+1735696800000000000	h2	4
+1735696800000000000	h3	5
+1735696800000000000	h4	6
+1735696800000000000	h5	7
+1735696800000000000	h6	8
+1735696800000000000	h7	9
+1735700400000000000	h0	3
+1735700400000000000	h1	4
+1735700400000000000	h2	5
+1735700400000000000	h3	6
+1735700400000000000	h4	7
+1735700400000000000	h5	8
+1735700400000000000	h6	9
+1735700400000000000	h7	10
+
+===== INFLUX-TAG-HASH_external =====
+-- SQL: SELECT /*+ PARA_CONTROL(true, 8, tag, hash, false, none, concurrent, false, "aggregate(all, 8, tag, hash)") */ COUNT(*), SUM(usage) FROM pq_influx_tag_src.pq_influx_tag.cpu WHERE time >= 1735689600000000000 AND time < 1735704000000000000
+33	259
+
+===== INFLUX-TAG-OVERFLOW_external =====
+-- SQL: SELECT /*+ PARA_CONTROL(true, 8, tag, range, false, none, concurrent, false, "aggregate(all, 8, tag, range)") */ COUNT(*), SUM(usage) FROM pq_influx_tag_src.pq_influx_tag.cpu_big WHERE time >= 1735689600000000000 AND time < 1735704000000000000
+4200	4200
+
+===== INFLUX-TAG-SORT-SERIAL_external =====
+-- SQL: SELECT /*+ PARA_CONTROL(true, 8, tag, range, false, none, concurrent, false, "sort(all, 8, tag, range)") */ host, usage FROM pq_influx_tag_src.pq_influx_tag.cpu WHERE time >= 1735689600000000000 AND time < 1735704000000000000 ORDER BY time
+	99
+h0	0
+h0	1
+h0	2
+h0	3
+h1	1
+h1	2
+h1	3
+h1	4
+h2	2
+h2	3
+h2	4
+h2	5
+h3	3
+h3	4
+h3	5
+h3	6
+h4	4
+h4	5
+h4	6
+h4	7
+h5	5
+h5	6
+h5	7
+h5	8
+h6	6
+h6	7
+h6	8
+h6	9
+h7	10
+h7	7
+h7	8
+h7	9
+

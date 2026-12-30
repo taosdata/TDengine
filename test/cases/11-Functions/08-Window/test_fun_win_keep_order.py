@@ -49,11 +49,12 @@ class TestKeepOrderFunc:
         Since: v3.4.0.0
 
         Labels: common,ci,integration,functional
+
         Jira: None
 
         History:
-        History:
             - 2026-01-19 xsRen Create the KEEP_ORDER_FUNC function test case
+            - 2026-12-15 Tony Zhang Check TOP and BOTTOM in a partial window
 
         """
         
@@ -87,14 +88,21 @@ class TestKeepOrderFunc:
                     continue
                 tdSql.execute(f"INSERT INTO keeporderdb.t{tableIndex} VALUES({ts + num * 1000}, {ts + (num % 13) * 1000}, {num * 1.0}, {215 + num/15}, 0.0)")
 
-    def check_query_rows_and_prefix(self, sql, expected_rows, expected_prefix):
+    def check_query_rows_and_prefix(self, sql, expected_rows, expected_prefix,
+                                    expected_last=None):
         tdSql.query(sql)
         tdSql.checkRows(expected_rows)
         for row_idx, row in enumerate(expected_prefix):
             for col_idx, expected in enumerate(row):
                 tdSql.checkData(row_idx, col_idx, expected)
+        if expected_last is not None:
+            for col_idx, expected in enumerate(expected_last):
+                tdSql.checkData(expected_rows - 1, col_idx, expected)
 
     def check_long_result_sqls(self):
+        # 6220 rows form 2073 full windows of three and one single-row window.
+        last_ts = "2025-03-12 13:43:04.230"
+        last_extreme = [last_ts, last_ts, 0, 262]
         checks = [
             (
                 "select _wstart, _wend, _wduration, statecount(voltage, 'LE', 223) "
@@ -124,6 +132,7 @@ class TestKeepOrderFunc:
                     ["2025-03-12 13:31:25.230", "2025-03-12 13:31:25.230", 0, 3],
                     ["2025-03-12 13:31:25.230", "2025-03-12 13:31:25.230", 0, 3],
                 ],
+                [last_ts, last_ts, 0, 1],
             ),
             (
                 "select _wstart, _wend, _wduration, max(current) from keeporderdb.meters count_window(3);",
@@ -156,12 +165,13 @@ class TestKeepOrderFunc:
             (
                 "select _wstart, _wend, _wduration, top(voltage, 2) "
                 "from keeporderdb.meters count_window(3);",
-                4148,
+                4147,
                 [
                     ["2025-03-12 13:31:25.230", "2025-03-12 13:31:25.230", 0, 215],
                     ["2025-03-12 13:31:25.230", "2025-03-12 13:31:25.230", 0, 215],
                     ["2025-03-12 13:31:25.230", "2025-03-12 13:31:25.230", 0, 215],
                 ],
+                last_extreme,
             ),
             (
                 "select _wstart, _wend, _wduration, bottom(voltage, 1) "
@@ -176,12 +186,13 @@ class TestKeepOrderFunc:
             (
                 "select _wstart, _wend, _wduration, bottom(voltage, 2) "
                 "from keeporderdb.meters count_window(3);",
-                4148,
+                4147,
                 [
                     ["2025-03-12 13:31:25.230", "2025-03-12 13:31:25.230", 0, 215],
                     ["2025-03-12 13:31:25.230", "2025-03-12 13:31:25.230", 0, 215],
                     ["2025-03-12 13:31:25.230", "2025-03-12 13:31:25.230", 0, 215],
                 ],
+                last_extreme,
             ),
             (
                 "select _wstart, _wend, _wduration, statecount(voltage, 'LE', 223) "
@@ -218,8 +229,8 @@ class TestKeepOrderFunc:
             ),
         ]
 
-        for sql, expected_rows, expected_prefix in checks:
-            self.check_query_rows_and_prefix(sql, expected_rows, expected_prefix)
+        for check in checks:
+            self.check_query_rows_and_prefix(*check)
 
     def unstable_result_func(self):
         sql = f"select _wstart, _wend, _wduration, SAMPLE(current, 1) from keeporderdb.meters session(ts, 1s) order by _wstart limit 2;"

@@ -85,7 +85,9 @@ frame_bound:
 | --- | --- |
 | 没有 `ORDER BY` | 整个分区（`ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING`） |
 | 有 `ORDER BY`，聚合类窗口函数 | `RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW`（从分区起点到当前行及其 peer rows） |
-| 有 `ORDER BY`，序号 / 分布 / 取值类窗口函数 | 这些函数不依赖帧，按整个分区的排序结果计算 |
+| 有 `ORDER BY`，`CSUM` | `ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW`（也是唯一支持的帧） |
+| 有 `ORDER BY`，`FIRST_VALUE` / `LAST_VALUE` / `NTH_VALUE` | 当前实现使用 `ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW`，不会自动包含当前行之后的 peer rows |
+| 有 `ORDER BY`，序号 / 分布函数及 `LAG` / `LEAD` | 这些函数不依赖帧，按整个分区的排序结果计算 |
 
 ### RANGE 帧的约束
 
@@ -187,6 +189,21 @@ ORDER BY ts;
 :::note
 `LAG` / `LEAD` 也可以 **不带** `OVER` 子句使用，此时按输入结果集的行序计算，详见 [LAG](./03-function.md#lag)。两种用法的参数规则略有差异：不带 `OVER` 时 `offset` 必须为大于 `0` 的整数，带 `OVER` 时 `offset` 可以为 `0`。
 :::
+
+## 与其他分组/窗口方式的对比
+
+`OVER` 是表达式级的分区/帧计算，不改变查询结果的行数；`GROUP BY`、`PARTITION BY` 和 `COUNT_WINDOW` 是语句级的分组/窗口方式。选择时可参考下表：
+
+| 方式 | 作用范围 | 划分依据 | 是否产生结果分组/分区 | 输入输出行数 |
+| --- | --- | --- | --- | --- |
+| `GROUP BY` | 语句级 | 列值 | 是（分组） | N:1 |
+| `PARTITION BY` | 语句级 | 列值 | 是（分区） | N:M |
+| `OVER` | 表达式级 | 行序范围或时间范围 | 否 | N:N |
+| `COUNT_WINDOW` | 语句级 | 时间线上的行数 | 否 | N:M |
+
+`OVER` 可以出现在同一个查询的多个表达式中，每个表达式可以有独立的分区、排序和帧；`GROUP BY`、`PARTITION BY`、`COUNT_WINDOW` 每个查询层最多一个。
+
+当前实现中，`OVER` 不能与 `SLIMIT` 一起使用；`SLIMIT` 只适用于 `PARTITION BY`、`GROUP BY` 以及 `HAVING` 产生的隐式分区。
 
 ## 使用限制
 

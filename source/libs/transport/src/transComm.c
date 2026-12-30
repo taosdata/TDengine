@@ -23,8 +23,40 @@
 #include "transLog.h"
 #include "transSasl.h"
 
+#ifdef LINUX
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
+static void transDiscardUnusedPages(void* ptr, size_t size) {
+#if defined(LINUX) && defined(MADV_DONTNEED)
+  long pageSize = sysconf(_SC_PAGESIZE);
+  if (ptr == NULL || pageSize <= 0 || size < (size_t)pageSize) return;
+  size_t page = (size_t)pageSize;
+  size_t leading = (page - (uintptr_t)ptr % page) % page;
+  if (leading >= size) return;
+  unsigned char* start = (unsigned char*)ptr + leading;
+  size_t         length = ((size - leading) / page) * page;
+  if (length > 0) {
+    (void)madvise(start, length, MADV_DONTNEED);
+  }
+#else
+  (void)ptr;
+  (void)size;
+#endif
+}
+
+#define BUFFER_SHRINK_THRESHOLD    (256 * 1024)
+#define BUFFER_SHRINK_SMALL_STREAK 16
+
 #ifndef TD_ASTRA_RPC
 #define BUFFER_CAP 8 * 1024
+
+/* Receive buffer pool helpers (implemented below; used by transFreeMsg above them). */
+static void* transBufGet(int32_t need, int32_t* pCap);
+static void  transBufPut(void* p, int32_t cap);
+static bool  transBufLookup(void* p, int32_t* pCap);
+static void  transBufRelease(void* p, int32_t cap);
 
 static TdThreadOnce transModuleInit = PTHREAD_ONCE_INIT;
 
@@ -265,7 +297,7 @@ int32_t transDecompressMsg(char** msg, int32_t* len) {
   *len = oriLen + sizeof(STransMsgHead);
   pNewHead->msgLen = htonl(oriLen + sizeof(STransMsgHead));
 
-  taosMemoryFree(pHead);
+  transFreeMsgHead(pHead);
   *msg = buf;
 
   int64_t elapse = taosGetTimestampMs() - start;
@@ -324,8 +356,14 @@ void transFreeMsg(void* msg) {
   if (msg == NULL) {
     return;
   }
+  void* base = (char*)msg - sizeof(STransMsgHead);
+  int32_t cap = 0;
   tTrace("cont:%p, rpc free", (char*)msg - TRANS_MSG_OVERHEAD);
-  taosMemoryFree((char*)msg - sizeof(STransMsgHead));
+  if (transBufLookup(base, &cap)) {
+    transBufPut(base, cap);
+    return;
+  }
+  taosMemoryFree(base);
 }
 void transSockInfo2Str(struct sockaddr* sockname, char* dst, int32_t cap) {
   char     buf[IP_RESERVE_CAP] = {0};
@@ -352,6 +390,196 @@ void transSockInfo2Str(struct sockaddr* sockname, char* dst, int32_t cap) {
   }
   snprintf(dst, cap, "%s:%d", buf, port);
 }
+
+/* ------------------------------------------------------------------------------------------------
+ * Receive message buffer pool.
+ *
+ * A received message is handed to its consumer straight out of the connection read buffer, so the
+ * bytes cross the kernel boundary once and are never copied again. The connection takes a new
+ * buffer from this pool for its next message, and the consumer's free (transFreeMsg) returns the
+ * message buffer here instead of releasing it. No per-message allocation, no zeroing, one copy.
+ * ------------------------------------------------------------------------------------------------ */
+#define TRANS_BUF_POOL_MAX 96
+#define TRANS_BUF_REG_MAX  512
+typedef struct {
+  void*   p;
+  int32_t cap;
+} STransBufSlot;
+
+static STransBufSlot g_transFreeBufs[TRANS_BUF_POOL_MAX];
+static int32_t       g_transFreeBufCnt = 0;
+static STransBufSlot g_transRegBufs[TRANS_BUF_REG_MAX];
+static int32_t       g_transRegCnt = 0;
+static TdThreadMutex g_transBufMutex;
+static TdThreadOnce  g_transBufOnce = PTHREAD_ONCE_INIT;
+
+static void transBufPoolInit(void) { (void)taosThreadMutexInit(&g_transBufMutex, NULL); }
+
+static void transBufRegister(void* p, int32_t cap) {
+  (void)taosThreadOnce(&g_transBufOnce, transBufPoolInit);
+  (void)taosThreadMutexLock(&g_transBufMutex);
+  for (int32_t i = 0; i < g_transRegCnt; ++i) {
+    if (g_transRegBufs[i].p == p) {
+      g_transRegBufs[i].cap = cap;
+      (void)taosThreadMutexUnlock(&g_transBufMutex);
+      return;
+    }
+  }
+  if (g_transRegCnt < TRANS_BUF_REG_MAX) {
+    g_transRegBufs[g_transRegCnt].p = p;
+    g_transRegBufs[g_transRegCnt].cap = cap;
+    ++g_transRegCnt;
+  }
+  (void)taosThreadMutexUnlock(&g_transBufMutex);
+}
+
+/* Drop the registry entry of a pool buffer that is about to be freed for real. A stale entry
+ * would make a later allocation reusing this address look like a pool buffer. */
+static void transBufUnregister(void* p) {
+  (void)taosThreadOnce(&g_transBufOnce, transBufPoolInit);
+  (void)taosThreadMutexLock(&g_transBufMutex);
+  for (int32_t i = 0; i < g_transRegCnt;) {
+    if (g_transRegBufs[i].p == p) {
+      g_transRegBufs[i] = g_transRegBufs[--g_transRegCnt];
+    } else {
+      ++i;
+    }
+  }
+  (void)taosThreadMutexUnlock(&g_transBufMutex);
+}
+
+static bool transBufLookup(void* p, int32_t* pCap) {
+  bool found = false;
+  (void)taosThreadOnce(&g_transBufOnce, transBufPoolInit);
+  (void)taosThreadMutexLock(&g_transBufMutex);
+  for (int32_t i = 0; i < g_transRegCnt; ++i) {
+    if (g_transRegBufs[i].p == p) {
+      if (pCap != NULL) *pCap = g_transRegBufs[i].cap;
+      found = true;
+      break;
+    }
+  }
+  (void)taosThreadMutexUnlock(&g_transBufMutex);
+  return found;
+}
+
+static void* transBufGet(int32_t need, int32_t* pCap) {
+  (void)taosThreadOnce(&g_transBufOnce, transBufPoolInit);
+  (void)taosThreadMutexLock(&g_transBufMutex);
+  for (int32_t i = 0; i < g_transFreeBufCnt; ++i) {
+    if (g_transFreeBufs[i].cap >= need) {
+      void*   p = g_transFreeBufs[i].p;
+      int32_t c = g_transFreeBufs[i].cap;
+      g_transFreeBufs[i] = g_transFreeBufs[--g_transFreeBufCnt];
+      (void)taosThreadMutexUnlock(&g_transBufMutex);
+      *pCap = c;
+      return p;
+    }
+  }
+  (void)taosThreadMutexUnlock(&g_transBufMutex);
+
+  void* p = taosMemoryMalloc(need);
+  if (p == NULL) {
+    terrno = TSDB_CODE_OUT_OF_MEMORY;
+    return NULL;
+  }
+  *pCap = need;
+  transBufRegister(p, need);
+  return p;
+}
+
+static void transBufPut(void* p, int32_t cap) {
+  if (p == NULL) return;
+  (void)taosThreadOnce(&g_transBufOnce, transBufPoolInit);
+  (void)taosThreadMutexLock(&g_transBufMutex);
+  if (g_transFreeBufCnt < TRANS_BUF_POOL_MAX) {
+    g_transFreeBufs[g_transFreeBufCnt].p = p;
+    g_transFreeBufs[g_transFreeBufCnt].cap = cap;
+    ++g_transFreeBufCnt;
+    (void)taosThreadMutexUnlock(&g_transBufMutex);
+    return;
+  }
+  (void)taosThreadMutexUnlock(&g_transBufMutex);
+  transBufUnregister(p);
+  taosMemoryFree(p);
+}
+
+/* Return a buffer to the pool if it came from there; otherwise release it normally. */
+static void transBufRelease(void* p, int32_t cap) {
+  int32_t regCap = 0;
+  if (transBufLookup(p, &regCap)) {
+    transBufPut(p, regCap > 0 ? regCap : cap);
+  } else {
+    taosMemoryFree(p);
+  }
+}
+
+/* Resize a connection read buffer. A buffer that came from the pool must not go through realloc:
+ * the pool keys ownership by address, so a moved block would leave the old address registered and
+ * the new one unknown, and a later allocation reusing the old address would be mistaken for a pool
+ * buffer. Move the bytes into another pool buffer instead. */
+static int32_t transBufGrow(SConnBuffer* p, int32_t newCap) {
+  int32_t regCap = 0;
+  if (p->buf != NULL && transBufLookup(p->buf, &regCap)) {
+    int32_t cap = 0;
+    void*   nb = transBufGet(newCap, &cap);
+    if (nb == NULL) {
+      return terrno;
+    }
+    if (p->len > 0) {
+      memcpy(nb, p->buf, p->len);
+    }
+    transBufPut(p->buf, regCap);
+    p->buf = nb;
+    p->cap = cap;
+    return 0;
+  }
+
+  char* newBuf = taosMemoryRealloc(p->buf, newCap);
+  if (newBuf == NULL) {
+    return terrno;
+  }
+  p->buf = newBuf;
+  p->cap = newCap;
+  return 0;
+}
+
+/* Shrink a connection read buffer back to the base capacity. A pooled buffer goes back to the
+ * pool with its own capacity; a private buffer is released and its unused pages discarded first. */
+static int32_t transShrinkBuffer(SConnBuffer* p) {
+  int32_t regCap = 0;
+  bool    pooled = p->buf != NULL && transBufLookup(p->buf, &regCap);
+  char*   newBuf = taosMemoryMalloc(BUFFER_CAP);
+  if (newBuf == NULL) {
+    return terrno;
+  }
+  if (pooled) {
+    transBufPut(p->buf, regCap > 0 ? regCap : p->cap);
+  } else {
+    transDiscardUnusedPages(p->buf, (size_t)p->cap);
+    taosMemoryFree(p->buf);
+  }
+  p->buf = newBuf;
+  p->cap = BUFFER_CAP;
+  p->smallMsgStreak = 0;
+  return 0;
+}
+
+/* Release a message head returned by transDumpFromBuffer[Ex]. The receive fast path hands the
+ * connection's read buffer to the consumer, so such a block belongs to the pool and must return
+ * there; only a private allocation is freed directly. */
+void transFreeMsgHead(void* pHead) {
+  if (pHead == NULL) {
+    return;
+  }
+  int32_t cap = 0;
+  if (transBufLookup(pHead, &cap)) {
+    transBufPut(pHead, cap);
+    return;
+  }
+  taosMemoryFree(pHead);
+}
+
 int32_t transInitBuffer(SConnBuffer* buf) {
   buf->buf = taosMemoryCalloc(1, BUFFER_CAP);
   if (buf->buf == NULL) {
@@ -363,19 +591,21 @@ int32_t transInitBuffer(SConnBuffer* buf) {
   buf->len = 0;
   buf->total = 0;
   buf->invalid = 0;
+  buf->smallMsgStreak = 0;
   return 0;
 }
 void transDestroyBuffer(SConnBuffer* p) {
-  taosMemoryFree(p->buf);
+  if (p->buf != NULL) {
+    transBufRelease(p->buf, p->cap);
+  }
   p->buf = NULL;
+  p->cap = 0;
 }
 
 int32_t transClearBuffer(SConnBuffer* buf) {
   SConnBuffer* p = buf;
   if (p->cap > BUFFER_CAP) {
-    p->cap = BUFFER_CAP;
-    p->buf = taosMemoryRealloc(p->buf, BUFFER_CAP);
-    if (p->buf == NULL) {
+    if (transShrinkBuffer(p) != 0) {
       return terrno;
     }
   }
@@ -383,10 +613,11 @@ int32_t transClearBuffer(SConnBuffer* buf) {
   p->len = 0;
   p->total = 0;
   p->invalid = 0;
+  p->smallMsgStreak = 0;
   return 0;
 }
 
-int32_t transDumpFromBuffer(SConnBuffer* connBuf, char** buf, int8_t resetBuf, int32_t* len) {
+int32_t transDumpFromBufferEx(SConnBuffer* connBuf, char** buf, int8_t resetBuf, int32_t* len, bool* deferCrc) {
   static const int HEADSIZE = sizeof(STransMsgHead);
   int32_t          code = 0;
   SConnBuffer*     p = connBuf;
@@ -395,23 +626,62 @@ int32_t transDumpFromBuffer(SConnBuffer* connBuf, char** buf, int8_t resetBuf, i
   }
   int total = p->total;
   if (total >= HEADSIZE && !p->invalid) {
-    *buf = taosMemoryCalloc(1, total);
-    if (*buf == NULL) {
-      return terrno;
-    }
-    memcpy(*buf, p->buf, total);
-    if ((code = transResetBuffer(connBuf, resetBuf)) < 0) {
-      return code;
+    bool    cdp = (getenv("TSDB_FETCH_LAT") != NULL && total > 1000000);
+    int64_t t0 = cdp ? taosGetTimestampUs() : 0;
+    int64_t t1 = 0, t2 = 0;
+
+    if (p->len == total) {
+      /* The whole read buffer is exactly this message: hand it over and take a pooled buffer for
+       * the next one. One copy (kernel -> read buffer), no allocation, no zeroing. */
+      void*   fresh = transBufGet(BUFFER_CAP, &p->cap);
+      if (fresh != NULL) {
+        *buf = p->buf;
+        p->buf = fresh;
+        p->len = 0;
+        p->total = 0;
+        p->left = -1;
+        p->invalid = 0;
+        t1 = cdp ? taosGetTimestampUs() : 0;
+        t2 = t1;
+      } else {
+        *buf = taosMemoryCalloc(1, total);
+        if (*buf == NULL) return terrno;
+        memcpy(*buf, p->buf, total);
+        if ((code = transResetBuffer(connBuf, resetBuf)) < 0) return code;
+        t1 = cdp ? taosGetTimestampUs() : 0;
+        t2 = t1;
+      }
+    } else {
+      *buf = taosMemoryCalloc(1, total);
+      if (*buf == NULL) {
+        return terrno;
+      }
+      memcpy(*buf, p->buf, total);
+      if ((code = transResetBuffer(connBuf, resetBuf)) < 0) {
+        return code;
+      }
+      t1 = cdp ? taosGetTimestampUs() : 0;
+      t2 = t1;
     }
 
     if (connBuf->total == 0) {
+      if (deferCrc != NULL && tsRpcCrcEnable && !transCrcDisabledByEnv()) {
+        *deferCrc = true;
+      } else {
       code = transDoCrcCheck(*buf, total);
       if (code != 0) {
         tError("failed to check crc for msg in buffer, total:%d since %s", total, tstrerror(code));
-        taosMemoryFree(*buf);
+        transBufRelease(*buf, 0);
         *buf = NULL;
         return code;
       }
+      }
+    }
+    if (cdp) {
+      int64_t t3 = taosGetTimestampUs();
+      fprintf(stderr, "CDP ts=%" PRId64 " tid=%" PRId64 " total=%d getUs=%" PRId64 " copyUs=%" PRId64
+                      " crcUs=%" PRId64 "\n",
+              t3, (int64_t)taosGetSelfPthreadId(), total, t1 - t0, t2 - t1, t3 - t2);
     }
     *len = total;
   } else {
@@ -421,8 +691,18 @@ int32_t transDumpFromBuffer(SConnBuffer* connBuf, char** buf, int8_t resetBuf, i
   return code;
 }
 
+int32_t transDumpFromBuffer(SConnBuffer* connBuf, char** buf, int8_t resetBuf, int32_t* len) {
+  return transDumpFromBufferEx(connBuf, buf, resetBuf, len, NULL);
+}
+
 int32_t transResetBuffer(SConnBuffer* connBuf, int8_t resetBuf) {
   SConnBuffer* p = connBuf;
+  int          msgLen = p->total;
+  if (msgLen > BUFFER_SHRINK_THRESHOLD) {
+    p->smallMsgStreak = 0;
+  } else if (p->cap > BUFFER_SHRINK_THRESHOLD && p->smallMsgStreak < BUFFER_SHRINK_SMALL_STREAK) {
+    p->smallMsgStreak++;
+  }
   if (p->total < p->len) {
     int left = p->len - p->total;
     memmove(p->buf, p->buf + p->total, left);
@@ -434,10 +714,8 @@ int32_t transResetBuffer(SConnBuffer* connBuf, int8_t resetBuf) {
     p->total = 0;
     p->len = 0;
     if (p->cap > BUFFER_CAP) {
-      if (resetBuf) {
-        p->cap = BUFFER_CAP;
-        p->buf = taosMemoryRealloc(p->buf, p->cap);
-        if (p->buf == NULL) {
+      if (resetBuf || (p->cap > BUFFER_SHRINK_THRESHOLD && p->smallMsgStreak >= BUFFER_SHRINK_SMALL_STREAK)) {
+        if (transShrinkBuffer(p) != 0 && resetBuf) {
           return terrno;
         }
       }
@@ -460,16 +738,29 @@ int32_t transAllocBuffer(SConnBuffer* connBuf, uv_buf_t* uvBuf) {
   if (p->left == -1) {
     uvBuf->len = p->cap - p->len;
   } else {
-    if (p->left < p->cap - p->len) {
+    /* The buffer must be grown only when it cannot hold the rest of the message. Equality is
+     * enough room, not a reason to grow: with '<' here every partial read of a multi-MB message
+     * reallocated a full-message buffer and copied the whole prefix into it, an O(n^2) copy that
+     * dominated the receive path. */
+    if (p->left <= p->cap - p->len) {
       uvBuf->len = p->left;
     } else {
-      p->cap = p->left + p->len;
-      p->buf = taosMemoryRealloc(p->buf, p->cap);
-      if (p->buf == NULL) {
+      int32_t need = p->left + p->len;
+      int32_t newCap = 0;
+      char*   nb = transBufGet(need, &newCap);
+      if (nb == NULL) {
         uvBuf->base = NULL;
         uvBuf->len = 0;
         return terrno;
       }
+      if (p->len > 0) {
+        memcpy(nb, p->buf, p->len);
+      }
+      if (p->buf != NULL) {
+        transBufRelease(p->buf, p->cap);
+      }
+      p->buf = nb;
+      p->cap = newCap;
       uvBuf->base = p->buf + p->len;
       uvBuf->len = p->left;
     }
@@ -485,7 +776,7 @@ bool transReadComplete(SConnBuffer* connBuf) {
       memcpy((char*)&head, connBuf->buf, sizeof(head));
       int32_t msgLen = (int32_t)ntohl(head.msgLen);
       p->total = msgLen;
-      p->invalid = (head.version != TRANS_VER || msgLen >= TRANS_MSG_LIMIT);
+      p->invalid = (head.version != TRANS_VER || !transFrameLenValid(msgLen));
       if (p->invalid) {
         tError("recv invalid msg, version:%d, expect:%d, msg len %d, limit:%d", head.version, TRANS_VER, msgLen, (int)(TRANS_MSG_LIMIT));
       }
@@ -504,12 +795,9 @@ int32_t transConnBufferAppend(SConnBuffer* connBuf, char* buf, int32_t len) {
   SConnBuffer* p = connBuf;
   if (p->len + len > p->cap) {
     int32_t newCap = p->len + len;
-    char*   newBuf = taosMemoryRealloc(p->buf, newCap);
-    if (newBuf == NULL) {
+    if (transBufGrow(p, newCap) != 0) {
       return terrno;
     }
-    p->buf = newBuf;
-    p->cap = newCap;
   }
 
   memcpy(p->buf + p->len, buf, len);
@@ -538,84 +826,176 @@ int32_t transSetConnOption(uv_tcp_t* stream, int keepalive) {
   ret = uv_tcp_keepalive(stream, 1, keepalive);
 #endif
   ret = uv_tcp_nodelay(stream, 1);
+#if !defined(WINDOWS) && !defined(DARWIN)
+  const char* sb = getenv("TSDB_SOCK_BUF");
+  if (sb != NULL) {
+    int sz = atoi(sb);
+    uv_os_fd_t fd;
+    if (sz > 0 && uv_fileno((uv_handle_t*)stream, &fd) == 0) {
+      (void)setsockopt((int)(uintptr_t)fd, SOL_SOCKET, SO_RCVBUF, &sz, sizeof(sz));
+      (void)setsockopt((int)(uintptr_t)fd, SOL_SOCKET, SO_SNDBUF, &sz, sizeof(sz));
+    }
+  }
+#endif
   return ret;
 }
 
+#ifdef BUILD_TEST_SEAM
+static int32_t sAsyncPoolFaultSlot = -1;
+static int32_t sAsyncPoolFaultKind = TRANS_ASYNC_POOL_FAULT_NONE;
+
+void transAsyncPoolSetFaultForTest(int32_t failSlot, ETransAsyncPoolFault fault) {
+  sAsyncPoolFaultSlot = failSlot;
+  sAsyncPoolFaultKind = (int32_t)fault;
+}
+
+static bool transAsyncPoolTakeFault(int32_t slot, ETransAsyncPoolFault fault) {
+  if (sAsyncPoolFaultKind != TRANS_ASYNC_POOL_FAULT_NONE && sAsyncPoolFaultKind == (int32_t)fault &&
+      sAsyncPoolFaultSlot == slot) {
+    sAsyncPoolFaultSlot = -1;
+    sAsyncPoolFaultKind = TRANS_ASYNC_POOL_FAULT_NONE;
+    return true;
+  }
+  return false;
+}
+#else
+#define transAsyncPoolTakeFault(slot, fault) false
+#endif
+
 int32_t transAsyncPoolCreate(uv_loop_t* loop, int sz, void* arg, AsyncCB cb, SAsyncPool** pPool) {
+  if (pPool == NULL) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  *pPool = NULL;
+  if (loop == NULL || sz <= 0) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+
   SAsyncPool* pool = taosMemoryCalloc(1, sizeof(SAsyncPool));
   if (pool == NULL) {
     return terrno;
-    // return NULL;
   }
   int32_t code = 0;
 
+  pool->loop = loop;
   pool->nAsync = sz;
-  pool->asyncs = taosMemoryCalloc(1, sizeof(uv_async_t) * pool->nAsync);
+  pool->asyncs = taosMemoryCalloc((size_t)pool->nAsync, sizeof(uv_async_t));
   if (pool->asyncs == NULL) {
+    code = terrno;
     taosMemoryFree(pool);
-    return terrno;
+    return code;
   }
 
   int i = 0, err = 0;
   for (i = 0; i < pool->nAsync; i++) {
     uv_async_t* async = &(pool->asyncs[i]);
 
+    if (transAsyncPoolTakeFault(i, TRANS_ASYNC_POOL_FAULT_ITEM_ALLOC)) {
+      code = TSDB_CODE_OUT_OF_MEMORY;
+      break;
+    }
     SAsyncItem* item = taosMemoryCalloc(1, sizeof(SAsyncItem));
     if (item == NULL) {
-      code = terrno;
+      code = (terrno != 0) ? terrno : TSDB_CODE_OUT_OF_MEMORY;
       break;
     }
     item->pThrd = arg;
     QUEUE_INIT(&item->qmsg);
+    if (transAsyncPoolTakeFault(i, TRANS_ASYNC_POOL_FAULT_MUTEX_INIT)) {
+      code = TSDB_CODE_THIRDPARTY_ERROR;
+      taosMemoryFree(item);
+      break;
+    }
     code = taosThreadMutexInit(&item->mtx, NULL);
     if (code) {
       taosMemoryFree(item);
       break;
     }
 
-    async->data = item;
-    err = uv_async_init(loop, async, cb);
-    if (err != 0) {
-      tError("failed to init async since %s", uv_err_name(err));
+    async->data = NULL;
+    if (transAsyncPoolTakeFault(i, TRANS_ASYNC_POOL_FAULT_UV_ASYNC_INIT)) {
+      tError("failed to init async since %s", "injected fault");
+      TAOS_UNUSED(taosThreadMutexDestroy(&item->mtx));
+      taosMemoryFree(item);
       code = TSDB_CODE_THIRDPARTY_ERROR;
       break;
     }
+    err = uv_async_init(loop, async, cb);
+    if (err != 0) {
+      tError("failed to init async since %s", uv_err_name(err));
+      TAOS_UNUSED(taosThreadMutexDestroy(&item->mtx));
+      taosMemoryFree(item);
+      code = TSDB_CODE_THIRDPARTY_ERROR;
+      break;
+    }
+    // async->data marks the slot as owned by the loop; set only after uv_async_init succeeds.
+    async->data = item;
   }
 
   if (i != pool->nAsync) {
     transAsyncPoolDestroy(pool);
-    pool = NULL;
+    if (code == 0) {
+      code = TSDB_CODE_OUT_OF_MEMORY;
+    }
+    return code;
   }
 
   *pPool = pool;
   return 0;
-  // return pool;
 }
 
 void transAsyncPoolDestroy(SAsyncPool* pool) {
   if (pool == NULL) return;
 
+  if (pool->asyncs != NULL && pool->loop != NULL) {
+    bool closedAny = false;
+    for (int i = 0; i < pool->nAsync; i++) {
+      uv_async_t* async = &(pool->asyncs[i]);
+      if (async->data == NULL) continue;  // slot never registered with the loop
+
+      if (!uv_is_closing((uv_handle_t*)async)) {
+        uv_close((uv_handle_t*)async, NULL);
+        closedAny = true;
+      }
+    }
+    // Even with a NULL close callback libuv keeps closing handles retained by the
+    // loop until a loop iteration drains them; free asyncs only after that drain.
+    // Callers destroy the pool while the loop is still open (before uv_loop_close),
+    // so a single non-blocking pass suffices. Do not read loop private fields here:
+    // they are platform-specific (e.g. libuv's unix.h vs win.h struct layouts).
+    if (closedAny) {
+      uv_run(pool->loop, UV_RUN_NOWAIT);
+    }
+  }
+
+  if (pool->asyncs != NULL) {
+    for (int i = 0; i < pool->nAsync; i++) {
+      uv_async_t* async = &(pool->asyncs[i]);
+      SAsyncItem* item = async->data;
+      if (item == NULL) continue;
+
+      TAOS_UNUSED(taosThreadMutexDestroy(&item->mtx));
+      taosMemoryFree(item);
+    }
+    taosMemoryFree(pool->asyncs);
+  }
+  taosMemoryFree(pool);
+}
+bool transAsyncPoolIsEmpty(SAsyncPool* pool) {
+  if (pool == NULL) return true;
   for (int i = 0; i < pool->nAsync; i++) {
     uv_async_t* async = &(pool->asyncs[i]);
     SAsyncItem* item = async->data;
     if (item == NULL) continue;
-
-    TAOS_UNUSED(taosThreadMutexDestroy(&item->mtx));
-    taosMemoryFree(item);
-  }
-  taosMemoryFree(pool->asyncs);
-  taosMemoryFree(pool);
-}
-bool transAsyncPoolIsEmpty(SAsyncPool* pool) {
-  for (int i = 0; i < pool->nAsync; i++) {
-    uv_async_t* async = &(pool->asyncs[i]);
-    SAsyncItem* item = async->data;
     if (!QUEUE_IS_EMPTY(&item->qmsg)) return false;
   }
   return true;
 }
 // Send the async message to the specified slot.
 int transAsyncSendToIdx(SAsyncPool* pool, int32_t idx, queue* q) {
+  if (pool == NULL) {
+    return TSDB_CODE_INVALID_PARA;
+  }
   if (atomic_load_8(&pool->stop) == 1) {
     return TSDB_CODE_RPC_ASYNC_MODULE_QUIT;
   }
@@ -633,10 +1013,10 @@ int transAsyncSendToIdx(SAsyncPool* pool, int32_t idx, queue* q) {
     return terrno;
   }
 
-  QUEUE_PUSH(&item->qmsg, q);
-  TAOS_UNUSED(taosThreadMutexUnlock(&item->mtx));
-
+  // The callback takes this mutex to drain the queue. Hand off ownership only if it can be woken.
   int ret = uv_async_send(async);
+  if (ret == 0) QUEUE_PUSH(&item->qmsg, q);
+  TAOS_UNUSED(taosThreadMutexUnlock(&item->mtx));
   if (ret != 0) {
     tError("failed to send async since %s", uv_err_name(ret));
     return TSDB_CODE_THIRDPARTY_ERROR;
@@ -646,6 +1026,9 @@ int transAsyncSendToIdx(SAsyncPool* pool, int32_t idx, queue* q) {
 
 // Round-robin send; outputs the slot used so callers can keep related messages in the same slot.
 int transAsyncSendWithIdx(SAsyncPool* pool, queue* q, int32_t* pIdx) {
+  if (pool == NULL) {
+    return TSDB_CODE_INVALID_PARA;
+  }
   if (atomic_load_8(&pool->stop) == 1) {
     return TSDB_CODE_RPC_ASYNC_MODULE_QUIT;
   }
@@ -665,6 +1048,26 @@ int transAsyncSendWithIdx(SAsyncPool* pool, queue* q, int32_t* pIdx) {
 }
 
 int transAsyncSend(SAsyncPool* pool, queue* q) { return transAsyncSendWithIdx(pool, q, NULL); }
+
+// Keyed send: the key (a connection refId) always maps to the same slot, so everything that must
+// reach the wire in order shares one FIFO. Outputs the slot used for the same affinity bookkeeping.
+int transAsyncSendByKey(SAsyncPool* pool, queue* q, uint64_t key, int32_t* pIdx) {
+  if (atomic_load_8(&pool->stop) == 1) {
+    return TSDB_CODE_RPC_ASYNC_MODULE_QUIT;
+  }
+
+  if (pool->nAsync <= 0) {
+    tError("invalid async pool size:%d", pool->nAsync);
+    return TSDB_CODE_INVALID_PARA;
+  }
+
+  int32_t idx = (int32_t)(key % (uint64_t)pool->nAsync);
+  if (pIdx != NULL) {
+    *pIdx = idx;
+  }
+
+  return transAsyncSendToIdx(pool, idx, q);
+}
 
 void transCtxInit(STransCtx* ctx) {
   // init transCtx
@@ -767,9 +1170,18 @@ void* transCtxDumpBrokenlinkVal(STransCtx* ctx, int32_t* msgType) {
   return ret;
 }
 
+bool transCrcDisabledByEnv(void) {
+  static int off = -1;
+  if (off < 0) {
+    const char* e = getenv("TSDB_CRC_OFF");
+    off = (e != NULL && e[0] != '\0' && e[0] != '0') ? 1 : 0;
+  }
+  return off != 0;
+}
+
 int32_t transDoCrc(char* buf, int32_t len) {
   STransMsgHead* pHead = (STransMsgHead*)buf;
-  if (!tsRpcCrcEnable) {
+  if (!tsRpcCrcEnable || transCrcDisabledByEnv()) {
     pHead->magicNum = 0;  // CRC disabled on this side: leave magicNum at 0, skip computation
     return 0;
   }
@@ -781,7 +1193,7 @@ int32_t transDoCrc(char* buf, int32_t len) {
 }
 int32_t transDoCrcCheck(char* buf, int32_t len) {
   STransMsgHead* pHead = (STransMsgHead*)buf;
-  if (!tsRpcCrcEnable) {
+  if (!tsRpcCrcEnable || transCrcDisabledByEnv()) {
     pHead->magicNum = 0;  // CRC disabled on this side: skip verification
     return 0;
   }
@@ -1492,6 +1904,8 @@ void transFreeMsg(void* msg) {
   taosMemoryFree((char*)msg - sizeof(STransMsgHead));
 }
 
+void transFreeMsgHead(void* pHead) { taosMemoryFree(pHead); }
+
 void transCtxInit(STransCtx* ctx) {
   // init transCtx
   ctx->args = taosHashInit(2, taosGetDefaultHashFunction(TSDB_DATA_TYPE_UINT), true, HASH_NO_LOCK);
@@ -1561,33 +1975,35 @@ void* transCtxDumpBrokenlinkVal(STransCtx* ctx, int32_t* msgType) {
   return ret;
 }
 
-bool cliMayGetAhandle(STrans* pTrans, SRpcMsg* pMsg) {
-  int64_t  seq = pMsg->info.seq;
-  int32_t* msgType = NULL;
+void transAstraReleaseTaskContext(STrans* inst, int64_t qid) {
+  taosThreadMutexLock(&inst->sidMutx);
+  STransCtx* ctx = taosHashGet(inst->sidTable, &qid, sizeof(qid));
+  transCtxCleanup(ctx);
+  taosHashRemove(inst->sidTable, &qid, sizeof(qid));
+  taosThreadMutexUnlock(&inst->sidMutx);
+}
 
-  if (pMsg->msgType == TDMT_SCH_TASK_RELEASE || pMsg->msgType == TDMT_SCH_TASK_RELEASE + 1) {
-    STransCtx* ctx = taosHashGet(pTrans->sidTable, &pMsg->info.qId, sizeof(pMsg->info.qId));
-    transCtxCleanup(ctx);
-    taosHashRemove(pTrans->sidTable, &pMsg->info.qId, sizeof(pMsg->info.qId));
+bool cliMayGetAhandle(STrans* pTrans, SRpcMsg* pMsg) {
+  int64_t seq = pMsg->info.seq;
+  if (pMsg->msgType == TDMT_SCH_TASK_RELEASE || pMsg->msgType == TDMT_SCH_TASK_RELEASE_RSP) {
+    transAstraReleaseTaskContext(pTrans, pMsg->info.qId);
     return true;
   }
   taosThreadMutexLock(&pTrans->seqMutex);
-  msgType = taosHashGet(pTrans->seqTable, &seq, sizeof(seq));
+  int32_t* msgType = taosHashGet(pTrans->seqTable, &seq, sizeof(seq));
   if (pMsg->msgType == TDMT_MND_STREAM_HEARTBEAT_RSP) {
     bool matched = msgType != NULL && *msgType + 1 == pMsg->msgType;
-    if (matched) {
-      taosHashRemove(pTrans->seqTable, &seq, sizeof(seq));
-    }
+    if (matched) taosHashRemove(pTrans->seqTable, &seq, sizeof(seq));
     taosThreadMutexUnlock(&pTrans->seqMutex);
     return matched;
   }
   taosThreadMutexUnlock(&pTrans->seqMutex);
   if (msgType == NULL) {
+    taosThreadMutexLock(&pTrans->sidMutx);
     STransCtx* ctx = taosHashGet(pTrans->sidTable, &pMsg->info.qId, sizeof(pMsg->info.qId));
-    if (ctx == NULL) {
-      return false;
-    }
-    pMsg->info.ahandle = transCtxDumpVal(ctx, pMsg->msgType);
+    if (ctx != NULL) pMsg->info.ahandle = transCtxDumpVal(ctx, pMsg->msgType);
+    taosThreadMutexUnlock(&pTrans->sidMutx);
+    if (ctx == NULL) return false;
     tError("failed to find msg type for seq:%" PRId64 ", gen ahandle for type %s", seq, TMSG_INFO(pMsg->msgType));
   } else {
     taosThreadMutexLock(&pTrans->seqMutex);
@@ -1596,6 +2012,36 @@ bool cliMayGetAhandle(STrans* pTrans, SRpcMsg* pMsg) {
     taosThreadMutexUnlock(&pTrans->seqMutex);
   }
   return true;
+}
+
+static void processAstraClientResponse(STrans* transport, SRpcMsg* msg) {
+  int64_t ref = msg->info.syncMsgRef;
+  if (ref) {
+    STransSyncMsg* sync = taosAcquireRef(transGetSyncMsgMgt(), ref);
+    if (sync != NULL) {
+      // The waiter ref identifies the caller across all Astra instances. Only its first matching
+      // response may take ownership of the body and wake the caller.
+      bool delivered = sync->seq == msg->info.seq && sync->requestType + 1 == msg->msgType &&
+                       atomic_val_compare_exchange_8(&sync->completed, 0, 1) == 0;
+      if (delivered) {
+        *sync->pRsp = *msg;
+        sync->pRsp->info.syncMsgRef = 0;
+        msg->pCont = NULL;
+        int32_t wakeCode = tsem2_post(sync->pSem);
+        if (wakeCode) tError("failed to wake Astra request:%" PRId64 ", code:%s", ref, tstrerror(wakeCode));
+      }
+      transReleaseExHandle(transGetSyncMsgMgt(), ref);
+      if (delivered) return;
+    }
+  } else if (transport != NULL && cliMayGetAhandle(transport, msg)) {
+    transport->cfp(transport->parent, msg, NULL);
+    return;
+  }
+  if (msg->info.syncMsgRef || msg->msgType == TDMT_MND_STREAM_HEARTBEAT_RSP) {
+    rpcFreeCont(msg->pCont);
+    msg->pCont = NULL;
+  }
+  tDebug("taosd %s received from taosd, ignore", TMSG_INFO(msg->msgType));
 }
 
 void* processSvrMsg(void* arg) {
@@ -1616,33 +2062,16 @@ void* processSvrMsg(void* arg) {
     taosResetQitems(qall);
     for (int i = 0; i < numOfMsgs; i++) {
       taosGetQitem(qall, (void**)&pRpcMsg);
-      taosThreadMutexLock(&mutex[1]);
-      RpcCfp    fp = NULL;
-      void*     parent = NULL;
       STraceId* trace = &pRpcMsg->info.traceId;
       tGDebug("taos %s received from taosd", TMSG_INFO(pRpcMsg->msgType));
       STrans* pTrans = NULL;
-      transGetCb(pRpcMsg->type, &pTrans);
-
-      taosThreadMutexUnlock(&mutex[1]);
-
-      if (pTrans != NULL) {
-        if (cliMayGetAhandle(pTrans, pRpcMsg)) {
-          if (pRpcMsg->info.reqWithSem == NULL) {
-            (pTrans->cfp)(pTrans->parent, pRpcMsg, NULL);
-          } else {
-            STransReqWithSem* reqWithSem = pRpcMsg->info.reqWithSem;
-            memcpy(&reqWithSem->pMsg, pRpcMsg, sizeof(SRpcMsg));
-            tsem_post(reqWithSem->sem);
-          }
-        } else {
-          if (pRpcMsg->msgType == TDMT_MND_STREAM_HEARTBEAT_RSP) {
-            rpcFreeCont(pRpcMsg->pCont);
-            pRpcMsg->pCont = NULL;
-          }
-          tDebug("taosd %s received from taosd, ignore", TMSG_INFO(pRpcMsg->msgType));
-        }
+      if (!pRpcMsg->info.syncMsgRef) {
+        taosThreadMutexLock(&mutex[1]);
+        transGetCb(pRpcMsg->type, &pTrans);
+        taosThreadMutexUnlock(&mutex[1]);
       }
+
+      processAstraClientResponse(pTrans, pRpcMsg);
       taosFreeQitem(pRpcMsg);
     }
     taosUpdateItemSize(qinfo.queue, numOfMsgs);
@@ -1785,14 +2214,15 @@ int32_t transGetCb(RPC_TYPE type, STrans** ppTransport) {
 int32_t transSendReq(STrans* pTransport, SRpcMsg* pMsg, void* pEpSet) {
   SRpcMsg* pTemp;
 
-  taosAllocateQitem(sizeof(SRpcMsg), DEF_QITEM, 0, (void**)&pTemp);
+  TAOS_CHECK_RETURN(taosAllocateQitem(sizeof(SRpcMsg), DEF_QITEM, 0, (void**)&pTemp));
   memcpy(pTemp, pMsg, sizeof(SRpcMsg));
 
   int64_t cidx = multiQ[0]->idx++;
   int32_t idx = cidx % (multiQ[0]->numOfThread);
   tDebug("taos request is sent , type:%s, contLen:%d, item:%p", TMSG_INFO(pMsg->msgType), pMsg->contLen, pTemp);
-  taosWriteQitem(multiQ[0]->qhandle[idx], pTemp);
-  return 0;
+  int32_t code = taosWriteQitem(multiQ[0]->qhandle[idx], pTemp);
+  if (code != 0) taosFreeQitem(pTemp);
+  return code;
 }
 int32_t transSendResp(const SRpcMsg* pMsg) {
   SRpcMsg* pTemp;
@@ -1899,6 +2329,7 @@ int32_t transInitBuffer(SConnBuffer* buf) {
   buf->len = 0;
   buf->total = 0;
   buf->invalid = 0;
+  buf->smallMsgStreak = 0;
   return 0;
 }
 void transDestroyBuffer(SConnBuffer* p) {
@@ -1909,17 +2340,24 @@ void transDestroyBuffer(SConnBuffer* p) {
 int32_t transClearBuffer(SConnBuffer* buf) {
   SConnBuffer* p = buf;
   if (p->cap > BUFFER_CAP) {
-    p->cap = BUFFER_CAP;
-    p->buf = taosMemoryRealloc(p->buf, BUFFER_CAP);
-    if (p->buf == NULL) {
+    char* newBuf = taosMemoryRealloc(p->buf, BUFFER_CAP);
+    if (newBuf == NULL) {
       return terrno;
     }
+    p->buf = newBuf;
+    p->cap = BUFFER_CAP;
   }
   p->left = -1;
   p->len = 0;
   p->total = 0;
   p->invalid = 0;
+  p->smallMsgStreak = 0;
   return 0;
+}
+
+int32_t transDumpFromBufferEx(SConnBuffer* connBuf, char** buf, int8_t resetBuf, int32_t* len, bool* deferCrc) {
+  if (deferCrc != NULL) *deferCrc = false;
+  return transDumpFromBuffer(connBuf, buf, resetBuf, len);
 }
 
 int32_t transDumpFromBuffer(SConnBuffer* connBuf, char** buf, int8_t resetBuf, int32_t* len) {
@@ -1949,6 +2387,12 @@ int32_t transDumpFromBuffer(SConnBuffer* connBuf, char** buf, int8_t resetBuf, i
 
 int32_t transResetBuffer(SConnBuffer* connBuf, int8_t resetBuf) {
   SConnBuffer* p = connBuf;
+  int          msgLen = p->total;
+  if (msgLen > BUFFER_SHRINK_THRESHOLD) {
+    p->smallMsgStreak = 0;
+  } else if (p->cap > BUFFER_SHRINK_THRESHOLD && p->smallMsgStreak < BUFFER_SHRINK_SMALL_STREAK) {
+    p->smallMsgStreak++;
+  }
   if (p->total < p->len) {
     int left = p->len - p->total;
     memmove(p->buf, p->buf + p->total, left);
@@ -1960,10 +2404,15 @@ int32_t transResetBuffer(SConnBuffer* connBuf, int8_t resetBuf) {
     p->total = 0;
     p->len = 0;
     if (p->cap > BUFFER_CAP) {
-      if (resetBuf) {
-        p->cap = BUFFER_CAP;
-        p->buf = taosMemoryRealloc(p->buf, p->cap);
-        if (p->buf == NULL) {
+      if (resetBuf || (p->cap > BUFFER_SHRINK_THRESHOLD && p->smallMsgStreak >= BUFFER_SHRINK_SMALL_STREAK)) {
+        char* newBuf = taosMemoryMalloc(BUFFER_CAP);
+        if (newBuf != NULL) {
+          transDiscardUnusedPages(p->buf, (size_t)p->cap);
+          taosMemoryFree(p->buf);
+          p->buf = newBuf;
+          p->cap = BUFFER_CAP;
+          p->smallMsgStreak = 0;
+        } else if (resetBuf) {
           return terrno;
         }
       }

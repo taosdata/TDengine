@@ -16,7 +16,9 @@
 # -*- coding: utf-8 -*-
 
 from new_test_framework.utils import tdLog, tdSql, etool
+import glob
 import os
+import shutil
 
 
 class TestTaosBackupPrecision:
@@ -28,10 +30,16 @@ class TestTaosBackupPrecision:
 
     def _make_dirs(self, *paths):
         for path in paths:
-            if not os.path.exists(path):
-                os.makedirs(path)
+            if os.path.exists(path):
+                shutil.rmtree(path, ignore_errors=True)
+            os.makedirs(path, exist_ok=True)
+
+    def _remove_matching(self, pattern):
+        for path in glob.glob(pattern):
+            if os.path.isdir(path):
+                shutil.rmtree(path, ignore_errors=True)
             else:
-                os.system("rm -rf %s/*" % path)
+                os.remove(path)
 
     def createdb(self, precision="ns"):
         """Create test database with given precision and insert 100 rows into 10 tables."""
@@ -153,21 +161,21 @@ class TestTaosBackupPrecision:
         self.numberOfRecords = 100
         self.createdb("ns")
         self._precision_test("ns")
-        os.system("rm -rf ./taosbackuptest/ns_*")
+        self._remove_matching("./taosbackuptest/ns_*")
 
     def do_precision_us(self):
         self.numberOfTables = 10
         self.numberOfRecords = 100
         self.createdb("us")
         self._precision_test("us")
-        os.system("rm -rf ./taosbackuptest/us_*")
+        self._remove_matching("./taosbackuptest/us_*")
 
     def do_precision_ms(self):
         self.numberOfTables = 10
         self.numberOfRecords = 100
         self.createdb("ms")
         self._precision_test("ms")
-        os.system("rm -rf ./taosbackuptest/ms_*")
+        self._remove_matching("./taosbackuptest/ms_*")
 
     # -----------------------------------------------------------------------
     # Main test entry point
@@ -205,5 +213,5 @@ class TestTaosBackupPrecision:
         self.do_precision_ms()
 
         # Cleanup
-        os.system("rm -rf ./taosbackuptest/")
+        shutil.rmtree("./taosbackuptest", ignore_errors=True)
         tdLog.info("test_taosbackup_precision .................... [passed]")

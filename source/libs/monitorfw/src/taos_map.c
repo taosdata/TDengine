@@ -112,8 +112,8 @@ taos_map_t *taos_map_new() {
     }
   }
 
-  self->rwlock = (pthread_rwlock_t *)taos_malloc(sizeof(pthread_rwlock_t));
-  r = pthread_rwlock_init(self->rwlock, NULL);
+  self->rwlock = (TdThreadRwlock *)taos_calloc(1, sizeof(TdThreadRwlock));
+  r = taosThreadRwlockInit(self->rwlock, NULL);
   if (r) {
     TAOS_LOG(TAOS_PTHREAD_RWLOCK_INIT_ERROR);
     if (taos_map_destroy(self) != 0) {
@@ -142,7 +142,7 @@ int taos_map_destroy(taos_map_t *self) {
   taos_free(self->addrs);
   self->addrs = NULL;
 
-  r = pthread_rwlock_destroy(self->rwlock);
+  r = taosThreadRwlockDestroy(self->rwlock);
   if (r) {
     TAOS_LOG(TAOS_PTHREAD_RWLOCK_DESTROY_ERROR)
     ret = r;
@@ -207,14 +207,14 @@ static void *taos_map_get_internal(const char *key, size_t *size, size_t *max_si
 void *taos_map_get(taos_map_t *self, const char *key) {
   TAOS_TEST_PARA_NULL(self != NULL);
   int r = 0;
-  r = pthread_rwlock_wrlock(self->rwlock);
+  r = taosThreadRwlockWrlock(self->rwlock);
   if (r) {
     TAOS_LOG(TAOS_PTHREAD_RWLOCK_LOCK_ERROR);
     NULL;
   }
   void *payload =
       taos_map_get_internal(key, &self->size, &self->max_size, self->keys, self->addrs, self->free_value_fn);
-  r = pthread_rwlock_unlock(self->rwlock);
+  r = taosThreadRwlockUnlock(self->rwlock);
   if (r) {
     TAOS_LOG(TAOS_PTHREAD_RWLOCK_UNLOCK_ERROR);
     return NULL;
@@ -337,7 +337,7 @@ int taos_map_ensure_space(taos_map_t *self) {
 int taos_map_set(taos_map_t *self, const char *key, void *value) {
   TAOS_TEST_PARA(self != NULL);
   int r = 0;
-  r = pthread_rwlock_wrlock(self->rwlock);
+  r = taosThreadRwlockWrlock(self->rwlock);
   if (r) {
     TAOS_LOG(TAOS_PTHREAD_RWLOCK_LOCK_ERROR);
     return r;
@@ -346,7 +346,7 @@ int taos_map_set(taos_map_t *self, const char *key, void *value) {
   r = taos_map_ensure_space(self);
   if (r) {
     int rr = 0;
-    rr = pthread_rwlock_unlock(self->rwlock);
+    rr = taosThreadRwlockUnlock(self->rwlock);
     if (rr) {
       TAOS_LOG(TAOS_PTHREAD_RWLOCK_UNLOCK_ERROR);
       return rr;
@@ -358,7 +358,7 @@ int taos_map_set(taos_map_t *self, const char *key, void *value) {
                             true);
   if (r) {
     int rr = 0;
-    rr = pthread_rwlock_unlock(self->rwlock);
+    rr = taosThreadRwlockUnlock(self->rwlock);
     if (rr) {
       TAOS_LOG(TAOS_PTHREAD_RWLOCK_UNLOCK_ERROR);
       return rr;
@@ -366,7 +366,7 @@ int taos_map_set(taos_map_t *self, const char *key, void *value) {
       return r;
     }
   }
-  r = pthread_rwlock_unlock(self->rwlock);
+  r = taosThreadRwlockUnlock(self->rwlock);
   if (r) {
     TAOS_LOG(TAOS_PTHREAD_RWLOCK_UNLOCK_ERROR);
   }
@@ -403,14 +403,14 @@ int taos_map_delete(taos_map_t *self, const char *key) {
   TAOS_TEST_PARA(self != NULL);
   int r = 0;
   int ret = 0;
-  r = pthread_rwlock_wrlock(self->rwlock);
+  r = taosThreadRwlockWrlock(self->rwlock);
   if (r) {
     TAOS_LOG(TAOS_PTHREAD_RWLOCK_LOCK_ERROR);
     ret = r;
   }
   r = taos_map_delete_internal(key, &self->size, &self->max_size, self->keys, self->addrs, self->free_value_fn);
   if (r) ret = r;
-  r = pthread_rwlock_unlock(self->rwlock);
+  r = taosThreadRwlockUnlock(self->rwlock);
   if (r) {
     TAOS_LOG(TAOS_PTHREAD_RWLOCK_UNLOCK_ERROR);
     ret = r;

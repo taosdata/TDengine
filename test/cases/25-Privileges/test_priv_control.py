@@ -4004,6 +4004,54 @@ class TestPrivControl:
             if priv not in found_privs:
                 raise Exception(f"Expected privilege '{priv}' not found for user '{expected_user}'")
 
+    def do_adapter_metrics_privilege(self):
+        self.login()
+        users = ("metrics_user1", "metrics_user2", "metrics_sysdba", "metrics_syssec")
+        privilege = "READ ADAPTER METRICS"
+
+        def check_users(expected):
+            sql = ("SELECT user_name, priv_type, priv_scope FROM information_schema.ins_user_privileges "
+                   f"WHERE priv_type = '{privilege}'")
+            tdSql.query(sql)
+            actual = sorted((row[0], row[2]) for row in tdSql.queryResult
+                            if row[0] in users and row[1] == privilege)
+            assert actual == [(user, "CLUSTER") for user in expected], (sql, actual)
+
+        def check_show_user_privileges(expected):
+            tdSql.query("SHOW USER PRIVILEGES")
+            actual = sorted((row[0], row[2]) for row in tdSql.queryResult
+                            if row[0] in users and row[1] == privilege)
+            assert actual == [(user, "CLUSTER") for user in expected], actual
+
+        def check_role_privilege(role_name):
+            tdSql.query("SELECT role_name, priv_type, priv_scope FROM information_schema.ins_role_privileges "
+                        f"WHERE role_name = '{role_name}' AND priv_type = '{privilege}'")
+            actual = {(row[0], row[2]) for row in tdSql.queryResult}
+            assert actual == {(role_name, "CLUSTER")}, actual
+
+        for user in users:
+            self.create_user(user, pwd)
+        try:
+            check_users([])
+            tdSql.execute(f"GRANT {privilege.lower()} TO {users[0]}")
+            check_users(users[:1])
+            check_show_user_privileges(users[:1])
+            tdSql.execute(f"REVOKE {privilege} FROM {users[0]}")
+            check_users([])
+            check_show_user_privileges([])
+            check_role_privilege("SYSDBA")
+            check_role_privilege("SYSSEC")
+            self.grant_role("`SYSDBA`", users[2])
+            self.grant_role("`SYSSEC`", users[3])
+            # The privilege is inherited from the built-in role: ins_role_privileges
+            # (checked above) shows it, while user-level views only list direct grants,
+            # so role holders and root get no row of their own.
+            check_users([])
+            check_show_user_privileges([])
+        finally:
+            for user in users:
+                self.drop_user(user)
+
     def do_show_privilege(self):
         # Test permission query and display commands
         tdLog.info("=== Testing Permission Query and Display ===")
@@ -4615,6 +4663,7 @@ class TestPrivControl:
         print("")
         print("[Exception and Reverse Test Cases]")
         self.do_show_privilege()
+        self.do_adapter_metrics_privilege()
         self.do_privilege_inheritance()
         self.do_privilege_conflict_resolution()
         self.do_wildcard_privilege()

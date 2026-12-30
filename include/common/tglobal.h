@@ -27,6 +27,8 @@
 extern "C" {
 #endif
 
+#define TSDB_SLOW_LOG_MAX_LEN 16384
+
 #define SLOW_LOG_TYPE_NULL   0x0
 #define SLOW_LOG_TYPE_QUERY  0x1
 #define SLOW_LOG_TYPE_INSERT 0x2
@@ -116,11 +118,15 @@ extern int64_t tsMetaEntryCacheSize;
 extern char    tsMetaEntryCache;
 extern int64_t tsStreamVcColsCacheSize;  // bytes; 0 disables the vc_cols result cache
 extern bool    tsStreamVcColsCache;      // master switch; false disables the vc_cols result cache
+extern bool    tsStreamVtResolveShare;      // master switch (default true); false disables vtable resolve sharing
+extern int64_t tsStreamVtResolveShareSize;  // bytes; 0 disables vtable resolve sharing
 
 // queue & threads
 extern int32_t tsQueryMinConcurrentTaskNum;
 extern int32_t tsQueryMaxConcurrentTaskNum;
 extern int32_t tsQueryConcurrentTaskNum;
+extern int32_t tsQueryParaMaxTaskCount;
+extern int8_t  tsQueryParaAutoEnable;
 extern int32_t tsSingleQueryMaxMemorySize;
 extern int8_t  tsQueryUseMemoryPool;
 extern int8_t  tsMemPoolFullFunc;
@@ -159,6 +165,7 @@ extern int32_t tsNumOfStreamTriggerThreads;
 extern int32_t tsNumOfStreamRunnerThreads;
 extern int32_t tsNumOfStreamRunnerDeploys;
 extern int32_t tsNumOfStreamRunnerReplicas;
+extern int32_t tsStreamRunnerExecIdleTtlSec;
 
 extern int32_t tsNumOfCompactThreads;
 extern int32_t tsNumOfRetentionThreads;
@@ -256,6 +263,8 @@ extern int32_t  tsEncryptKeyVersion;       // Key update version (starts from 1,
 extern int64_t  tsEncryptKeyCreateTime;    // Key creation timestamp
 extern int64_t  tsSvrKeyUpdateTime;        // SVR_KEY last update timestamp
 extern int64_t  tsDbKeyUpdateTime;         // DB_KEY last update timestamp
+extern int32_t  tsKeySyncStartupTimeout;  // Max seconds to wait for startup key sync (default: 120)
+extern int32_t  tsKeySyncBackupKeep;      // Number of key file backups to keep (default: 5)
 extern int32_t  tsKeyExpirationDays;       // Key expiration days (default: 30)
 extern char     tsKeyExpirationStrategy[ENCRYPT_KEY_EXPIRE_STRATEGY_LEN + 1];  // Key expiration strategy (default: "ALARM")
 
@@ -310,6 +319,11 @@ extern int32_t tsQueryRsmaTolerance;
 extern bool    tsQueryPlannerTrace;
 extern int32_t tsQueryNodeChunkSize;
 extern bool    tsQueryUseNodeAllocator;
+// Byte budget of a merged result block (queryResultMergeBytes). 0 disables result-block merging.
+extern int32_t tsQueryResultMergeBytes;
+extern int64_t tsQueryGroupCacheSize;
+extern int32_t tsQueryResultCompress;
+extern bool    tsQueryExplainOrdinal;
 extern bool    tsKeepColumnName;
 extern bool    tsEnableQueryHb;
 extern bool    tsEnableFollowerRead;
@@ -425,8 +439,27 @@ extern bool    tsUpdateCacheBatch;
 extern bool    tsDisableStream;
 extern int32_t tsStreamBufferSize;
 extern int32_t tsStreamTriggerMaxPendingParams;
-extern int64_t tsStreamBufferSizeBytes;
+// Maximum windows carried by one TIME_ALIGN calculation request. The protocol limit remains
+// STREAM_CALC_REQ_MAX_WIN_NUM; TIME_ALIGN uses this smaller bound to keep one request from
+// occupying an SNode result-writer slot for an unbounded number of windows.
+extern int32_t tsStreamTimeAlignCalcMaxWindows;
+// Reuse a bounded scan/alignment segment only when both Trigger and Runner enable it.
+// Enabled by default; set to 0 to disable. Old or ineligible peers retain the legacy per-window path.
+extern bool    tsStreamTimeAlignBatchExec;
+// Emit samples for top-level single-group non-notify-only TIME_ALIGN requests (external windows excluded),
+// plus Trigger admission records.
 extern bool    tsStreamPerfLogEnabled;
+// Per realtime-context high watermark for pending WAL metas; 0 = unlimited. Lowering it bounds
+// the meta object pool capacity (read-ahead backpressure).
+extern int32_t tsStreamTriggerMaxMetas;
+// Idle TTL for an empty trigger meta pool: after this long with no pending metas, the pool is
+// shrunk directly to its minimum capacity. 0 disables the idle shrink.
+extern int32_t tsStreamTriggerMetaPoolIdleTtlMs;
+// Maximum WAL ingestion lookback in seconds when restarting a stream with checkpoint WAL
+// progress. -1 disables fast restart; 0 skips checkpoint history.
+// Unfinished historical backfill keeps the original startVer.
+extern int32_t tsStreamRestartReplaySeconds;
+extern int64_t tsStreamBufferSizeBytes;
 extern bool    tsFilterScalarMode;
 extern int32_t tsPQSortMemThreshold;
 extern int32_t tsStreamNotifyMessageSize;
@@ -435,6 +468,11 @@ extern int32_t tsStreamBatchRequestWaitMs;
 extern int32_t tsStreamNotifyWorkerNum;        // number of async notify worker threads per snode
 extern int32_t tsStreamNotifyBatchIntervalMs;  // max wait before flushing a notify batch (ms)
 extern int32_t tsStreamNotifyParamPoolSize;   // KB, total SStreamNotifyPendingItem obj pool size (all streams)
+// 1 (default): prune stream vtable scans to referenced columns + ts; 0: full layout. Read at
+// CREATE STREAM plan time by the client library; existing streams keep their
+// persisted plan until recreated. Startup config / environment switch only
+// (CFG_DYN_NONE); ALTER does not change it at runtime.
+extern int32_t tsStreamVtableScanPrune;
 extern bool    tsCompareAsStrInGreatest;
 extern bool    tsIgnoreNullInGreatest;
 extern bool    tsShowFullCreateTableColumn;  // 0: show create table, and not include column compress info
@@ -448,18 +486,6 @@ extern int32_t tsSsUploadDelaySec;
 extern int32_t tsSsBlockSize;
 extern int32_t tsSsBlockCacheSize;
 extern int32_t tsSsPageCacheSize;
-
-// last cache rocksdb engine tuning
-// block cache size is derived per-vnode from CACHESIZE (see tsdbOpenRocksCache), not a global dnode config.
-#define TSDB_LAST_CACHE_COMPRESSION_TYPE_LEN 16
-#define TSDB_LAST_CACHE_OPTIONS_OVERRIDE_LEN 1024
-extern int32_t tsLastCacheWriteBufferSize;
-extern int32_t tsLastCacheMaxWriteBufferNumber;
-extern int32_t tsLastCacheBackgroundThreads;
-extern int32_t tsLastCacheBloomFilterBits;
-extern int32_t tsLastCacheMaxOpenFiles;
-extern char    tsLastCacheCompressionType[TSDB_LAST_CACHE_COMPRESSION_TYPE_LEN];
-extern char    tsLastCacheOptionsOverride[TSDB_LAST_CACHE_OPTIONS_OVERRIDE_LEN];
 
 extern int32_t sessionPerUser; 
 extern int32_t sessionConnTime; 

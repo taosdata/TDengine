@@ -9,6 +9,7 @@
  */
 
 #include "meta.h"
+#include "streamReader.h"
 #include "vnodeInt.h"
 #include "tdTestSeam.h"
 
@@ -57,6 +58,7 @@ typedef struct {
   const SMetaEntry *pEntry;
   const SMetaEntry *pSuperEntry;
   const SMetaEntry *pOldEntry;
+  int64_t          *pVcColsDropGen;
 } SMetaHandleParam;
 
 // Forward declaration for metaRollbackChildTableTags
@@ -69,9 +71,74 @@ typedef struct {
 
 // Bump the vnode-wide virtual-table metadata generation. Declared in meta.h as
 // a real function (not inline) so the vnode txn unit test can seam it out.
+// This is the un-attributed form: it cannot tell which virtual super table
+// changed, so it raises the floor that every suid compares against.
+// The floor only moves forward: two writers (the write queue and the vacuum thread) can bump
+// concurrently, and a late store of an older generation would let a suid whose generation
+// already moved look fresh again.
+static void metaRaiseVtableGenForAll(SMeta *pMeta, int64_t gen) {
+  int64_t cur = atomic_load_64(&pMeta->vtableGenForAll);
+  while (gen > cur) {
+    if (atomic_val_compare_exchange_64(&pMeta->vtableGenForAll, cur, gen) == cur) return;
+    cur = atomic_load_64(&pMeta->vtableGenForAll);
+  }
+}
+
 void metaBumpVtableGen(SMeta *pMeta) {
   TD_SEAM_VOID(metaBumpVtableGen, void (*)(SMeta *), (pMeta));
-  (void)atomic_add_fetch_64(&pMeta->vtableGen, 1);
+  int64_t gen = atomic_add_fetch_64(&pMeta->vtableGen, 1);
+  metaRaiseVtableGenForAll(pMeta, gen);
+}
+
+// Bump the generation of one virtual super table. A change to one super table
+// only alters the ins_virtual_child_columns rows of that super table, so
+// attributing the bump keeps every other super table's cached scan valid.
+void metaBumpVtableSuidGen(SMeta *pMeta, int64_t suid) {
+  TD_SEAM_VOID(metaBumpVtableSuidGen, void (*)(SMeta *, int64_t), (pMeta, suid));
+  int32_t code = taosThreadMutexLock(&pMeta->vtableGenLock);
+  if (code != TSDB_CODE_SUCCESS) {
+    metaError("vgId:%d, failed to lock vc_cols generations, code:%d", TD_VID(pMeta->pVnode), code);
+    metaBumpVtableGen(pMeta);
+    return;
+  }
+  int64_t gen = atomic_add_fetch_64(&pMeta->vtableGen, 1);
+  if (taosHashGet(pMeta->vtableSuidGen, &suid, sizeof(suid)) != NULL) {
+    code = taosHashPut(pMeta->vtableSuidGen, &suid, sizeof(suid), &gen, sizeof(gen));
+    if (code != TSDB_CODE_SUCCESS) {
+      metaRaiseVtableGenForAll(pMeta, gen);
+    }
+  }
+  (void)taosThreadMutexUnlock(&pMeta->vtableGenLock);
+}
+
+// Resolve the virtual super table an entry's vc_cols rows belong to. A virtual
+// child belongs to its super table; a virtual super table renders its own
+// children. Anything else returns false so the caller falls back to the
+// vnode-wide bump. pEntry->type carries the operation direction in its sign, so
+// it is normalized first; a drop entry that lost its suid is not attributed.
+static bool metaVtableSuidOfEntry(const SMetaEntry *pEntry, int64_t *pSuid) {
+  if (pEntry == NULL) return false;
+  int8_t type = pEntry->type > 0 ? pEntry->type : (int8_t)(-pEntry->type);
+  if (type == TSDB_VIRTUAL_CHILD_TABLE) {
+    *pSuid = (int64_t)pEntry->ctbEntry.suid;
+    return *pSuid != 0;
+  }
+  if (type == TSDB_SUPER_TABLE && TABLE_IS_VIRTUAL(pEntry->flags)) {
+    *pSuid = (int64_t)pEntry->uid;
+    return *pSuid != 0;
+  }
+  return false;
+}
+
+void metaBumpVtableGenForEntry(SMeta *pMeta, const SMetaEntry *pEntry) {
+  int64_t suid = 0;
+  if (metaVtableSuidOfEntry(pEntry, &suid)) {
+    metaBumpVtableSuidGen(pMeta, suid);
+  } else {
+    // Virtual normal tables are referenced from other super tables, so their
+    // change cannot be attributed to a single suid.
+    metaBumpVtableGen(pMeta);
+  }
 }
 
 int32_t metaFetchEntryByUid(SMeta *pMeta, int64_t uid, SMetaEntry **ppEntry) {
@@ -169,6 +236,8 @@ void metaFetchEntryFree(SMetaEntry **ppEntry) {
 // ============================================================================
 
 int32_t metaTxnIdxUpsert(SMeta *pMeta, tb_uid_t uid, int64_t txnId, int8_t txnStatus, int64_t txnOrigVer) {
+  TD_SEAM_RET(metaTxnIdxUpsert, int32_t (*)(SMeta *, tb_uid_t, int64_t, int8_t, int64_t),
+              (pMeta, uid, txnId, txnStatus, txnOrigVer));
   STxnIdxVal val = {.txnId = txnId, .txnStatus = txnStatus, .txnOrigVer = txnOrigVer};
   // Serialize with concurrent vacuum-thread upsert/delete on pTxnIdx; without
   // this lock, btree corruption (e.g. invalid idx N, nCells N-1) can occur
@@ -1191,6 +1260,7 @@ static void metaBuildEntryInfo(const SMetaEntry *pEntry, SMetaInfo *pInfo) {
 }
 
 static int32_t metaUidIdxUpsert(SMeta *pMeta, const SMetaHandleParam *pParam, EMetaTableOp op) {
+  atomic_add_fetch_64(&pMeta->tableEntryGen, 1);
   int32_t code = TSDB_CODE_SUCCESS;
   int32_t vgId = TD_VID(pMeta->pVnode);
 
@@ -1227,14 +1297,34 @@ static int32_t metaUidIdxUpdate(SMeta *pMeta, const SMetaHandleParam *pParam) {
 }
 
 static int32_t metaUidIdxDelete(SMeta *pMeta, const SMetaHandleParam *pParam) {
+  atomic_add_fetch_64(&pMeta->tableEntryGen, 1);
   int32_t code = 0;
 
   const SMetaEntry *pEntry = pParam->pOldEntry;
+  if (pParam->pVcColsDropGen != NULL) {
+    code = taosThreadMutexLock(&pMeta->vtableGenLock);
+    if (code != TSDB_CODE_SUCCESS) {
+      metaErr(TD_VID(pMeta->pVnode), code);
+      return code;
+    }
+  }
 
   // delete tdb
   code = tdbTbDelete(pMeta->pUidIdx, &pEntry->uid, sizeof(pEntry->uid), pMeta->txn);
   if (code) {
     metaErr(TD_VID(pMeta->pVnode), code);
+  } else if (pParam->pVcColsDropGen != NULL) {
+    if (taosHashGet(pMeta->vtableSuidGen, &pEntry->uid, sizeof(pEntry->uid)) != NULL) {
+      int32_t removeCode = taosHashRemove(pMeta->vtableSuidGen, &pEntry->uid, sizeof(pEntry->uid));
+      if (removeCode != TSDB_CODE_SUCCESS) {
+        metaError("vgId:%d, failed to remove vc_cols generation for suid:%" PRId64 ", code:%d",
+                  TD_VID(pMeta->pVnode), pEntry->uid, removeCode);
+      }
+    }
+    *pParam->pVcColsDropGen = atomic_add_fetch_64(&pMeta->vtableGen, 1);
+  }
+  if (pParam->pVcColsDropGen != NULL) {
+    (void)taosThreadMutexUnlock(&pMeta->vtableGenLock);
   }
 
   // delete cache
@@ -1854,7 +1944,7 @@ static int32_t metaHandleNormalTableCreate(SMeta *pMeta, const SMetaEntry *pEntr
     pMeta->pVnode->config.vndStats.numOfNTables++;
     pMeta->pVnode->config.vndStats.numOfNTimeSeries += pEntry->ntbEntry.schemaRow.nCols - 1;
 
-    if (!TSDB_CACHE_NO(pMeta->pVnode->config) && pMeta->pVnode->pTsdb) {
+    if (pMeta->pVnode->pTsdb) {
       int32_t rc = tsdbCacheNewTable(pMeta->pVnode->pTsdb, pEntry->uid, -1, &pEntry->ntbEntry.schemaRow);
       if (rc < 0) {
         metaError("vgId:%d, failed to create table:%s since %s", TD_VID(pMeta->pVnode), pEntry->name, tstrerror(rc));
@@ -1947,7 +2037,7 @@ static int32_t metaHandleChildTableCreate(SMeta *pMeta, const SMetaEntry *pEntry
       pMeta->pVnode->config.vndStats.numOfTimeSeries += (nCols > 0 ? nCols - 1 : 0);
     }
 
-    if (!TSDB_CACHE_NO(pMeta->pVnode->config) && pMeta->pVnode->pTsdb) {
+    if (pMeta->pVnode->pTsdb) {
       int32_t rc = tsdbCacheNewTable(pMeta->pVnode->pTsdb, pEntry->uid, pEntry->ctbEntry.suid, NULL);
       if (rc < 0) {
         metaError("vgId:%d, %s failed at %s:%d since %s", TD_VID(pMeta->pVnode), __func__, __FILE__, __LINE__,
@@ -2158,7 +2248,7 @@ static int32_t metaHandleNormalTableDrop(SMeta *pMeta, const SMetaEntry *pEntry)
   }
 #endif
 
-  if (!TSDB_CACHE_NO(pMeta->pVnode->config) && pMeta->pVnode->pTsdb) {
+  if (pMeta->pVnode->pTsdb) {
     int32_t ret = tsdbCacheDropTable(pMeta->pVnode->pTsdb, pOldEntry->uid, 0, NULL);
     if (ret < 0) {
       metaErr(TD_VID(pMeta->pVnode), ret);
@@ -2282,7 +2372,7 @@ static int32_t metaHandleChildTableDrop(SMeta *pMeta, const SMetaEntry *pEntry, 
     pMeta->pVnode->config.vndStats.numOfTimeSeries -= nCols - 1;
   }
 
-  if (pSuper != NULL && !TSDB_CACHE_NO(pMeta->pVnode->config) && pMeta->pVnode->pTsdb) {
+  if (pSuper != NULL && pMeta->pVnode->pTsdb) {
     int32_t ret = tsdbCacheDropTable(pMeta->pVnode->pTsdb, pChild->uid, pSuper->uid, NULL);
     if (ret < 0) {
       metaErr(TD_VID(pMeta->pVnode), ret);
@@ -2370,7 +2460,7 @@ static int32_t metaHandleVirtualNormalTableDrop(SMeta *pMeta, const SMetaEntry *
   }
 #endif
 
-  if (!TSDB_CACHE_NO(pMeta->pVnode->config) && pMeta->pVnode->pTsdb) {
+  if (pMeta->pVnode->pTsdb) {
     int32_t ret = tsdbCacheDropTable(pMeta->pVnode->pTsdb, pOldEntry->uid, 0, NULL);
     if (ret < 0) {
       metaErr(TD_VID(pMeta->pVnode), ret);
@@ -2488,6 +2578,20 @@ static int32_t metaHandleVirtualChildTableDrop(SMeta *pMeta, const SMetaEntry *p
     return code;
   }
 
+  // Attribute the invalidation to this child's super table. The drop entry is a
+  // tombstone without a suid and the generic bump in metaHandleEntry2 skips
+  // drops for that reason, so the suid has to come from the entries fetched
+  // here. A super table drop already invalidated its own suid once.
+  if (!superDropped) {
+    if (pSuper != NULL) {
+      metaBumpVtableSuidGen(pMeta, (int64_t)pSuper->uid);
+    } else if (pChild->ctbEntry.suid != 0) {
+      metaBumpVtableSuidGen(pMeta, (int64_t)pChild->ctbEntry.suid);
+    } else {
+      metaBumpVtableGen(pMeta);
+    }
+  }
+
   metaFetchEntryFree(&pChild);
   metaFetchEntryFree(&pSuper);
   return code;
@@ -2591,10 +2695,12 @@ int32_t metaDropOrphanedEntry(SMeta *pMeta, tb_uid_t uid, const SMetaEntry *pOld
     }
   }
 
+  int64_t vcColsDropGen = 0;
   SMetaHandleParam param = {
       .pEntry = &dropEntry,
       .pOldEntry = pOldEntry,
       .pSuperEntry = pSuper,
+      .pVcColsDropGen = pOldEntry->type == TSDB_SUPER_TABLE && TABLE_IS_VIRTUAL(pOldEntry->flags) ? &vcColsDropGen : NULL,
   };
 
   // Execute index deletions under write lock  -  all ops EXCEPT META_NAME_IDX
@@ -2609,6 +2715,10 @@ int32_t metaDropOrphanedEntry(SMeta *pMeta, tb_uid_t uid, const SMetaEntry *pOld
     }
   }
   metaULock(pMeta);
+  if (vcColsDropGen != 0) {
+    stStreamVcColsCacheCleanupSuid(vgId, uid, vcColsDropGen);
+    stStreamVtResolveCacheCleanupSuid(vgId, uid, vcColsDropGen);
+  }
 
   if (code == 0) {
     // Update stats
@@ -2650,7 +2760,7 @@ int32_t metaDropOrphanedEntry(SMeta *pMeta, tb_uid_t uid, const SMetaEntry *pOld
     }
 
     // Drop tsdb cache for this uid
-    if (!TSDB_CACHE_NO(pMeta->pVnode->config) && pMeta->pVnode->pTsdb) {
+    if (pMeta->pVnode->pTsdb) {
       int32_t ret = tsdbCacheDropTable(pMeta->pVnode->pTsdb, uid, 0, NULL);
       if (ret < 0) {
         metaWarn("vgId:%d, metaDropOrphanedEntry: tsdbCacheDropTable failed for uid %" PRId64 " since %s", vgId, uid,
@@ -3026,7 +3136,7 @@ static int32_t metaHandleSuperTableUpdate(SMeta *pMeta, const SMetaEntry *pEntry
   int32_t deltaCol = nCols - onCols;
   bool    updStat = deltaCol != 0 && !TABLE_IS_VIRTUAL(pEntry->flags) && !vnodeIsTimeSeriesExcluded(pMeta->pVnode);
 
-  if (!TSDB_CACHE_NO(pMeta->pVnode->config)) {
+  {
     STsdb  *pTsdb = pMeta->pVnode->pTsdb;
     SArray *uids = NULL; /*taosArrayInit(8, sizeof(int64_t));
      if (uids == NULL) {
@@ -3164,8 +3274,7 @@ static int32_t metaHandleNormalTableUpdate(SMeta *pMeta, const SMetaEntry *pEntr
   }
 
   // do other stuff
-  if (!TSDB_CACHE_NO(pMeta->pVnode->config) &&
-      pEntry->ntbEntry.schemaRow.version != pOldEntry->ntbEntry.schemaRow.version) {
+  if (pEntry->ntbEntry.schemaRow.version != pOldEntry->ntbEntry.schemaRow.version) {
 #if 0
     {  // for add column
       int16_t cid = pSchema->pSchema[entry.ntbEntry.schemaRow.nCols - 1].colId;
@@ -3327,25 +3436,24 @@ static int32_t metaHandleSuperTableDrop(SMeta *pMeta, const SMetaEntry *pEntry) 
   }
 
   // do drop super table
+  int64_t vcColsDropGen = 0;
   SMetaHandleParam param = {
       .pEntry = pEntry,
       .pOldEntry = pOldEntry,
+      .pVcColsDropGen = TABLE_IS_VIRTUAL(pOldEntry->flags) ? &vcColsDropGen : NULL,
   };
   metaWLock(pMeta);
   code = metaHandleSuperTableDropImpl(pMeta, &param);
   metaULock(pMeta);
+  if (vcColsDropGen != 0) {
+    stStreamVcColsCacheCleanupSuid(TD_VID(pMeta->pVnode), pOldEntry->uid, vcColsDropGen);
+    stStreamVtResolveCacheCleanupSuid(TD_VID(pMeta->pVnode), pOldEntry->uid, vcColsDropGen);
+  }
   if (code) {
     metaErr(TD_VID(pMeta->pVnode), code);
     taosArrayDestroy(childList);
     metaFetchEntryFree(&pOldEntry);
     return code;
-  }
-
-  // Dropping a virtual super table invalidates every vc_cols cache entry for
-  // this vnode, but the drop entry carries flags == 0 so the bump in
-  // metaHandleEntry2 cannot see the virtual flag. Bump here from the old entry.
-  if (TABLE_IS_VIRTUAL(pOldEntry->flags)) {
-    metaBumpVtableGen(pMeta);
   }
 
   // do other stuff
@@ -3456,10 +3564,15 @@ int32_t metaHandleEntry2(SMeta *pMeta, const SMetaEntry *pEntry) {
     // super table schema change (ALTER ... ADD/DROP/MODIFY COLUMN/TAG) changes the vc_cols
     // output too, because vchild rows are rendered from the parent schema
     // (sysTableUserColsFillOneVirtualTableCols), so bump for it as well. Bump the generation
-    // counter so calc-side vc_cols caches are invalidated on the next serve.
-    if (type == TSDB_VIRTUAL_NORMAL_TABLE || type == TSDB_VIRTUAL_CHILD_TABLE ||
+    // counter so calc-side vc_cols caches are invalidated on the next serve. A virtual child
+    // and a virtual super table only change their own super table's rows, so the bump is
+    // attributed to that suid; a virtual normal table can be referenced from others and stays
+    // vnode-wide.
+    // A virtual child drop carries a tombstone entry without its suid, so its
+    // invalidation is attributed inside metaHandleVirtualChildTableDrop().
+    if (type == TSDB_VIRTUAL_NORMAL_TABLE || (type == TSDB_VIRTUAL_CHILD_TABLE && pEntry->type > 0) ||
         (type == TSDB_SUPER_TABLE && TABLE_IS_VIRTUAL(pEntry->flags))) {
-      metaBumpVtableGen(pMeta);
+      metaBumpVtableGenForEntry(pMeta, pEntry);
     }
     metaDebug("vgId:%d, index:%" PRId64 ", handle meta entry success, type:%d tb:%s uid:%" PRId64, vgId,
               pEntry->version, pEntry->type, pEntry->type > 0 ? pEntry->name : "", pEntry->uid);

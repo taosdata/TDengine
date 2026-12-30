@@ -53,6 +53,33 @@ typedef int32_t (*__optr_notify_fn_t)(struct SOperatorInfo* pOptr, SOperatorPara
 typedef void (*__optr_state_fn_t)(struct SOperatorInfo* pOptr);
 typedef int32_t (* __optr_reset_state_fn_t)(struct SOperatorInfo* pOptr);
 
+/*
+ * Block handoff refill hook.
+ *
+ * Contract for an operator that has just handed the ownership of its current output block to
+ * the consumer: put a fresh, empty block of the same shape into that output field, so the next
+ * getNextFn writes into memory nobody else can see.
+ *
+ * pHandedOff is the block that was just released -- the same pointer getNextFn returned. The hook
+ * uses it only to decide whether its own field still holds it; it must not read its contents.
+ *
+ * Rules every implementation must obey:
+ *   - Do NOT read, write, clean, empty, reset or free the handed-off block. It belongs to the
+ *     consumer now. Touching it is a use-after-transfer and will corrupt the consumer's rows.
+ *   - The replacement block must be usable for a full getNext round: get one from the task's
+ *     block pool (optrBlockPoolGet) or create it from the operator's own output descriptor
+ *     (pOperator->pPhyNode->pOutputDataBlockDesc), and make sure its capacity matches
+ *     resultInfo.capacity.
+ *   - If the operator is finished (status == OP_EXEC_DONE) and will never produce again, dropping
+ *     the block (setting the field to NULL) is allowed and preferred.
+ *   - Publish it before returning: the executor calls this immediately after a handoff and then
+ *     loops back to getNextFn.
+ *
+ * Returning an error aborts the query. There is deliberately no "fall back to copying" path:
+ * the plan said TRANSFER, so a producer that cannot deliver is a defect.
+ */
+typedef int32_t (*__optr_refill_res_fn_t)(struct SOperatorInfo* pOptr, SSDataBlock* pHandedOff);
+
 typedef struct SOperatorFpSet {
   __optr_open_fn_t        _openFn;  // DO NOT invoke this function directly
   __optr_fn_t             _nextFn;  // DO NOT invoke this function directly
@@ -72,6 +99,9 @@ typedef struct SOperatorFpSet {
   // destroyOperator() before cleanupExprSupp(), the only point where both the expression supp and
   // the result rows are still valid.
   __optr_close_fn_t rowStateCleanupFn;
+  // Puts a fresh block into the operator's output field after its ownership has been handed to the
+  // consumer. Defaults to optrRefillUnsupported(), which fails the query. See the contract above.
+  __optr_refill_res_fn_t refillResultFn;
 } SOperatorFpSet;
 
 enum {
@@ -103,7 +133,67 @@ typedef struct SOperatorInfo {
   int32_t                numOfRealDownstream;
   SOperatorFpSet         fpSet;
   const void*            pPhyNode;
+  // Mirrors ((SPhysiNode*)pPhyNode)->blockHandoff, captured at construction time so the
+  // executor never has to reinterpret the plan node while a query is running.
+  EBlockHandoffMode      blockHandoff;
+  // Row capacity the last handed-off block had, captured before the block was published to the
+  // consumer. The refill hook acquires at least this much so the replacement block is usable for a
+  // full getNext round without reading the block the consumer now owns.
+  int32_t                handoffCapacity;
+  // The owning task's block pool (SExecTaskInfo::blockPool). Borrowed, never owned by the operator.
+  // A handed-off block goes back to the task that produced it, so the pool is task-scoped; because
+  // a task has exactly one root operator and only the root is ever planned for TRANSFER, every
+  // block in the pool shares one output descriptor and the pool needs no layout matching.
+  struct SOptrBlockPool* pBlockPool;
+  // The output-block field this operator publishes. The constructor registers it once with
+  // optrRegisterResField(); the generic refill hook then clears and replenishes it if it still holds
+  // the block that was just handed off. One pointer, not a table: a field holding anything else is
+  // left alone, which is what makes a multi-output operator safe with a second comparison in its
+  // own hook rather than a scan over registered slots.
+  //
+  // An operator that registers no field installs a custom hook instead (table scan rebinds its
+  // reader) or stays COPY-only. The capability table qNodeSupportsBlockHandoff() in libs/nodes
+  // must agree with what the constructor does here.
+  SSDataBlock** pResField;
+  // Set when the field is *detach-only*: after a handoff it is cleared to NULL and nothing is
+  // allocated in its place. Used by operators that publish a block they do not own outright (the
+  // indef-rows runtime destroys its returned block on the next call unless the handoff cleared the
+  // field first).
+  bool          detachResField;
+  // A second output field that may also be published (project's pFinalRes, timeslice's pMergedRes).
+  // Checked by the generic hook with one extra pointer comparison. NULL when the operator has a
+  // single output.
+  SSDataBlock** pAltResField;
+  bool          detachAltResField;
+  // Number of output blocks this operator has handed to a consumer by ownership transfer. Only a
+  // counter: it exists so EXPLAIN ANALYZE can prove the transfer path actually ran instead of
+  // trusting that it did. Never read by the executor's own control flow.
+  uint64_t      numBlockHandoffs;
 } SOperatorInfo;
+
+/**
+ * Declare the output-block field of an operator. Call from the constructor, after
+ * setOperatorInfo(), with the field the getNextFn returns:
+ *
+ *     optrRegisterResField(pOperator, &pInfo->binfo.pRes);
+ *
+ * The field is the address of a pointer that lives as long as the operator, so a field whose value
+ * is rebased later (the scan operators swap pResBlock on every round) is still tracked correctly.
+ * Registering a second field installs it as the alternate output (pAltResField) rather than
+ * replacing the first; a third is an error, because no operator publishes three blocks.
+ */
+void optrRegisterResField(SOperatorInfo* pOperator, SSDataBlock** ppField);
+
+/**
+ * Declare one output-block field that must be *detached* rather than replenished on handoff.
+ *
+ * Some operators keep their own bookkeeping for the block they last returned and would free it on
+ * the next call (the indef-rows window runtime is the canonical case). Handing that block to a
+ * consumer and then destroying it would be a use-after-transfer, and allocating a replacement in
+ * the field would be wrong too: the next getNext does not write into it. Detaching -- clearing the
+ * field to NULL when it still holds the handed-off pointer -- is the only correct action.
+ */
+void optrRegisterDetachField(SOperatorInfo* pOperator, SSDataBlock** ppField);
 
 // Root resolve initializes mapping from probeBlockId/probeSlot; module resolvers continue that mapping.
 // Resolve may remove ineligible descriptors without reading data. Only successful install transfers ownership.
@@ -118,6 +208,8 @@ int32_t extWinInstallStreamJoinFilter(SOperatorInfo* pOperator, SStreamJoinFilte
 // clang-format off
 int32_t createExchangeOperatorInfo(void* pTransporter, SExchangePhysiNode* pExNode, SExecTaskInfo* pTaskInfo, SOperatorInfo** pInfo);
 
+bool isVirtualAlignSeedScan(const SOperatorInfo* op);
+int32_t detachVirtualAlignScanBlock(SOperatorInfo* op, SSDataBlock* block);
 int32_t createTableScanOperatorInfo(STableScanPhysiNode* pTableScanNode, SReadHandle* pHandle, STableListInfo* pTableList, SExecTaskInfo* pTaskInfo, SOperatorInfo** pInfo);
 
 int32_t createTableSeqScanOperatorInfo(void* pReadHandle, SExecTaskInfo* pTaskInfo, SOperatorInfo** pOptrInfo);
@@ -129,6 +221,10 @@ int32_t createTagScanOperatorInfo(SReadHandle* pReadHandle, STagScanPhysiNode* p
 int32_t createTagRefSourceOperatorInfo(STagRefSourcePhysiNode* pTagRefSourceNode, SReadHandle* pReadHandle, STableListInfo* pTableListInfo, bool remoteResolve, SExecTaskInfo* pTaskInfo, SOperatorInfo** pInfo);
 
 int32_t createSysTableScanOperatorInfo(void* readHandle, SSystemTableScanPhysiNode* pScanPhyNode, STableListInfo* pTableListInfo, const char* pUser, SExecTaskInfo* pTaskInfo, SOperatorInfo** pInfo);
+bool sysTableScanHasStreamRootUid(const SReadHandle* pHandle, const SScanPhysiNode* pScan);
+void setSysTableScanStreamUid(SOperatorInfo* pOperator, int64_t uid);
+void reportStreamAlignMissingSource(SExecTaskInfo* task, const char* virtualColName, const char* dbName,
+                                    const char* tbName, const char* colName);
 
 int32_t createTableCountScanOperatorInfo(SReadHandle* handle, STableCountScanPhysiNode* pNode, SExecTaskInfo* pTaskInfo, SOperatorInfo** pInfo);
 

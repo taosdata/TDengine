@@ -25,13 +25,9 @@ IF(TD_LINUX)
     add_subdirectory(taosReplay)
 ENDIF()
 
-IF(TD_LINUX)
-    add_subdirectory(rocks-reader)
+# last cache benchmark. Off by default: it is a standalone measurement tool,
+# not part of taosd. Enable with -DBUILD_LASTCACHE_BENCH=ON.
+IF(BUILD_LASTCACHE_BENCH)
+    add_subdirectory(lastcache-bench)
 ENDIF()
 
-# Storage diagnostic tools. Off by default: they are standalone diagnostics, not
-# part of taosd, and are only needed when investigating a corruption report.
-# Enable with -DBUILD_DIAG_TOOLS=ON.
-IF(TD_LINUX AND BUILD_DIAG_TOOLS)
-    add_subdirectory(rdb-selftest)
-ENDIF()

@@ -37,7 +37,7 @@ on:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     name: Build and test on ubuntu-latest
 
     steps:
@@ -47,7 +47,7 @@ jobs:
       - name: Install system dependencies
         run: |
           sudo apt update -y
-          sudo apt install -y build-essential cmake libgeos-dev
+          sudo apt install -y build-essential cmake libgeos-dev automake
 
       - name: Get CMake
         uses: lukka/get-cmake@latest

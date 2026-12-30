@@ -43,8 +43,22 @@ DLL_EXPORT int32_t udf2(SUdfDataBlock* block, SUdfInterBuf* interBuf, SUdfInterB
   int8_t numNotNull = 0;
   for (int32_t i = 0; i < block->numOfCols; ++i) {
     SUdfColumn* col = block->udfCols[i];
-    if (!(col->colMeta.type == TSDB_DATA_TYPE_INT || col->colMeta.type == TSDB_DATA_TYPE_DOUBLE)) {
-      return TSDB_CODE_UDF_INVALID_INPUT;
+    // Integer arithmetic keeps a 64-bit integer result since v3.4.5.0, so an
+    // expression such as `c1 + 100` may reach the UDF as BIGINT instead of
+    // DOUBLE; accept the whole integer family rather than only INT/DOUBLE.
+    switch (col->colMeta.type) {
+      case TSDB_DATA_TYPE_TINYINT:
+      case TSDB_DATA_TYPE_SMALLINT:
+      case TSDB_DATA_TYPE_INT:
+      case TSDB_DATA_TYPE_BIGINT:
+      case TSDB_DATA_TYPE_UTINYINT:
+      case TSDB_DATA_TYPE_USMALLINT:
+      case TSDB_DATA_TYPE_UINT:
+      case TSDB_DATA_TYPE_UBIGINT:
+      case TSDB_DATA_TYPE_DOUBLE:
+        break;
+      default:
+        return TSDB_CODE_UDF_INVALID_INPUT;
     }
   }
   for (int32_t i = 0; i < block->numOfCols; ++i) {
@@ -54,10 +68,52 @@ DLL_EXPORT int32_t udf2(SUdfDataBlock* block, SUdfInterBuf* interBuf, SUdfInterB
         continue;
       }
       switch (col->colMeta.type) {
+        case TSDB_DATA_TYPE_TINYINT: {
+          char*  cell = udfColDataGetData(col, j);
+          double num = (double)*(int8_t*)cell;
+          sumSquares += num * num;
+          break;
+        }
+        case TSDB_DATA_TYPE_SMALLINT: {
+          char*  cell = udfColDataGetData(col, j);
+          double num = (double)*(int16_t*)cell;
+          sumSquares += num * num;
+          break;
+        }
         case TSDB_DATA_TYPE_INT: {
           char*   cell = udfColDataGetData(col, j);
           int32_t num = *(int32_t*)cell;
           sumSquares += (double)num * num;
+          break;
+        }
+        case TSDB_DATA_TYPE_BIGINT: {
+          char*   cell = udfColDataGetData(col, j);
+          int64_t num = *(int64_t*)cell;
+          sumSquares += (double)num * (double)num;
+          break;
+        }
+        case TSDB_DATA_TYPE_UTINYINT: {
+          char*  cell = udfColDataGetData(col, j);
+          double num = (double)*(uint8_t*)cell;
+          sumSquares += num * num;
+          break;
+        }
+        case TSDB_DATA_TYPE_USMALLINT: {
+          char*  cell = udfColDataGetData(col, j);
+          double num = (double)*(uint16_t*)cell;
+          sumSquares += num * num;
+          break;
+        }
+        case TSDB_DATA_TYPE_UINT: {
+          char*  cell = udfColDataGetData(col, j);
+          double num = (double)*(uint32_t*)cell;
+          sumSquares += num * num;
+          break;
+        }
+        case TSDB_DATA_TYPE_UBIGINT: {
+          char*  cell = udfColDataGetData(col, j);
+          double num = (double)*(uint64_t*)cell;
+          sumSquares += num * num;
           break;
         }
         case TSDB_DATA_TYPE_DOUBLE: {

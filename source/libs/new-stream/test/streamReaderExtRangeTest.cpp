@@ -218,6 +218,37 @@ TEST_F(StreamReaderExtRangeTest, CalcRangeInclusiveUpperBoundKeepsBoundaryRow) {
   EXPECT_EQ(2000, ekey);
 }
 
+TEST_F(StreamReaderExtRangeTest, RoundVirtualBoundsToScanPrecision) {
+  info.pCalcTimeRange = makeTimeRange(true, OP_TYPE_GREATER_EQUAL, "_twstart",
+                                      OP_TYPE_LOWER_EQUAL, "_twend");
+  auto *range = reinterpret_cast<STimeRangeNode *>(info.pCalcTimeRange);
+  ASSERT_NE(range, nullptr);
+  auto *start = reinterpret_cast<SOperatorNode *>(range->pStart);
+  auto *end = reinterpret_cast<SOperatorNode *>(range->pEnd);
+  for (auto *op : {start, end}) {
+    ASSERT_NE(op, nullptr);
+    op->flag |= OPERATOR_FLAG_TIMESTAMP_COMPARE;
+    auto *column = reinterpret_cast<SColumnNode *>(op->pLeft);
+    column->node.resType.precision = TSDB_TIME_PRECISION_MILLI;
+    auto *func = reinterpret_cast<SFunctionNode *>(op->pRight);
+    func->node.resType.precision = TSDB_TIME_PRECISION_MICRO;
+    auto *value = nodesListGetNode(func->pParameterList, 0);
+    reinterpret_cast<SValueNode *>(value)->node.resType = func->node.resType;
+  }
+
+  // Only the ticks strictly inside (-2ms, 2ms) satisfy both comparisons.
+  rt.pStreamPesudoFuncVals = makeParams({{-1900, 1900}});
+  ASSERT_EQ(TSDB_CODE_SUCCESS, calc());
+  EXPECT_EQ(-1, skey);
+  EXPECT_EQ(1, ekey);
+
+  start->opType = OP_TYPE_GREATER_THAN;
+  end->opType = OP_TYPE_LOWER_THAN;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, calc());
+  EXPECT_EQ(-1, skey);
+  EXPECT_EQ(1, ekey);
+}
+
 TEST_F(StreamReaderExtRangeTest, CalcRangeExternalWindowUsesFirstStartAndLastEnd) {
   info.pCalcTimeRange = makeTimeRange(true, OP_TYPE_GREATER_EQUAL, "_twstart", OP_TYPE_LOWER_THAN, "_twend");
   rt.withExternalWindow = true;
@@ -225,6 +256,22 @@ TEST_F(StreamReaderExtRangeTest, CalcRangeExternalWindowUsesFirstStartAndLastEnd
   ASSERT_EQ(TSDB_CODE_SUCCESS, calc());
   EXPECT_EQ(1000, skey);
   EXPECT_EQ(3999, ekey);
+}
+
+TEST_F(StreamReaderExtRangeTest, StrictUpperAtMaxIsNotUnbounded) {
+  info.pCalcTimeRange = makeTimeRange(true, OP_TYPE_GREATER_EQUAL, "_twstart",
+                                      OP_TYPE_LOWER_THAN, "_twend");
+  rt.withExternalWindow = true;
+  rt.pStreamPesudoFuncVals = makeParams({{1, 10}, {10, INT64_MAX}});
+  ASSERT_EQ(TSDB_CODE_SUCCESS, calc());
+  EXPECT_EQ(1, skey);
+  EXPECT_EQ(INT64_MAX - 1, ekey);
+
+  rt.withExternalWindow = false;
+  rt.curIdx = 1;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, calc());
+  EXPECT_EQ(10, skey);
+  EXPECT_EQ(INT64_MAX - 1, ekey);
 }
 
 TEST_F(StreamReaderExtRangeTest, CalcRangeSentinelEndBoundIsError) {
@@ -569,7 +616,7 @@ TEST(StreamReaderExtFilterTest, Influx18TagsetRoundTripsEscapedAndEmptyIdentity)
   ASSERT_NE(reader.pUidIndex, nullptr);
   uint64_t uid = 42;
   SUidIndexEntry entry = {};
-  tstrncpy(entry.tagsetKey, "site=a\\|b|zone=c", sizeof(entry.tagsetKey));
+  entry.tagsetKey = "site=a\\|b|zone=c";
   ASSERT_EQ(tSimpleHashPut(reader.pUidIndex, &uid, sizeof(uid), &entry, sizeof(entry)),
             TSDB_CODE_SUCCESS);
 
@@ -901,6 +948,17 @@ void freeInflux18TestGroupIndexValue(void *value) {
   taosArrayDestroy(*uids);
 }
 
+const char *storeTagset(SSHashObj *index, const char *key, uint64_t uid) {
+  void *stored = nullptr;
+  bool inserted = false;
+  int32_t code = tSimpleHashGetOrPut(index, key, strlen(key) + 1, &uid,
+                                     sizeof(uid), &stored, &inserted);
+  EXPECT_EQ(code, TSDB_CODE_SUCCESS);
+  if (code != TSDB_CODE_SUCCESS) return nullptr;
+  EXPECT_EQ(*static_cast<uint64_t *>(stored), uid);
+  return static_cast<const char *>(tSimpleHashGetKey(stored, nullptr));
+}
+
 void cleanupInflux18Reader(SStreamExtReaderInfo *reader) {
   if (reader->pGroupIndex != nullptr) {
     tSimpleHashSetFreeFp(reader->pGroupIndex, freeInflux18TestGroupIndexValue);
@@ -963,7 +1021,7 @@ TEST(StreamReaderExtFilterTest, Influx18BootstrapFetchesFirstTimestampsInOneSnap
   for (int32_t i = 0; i < 2; ++i) {
     SUidIndexEntry entry = {};
     entry.groupId = (uint64_t)(i + 1);
-    tstrncpy(entry.tagsetKey, keys[i], sizeof(entry.tagsetKey));
+    entry.tagsetKey = keys[i];
     uids[i] = MurmurHash3_64(keys[i], (int32_t)strlen(keys[i])) | 1ULL;
     ASSERT_EQ(tSimpleHashPut(reader.pUidIndex, &uids[i], sizeof(uids[i]), &entry, sizeof(entry)),
               TSDB_CODE_SUCCESS);
@@ -1034,13 +1092,11 @@ TEST(StreamReaderExtFilterTest, Influx18MetaRegistersSeriesDiscoveredAfterInitia
   uint64_t initialUid = MurmurHash3_64(initialKey, (int32_t)strlen(initialKey)) | 1ULL;
   SUidIndexEntry initialEntry = {};
   initialEntry.groupId = initialUid;
-  tstrncpy(initialEntry.tagsetKey, initialKey, sizeof(initialEntry.tagsetKey));
+  initialEntry.tagsetKey = storeTagset(reader.pTagsetIndex, initialKey,
+                                       initialUid);
   ASSERT_EQ(TSDB_CODE_SUCCESS,
             tSimpleHashPut(reader.pUidIndex, &initialUid, sizeof(initialUid), &initialEntry,
                            sizeof(initialEntry)));
-  ASSERT_EQ(TSDB_CODE_SUCCESS,
-            tSimpleHashPut(reader.pTagsetIndex, initialKey, (int32_t)strlen(initialKey), &initialUid,
-                           sizeof(initialUid)));
 
   SSTriggerExtPullReq request = {};
   void *response = nullptr;
@@ -1049,8 +1105,22 @@ TEST(StreamReaderExtFilterTest, Influx18MetaRegistersSeriesDiscoveredAfterInitia
   const char *newKey = "site=b";
   uint64_t newUid = MurmurHash3_64(newKey, (int32_t)strlen(newKey)) | 1ULL;
   EXPECT_EQ(tSimpleHashGetSize(reader.pUidIndex), 2);
-  EXPECT_NE(tSimpleHashGet(reader.pUidIndex, &newUid, sizeof(newUid)), nullptr);
-  EXPECT_NE(tSimpleHashGet(reader.pTagsetIndex, newKey, (int32_t)strlen(newKey)), nullptr);
+  void *data = tSimpleHashGet(reader.pUidIndex, &newUid, sizeof(newUid));
+  ASSERT_NE(data, nullptr);
+  auto *entry = static_cast<SUidIndexEntry *>(data);
+  void *value = tSimpleHashGet(reader.pTagsetIndex, newKey, strlen(newKey) + 1);
+  ASSERT_NE(value, nullptr);
+  EXPECT_EQ(*static_cast<uint64_t *>(value), newUid);
+  EXPECT_EQ(entry->tagsetKey, tSimpleHashGetKey(value, nullptr));
+  EXPECT_STREQ(entry->tagsetKey, newKey);
+
+  // Both borrowed pointers must survive tag index growth.
+  for (uint64_t i = 0; i < 32; ++i) {
+    std::string extra = "site=extra" + std::to_string(i);
+    ASSERT_NE(storeTagset(reader.pTagsetIndex, extra.c_str(), i), nullptr);
+  }
+  EXPECT_STREQ(initialEntry.tagsetKey, initialKey);
+  EXPECT_STREQ(entry->tagsetKey, newKey);
   auto *rsp = static_cast<SSTriggerExtPullRsp *>(response);
   ASSERT_NE(rsp, nullptr);
   ASSERT_NE(rsp->pMetaBlock, nullptr);
@@ -1059,6 +1129,57 @@ TEST(StreamReaderExtFilterTest, Influx18MetaRegistersSeriesDiscoveredAfterInitia
   EXPECT_EQ(gSeriesTimestampCalls, 2);
 
   streamExtPullRspFree(rsp);
+  cleanupInflux18Reader(&reader);
+}
+
+TEST(StreamReaderExtFilterTest, FailedUidInsertRollsBackOnlyNewTagsets) {
+  Stub stub;
+  stub.set(extConnectorInfluxV1SeriesSnapshot, returnSeriesTimestamps);
+  SStreamTask task = {};
+  SStreamExtReaderInfo reader = {};
+  reader.pTask = &task;
+  reader.influxV1 = true;
+  reader.spec.sourceType = EXT_SOURCE_INFLUXDB;
+  reader.spec.precision = TSDB_TIME_PRECISION_NANO;
+  tstrncpy(reader.spec.extDb, "db", sizeof(reader.spec.extDb));
+  tstrncpy(reader.spec.extTable, "metrics", sizeof(reader.spec.extTable));
+  reader.pConn = reinterpret_cast<SExtConnectorHandle *>(0x1);
+  reader.pInflux18Meta = makeInflux18Schema(1);
+  ASSERT_NE(reader.pInflux18Meta, nullptr);
+
+  // Leave pUidIndex null to fail the final insert after publishing the key.
+  reader.pGroupIndex = tSimpleHashInit(2, MurmurHash3_32);
+  reader.pTagsetIndex = tSimpleHashInit(2, MurmurHash3_32);
+  ASSERT_NE(reader.pGroupIndex, nullptr);
+  ASSERT_NE(reader.pTagsetIndex, nullptr);
+  tSimpleHashSetFreeFp(reader.pGroupIndex, freeInflux18TestGroupIndexValue);
+  static uint64_t removedUid;
+  removedUid = 0;
+  tSimpleHashSetFreeFp(reader.pTagsetIndex, [](void *value) {
+    removedUid = *static_cast<uint64_t *>(value);
+  });
+
+  const char key[] = "site=a";
+  uint64_t uid = MurmurHash3_64(key, sizeof(key) - 1) | 1ULL;
+  SSTriggerExtPullReq request = {};
+  void *response = nullptr;
+  auto pull = [&]() {
+    return streamReaderExtHandlePull(&reader, STRIGGER_PULL_META_EXT, &request,
+                                     &response);
+  };
+  EXPECT_EQ(pull(), TSDB_CODE_INVALID_PARA);
+  EXPECT_EQ(removedUid, uid);
+  EXPECT_EQ(tSimpleHashGetSize(reader.pGroupIndex), 0);
+  EXPECT_EQ(tSimpleHashGetSize(reader.pTagsetIndex), 0);
+
+  const char *borrowed = storeTagset(reader.pTagsetIndex, key, uid);
+  removedUid = 0;
+  EXPECT_EQ(pull(), TSDB_CODE_INVALID_PARA);
+  EXPECT_EQ(removedUid, 0U);
+  EXPECT_EQ(tSimpleHashGetSize(reader.pGroupIndex), 0);
+  void *value = tSimpleHashGet(reader.pTagsetIndex, key, sizeof(key));
+  ASSERT_NE(value, nullptr);
+  EXPECT_EQ(tSimpleHashGetKey(value, nullptr), borrowed);
   cleanupInflux18Reader(&reader);
 }
 
@@ -1102,7 +1223,7 @@ TEST(StreamReaderExtFilterTest, Influx18RestartUsesOneSnapshotForFirstTimestamps
   for (int32_t i = 0; i < 2; ++i) {
     SUidIndexEntry entry = {};
     entry.groupId = (uint64_t)(i + 1);
-    tstrncpy(entry.tagsetKey, keys[i], sizeof(entry.tagsetKey));
+    entry.tagsetKey = keys[i];
     uids[i] = MurmurHash3_64(keys[i], (int32_t)strlen(keys[i])) | 1ULL;
     ASSERT_EQ(TSDB_CODE_SUCCESS,
               tSimpleHashPut(reader.pUidIndex, &uids[i], sizeof(uids[i]), &entry, sizeof(entry)));
@@ -1194,7 +1315,7 @@ TEST(StreamReaderExtFilterTest, Influx18SparseTagsetKeepsDistinctTbnames) {
     uint64_t gid = (uint64_t)(i + 1);
     SUidIndexEntry entry = {};
     entry.groupId = gid;
-    tstrncpy(entry.tagsetKey, keys[i], sizeof(entry.tagsetKey));
+    entry.tagsetKey = keys[i];
     entry.partitionValues = taosArrayInit(1, sizeof(SStreamGroupValue));
     ASSERT_NE(entry.partitionValues, nullptr);
     SStreamGroupValue cachedSlot = {.isNull = true};
@@ -1315,8 +1436,8 @@ TEST(StreamReaderExtFilterTest, Influx18MetaPagesAtTheTriggerRowLimit) {
     snprintf(key, sizeof(key), "site=v%05d", i);
     SUidIndexEntry entry = {};
     entry.groupId = (uint64_t)(i + 1);
-    tstrncpy(entry.tagsetKey, key, sizeof(entry.tagsetKey));
     uint64_t uid = MurmurHash3_64(key, (int32_t)strlen(key)) | 1ULL;
+    entry.tagsetKey = storeTagset(reader.pTagsetIndex, key, uid);
     ASSERT_EQ(TSDB_CODE_SUCCESS,
               tSimpleHashPut(reader.pUidIndex, &uid, sizeof(uid), &entry, sizeof(entry)));
   }
@@ -1433,7 +1554,7 @@ TEST(StreamReaderExtFilterTest, Influx18FirstSnapshotKeepsEarliestPoint) {
   uint64_t    uid = MurmurHash3_64(key, (int32_t)strlen(key)) | 1ULL;
   SUidIndexEntry entry = {};
   entry.groupId = 3;
-  tstrncpy(entry.tagsetKey, key, sizeof(entry.tagsetKey));
+  entry.tagsetKey = key;
   ASSERT_EQ(TSDB_CODE_SUCCESS,
             tSimpleHashPut(reader.pUidIndex, &uid, sizeof(uid), &entry, sizeof(entry)));
 
@@ -1597,7 +1718,7 @@ TEST(StreamReaderExtFilterTest, Influx18MetaSkipsHistoryHeadWhenWatermarkSet) {
   uint64_t uid = MurmurHash3_64(key, (int32_t)strlen(key)) | 1ULL;
   SUidIndexEntry entry = {};
   entry.groupId = 7;
-  tstrncpy(entry.tagsetKey, key, sizeof(entry.tagsetKey));
+  entry.tagsetKey = key;
   ASSERT_EQ(TSDB_CODE_SUCCESS,
             tSimpleHashPut(reader.pUidIndex, &uid, sizeof(uid), &entry, sizeof(entry)));
 
@@ -1734,7 +1855,7 @@ TEST(StreamReaderExtFilterTest, Influx18RestartBatchesFirstPointProbesAtCommonWa
     uint64_t uid = MurmurHash3_64(key, (int32_t)strlen(key)) | 1ULL;
     SUidIndexEntry entry = {};
     entry.groupId = uid;
-    tstrncpy(entry.tagsetKey, key, sizeof(entry.tagsetKey));
+    entry.tagsetKey = storeTagset(reader.pTagsetIndex, key, uid);
     ASSERT_EQ(TSDB_CODE_SUCCESS,
               tSimpleHashPut(reader.pUidIndex, &uid, sizeof(uid), &entry, sizeof(entry)));
     int64_t watermark = 100;
@@ -1800,7 +1921,7 @@ TEST(StreamReaderExtFilterTest, Influx18SchemaChangeRebuildsSeriesIdentityBefore
   uint64_t oldUid = MurmurHash3_64(oldKey, (int32_t)strlen(oldKey)) | 1ULL;
   SUidIndexEntry oldEntry = {};
   oldEntry.groupId = oldUid;
-  tstrncpy(oldEntry.tagsetKey, oldKey, sizeof(oldEntry.tagsetKey));
+  oldEntry.tagsetKey = storeTagset(reader.pTagsetIndex, oldKey, oldUid);
   ASSERT_EQ(TSDB_CODE_SUCCESS,
             tSimpleHashPut(reader.pUidIndex, &oldUid, sizeof(oldUid), &oldEntry,
                            sizeof(oldEntry)));
@@ -1859,7 +1980,7 @@ TEST(StreamReaderExtFilterTest, Influx18DataSchemaChangeDoesNotReuseStaleUid) {
   uint64_t oldUid = MurmurHash3_64(oldKey, (int32_t)strlen(oldKey)) | 1ULL;
   SUidIndexEntry oldEntry = {};
   oldEntry.groupId = oldUid;
-  tstrncpy(oldEntry.tagsetKey, oldKey, sizeof(oldEntry.tagsetKey));
+  oldEntry.tagsetKey = storeTagset(reader.pTagsetIndex, oldKey, oldUid);
   ASSERT_EQ(TSDB_CODE_SUCCESS,
             tSimpleHashPut(reader.pUidIndex, &oldUid, sizeof(oldUid), &oldEntry,
                            sizeof(oldEntry)));
@@ -2148,7 +2269,7 @@ TEST(StreamReaderExtFilterTest, Influx18ReadsTagValueThatFillsTheColumn) {
   uint64_t    uid = MurmurHash3_64(key.c_str(), (int32_t)key.size()) | 1ULL;
   SUidIndexEntry entry = {};
   entry.groupId = 3;
-  tstrncpy(entry.tagsetKey, key.c_str(), sizeof(entry.tagsetKey));
+  entry.tagsetKey = key.c_str();
   ASSERT_EQ(TSDB_CODE_SUCCESS,
             tSimpleHashPut(reader.pUidIndex, &uid, sizeof(uid), &entry, sizeof(entry)));
 
@@ -2254,7 +2375,7 @@ TEST(StreamReaderExtFilterTest, Influx18SkipsSeriesWhoseTagsetKeyOverflows) {
   uint64_t uid = MurmurHash3_64(key.c_str(), (int32_t)key.size()) | 1ULL;
   SUidIndexEntry entry = {};
   entry.groupId = 7;
-  tstrncpy(entry.tagsetKey, key.c_str(), sizeof(entry.tagsetKey));
+  entry.tagsetKey = key.c_str();
   ASSERT_EQ(TSDB_CODE_SUCCESS,
             tSimpleHashPut(reader.pUidIndex, &uid, sizeof(uid), &entry, sizeof(entry)));
 
@@ -2321,8 +2442,8 @@ TEST(StreamReaderExtFilterTest, Influx18FullPageEndingKeepsTheExhaustedCursor) {
     snprintf(key, sizeof(key), "site=v%05d", i);
     SUidIndexEntry entry = {};
     entry.groupId = (uint64_t)(i + 1);
-    tstrncpy(entry.tagsetKey, key, sizeof(entry.tagsetKey));
     uint64_t uid = MurmurHash3_64(key, (int32_t)strlen(key)) | 1ULL;
+    entry.tagsetKey = storeTagset(reader.pTagsetIndex, key, uid);
     ASSERT_EQ(TSDB_CODE_SUCCESS,
               tSimpleHashPut(reader.pUidIndex, &uid, sizeof(uid), &entry, sizeof(entry)));
   }

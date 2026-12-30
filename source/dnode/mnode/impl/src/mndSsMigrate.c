@@ -34,9 +34,11 @@ static int32_t mndProcessSsMigrateListFileSetsRsp(SRpcMsg *pMsg);
 static int32_t mndProcessSsMigrateFileSetRsp(SRpcMsg *pMsg);
 static int32_t mndProcessQuerySsMigrateProgressRsp(SRpcMsg *pReq);
 static int32_t mndProcessFollowerSsMigrateRsp(SRpcMsg *pMsg);
+static void    mndCancelGetNextSsMigrate(SMnode *pMnode, void *pIter);
 
 int32_t mndInitSsMigrate(SMnode *pMnode) {
   mndAddShowRetrieveHandle(pMnode, TSDB_MGMT_TABLE_SSMIGRATE, mndRetrieveSsMigrate);
+  mndAddShowFreeIterHandle(pMnode, TSDB_MGMT_TABLE_SSMIGRATE, mndCancelGetNextSsMigrate);
   mndSetMsgHandle(pMnode, TDMT_MND_SSMIGRATE_DB_TIMER, mndProcessSsMigrateDbTimer);
   mndSetMsgHandle(pMnode, TDMT_MND_KILL_SSMIGRATE, mndProcessKillSsMigrateReq);
   mndSetMsgHandle(pMnode, TDMT_VND_KILL_SSMIGRATE_RSP, mndTransProcessRsp);
@@ -541,6 +543,10 @@ _OVER:
   return numOfRows;
 }
 
+static void mndCancelGetNextSsMigrate(SMnode *pMnode, void *pIter) {
+  SSdb *pSdb = pMnode->pSdb;
+  sdbCancelFetchByType(pSdb, pIter, SDB_SSMIGRATE);
+}
 
 int32_t mndSsMigrateDb(SMnode *pMnode, SRpcMsg *pReq, SDbObj *pDb);
 
@@ -743,7 +749,7 @@ static void mndSendSsMigrateListFileSetsReq(SMnode* pMnode, SSsMigrateObj* pSsMi
     pSsMigrate->vgState = SSMIGRATE_VGSTATE_INIT;
     pSsMigrate->vgIdx++;
   } else {
-    mInfo("ssmigrate:%d, vgId:%d, list filesets request was sent to vnode", req.ssMigrateId, vgId);
+    mDebug("ssmigrate:%d, vgId:%d, list filesets request was sent to vnode", req.ssMigrateId, vgId);
     pSsMigrate->vgState = SSMIGRATE_VGSTATE_WAITING_FSET_LIST;
   }
 
@@ -806,7 +812,7 @@ static int32_t mndProcessSsMigrateListFileSetsRsp(SRpcMsg *pMsg) {
     pSsMigrate->vgIdx++;
     pSsMigrate->vgState = SSMIGRATE_VGSTATE_INIT;
   } else {
-    mInfo("ssmigrate:%d, vgId:%d, filesets received.", pSsMigrate->id, rsp.vgId);
+    mDebug("ssmigrate:%d, vgId:%d, filesets received.", pSsMigrate->id, rsp.vgId);
     pSsMigrate->currFset.nodeId = 0;
     pSsMigrate->currFset.vgId = vgId;
     pSsMigrate->currFset.fid = *(int32_t*)taosArrayGet(pSsMigrate->fileSets, 0);
@@ -866,7 +872,7 @@ static void mndSendSsMigrateFileSetReq(SMnode* pMnode, SSsMigrateObj* pSsMigrate
     pSsMigrate->vgState = SSMIGRATE_VGSTATE_INIT;
     pSsMigrate->vgIdx++;
   } else {
-    mInfo("ssmigrate:%d, vgId:%d, fid:%d, migrate fileset request was sent to vnode", req.ssMigrateId, vgId, req.fid);
+    mDebug("ssmigrate:%d, vgId:%d, fid:%d, migrate fileset request was sent to vnode", req.ssMigrateId, vgId, req.fid);
     pSsMigrate->vgState = SSMIGRATE_VGSTATE_FSET_STARTING;
     pSsMigrate->currFset.startTime = req.startTimeSec;
   }

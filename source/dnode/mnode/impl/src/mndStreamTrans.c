@@ -53,15 +53,17 @@ int32_t mndStreamCreateTrans(SMnode *pMnode, SStreamObj *pStream, SRpcMsg *pReq,
   return code;
 }
 
-static SSdbRaw *mndStreamActionEncodeImmutable(const SStreamObj *pStream) {
-  int32_t code = 0;
-  int32_t lino = 0;
-  void   *buf = NULL;
-  int64_t streamId = pStream->pCreate->streamId;
+static SSdbRaw *mndStreamActionEncodeImmutable(const SStreamObj *pStream, int8_t kind) {
+  int32_t  code = 0;
+  int32_t  lino = 0;
+  void    *buf = NULL;
+  SSdbRaw *pRaw = NULL;
+  int64_t  streamId = pStream->pCreate->streamId;
+  bool     lifecycleOnly = (kind == MND_STREAM_RAW_UPDATE_LIFECYCLE);
 
   SEncoder encoder;
   tEncoderInit(&encoder, NULL, 0);
-  if ((code = tEncodeSStreamObj(&encoder, pStream)) < 0) {
+  if ((code = tEncodeSStreamObj(&encoder, pStream, lifecycleOnly)) < 0) {
     tEncoderClear(&encoder);
     TSDB_CHECK_CODE(code, lino, _over);
   }
@@ -69,15 +71,15 @@ static SSdbRaw *mndStreamActionEncodeImmutable(const SStreamObj *pStream) {
   int32_t tlen = encoder.pos;
   tEncoderClear(&encoder);
 
-  int32_t  size = sizeof(int32_t) + tlen + MND_STREAM_RESERVE_SIZE;
-  SSdbRaw *pRaw = sdbAllocRaw(SDB_STREAM, MND_STREAM_VER_NUMBER, size);
+  int32_t size = sizeof(int32_t) + tlen + MND_STREAM_RESERVE_SIZE;
+  pRaw = sdbAllocRaw(SDB_STREAM, MND_STREAM_VER_NUMBER, size);
   TSDB_CHECK_NULL(pRaw, code, lino, _over, terrno);
 
   buf = taosMemoryMalloc(tlen);
   TSDB_CHECK_NULL(buf, code, lino, _over, terrno);
 
   tEncoderInit(&encoder, buf, tlen);
-  if ((code = tEncodeSStreamObj(&encoder, pStream)) < 0) {
+  if ((code = tEncodeSStreamObj(&encoder, pStream, lifecycleOnly)) < 0) {
     tEncoderClear(&encoder);
     TSDB_CHECK_CODE(code, lino, _over);
   }
@@ -87,7 +89,7 @@ static SSdbRaw *mndStreamActionEncodeImmutable(const SStreamObj *pStream) {
   int32_t dataPos = 0;
   SDB_SET_INT32(pRaw, dataPos, tlen, _over);
   SDB_SET_BINARY(pRaw, dataPos, buf, tlen, _over);
-  SDB_SET_INT8(pRaw, dataPos, MND_STREAM_RAW_UPDATE_FULL, _over);
+  SDB_SET_INT8(pRaw, dataPos, lifecycleOnly ? MND_STREAM_RAW_UPDATE_FULL : kind, _over);
   SDB_SET_DATALEN(pRaw, dataPos, _over);
 
 _over:
@@ -122,7 +124,7 @@ static int32_t mndStreamValidateRecalcPatchPayloadSize(const SStreamObj *pStream
   const uint64_t fixedLength = encoder.pos;
   const uint64_t maxPayloadLength = INT32_MAX - sizeof(int32_t) - MND_STREAM_RESERVE_SIZE;
   tEncoderClear(&encoder);
-  if (fixedLength > maxPayloadLength || requestNum > (maxPayloadLength - fixedLength) / (4 * sizeof(int64_t))) {
+  if (fixedLength > maxPayloadLength || requestNum > (maxPayloadLength - fixedLength) / (4 * sizeof(int64_t) + sizeof(int8_t))) {
     return TSDB_CODE_OUT_OF_RANGE;
   }
   return TSDB_CODE_SUCCESS;
@@ -147,6 +149,7 @@ static int32_t mndStreamEncodeRecalcPatchPayload(SEncoder *pEncoder, const SStre
     TAOS_CHECK_RETURN(tEncodeI64(pEncoder, pReq->end));
     TAOS_CHECK_RETURN(tEncodeI64(pEncoder, pReq->requestTimeMs));
   }
+  TAOS_CHECK_RETURN(tEncodeStreamRecalcNotifyOptions(pEncoder, pRequests, false));
   tEndEncode(pEncoder);
   return pEncoder->pos;
 }
@@ -210,9 +213,14 @@ _over:
 
 SSdbRaw *mndStreamActionEncode(SStreamObj *pStream) {
   taosRLockLatch(&pStream->lock);
-  SSdbRaw *pRaw = mndStreamActionEncodeImmutable(pStream);
+  SSdbRaw *pRaw = mndStreamActionEncodeImmutable(pStream, MND_STREAM_RAW_UPDATE_FULL);
   taosRUnLockLatch(&pStream->lock);
   return pRaw;
+}
+
+// Transaction markers are snapshots of an existing row. Its current sNode is owned by placement.
+SSdbRaw *mndStreamEncodeTxnMarker(const SStreamObj *snapshot) {
+  return mndStreamActionEncodeImmutable(snapshot, MND_STREAM_RAW_UPDATE_LIFECYCLE);
 }
 
 static int32_t mndStreamTransAppendRaw(int64_t streamId, STrans *pTrans, SSdbRaw *pCommitRaw, int32_t status) {
@@ -238,9 +246,73 @@ static int32_t mndStreamTransAppendRaw(int64_t streamId, STrans *pTrans, SSdbRaw
 int32_t mndStreamTransAppend(SStreamObj *pStream, STrans *pTrans, int32_t status) {
   taosRLockLatch(&pStream->lock);
   int64_t  streamId = pStream->pCreate->streamId;
-  SSdbRaw *pRaw = mndStreamActionEncodeImmutable(pStream);
+  SSdbRaw *pRaw = mndStreamActionEncodeImmutable(pStream, MND_STREAM_RAW_UPDATE_FULL);
   taosRUnLockLatch(&pStream->lock);
   return mndStreamTransAppendRaw(streamId, pTrans, pRaw, status);
+}
+
+int32_t mndStreamTransAppendTxnMarker(const SStreamObj *snapshot, STrans *trans) {
+  return mndStreamTransAppendRaw(snapshot->pCreate->streamId, trans, mndStreamEncodeTxnMarker(snapshot),
+                                 SDB_STATUS_READY);
+}
+
+int32_t mndStreamTransAppendSnodeUpdate(SStreamObj *pStream, int32_t snodeId, STrans *pTrans) {
+  taosRLockLatch(&pStream->lock);
+  SStreamObj patch = *pStream;
+  patch.mainSnodeId = snodeId;
+  SSdbRaw *raw = mndStreamActionEncodeImmutable(&patch, MND_STREAM_RAW_UPDATE_SNODE);
+  taosRUnLockLatch(&pStream->lock);
+  return mndStreamTransAppendRaw(pStream->pCreate->streamId, pTrans, raw, SDB_STATUS_READY);
+}
+
+int32_t mndWriteReloadRecoveryStopped(SSdb *db, SStreamObj *stream) {
+  taosRLockLatch(&stream->lock);
+  SStreamObj patch = *stream;
+  patch.userStopped = true;
+  SSdbRaw *raw = mndStreamActionEncodeImmutable(&patch, MND_STREAM_RAW_HANDOFF_LIFECYCLE);
+  taosRUnLockLatch(&stream->lock);
+  if (!raw) return terrno;
+  int32_t code = sdbSetRawStatus(raw, SDB_STATUS_READY);
+  if (!code) code = sdbWriteWithoutFree(db, raw);
+  sdbFreeRaw(raw);
+  return code;
+}
+
+int32_t mndAppendStreamHandoffRow(SStreamObj *row, SCMCreateStreamReq *plan, uint64_t revision, int64_t operation,
+                                  int32_t floor, bool stop, int8_t kind, ETrnStage stage, STrans *trans) {
+  taosRLockLatch(&row->lock);
+  SStreamObj patch = *row;
+  patch.pCreate = plan ? plan : row->pCreate;
+  patch.planRevision = revision;
+  patch.lastReloadOperation = operation;
+  patch.reloadCheckpointVersion = floor;
+  patch.userStopped = stop;
+  SSdbRaw *raw = mndStreamActionEncodeImmutable(&patch, kind);
+  taosRUnLockLatch(&row->lock);
+  if (!raw) return terrno;
+  int32_t code = sdbSetRawStatus(raw, SDB_STATUS_READY);
+  if (!code) {
+    if (stage == TRN_STAGE_REDO_ACTION)
+      code = mndTransAppendRedolog(trans, raw);
+    else if (stage == TRN_STAGE_UNDO_ACTION)
+      code = mndTransAppendUndolog(trans, raw);
+    else
+      code = mndTransAppendCommitlog(trans, raw);
+  }
+  if (code) sdbFreeRaw(raw);
+  return code;
+}
+
+int32_t mndStreamTransAppendPlan(SStreamObj *stream, SCMCreateStreamReq *plan, int64_t operation, int32_t checkpointVersion, STrans *trans) {
+  taosRLockLatch(&stream->lock);
+  SStreamObj updated = *stream;
+  updated.pCreate = plan;
+  updated.planRevision++;
+  if (operation) updated.lastReloadOperation = operation;
+  updated.reloadCheckpointVersion = checkpointVersion;
+  SSdbRaw *raw = mndStreamActionEncodeImmutable(&updated, MND_STREAM_RAW_UPDATE_PLAN);
+  taosRUnLockLatch(&stream->lock);
+  return mndStreamTransAppendRaw(plan->streamId, trans, raw, SDB_STATUS_READY);
 }
 
 int32_t mndStreamTransAppendLifecycleUpdate(SStreamObj *pStream, int8_t userStopped, int64_t updateTime,
@@ -249,7 +321,7 @@ int32_t mndStreamTransAppendLifecycleUpdate(SStreamObj *pStream, int8_t userStop
   SStreamObj updated = *pStream;
   updated.userStopped = userStopped;
   updated.updateTime = updateTime;
-  SSdbRaw *pRaw = mndStreamActionEncodeImmutable(&updated);
+  SSdbRaw *pRaw = mndStreamActionEncodeImmutable(&updated, MND_STREAM_RAW_UPDATE_LIFECYCLE);
   taosRUnLockLatch(&pStream->lock);
   return mndStreamTransAppendRaw(pStream->pCreate->streamId, pTrans, pRaw, SDB_STATUS_READY);
 }

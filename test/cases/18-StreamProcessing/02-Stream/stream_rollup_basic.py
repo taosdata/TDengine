@@ -93,7 +93,7 @@ class TestStreamRollupBasic:
         tdSql.executes(
             [
                 "drop database if exists db_rollup_syntax force",
-                "create database db_rollup_syntax vgroups 1",
+                "create database db_rollup_syntax vgroups 1 precision 'ns'",
                 "create table db_rollup_syntax.stb (ts timestamp, c1 int) tags(tag1 int, tag2 varchar(20))",
                 "create table db_rollup_syntax.ctb1 using db_rollup_syntax.stb tags(1, 'a')",
                 "create table db_rollup_syntax.q (ts timestamp, c1 int)",
@@ -213,7 +213,7 @@ class TestStreamRollupBasic:
         tdSql.executes(
             [
                 f"drop database if exists {db} force",
-                f"create database {db} vgroups 1",
+                f"create database {db} vgroups 1 precision 'ns'",
                 f"create stable {db}.stb (ts timestamp, c1 int) "
                 "tags(path varchar(64), region varchar(20))",
                 f"create table {db}.ctb1 using {db}.stb tags('root.a', 'north')",
@@ -246,7 +246,7 @@ class TestStreamRollupBasic:
         tdSql.executes(
             [
                 f"drop database if exists {db} force",
-                f"create database {db} vgroups 1",
+                f"create database {db} vgroups 1 precision 'ns'",
                 f"create table {db}.src (ts timestamp, c1 int)",
                 f"create stable {db}.vstb (ts timestamp, c1 int) "
                 "tags(path varchar(64), region varchar(20)) virtual 1",
@@ -314,8 +314,11 @@ class TestStreamRollupBasic:
             - Streams:Rollup
 
         Since: v3.4.2.0
+
         Labels: common,ci
+
         Feishu: https://project.feishu.cn/taosdata_td/feature/detail/6979200215
+
         History:
             - 2026-05-19 Created
         """
@@ -345,8 +348,11 @@ class TestStreamRollupBasic:
             - Streams:Rollup
 
         Since: v3.4.2.0
+
         Labels: common,ci
+
         Feishu: https://project.feishu.cn/taosdata_td/feature/detail/6979200215
+
         History:
             - 2026-05-19 Created
         """
@@ -378,8 +384,11 @@ class TestStreamRollupBasic:
             - Streams:Rollup
 
         Since: v3.4.2.0
+
         Labels: common,ci
+
         Feishu: https://project.feishu.cn/taosdata_td/feature/detail/6979200215
+
         History:
             - 2026-05-19 Created
         """
@@ -417,8 +426,11 @@ class TestStreamRollupBasic:
             - Streams:Rollup
 
         Since: v3.4.2.0
+
         Labels: common,ci
+
         Feishu: https://project.feishu.cn/taosdata_td/feature/detail/6979200215
+
         History:
             - 2026-05-19 Created
         """
@@ -447,8 +459,11 @@ class TestStreamRollupBasic:
             - Streams:Rollup
 
         Since: v3.4.2.0
+
         Labels: common,ci
+
         Feishu: https://project.feishu.cn/taosdata_td/feature/detail/6979200215
+
         History:
             - 2026-05-19 Created
         """

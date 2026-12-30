@@ -94,6 +94,7 @@ typedef struct SDnode {
   SMgmtWrapper  wrappers[NODE_END];
   SDnodeTrans   trans;
   SCorrelationRuntime *pCorrelationRuntime;
+  struct SSubQResultCache *pSubQCache;
 } SDnode;
 
 // dmEnv.c
@@ -122,6 +123,7 @@ int32_t dmStartNode(SMgmtWrapper *pWrapper);
 void    dmStopNode(SMgmtWrapper *pWrapper);
 void    dmCloseNode(SMgmtWrapper *pWrapper);
 int32_t dmRunDnode(SDnode *pDnode);
+int32_t dmStartupKeySync(SDnode *pDnode);
 
 // dmTransport.c
 int32_t dmInitServer(SDnode *pDnode);

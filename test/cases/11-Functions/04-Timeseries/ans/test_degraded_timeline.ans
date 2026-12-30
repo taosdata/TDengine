@@ -23,14 +23,14 @@ taos> SELECT tail(val, 2) FROM (SELECT event_time, val, st FROM t_event);
            40 |
            20 |
 
-taos> SELECT unique(val) FROM (SELECT event_time, val, st FROM t_event);
+taos> SELECT unique(val) FROM (SELECT event_time, val, st FROM t_event) ORDER BY 1;
  unique(val) |
 ==============
-          30 |
-          50 |
-          20 |
           10 |
+          20 |
+          30 |
           40 |
+          50 |
 
 taos> SELECT last(val) FROM (SELECT event_time, val, st FROM t_event_desc);
   last(val)  |
@@ -53,14 +53,14 @@ taos> SELECT tail(val, 2) FROM (SELECT event_time, val, st FROM t_event_desc);
            40 |
            20 |
 
-taos> SELECT unique(val) FROM (SELECT event_time, val, st FROM t_event_desc);
+taos> SELECT unique(val) FROM (SELECT event_time, val, st FROM t_event_desc) ORDER BY 1;
  unique(val) |
 ==============
-          30 |
-          50 |
-          20 |
           10 |
+          20 |
+          30 |
           40 |
+          50 |
 
 taos> SELECT last(val) FROM (SELECT event_time, val, st FROM t_event_rand);
   last(val)  |
@@ -83,14 +83,14 @@ taos> SELECT tail(val, 2) FROM (SELECT event_time, val, st FROM t_event_rand);
            40 |
            20 |
 
-taos> SELECT unique(val) FROM (SELECT event_time, val, st FROM t_event_rand);
+taos> SELECT unique(val) FROM (SELECT event_time, val, st FROM t_event_rand) ORDER BY 1;
  unique(val) |
 ==============
-          30 |
-          50 |
-          20 |
           10 |
+          20 |
+          30 |
           40 |
+          50 |
 
 taos> SELECT last(val) FROM (SELECT event_time, val, st FROM t_event_dup);
   last(val)  |
@@ -113,14 +113,14 @@ taos> SELECT tail(val, 2) FROM (SELECT event_time, val, st FROM t_event_dup);
            40 |
            20 |
 
-taos> SELECT unique(val) FROM (SELECT event_time, val, st FROM t_event_dup);
+taos> SELECT unique(val) FROM (SELECT event_time, val, st FROM t_event_dup) ORDER BY 1;
  unique(val) |
 ==============
-          30 |
-          50 |
-          20 |
           10 |
+          20 |
+          30 |
           40 |
+          50 |
 
 taos> SELECT last(val) FROM (SELECT event_time, val, st FROM t_event_null);
   last(val)  |
@@ -143,14 +143,14 @@ taos> SELECT tail(val, 2) FROM (SELECT event_time, val, st FROM t_event_null);
            40 |
            20 |
 
-taos> SELECT unique(val) FROM (SELECT event_time, val, st FROM t_event_null);
+taos> SELECT unique(val) FROM (SELECT event_time, val, st FROM t_event_null) ORDER BY 1;
  unique(val) |
 ==============
-          30 |
-          50 |
-          20 |
           10 |
+          20 |
+          30 |
           40 |
+          50 |
 
 taos> SELECT last(val) FROM (SELECT event_time, val, st FROM t_event_nulls);
   last(val)  |
@@ -173,14 +173,14 @@ taos> SELECT tail(val, 2) FROM (SELECT event_time, val, st FROM t_event_nulls);
            40 |
            20 |
 
-taos> SELECT unique(val) FROM (SELECT event_time, val, st FROM t_event_nulls);
+taos> SELECT unique(val) FROM (SELECT event_time, val, st FROM t_event_nulls) ORDER BY 1;
  unique(val) |
 ==============
-          30 |
-          50 |
-          20 |
           10 |
+          20 |
+          30 |
           40 |
+          50 |
 
 taos> SELECT * FROM (SELECT ts, event_time, unique(val) FROM (SELECT event_time, ts, val, st FROM t_event_unique_null_dup)) ORDER BY 3;
            ts            |       event_time        | unique(val) |
@@ -920,16 +920,39 @@ taos> INSERT INTO t_ext_bounds2 VALUES ('2024-06-01 00:00:01', '2024-06-01 00:00
 Insert OK, 2 row(s) affected
 
 taos> SELECT _wstart, _wend, count(*) FROM (SELECT event_time, val, st FROM t_event) external_window((SELECT ts, endtime FROM t_ext_bounds2) w);
+         _wstart         |          _wend          |       count(*)        |
+============================================================================
+ 2024-06-01 00:00:01.000 | 2024-06-01 00:00:02.000 |                     2 |
+ 2024-06-01 00:00:03.000 | 2024-06-01 00:00:05.000 |                     3 |
 
 taos> SELECT _wstart, _wend, count(*) FROM (SELECT event_time, val, st FROM t_event_desc) external_window((SELECT ts, endtime FROM t_ext_bounds2) w);
+         _wstart         |          _wend          |       count(*)        |
+============================================================================
+ 2024-06-01 00:00:01.000 | 2024-06-01 00:00:02.000 |                     2 |
+ 2024-06-01 00:00:03.000 | 2024-06-01 00:00:05.000 |                     3 |
 
 taos> SELECT _wstart, _wend, count(*) FROM (SELECT event_time, val, st FROM t_event_rand) external_window((SELECT ts, endtime FROM t_ext_bounds2) w);
+         _wstart         |          _wend          |       count(*)        |
+============================================================================
+ 2024-06-01 00:00:01.000 | 2024-06-01 00:00:02.000 |                     2 |
+ 2024-06-01 00:00:03.000 | 2024-06-01 00:00:05.000 |                     3 |
 
 taos> SELECT _wstart, _wend, count(*) FROM (SELECT event_time, val, st FROM t_event_dup) external_window((SELECT ts, endtime FROM t_ext_bounds2) w);
+         _wstart         |          _wend          |       count(*)        |
+============================================================================
+ 2024-06-01 00:00:01.000 | 2024-06-01 00:00:02.000 |                     3 |
+ 2024-06-01 00:00:03.000 | 2024-06-01 00:00:05.000 |                     2 |
 
 taos> SELECT _wstart, _wend, count(*) FROM (SELECT event_time, val, st FROM t_event_null) external_window((SELECT ts, endtime FROM t_ext_bounds2) w);
+         _wstart         |          _wend          |       count(*)        |
+============================================================================
+ 2024-06-01 00:00:01.000 | 2024-06-01 00:00:02.000 |                     1 |
+ 2024-06-01 00:00:03.000 | 2024-06-01 00:00:05.000 |                     3 |
 
 taos> SELECT _wstart, _wend, count(*) FROM (SELECT event_time, val, st FROM t_event_nulls) external_window((SELECT ts, endtime FROM t_ext_bounds2) w);
+         _wstart         |          _wend          |       count(*)        |
+============================================================================
+ 2024-06-01 00:00:03.000 | 2024-06-01 00:00:05.000 |                     3 |
 
 taos> SELECT interp(val) FROM (SELECT event_time, val FROM t_event) RANGE('2024-06-01 00:00:01', '2024-06-01 00:00:05') EVERY(1s) FILL(LINEAR);
  interp(val) |

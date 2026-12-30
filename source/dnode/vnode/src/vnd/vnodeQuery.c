@@ -153,11 +153,692 @@ int32_t fillTableTagRef(SMetaReader *reader, SColRef *pRef, int32_t numOfTagRefs
   return 0;
 }
 
-int32_t vnodeGetTableMeta(SVnode *pVnode, SRpcMsg *pMsg, bool direct) {
+/*
+ * Optional column-range sample carried by the table-meta request.
+ *
+ * The vnode folds the block SMA of a small, spread-out set of blocks into the observed
+ * [min, max] of one fixed-width column, exactly like the executor's value-range sampler. The
+ * result feeds the plan-time choice between value-range and hash output routing; it is an
+ * observed domain, not an exact statistic, and the plan treats keys outside it by clamping
+ * them to the edge shards, so an approximate sample only costs balance.
+ */
+#define VNODE_SAMPLE_MAX_TABLES  1024
+#define VNODE_SAMPLE_BLOCKS      128
+#define VNODE_SAMPLE_ROWS        32768
+#define VNODE_SAMPLE_EXTRA_BLOCKS 64
+#define VNODE_SAMPLE_EXTRA_ROWS  16384
+#define VNODE_SAMPLE_MAX_DISTINCT 65536
+/* Blocks whose SMA is folded for the value domain. One block per table for the common
+ * one-block-per-child layout, so the sampled domain reaches as many tables as this budget
+ * allows; reading the SMA records does not touch the data pages. */
+#define VNODE_SAMPLE_SMA_BLOCKS  2048
+
+typedef struct SVnodeColumnSample {
+  long double lo;
+  long double hi;
+  bool        have;
+  int64_t     rows;
+} SVnodeColumnSample;
+
+static bool vnodeSampleKeyType(int8_t type) {
+  switch (type) {
+    case TSDB_DATA_TYPE_TINYINT:
+    case TSDB_DATA_TYPE_SMALLINT:
+    case TSDB_DATA_TYPE_INT:
+    case TSDB_DATA_TYPE_BIGINT:
+    case TSDB_DATA_TYPE_UTINYINT:
+    case TSDB_DATA_TYPE_USMALLINT:
+    case TSDB_DATA_TYPE_UINT:
+    case TSDB_DATA_TYPE_UBIGINT:
+    case TSDB_DATA_TYPE_FLOAT:
+    case TSDB_DATA_TYPE_DOUBLE:
+    case TSDB_DATA_TYPE_TIMESTAMP:
+      return true;
+    default:
+      return false;
+  }
+}
+
+/* Response sample keys are the observed value's raw bits: integral values as themselves and
+ * floating values as their IEEE representation. */
+static int64_t vnodeSampleEncodeKey(int8_t type, long double value) {
+  switch (type) {
+    case TSDB_DATA_TYPE_FLOAT: {
+      float    f = (float)value;
+      uint32_t bits = 0;
+      memcpy(&bits, &f, sizeof(bits));
+      return (int64_t)(uint64_t)bits;
+    }
+    case TSDB_DATA_TYPE_DOUBLE: {
+      double   d = (double)value;
+      uint64_t bits = 0;
+      memcpy(&bits, &d, sizeof(bits));
+      return (int64_t)bits;
+    }
+    case TSDB_DATA_TYPE_UTINYINT:
+    case TSDB_DATA_TYPE_USMALLINT:
+    case TSDB_DATA_TYPE_UINT:
+    case TSDB_DATA_TYPE_UBIGINT:
+      return (int64_t)(uint64_t)value;
+    default:
+      return (int64_t)value;
+  }
+}
+
+/* Decode one numeric sample value into the numerical domain used to compare and interpolate. */
+static long double vnodeSampleDecodeRaw(int8_t type, int64_t raw) {
+  switch (type) {
+    case TSDB_DATA_TYPE_FLOAT: {
+      uint32_t bits = (uint32_t)(uint64_t)raw;
+      float    f = 0;
+      memcpy(&f, &bits, sizeof(f));
+      return (long double)f;
+    }
+    case TSDB_DATA_TYPE_DOUBLE: {
+      uint64_t bits = (uint64_t)raw;
+      double   d = 0;
+      memcpy(&d, &bits, sizeof(d));
+      return (long double)d;
+    }
+    case TSDB_DATA_TYPE_UTINYINT:  return (long double)(uint8_t)raw;
+    case TSDB_DATA_TYPE_USMALLINT: return (long double)(uint16_t)raw;
+    case TSDB_DATA_TYPE_UINT:      return (long double)(uint32_t)raw;
+    case TSDB_DATA_TYPE_UBIGINT:   return (long double)(uint64_t)raw;
+    default:                       return (long double)raw;
+  }
+}
+
+/* Block SMA stores both FLOAT and DOUBLE min/max as a double bit pattern in the int64 slot. */
+static long double vnodeSampleDecodeSma(int8_t type, int64_t raw) {
+  if (type == TSDB_DATA_TYPE_FLOAT || type == TSDB_DATA_TYPE_DOUBLE) {
+    uint64_t bits = (uint64_t)raw;
+    double   d = 0;
+    memcpy(&d, &bits, sizeof(d));
+    return (long double)d;
+  }
+  return vnodeSampleDecodeRaw(type, raw);
+}
+
+static int64_t vnodeSampleRawValue(const SColumnInfoData* pCol, int32_t row) {
+  const char* p = colDataGetData(pCol, row);
+  switch (pCol->info.type) {
+    case TSDB_DATA_TYPE_TINYINT:   return (int64_t)*(int8_t*)p;
+    case TSDB_DATA_TYPE_SMALLINT:  return (int64_t)*(int16_t*)p;
+    case TSDB_DATA_TYPE_INT:       return (int64_t)*(int32_t*)p;
+    case TSDB_DATA_TYPE_BIGINT:
+    case TSDB_DATA_TYPE_TIMESTAMP: return *(int64_t*)p;
+    case TSDB_DATA_TYPE_UTINYINT:  return (int64_t)*(uint8_t*)p;
+    case TSDB_DATA_TYPE_USMALLINT: return (int64_t)*(uint16_t*)p;
+    case TSDB_DATA_TYPE_UINT:      return (int64_t)*(uint32_t*)p;
+    case TSDB_DATA_TYPE_UBIGINT:   return (int64_t)*(uint64_t*)p;
+    case TSDB_DATA_TYPE_FLOAT: {
+      uint32_t bits = 0;
+      memcpy(&bits, p, sizeof(bits));
+      return (int64_t)(uint64_t)bits;
+    }
+    case TSDB_DATA_TYPE_DOUBLE: {
+      uint64_t bits = 0;
+      memcpy(&bits, p, sizeof(bits));
+      return (int64_t)bits;
+    }
+    default: return 0;
+  }
+}
+
+static void vnodeSampleFold(SVnodeColumnSample* pOut, long double vMin, long double vMax) {
+  if (!pOut->have) {
+    pOut->lo = vMin;
+    pOut->hi = vMax;
+    pOut->have = true;
+    return;
+  }
+  if (vMin < pOut->lo) pOut->lo = vMin;
+  if (vMax > pOut->hi) pOut->hi = vMax;
+}
+
+/* One sampling pass over one time window; uses the block SMA when present and the leading
+ * rows of a block otherwise. */
+static int32_t vnodeSampleWindow(SVnode* pVnode, SStorageAPI* pApi, void* pTableList, int32_t numTables,
+                                 int16_t tsColId, int16_t colId, int8_t type, int32_t bytes, uint64_t suid,
+                                 STimeWindow win, int8_t order, int32_t maxBlocks, int64_t maxRows,
+                                 SSHashObj* pDistinct, int32_t maxDistinct, SVnodeColumnSample* pOut) {
+  SQueryTableDataCond cond = {0};
+  cond.order = order;
+  cond.numOfCols = 2;
+  cond.colList = taosMemoryCalloc(2, sizeof(SColumnInfo));
+  cond.pSlotList = taosMemoryMalloc(2 * sizeof(int32_t));
+  if (NULL == cond.colList || NULL == cond.pSlotList) {
+    taosMemoryFree(cond.colList);
+    taosMemoryFree(cond.pSlotList);
+    return terrno;
+  }
+  /* The reader requires the primary timestamp as the first projected column. */
+  cond.colList[0].type = TSDB_DATA_TYPE_TIMESTAMP;
+  cond.colList[0].bytes = sizeof(int64_t);
+  cond.colList[0].colId = tsColId;
+  cond.pSlotList[0] = 0;
+  cond.colList[1].type = type;
+  cond.colList[1].bytes = bytes;
+  cond.colList[1].colId = colId;
+  cond.pSlotList[1] = 1;
+  cond.twindows = win;
+  cond.suid = suid;
+  cond.type = TIMEWINDOW_RANGE_CONTAINED;
+  cond.startVersion = -1;
+  cond.endVersion = -1;
+
+  SSDataBlock* pRes = NULL;
+  int32_t      code = createDataBlock(&pRes);
+  if (TSDB_CODE_SUCCESS == code) {
+    SColumnInfoData tsCol = {0};
+    tsCol.info.type = TSDB_DATA_TYPE_TIMESTAMP;
+    tsCol.info.bytes = sizeof(int64_t);
+    tsCol.info.colId = tsColId;
+    code = blockDataAppendColInfo(pRes, &tsCol);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    SColumnInfoData col = {0};
+    col.info.type = type;
+    col.info.bytes = bytes;
+    col.info.colId = colId;
+    code = blockDataAppendColInfo(pRes, &col);
+  }
+
+  void* reader = NULL;
+  if (TSDB_CODE_SUCCESS == code) {
+    code = pApi->tsdReader.tsdReaderOpen(pVnode, &cond, pTableList, numTables, pRes, &reader,
+                                         "column-range-sample", NULL);
+  }
+
+  int32_t sampled = 0;
+  /*
+   * The row budget is per window, not for the whole sample: every window is placed at a
+   * different part of the table and must get its own rows, or the first window exhausts the
+   * budget and the tail and middle windows never read anything.
+   */
+  int64_t windowRows = 0;
+  while (TSDB_CODE_SUCCESS == code && reader != NULL && sampled < maxBlocks &&
+         (maxRows <= 0 || windowRows < maxRows)) {
+    bool hasNext = false;
+    code = pApi->tsdReader.tsdNextDataBlock(reader, &hasNext);
+    if (TSDB_CODE_SUCCESS != code || !hasNext) {
+      break;
+    }
+    SSDataBlock* pData = NULL;
+    code = pApi->tsdReader.tsdReaderRetrieveDataBlock(reader, &pData);
+    if (TSDB_CODE_SUCCESS != code || NULL == pData) {
+      break;
+    }
+    pOut->rows += pData->info.rows;
+    windowRows += pData->info.rows;
+
+    if (NULL != pDistinct && NULL != pData->pDataBlock && taosArrayGetSize(pData->pDataBlock) >= 2) {
+      const SColumnInfoData* pCol = taosArrayGet(pData->pDataBlock, 1);
+      if (NULL != pCol && NULL != pCol->pData && (maxDistinct <= 0 || tSimpleHashGetSize(pDistinct) < maxDistinct)) {
+        for (int32_t r = 0; r < (int32_t)pData->info.rows; ++r) {
+          if (colDataIsNull_s(pCol, r)) {
+            continue;
+          }
+          int64_t raw = vnodeSampleRawValue(pCol, r);
+          if (TSDB_CODE_SUCCESS != tSimpleHashPut(pDistinct, &raw, sizeof(raw), NULL, 0)) {
+            break;
+          }
+          if (maxDistinct > 0 && tSimpleHashGetSize(pDistinct) >= maxDistinct) {
+            break;
+          }
+        }
+      }
+    }
+
+    bool    counted = false;
+    bool    allHave = false;
+    bool    hasNull = false;
+    int64_t srcRows = 0;
+    code = pApi->tsdReader.tsdReaderRetrieveBlockSMAInfo(reader, pData, &allHave, &hasNull, &srcRows);
+    if (TSDB_CODE_SUCCESS != code) {
+      code = TSDB_CODE_SUCCESS;
+    } else if (NULL != pData->pBlockAgg && taosArrayGetSize(pData->pDataBlock) >= 2) {
+      const SColumnDataAgg* pAgg = &pData->pBlockAgg[1];
+      if (pAgg->numOfNull >= 0 && pAgg->numOfNull < pData->info.rows) {
+        vnodeSampleFold(pOut, vnodeSampleDecodeSma(type, pAgg->min), vnodeSampleDecodeSma(type, pAgg->max));
+        counted = true;
+      }
+    }
+    if (!counted && NULL != pData->pDataBlock && taosArrayGetSize(pData->pDataBlock) >= 2) {
+      const SColumnInfoData* pCol = taosArrayGet(pData->pDataBlock, 1);
+      if (NULL != pCol && NULL != pCol->pData) {
+        int32_t rows = TMIN((int32_t)pData->info.rows, 128);
+        long double vMin = 0;
+        long double vMax = 0;
+        bool        have = false;
+        for (int32_t r = 0; r < rows; ++r) {
+          if (colDataIsNull_s(pCol, r)) {
+            continue;
+          }
+          long double v = vnodeSampleDecodeRaw(type, vnodeSampleRawValue(pCol, r));
+          if (!have) {
+            vMin = vMax = v;
+            have = true;
+          } else {
+            if (v < vMin) vMin = v;
+            if (v > vMax) vMax = v;
+          }
+        }
+        if (have) {
+          vnodeSampleFold(pOut, vMin, vMax);
+          counted = true;
+        }
+      }
+    }
+    if (counted) {
+      ++sampled;
+    }
+    pApi->tsdReader.tsdReaderReleaseDataBlock(reader);
+  }
+
+  if (reader != NULL) {
+    pApi->tsdReader.tsdReaderClose(reader);
+  }
+  if (pRes != NULL) {
+    blockDataDestroy(pRes);
+  }
+  taosMemoryFree(cond.colList);
+  taosMemoryFree(cond.pSlotList);
+  return code;
+}
+
+/* Domain coverage pass: fold the per-block SMA min/max of the sampled tables without reading
+ * data pages, so the observed value domain covers as many tables as the block budget allows
+ * instead of only the tables whose rows one window read happened to reach. */
+static int32_t vnodeSampleSmaDomain(SVnode* pVnode, SStorageAPI* pApi, void* pTableList, int32_t numTables,
+                                    int16_t tsColId, int16_t colId, int8_t type, int32_t bytes, uint64_t suid,
+                                    STimeWindow win, SVnodeColumnSample* pOut) {
+  SQueryTableDataCond cond = {0};
+  cond.order = TSDB_ORDER_ASC;
+  cond.numOfCols = 2;
+  cond.colList = taosMemoryCalloc(2, sizeof(SColumnInfo));
+  cond.pSlotList = taosMemoryMalloc(2 * sizeof(int32_t));
+  if (NULL == cond.colList || NULL == cond.pSlotList) {
+    taosMemoryFree(cond.colList);
+    taosMemoryFree(cond.pSlotList);
+    return terrno;
+  }
+  cond.colList[0].type = TSDB_DATA_TYPE_TIMESTAMP;
+  cond.colList[0].bytes = sizeof(int64_t);
+  cond.colList[0].colId = tsColId;
+  cond.pSlotList[0] = 0;
+  cond.colList[1].type = type;
+  cond.colList[1].bytes = bytes;
+  cond.colList[1].colId = colId;
+  cond.pSlotList[1] = 1;
+  cond.twindows = win;
+  cond.suid = suid;
+  cond.type = TIMEWINDOW_RANGE_CONTAINED;
+  cond.startVersion = -1;
+  cond.endVersion = -1;
+
+  SSDataBlock* pRes = NULL;
+  int32_t      code = createDataBlock(&pRes);
+  if (TSDB_CODE_SUCCESS == code) {
+    SColumnInfoData tsCol = {0};
+    tsCol.info.type = TSDB_DATA_TYPE_TIMESTAMP;
+    tsCol.info.bytes = sizeof(int64_t);
+    tsCol.info.colId = tsColId;
+    code = blockDataAppendColInfo(pRes, &tsCol);
+  }
+  if (TSDB_CODE_SUCCESS == code) {
+    SColumnInfoData col = {0};
+    col.info.type = type;
+    col.info.bytes = bytes;
+    col.info.colId = colId;
+    code = blockDataAppendColInfo(pRes, &col);
+  }
+
+  void* reader = NULL;
+  if (TSDB_CODE_SUCCESS == code) {
+    code = pApi->tsdReader.tsdReaderOpen(pVnode, &cond, pTableList, numTables, pRes, &reader,
+                                         "column-range-sma-domain", NULL);
+  }
+
+  int32_t visited = 0;
+  while (TSDB_CODE_SUCCESS == code && reader != NULL && visited < VNODE_SAMPLE_SMA_BLOCKS) {
+    bool hasNext = false;
+    code = pApi->tsdReader.tsdNextDataBlock(reader, &hasNext);
+    if (TSDB_CODE_SUCCESS != code || !hasNext) {
+      break;
+    }
+    ++visited;
+    bool    allHave = false;
+    bool    hasNull = false;
+    int64_t srcRows = 0;
+    code = pApi->tsdReader.tsdReaderRetrieveBlockSMAInfo(reader, pRes, &allHave, &hasNull, &srcRows);
+    if (TSDB_CODE_SUCCESS != code) {
+      code = TSDB_CODE_SUCCESS;
+    } else if (pRes->pBlockAgg != NULL && taosArrayGetSize(pRes->pDataBlock) >= 2) {
+      const SColumnDataAgg* pAgg = &pRes->pBlockAgg[1];
+      if (pAgg->numOfNull >= 0 && srcRows > 0 && pAgg->numOfNull < srcRows) {
+        vnodeSampleFold(pOut, vnodeSampleDecodeSma(type, pAgg->min), vnodeSampleDecodeSma(type, pAgg->max));
+      }
+    }
+    pApi->tsdReader.tsdReaderReleaseDataBlock(reader);
+  }
+  if (reader != NULL) {
+    pApi->tsdReader.tsdReaderClose(reader);
+  }
+  if (pRes != NULL) {
+    blockDataDestroy(pRes);
+  }
+  taosMemoryFree(cond.colList);
+  taosMemoryFree(cond.pSlotList);
+  return code;
+}
+
+/* The time span of the first few sampled tables, used to place the tail and middle passes. */
+static bool vnodeSampleTableSpan(SVnode* pVnode, SStorageAPI* pApi, SArray* pTables, bool scanTail,
+                                 int64_t* pFirst, int64_t* pLast) {
+  if (NULL == pApi->tsdReader.collectTableFileRanges) {
+    return false;
+  }
+  bool    have = false;
+  int64_t first = 0;
+  int64_t last = 0;
+  int32_t num = (int32_t)taosArrayGetSize(pTables);
+  /* The head places the window passes; a timestamp sample also reads the tail tables, whose
+   * upper bound is the true end of a monotone primary key. */
+  for (int32_t i = 0; i < num; ++i) {
+    if (!scanTail && i >= 4) {
+      break;
+    }
+    if (scanTail && num > 8 && i >= 4 && i < num - 4) {
+      continue;
+    }
+    STableKeyInfo* pKey = taosArrayGet(pTables, i);
+    if (NULL == pKey) {
+      continue;
+    }
+    SArray* pRanges = NULL;
+    if (TSDB_CODE_SUCCESS != pApi->tsdReader.collectTableFileRanges(pVnode, pKey->uid, INT64_MIN, INT64_MAX, &pRanges) ||
+        NULL == pRanges) {
+      taosArrayDestroy(pRanges);
+      continue;
+    }
+    int32_t rangeNum = (int32_t)taosArrayGetSize(pRanges);
+    for (int32_t j = 0; j < rangeNum; ++j) {
+      const SFileRangeUnit* pUnit = taosArrayGet(pRanges, j);
+      if (NULL == pUnit) {
+        continue;
+      }
+      if (!have) {
+        first = pUnit->firstKey;
+        last = pUnit->lastKey;
+        have = true;
+      } else {
+        if (pUnit->firstKey < first) first = pUnit->firstKey;
+        if (pUnit->lastKey > last) last = pUnit->lastKey;
+      }
+    }
+    taosArrayDestroy(pRanges);
+  }
+  if (have) {
+    *pFirst = first;
+    *pLast = last;
+  }
+  return have;
+}
+
+/*
+ * Resolve one column of a table/stable and fold its sampled domain into pRsp. A column that is
+ * missing, lacks SMA, or has a type the range contract cannot route yields have = 0, which the
+ * planner treats as "no sample" (hash routing).
+ */
+static void vnodeSampleTableColumnRange(SVnode* pVnode, const char* tbName, const STableColumnRangeReq* pReq,
+                                        STableColumnRangeRsp* pRsp) {
+  int64_t t0Us = taosGetTimestampUs();
+  pRsp->version = TABLE_COLUMN_RANGE_VERSION;
+  pRsp->code = 0;
+  pRsp->colId = -1;
+  pRsp->have = 0;
+
+  SMetaReader mr = {0};
+  metaReaderDoInit(&mr, pVnode->pMeta, META_READER_LOCK, 0);
+  if (metaGetTableEntryByName(&mr, tbName) < 0) {
+    metaReaderClear(&mr);
+    return;
+  }
+
+  int8_t   tbType = mr.me.type;
+  if ((pReq->flags & (TABLE_COLUMN_RANGE_FLAG_SORT_KEY | TABLE_COLUMN_RANGE_FLAG_TIME_RANGE)) &&
+      TSDB_SUPER_TABLE != tbType) {
+    metaReaderClear(&mr);
+    return;
+  }
+  uint64_t uid = mr.me.uid;
+  uint64_t suid = 0;
+  int16_t  colId = -1;
+  int8_t   colType = 0;
+  int32_t  colBytes = 0;
+  int16_t  tsColId = 0;
+  bool     smaOn = false;
+
+  const SSchemaWrapper* pRowSchema = NULL;
+  SMetaReader           stbReader = {0};
+  bool                  stbReaderOpen = false;
+  if (TSDB_SUPER_TABLE == tbType) {
+    pRowSchema = &mr.me.stbEntry.schemaRow;
+    suid = mr.me.uid;
+  } else if (TSDB_NORMAL_TABLE == tbType) {
+    pRowSchema = &mr.me.ntbEntry.schemaRow;
+  } else if (TSDB_CHILD_TABLE == tbType) {
+    suid = mr.me.ctbEntry.suid;
+    metaReaderDoInit(&stbReader, pVnode->pMeta, META_READER_NOLOCK, 0);
+    stbReaderOpen = true;
+    if (metaReaderGetTableEntryByUid(&stbReader, suid) == 0) {
+      pRowSchema = &stbReader.me.stbEntry.schemaRow;
+    }
+  }
+
+  if (NULL != pRowSchema && pRowSchema->nCols > 0) {
+    tsColId = pRowSchema->pSchema[0].colId;
+    for (int32_t i = 0; i < pRowSchema->nCols; ++i) {
+      const SSchema* pCol = &pRowSchema->pSchema[i];
+      if (0 == taosStrcasecmp(pCol->name, pReq->colName)) {
+        colId = pCol->colId;
+        colType = pCol->type;
+        colBytes = pCol->bytes;
+        smaOn = IS_BSMA_ON(pCol);
+        break;
+      }
+    }
+  }
+  if (stbReaderOpen) {
+    metaReaderClear(&stbReader);
+  }
+  metaReaderClear(&mr);
+
+  if (colId < 0 || !smaOn || !vnodeSampleKeyType(colType)) {
+    return;
+  }
+
+  SArray* pTables = taosArrayInit(16, sizeof(STableKeyInfo));
+  if (NULL == pTables) {
+    return;
+  }
+  if (TSDB_SUPER_TABLE == tbType) {
+    SArray* pChildren = NULL;
+    if (metaGetChildUidsOfSuperTable(pVnode->pMeta, uid, &pChildren) != 0 || NULL == pChildren) {
+      taosArrayDestroy(pChildren);
+      taosArrayDestroy(pTables);
+      return;
+    }
+    int32_t total = (int32_t)taosArrayGetSize(pChildren);
+    int32_t pick = TMIN(total, VNODE_SAMPLE_MAX_TABLES);
+    for (int32_t i = 0; i < pick; ++i) {
+      int32_t      idx = (int32_t)((int64_t)i * total / pick);
+      tb_uid_t*    pUid = taosArrayGet(pChildren, idx);
+      STableKeyInfo key = {.uid = (NULL != pUid) ? *pUid : 0};
+      if (0 != key.uid && NULL == taosArrayPush(pTables, &key)) {
+        break;
+      }
+    }
+    taosArrayDestroy(pChildren);
+  } else {
+    STableKeyInfo key = {.uid = uid};
+    if (NULL == taosArrayPush(pTables, &key)) {
+      taosArrayDestroy(pTables);
+      return;
+    }
+  }
+  int32_t numTables = (int32_t)taosArrayGetSize(pTables);
+  if (numTables <= 0) {
+    taosArrayDestroy(pTables);
+    return;
+  }
+  SStorageAPI api = {0};
+  initStorageAPI(&api);
+
+  int64_t firstTs = 0;
+  int64_t lastTs = 0;
+  bool    haveSpan = vnodeSampleTableSpan(pVnode, &api, pTables, colId == tsColId, &firstTs, &lastTs);
+  STimeWindow span = {.skey = haveSpan ? firstTs : INT64_MIN, .ekey = haveSpan ? lastTs : INT64_MAX};
+
+  if (colId == tsColId) {
+    /*
+     * The primary timestamp is the reader's mandatory first projection, so the two-column
+     * sample reader rejects a duplicate timestamp column and returns no rows. Its domain is
+     * already known from the sampled tables' file ranges; skip the SMA and data passes.
+     */
+    if (haveSpan && lastTs >= firstTs) {
+      pRsp->have = 1;
+      pRsp->type = colType;
+      pRsp->colId = colId;
+      pRsp->lo = vnodeSampleEncodeKey(colType, (long double)firstTs);
+      pRsp->hi = vnodeSampleEncodeKey(colType, (long double)lastTs);
+      pRsp->rows = 1;
+    }
+    taosArrayDestroy(pTables);
+    return;
+  }
+
+  SVnodeColumnSample sample = {0};
+  SSHashObj* pDistinct = (pReq->flags & TABLE_COLUMN_RANGE_FLAG_DISTINCT) ? tSimpleHashInit(4096, taosFastHash) : NULL;
+
+  /* The domain comes from the block SMA over as many tables as the budget allows; the window
+   * reads below only sharpen the estimate and collect the distinct-count sample. */
+  (void)vnodeSampleSmaDomain(pVnode, &api, TARRAY_DATA(pTables), numTables, tsColId, colId, colType, colBytes, suid,
+                             span, &sample);
+
+  int32_t code = vnodeSampleWindow(pVnode, &api, TARRAY_DATA(pTables), numTables, tsColId, colId, colType, colBytes,
+                                   suid, span, TSDB_ORDER_ASC, VNODE_SAMPLE_BLOCKS,
+                                   VNODE_SAMPLE_ROWS, pDistinct, VNODE_SAMPLE_MAX_DISTINCT, &sample);
+  if (TSDB_CODE_SUCCESS == code && haveSpan && lastTs > firstTs + 16) {
+    int64_t width = lastTs - firstTs;
+    /*
+     * The head pass reports the first rows' minimum, not the column's true end: a key that climbs
+     * with the data (an id, a counter, a timestamp) reaches its maximum only near the last row.
+     * A descending pass over the same span starts at that last row, so one extra small read gives
+     * the real upper end. The middle window keeps the estimate honest for keys that are not
+     * monotone.
+     */
+    (void)vnodeSampleWindow(pVnode, &api, TARRAY_DATA(pTables), numTables, tsColId, colId, colType, colBytes,
+                            suid, span, TSDB_ORDER_DESC, VNODE_SAMPLE_EXTRA_BLOCKS,
+                            VNODE_SAMPLE_EXTRA_ROWS, pDistinct, VNODE_SAMPLE_MAX_DISTINCT, &sample);
+    STimeWindow mid = {.skey = firstTs + width / 2 - width / 64, .ekey = firstTs + width / 2 + width / 64};
+    (void)vnodeSampleWindow(pVnode, &api, TARRAY_DATA(pTables), numTables, tsColId, colId, colType, colBytes,
+                            suid, mid, TSDB_ORDER_ASC, VNODE_SAMPLE_EXTRA_BLOCKS,
+                            VNODE_SAMPLE_EXTRA_ROWS, pDistinct, VNODE_SAMPLE_MAX_DISTINCT, &sample);
+  }
+
+  if (NULL != pDistinct) {
+    pRsp->distinct = (int64_t)tSimpleHashGetSize(pDistinct);
+    tSimpleHashCleanup(pDistinct);
+  }
+  if (sample.have) {
+    pRsp->have = 1;
+    pRsp->type = colType;
+    pRsp->colId = colId;
+    pRsp->lo = vnodeSampleEncodeKey(colType, sample.lo);
+    pRsp->hi = vnodeSampleEncodeKey(colType, sample.hi);
+    pRsp->rows = sample.rows;
+  }
+  vDebug("vgId:%d, column range sample tb:%s col:%s tables:%d have:%d rows:%" PRId64 " distinct:%" PRId64
+        " lo:%" PRId64 " hi:%" PRId64 " took:%" PRId64 "us",
+        TD_VID(pVnode), tbName, pReq->colName, numTables, (int)pRsp->have, pRsp->rows, pRsp->distinct, pRsp->lo,
+        pRsp->hi, taosGetTimestampUs() - t0Us);
+  taosArrayDestroy(pTables);
+}
+
+// Per-batch cache of decoded super table entries used by vnodeGetBatchMeta.
+// A batch typically carries many children of the same super table and every
+// child response needs the parent entry (name, suid, owner, security level,
+// row/tag schema and column compression). The entry is decoded once under the
+// caller's meta read lock and reused for the rest of the batch.
+typedef struct SVnodeStbMetaCacheEntry {
+  SMetaReader mr;
+  int64_t     tableEntryGen;  // vnode metadata generation at decode time
+  bool        valid;          // set only after a successful decode
+} SVnodeStbMetaCacheEntry;
+
+static void vnodeStbMetaCacheFree(void *p) {
+  SVnodeStbMetaCacheEntry **ppEntry = (SVnodeStbMetaCacheEntry **)p;
+  if (ppEntry != NULL && *ppEntry != NULL) {
+    metaReaderClear(&(*ppEntry)->mr);
+    taosMemoryFree(*ppEntry);
+    *ppEntry = NULL;
+  }
+}
+
+// Return the cached reader for suid, creating a NOLOCK reader on first use (or
+// resetting one whose txn does not match). The caller holds the meta read lock
+// through mer1, so a NOLOCK reader is safe to decode with here. *pNeedRead is
+// true when the caller must issue metaReaderGetTableEntryByUid and then mark
+// the entry valid.
+static int32_t vnodeStbMetaCacheAcquire(SVnode *pVnode, SHashObj *pCache, tb_uid_t suid, int64_t txnId,
+                                        SMetaReader **ppReader, SVnodeStbMetaCacheEntry **ppEntry,
+                                        bool *pNeedRead) {
+  // The caller holds the meta read lock through mer1. tableEntryGen is bumped by
+  // every metadata entry update, so comparing it keeps a cached parent from going
+  // stale after a concurrent ALTER/DROP between messages of the same batch while
+  // staying an O(1), lock-free check.
+  int64_t tableEntryGen = atomic_load_64(&pVnode->pMeta->tableEntryGen);
+
+  SVnodeStbMetaCacheEntry **pSlot = (SVnodeStbMetaCacheEntry **)taosHashGet(pCache, &suid, sizeof(suid));
+  SVnodeStbMetaCacheEntry  *pEntry = (pSlot != NULL) ? *pSlot : NULL;
+  if (pEntry != NULL && pEntry->valid && pEntry->mr.txnId == txnId && pEntry->tableEntryGen == tableEntryGen) {
+    *ppReader = &pEntry->mr;
+    *ppEntry = pEntry;
+    *pNeedRead = false;
+    return TSDB_CODE_SUCCESS;
+  }
+
+  if (pEntry == NULL) {
+    pEntry = (SVnodeStbMetaCacheEntry *)taosMemoryCalloc(1, sizeof(*pEntry));
+    if (pEntry == NULL) {
+      return terrno;
+    }
+    int32_t code = taosHashPut(pCache, &suid, sizeof(suid), &pEntry, sizeof(pEntry));
+    if (code != 0) {
+      taosMemoryFree(pEntry);
+      return code;
+    }
+  } else {
+    metaReaderClear(&pEntry->mr);
+  }
+
+  metaReaderDoInit(&pEntry->mr, pVnode->pMeta, META_READER_NOLOCK, txnId);
+  pEntry->tableEntryGen = tableEntryGen;
+  pEntry->valid = false;
+  *ppReader = &pEntry->mr;
+  *ppEntry = pEntry;
+  *pNeedRead = true;
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t vnodeGetTableMetaImpl(SVnode *pVnode, SRpcMsg *pMsg, bool direct, SHashObj *pStbMetaCache) {
   STableInfoReq  infoReq = {0};
   STableMetaRsp  metaRsp = {0};
   SMetaReader    mer1 = {0};
   SMetaReader    mer2 = {0};
+  SMetaReader   *pStbReader = NULL;
   char           tableFName[TSDB_TABLE_FNAME_LEN];
   bool           reqTbUid = false;
   SRpcMsg        rpcMsg = {0};
@@ -179,6 +860,27 @@ int32_t vnodeGetTableMeta(SVnode *pVnode, SRpcMsg *pMsg, bool direct) {
     goto _exit4;
   }
   autoCreateCtb = infoReq.autoCreateCtb;
+
+  /*
+   * An optional column-range request is appended after the table-meta body as its own frame.
+   * The meta body starts with SMsgHead followed by the request frame; the appended frame begins
+   * at the end of that frame.
+   */
+  bool                 hasRangeReq = false;
+  STableColumnRangeReq rangeReq = {0};
+  int32_t              reqHeadLen = (int32_t)sizeof(SMsgHead);
+  if (pMsg->contLen >= reqHeadLen + (int32_t)sizeof(int32_t)) {
+    int32_t frameLen = 0;
+    memcpy(&frameLen, (const char*)pMsg->pCont + reqHeadLen, sizeof(frameLen));
+    int64_t consumed = (int64_t)reqHeadLen + (int64_t)sizeof(int32_t) + frameLen;
+    if (frameLen >= 0 && consumed + (int32_t)sizeof(int32_t) <= pMsg->contLen) {
+      if (tDeserializeSTableColumnRangeReq((char*)pMsg->pCont + consumed, pMsg->contLen - (int32_t)consumed,
+                                           &rangeReq) == 0 &&
+          rangeReq.version == TABLE_COLUMN_RANGE_VERSION && rangeReq.colName[0] != '\0') {
+        hasRangeReq = true;
+      }
+    }
+  }
 
   if (infoReq.option == REQ_OPT_TBUID) reqTbUid = true;
   metaRsp.dbId = pVnode->config.dbId;
@@ -203,15 +905,13 @@ int32_t vnodeGetTableMeta(SVnode *pVnode, SRpcMsg *pMsg, bool direct) {
       code = TSDB_CODE_TDB_TABLE_NOT_EXIST;
       goto _exit3;
     }
-    SMetaReader mr3 = {0};
-    metaReaderDoInit(&mr3, ((SVnode *)pVnode)->pMeta, META_READER_NOLOCK, infoReq.txnId);
-    if ((code = metaReaderGetTableEntryByUid(&mr3, tbUid)) < 0) {
-      metaReaderClear(&mr3);
+    // Read the entry by uid once. The by-name lookup that used to follow only
+    // re-resolved the same record; both readers apply metaApplyTxnVisibility
+    // with the request txn id, so the visibility rules are unchanged.
+    if ((code = metaReaderGetTableEntryByUid(&mer1, tbUid)) < 0) {
       TAOS_CHECK_GOTO(code, NULL, _exit3);
     }
-    tstrncpy(metaRsp.tbName, mr3.me.name, TSDB_TABLE_NAME_LEN);
-    metaReaderClear(&mr3);
-    TAOS_CHECK_GOTO(metaGetTableEntryByName(&mer1, metaRsp.tbName), NULL, _exit3);
+    tstrncpy(metaRsp.tbName, mer1.me.name, TSDB_TABLE_NAME_LEN);
   } else if (metaGetTableEntryByName(&mer1, infoReq.tbName) < 0) {
     code = terrno;
     goto _exit3;
@@ -235,15 +935,32 @@ int32_t vnodeGetTableMeta(SVnode *pVnode, SRpcMsg *pMsg, bool direct) {
     }
     case TSDB_CHILD_TABLE:
     case TSDB_VIRTUAL_CHILD_TABLE:{
-      metaReaderDoInit(&mer2, pVnode->pMeta, META_READER_NOLOCK, infoReq.txnId);
-      if ((code = metaReaderGetTableEntryByUid(&mer2, mer1.me.ctbEntry.suid)) < 0) goto _exit2;
+      pStbReader = &mer2;
+      bool needRead = true;
+      // Reuse the cached parent only for plain children. A virtual child
+      // validates its persisted colRef/tag refs against the parent's row/tag
+      // schema, so sharing a parent snapshot across the batch could turn a
+      // concurrent ALTER STB into a spurious mismatch error; read it fresh.
+      if (pStbMetaCache != NULL && mer1.me.type == TSDB_CHILD_TABLE) {
+        SVnodeStbMetaCacheEntry *pStbEntry = NULL;
+        code = vnodeStbMetaCacheAcquire(pVnode, pStbMetaCache, mer1.me.ctbEntry.suid, infoReq.txnId, &pStbReader,
+                                        &pStbEntry, &needRead);
+        if (code != TSDB_CODE_SUCCESS) goto _exit2;
+        if (needRead) {
+          if ((code = metaReaderGetTableEntryByUid(pStbReader, mer1.me.ctbEntry.suid)) < 0) goto _exit2;
+          pStbEntry->valid = true;
+        }
+      } else {
+        metaReaderDoInit(&mer2, pVnode->pMeta, META_READER_NOLOCK, infoReq.txnId);
+        if ((code = metaReaderGetTableEntryByUid(&mer2, mer1.me.ctbEntry.suid)) < 0) goto _exit2;
+      }
 
-      tstrncpy(metaRsp.stbName, mer2.me.name, sizeof(metaRsp.stbName));
-      metaRsp.suid = mer2.me.uid;
-      metaRsp.ownerId = mer2.me.stbEntry.ownerId;  // child table inherits ownerId from stb
-      metaRsp.secLvl = mer2.me.stbEntry.securityLevel;  // child table inherits secLvl from stb
-      schema = mer2.me.stbEntry.schemaRow;
-      schemaTag = mer2.me.stbEntry.schemaTag;
+      tstrncpy(metaRsp.stbName, pStbReader->me.name, sizeof(metaRsp.stbName));
+      metaRsp.suid = pStbReader->me.uid;
+      metaRsp.ownerId = pStbReader->me.stbEntry.ownerId;  // child table inherits ownerId from stb
+      metaRsp.secLvl = pStbReader->me.stbEntry.securityLevel;  // child table inherits secLvl from stb
+      schema = pStbReader->me.stbEntry.schemaRow;
+      schemaTag = pStbReader->me.stbEntry.schemaTag;
       break;
     }
     case TSDB_NORMAL_TABLE:
@@ -303,7 +1020,7 @@ int32_t vnodeGetTableMeta(SVnode *pVnode, SRpcMsg *pMsg, bool direct) {
   }
   if (metaRsp.pSchemaExt) {
     SMetaReader *pReader =
-        (mer1.me.type == TSDB_CHILD_TABLE || mer1.me.type == TSDB_VIRTUAL_CHILD_TABLE) ? &mer2 : &mer1;
+        (mer1.me.type == TSDB_CHILD_TABLE || mer1.me.type == TSDB_VIRTUAL_CHILD_TABLE) ? pStbReader : &mer1;
     // col compress/ext schema of the vstb part only; own columns keep zeroed ext schema
     code = fillTableColCmpr(pReader, metaRsp.pSchemaExt, schema.nCols);
     if (code < 0) {
@@ -395,7 +1112,39 @@ int32_t vnodeGetTableMeta(SVnode *pVnode, SRpcMsg *pMsg, bool direct) {
 
   code = tCloneVtableReferenceExt(&mer1.me.referenceExt, &metaRsp.referenceExt);
   if (code != TSDB_CODE_SUCCESS) goto _exit;
+
+  // RECORD_RECV_TIME: the hidden receive-time column (always the last column) is internal. Strip it from the meta
+  // returned to clients and tell them through recordRecvTime that it exists, so the parser can resolve _recv_time.
+  metaRsp.recordRecvTime = 0;
+  if (!hasColRef(mer1.me.type) && HAS_RECV_TIME_COL(metaRsp.pSchemas, metaRsp.numOfColumns)) {
+    if (metaRsp.numOfTags > 0) {
+      (void)memmove(&metaRsp.pSchemas[metaRsp.numOfColumns - 1], &metaRsp.pSchemas[metaRsp.numOfColumns],
+                    sizeof(SSchema) * metaRsp.numOfTags);
+    }
+    metaRsp.numOfColumns--;
+    metaRsp.recordRecvTime = 1;
+  }
   vnodeDebugTableMeta(&metaRsp);
+
+  /*
+   * Sample the requested column after releasing the meta readers: the sampler opens its own meta
+   * reader, and a second read lock behind a queued writer could stall this handler.
+   */
+  STableColumnRangeRsp rangeRsp = {0};
+  int32_t              rangeLen = 0;
+  if (hasRangeReq) {
+    metaReaderClear(&mer2);
+    memset(&mer2, 0, sizeof(mer2));
+    metaReaderClear(&mer1);
+    memset(&mer1, 0, sizeof(mer1));
+
+    vnodeSampleTableColumnRange(pVnode, infoReq.tbName, &rangeReq, &rangeRsp);
+    rangeLen = tSerializeSTableColumnRangeRsp(NULL, 0, &rangeRsp);
+    if (rangeLen < 0) {
+      code = terrno;
+      goto _exit;
+    }
+  }
 
   // encode and send response
   rspLen = tSerializeSTableMetaRsp(NULL, 0, &metaRsp);
@@ -404,10 +1153,11 @@ int32_t vnodeGetTableMeta(SVnode *pVnode, SRpcMsg *pMsg, bool direct) {
     goto _exit;
   }
 
+  int32_t totalLen = rspLen + rangeLen;
   if (direct) {
-    pRsp = rpcMallocCont(rspLen);
+    pRsp = rpcMallocCont(totalLen);
   } else {
-    pRsp = taosMemoryCalloc(1, rspLen);
+    pRsp = taosMemoryCalloc(1, totalLen);
   }
 
   if (pRsp == NULL) {
@@ -415,10 +1165,19 @@ int32_t vnodeGetTableMeta(SVnode *pVnode, SRpcMsg *pMsg, bool direct) {
     goto _exit;
   }
 
-  rspLen = tSerializeSTableMetaRsp(pRsp, rspLen, &metaRsp);
-  if (rspLen < 0) {
+  int32_t metaLen = tSerializeSTableMetaRsp(pRsp, rspLen, &metaRsp);
+  if (metaLen < 0) {
     code = terrno;
     goto _exit;
+  }
+  rspLen = metaLen;
+  if (hasRangeReq) {
+    int32_t n = tSerializeSTableColumnRangeRsp((char*)pRsp + metaLen, rangeLen, &rangeRsp);
+    if (n < 0) {
+      code = terrno;
+      goto _exit;
+    }
+    rspLen = metaLen + n;
   }
 
 _exit:
@@ -719,6 +1478,18 @@ int32_t vnodeGetTableCfg(SVnode *pVnode, SRpcMsg *pMsg, bool direct) {
     }
   }
 
+  // RECORD_RECV_TIME: strip the hidden receive-time column (always last) from the cfg returned to clients
+  // (SHOW CREATE TABLE, taosdump). The vnode does not store the option value of a normal table, so an existing
+  // hidden column is reported as RECV_TIME_ON.
+  if (!hasColRef(cfgRsp.tableType) && HAS_RECV_TIME_COL(cfgRsp.pSchemas, cfgRsp.numOfColumns)) {
+    if (cfgRsp.numOfTags > 0) {
+      (void)memmove(&cfgRsp.pSchemas[cfgRsp.numOfColumns - 1], &cfgRsp.pSchemas[cfgRsp.numOfColumns],
+                    sizeof(SSchema) * cfgRsp.numOfTags);
+    }
+    cfgRsp.numOfColumns--;
+    cfgRsp.recordRecvTime = RECV_TIME_ON;
+  }
+
   code = tCloneVtableReferenceExt(&mer1.me.referenceExt, &cfgRsp.referenceExt);
   if (code != TSDB_CODE_SUCCESS) goto _exit;
 
@@ -798,6 +1569,10 @@ _exit:
   return code;
 }
 
+int32_t vnodeGetTableMeta(SVnode *pVnode, SRpcMsg *pMsg, bool direct) {
+  return vnodeGetTableMetaImpl(pVnode, pMsg, direct, NULL);
+}
+
 static FORCE_INLINE void vnodeFreeSBatchRspMsg(void *p) {
   if (NULL == p) {
     return;
@@ -817,6 +1592,7 @@ int32_t vnodeGetBatchMeta(SVnode *pVnode, SRpcMsg *pMsg) {
   SRpcMsg      reqMsg = *pMsg;
   SRpcMsg      rspMsg = {0};
   void        *pRsp = NULL;
+  SHashObj    *stbMetaCache = NULL;
 
   if (tDeserializeSBatchReq(pMsg->pCont, pMsg->contLen, &batchReq)) {
     code = terrno;
@@ -838,6 +1614,16 @@ int32_t vnodeGetBatchMeta(SVnode *pVnode, SRpcMsg *pMsg) {
     goto _exit;
   }
 
+  // Many messages in one batch are children of the same super table; share the
+  // decoded parent entry across them instead of decoding it once per child.
+  stbMetaCache = taosHashInit(16, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT), true, HASH_NO_LOCK);
+  if (NULL == stbMetaCache) {
+    code = terrno;
+    qError("taosHashInit for batch stb meta cache failed");
+    goto _exit;
+  }
+  taosHashSetFreeFp(stbMetaCache, vnodeStbMetaCacheFree);
+
   for (int32_t i = 0; i < msgNum; ++i) {
     req = taosArrayGet(batchReq.pMsgs, i);
     if (req == NULL) {
@@ -852,13 +1638,13 @@ int32_t vnodeGetBatchMeta(SVnode *pVnode, SRpcMsg *pMsg) {
     switch (req->msgType) {
       case TDMT_VND_TABLE_META:
         // error code has been set into reqMsg, no need to handle it here.
-        if (TSDB_CODE_SUCCESS != vnodeGetTableMeta(pVnode, &reqMsg, false)) {
+        if (TSDB_CODE_SUCCESS != vnodeGetTableMetaImpl(pVnode, &reqMsg, false, stbMetaCache)) {
           qWarn("vnodeGetBatchMeta failed, msgType:%d", req->msgType);
         }
         break;
       case TDMT_VND_TABLE_NAME:
         // error code has been set into reqMsg, no need to handle it here.
-        if (TSDB_CODE_SUCCESS != vnodeGetTableMeta(pVnode, &reqMsg, false)) {
+        if (TSDB_CODE_SUCCESS != vnodeGetTableMetaImpl(pVnode, &reqMsg, false, stbMetaCache)) {
           qWarn("vnodeGetBatchName failed, msgType:%d", req->msgType);
         }
         break;
@@ -939,6 +1725,7 @@ _exit:
 
   taosArrayDestroyEx(batchReq.pMsgs, tFreeSBatchReqMsg);
   taosArrayDestroyEx(batchRsp.pRsps, tFreeSBatchRspMsg);
+  taosHashCleanup(stbMetaCache);
 
   tmsgSendRsp(&rspMsg);
 
@@ -961,7 +1748,7 @@ int32_t vnodeReadVSubtables(SReadHandle* pHandle, int64_t suid, SArray** ppRes) 
   int32_t                    refColsNum = 0;
   char                       tbFName[TSDB_TABLE_FNAME_LEN];
   SSHashObj*                 pSrcTbls = NULL;
-  SSHashObj*                 pContentDedup = NULL;
+  SHashObj*                  pContentDedup = NULL;
 
   SArray *pList = taosArrayInit(10, sizeof(uint64_t));
   QUERY_CHECK_NULL(pList, code, line, _return, terrno);
@@ -973,7 +1760,7 @@ int32_t vnodeReadVSubtables(SReadHandle* pHandle, int64_t suid, SArray** ppRes) 
   QUERY_CHECK_NULL(*ppRes, code, line, _return, terrno);
   pSrcTbls = tSimpleHashInit(10, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BINARY));
   QUERY_CHECK_NULL(pSrcTbls, code, line, _return, terrno);
-  pContentDedup = tSimpleHashInit(64, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BINARY));
+  pContentDedup = tVctRefIndexCreate();
   QUERY_CHECK_NULL(pContentDedup, code, line, _return, terrno);
 
   for (int32_t i = 0; i < num; ++i) {
@@ -1109,29 +1896,21 @@ int32_t vnodeReadVSubtables(SReadHandle* pHandle, int64_t suid, SArray** ppRes) 
       tagIdx++;
     }
 
-    // Children over few source tables share one content block per unique
-    // ref pattern instead of carrying a private copy each.
-    SVctRefContent** ppKept = (SVctRefContent**)tSimpleHashGet(pContentDedup, pContent, (uint32_t)pContent->bufLen);
-    if (NULL != ppKept) {
-      taosMemoryFree(pContent);
-      pContent = *ppKept;
-    } else {
-      code = tSimpleHashPut(pContentDedup, pContent, (uint32_t)pContent->bufLen, &pContent, sizeof(pContent));
-      if (code) {
-        // the block is owned by no one else yet; release it on the way out
-        taosMemoryFree(pContent);
-        QUERY_CHECK_CODE(code, line, _return);
-      }
-    }
-
-    pTb = tVctRefRecordNew(mr.me.uid, tSimpleHashGetSize(pSrcTbls), refColsNum, tagRefColsNum, pContent);
+    pTb = tVctRefRecordNew(mr.me.uid, tSimpleHashGetSize(pSrcTbls), refColsNum,
+                           tagRefColsNum, pContent);
     if (NULL == pTb) {
       code = terrno;
+      taosMemoryFree(pContent);
       goto _return;
     }
 
     pTb->rversion = mr.me.colRef.version;
     QUERY_CHECK_NULL(taosArrayPush(*ppRes, &pTb), code, line, _return, terrno);
+    code = tVctRefContentDedup(pContentDedup, pTb);
+    if (code != TSDB_CODE_SUCCESS) {
+      taosArrayPop(*ppRes);
+      goto _return;
+    }
     pTb = NULL;
 
     pHandle->api.metaReaderFn.clearReader(&mr);
@@ -1145,9 +1924,10 @@ _return:
   }
 
   taosArrayDestroy(pList);
+  if (pTb != NULL) taosMemoryFree(pTb->pContent);
   taosMemoryFree(pTb);
   tSimpleHashCleanup(pSrcTbls);
-  tSimpleHashCleanup(pContentDedup);
+  taosHashCleanup(pContentDedup);
 
   if (code) {
     qError("%s failed since %s", __func__, tstrerror(code));
@@ -2036,7 +2816,7 @@ static FORCE_INLINE int32_t vnodeGetDBPrimaryInfo(SVnode *pVnode, SDbSizeStatisI
   int32_t code = 0;
   char    path[TSDB_PATH_LEN] = {0};
 
-  char   *dirName[] = {VNODE_TSDB_DIR, VNODE_WAL_DIR, VNODE_META_DIR, VNODE_TSDB_CACHE_DIR};
+  char   *dirName[] = {VNODE_TSDB_DIR, VNODE_WAL_DIR, VNODE_META_DIR, VNODE_TSDB_LAST_DIR};
   int64_t dirSize[4];
 
   vnodeGetPrimaryPath(pVnode, false, path, TSDB_PATH_LEN);
@@ -2045,9 +2825,11 @@ static FORCE_INLINE int32_t vnodeGetDBPrimaryInfo(SVnode *pVnode, SDbSizeStatisI
   for (int i = 0; i < sizeof(dirName) / sizeof(dirName[0]); i++) {
     int64_t size = {0};
     (void)snprintf(path + offset, TSDB_PATH_LEN - offset, "%s%s", TD_DIRSEP, dirName[i]);
-    code = taosGetDirSize(path, &size);
-    if (code != 0) {
-      uWarn("vnode %d get dir %s %s size failed since %s", TD_VID(pVnode), path, dirName[i], tstrerror(code));
+    if (taosDirExist(path)) {
+      code = taosGetDirSize(path, &size);
+      if (code != 0) {
+        uWarn("vnode %d get dir %s %s size failed since %s", TD_VID(pVnode), path, dirName[i], tstrerror(code));
+      }
     }
     path[offset] = 0;
     dirSize[i] = size;
@@ -2085,6 +2867,21 @@ int32_t vnodeGetLastCacheStats(void *pVnode, SLastCacheStats *pStats) {
     pStats->dnodeId = vnodeGetDnodeId();
   }
   return code;
+}
+
+// Identity-only variant of vnodeGetLastCacheStats: reports whether this vnode has
+// a last cache and its dnode id, without reading the RocksDB properties. Used by
+// information_schema.ins_last_cache_stats when only dnode_id/vgroup_id/db_name
+// are projected.
+int32_t vnodeGetLastCacheStatsBasic(void *pVnode, int32_t *pDnodeId) {
+  SVnode *pVnodeObj = pVnode;
+  if (pVnodeObj == NULL || pVnodeObj->pTsdb == NULL || !tsdbHasLastCache(pVnodeObj->pTsdb)) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  if (pDnodeId != NULL) {
+    *pDnodeId = vnodeGetDnodeId();
+  }
+  return 0;
 }
 
 /*

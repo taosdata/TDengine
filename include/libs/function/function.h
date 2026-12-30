@@ -278,6 +278,8 @@ typedef struct SqlFunctionCtx {
   uint8_t              isPseudoFunc;   // denote current function is pseudo function or not [added for perf reason]
   uint8_t              isNotNullFunc;  // not return null value.
   bool                 ignoreResultRowCount;
+  bool                 definesResultRowCount;
+  struct SSampleRuntime *sampleRuntime;
   bool                 isDistinctFunc;  // DISTINCT variant; cached at ctx creation because the
                                         // cleanup path runs after the plan node may be freed
   uint8_t              scanFlag;       // record current running step, default: 0
@@ -297,6 +299,8 @@ typedef struct SqlFunctionCtx {
   SScalarFuncExecFuncs sfp;
   struct SExprInfo    *pExpr;
   struct SSDataBlock  *pSrcBlock;
+  // Borrowed one-row representative for state-window GROUP_KEY only.
+  const SColumnInfoData *pWindowStateKey;
   struct SSDataBlock  *pDstBlock;  // used by indefinite rows function to set selectivity
   SSerializeDataHandle saveHandle;
   struct SDiskbasedBuf *pDistinctBuf;
@@ -313,6 +317,8 @@ typedef struct SqlFunctionCtx {
   int32_t              inputType; // save the fuction input type funcs like finalize
   bool                 skipDynDataCheck;
 } SqlFunctionCtx;
+
+void sampleReuseWindowTuples(SResultRowEntryInfo *entry);
 
 typedef struct tExprNode {
   int32_t nodeType;
@@ -339,6 +345,9 @@ typedef struct SHashParam {
   bool             hasNull;
   bool             hasNotNull;
   bool             isNegativeOp;
+  bool             timestampKey;
+  bool             timestampCompare;
+  bool             binaryLiteralCompare;
   SHashObj        *pHashFilter;
   SHashObj        *pHashFilterOthers;
   int32_t          filterValueType;

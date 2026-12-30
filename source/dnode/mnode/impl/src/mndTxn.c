@@ -1972,6 +1972,7 @@ static bool mndTxnHasPendingStreamCreate(SMnode *pMnode, txn_id_t txnId, const c
     // but does not keep that lock held while we copy the payload.
     sdbReadLock(pSdb, SDB_TRANS);
     if ((pTrans->originRpcType == TDMT_MND_CREATE_STREAM ||
+         pTrans->originRpcType == TDMT_MND_CREATE_STREAM_NOTIFY_PERSIST ||
          (includeDrop && pTrans->originRpcType == TDMT_MND_DROP_STREAM)) &&
         pTrans->userDataLen == sizeof(pending) && pTrans->userData != NULL) {
       memcpy(&pending, pTrans->userData, sizeof(pending));
@@ -1991,6 +1992,279 @@ static bool mndTxnHasPendingStreamCreate(SMnode *pMnode, txn_id_t txnId, const c
 // means SDB is not yet final, so shadow ops must not be rebuilt or applied.
 int32_t mndTxnCheckPendingStreamCreate(SMnode *pMnode, txn_id_t txnId) {
   return mndTxnHasPendingStreamCreate(pMnode, txnId, NULL, true) ? TSDB_CODE_MND_TRANS_CONFLICT : TSDB_CODE_SUCCESS;
+}
+
+//---------------------------------------------------------------------------
+// Notification-persisting implicit operations (DS Sec.6.5)
+//---------------------------------------------------------------------------
+
+bool mndStreamNotifyOpPhaseAllowed(int8_t from, int8_t to) {
+  switch (from) {
+    case STREAM_NOTIFY_PHASE_PREPARING:
+      // The only point where the operation may still turn back.
+      return to == STREAM_NOTIFY_PHASE_COMMIT_DECIDED || to == STREAM_NOTIFY_PHASE_ABORTING;
+    case STREAM_NOTIFY_PHASE_COMMIT_DECIDED:
+      return to == STREAM_NOTIFY_PHASE_EXTERNAL_COMMITTED;
+    case STREAM_NOTIFY_PHASE_EXTERNAL_COMMITTED:
+      // CREATE/DROP finish here; only DROP_DATABASE still has the db transaction to run.
+      return to == STREAM_NOTIFY_PHASE_DB_DROPPING || to == STREAM_NOTIFY_PHASE_DONE;
+    case STREAM_NOTIFY_PHASE_DB_DROPPING:
+      return to == STREAM_NOTIFY_PHASE_DONE;
+    case STREAM_NOTIFY_PHASE_ABORTING:
+      return to == STREAM_NOTIFY_PHASE_ABORTED;
+    default:
+      return false;
+  }
+}
+
+int32_t mndStreamNotifyOpAdvance(SStreamNotifyTxnOp *pOp, int8_t to) {
+  if (pOp == NULL) return TSDB_CODE_INVALID_PARA;
+  if (!mndStreamNotifyOpPhaseAllowed(pOp->phase, to)) {
+    mError("stream notify op:%d phase %d cannot advance to %d", pOp->op, pOp->phase, to);
+    return TSDB_CODE_INVALID_PARA;
+  }
+  pOp->phase = to;
+  return TSDB_CODE_SUCCESS;
+}
+
+int32_t tEncodeSStreamNotifyTxnOp(SEncoder *pEncoder, const SStreamNotifyTxnOp *pOp) {
+  int32_t code = 0, lino = 0;
+  if (pEncoder == NULL || pOp == NULL) return TSDB_CODE_INVALID_PARA;
+
+  TAOS_CHECK_EXIT(tStartEncode(pEncoder));
+  TAOS_CHECK_EXIT(tEncodeI32v(pEncoder, pOp->version));
+  TAOS_CHECK_EXIT(tEncodeI32v(pEncoder, pOp->op));
+  TAOS_CHECK_EXIT(tEncodeI32v(pEncoder, pOp->phase));
+  TAOS_CHECK_EXIT(tEncodeI64v(pEncoder, pOp->txnId));
+  TAOS_CHECK_EXIT(tEncodeI64v(pEncoder, pOp->dbUid));
+  TAOS_CHECK_EXIT(tEncodeI32v(pEncoder, pOp->childTransId));
+  TAOS_CHECK_EXIT(tEncodeCStr(pEncoder, pOp->dbFName));
+  TAOS_CHECK_EXIT(tEncodeI32v(pEncoder, pOp->numOfTargets));
+  for (int32_t i = 0; i < pOp->numOfTargets; ++i) {
+    const SStreamNotifyOpTarget *pTarget = &pOp->pTargets[i];
+    TAOS_CHECK_EXIT(tEncodeI64v(pEncoder, pTarget->streamId));
+    TAOS_CHECK_EXIT(tEncodeCStr(pEncoder, pTarget->streamName));
+    TAOS_CHECK_EXIT(tEncodeCStr(pEncoder, pTarget->notifyDbFName));
+    TAOS_CHECK_EXIT(tEncodeI64v(pEncoder, pTarget->notifyDbUid));
+    TAOS_CHECK_EXIT(tEncodeU64v(pEncoder, pTarget->notifyCtbUid));
+    TAOS_CHECK_EXIT(tEncodeI32v(pEncoder, pTarget->notifyVgId));
+  }
+  tEndEncode(pEncoder);
+
+_exit:
+  if (code < 0) {
+    mError("stream notify op, %s failed at line %d since %s", __func__, lino, tstrerror(code));
+  }
+  return code < 0 ? code : 0;
+}
+
+int32_t tDecodeSStreamNotifyTxnOp(SDecoder *pDecoder, SStreamNotifyTxnOp *pOp) {
+  int32_t code = 0, lino = 0;
+  if (pDecoder == NULL || pOp == NULL) return TSDB_CODE_INVALID_PARA;
+
+  TAOS_CHECK_EXIT(tStartDecode(pDecoder));
+  TAOS_CHECK_EXIT(tDecodeI32v(pDecoder, (int32_t *)&pOp->version));
+  // A record from a newer format still has to be readable far enough to fail loudly instead of
+  // silently continuing an operation whose later phases mean something else.
+  if (pOp->version != STREAM_NOTIFY_OP_VERSION) {
+    mError("stream notify op record has unsupported version %d", pOp->version);
+    code = TSDB_CODE_INVALID_MSG;
+    goto _exit;
+  }
+  TAOS_CHECK_EXIT(tDecodeI32v(pDecoder, (int32_t *)&pOp->op));
+  TAOS_CHECK_EXIT(tDecodeI32v(pDecoder, (int32_t *)&pOp->phase));
+  TAOS_CHECK_EXIT(tDecodeI64v(pDecoder, &pOp->txnId));
+  TAOS_CHECK_EXIT(tDecodeI64v(pDecoder, &pOp->dbUid));
+  TAOS_CHECK_EXIT(tDecodeI32v(pDecoder, &pOp->childTransId));
+  TAOS_CHECK_EXIT(tDecodeCStrTo(pDecoder, pOp->dbFName));
+  TAOS_CHECK_EXIT(tDecodeI32v(pDecoder, &pOp->numOfTargets));
+  if (pOp->numOfTargets < 0 || pOp->numOfTargets > MND_TXN_MAX_ACTIVE) {
+    mError("stream notify op record has invalid target count %d", pOp->numOfTargets);
+    code = TSDB_CODE_INVALID_MSG;
+    goto _exit;
+  }
+  if (pOp->numOfTargets > 0) {
+    pOp->pTargets = taosMemoryCalloc(pOp->numOfTargets, sizeof(SStreamNotifyOpTarget));
+    if (pOp->pTargets == NULL) {
+      code = terrno;
+      goto _exit;
+    }
+  }
+  for (int32_t i = 0; i < pOp->numOfTargets; ++i) {
+    SStreamNotifyOpTarget *pTarget = &pOp->pTargets[i];
+    TAOS_CHECK_EXIT(tDecodeI64v(pDecoder, &pTarget->streamId));
+    TAOS_CHECK_EXIT(tDecodeCStrTo(pDecoder, pTarget->streamName));
+    TAOS_CHECK_EXIT(tDecodeCStrTo(pDecoder, pTarget->notifyDbFName));
+    TAOS_CHECK_EXIT(tDecodeI64v(pDecoder, &pTarget->notifyDbUid));
+    TAOS_CHECK_EXIT(tDecodeU64v(pDecoder, &pTarget->notifyCtbUid));
+    TAOS_CHECK_EXIT(tDecodeI32v(pDecoder, &pTarget->notifyVgId));
+  }
+
+_exit:
+  if (code < 0) {
+    mError("stream notify op, %s failed at line %d since %s", __func__, lino, tstrerror(code));
+    tDestroySStreamNotifyTxnOp(pOp);
+  }
+  return code;
+}
+
+void tDestroySStreamNotifyTxnOp(SStreamNotifyTxnOp *pOp) {
+  if (pOp == NULL) return;
+  taosMemoryFreeClear(pOp->pTargets);
+  pOp->numOfTargets = 0;
+}
+
+// The marker transaction carries the record the way the stream markers carry their txn tag, so a
+// new leader can find the operation from SDB instead of from the request that started it.
+int32_t mndStreamNotifyOpStart(SMnode *pMnode, SRpcMsg *pReq, const SStreamNotifyTxnOp *pOp, STrans **ppTrans) {
+  int32_t code = 0, lino = 0;
+  STrans *pTrans = NULL;
+  void   *pBuf = NULL;
+  int32_t bufLen = 0;
+  int32_t msgType = 0;
+
+  if (pMnode == NULL || pOp == NULL || ppTrans == NULL) return TSDB_CODE_INVALID_PARA;
+  *ppTrans = NULL;
+
+  switch (pOp->op) {
+    case STREAM_NOTIFY_OPK_CREATE:
+      msgType = TDMT_MND_CREATE_STREAM_NOTIFY_PERSIST;
+      break;
+    case STREAM_NOTIFY_OPK_DROP:
+      msgType = TDMT_MND_DROP_STREAM;
+      break;
+    case STREAM_NOTIFY_OPK_DROP_DATABASE:
+      msgType = TDMT_MND_DROP_DB;
+      break;
+    default:
+      mError("stream notify op has unknown kind %d", pOp->op);
+      TAOS_RETURN(TSDB_CODE_INVALID_PARA);
+  }
+
+  {
+    SEncoder encoder = {0};
+    tEncoderInit(&encoder, NULL, 0);
+    code = tEncodeSStreamNotifyTxnOp(&encoder, pOp);
+    bufLen = encoder.pos;
+    tEncoderClear(&encoder);
+    if (code < 0 || bufLen <= 0) {
+      TAOS_RETURN(code < 0 ? code : TSDB_CODE_INVALID_MSG);
+    }
+  }
+
+  pBuf = taosMemoryCalloc(1, bufLen);
+  if (pBuf == NULL) TAOS_RETURN(terrno);
+  {
+    SEncoder encoder = {0};
+    tEncoderInit(&encoder, pBuf, bufLen);
+    code = tEncodeSStreamNotifyTxnOp(&encoder, pOp);
+    tEndEncode(&encoder);
+    tEncoderClear(&encoder);
+    if (code < 0) goto _exit;
+  }
+
+  TSDB_CHECK_NULL((pTrans = mndTransCreate(pMnode, TRN_POLICY_RETRY, TRN_CONFLICT_NOTHING, pReq, "stream-notify-op")),
+                  code, lino, _exit, terrno);
+  mndTransSetChangeless(pTrans);
+  mndTransSetUserData(pTrans, pBuf, bufLen);
+  pBuf = NULL;
+  // Keep the origin type so the existing pending-stream-operation barriers apply to this
+  // transaction exactly as they do to the marker transactions of the operation it coordinates.
+  pTrans->originRpcType = msgType;
+
+  *ppTrans = pTrans;
+  TAOS_RETURN(TSDB_CODE_SUCCESS);
+
+_exit:
+  mError("stream notify op, failed at line %d to start op:%d since %s", lino, pOp->op, tstrerror(code));
+  mndTransDrop(pTrans);
+  taosMemoryFree(pBuf);
+  TAOS_RETURN(code);
+}
+
+int32_t mndStreamNotifyOpChildTransId(const SStreamNotifyTxnOp *pOp) {
+  if (pOp == NULL) return 0;
+  return pOp->childTransId;
+}
+
+int32_t mndStreamNotifyOpSetChildTransId(SStreamNotifyTxnOp *pOp, int32_t childTransId) {
+  if (pOp == NULL || childTransId <= 0) return TSDB_CODE_INVALID_PARA;
+  // Convergence, not creation: a replay of the same step must reach the transaction that already
+  // exists. Replacing it would leave a second drop of the same objects running.
+  if (pOp->childTransId != 0 && pOp->childTransId != childTransId) {
+    mError("stream notify op:%d already linked to child trans:%d, refusing to relink to:%d", pOp->op,
+           pOp->childTransId, childTransId);
+    TAOS_RETURN(TSDB_CODE_MND_TRANS_CONFLICT);
+  }
+  pOp->childTransId = childTransId;
+  TAOS_RETURN(TSDB_CODE_SUCCESS);
+}
+
+int32_t mndStreamNotifyOpDecide(const SStreamNotifyTxnOp *pOp, const SDbObj *pDb, SStreamNotifyOpResumeStep *pStep) {
+  if (pOp == NULL || pStep == NULL) return TSDB_CODE_INVALID_PARA;
+  pStep->action = STREAM_NOTIFY_OP_RESUME_NONE;
+  pStep->nextPhase = pOp->phase;
+
+  // Same-name, different uid means the original target is gone and a new database took its name.
+  // The operation is finished, and the replacement is never its target.
+  bool sameTarget = (pDb != NULL && pDb->uid == pOp->dbUid);
+
+  switch (pOp->phase) {
+    case STREAM_NOTIFY_PHASE_PREPARING:
+      if (sameTarget) {
+        pStep->action = STREAM_NOTIFY_OP_RESUME_NONE;
+      } else {
+        pStep->action = STREAM_NOTIFY_OP_RESUME_RETIRE;
+      }
+      break;
+    case STREAM_NOTIFY_PHASE_COMMIT_DECIDED:
+      pStep->action = STREAM_NOTIFY_OP_RESUME_FORWARD;
+      pStep->nextPhase = STREAM_NOTIFY_PHASE_EXTERNAL_COMMITTED;
+      break;
+    case STREAM_NOTIFY_PHASE_EXTERNAL_COMMITTED:
+      pStep->action = STREAM_NOTIFY_OP_RESUME_FORWARD;
+      pStep->nextPhase = pOp->op == STREAM_NOTIFY_OPK_DROP_DATABASE ? STREAM_NOTIFY_PHASE_DB_DROPPING
+                                                                    : STREAM_NOTIFY_PHASE_DONE;
+      break;
+    case STREAM_NOTIFY_PHASE_DB_DROPPING:
+      if (sameTarget) {
+        // The database transaction has not landed yet; it stays the owner of the drop.
+        pStep->action = STREAM_NOTIFY_OP_RESUME_NONE;
+      } else {
+        pStep->action = STREAM_NOTIFY_OP_RESUME_FORWARD;
+        pStep->nextPhase = STREAM_NOTIFY_PHASE_DONE;
+      }
+      break;
+    case STREAM_NOTIFY_PHASE_ABORTING:
+      pStep->action = STREAM_NOTIFY_OP_RESUME_FORWARD;
+      pStep->nextPhase = STREAM_NOTIFY_PHASE_ABORTED;
+      break;
+    case STREAM_NOTIFY_PHASE_DONE:
+    case STREAM_NOTIFY_PHASE_ABORTED:
+      pStep->action = STREAM_NOTIFY_OP_RESUME_RETIRE;
+      break;
+    default:
+      mError("stream notify op:%d has unknown phase %d", pOp->op, pOp->phase);
+      TAOS_RETURN(TSDB_CODE_INVALID_PARA);
+  }
+
+  TAOS_RETURN(TSDB_CODE_SUCCESS);
+}
+
+int32_t mndStreamNotifyOpFromTrans(STrans *pTrans, SStreamNotifyTxnOp *pOp) {
+  if (pTrans == NULL || pOp == NULL) return TSDB_CODE_INVALID_PARA;
+
+  if (pTrans->userData == NULL || pTrans->userDataLen <= 0) return TSDB_CODE_NOT_FOUND;
+  if (pTrans->originRpcType != TDMT_MND_CREATE_STREAM_NOTIFY_PERSIST && pTrans->originRpcType != TDMT_MND_DROP_STREAM &&
+      pTrans->originRpcType != TDMT_MND_DROP_DB) {
+    return TSDB_CODE_NOT_FOUND;
+  }
+
+  SDecoder decoder = {0};
+  tDecoderInit(&decoder, pTrans->userData, pTrans->userDataLen);
+  int32_t code = tDecodeSStreamNotifyTxnOp(&decoder, pOp);
+  tDecoderClear(&decoder);
+  return code;
 }
 
 // Adding another DDL to a live txn: DROP markers are fire-and-forget (pReq=NULL, the client is
@@ -2442,7 +2716,7 @@ static int32_t mndTxnApplyShadowOps(SMnode *pMnode, STrans *pTrans, STxnObj *pTx
         break;
       }
       case MND_SHADOW_OP_DROP_STB: {
-        code = mndAppendDropStbToTrans(pMnode, pTrans, pOp->name);
+        code = mndAppendDropStbToTrans(pMnode, pTrans, pOp->name, pOp->uid, pTxn->id);
         // Discard accumulated ALTER schema for this STB: it's being dropped.
         SStbObj **ppOld = (SStbObj **)taosHashGet(pAccumMap, &pOp->uid, sizeof(pOp->uid));
         if (ppOld != NULL) {
@@ -2508,7 +2782,7 @@ static int32_t mndTxnApplyShadowOps(SMnode *pMnode, STrans *pTrans, STxnObj *pTx
           streamClone.lock = 0;
           streamClone.txnId = 0;
           streamClone.txnStatus = META_TXN_NORMAL;
-          SSdbRaw *pRaw = mndStreamActionEncode(&streamClone);
+          SSdbRaw *pRaw = mndStreamEncodeTxnMarker(&streamClone);
           if (pRaw == NULL) {
             mError("txn:%" PRIi64 ", mndStreamActionEncode failed for CREATE_STREAM stream=%s", pTxn->id, pOp->name);
             mndReleaseStream(pMnode, pStream);
@@ -2594,7 +2868,7 @@ static int32_t mndTxnApplyShadowOps(SMnode *pMnode, STrans *pTrans, STxnObj *pTx
           streamClone.txnId = 0;
           streamClone.txnStatus = META_TXN_NORMAL;
           streamClone.flags &= ~STREAM_FLAG_TXN_TARGET_STOPPED;
-          SSdbRaw *pRaw = mndStreamActionEncode(&streamClone);
+          SSdbRaw *pRaw = mndStreamEncodeTxnMarker(&streamClone);
           if (pRaw == NULL) {
             mndReleaseStream(pMnode, pStream);
             code = terrno != 0 ? terrno : TSDB_CODE_OUT_OF_MEMORY;
@@ -2698,7 +2972,7 @@ static int32_t mndTxnUndoShadowOps(SMnode *pMnode, STrans *pTrans, STxnObj *pTxn
         // Undo-log: STB was created immediately, append DROP to rollback Trans
         mDebug("txn:%" PRIi64 ", undo CREATE_STB shadow op %d/%d: stb=%s uid=%" PRId64, pTxn->id, i + 1, numOps,
                pOp->name, pOp->uid);
-        int32_t code = mndAppendDropStbToTrans(pMnode, pTrans, pOp->name);
+        int32_t code = mndAppendDropStbToTrans(pMnode, pTrans, pOp->name, pOp->uid, pTxn->id);
         if (code != 0) {
           mError("txn:%" PRIi64 ", failed to append DROP STB for stb=%s: %s", pTxn->id, pOp->name, tstrerror(code));
           return code;
@@ -2816,7 +3090,7 @@ static int32_t mndTxnUndoShadowOps(SMnode *pMnode, STrans *pTrans, STxnObj *pTxn
           streamClone.lock = 0;
           streamClone.txnId = 0;
           streamClone.txnStatus = META_TXN_NORMAL;
-          SSdbRaw *pRaw = mndStreamActionEncode(&streamClone);
+          SSdbRaw *pRaw = mndStreamEncodeTxnMarker(&streamClone);
           if (pRaw == NULL) {
             mError("txn:%" PRIi64 ", mndStreamActionEncode failed for undo DROP_STREAM stream=%s", pTxn->id, pOp->name);
             mndReleaseStream(pMnode, pStream);
@@ -2855,7 +3129,7 @@ static int32_t mndTxnUndoShadowOps(SMnode *pMnode, STrans *pTrans, STxnObj *pTxn
           streamClone.txnId = 0;
           streamClone.txnStatus = META_TXN_NORMAL;
           streamClone.flags &= ~STREAM_FLAG_TXN_TARGET_STOPPED;
-          SSdbRaw *pRaw = mndStreamActionEncode(&streamClone);
+          SSdbRaw *pRaw = mndStreamEncodeTxnMarker(&streamClone);
           if (pRaw == NULL) {
             mndReleaseStream(pMnode, pStream);
             return terrno != 0 ? terrno : TSDB_CODE_OUT_OF_MEMORY;
@@ -2947,8 +3221,9 @@ static int32_t mndSetCreateTxnCommitLogs(SMnode *pMnode, STrans *pTrans, STxnObj
  * Collect all VGroup IDs that need TXN_COMMIT/TXN_ROLLBACK messages.
  * Sources:
  *   (1) pTxn->pVgList   -  child/normal table VGroups tracked by client
- *   (2) DB VGroups      -  from pShadowOps CREATE_STB + pDbList (merged, single scan)
- * Fallback: if both sources empty, broadcast to ALL VGroups (idempotent on VNode side).
+ *   (2) Notify VGroups  -  from stream shadow markers persisted at DDL time
+ *   (3) DB VGroups      -  from STB shadow ops and pDbList (single scan)
+ * Fallback: if no participants are known, broadcast to ALL VGroups (idempotent on VNode side).
  *
  * Optimization: paths (2a) shadow ops and (2b) pDbList first collect unique DB UIDs into
  * a hash set, then perform ONE `sdbFetch(SDB_VGROUP)` scan with O(1) hash membership check
@@ -2956,7 +3231,34 @@ static int32_t mndSetCreateTxnCommitLogs(SMnode *pMnode, STrans *pTrans, STxnObj
  *
  * Returns a deduplicated SHashObj (key=vgId, value=unused byte).  Caller must taosHashCleanup.
  */
-static SHashObj *mndCollectTxnVgroupIds(SMnode *pMnode, STxnObj *pTxn) {
+static int32_t mndTxnResolveNotifyDropVgroup(SMnode *pMnode, char *dbName, int64_t dbUid, int64_t streamId,
+                                             int32_t *pVgId) {
+  if (dbUid == 0 || dbName[0] == '\0' || !mndTransVgroupIsGone(pMnode, *pVgId)) {
+    return TSDB_CODE_SUCCESS;
+  }
+  SDbObj *pDb = sdbAcquire(pMnode->pSdb, SDB_DB, dbName);
+  if (pDb == NULL) return TSDB_CODE_SUCCESS;
+  int32_t code = TSDB_CODE_SUCCESS;
+  if (pDb->uid == dbUid) {
+    char ctbName[TSDB_TABLE_NAME_LEN] = {0};
+    SSHashObj *pDbVgroups = NULL;
+    code = mndStreamNotifyCtbName(streamId, ctbName, sizeof(ctbName));
+    if (code == TSDB_CODE_SUCCESS) code = mstBuildDBVgroupsMap(pMnode, &pDbVgroups);
+    if (code == TSDB_CODE_SUCCESS) code = mstGetTableVgId(pDbVgroups, pDb->name, ctbName, pVgId);
+    if (pDbVgroups != NULL) mstDestroyDbVgroupsHash(pDbVgroups);
+    if (code == TSDB_CODE_SUCCESS) {
+      SVgObj *pVgroup = mndAcquireVgroup(pMnode, *pVgId);
+      if (pVgroup == NULL || pVgroup->dbUid != dbUid) code = TSDB_CODE_MND_VGROUP_NOT_EXIST;
+      if (pVgroup != NULL) mndReleaseVgroup(pMnode, pVgroup);
+    }
+    mDebug("stream:%" PRId64 " resolve moved notification drop participant, vgId:%d, code:%s",
+           streamId, *pVgId, tstrerror(code));
+  }
+  mndReleaseDb(pMnode, pDb);
+  TAOS_RETURN(code);
+}
+
+SHashObj *mndCollectTxnVgroupIds(SMnode *pMnode, STxnObj *pTxn) {
   SHashObj *pVgSet = taosHashInit(16, taosGetDefaultHashFunction(TSDB_DATA_TYPE_INT), true, HASH_NO_LOCK);
   if (pVgSet == NULL) return NULL;
 
@@ -2994,6 +3296,60 @@ static SHashObj *mndCollectTxnVgroupIds(SMnode *pMnode, STxnObj *pTxn) {
         // to clean up or restore state correctly. Without ALTER_STB here, a VGroup that only
         // holds the STB's schema replica (no child tables touched by this txn, so it's absent
         // from pVgList) never receives TXN_COMMIT and stays stuck in PRE_ALTER forever.
+        if (pOp->opType == MND_SHADOW_OP_CREATE_STREAM || pOp->opType == MND_SHADOW_OP_DROP_STREAM) {
+          SStreamObj *pStream = NULL;
+          int32_t     notifyVgId = 0;
+          int32_t     outputVgId = 0;
+          int64_t     notifyDropDbUid = 0;
+          char        notifyDropDb[TSDB_DB_FNAME_LEN] = {0};
+          if (mndAcquireStream(pMnode, pOp->name, &pStream) == TSDB_CODE_SUCCESS && pStream != NULL) {
+            taosRLockLatch(&pStream->lock);
+            const SCMCreateStreamReq *pCreate = pStream->pCreate;
+            if (pStream->txnId == pTxn->id && pCreate != NULL && pCreate->streamId == pOp->uid) {
+              if (pCreate->notifyPersist) {
+                notifyVgId = pOp->opType == MND_SHADOW_OP_DROP_STREAM
+                                 ? pStream->txnNotifyDropVgId
+                                 : pCreate->notifyVgId;
+                if (pOp->opType == MND_SHADOW_OP_DROP_STREAM && pStream->txnNotifyDropVgId > 0 &&
+                    pCreate->notifyDb != NULL) {
+                  notifyDropDbUid = pCreate->notifyDbUid;
+                  tstrncpy(notifyDropDb, pCreate->notifyDb, sizeof(notifyDropDb));
+                }
+              }
+              if (pOp->opType == MND_SHADOW_OP_CREATE_STREAM && !pCreate->outTblExists &&
+                  pCreate->outTblType == TSDB_NORMAL_TABLE && pCreate->nodelayCreateSubtable) {
+                outputVgId = pCreate->outTblVgId;
+              }
+            }
+            taosRUnLockLatch(&pStream->lock);
+            mndReleaseStream(pMnode, pStream);
+          }
+          int32_t routeCode = mndTxnResolveNotifyDropVgroup(pMnode, notifyDropDb, notifyDropDbUid, pOp->uid, &notifyVgId);
+          if (routeCode != TSDB_CODE_SUCCESS) {
+            mError("txn:%" PRIi64 ", failed to resolve notify drop participant for stream:%s, code:%s",
+                   pTxn->id, pOp->name, tstrerror(routeCode));
+            taosHashCleanup(pDbUidSet);
+            taosHashCleanup(pVgSet);
+            terrno = routeCode;
+            return NULL;
+          }
+          int32_t streamVgIds[] = {notifyVgId, outputVgId};
+          for (int32_t idx = 0; idx < ARRAY_SIZE(streamVgIds); ++idx) {
+            int32_t vgId = streamVgIds[idx];
+            if (vgId <= 0) continue;
+            int8_t dummy = 1;
+            int32_t putCode = taosHashPut(pVgSet, &vgId, sizeof(vgId), &dummy, sizeof(dummy));
+            if (putCode != TSDB_CODE_SUCCESS) {
+              mError("txn:%" PRIi64 " failed to add vgId:%d for stream:%s, code:%s",
+                     pTxn->id, vgId, pOp->name, tstrerror(putCode));
+              taosHashCleanup(pDbUidSet);
+              taosHashCleanup(pVgSet);
+              return NULL;
+            }
+            mDebug("txn:%" PRIi64 " includes vgId:%d for stream:%s", pTxn->id, vgId, pOp->name);
+          }
+          continue;
+        }
         if (pOp->opType != MND_SHADOW_OP_CREATE_STB && pOp->opType != MND_SHADOW_OP_DROP_STB &&
             pOp->opType != MND_SHADOW_OP_ALTER_STB) continue;
 
@@ -3163,6 +3519,34 @@ static void *mndBuildVTxnRollbackReq(SMnode *pMnode, int32_t vgId, STxnObj *pTxn
   }
   *pContLen = contLen;
   return pHead;
+}
+
+int32_t mndTxnAddStreamParticipant(SMnode *pMnode, STrans *pTrans, txn_id_t txnId, SVgObj *pVgroup) {
+  for (int32_t i = 0; i < taosArrayGetSize(pTrans->commitActions); ++i) {
+    const STransAction *pAction = taosArrayGet(pTrans->commitActions, i);
+    if (pAction->msgType == TDMT_VND_TXN_COMMIT && pAction->groupId == pVgroup->vgId) {
+      return TSDB_CODE_SUCCESS;
+    }
+  }
+  STxnObj txn = {.id = txnId};
+  STransAction commit = {.groupId = pVgroup->vgId, .epSet = mndGetVgroupEpset(pMnode, pVgroup),
+                         .msgType = TDMT_VND_TXN_COMMIT};
+  commit.pCont = mndBuildVTxnCommitReq(pMnode, pVgroup->vgId, &txn, &commit.contLen);
+  if (commit.pCont == NULL) return terrno ? terrno : TSDB_CODE_OUT_OF_MEMORY;
+  int32_t code = mndTransAppendCommitAction(pTrans, &commit);
+  if (code != TSDB_CODE_SUCCESS) {
+    taosMemoryFree(commit.pCont);
+    return code;
+  }
+
+  STransAction abort = {.groupId = pVgroup->vgId, .epSet = commit.epSet, .msgType = TDMT_VND_TXN_ROLLBACK};
+  abort.pCont = mndBuildVTxnRollbackReq(pMnode, pVgroup->vgId, &txn, 0, &abort.contLen);
+  if (abort.pCont == NULL) return terrno ? terrno : TSDB_CODE_OUT_OF_MEMORY;
+  code = mndTransAppendUndoAction(pTrans, &abort);
+  if (code != TSDB_CODE_SUCCESS) taosMemoryFree(abort.pCont);
+  mDebug("trans:%d notify txn:%" PRId64 " prepared participant vgId:%d, code:%s", pTrans->id, txnId,
+         pVgroup->vgId, tstrerror(code));
+  return code;
 }
 
 /**

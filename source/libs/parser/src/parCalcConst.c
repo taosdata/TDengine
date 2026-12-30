@@ -17,6 +17,7 @@
 
 #include "functionMgt.h"
 #include "parInt.h"
+#include "planner.h"
 #include "scalar.h"
 #include "ttime.h"
 
@@ -28,14 +29,18 @@ typedef struct SNodeReplaceContext {
 
 typedef struct SCalcConstContext {
   SParseContext*      pParseCxt;
+  const SPlanContext* pPlanCxt;
+  SQuery*             pQuery;
   SNodeReplaceContext replaceCxt;
   SMsgBuf             msgBuf;
   int32_t             code;
   SNodeList*          pSubQueries;
   int32_t*            pSubqueryMap;
+  bool                needsSubqueryContext;
   // Preserve timestamp projections while folding nested temporal JOIN inputs;
   // the planner selects the effective keys and prunes unused candidates.
   bool                keepTemporalCandidates;
+  bool                checkDeferredWindowOffsets;
   bool                tagScan;
   // Set while folding an EXPLAIN payload.  LIMIT 0 must not mark that payload
   // empty: EXPLAIN still has to produce the plan, even though the executed
@@ -45,6 +50,8 @@ typedef struct SCalcConstContext {
 
 static int32_t calcConstQuery(SCalcConstContext* pCxt, SNode* pStmt, bool subquery);
 static bool isEmptyResultQuery(SNode* pStmt);
+static int32_t validateDiscardedWindowOffsets(SCalcConstContext* pCxt,
+                                              SNode* pStmt);
 static bool emptySubquery(SCalcConstContext* pCxt, SNode* pNode);
 static EDealRes rewriteEmptySubquery(SNode** ppNode, void* pContext);
 static EDealRes replaceSubqueryValue(SCalcConstContext* pCxt, SNode** ppNode,
@@ -104,8 +111,16 @@ static int32_t rewriteIsTrue(SNode* pSrc, SNode** pIsTrue) {
 
 static EDealRes doRewriteCondition(SNode** pNode, void* pContext) {
   if (QUERY_NODE_LOGIC_CONDITION == nodeType(*pNode)) {
+    SLogicConditionNode* pLogic = (SLogicConditionNode*)*pNode;
+    // NOT applies three-valued boolean negation to its own operand, so the
+    // operand must stay raw. Wrapping it with IS TRUE turns NULL into FALSE,
+    // which NOT then flips to TRUE and wrongly qualifies NULL rows in WHERE.
+    // AND/OR still need bare scalar operands coerced to boolean conditions.
+    if (LOGIC_COND_TYPE_NOT == pLogic->condType) {
+      return DEAL_RES_CONTINUE;
+    }
     SNode* pParam = NULL;
-    FOREACH(pParam, ((SLogicConditionNode*)*pNode)->pParameterList) {
+    FOREACH(pParam, pLogic->pParameterList) {
       if (!isCondition(pParam)) {
         SNode* pIsTrue = NULL;
         if (TSDB_CODE_SUCCESS != rewriteIsTrue(pParam, &pIsTrue)) {
@@ -1012,13 +1027,15 @@ static void replaceSetOpWithChild(SNode** ppStmt, SSetOperator* pSetOp, SNode* p
 }
 
 
-static int32_t pruneEmptyUnionAllBranches(SNode** ppStmt);
+static int32_t pruneEmptyUnionAllBranches(SCalcConstContext* pCxt,
+                                          SNode** ppStmt);
 
-static int32_t pruneEmptyUnionAllBranchesInList(SNodeList* pStmts) {
+static int32_t pruneEmptyUnionAllBranchesInList(SCalcConstContext* pCxt,
+                                                SNodeList* pStmts) {
   int32_t code = TSDB_CODE_SUCCESS;
   SNode*  pStmt = NULL;
   FOREACH(pStmt, pStmts) {
-    code = pruneEmptyUnionAllBranches(&cell->pNode);
+    code = pruneEmptyUnionAllBranches(pCxt, &cell->pNode);
     if (TSDB_CODE_SUCCESS != code) {
       break;
     }
@@ -1026,7 +1043,8 @@ static int32_t pruneEmptyUnionAllBranchesInList(SNodeList* pStmts) {
   return code;
 }
 
-static int32_t pruneEmptyUnionAllBranches(SNode** ppStmt) {
+static int32_t pruneEmptyUnionAllBranches(SCalcConstContext* pCxt,
+                                          SNode** ppStmt) {
   if (NULL == ppStmt || NULL == *ppStmt) {
     return TSDB_CODE_SUCCESS;
   }
@@ -1034,24 +1052,30 @@ static int32_t pruneEmptyUnionAllBranches(SNode** ppStmt) {
   switch (nodeType(*ppStmt)) {
     case QUERY_NODE_SELECT_STMT: {
       SSelectStmt* pSelect = (SSelectStmt*)*ppStmt;
-      int32_t code = pruneEmptyUnionAllBranches(&pSelect->pFromTable);
+      int32_t code = pruneEmptyUnionAllBranches(pCxt, &pSelect->pFromTable);
       if (TSDB_CODE_SUCCESS == code && pSelect->pSubQueries) {
-        code = pruneEmptyUnionAllBranchesInList(pSelect->pSubQueries);
+        code = pruneEmptyUnionAllBranchesInList(pCxt, pSelect->pSubQueries);
       }
       return code;
     }
-    case QUERY_NODE_TEMP_TABLE:
-      return pruneEmptyUnionAllBranches(&((STempTableNode*)*ppStmt)->pSubquery);
+    case QUERY_NODE_TEMP_TABLE: {
+      STempTableNode* pTable = (STempTableNode*)*ppStmt;
+      return pruneEmptyUnionAllBranches(pCxt, &pTable->pSubquery);
+    }
     case QUERY_NODE_JOIN_TABLE: {
       SJoinTableNode* pJoin = (SJoinTableNode*)*ppStmt;
-      int32_t code = pruneEmptyUnionAllBranches(&pJoin->pLeft);
+      int32_t code = pruneEmptyUnionAllBranches(pCxt, &pJoin->pLeft);
       if (TSDB_CODE_SUCCESS == code) {
-        code = pruneEmptyUnionAllBranches(&pJoin->pRight);
+        code = pruneEmptyUnionAllBranches(pCxt, &pJoin->pRight);
       }
       return code;
     }
-    case QUERY_NODE_EXPLAIN_STMT:
-      return pruneEmptyUnionAllBranches(&((SExplainStmt*)*ppStmt)->pQuery);
+    case QUERY_NODE_INSERT_STMT:
+      return pruneEmptyUnionAllBranches(pCxt, &((SInsertStmt*)*ppStmt)->pQuery);
+    case QUERY_NODE_EXPLAIN_STMT: {
+      SExplainStmt* pExplain = (SExplainStmt*)*ppStmt;
+      return pruneEmptyUnionAllBranches(pCxt, &pExplain->pQuery);
+    }
     case QUERY_NODE_SET_OPERATOR:
       break;
     default:
@@ -1063,16 +1087,16 @@ static int32_t pruneEmptyUnionAllBranches(SNode** ppStmt) {
   if (pSetOp->pOperands != NULL) {
     for (SListCell* pCell = pSetOp->pOperands->pHead; TSDB_CODE_SUCCESS == code && pCell != NULL;
          pCell = pCell->pNext) {
-      code = pruneEmptyUnionAllBranches(&pCell->pNode);
+      code = pruneEmptyUnionAllBranches(pCxt, &pCell->pNode);
     }
   } else {
-    code = pruneEmptyUnionAllBranches(&pSetOp->pLeft);
+    code = pruneEmptyUnionAllBranches(pCxt, &pSetOp->pLeft);
     if (TSDB_CODE_SUCCESS == code) {
-      code = pruneEmptyUnionAllBranches(&pSetOp->pRight);
+      code = pruneEmptyUnionAllBranches(pCxt, &pSetOp->pRight);
     }
   }
   if (TSDB_CODE_SUCCESS == code && pSetOp->pSubQueries) {
-    code = pruneEmptyUnionAllBranchesInList(pSetOp->pSubQueries);
+    code = pruneEmptyUnionAllBranchesInList(pCxt, pSetOp->pSubQueries);
   }
   if (TSDB_CODE_SUCCESS != code) {
     return code;
@@ -1098,6 +1122,8 @@ static int32_t pruneEmptyUnionAllBranches(SNode** ppStmt) {
     SNode* pOperand = NULL;
     WHERE_EACH(pOperand, pSetOp->pOperands) {
       if (isEmptyResultQuery(pOperand)) {
+        code = validateDiscardedWindowOffsets(pCxt, pOperand);
+        if (TSDB_CODE_SUCCESS != code) return code;
         ERASE_NODE(pSetOp->pOperands);
       } else {
         WHERE_NEXT;
@@ -1111,8 +1137,11 @@ static int32_t pruneEmptyUnionAllBranches(SNode** ppStmt) {
     bool leftEmpty = isEmptyResultQuery(pSetOp->pLeft);
     bool rightEmpty = isEmptyResultQuery(pSetOp->pRight);
     if (leftEmpty != rightEmpty) {
-      replaceSetOpWithChild(ppStmt, pSetOp, leftEmpty ? pSetOp->pRight : pSetOp->pLeft,
-                            leftEmpty ? pSetOp->pLeft : pSetOp->pRight);
+      SNode* pDrop = leftEmpty ? pSetOp->pLeft : pSetOp->pRight;
+      SNode* pKeep = leftEmpty ? pSetOp->pRight : pSetOp->pLeft;
+      code = validateDiscardedWindowOffsets(pCxt, pDrop);
+      if (TSDB_CODE_SUCCESS != code) return code;
+      replaceSetOpWithChild(ppStmt, pSetOp, pKeep, pDrop);
     }
   }
   return TSDB_CODE_SUCCESS;
@@ -1123,8 +1152,7 @@ static void resetProjectNullTypeImpl(SNodeList* pProjects) {
   FOREACH(pProj, pProjects) {
     SExprNode* pExpr = (SExprNode*)pProj;
     if (TSDB_DATA_TYPE_NULL == pExpr->resType.type) {
-      pExpr->resType.type = TSDB_DATA_TYPE_VARCHAR;
-      pExpr->resType.bytes = VARSTR_HEADER_SIZE;
+      pExpr->resType = getProjectionResultType(pExpr->resType);
       if (QUERY_NODE_VALUE == nodeType(pExpr)) {
         ((SValueNode*)pExpr)->isNull = true;
       }
@@ -1149,7 +1177,22 @@ static void resetProjectNullType(SNode* pStmt) {
   }
 }
 
+static SNode* queryBody(SNode* pStmt) {
+  if (NULL == pStmt) {
+    return NULL;
+  }
+  switch (nodeType(pStmt)) {
+    case QUERY_NODE_EXPLAIN_STMT:
+      return queryBody(((SExplainStmt*)pStmt)->pQuery);
+    case QUERY_NODE_INSERT_STMT:
+      return queryBody(((SInsertStmt*)pStmt)->pQuery);
+    default:
+      return pStmt;
+  }
+}
+
 static SNodeList** querySubqueries(SNode* pStmt) {
+  pStmt = queryBody(pStmt);
   if (NULL == pStmt) {
     return NULL;
   }
@@ -1158,10 +1201,6 @@ static SNodeList** querySubqueries(SNode* pStmt) {
       return &((SSelectStmt*)pStmt)->pSubQueries;
     case QUERY_NODE_SET_OPERATOR:
       return &((SSetOperator*)pStmt)->pSubQueries;
-    case QUERY_NODE_EXPLAIN_STMT:
-      return querySubqueries(((SExplainStmt*)pStmt)->pQuery);
-    case QUERY_NODE_INSERT_STMT:
-      return querySubqueries(((SInsertStmt*)pStmt)->pQuery);
     default:
       return NULL;
   }
@@ -1425,14 +1464,20 @@ static int32_t pruneUnusedSubqueries(SCalcConstContext* pCxt, SNode* pRoot) {
   memset(pCxt->pSubqueryMap, -1, count * sizeof(int32_t));
   rewriteQueryExpressions(pRoot, markLiveSubquery, pCxt);
   int32_t retained = 0;
-  for (int32_t i = 0; i < count; ++i) {
-    if (pCxt->pSubqueryMap[i] >= 0) {
-      pCxt->pSubqueryMap[i] = retained++;
-    }
-  }
-  rewriteQueryExpressions(pRoot, remapSubquery, pCxt);
   int32_t index = 0;
   SNode* pSubquery = NULL;
+  FOREACH(pSubquery, pCxt->pSubQueries) {
+    if (TSDB_CODE_SUCCESS != pCxt->code) break;
+    if (pCxt->pSubqueryMap[index] < 0) {
+      pCxt->code = validateDiscardedWindowOffsets(pCxt, pSubquery);
+    } else {
+      pCxt->pSubqueryMap[index] = retained++;
+    }
+    ++index;
+  }
+  if (TSDB_CODE_SUCCESS != pCxt->code) goto _return;
+  rewriteQueryExpressions(pRoot, remapSubquery, pCxt);
+  index = 0;
   FOREACH(pSubquery, pCxt->pSubQueries) {
     if (pCxt->pSubqueryMap[index++] >= 0) {
       rewriteQueryExpressions(pSubquery, remapSubquery, pCxt);
@@ -1448,32 +1493,150 @@ static int32_t pruneUnusedSubqueries(SCalcConstContext* pCxt, SNode* pRoot) {
       WHERE_NEXT;
     }
   }
+
+_return:
   taosMemoryFreeClear(pCxt->pSubqueryMap);
   return pCxt->code;
 }
 
-int32_t calculateConstant(SParseContext* pParseCxt, SQuery* pQuery) {
+static int32_t validateDeferredWindowOffsets(SCalcConstContext* pCalcCxt,
+                                             const SNode* pRoot) {
+  if (pCalcCxt->pPlanCxt != NULL) {
+    return qValidateWindowJoinOffsets(pCalcCxt->pPlanCxt, pRoot);
+  }
+  SParseContext* pCxt = pCalcCxt->pParseCxt;
+  const SPlanContext plan = {.queryId = pCxt->requestId,
+                             .acctId = pCxt->acctId,
+                             .mgmtEpSet = pCxt->mgmtEpSet,
+                             .topicQuery = pCxt->topicQuery,
+                             .pMsg = pCxt->pMsg,
+                             .msgLen = pCxt->msgLen,
+                             .pUser = pCxt->pUser,
+                             .userId = pCxt->userId,
+                             .sysInfo = pCxt->enableSysInfo,
+                             .privInfo = pCxt->privInfo,
+                             .timezone = pCxt->timezone,
+                             .firstDayOfWeek = pCxt->firstDayOfWeek,
+                             .charsetCxt = pCxt->charsetCxt};
+  return qValidateWindowJoinOffsets(&plan, pRoot);
+}
+
+static bool mayHaveInvalidWindowOffset(const SNode* pStmt) {
+  if (NULL == pStmt) return false;
+  switch (nodeType(pStmt)) {
+    case QUERY_NODE_SELECT_STMT:
+      return mayHaveInvalidWindowOffset(
+          ((const SSelectStmt*)pStmt)->pFromTable);
+    case QUERY_NODE_SET_OPERATOR: {
+      const SSetOperator* pSetOp = (const SSetOperator*)pStmt;
+      if (NULL == pSetOp->pOperands) {
+        return mayHaveInvalidWindowOffset(pSetOp->pLeft) ||
+               mayHaveInvalidWindowOffset(pSetOp->pRight);
+      }
+      SNode* pOperand = NULL;
+      FOREACH(pOperand, pSetOp->pOperands) {
+        if (mayHaveInvalidWindowOffset(pOperand)) {
+          return true;
+        }
+      }
+      return false;
+    }
+    case QUERY_NODE_TEMP_TABLE:
+      return mayHaveInvalidWindowOffset(
+          ((const STempTableNode*)pStmt)->pSubquery);
+    case QUERY_NODE_JOIN_TABLE: {
+      const SJoinTableNode* pJoin = (const SJoinTableNode*)pStmt;
+      if (IS_WINDOW_JOIN(pJoin->subType) && NULL == pJoin->addPrimCond &&
+          NULL != pJoin->pWindowOffset) {
+        const SWindowOffsetNode* pOffset =
+            (const SWindowOffsetNode*)pJoin->pWindowOffset;
+        SMsgBuf unused = {0};
+        // The coarsest precision checks units, and the finest checks overflow.
+        if (TSDB_CODE_SUCCESS != validateWindowJoinOffset(
+                pOffset, TSDB_TIME_PRECISION_MILLI, true, &unused) ||
+            TSDB_CODE_SUCCESS != validateWindowJoinOffset(
+                pOffset, TSDB_TIME_PRECISION_NANO, true, &unused)) {
+          return true;
+        }
+      }
+      return mayHaveInvalidWindowOffset(pJoin->pLeft) ||
+             mayHaveInvalidWindowOffset(pJoin->pRight);
+    }
+    default:
+      return false;
+  }
+}
+
+static EDealRes checkWindowSubqueryContext(SNode** ppNode, void* pContext) {
+  ENodeType type = nodeType(*ppNode);
+  if (NULL != subqueryIndex(*ppNode) || QUERY_NODE_OUTER_REF == type ||
+      QUERY_NODE_CORRELATION_PARAM == type ||
+      QUERY_NODE_CORRELATION_PARAM_BINDING == type) {
+    ((SCalcConstContext*)pContext)->needsSubqueryContext = true;
+    return DEAL_RES_END;
+  }
+  return DEAL_RES_CONTINUE;
+}
+
+static int32_t validateDiscardedWindowOffsets(SCalcConstContext* pCxt,
+                                              SNode* pStmt) {
+  if (!pCxt->checkDeferredWindowOffsets) return TSDB_CODE_SUCCESS;
+  SNode* pRoot = queryBody(pCxt->pQuery->pRoot);
+  pStmt = queryBody(pStmt);
+  bool needsPlan = mayHaveInvalidWindowOffset(pStmt);
+  if (pStmt == pRoot && !needsPlan) {
+    SNode* pSubquery = NULL;
+    FOREACH(pSubquery, pCxt->pSubQueries) {
+      if (mayHaveInvalidWindowOffset(pSubquery)) {
+        needsPlan = true;
+        break;
+      }
+    }
+  }
+  if (!needsPlan) return TSDB_CODE_SUCCESS;
+
+  // Shared subquery indexes and correlation bindings belong to the root.
+  if (pStmt != pRoot && LIST_LENGTH(pCxt->pSubQueries) > 0) {
+    SCalcConstContext branch = *pCxt;
+    rewriteQueryExpressions(pStmt, checkWindowSubqueryContext, &branch);
+    if (branch.needsSubqueryContext) pStmt = pRoot;
+  }
+  int32_t code = validateDeferredWindowOffsets(pCxt, pStmt);
+  if (TSDB_CODE_SUCCESS == code && pStmt == pRoot) {
+    pCxt->checkDeferredWindowOffsets = false;
+  }
+  return code;
+}
+
+int32_t calculateConstant(SParseContext* pParseCxt, SQuery* pQuery,
+                          const SPlanContext* pPlanCxt) {
   SNodeList** ppSubQueries = querySubqueries(pQuery->pRoot);
   SCalcConstContext cxt = {.pParseCxt = pParseCxt,
+                           .pPlanCxt = pPlanCxt,
+                           .pQuery = pQuery,
                            .msgBuf.buf = pParseCxt->pMsg,
                            .msgBuf.len = pParseCxt->msgLen,
                            .code = TSDB_CODE_SUCCESS,
+                           .checkDeferredWindowOffsets =
+                               pQuery->execMode == QUERY_EXEC_MODE_SCHEDULE ||
+                               NULL != pPlanCxt,
                            .pSubQueries = ppSubQueries ? *ppSubQueries : NULL};
 
-  int32_t code = TSDB_CODE_SUCCESS;
-
+  int32_t code = calcConstQuery(&cxt, pQuery->pRoot, false);
   if (TSDB_CODE_SUCCESS == code) {
-    code = calcConstQuery(&cxt, pQuery->pRoot, false);
+    code = pruneEmptyUnionAllBranches(&cxt, &pQuery->pRoot);
   }
-  if (TSDB_CODE_SUCCESS == code) {
-    code = pruneEmptyUnionAllBranches(&pQuery->pRoot);
+  bool emptyResult = TSDB_CODE_SUCCESS == code &&
+                     isEmptyResultQuery(pQuery->pRoot);
+  if (emptyResult) {
+    code = validateDiscardedWindowOffsets(&cxt, pQuery->pRoot);
   }
   if (TSDB_CODE_SUCCESS == code) {
     code = pruneUnusedSubqueries(&cxt, pQuery->pRoot);
   }
   if (TSDB_CODE_SUCCESS == code) {
     resetProjectNullType(pQuery->pRoot);
-    if (isEmptyResultQuery(pQuery->pRoot)) {
+    if (emptyResult) {
       pQuery->execMode = QUERY_EXEC_MODE_EMPTY_RESULT;
     }
   }

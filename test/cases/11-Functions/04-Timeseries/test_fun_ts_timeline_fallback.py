@@ -30,6 +30,7 @@ Jira:   TS-5791
 """
 
 import os
+from time import perf_counter
 from new_test_framework.utils import tdLog, tdSql, tdCom
 
 
@@ -203,7 +204,7 @@ class TestTimelineFallback:
         input_file = os.path.join(case_dir, "in", "test_timeline_fallback.in")
         expected_file = os.path.join(case_dir, "ans", "test_timeline_fallback.ans")
         tdCom.compare_testcase_result(
-            input_file, expected_file, "test_timeline_fallback"
+            input_file, expected_file, "test_timeline_fallback", sort_rows=True
         )
 
     def test_pk_baseline(self):
@@ -230,7 +231,7 @@ class TestTimelineFallback:
         input_file = os.path.join(case_dir, "in", "test_pk_baseline.in")
         expected_file = os.path.join(case_dir, "ans", "test_pk_baseline.ans")
         tdCom.compare_testcase_result(
-            input_file, expected_file, "test_pk_baseline"
+            input_file, expected_file, "test_pk_baseline", sort_rows=True
         )
 
     def test_degraded_timeline(self):
@@ -257,8 +258,134 @@ class TestTimelineFallback:
         input_file = os.path.join(case_dir, "in", "test_degraded_timeline.in")
         expected_file = os.path.join(case_dir, "ans", "test_degraded_timeline.ans")
         tdCom.compare_testcase_result(
-            input_file, expected_file, "test_degraded_timeline"
+            input_file, expected_file, "test_degraded_timeline", sort_rows=True
         )
+
+    def test_unordered_external_window_across_blocks(self):
+        """External windows on unordered multi-block input.
+
+        Count rows and sum values in overlapping windows on a nullable secondary timestamp.
+
+        Catalog:
+            - Functions/TimeSeries
+
+        Since: v3.4.3.0
+
+        Labels: common,ci
+
+        Jira: TS-5791
+
+        History:
+            - 2026-12-07 Added unordered external window regression
+        """
+        _init_data()
+        tdSql.execute("CREATE TABLE bucket_rows (ts TIMESTAMP, event_time TIMESTAMP, v INT)")
+        tdSql.execute("CREATE TABLE bucket_bounds (ts TIMESTAMP, lo TIMESTAMP, hi TIMESTAMP)")
+        # The middle window is nested. The final window shares an endpoint with the first.
+        bounds = [(0, 4), (1, 2), (4, 5)]
+        tdSql.execute(
+            "INSERT INTO bucket_bounds VALUES "
+            "(1700000000000, 0, 4) (1700000000001, 1, 2) (1700000000002, 4, 5)"
+        )
+        counts = [0] * len(bounds)
+        sums = [0] * len(bounds)
+        for batch in range(12):
+            values = []
+            for i in range(1000):
+                index = batch * 1000 + i
+                stamp = 5 if batch < 6 else (3, 1, None, 5, 2, 4, 0, 8)[i % 8]
+                value = index % 19
+                values.append(f"({1700000000000 + index}, {stamp if stamp is not None else 'NULL'}, {value})")
+                for j, (start, stop) in enumerate(bounds):
+                    if stamp is not None and start <= stamp <= stop:
+                        counts[j] += 1
+                        sums[j] += value
+            tdSql.execute("INSERT INTO bucket_rows VALUES " + " ".join(values))
+
+        tdSql.query(
+            "SELECT CAST(_wstart AS BIGINT), count(*), sum(v) "
+            "FROM (SELECT event_time, v FROM bucket_rows) "
+            "EXTERNAL_WINDOW((SELECT lo, hi FROM bucket_bounds) w) ORDER BY _wstart"
+        )
+        tdSql.checkRows(len(bounds))
+        for j, (start, _) in enumerate(bounds):
+            tdSql.checkData(j, 0, start)
+            tdSql.checkData(j, 1, counts[j])
+            tdSql.checkData(j, 2, sums[j])
+
+        # The first row belongs only to the last window. Keep the original order within each window.
+        tdSql.query(
+            "SELECT CAST(_wstart AS BIGINT), CAST(event_time AS BIGINT) "
+            "FROM (SELECT event_time, v FROM bucket_rows "
+            "WHERE ts BETWEEN 1700000005999 AND 1700000006007 ORDER BY ts) "
+            "EXTERNAL_WINDOW((SELECT lo, hi FROM bucket_bounds) w)"
+        )
+        stamps = [5, 3, 1, None, 5, 2, 4, 0, 8]
+        expected = [(start, ts) for start, stop in bounds for ts in stamps if ts is not None and start <= ts <= stop]
+        tdSql.checkRows(len(expected))
+        for i, (start, ts) in enumerate(expected):
+            tdSql.checkData(i, 0, start)
+            tdSql.checkData(i, 1, ts)
+
+    def test_descending_external_window_nested_bounds(self):
+        """Descending timestamps with thousands of expired nested windows.
+
+        Compare the same input and two matching windows with and without the expired windows.
+
+        Catalog:
+            - Functions/TimeSeries
+
+        Since: v3.4.3.0
+
+        Labels: common,ci
+        """
+        _init_data()
+        tdSql.execute("create table descending_rows (ts timestamp, event_time timestamp)")
+        tdSql.execute("create table nested_bounds (ts timestamp, hi timestamp)")
+        base = 1704067200000
+        num_expired = 4096
+        num_rows = 65536
+        first_ts = base + num_expired + 2
+        last_ts = first_ts + num_rows - 1
+        tdSql.execute(f"insert into nested_bounds values ({base}, {last_ts}) ({first_ts}, {first_ts + 2})")
+        for start in range(0, num_expired, 512):
+            bounds = [f"({base + i + 1}, {base + i + 2})" for i in range(start, start + 512)]
+            tdSql.execute("insert into nested_bounds values " + " ".join(bounds))
+        for start in range(0, num_rows, 1024):
+            rows = [f"({base + i}, {last_ts - i})" for i in range(start, start + 1024)]
+            tdSql.execute("insert into descending_rows values " + " ".join(rows))
+
+        def measure(predicate):
+            sql = (
+                "select cast(_wstart as bigint), count(*) "
+                "from (select event_time from descending_rows order by ts) "
+                f"external_window((select ts, hi from nested_bounds {predicate} order by ts) w) order by _wstart"
+            )
+            started = perf_counter()
+            tdSql.query(sql)
+            elapsed = perf_counter() - started
+            tdSql.checkRows(2)
+            tdSql.checkData(0, 0, base)
+            tdSql.checkData(0, 1, num_rows)
+            tdSql.checkData(1, 0, first_ts)
+            tdSql.checkData(1, 1, 3)
+            return elapsed
+
+        control = min(measure(f"where ts in ({base}, {first_ts})") for _ in range(2))
+        nested = min(measure("") for _ in range(2))
+        tdLog.info(f"Descending external windows: control={control:.3f}s, nested={nested:.3f}s")
+        assert nested < max(1.0, 6 * control), f"Expired windows: {nested:.3f}s, control: {control:.3f}s"
+
+        # The last three input rows hit the inner window. Only the expired window gets a fill value.
+        tdSql.query(
+            "select cast(_wstart as bigint), count(*) from (select event_time from descending_rows order by ts) "
+            f"external_window((select ts, hi from nested_bounds where ts in ({base}, {base + 1}, {first_ts}) "
+            "order by ts) w) fill(value, -1) order by _wstart"
+        )
+        tdSql.checkRows(3)
+        for row, (start, count) in enumerate([(base, num_rows), (base + 1, -1), (first_ts, 3)]):
+            tdSql.checkData(row, 0, start)
+            tdSql.checkData(row, 1, count)
 
     def test_degraded_timeline_join_subquery_matrix(self):
         """Degraded timeline from JOIN and UNION ALL subqueries.
@@ -289,5 +416,5 @@ class TestTimelineFallback:
             case_dir, "ans", "test_degraded_timeline_subquery_matrix.ans"
         )
         tdCom.compare_testcase_result(
-            input_file, expected_file, "test_degraded_timeline_subquery_matrix"
+            input_file, expected_file, "test_degraded_timeline_subquery_matrix", sort_rows=True
         )

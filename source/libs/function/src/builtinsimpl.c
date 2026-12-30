@@ -33,12 +33,14 @@
 #include "tdigest.h"
 #include "tfunctionInt.h"
 #include "tglobal.h"
+#include "thash.h"
 #include "thistogram.h"
 #include "tpercentile.h"
 #include "spillDistinctSet.h"
 #include "tsimplehash.h"
 #include "ttime.h"
 #include "ttypes.h"
+#include "wideInteger.h"
 
 bool ignoreNegative(int8_t ignoreOption) { return (ignoreOption & 0x1) == 0x1; }
 bool ignoreNull(int8_t ignoreOption) { return (ignoreOption & 0x2) == 0x2; }
@@ -105,16 +107,26 @@ typedef enum {
     }                                                                    \
   } while (0)
 
-#define LIST_ADD_N(_res, _col, _start, _rows, _t, numOfElem)  \
-  do {                                                        \
-    _t* d = (_t*)(_col->pData);                               \
-    for (int32_t i = (_start); i < (_rows) + (_start); ++i) { \
-      if (((_col)->hasNull) && colDataIsNull_f(_col, i)) {    \
-        continue;                                             \
-      };                                                      \
-      (_res) += (d)[i];                                       \
-      (numOfElem)++;                                          \
-    }                                                         \
+#define LIST_ADD_N(_res, _col, _start, _rows, _t, numOfElem)                  \
+  do {                                                                        \
+    _t*        d = (_t*)(_col->pData);                                        \
+    int32_t    start_ = (_start);                                             \
+    int32_t    end_ = start_ + (_rows);                                       \
+    bool       hasNull_ = (_col)->hasNull;                                    \
+    if (!hasNull_) {                                                          \
+      for (int32_t i = start_; i < end_; ++i) {                               \
+        (_res) += (d)[i];                                                     \
+        (numOfElem)++;                                                        \
+      }                                                                       \
+    } else {                                                                  \
+      for (int32_t i = start_; i < end_; ++i) {                               \
+        if (colDataIsNull_f(_col, i)) {                                       \
+          continue;                                                           \
+        }                                                                     \
+        (_res) += (d)[i];                                                     \
+        (numOfElem)++;                                                        \
+      }                                                                       \
+    }                                                                         \
   } while (0)
 
 #define LIST_ADD_DECIMAL_N(_res, _col, _start, _rows, _t, numOfElem)                                  \
@@ -741,8 +753,28 @@ int32_t functionFinalizeWithResultBuf(SqlFunctionCtx* pCtx, SSDataBlock* pBlock,
   return code;
 }
 
+// A constant decimal argument keeps the data path: the executor's constant SMA statistics
+// do not describe decimal sums, so the argument must be materialized per row instead of
+// being answered from a one-row SMA block.
+static bool funcHasDecimalConstParam(const SFunctionNode* pFunc) {
+  if (pFunc == NULL || pFunc->pParameterList == NULL) {
+    return false;
+  }
+  SNode* pParam = NULL;
+  FOREACH(pParam, pFunc->pParameterList) {
+    if (QUERY_NODE_VALUE == nodeType(pParam) &&
+        IS_DECIMAL_TYPE(((const SValueNode*)pParam)->node.resType.type)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 EFuncDataRequired countDataRequired(SFunctionNode* pFunc, STimeWindow* pTimeWindow) {
   if (pFunc != NULL && pFunc->isDistinct) {
+    return FUNC_DATA_REQUIRED_DATA_LOAD;
+  }
+  if (funcHasDecimalConstParam(pFunc)) {
     return FUNC_DATA_REQUIRED_DATA_LOAD;
   }
 
@@ -815,9 +847,10 @@ static int32_t countDistinctRows(SqlFunctionCtx* pCtx) {
   if (pState->pSet == NULL) {
     // One set per result row, so keep pages small when the query has windows or groups.
     int64_t threshold = pCtx->hasWindowOrGroup ? DISTINCT_PER_ROW_MEM_THRESHOLD : 0;
-    int32_t code = spillDistinctSetCreateWithBuf(&pState->pSet, pCol->info.type, pCol->info.bytes,
-                                                 threshold, pCtx->hasWindowOrGroup,
-                                                 "countDistinct", &pCtx->pDistinctBuf);
+    int32_t code = spillDistinctCountSetCreate(&pState->pSet, pCol->info.type,
+                                               pCol->info.bytes, threshold,
+                                               pCtx->hasWindowOrGroup,
+                                               &pCtx->pDistinctBuf);
     if (code != TSDB_CODE_SUCCESS) {
       return code;
     }
@@ -832,7 +865,12 @@ static int32_t countDistinctRows(SqlFunctionCtx* pCtx) {
     char*   pData = colDataGetData(pCol, i);
     int32_t keyLen = distinctKeyLen(pCol, pData);
     bool    isNew = false;
-    int32_t code = spillDistinctSetAdd(pState->pSet, pData, keyLen, &isNew);
+    SCompactHashKey key;
+    int32_t code = taosEncodeHashKey(pData, keyLen, 0, &key);
+    if (code == TSDB_CODE_SUCCESS) {
+      code = spillDistinctSetAdd(pState->pSet, key.data, (int32_t)key.len,
+                                 &isNew);
+    }
     if (code != TSDB_CODE_SUCCESS) {
       spillDistinctSetDestroy(pState->pSet);
       pState->pSet = NULL;
@@ -1252,7 +1290,7 @@ static bool funcNotSupportStringSma(SFunctionNode* pFunc) {
 }
 
 EFuncDataRequired statisDataRequired(SFunctionNode* pFunc, STimeWindow* pTimeWindow) {
-  if (funcNotSupportStringSma(pFunc)) {
+  if (funcNotSupportStringSma(pFunc) || funcHasDecimalConstParam(pFunc)) {
     return FUNC_DATA_REQUIRED_DATA_LOAD;
   }
   return FUNC_DATA_REQUIRED_SMA_LOAD;
@@ -3482,10 +3520,8 @@ static int32_t firstlastSaveTupleData(const SSDataBlock* pSrcBlock, int32_t rowI
   return code;
 }
 
-int32_t getFuncInputBufferError(SqlFunctionCtx* ctx, int32_t valueBytes,
-                                int32_t pkBytes) {
-  if (ctx == NULL) return TSDB_CODE_QRY_NOT_ENOUGH_BUFFER;
-  const SColumnNode* col = getFuncParamCol(ctx, 0);
+static int32_t columnBufferError(SqlFunctionCtx* ctx, const SColumnNode* col,
+                                 int32_t valueBytes) {
   if (!isPhysicalSchemaColumn(col)) {
     return TSDB_CODE_QRY_NOT_ENOUGH_BUFFER;
   }
@@ -3500,6 +3536,15 @@ int32_t getFuncInputBufferError(SqlFunctionCtx* ctx, int32_t valueBytes,
            tstrerror(code));
     return TSDB_CODE_TDB_INVALID_TABLE_SCHEMA_VER;
   }
+  return TSDB_CODE_QRY_NOT_ENOUGH_BUFFER;
+}
+
+int32_t getFuncInputBufferError(SqlFunctionCtx* ctx, int32_t valueBytes,
+                                int32_t pkBytes) {
+  const SColumnNode* col = getFuncParamCol(ctx, 0);
+  if (!isPhysicalSchemaColumn(col)) return TSDB_CODE_QRY_NOT_ENOUGH_BUFFER;
+  int32_t err = columnBufferError(ctx, col, valueBytes);
+  if (err != TSDB_CODE_QRY_NOT_ENOUGH_BUFFER) return err;
   SNodeList* params = getFuncParamList(ctx);
   const SColumnNode* pkCol = ctx->hasPrimaryKey && LIST_LENGTH(params) > 1
                                 ? getFuncParamCol(ctx, LIST_LENGTH(params) - 1)
@@ -4178,13 +4223,26 @@ int32_t firstLastPartialFinalize(SqlFunctionCtx* pCtx, SSDataBlock* pBlock) {
   SResultRowEntryInfo* pEntryInfo = GET_RES_INFO(pCtx);
   SFirstLastRes*       pRes = GET_ROWCELL_INTERBUF(pEntryInfo);
 
+  int32_t          slotId = pCtx->pExpr->base.resSchema.slotId;
+  SColumnInfoData* pCol = taosArrayGet(pBlock->pDataBlock, slotId);
+  if (NULL == pCol) {
+    return TSDB_CODE_OUT_OF_RANGE;
+  }
+
+  if (pEntryInfo->numOfRes == 0) {
+    colDataSetNULL(pCol, pBlock->info.rows);
+    return setNullSelectivityValue(pCtx, pBlock, pBlock->info.rows);
+  }
+
   int32_t stateCap = pCtx->resDataInfo.interBufSize - (int32_t)sizeof(SFirstLastRes);
   if (pRes->bytes < 0 || pRes->pkBytes < 0 || stateCap < 0 ||
       (int64_t)pRes->bytes + pRes->pkBytes > stateCap) {
     return TSDB_CODE_QRY_INVALID_INPUT;
   }
   int64_t resultBytes64 = (int64_t)sizeof(SFirstLastRes) + pRes->bytes + pRes->pkBytes;
-  if (resultBytes64 <= 0 || resultBytes64 > pCtx->resDataInfo.interBufSize || resultBytes64 > INT32_MAX) {
+  // VarDataLenT is 16-bit; reject states that would be truncated on serialize.
+  if (resultBytes64 <= 0 || resultBytes64 > pCtx->resDataInfo.interBufSize || resultBytes64 > INT32_MAX ||
+      resultBytes64 > UINT16_MAX) {
     return TSDB_CODE_QRY_INVALID_INPUT;
   }
   int32_t resultBytes = (int32_t)resultBytes64;
@@ -4198,24 +4256,12 @@ int32_t firstLastPartialFinalize(SqlFunctionCtx* pCtx, SSDataBlock* pBlock) {
 
   varDataSetLen(res, resultBytes);
 
-  int32_t          slotId = pCtx->pExpr->base.resSchema.slotId;
-  SColumnInfoData* pCol = taosArrayGet(pBlock->pDataBlock, slotId);
-  if (NULL == pCol) {
+  code = colDataSetVal(pCol, pBlock->info.rows, res, false);
+  if (TSDB_CODE_SUCCESS != code) {
     taosMemoryFree(res);
-    return TSDB_CODE_OUT_OF_RANGE;
+    return code;
   }
-
-  if (pEntryInfo->numOfRes == 0) {
-    colDataSetNULL(pCol, pBlock->info.rows);
-    code = setNullSelectivityValue(pCtx, pBlock, pBlock->info.rows);
-  } else {
-    code = colDataSetVal(pCol, pBlock->info.rows, res, false);
-    if (TSDB_CODE_SUCCESS != code) {
-      taosMemoryFree(res);
-      return code;
-    }
-    code = setSelectivityValue(pCtx, pBlock, &pRes->pos, pBlock->info.rows);
-  }
+  code = setSelectivityValue(pCtx, pBlock, &pRes->pos, pBlock->info.rows);
   taosMemoryFree(res);
   return code;
 }
@@ -6110,6 +6156,25 @@ static int32_t fillNextWriteValue(SqlFunctionCtx* pCtx, const char* pData, int32
   return colDataSetVal(pOutput, pos, pData, false);
 }
 
+int32_t fillForwardSeed(SqlFunctionCtx* ctx, const SDataType* type, const char* data, int64_t ts) {
+  TAOS_CHECK_RETURN(fillforwardFunctionSetup(ctx, ctx->resultInfo));
+  SFillforwardInfo* info = GET_ROWCELL_INTERBUF(ctx->resultInfo);
+  return fillPrevValueSet(&info->value, type, data, ts);
+}
+
+int32_t fillNextResolveSeed(SqlFunctionCtx* ctx, SColumnInfoData* output, const char* data, int64_t ts) {
+  SFillNextInfo* info = GET_ROWCELL_INTERBUF(ctx->resultInfo);
+  for (int32_t k = info->pendingHead; k < taosArrayGetSize(info->pPending); ++k) {
+    SFillNextPending* pending = taosArrayGet(info->pPending, k);
+    bool valid = false;
+    TAOS_CHECK_RETURN(fillSpanContains(&info->span, pending->rowTs, info->span.range.hasSpan ? ts : 0, &valid));
+    if (valid) TAOS_CHECK_RETURN(colDataSetVal(output, pending->pos, data, false));
+  }
+  taosArrayClear(info->pPending);
+  info->pendingHead = 0;
+  return TSDB_CODE_SUCCESS;
+}
+
 // NEXT is a forward-looking fill: a row whose source is NULL is written as a
 // temporary NULL and its output position is queued in pPending.  The first
 // non-NULL value seen later (in this or a later input block) fills every queued
@@ -6281,6 +6346,629 @@ int32_t fillnextFunctionByRow(SArray* pCtxArray) {
   }
 
 _exit:
+  for (int32_t i = 0; i < colNum; ++i) {
+    SqlFunctionCtx* pCtx = *(SqlFunctionCtx**)taosArrayGet(pCtxArray, i);
+    if (!pCtx) {
+      break;
+    }
+    if (!code) {
+      pCtx->resultInfo->numOfRes = numOfElems;
+    }
+  }
+
+  if (pRows) {
+    taosArrayDestroy(pRows);
+    pRows = NULL;
+  }
+  return code;
+}
+
+// ---------------------------------------------------------------------------
+// TIME_ALIGN LINEAR interpolation.
+// Argument layout is fixed: fill_linear(src, ts, spanValue, spanUnit, tzName,
+// orderFlag).  spanUnit == 0 means no duration limit; the timestamp argument
+// is always present as the interpolation axis.  The function keeps the last
+// non-NULL endpoint and queues NULL output positions between two endpoints.
+// A new non-NULL endpoint interpolates the queued rows whose timestamps lie
+// strictly inside (t1, t2) and satisfy both duration bounds (predecessor from
+// t1, successor from the row timestamp).  Rows outside the interval or range
+// stay NULL and are dropped from the queue; queued rows without a following
+// endpoint stay NULL when the host publishes the held block.
+// ---------------------------------------------------------------------------
+static bool fillLinearTypeSupported(int8_t type) {
+  switch (type) {
+    case TSDB_DATA_TYPE_TINYINT:
+    case TSDB_DATA_TYPE_UTINYINT:
+    case TSDB_DATA_TYPE_SMALLINT:
+    case TSDB_DATA_TYPE_USMALLINT:
+    case TSDB_DATA_TYPE_INT:
+    case TSDB_DATA_TYPE_UINT:
+    case TSDB_DATA_TYPE_BIGINT:
+    case TSDB_DATA_TYPE_UBIGINT:
+    case TSDB_DATA_TYPE_FLOAT:
+    case TSDB_DATA_TYPE_DOUBLE:
+    case TSDB_DATA_TYPE_DECIMAL:
+    case TSDB_DATA_TYPE_DECIMAL64:
+    case TSDB_DATA_TYPE_TIMESTAMP:
+      return true;
+    default:
+      return false;
+  }
+}
+
+static int32_t fillLinearSpanSetup(SqlFunctionCtx* pCtx, SFillSpanInfo* pInfo) {
+  memset(pInfo, 0, sizeof(*pInfo));
+  if (pCtx->param == NULL || pCtx->numOfParams < 6 ||
+      pCtx->param[1].type != FUNC_PARAM_TYPE_COLUMN || pCtx->param[2].type != FUNC_PARAM_TYPE_VALUE ||
+      pCtx->param[3].type != FUNC_PARAM_TYPE_VALUE || pCtx->param[4].type != FUNC_PARAM_TYPE_VALUE ||
+      pCtx->param[5].type != FUNC_PARAM_TYPE_VALUE) {
+    return TSDB_CODE_FUNC_FUNTION_PARA_NUM;
+  }
+  int8_t orderFlag = (int8_t)pCtx->param[5].param.i;
+  pInfo->mono = (orderFlag & 0x1) != 0;
+  pInfo->desc = (orderFlag & 0x2) != 0;
+  int8_t unit = (int8_t)pCtx->param[3].param.i;
+  if (unit != 0) {
+    pInfo->range.hasSpan = true;
+    pInfo->range.amount = pCtx->param[2].param.i;
+    pInfo->range.unit = unit;
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+typedef union SFillLinearOutBuf {
+  Decimal128 d128;
+  Decimal64  d64;
+  double     d;
+  int64_t    i64[4];
+  char       bytes[32];
+} SFillLinearOutBuf;
+
+static Int256 fillLinearInt256FromUint64(uint64_t v) {
+  UInt128 lo;
+  makeUInt128(&lo, 0, v);
+  return makeInt256(int128Zero, lo);
+}
+
+static Int256 fillLinearInt256FromInt64(int64_t v) {
+  if (v >= 0) {
+    return fillLinearInt256FromUint64((uint64_t)v);
+  }
+  Int256 pos = fillLinearInt256FromUint64((uint64_t)(-(v + 1)) + 1);
+  return int256Negate(&pos);
+}
+
+static Int256 fillLinearInt256FromDecimal64Data(const char* data) {
+  Decimal64 dec;
+  memcpy(&dec, data, sizeof(dec));
+  return fillLinearInt256FromInt64(DECIMAL64_GET_VALUE(&dec));
+}
+
+static Int256 fillLinearInt256FromDecimal128Data(const char* data) {
+  Decimal128 dec;
+  memcpy(&dec, data, sizeof(dec));
+  uint64_t low = DECIMAL128_LOW_WORD(&dec);
+  uint64_t high = (uint64_t)DECIMAL128_HIGH_WORD(&dec);
+  bool     negative = (high & (UINT64_C(1) << 63)) != 0;
+  if (negative) {
+    uint64_t negLow = ~low + 1;
+    uint64_t negHigh = ~high;
+    if (negLow == 0) negHigh += 1;
+    low = negLow;
+    high = negHigh;
+  }
+  UInt128 mag;
+  makeUInt128(&mag, high, low);
+  Int256 res = makeInt256(int128Zero, mag);
+  if (negative) res = int256Negate(&res);
+  return res;
+}
+
+static bool fillLinearReadIntegerEndpoint(const char* data, int8_t type, Int256* out) {
+  switch (type) {
+    case TSDB_DATA_TYPE_TINYINT:
+      *out = fillLinearInt256FromInt64(GET_INT8_VAL(data));
+      return true;
+    case TSDB_DATA_TYPE_UTINYINT:
+      *out = fillLinearInt256FromUint64(GET_UINT8_VAL(data));
+      return true;
+    case TSDB_DATA_TYPE_SMALLINT:
+      *out = fillLinearInt256FromInt64(GET_INT16_VAL(data));
+      return true;
+    case TSDB_DATA_TYPE_USMALLINT:
+      *out = fillLinearInt256FromUint64(GET_UINT16_VAL(data));
+      return true;
+    case TSDB_DATA_TYPE_INT:
+      *out = fillLinearInt256FromInt64(GET_INT32_VAL(data));
+      return true;
+    case TSDB_DATA_TYPE_UINT:
+      *out = fillLinearInt256FromUint64(GET_UINT32_VAL(data));
+      return true;
+    case TSDB_DATA_TYPE_BIGINT:
+    case TSDB_DATA_TYPE_TIMESTAMP:
+      *out = fillLinearInt256FromInt64(GET_INT64_VAL(data));
+      return true;
+    case TSDB_DATA_TYPE_UBIGINT:
+      *out = fillLinearInt256FromUint64(GET_UINT64_VAL(data));
+      return true;
+    case TSDB_DATA_TYPE_DECIMAL64:
+      *out = fillLinearInt256FromDecimal64Data(data);
+      return true;
+    case TSDB_DATA_TYPE_DECIMAL:
+      *out = fillLinearInt256FromDecimal128Data(data);
+      return true;
+    default:
+      return false;
+  }
+}
+
+static bool fillLinearInt256ToInt64(const Int256* v, int64_t* out) {
+  Int256 minV = fillLinearInt256FromInt64(INT64_MIN);
+  Int256 maxV = fillLinearInt256FromInt64(INT64_MAX);
+  if (int256Lt(v, &minV) || int256Gt(v, &maxV)) return false;
+  UInt128 lo = int256Lo(v);
+  *out = (int64_t)uInt128Lo(&lo);
+  return true;
+}
+
+static bool fillLinearInt256ToUint64(const Int256* v, uint64_t* out) {
+  if (int256Lt(v, &int256Zero)) return false;
+  Int256 maxV = fillLinearInt256FromUint64(UINT64_MAX);
+  if (int256Gt(v, &maxV)) return false;
+  UInt128 lo = int256Lo(v);
+  *out = uInt128Lo(&lo);
+  return true;
+}
+
+static bool fillLinearInt256ToDecimal128(const Int256* v, Decimal128* out) {
+  bool   negative = int256Lt(v, &int256Zero);
+  Int256 mag = negative ? int256Abs(v) : *v;
+  Int128 hiPart = int256Hi(&mag);
+  UInt128 loPart = int256Lo(&mag);
+  if (!int128Eq(&hiPart, &int128Zero)) return false;
+  uint64_t hi64 = uInt128Hi(&loPart);
+  uint64_t lo64 = uInt128Lo(&loPart);
+  uint64_t limit = negative ? (UINT64_C(1) << 63) : (uint64_t)INT64_MAX;
+  if (hi64 > limit) return false;
+  if (negative && hi64 == (UINT64_C(1) << 63) && lo64 != 0) return false;
+  if (negative) {
+    uint64_t negLo = (uint64_t)(0 - lo64);
+    uint64_t negHi = (uint64_t)(0 - hi64 - (lo64 != 0 ? 1 : 0));
+    makeDecimal128(out, (int64_t)negHi, negLo);
+  } else {
+    makeDecimal128(out, (int64_t)hi64, lo64);
+  }
+  return true;
+}
+
+static int32_t fillLinearWriteIntegerEndpoint(const Int256* v, int8_t type, SFillLinearOutBuf* out) {
+  switch (type) {
+    case TSDB_DATA_TYPE_TINYINT: {
+      int64_t x = 0;
+      if (!fillLinearInt256ToInt64(v, &x) || x < INT8_MIN || x > INT8_MAX) return TSDB_CODE_OUT_OF_RANGE;
+      *(int8_t*)out->bytes = (int8_t)x;
+      break;
+    }
+    case TSDB_DATA_TYPE_UTINYINT: {
+      uint64_t x = 0;
+      if (!fillLinearInt256ToUint64(v, &x) || x > UINT8_MAX) return TSDB_CODE_OUT_OF_RANGE;
+      *(uint8_t*)out->bytes = (uint8_t)x;
+      break;
+    }
+    case TSDB_DATA_TYPE_SMALLINT: {
+      int64_t x = 0;
+      if (!fillLinearInt256ToInt64(v, &x) || x < INT16_MIN || x > INT16_MAX) return TSDB_CODE_OUT_OF_RANGE;
+      *(int16_t*)out->bytes = (int16_t)x;
+      break;
+    }
+    case TSDB_DATA_TYPE_USMALLINT: {
+      uint64_t x = 0;
+      if (!fillLinearInt256ToUint64(v, &x) || x > UINT16_MAX) return TSDB_CODE_OUT_OF_RANGE;
+      *(uint16_t*)out->bytes = (uint16_t)x;
+      break;
+    }
+    case TSDB_DATA_TYPE_INT: {
+      int64_t x = 0;
+      if (!fillLinearInt256ToInt64(v, &x) || x < INT32_MIN || x > INT32_MAX) return TSDB_CODE_OUT_OF_RANGE;
+      *(int32_t*)out->bytes = (int32_t)x;
+      break;
+    }
+    case TSDB_DATA_TYPE_UINT: {
+      uint64_t x = 0;
+      if (!fillLinearInt256ToUint64(v, &x) || x > UINT32_MAX) return TSDB_CODE_OUT_OF_RANGE;
+      *(uint32_t*)out->bytes = (uint32_t)x;
+      break;
+    }
+    case TSDB_DATA_TYPE_BIGINT:
+    case TSDB_DATA_TYPE_TIMESTAMP: {
+      int64_t x = 0;
+      if (!fillLinearInt256ToInt64(v, &x)) return TSDB_CODE_OUT_OF_RANGE;
+      *(int64_t*)out->bytes = x;
+      break;
+    }
+    case TSDB_DATA_TYPE_UBIGINT: {
+      uint64_t x = 0;
+      if (!fillLinearInt256ToUint64(v, &x)) return TSDB_CODE_OUT_OF_RANGE;
+      *(uint64_t*)out->bytes = x;
+      break;
+    }
+    case TSDB_DATA_TYPE_DECIMAL64: {
+      int64_t x = 0;
+      if (!fillLinearInt256ToInt64(v, &x)) return TSDB_CODE_DECIMAL_OVERFLOW;
+      DECIMAL64_SET_VALUE(&out->d64, x);
+      break;
+    }
+    case TSDB_DATA_TYPE_DECIMAL: {
+      Decimal128 dec;
+      if (!fillLinearInt256ToDecimal128(v, &dec)) return TSDB_CODE_DECIMAL_OVERFLOW;
+      out->d128 = dec;
+      break;
+    }
+    default:
+      return TSDB_CODE_OPS_NOT_SUPPORT;
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+static void fillLinearInterpolateInteger(const Int256* v1, const Int256* v2, uint64_t dt, uint64_t span,
+                                         bool roundHalfAway, Int256* out) {
+  if (int256Eq(v1, v2)) {
+    *out = *v1;
+    return;
+  }
+  Int256 span256 = fillLinearInt256FromUint64(span);
+  Int256 dt256 = fillLinearInt256FromUint64(dt);
+  Int256 base = int256Multiply(v1, &span256);
+  Int256 delta = int256Subtract(v2, v1);
+  Int256 step = int256Multiply(&delta, &dt256);
+  Int256 num = int256Add(&base, &step);
+  Int256 q = int256Divide(&num, &span256);
+  if (roundHalfAway) {
+    Int256 rem = int256Mod(&num, &span256);
+    if (!int256Eq(&rem, &int256Zero)) {
+      Int256 absRem = int256Abs(&rem);
+      Int256 twice = int256Multiply(&absRem, &int256Two);
+      if (!int256Lt(&twice, &span256)) {
+        Int256 one = int256Lt(&num, &int256Zero) ? int256Negate(&int256One) : int256One;
+        q = int256Add(&q, &one);
+      }
+    }
+  }
+  *out = q;
+}
+
+static double fillLinearInterpolateDouble(double v1, double v2, uint64_t dt, uint64_t span) {
+  double frac = (double)dt / (double)span;
+  if ((v1 < 0.0 && v2 > 0.0) || (v1 > 0.0 && v2 < 0.0)) {
+    // Opposite-sign endpoints can overflow v2 - v1 for finite doubles close
+    // to DBL_MAX; weighted terms stay bounded by DBL_MAX and cancel safely.
+    double w1 = (double)(span - dt) / (double)span;
+    return v1 * w1 + v2 * frac;
+  }
+  return v1 + (v2 - v1) * frac;
+}
+
+static int32_t fillLinearInterpolateValue(const SFillLinearAlignInfo* pInfo, const char* v1Data, int64_t v1Ts,
+                                          const char* v2Data, int64_t v2Ts, int64_t targetTs,
+                                          const SDataType* type, bool* filled, SFillLinearOutBuf* out) {
+  *filled = false;
+  int64_t     t1 = v1Ts;
+  int64_t     t2 = v2Ts;
+  const char* d1 = v1Data;
+  const char* d2 = v2Data;
+  if (t1 > t2) {
+    int64_t     tmpTs = t1;
+    const char* tmpData = d1;
+    t1 = t2;
+    t2 = tmpTs;
+    d1 = d2;
+    d2 = tmpData;
+  }
+  if (!(t1 < targetTs && targetTs < t2)) return TSDB_CODE_SUCCESS;
+  if (pInfo->span.range.hasSpan) {
+    bool ok = false;
+    TAOS_CHECK_RETURN(fillPrevRangeContains(&pInfo->span.range, t1, targetTs, &ok));
+    if (!ok) return TSDB_CODE_SUCCESS;
+    ok = false;
+    TAOS_CHECK_RETURN(fillPrevRangeContains(&pInfo->span.range, targetTs, t2, &ok));
+    if (!ok) return TSDB_CODE_SUCCESS;
+  }
+  uint64_t span = (uint64_t)t2 - (uint64_t)t1;
+  uint64_t dt = (uint64_t)targetTs - (uint64_t)t1;
+
+  if (type->type == TSDB_DATA_TYPE_FLOAT || type->type == TSDB_DATA_TYPE_DOUBLE) {
+    STypeMod typeMod = typeGetTypeMod(type->type, type->precision, type->scale, type->bytes);
+    double   v1 = 0;
+    double   v2 = 0;
+    GET_TYPED_DATA(v1, double, type->type, d1, typeMod);
+    GET_TYPED_DATA(v2, double, type->type, d2, typeMod);
+    double r = fillLinearInterpolateDouble(v1, v2, dt, span);
+    if (isinf(r) || isnan(r)) {
+      // Non-finite endpoints or results are published as NULL rather than
+      // propagating inf/nan into the aligned result.
+      return TSDB_CODE_SUCCESS;
+    }
+    SET_TYPED_DATA(out->bytes, type->type, r);
+    *filled = true;
+    return TSDB_CODE_SUCCESS;
+  }
+
+  Int256 v1;
+  Int256 v2;
+  if (!fillLinearReadIntegerEndpoint(d1, type->type, &v1) ||
+      !fillLinearReadIntegerEndpoint(d2, type->type, &v2)) {
+    return TSDB_CODE_OPS_NOT_SUPPORT;
+  }
+  Int256  r;
+  bool    roundHalfAway = (type->type == TSDB_DATA_TYPE_DECIMAL || type->type == TSDB_DATA_TYPE_DECIMAL64);
+  fillLinearInterpolateInteger(&v1, &v2, dt, span, roundHalfAway, &r);
+  int32_t code = fillLinearWriteIntegerEndpoint(&r, type->type, out);
+  if (code != TSDB_CODE_SUCCESS) return code;
+  *filled = true;
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t fillLinearResolvePending(const SFillLinearAlignInfo* pInfo, SColumnInfoData* output, const char* v2Data,
+                                        int64_t v2Ts, const SDataType* type) {
+  if (pInfo->pPending == NULL) return TSDB_CODE_SUCCESS;
+  int32_t nPending = taosArrayGetSize(pInfo->pPending);
+  if (pInfo->anchor.nonnull && nPending > 0) {
+    const char* anchorData = IS_VAR_DATA_TYPE(pInfo->anchor.type.type) ? pInfo->anchor.data
+                                                                      : (const char*)pInfo->anchor.fixed;
+    for (int32_t k = 0; k < nPending; ++k) {
+      const SFillNextPending* pPending = taosArrayGet(pInfo->pPending, k);
+      if (pPending == NULL) return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+      SFillLinearOutBuf out;
+      bool              filled = false;
+      int32_t           stepCode = fillLinearInterpolateValue(pInfo, anchorData, pInfo->anchor.sourceTs, v2Data, v2Ts,
+                                                              pPending->rowTs, type, &filled, &out);
+      if (stepCode != TSDB_CODE_SUCCESS) {
+        qError("fill_linear interpolation failed: code:0x%x type:%d anchorTs:%" PRId64 " v2Ts:%" PRId64
+               " targetTs:%" PRId64, (uint32_t)stepCode, (int32_t)type->type, pInfo->anchor.sourceTs, v2Ts,
+               pPending->rowTs);
+        return stepCode;
+      }
+      if (!filled) continue;
+      stepCode = colDataSetVal(output, pPending->pos, out.bytes, false);
+      if (stepCode != TSDB_CODE_SUCCESS) {
+        qError("fill_linear write pending failed: code:0x%x type:%d pos:%d", (uint32_t)stepCode, (int32_t)type->type,
+               pPending->pos);
+        return stepCode;
+      }
+    }
+  }
+  taosArrayClear(pInfo->pPending);
+  return TSDB_CODE_SUCCESS;
+}
+
+bool getFilllinearFuncEnv(SFunctionNode* UNUSED_PARAM(pFunc), SFuncExecEnv* pEnv) {
+  pEnv->calcMemSize = sizeof(SFillLinearAlignInfo);
+  return true;
+}
+
+int32_t filllinearFunctionSetup(SqlFunctionCtx* pCtx, SResultRowEntryInfo* pResInfo) {
+  if (pResInfo->initialized) {
+    return TSDB_CODE_SUCCESS;
+  }
+  if (TSDB_CODE_SUCCESS != functionSetup(pCtx, pResInfo)) {
+    return TSDB_CODE_FUNC_SETUP_ERROR;
+  }
+  SFillLinearAlignInfo* pInfo = GET_ROWCELL_INTERBUF(pResInfo);
+  pInfo->anchor = (SFillPrevValue){0};
+  pInfo->pPending = NULL;
+  return fillLinearSpanSetup(pCtx, &pInfo->span);
+}
+
+int32_t filllinearFunction(SqlFunctionCtx* UNUSED_PARAM(pCtx)) { return TSDB_CODE_SUCCESS; }
+
+void filllinearFunctionCleanupExt(SqlFunctionCtx* pCtx) {
+  if (pCtx == NULL || pCtx->resultInfo == NULL) return;
+  SFillLinearAlignInfo* pInfo = GET_ROWCELL_INTERBUF(pCtx->resultInfo);
+  if (pInfo == NULL) return;
+  fillPrevValueReset(&pInfo->anchor);
+  if (pInfo->pPending != NULL) {
+    taosArrayDestroy(pInfo->pPending);
+    pInfo->pPending = NULL;
+  }
+  fillSpanCleanup(&pInfo->span);
+}
+
+bool filllinearHasPending(SqlFunctionCtx* pCtx) {
+  if (pCtx == NULL || pCtx->resultInfo == NULL) return false;
+  SFillLinearAlignInfo* pInfo = GET_ROWCELL_INTERBUF(pCtx->resultInfo);
+  return pInfo != NULL && pInfo->pPending != NULL && taosArrayGetSize(pInfo->pPending) > 0;
+}
+
+int32_t fillLinearSeed(SqlFunctionCtx* ctx, const SDataType* type, const char* data, int64_t ts) {
+  TAOS_CHECK_RETURN(filllinearFunctionSetup(ctx, ctx->resultInfo));
+  if (!fillLinearTypeSupported(type->type)) return TSDB_CODE_SUCCESS;
+  SFillLinearAlignInfo* pInfo = GET_ROWCELL_INTERBUF(ctx->resultInfo);
+  int32_t code = fillPrevValueSet(&pInfo->anchor, type, data, ts);
+  if (code == TSDB_CODE_QRY_NOT_ENOUGH_BUFFER) {
+    code = getFuncInputBufferError(ctx, calcStrBytesByType(type->type, (char*)data), 0);
+  }
+  return code;
+}
+
+int32_t fillLinearResolveSeed(SqlFunctionCtx* ctx, SColumnInfoData* output, const char* data, int64_t ts) {
+  if (ctx == NULL || ctx->resultInfo == NULL) return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+  if (!ctx->resultInfo->initialized) {
+    TAOS_CHECK_RETURN(filllinearFunctionSetup(ctx, ctx->resultInfo));
+  }
+  SFillLinearAlignInfo* pInfo = GET_ROWCELL_INTERBUF(ctx->resultInfo);
+  if (!pInfo->anchor.nonnull || !fillLinearTypeSupported(pInfo->anchor.type.type)) {
+    if (pInfo->pPending != NULL) taosArrayClear(pInfo->pPending);
+    return TSDB_CODE_SUCCESS;
+  }
+  return fillLinearResolvePending(pInfo, output, data, ts, &pInfo->anchor.type);
+}
+
+int32_t filllinearFunctionByRow(SArray* pCtxArray) {
+  int32_t code = TSDB_CODE_SUCCESS;
+  int32_t colNum = taosArrayGetSize(pCtxArray);
+  if (colNum == 0) {
+    return TSDB_CODE_SUCCESS;
+  }
+
+  SArray* pRows = taosArrayInit_s(sizeof(SFuncInputRow), colNum);
+  if (NULL == pRows) {
+    return terrno;
+  }
+
+  for (int32_t i = 0; i < colNum; ++i) {
+    SqlFunctionCtx* pCtx = *(SqlFunctionCtx**)taosArrayGet(pCtxArray, i);
+    if (NULL == pCtx) {
+      code = terrno;
+      goto _exit;
+    }
+    funcInputUpdate(pCtx);
+  }
+
+  SqlFunctionCtx* pCtx0 = *(SqlFunctionCtx**)taosArrayGet(pCtxArray, 0);
+  SFuncInputRow*  pRow0 = (SFuncInputRow*)taosArrayGet(pRows, 0);
+  if (NULL == pCtx0 || NULL == pRow0) {
+    code = terrno;
+    goto _exit;
+  }
+
+  int32_t startOffset = pCtx0->offset;
+  int32_t numOfElems = 0;
+  bool    result = false;
+  while (1) {
+    code = funcInputGetNextRow(pCtx0, pRow0, &result);
+    if (TSDB_CODE_SUCCESS != code) {
+      goto _exit;
+    }
+    if (!result) {
+      break;
+    }
+
+    for (int32_t i = 1; i < colNum; ++i) {
+      SqlFunctionCtx* pCtx = *(SqlFunctionCtx**)taosArrayGet(pCtxArray, i);
+      SFuncInputRow*  pRow = (SFuncInputRow*)taosArrayGet(pRows, i);
+      if (NULL == pCtx || NULL == pRow) {
+        code = terrno;
+        goto _exit;
+      }
+      code = funcInputGetNextRow(pCtx, pRow, &result);
+      if (TSDB_CODE_SUCCESS != code) {
+        goto _exit;
+      }
+      if (!result) {
+        code = TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+        goto _exit;
+      }
+    }
+
+    int32_t pos = startOffset + numOfElems;
+    for (int32_t i = 0; i < colNum; ++i) {
+      SqlFunctionCtx* pCtx = *(SqlFunctionCtx**)taosArrayGet(pCtxArray, i);
+      SFuncInputRow*  pRow = (SFuncInputRow*)taosArrayGet(pRows, i);
+      if (NULL == pCtx || NULL == pRow) {
+        code = terrno;
+        goto _exit;
+      }
+
+      SFillLinearAlignInfo* pInfo = GET_ROWCELL_INTERBUF(GET_RES_INFO(pCtx));
+      if (NULL == pInfo) {
+        code = TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+        goto _exit;
+      }
+      code = fillSpanPrepare(pCtx, &pInfo->span);
+      if (TSDB_CODE_SUCCESS != code) {
+        goto _exit;
+      }
+
+      if (pCtx->input.pData == NULL || pCtx->input.pData[0] == NULL || pCtx->input.pData[1] == NULL ||
+          pCtx->input.pData[1]->info.type != TSDB_DATA_TYPE_TIMESTAMP) {
+        qError("fill_linear requires a source column and a TIMESTAMP axis column");
+        code = TSDB_CODE_FUNC_FUNTION_PARA_TYPE;
+        goto _exit;
+      }
+      SColumnInfoData* output = (SColumnInfoData*)pCtx->pOutput;
+      if (NULL == output) {
+        code = TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+        goto _exit;
+      }
+
+      SColumnInfoData* pSrcCol = pCtx->input.pData[0];
+      SColumnInfoData* pTsCol = pCtx->input.pData[1];
+      const SColumnInfo* pColInfo = &pSrcCol->info;
+      SDataType type = {.type = pColInfo->type,
+                        .precision = pColInfo->precision,
+                        .scale = pColInfo->scale,
+                        .bytes = pColInfo->bytes};
+      bool    interpolable = fillLinearTypeSupported(type.type);
+      bool    isNull = pRow->isDataNull;
+      int64_t rowTs = *(int64_t*)colDataGetData(pTsCol, pRow->rowIndex);
+
+      if (!isNull) {
+        if (interpolable) {
+          if (pInfo->anchor.nonnull) {
+            code = fillLinearResolvePending(pInfo, output, pRow->pData, rowTs, &type);
+            if (TSDB_CODE_SUCCESS != code) {
+              goto _exit;
+            }
+          }
+          code = fillPrevValueSet(&pInfo->anchor, &type, pRow->pData, rowTs);
+          if (code == TSDB_CODE_QRY_NOT_ENOUGH_BUFFER) {
+            code = getFuncInputBufferError(pCtx, calcStrBytesByType(type.type, pRow->pData), 0);
+          }
+          if (code != TSDB_CODE_SUCCESS) goto _exit;
+          code = fillPrevValueWrite(&pInfo->anchor, true, output, pos);
+        } else {
+          // Non-interpolable values pass through unchanged.  Schema-bounded
+          // string/geometry columns still reject a value wider than the
+          // aligned column schema (BLOB has no schema width bound).
+          if (isSchemaBoundedVarType(type.type)) {
+            int32_t valueBytes = calcStrBytesByType(type.type, pRow->pData);
+            if (valueBytes > type.bytes) {
+              qError("fill_linear: non-interpolable value exceeds column width, column:%s type:%d valueBytes:%d width:%d",
+                     pCtx->pExpr->base.resSchema.name, (int32_t)type.type, valueBytes, type.bytes);
+              code = getFuncInputBufferError(pCtx, valueBytes, 0);
+              goto _exit;
+            }
+          }
+          code = colDataSetVal(output, pos, pRow->pData, false);
+        }
+        if (TSDB_CODE_SUCCESS != code) {
+          goto _exit;
+        }
+      } else {
+        if (interpolable && pInfo->anchor.nonnull) {
+          colDataSetNULL(output, pos);
+          if (pInfo->pPending == NULL) {
+            pInfo->pPending = taosArrayInit(4, sizeof(SFillNextPending));
+            if (NULL == pInfo->pPending) {
+              code = terrno;
+              goto _exit;
+            }
+          }
+          SFillNextPending pending = {.pos = pos, .rowTs = rowTs};
+          if (NULL == taosArrayPush(pInfo->pPending, &pending)) {
+            code = terrno;
+            goto _exit;
+          }
+        } else {
+          colDataSetNULL(output, pos);
+        }
+      }
+
+      if (pCtx->subsidiaries.num > 0) {
+        code = appendSelectivityCols(pCtx, pRow->block, pRow->rowIndex, pos);
+        if (TSDB_CODE_SUCCESS != code) {
+          goto _exit;
+        }
+      }
+    }
+
+    ++numOfElems;
+  }
+
+_exit:
+  if (code != TSDB_CODE_SUCCESS) {
+    qError("fill_linear by-row failed: code:0x%x (%s)", (uint32_t)code, tstrerror(code));
+  }
   for (int32_t i = 0; i < colNum; ++i) {
     SqlFunctionCtx* pCtx = *(SqlFunctionCtx**)taosArrayGet(pCtxArray, i);
     if (!pCtx) {
@@ -7518,6 +8206,13 @@ static int32_t getHistogramBinDesc(SHistoFuncInfo* pInfo, char* binDescStr, int8
     /* infinity is optional -- treat absent as false */
     bool infinityVal = (cJSON_IsBool(infinity) && infinity->valueint != 0);
 
+    /* A four-key object without "infinity" carries an unknown key (e.g. "withnull"), which must be
+     * rejected instead of silently ignored; the three-key form (infinity omitted) stays valid. */
+    if (numOfParams == 4 && infinity == NULL) {
+      cJSON_Delete(binDesc);
+      return TSDB_CODE_FAILED;
+    }
+
     if (!cJSON_IsNumber(start) || !cJSON_IsNumber(count) ||
         (infinity != NULL && !cJSON_IsBool(infinity))) {
       cJSON_Delete(binDesc);
@@ -8050,7 +8745,11 @@ int32_t hllFunctionMerge(SqlFunctionCtx* pCtx) {
   SColumnInfoData*      pCol = pInput->pData[0];
 
   if (IS_NULL_TYPE(pCol->info.type)) {
-    SET_VAL(GET_RES_INFO(pCtx), 0, 1);
+    if (tsCountAlwaysReturnValue) {
+      SET_VAL(GET_RES_INFO(pCtx), 1, 1);
+    } else {
+      SET_VAL(GET_RES_INFO(pCtx), 0, 1);
+    }
     return TSDB_CODE_SUCCESS;
   }
 
@@ -8240,7 +8939,11 @@ int32_t stateCountFunction(SqlFunctionCtx* pCtx) {
     numOfElems++;
 
     if (colDataIsNull_f(pInputCol, i)) {
-      colDataSetNULL(pOutput, i);
+      // The input index is not the output index: pCtx->offset is the first
+      // output slot owned by this call, and numOfElems counts the rows this
+      // call has consumed. Marking the NULL at the input index leaves the
+      // real output slot uninitialized.
+      colDataSetNULL(pOutput, pCtx->offset + numOfElems - 1);
       // handle selectivity
       if (pCtx->subsidiaries.num > 0) {
         code = appendSelectivityValue(pCtx, i, pCtx->offset + numOfElems - 1);
@@ -8338,7 +9041,9 @@ int32_t stateDurationFunction(SqlFunctionCtx* pCtx) {
     numOfElems++;
 
     if (colDataIsNull_f(pInputCol, i)) {
-      colDataSetNULL(pOutput, i);
+      // See stateCountFunction: the NULL belongs to the output slot for this
+      // consumed row, not to the input row index.
+      colDataSetNULL(pOutput, pCtx->offset + numOfElems - 1);
       // handle selectivity
       if (pCtx->subsidiaries.num > 0) {
         code = appendSelectivityValue(pCtx, i, pCtx->offset + numOfElems - 1);
@@ -8577,26 +9282,365 @@ int32_t mavgFunction(SqlFunctionCtx* pCtx) {
   return TSDB_CODE_SUCCESS;
 }
 
-static SSampleInfo* getSampleOutputInfo(SqlFunctionCtx* pCtx) {
-  SResultRowEntryInfo* pResInfo = GET_RES_INFO(pCtx);
-  SSampleInfo*         pInfo = GET_ROWCELL_INTERBUF(pResInfo);
+enum {
+  SAMPLE_FIRST, SAMPLE_LAST, SAMPLE_MIN, SAMPLE_MAX, SAMPLE_MATCH,
+  SAMPLE_REQUIRED
+};
 
-  pInfo->data = (char*)pInfo + sizeof(SSampleInfo);
-  pInfo->tuplePos = (STuplePos*)((char*)pInfo + sizeof(SSampleInfo) + pInfo->samples * pInfo->colBytes);
+typedef struct {
+  int64_t   row;
+  TSKEY     ts;
+  int32_t   blockRow;
+  bool      isNull;
+  bool      hasKey;
+  uint8_t   excluded : 1;
+  uint8_t   matches : 1;
+} SSamplePoint;
 
-  return pInfo;
+typedef struct {
+  STuplePos pos;
+  bool      saved;
+} SSampleTuple;
+
+typedef struct {
+  int32_t       width;
+  int32_t       selectors;
+  __compar_fn_t compare;
+} SSampleMetric;
+
+typedef struct {
+  int64_t row;
+  int32_t slot;
+} SSampleMember;
+
+typedef struct SSampleRuntime {
+  int32_t       numMetrics;
+  int32_t       tupleOffset;
+  int32_t       keyWidth;
+  __compar_fn_t keyCompare;
+  SSampleMember* members;
+  SSampleMetric metrics[];
+} SSampleRuntime;
+
+typedef struct {
+  int64_t      rows;  // Per-group row ID distinguishes equal timestamps.
+  int32_t      width;
+  int32_t      keyWidth;
+  int32_t      roles;
+  int32_t      required;
+  bool         reuseTuples;
+  bool         matches;
+  SSamplePoint points[];
+} SSelectedSample;
+
+void sampleReuseWindowTuples(SResultRowEntryInfo* entry) {
+  SSelectedSample* state = GET_ROWCELL_INTERBUF(entry);
+  state->reuseTuples = true;
 }
 
-bool getSampleFuncEnv(SFunctionNode* pFunc, SFuncExecEnv* pEnv) {
-  SColumnNode* pCol = (SColumnNode*)nodesListGetNode(pFunc->pParameterList, 0);
-  SValueNode*  pVal = (SValueNode*)nodesListGetNode(pFunc->pParameterList, 1);
-  if (pCol == NULL || pVal == NULL || pVal->datum.i < 1 || pVal->datum.i > SAMPLE_QUERY_LIMIT ||
-      pCol->node.resType.bytes <= 0) {
+static SSampleTuple* sampleTuples(SqlFunctionCtx* ctx, SSelectedSample* state) {
+  return (SSampleTuple*)((char*)state + ctx->sampleRuntime->tupleOffset);
+}
+
+// Extra metrics may have different alignments in the same group buffer.
+static size_t sampleValueStride(size_t width) {
+  return (width + 7) & ~(size_t)7;
+}
+
+static char* selectedSampleValue(SSelectedSample* state, int32_t slot) {
+  char* data = (char*)&state->points[state->roles];
+  return data + (size_t)slot * sampleValueStride(state->width);
+}
+
+static char* selectedSampleKey(SSelectedSample* state, int32_t slot) {
+  return selectedSampleValue(state, state->roles) +
+         (size_t)slot * sampleValueStride(state->keyWidth);
+}
+
+static int32_t saveSamplePoint(SqlFunctionCtx* ctx, SSelectedSample* state,
+                               int32_t slot, int32_t i, TSKEY ts, char* value) {
+  SSamplePoint* point = &state->points[slot];
+  int8_t type = ctx->resDataInfo.type;
+  int32_t bytes = 0;
+  if (value) {
+    bytes = IS_VAR_DATA_TYPE(type) ? calcStrBytesByType(type, value)
+                                   : tDataTypes[type].bytes;
+    if (bytes > state->width) return getFuncInputBufferError(ctx, bytes, 0);
+  }
+  if (state->keyWidth) {
+    SColumnInfoData* key = ctx->input.pData[ctx->numOfParams - 1];
+    point->hasKey = !colDataIsNull_s(key, i);
+    if (point->hasKey) {
+      char* data = colDataGetData(key, i);
+      int32_t len = IS_VAR_DATA_TYPE(key->info.type)
+                        ? calcStrBytesByType(key->info.type, data)
+                        : tDataTypes[key->info.type].bytes;
+      if (len > state->keyWidth) {
+        return TSDB_CODE_QRY_NOT_ENOUGH_BUFFER;
+      }
+      memcpy(selectedSampleKey(state, slot), data, len);
+    }
+  }
+  point->blockRow = i;
+  if (value) memcpy(selectedSampleValue(state, slot), value, bytes);
+  point->matches = state->matches;
+  point->ts = ts;
+  point->row = state->rows;
+  point->isNull = value == NULL;
+  return TSDB_CODE_SUCCESS;
+}
+
+static bool samplePrefersRow(SqlFunctionCtx* ctx, SSelectedSample* state,
+                             int32_t slot, int32_t row, TSKEY ts, bool first) {
+  const SSamplePoint* point = &state->points[slot];
+  if (!point->row) return true;
+  if (ts != point->ts) return first ? ts < point->ts : ts > point->ts;
+  if (!state->keyWidth) return false;
+
+  SColumnInfoData* key = ctx->input.pData[ctx->numOfParams - 1];
+  bool hasKey = !colDataIsNull_s(key, row);
+  if (hasKey != point->hasKey) return first ? !hasKey : hasKey;
+  if (!hasKey) return false;
+
+  const char* saved = selectedSampleKey(state, slot);
+  int32_t order = ctx->sampleRuntime->keyCompare(colDataGetData(key, row),
+                                                 saved);
+  return first ? order < 0 : order > 0;
+}
+
+enum { SAMPLE_METRIC_ARGS = 3 };
+
+static int32_t sampleMetricArg(int32_t metric) {
+  return metric * SAMPLE_METRIC_ARGS;
+}
+
+static int32_t selectSampleExtrema(SqlFunctionCtx* ctx, SSelectedSample* state,
+                                   int32_t base, int32_t row, TSKEY ts,
+                                   SColumnInfoData* col, char* primary,
+                                   char* saved, int32_t width) {
+  char* value = colDataGetData(col, row);
+  int8_t type = col->info.type;
+  int32_t bytes = IS_VAR_DATA_TYPE(type) ? calcStrBytesByType(type, value)
+                                         : tDataTypes[type].bytes;
+  int32_t m = base / SAMPLE_REQUIRED;
+  if (bytes > width) {
+    return columnBufferError(ctx, getFuncParamCol(ctx, sampleMetricArg(m)),
+                             bytes);
+  }
+  const SSampleMetric* metric = &ctx->sampleRuntime->metrics[m];
+  __compar_fn_t compare = metric->compare;
+  for (int32_t role = SAMPLE_MIN; role <= SAMPLE_MAX; ++role) {
+    int32_t flag = role == SAMPLE_MIN ? SAMPLE_SELECT_MIN : SAMPLE_SELECT_MAX;
+    if (!(metric->selectors & flag)) continue;
+    int32_t slot = base + role;
+    size_t offset = (role - SAMPLE_MIN) * sampleValueStride(width);
+    char* old = base ? saved + offset : selectedSampleValue(state, slot);
+    if (state->points[slot].row) {
+      int32_t cmp = compare(value, old);
+      if ((role == SAMPLE_MIN && cmp > 0) || (role == SAMPLE_MAX && cmp < 0) ||
+          (cmp == 0 && !samplePrefersRow(ctx, state, slot, row, ts, true))) {
+        continue;
+      }
+    }
+    QRY_ERR_RET(saveSamplePoint(ctx, state, slot, row, ts, primary));
+    if (base) memcpy(old, value, bytes);
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t compareSampleMembers(const void* lhs, const void* rhs) {
+  const SSampleMember* a = lhs;
+  const SSampleMember* b = rhs;
+  if (a->row != b->row) return a->row < b->row ? -1 : 1;
+  return a->slot - b->slot;
+}
+
+static int32_t finishSampleBlock(SqlFunctionCtx* ctx, SSelectedSample* state,
+                                 int64_t previousRows) {
+  SSampleRuntime* runtime = ctx->sampleRuntime;
+  SSampleTuple* tuples = sampleTuples(ctx, state);
+  bool changed = false;
+  for (int32_t i = 0; i < state->roles; ++i) {
+    SSamplePoint* point = &state->points[i];
+    if (point->row <= previousRows) continue;
+    changed = true;
+    if (ctx->subsidiaries.num == 0) continue;
+    SSampleTuple* tuple = &tuples[i];
+    int32_t row = point->blockRow;
+    if (tuple->saved) {
+      QRY_ERR_RET(updateTupleData(ctx, row, ctx->pSrcBlock, &tuple->pos));
+    } else {
+      QRY_ERR_RET(saveTupleData(ctx, row, ctx->pSrcBlock, &tuple->pos));
+      tuple->saved = true;
+    }
+  }
+  if (changed) {
+    SSampleMember* members = runtime->members;
+    int32_t count = 0;
+    // A later block can replace a matching extremum or last point.
+    // Keep the earliest match available until the final winners are known.
+    for (int32_t base = 0; base < state->roles; base += SAMPLE_REQUIRED) {
+      bool covered = false;
+      for (int32_t role = 0; role < SAMPLE_REQUIRED; ++role) {
+        int32_t slot = base + role;
+        SSamplePoint* point = &state->points[slot];
+        if (!point->row) continue;
+        if (role == SAMPLE_MATCH && covered) {
+          point->excluded = true;
+          continue;
+        }
+        members[count++] = (SSampleMember){point->row, slot};
+        covered |= point->matches;
+      }
+    }
+    taosSort(members, count, sizeof(*members), compareSampleMembers);
+    state->required = 0;
+    for (int32_t i = 0; i < count; ++i) {
+      SSamplePoint* point = &state->points[members[i].slot];
+      point->excluded = i > 0 && members[i].row == members[i - 1].row;
+      if (!point->excluded) {
+        ++state->required;
+      }
+    }
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t initSampleRuntime(SqlFunctionCtx* ctx);
+
+int32_t sampleM4Function(SqlFunctionCtx* ctx) {
+  if (!ctx->input.pData || !ctx->input.pData[0]) {
+    return TSDB_CODE_QRY_INVALID_INPUT;
+  }
+  if (!ctx->sampleRuntime) QRY_ERR_RET(initSampleRuntime(ctx));
+  SResultRowEntryInfo* res = GET_RES_INFO(ctx);
+  SSelectedSample* state = GET_ROWCELL_INTERBUF(res);
+  SInputColumnInfoData* input = &ctx->input;
+  int32_t tsArg = ctx->numOfParams - 1 - (state->keyWidth > 0);
+  SColumnInfoData* times = input->pData[tsArg];
+  if (!times || times->info.type != TSDB_DATA_TYPE_TIMESTAMP) {
+    return TSDB_CODE_FUNC_FUNTION_PARA_TYPE;
+  }
+  if (state->keyWidth && !input->pData[tsArg + 1]) {
+    return TSDB_CODE_FUNC_FUNTION_PARA_TYPE;
+  }
+  int32_t metrics = state->roles / SAMPLE_REQUIRED;
+  SColumnInfoData* col = input->pData[0];
+  for (int32_t m = 1; m < metrics; ++m) {
+    if (!input->pData[sampleMetricArg(m)]) return TSDB_CODE_QRY_INVALID_INPUT;
+  }
+  int64_t previousRows = state->rows;
+  for (int32_t i = input->startRowIndex;
+       i < input->startRowIndex + input->numOfRows; ++i) {
+    if (colDataIsNull_s(times, i)) continue;
+    ++state->rows;
+    TSKEY ts = getRowPTs(times, i);
+    char* v = colDataIsNull_s(col, i) ? NULL : colDataGetData(col, i);
+    char* saved = selectedSampleKey(state, state->roles);
+    for (int32_t m = 0; m < metrics; ++m) {
+      int32_t arg = sampleMetricArg(m);
+      int32_t base = m * SAMPLE_REQUIRED;
+      SColumnInfoData* metric = input->pData[arg];
+      SColumnInfoData* pred = input->pData[arg + 2];
+      state->matches = pred && pred->info.type == TSDB_DATA_TYPE_BOOL &&
+                       !colDataIsNull_s(pred, i) && *colDataGetData(pred, i);
+      if (state->matches &&
+          samplePrefersRow(ctx, state, base + SAMPLE_MATCH, i, ts, true)) {
+        QRY_ERR_RET(saveSamplePoint(ctx, state, base + SAMPLE_MATCH, i, ts, v));
+      }
+      const SSampleMetric* config = &ctx->sampleRuntime->metrics[m];
+      int32_t width = config->width;
+      int32_t mask = config->selectors;
+      if (mask && !colDataIsNull_s(metric, i)) {
+        if ((mask & SAMPLE_SELECT_FIRST) &&
+            samplePrefersRow(ctx, state, base, i, ts, true)) {
+          QRY_ERR_RET(saveSamplePoint(ctx, state, base, i, ts, v));
+        }
+        int32_t last = base + SAMPLE_LAST;
+        if ((mask & SAMPLE_SELECT_LAST) &&
+            samplePrefersRow(ctx, state, last, i, ts, false)) {
+          QRY_ERR_RET(saveSamplePoint(ctx, state, last, i, ts, v));
+        }
+        if (mask & (SAMPLE_SELECT_MIN | SAMPLE_SELECT_MAX)) {
+          QRY_ERR_RET(selectSampleExtrema(ctx, state, base, i, ts, metric, v,
+                                          saved, width));
+        }
+      }
+      if (m) saved += 2 * sampleValueStride(width);
+    }
+  }
+  QRY_ERR_RET(finishSampleBlock(ctx, state, previousRows));
+  res->numOfRes = state->required;
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t emitSamplePoint(SqlFunctionCtx* ctx, SSelectedSample* state,
+                               int32_t slot, SColumnInfoData* col,
+                               SSDataBlock* block, int32_t row) {
+  SSamplePoint* p = &state->points[slot];
+  QRY_ERR_RET(colDataSetVal(col, row, selectedSampleValue(state, slot),
+                            p->isNull));
+  return setSelectivityValue(ctx, block, &sampleTuples(ctx, state)[slot].pos,
+                             row);
+}
+
+int32_t sampleM4Finalize(SqlFunctionCtx* ctx, SSDataBlock* block) {
+  if (!ctx->sampleRuntime) QRY_ERR_RET(initSampleRuntime(ctx));
+  SResultRowEntryInfo* res = GET_RES_INFO(ctx);
+  SSelectedSample* state = GET_ROWCELL_INTERBUF(res);
+  int32_t slotId = ctx->pExpr->base.resSchema.slotId;
+  SColumnInfoData* col = taosArrayGet(block->pDataBlock, slotId);
+  if (!col) return TSDB_CODE_OUT_OF_RANGE;
+  res->complete = true;
+  int32_t row = block->info.rows;
+  if (!res->numOfRes) return TSDB_CODE_SUCCESS;
+  for (int32_t i = 0; i < state->roles; ++i) {
+    int64_t id = state->points[i].row;
+    if (!id || state->points[i].excluded) continue;
+    QRY_ERR_RET(emitSamplePoint(ctx, state, i, col, block, row++));
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+bool getSampleM4FuncEnv(SFunctionNode* pFunc, SFuncExecEnv* pEnv) {
+  int32_t args = LIST_LENGTH(pFunc->pParameterList) - pFunc->hasPk;
+  if (args < 4 || (args - 1) % SAMPLE_METRIC_ARGS) {
     terrno = TSDB_CODE_FUNC_FUNTION_PARA_VALUE;
     return false;
   }
-  int32_t colBytes = getMaxValueBytes(pCol->node.resType.type, pCol->node.resType.bytes);
-  int64_t calcMemSize = sizeof(SSampleInfo) + pVal->datum.i * ((int64_t)colBytes + sizeof(STuplePos));
+  SExprNode* col = (SExprNode*)nodesListGetNode(pFunc->pParameterList, 0);
+  if (!col || col->resType.bytes <= 0) {
+    terrno = TSDB_CODE_FUNC_FUNTION_PARA_VALUE;
+    return false;
+  }
+  int32_t colBytes = getMaxValueBytes(col->resType.type, col->resType.bytes);
+  int32_t metrics = (args - 1) / SAMPLE_METRIC_ARGS;
+  int64_t roles = (int64_t)metrics * SAMPLE_REQUIRED;
+  int64_t calcMemSize = sizeof(SSelectedSample) + roles *
+      (sampleValueStride(colBytes) + sizeof(SSamplePoint) +
+       sizeof(SSampleTuple));
+  if (calcMemSize > INT32_MAX) {
+    terrno = TSDB_CODE_FUNC_FUNTION_PARA_VALUE;
+    return false;
+  }
+  if (pFunc->hasPk) {
+    if (pFunc->pkBytes <= 0) {
+      terrno = TSDB_CODE_FUNC_FUNTION_PARA_VALUE;
+      return false;
+    }
+    calcMemSize += (int64_t)roles * sampleValueStride(pFunc->pkBytes);
+  }
+  for (int32_t m = 1; m < metrics; ++m) {
+    SExprNode* expr = (SExprNode*)nodesListGetNode(pFunc->pParameterList,
+                                                  sampleMetricArg(m));
+    if (expr == NULL || expr->resType.bytes <= 0) {
+      terrno = TSDB_CODE_FUNC_FUNTION_PARA_VALUE;
+      return false;
+    }
+    SDataType type = expr->resType;
+    int32_t bytes = getMaxValueBytes(type.type, type.bytes);
+    calcMemSize += 2LL * sampleValueStride(bytes);
+  }
   if (calcMemSize > INT32_MAX) {
     terrno = TSDB_CODE_FUNC_FUNTION_PARA_VALUE;
     return false;
@@ -8605,7 +9649,113 @@ bool getSampleFuncEnv(SFunctionNode* pFunc, SFuncExecEnv* pEnv) {
   return true;
 }
 
-int32_t sampleFunctionSetup(SqlFunctionCtx* pCtx, SResultRowEntryInfo* pResultInfo) {
+static int32_t initSampleRuntime(SqlFunctionCtx* ctx) {
+  const tExprNode* expr = getFuncExpr(ctx);
+  SFunctionNode* func = expr ? expr->_function.pFunctNode : NULL;
+  if (!func || LIST_LENGTH(func->pParameterList) != ctx->numOfParams) {
+    return TSDB_CODE_FUNC_FUNTION_PARA_VALUE;
+  }
+  int32_t args = ctx->numOfParams - func->hasPk;
+  SFuncExecEnv env = {0};
+  if (!getSampleM4FuncEnv(func, &env) ||
+      env.calcMemSize != ctx->resDataInfo.interBufSize) {
+    return TSDB_CODE_FUNC_FUNTION_PARA_VALUE;
+  }
+  int32_t metrics = (args - 1) / SAMPLE_METRIC_ARGS;
+  int32_t roles = metrics * SAMPLE_REQUIRED;
+  size_t offset = sampleValueStride(sizeof(SSampleRuntime) +
+                                    metrics * sizeof(SSampleMetric));
+  size_t size = offset + roles * sizeof(SSampleMember);
+  SSampleRuntime* rt = taosMemoryCalloc(1, size);
+  if (!rt) return terrno;
+  rt->numMetrics = metrics;
+  rt->members = (SSampleMember*)((char*)rt + offset);
+  rt->tupleOffset = env.calcMemSize - roles * sizeof(SSampleTuple);
+  if (func->hasPk) {
+    rt->keyWidth = func->pkBytes;
+    const SColumnNode* key = getFuncParamCol(ctx, args);
+    if (!key) goto invalid;
+    rt->keyCompare = getWindowKeyComparFunc(key->node.resType.type,
+                                           TSDB_ORDER_ASC);
+  }
+  for (int32_t m = 0; m < metrics; ++m) {
+    int32_t arg = sampleMetricArg(m);
+    SFunctParam* selector = &ctx->param[arg + 1];
+    if (selector->type != FUNC_PARAM_TYPE_VALUE ||
+        selector->param.nType != TSDB_DATA_TYPE_VARCHAR) {
+      taosMemoryFree(rt);
+      return TSDB_CODE_FUNC_FUNTION_PARA_TYPE;
+    }
+    SSampleMetric* metric = &rt->metrics[m];
+    metric->selectors = fmSampleSelectors(selector->param.pz);
+    if (metric->selectors == SAMPLE_SELECT_INVALID) goto invalid;
+    const SExprNode* node =
+        (const SExprNode*)nodesListGetNode(func->pParameterList, arg);
+    SDataType type = node->resType;
+    metric->width = getMaxValueBytes(type.type, type.bytes);
+    if (metric->selectors & (SAMPLE_SELECT_MIN | SAMPLE_SELECT_MAX)) {
+      metric->compare = getWindowKeyComparFunc(type.type, TSDB_ORDER_ASC);
+    }
+  }
+  ctx->sampleRuntime = rt;
+  return TSDB_CODE_SUCCESS;
+
+invalid:
+  taosMemoryFree(rt);
+  return TSDB_CODE_FUNC_FUNTION_PARA_VALUE;
+}
+
+int32_t sampleM4FunctionSetup(SqlFunctionCtx* pCtx,
+                              SResultRowEntryInfo* pResultInfo) {
+  if (!pCtx->sampleRuntime) QRY_ERR_RET(initSampleRuntime(pCtx));
+  if (pResultInfo->initialized) return TSDB_CODE_SUCCESS;
+  SSampleRuntime* rt = pCtx->sampleRuntime;
+  SSelectedSample* state = GET_ROWCELL_INTERBUF(pResultInfo);
+  if (state->reuseTuples) {
+    // A reused window row retains only its own disk tuple slots.
+    initResultRowEntry(pResultInfo, rt->tupleOffset);
+  } else {
+    QRY_ERR_RET(functionSetup(pCtx, pResultInfo));
+  }
+  state->roles = rt->numMetrics * SAMPLE_REQUIRED;
+  state->width = rt->metrics[0].width;
+  state->keyWidth = rt->keyWidth;
+  return TSDB_CODE_SUCCESS;
+}
+
+static SSampleInfo* getSampleOutputInfo(SqlFunctionCtx* pCtx) {
+  SResultRowEntryInfo* pResInfo = GET_RES_INFO(pCtx);
+  SSampleInfo*         pInfo = GET_ROWCELL_INTERBUF(pResInfo);
+
+  pInfo->data = (char*)pInfo + sizeof(SSampleInfo);
+  pInfo->tuplePos = (STuplePos*)(pInfo->data +
+                               pInfo->samples * pInfo->colBytes);
+
+  return pInfo;
+}
+
+bool getSampleFuncEnv(SFunctionNode* pFunc, SFuncExecEnv* pEnv) {
+  SColumnNode* pCol = (SColumnNode*)nodesListGetNode(pFunc->pParameterList, 0);
+  SValueNode*  pVal = (SValueNode*)nodesListGetNode(pFunc->pParameterList, 1);
+  if (pCol == NULL || pVal == NULL || pVal->datum.i < 1 ||
+      pVal->datum.i > SAMPLE_QUERY_LIMIT || pCol->node.resType.bytes <= 0) {
+    terrno = TSDB_CODE_FUNC_FUNTION_PARA_VALUE;
+    return false;
+  }
+  int32_t colBytes = getMaxValueBytes(pCol->node.resType.type,
+                                      pCol->node.resType.bytes);
+  int64_t calcMemSize = sizeof(SSampleInfo) +
+                        pVal->datum.i * ((int64_t)colBytes + sizeof(STuplePos));
+  if (calcMemSize > INT32_MAX) {
+    terrno = TSDB_CODE_FUNC_FUNTION_PARA_VALUE;
+    return false;
+  }
+  pEnv->calcMemSize = (int32_t)calcMemSize;
+  return true;
+}
+
+int32_t sampleFunctionSetup(SqlFunctionCtx* pCtx,
+                            SResultRowEntryInfo* pResultInfo) {
   if (pResultInfo->initialized) {
     return TSDB_CODE_SUCCESS;
   }
@@ -9057,9 +10207,9 @@ int32_t modeFunctionSetup(SqlFunctionCtx* pCtx, SResultRowEntryInfo* pResInfo) {
   pInfo->colType = pCtx->resDataInfo.type;
   pInfo->colBytes = pCtx->resDataInfo.bytes;
   if (pInfo->pHash != NULL) {
-    taosHashClear(pInfo->pHash);
+    tSimpleHashClear(pInfo->pHash);
   } else {
-    pInfo->pHash = taosHashInit(64, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BINARY), true, HASH_NO_LOCK);
+    pInfo->pHash = tSimpleHashInit(64, taosCompactKeyHash);
     if (NULL == pInfo->pHash) {
       return terrno;
     }
@@ -9075,7 +10225,7 @@ int32_t modeFunctionSetup(SqlFunctionCtx* pCtx, SResultRowEntryInfo* pResInfo) {
 }
 
 static void modeFunctionCleanup(SModeInfo* pInfo) {
-  taosHashCleanup(pInfo->pHash);
+  tSimpleHashCleanup(pInfo->pHash);
   pInfo->pHash = NULL;
   pInfo->buf = NULL;  // scratch is part of the interbuf, nothing to free
 }
@@ -9126,38 +10276,25 @@ static int32_t doModeAdd(SModeInfo* pInfo, int32_t rowIndex, SqlFunctionCtx* pCt
     hashKeyBytes = pInfo->colBytes;
   }
 
-  SModeItem* pHashItem = (SModeItem*)taosHashGet(pInfo->pHash, data, hashKeyBytes);
-  if (pHashItem == NULL) {
-    int32_t   size = sizeof(SModeItem);
-    SModeItem item = {0};
-
-    item.count += 1;
-    code = saveModeTupleData(pCtx, data, pInfo, &item.dataPos);
-    if (code != TSDB_CODE_SUCCESS) {
-      return code;
-    }
-
+  // Only the index is compact. Output still reads the original tuple.
+  SCompactHashKey key;
+  TAOS_CHECK_RETURN(taosEncodeHashKey(data, hashKeyBytes, 0, &key));
+  SModeItem initial = {0};
+  void*     stored = NULL;
+  bool      inserted = false;
+  code = tSimpleHashGetOrPut(pInfo->pHash, key.data, key.len, &initial,
+                             sizeof(initial), &stored, &inserted);
+  TAOS_CHECK_RETURN(code);
+  SModeItem* item = stored;
+  ++item->count;
+  if (inserted) {
+    TAOS_CHECK_RETURN(saveModeTupleData(pCtx, data, pInfo, &item->dataPos));
     if (pCtx->subsidiaries.num > 0) {
-      code = saveTupleData(pCtx, rowIndex, pCtx->pSrcBlock, &item.tuplePos);
-      if (code != TSDB_CODE_SUCCESS) {
-        return code;
-      }
+      code = saveTupleData(pCtx, rowIndex, pCtx->pSrcBlock, &item->tuplePos);
     }
-
-    code = taosHashPut(pInfo->pHash, data, hashKeyBytes, &item, sizeof(SModeItem));
-    if (code != TSDB_CODE_SUCCESS) {
-      return code;
-    }
-  } else {
-    pHashItem->count += 1;
-    if (pCtx->subsidiaries.num > 0) {
-      code = updateTupleData(pCtx, rowIndex, pCtx->pSrcBlock, &pHashItem->tuplePos);
-      if (code != TSDB_CODE_SUCCESS) {
-        return code;
-      }
-    }
+  } else if (pCtx->subsidiaries.num > 0) {
+    code = updateTupleData(pCtx, rowIndex, pCtx->pSrcBlock, &item->tuplePos);
   }
-
   return code;
 }
 
@@ -9215,16 +10352,14 @@ int32_t modeFinalize(SqlFunctionCtx* pCtx, SSDataBlock* pBlock) {
   STuplePos resDataPos, resTuplePos;
   int32_t   maxCount = 0;
 
-  void* pIter = taosHashIterate(pInfo->pHash, NULL);
-  while (pIter != NULL) {
-    SModeItem* pItem = (SModeItem*)pIter;
+  int32_t    iter = 0;
+  SModeItem* pItem = NULL;
+  while ((pItem = tSimpleHashIterate(pInfo->pHash, pItem, &iter)) != NULL) {
     if (pItem->count >= maxCount) {
       maxCount = pItem->count;
       resDataPos = pItem->dataPos;
       resTuplePos = pItem->tuplePos;
     }
-
-    pIter = taosHashIterate(pInfo->pHash, pIter);
   }
 
   if (maxCount != 0) {
@@ -10080,6 +11215,207 @@ int32_t bitDurationFinalize(struct SqlFunctionCtx* pCtx, SSDataBlock* pBlock) {
   // boundary-only non-TOTAL window can also produce a result without input rows.
   pResInfo->numOfRes = pInfo->numOfRows != 0 || pInfo->hasPrev ? 1 : 0;
   return functionFinalize(pCtx, pBlock);
+}
+
+// ---- MySQL-compatible bitwise aggregates: BIT_AND, BIT_OR, BIT_XOR ----
+
+// State layout. The numeric accumulator is one 64-bit pattern (8 bytes). The binary accumulator is
+// a per-group heap buffer allocated on demand with the actual byte length of the group's first
+// non-NULL value (FS 16.2) and released by bitsAggFunctionCleanup. Keeping it out of the
+// inter-buffer/result row is what keeps wide VARBINARY/BLOB inputs cheap: sizing the state from the
+// type maximum would make every group reserve the whole BLOB limit in the result row and in every
+// result-buffer page, i.e. "groups x 16 MB" instead of the "groups x length" cost model of FS 5.
+// The buffer is accounted for through pCtx->needCleanup/pendingCleanup, so it is reclaimed with the
+// rest of the aggregate state instead of leaking.
+typedef struct SBitsAggState {
+  uint64_t bits;  // numeric mode accumulator, starts at the function's neutral value
+  int32_t  len;   // binary mode value length in bytes, -1 until the first non-NULL value arrives
+  uint8_t* buf;   // binary mode accumulator, exactly len bytes, allocated with the first value
+} SBitsAggState;
+
+bool getBitsAggFuncEnv(SFunctionNode* pFunc, SFuncExecEnv* pEnv) {
+  // The binary accumulator is a separate allocation whose size depends on the data, so the state
+  // that lives in the result row is a fixed-size record for every input type.
+  pEnv->calcMemSize = sizeof(SBitsAggState);
+  return true;
+}
+
+int32_t bitsAggFunctionSetup(SqlFunctionCtx* pCtx, SResultRowEntryInfo* pResultInfo) {
+  if (pCtx == NULL || pResultInfo == NULL ||
+      pCtx->resDataInfo.interBufSize < (int32_t)sizeof(SBitsAggState)) {
+    return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+  }
+  if (pResultInfo->initialized) {
+    return TSDB_CODE_SUCCESS;
+  }
+
+  int32_t funcType = fmGetFuncTypeFromId(pCtx->functionId);
+  if (!fmBitsAggIsSupported(funcType)) {
+    return TSDB_CODE_FUNC_FUNTION_PARA_TYPE;
+  }
+
+  int32_t code = functionSetup(pCtx, pResultInfo);
+  if (code != TSDB_CODE_SUCCESS) {
+    return code;
+  }
+
+  SBitsAggState* pState = GET_ROWCELL_INTERBUF(GET_RES_INFO(pCtx));
+  pState->bits = fmBitsAggNeutralValue(funcType);
+  pState->len = -1;
+  pState->buf = NULL;
+  return TSDB_CODE_SUCCESS;
+}
+
+void bitsAggFunctionCleanup(SqlFunctionCtx* pCtx) {
+  if (pCtx == NULL || GET_RES_INFO(pCtx) == NULL) {
+    return;
+  }
+
+  SBitsAggState* pState = GET_ROWCELL_INTERBUF(GET_RES_INFO(pCtx));
+  if (pState->buf != NULL) {
+    taosMemoryFreeClear(pState->buf);
+    pCtx->pendingCleanup -= 1;
+    pCtx->needCleanup = pCtx->pendingCleanup > 0;
+  }
+  // No value means no length, so a re-used state starts out as "nothing seen yet" again.
+  pState->len = -1;
+}
+
+static int32_t bitsAggReportLengthMismatch(SqlFunctionCtx* pCtx, int32_t expected, int32_t actual) {
+  SET_ERROR_MSG("%s: binary operands of bitwise operators must be of equal length, lengths %d and %d",
+                fmGetFuncName(pCtx->functionId), expected, actual);
+  qError("%s: binary operands of bitwise operators must be of equal length, lengths %d and %d",
+         fmGetFuncName(pCtx->functionId), expected, actual);
+  return TSDB_CODE_FUNC_FUNTION_PARA_VALUE;
+}
+
+static int32_t bitsAggProcessBinary(SqlFunctionCtx* pCtx, SBitsAggState* pState, SColumnInfoData* pCol,
+                                    int32_t funcType) {
+  int32_t type = pCol->info.type;
+  int32_t headerSize = IS_STR_DATA_BLOB(type) ? (int32_t)BLOBSTR_HEADER_SIZE : (int32_t)VARSTR_HEADER_SIZE;
+  int32_t start = pCtx->input.startRowIndex;
+  int32_t end = start + (int32_t)pCtx->input.numOfRows;
+
+  for (int32_t i = start; i < end; ++i) {
+    if (colDataIsNull_s(pCol, i)) {
+      continue;
+    }
+
+    char*    data = colDataGetData(pCol, i);
+    int32_t  len = IS_STR_DATA_BLOB(type) ? (int32_t)blobDataLen((void*)data) : (int32_t)varDataLen(data);
+    uint8_t* value = (uint8_t*)data + headerSize;
+
+    if (pState->len < 0) {
+      // The first non-NULL value fixes the group's length: allocate exactly that many bytes and seed
+      // the accumulator with it, so the cost stays "groups x length" (FS 5, FS 16.2).
+      if (len > 0) {
+        pState->buf = taosMemoryMalloc(len);
+        if (pState->buf == NULL) {
+          return terrno;
+        }
+        (void)memcpy(pState->buf, value, len);
+        pCtx->needCleanup = true;
+        pCtx->pendingCleanup += 1;
+      }
+      pState->len = len;
+      continue;
+    }
+
+    if (len != pState->len) {
+      return bitsAggReportLengthMismatch(pCtx, pState->len, len);
+    }
+
+    for (int32_t j = 0; j < len; ++j) {
+      pState->buf[j] = (uint8_t)fmBitsAggCombine(pState->buf[j], value[j], funcType);
+    }
+  }
+
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t bitsAggProcessNumeric(SqlFunctionCtx* pCtx, SBitsAggState* pState, SColumnInfoData* pCol,
+                                     int32_t funcType) {
+  int32_t type = pCol->info.type;
+  if (!(IS_INTEGER_TYPE(type) || type == TSDB_DATA_TYPE_BOOL)) {
+    return TSDB_CODE_FUNC_FUNTION_PARA_TYPE;
+  }
+
+  int32_t typeMod = typeGetTypeModFromColInfo(&pCol->info);
+  int32_t start = pCtx->input.startRowIndex;
+  int32_t end = start + (int32_t)pCtx->input.numOfRows;
+  for (int32_t i = start; i < end; ++i) {
+    if (colDataIsNull_s(pCol, i)) {
+      continue;
+    }
+
+    uint64_t value = 0;
+    GET_TYPED_DATA(value, uint64_t, type, colDataGetData(pCol, i), typeMod);
+    pState->bits = fmBitsAggCombine(pState->bits, value, funcType);
+  }
+
+  return TSDB_CODE_SUCCESS;
+}
+
+int32_t bitsAggFunction(SqlFunctionCtx* pCtx) {
+  SResultRowEntryInfo*  pResInfo = GET_RES_INFO(pCtx);
+  SBitsAggState*        pState = GET_ROWCELL_INTERBUF(pResInfo);
+  SInputColumnInfoData* pInput = &pCtx->input;
+
+  if (pInput->numOfRows <= 0) {
+    return TSDB_CODE_SUCCESS;
+  }
+
+  SColumnInfoData* pCol = pInput->pData[0];
+  if (pCol == NULL || IS_NULL_TYPE(pCol->info.type)) {
+    // A NULL-typed input still yields one result row (neutral value for the numeric mode, NULL for
+    // the binary mode). This is the shape used by the synthetic empty-input block, so mirror
+    // count-like functions and publish the value unconditionally.
+    SET_VAL(pResInfo, 1, 1);
+    return TSDB_CODE_SUCCESS;
+  }
+
+  int32_t funcType = fmGetFuncTypeFromId(pCtx->functionId);
+  int32_t code;
+  if (pCol->info.type == TSDB_DATA_TYPE_VARBINARY || IS_STR_DATA_BLOB(pCol->info.type)) {
+    code = bitsAggProcessBinary(pCtx, pState, pCol, funcType);
+  } else {
+    code = bitsAggProcessNumeric(pCtx, pState, pCol, funcType);
+  }
+  if (code != TSDB_CODE_SUCCESS) {
+    return code;
+  }
+
+  // Both modes produce a value even when every row is NULL: the numeric accumulator keeps its
+  // neutral value and the binary accumulator keeps len == -1 (finalize turns that into NULL).
+  SET_VAL(pResInfo, 1, 1);
+  return TSDB_CODE_SUCCESS;
+}
+
+int32_t bitsAggFinalize(SqlFunctionCtx* pCtx, SSDataBlock* pBlock) {
+  SResultRowEntryInfo* pResInfo = GET_RES_INFO(pCtx);
+  SBitsAggState*       pState = GET_ROWCELL_INTERBUF(pResInfo);
+  int32_t              slotId = pCtx->pExpr->base.resSchema.slotId;
+  SColumnInfoData*     pCol = taosArrayGet(pBlock->pDataBlock, slotId);
+  if (pCol == NULL) {
+    return TSDB_CODE_OUT_OF_RANGE;
+  }
+
+  int32_t currentRow = pBlock->info.rows;
+  int32_t code = TSDB_CODE_SUCCESS;
+  if (IS_VAR_DATA_TYPE(pCol->info.type)) {
+    // Binary mode: no non-NULL input means no length, so the result is NULL rather than a
+    // zero-filled buffer of arbitrary length. A group of zero-length values has a length but no
+    // allocated buffer, so it must publish an empty (non-NULL) value.
+    bool        isNull = (pState->len < 0);
+    const char* pData = pState->buf != NULL ? (const char*)pState->buf : "";
+    pResInfo->isNullRes = isNull ? 1 : 0;
+    code = varColSetVarData(pCol, currentRow, pData, isNull ? 0 : pState->len, isNull);
+  } else {
+    pResInfo->isNullRes = 0;
+    code = colDataSetVal(pCol, currentRow, (const char*)&pState->bits, false);
+  }
+
+  return code;
 }
 
 // Generic time-weighted accumulation core, factored from twaFunction. Accumulates the
@@ -11319,13 +12655,13 @@ int32_t groupConstValueFunction(SqlFunctionCtx* pCtx) {
 
   int32_t               valueRowIndex = -1;
   SInputColumnInfoData* pInput = &pCtx->input;
-  SColumnInfoData*      pInputCol = pInput->pData[0];
+  const SColumnInfoData* pInputCol = pCtx->pWindowStateKey != NULL ? pCtx->pWindowStateKey : pInput->pData[0];
   if (pInputCol == NULL) {
     pInfo->isNull = true;
     pInfo->hasResult = true;
     goto _group_value_over;
   }
-  bool                 constGroupKey = false;
+  bool                 constGroupKey = pCtx->pWindowStateKey != NULL;
   if (pInputCol->info.noData && pCtx->pSrcBlock != NULL && pCtx->pExpr != NULL &&
       pCtx->pExpr->base.pParam != NULL &&
       fmGetFuncTypeFromId(pCtx->functionId) == FUNCTION_TYPE_GROUP_KEY &&

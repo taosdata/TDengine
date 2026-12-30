@@ -1,0 +1,34 @@
+import Link from '@docusaurus/Link';
+
+## 31. SQL Server 读取参数 {#sql-server-读取参数}
+
+下面的命名查询键位于 `taosx run --from` 的 SQL Server 源 DSN，共 13 个，不是独立的 CLI 选项。七个查询共用键见 [关系库查询共用参数](../09-reference/03-dsn-and-parameters.md#relational-query-options)，下表只列出这个源专有的项。本表不包含共用的性能、健康、转换和目标写入参数；完整操作和界面初值见 [SQL Server](../03-data-ingestion/05-databases/06-sql-server.md)。
+
+地址结构为 `mssql://USER:PASSWORD@host:port/DATABASE`。用户名、密码、主机、端口和源库都必须明确填写；本入口只使用第一个地址，不把多个地址当成故障转移列表。源身份和目标 TDengine 身份是分开的。整个 DSN 要加 shell 引号，SQL、密码、路径、时区加号等保留字符还要按 URL 规则编码；shell 引号不能代替 URL 编码，也不能保护明文凭据不进入进程参数。
+
+### 31.1 连接与会话 {#连接与会话}
+
+| 参数与类型 | 未设置时与单位 | 必填性及生效条件 | 使用说明 |
+| --- | --- | --- | --- |
+| <Link id="mssql-source-instance-name" /> `instance_name`<br />实例名字符串 | 空字符串<br />单位：无 | 按源端拓扑确认；建立 SQL Server 连接 | 交给连接客户端，不能代替数据库名或主机端口。本入口仍按明确的主机和端口建立 TCP 连接，填写实例名不会自动启用 SQL Browser 发现；请源管理员提供命名实例实际监听的端口。 |
+| <Link id="mssql-source-application-name" /> `application_name`<br />字符串 | 空字符串<br />单位：无 | 否；建立 SQL Server 连接 | 作为连接应用名传给客户端，区分大小写；它不是连接器的任务名或源库。不要套用 PostgreSQL 这个字段的小写转换规则。 |
+
+### 31.2 TLS 与文件 {#tls-与文件}
+
+| 参数与类型 | 未设置时与单位 | 必填性及生效条件 | 使用说明 |
+| --- | --- | --- | --- |
+| <Link id="mssql-source-encryption" /> `encryption`<br />Off、On、NotSupported 或 Required，区分大小写 | NotSupported；界面初值为 Off<br />单位：无 | 生产环境显式审核；连接加密协商 | Off 只请求加密登录阶段，On 请求全程加密，NotSupported 表示不支持加密，Required 要求全程加密、不可用时失败；最终结果还取决于服务器策略。未知字符串会回退 NotSupported，而不是报错，不要用小写的 required 或错误拼写声称已启用加密；证书信任要另行验收。 |
+| <Link id="mssql-source-trust-cert" /> `trust_cert`<br />按字符串判断的布尔开关 | false<br />单位：无 | 依源端安全要求明确设置；控制是否应用自定义 CA 或无条件信任设置 | 转成小写后，只有 true 算开启，其余值（包括 1 和拼写错误）都算 false，不会统一报错。为 true 且没有提供 trust_cert_ca 时，无条件信任服务器证书，生产环境不要用这个设置代替身份校验。为 true 且提供了 CA 时，走自定义 CA 路径；为 false 时，即使填了 CA 也不会应用。 |
+| <Link id="mssql-source-trust-cert-ca" /> `trust_cert_ca`<br />CA 证书文件路径 | 不提供<br />单位：无 | 自定义 CA 校验时提供；trust_cert=true | 路径属于实际读取的主机，运行身份必须能读取；它不是客户端证书或私钥。要和 trust_cert 的生效条件一起核对，不要因为保存了文件名就认为已经完成服务器身份校验。 |
+
+### 31.3 查询与窗口 {#查询与窗口}
+
+| 参数与类型 | 未设置时与单位 | 必填性及生效条件 | 使用说明 |
+| --- | --- | --- | --- |
+| <Link id="mssql-source-sql" /> `sql`<br />SQL Server SQL 查询模板 | 无默认<br />单位：无 | 是；取样与正式读取 | 至少包含一组成对的起止占位符；$&#123;start&#125;/$&#123;end&#125; 带偏移，_no_tz 组不带偏移，按实际列类型选择，不要额外加引号，日期时间模板按秒展开。查询只返回一个结果集，各列使用唯一的非空别名；不要把多结果集脚本或重复列名当成可用的查询模板。 |
+
+### 31.4 入口差异与验收 {#入口差异与验收}
+
+共用窗口时长的裸整数按秒解析，具体默认值和条件见上方的共用参考，不要按界面预填值推断。各源的 SQL 模板都不会自动添加时间条件；TLS、源端权限、数据写入和恢复要分别验收。
+
+SQL Server 的持续读取使用固定的 10 秒最小窗口，没有 `live_sync_min_window` 查询键。`time_zone` 不会自动设置源会话的时区；带时区和不带时区的列要按各自类型验收。加密配置区分大小写，未知值回退 NotSupported；不能因为拼写被接受就证明启用了加密。

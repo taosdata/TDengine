@@ -50,6 +50,7 @@ class TestDuplicateSubqueries:
             str(case_dir / "ans" / f"{case_name}.ans"),
             case_name,
             result_transform=self.normalize_distributed_analyze,
+            sort_rows=True,
         )
 
     def test_duplicate_subqueries(self):

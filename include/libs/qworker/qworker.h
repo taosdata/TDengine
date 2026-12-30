@@ -52,6 +52,10 @@ typedef struct {
   uint64_t hbProcessed;
   uint64_t deleteProcessed;
 
+  uint64_t paraFirstOutputReady;
+  uint64_t paraCqueryWakeups;
+  uint64_t paraSinkBackpressure;
+
   uint64_t numOfQueryInQueue;
   uint64_t numOfFetchInQueue;
   uint64_t timeInQueryQueue;
@@ -65,6 +69,9 @@ typedef struct SQWMsgInfo {
   int8_t explain;
   int8_t needFetch;
   int8_t compressMsg;
+  bool   paraOutputShardsCapable;
+  bool   paraPreprocessEnabled;
+  int32_t fetchWindow;  // in-flight fetch depth the client requested (0/1 = legacy)
 } SQWMsgInfo;
 
 typedef struct SQWMsg {
@@ -94,6 +101,12 @@ typedef struct SQWMsg {
   SRpcHandleInfo connInfo;
   SArray       **subEndPoints;
   void          *pWorkerCb;
+  int32_t        paraId;
+  uint64_t       paraGeneration;
+  uint64_t       paraSetVersion;
+  SArray*        pNewInputShards;
+  SArray*        pRetireParaIds;
+  bool           hasSubEndpoints;
 } SQWMsg;
 
 int32_t qWorkerInit(int8_t nodeType, int32_t nodeId, void **qWorkerMgmt, const SMsgCb *pMsgCb);
@@ -130,7 +143,16 @@ int32_t qWorkerProcessLocalQuery(void *pMgmt, uint64_t sId, uint64_t qId, uint64
                                  int32_t eId, SQWMsg *qwMsg, SArray *explainRes);
 
 int32_t qWorkerProcessLocalFetch(void *pMgmt, uint64_t sId, uint64_t qId, uint64_t cId, uint64_t tId, int64_t rId,
-                                 int32_t eId, void **pRsp, SArray *explainRes);
+                                 int32_t eId, int32_t outputShardId, uint64_t outputShardVersion,
+                                 uint64_t exchangeId, void **pRsp, SArray *explainRes);
+
+/* In-process block handoff: delivers one transferred block through the callback, inline when the
+ * producer's sink holds one and on the next put otherwise. */
+int32_t qWorkerProcessLocalBlockFetch(void *pMgmt, uint64_t sId, uint64_t qId, uint64_t cId, uint64_t tId,
+                                      int64_t rId, int32_t eId, int32_t outputShardId,
+                                      uint64_t outputShardVersion, uint64_t exchangeId,
+                                      struct SOperatorParam *pParam, localFetchDeliveryFp deliverFp,
+                                      void *deliverParam, void (*freeParam)(void *));
 
 int32_t qWorkerDbgEnableDebug(char *option);
 

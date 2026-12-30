@@ -14,7 +14,7 @@ toc_max_heading_level: 4
 | 类型 | 作用 | 关键参数 | 适用场景 | 详见 |
 | --- | --- | --- | --- | --- |
 | 写缓存 | 最新写入优先保存在缓存中，达到临界值后最早数据批量落盘 | `BUFFER`、`VGROUPS` | 近期数据读写、写入吞吐 | 下文、[BUFFER](../05-tdengine-sql/02-ddl/01-database.md#buffer) |
-| 读缓存 | 缓存子表最近数据，加速当前值查询 | `CACHEMODEL`、`CACHESIZE` | `LAST`、`LAST_ROW` | [读缓存](../05-tdengine-sql/04-data-query/09-cache-query.md)、下文 |
+| 读缓存 | 缓存子表最近数据，加速当前值查询 | `CACHEMODEL` | `LAST`、`LAST_ROW` | [读缓存](../05-tdengine-sql/04-data-query/09-cache-query.md)、下文 |
 | 元数据缓存 | 缓存 vnode 曾经获取过的元数据 | `PAGES`、`PAGESIZE` | 元数据相关访问 | 下文、[PAGES](../05-tdengine-sql/02-ddl/01-database.md#pages) |
 | 文件系统缓存 | WAL 顺序追加写入时依赖文件系统缓存；`fsync` 控制何时强制落盘 | `WAL_LEVEL`、`WAL_FSYNC_PERIOD` | 写入性能与可靠性权衡 | 下文、[WAL_LEVEL](../05-tdengine-sql/02-ddl/01-database.md#wal_level) |
 
@@ -45,38 +45,36 @@ CREATE DATABASE POWER
 
 TDengine 的读缓存机制专为高频实时查询场景设计，尤其适用于物联网和工业互联网等需要实时掌握设备状态的业务场景。在这些场景中，用户往往最关心最新的数据，如设备的当前读数或状态。
 
-通过设置 cachemodel 参数，TDengine 用户可以灵活选择适合的缓存模式，包括缓存最新一行数据、每列最近的非 NULL 值，或同时缓存行和列的数据。这种灵活性使 TDengine 能根据具体业务需求提供精准优化，在物联网场景下尤为突出，助力用户快速访问设备的最新状态。
+通过设置 `CACHEMODEL` 参数，用户可以选择缓存最新一行数据、每列最近的非 NULL 值，或同时缓存行和列的数据。自 `v3.4.5` 起，读缓存会持久化保存，重启后无需重新预热。
 
 | `CACHEMODEL` | 缓存内容 | 主要加速 |
 | --- | --- | --- |
-| `none` | 不缓存（默认） | — |
+| `none` | 不使用读缓存（默认） | — |
 | `last_row` | 子表最近一行 | `LAST_ROW` |
 | `last_value` | 子表每列最近的非 NULL 值 | 无 `WHERE`、`ORDER BY`、`GROUP BY`、`INTERVAL` 等特殊影响时的 `LAST` |
 | `both` | 同时缓存最近行与最近列值 | `LAST_ROW` 与上述条件下的 `LAST` |
 
-这种设计不仅降低了查询的响应延迟，还能有效缓解存储系统的 I/O 压力。在高并发场景下，读缓存能够帮助系统维持更高的吞吐量，确保查询性能的稳定性。借助 TDengine 读缓存，用户无需再集成如 Redis 一类的外部缓存系统，避免了系统架构的复杂化，显著降低运维和部署成本。
+`CACHESIZE`、`CACHESHARDBITS` 仍可解析以保持兼容，但不再分配读缓存内存；`sLastCache*` 系列参数已废弃，不再生效。系统表 [`INS_LAST_CACHE_STATS`](../05-tdengine-sql/09-system-info/01-meta.md#ins_last_cache_stats) 仍保留，但其中的旧统计字段固定为 0。
 
-此外，TDengine 的读缓存机制还能够根据实际业务场景灵活调整。在数据访问热点集中在最新记录的场景中，这种内置缓存能够显著提高用户体验，让关键数据的获取更加快速高效。相比传统缓存方案，这种无缝集成的缓存策略不仅简化了开发流程，还为用户提供了更高的性能保障。
+关于读缓存的配置步骤与效果验证，请看 [读缓存](../05-tdengine-sql/04-data-query/09-cache-query.md)；`LAST` / `LAST_ROW` 函数语义见 [LAST](../05-tdengine-sql/04-data-query/03-function.md#last)、[LAST_ROW](../05-tdengine-sql/04-data-query/03-function.md#last_row)；实现说明见 [整体架构：last/last_row 缓存](./01-arch.md#lastlast_row-缓存)。
 
-关于 TDengine 读缓存的更多详细内容请看 [读缓存](../05-tdengine-sql/04-data-query/09-cache-query.md)。`LAST` / `LAST_ROW` 函数语义见 [LAST](../05-tdengine-sql/04-data-query/03-function.md#last)、[LAST_ROW](../05-tdengine-sql/04-data-query/03-function.md#last_row)；LRU、延迟加载等机制见 [整体架构：last/last_row 缓存](./01-arch.md#lastlast_row-缓存)。
+### 升级后重建读缓存
 
-### 读缓存引擎参数
+旧版本升级后，历史数据不会自动进入当前读缓存，查询会通过原始数据回退得到正确结果，但延迟高于完整缓存。可以在数据库级执行重建：
 
-`CACHEMODEL` 不为 `none` 时，除了上述内存中的 LRU 缓存，每个 `vnode` 还会打开一个独立的 RocksDB 实例作为持久化的 last cache 引擎，用于在内存缓存未命中或重启后为 `last`/`last_row` 查询提供数据来源。该引擎的行为可以通过以下 dnode 级参数调整（均在 `taos.cfg` 中配置，详见 [配置参数作用域对照表](../12-operations-and-tooling/03-components/10-config-scope.md)）：
+```sql
+REBUILD DATABASE power LAST CACHE;
+```
 
-| 参数 | 默认值 | 取值范围 | 说明 |
-| --- | --- | --- | --- |
-| `sLastCacheWriteBufferSize` | 8 (MB) | [1, 1048576] | 每个 memtable 的写缓冲区大小 |
-| `sLastCacheMaxWriteBufferNumber` | 2 | [1, 64] | 允许同时存在的 memtable 数量上限 |
-| `sLastCacheBackgroundThreads` | 2 | [1, 256] | flush/compaction 后台线程数，每个 `vnode` 独立持有一个该大小的线程池 |
-| `sLastCacheBloomFilterBits` | 10 | [0, 32] | 每个 key 的布隆过滤器位数，减少点查时无效的 SST 文件读取；0 表示关闭 |
-| `sLastCacheMaxOpenFiles` | -1 | [-1, 1048576] | 允许同时打开的文件描述符数量上限，-1 表示不限制 |
-| `sLastCacheCompressionType` | `none` | 取决于构建时链接的压缩库 | 压缩算法 |
-| `sLastCacheOptionsOverride` | 空 | RocksDB 原生配置字符串 | 覆盖以上参数，优先级最低，供高级场景使用 |
+重建任务支持进度查询与取消：
 
-以上参数（除 `CACHESIZE` 对应的 block cache 容量外）都在 RocksDB 打开数据库实例时一次性绑定到底层 `Options`，修改后需要重启 `dnode`（或至少重新打开相关 `vnode`）才能生效，因此在配置系统中标记为延迟生效（`_LAZY`）。真正可以立即生效、无需重启的，只有通过 `ALTER DATABASE ... CACHESIZE ...` 调整的 block cache 容量：`CACHESIZE` 会平均分配给内存 LRU 缓存与该 RocksDB 引擎的 block cache（各占一半），总占用内存约等于 `CACHESIZE` 而非成倍增加，并通过原地调用 RocksDB 的容量调整接口即时生效。
+```sql
+SHOW REBUILDS;
+SHOW REBUILD 1;
+KILL REBUILD 1;
+```
 
-可以通过 [`INS_LAST_CACHE_STATS`](../05-tdengine-sql/09-system-info/01-meta.md#ins_last_cache_stats) 系统表按 `vgroup` 观测该引擎的运行时状态，包括 block cache 容量与占用、memtable 大小、flush/compaction 积压、写入限速与 SST 文件统计等，用于验证参数调整的效果或排查写入/查询延迟问题。
+取消或失败不会破坏已有读缓存。任务进度可通过 `SHOW REBUILD` 或系统表 [`INS_LAST_CACHE_BUILDS`](../05-tdengine-sql/09-system-info/01-meta.md#ins_last_cache_builds)、[`INS_LAST_CACHE_BUILD_DETAILS`](../05-tdengine-sql/09-system-info/01-meta.md#ins_last_cache_build_details) 查看。
 
 ## 元数据缓存
 

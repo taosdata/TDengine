@@ -27,6 +27,7 @@ type TDengineRestful struct {
 	Port       int    `toml:"port"`
 	Username   string `toml:"username"`
 	Password   string `toml:"password"`
+	Token      string `toml:"token"`
 	Usessl     bool   `toml:"usessl"`
 	SkipVerify bool   `toml:"skipVerify"`
 }
@@ -35,7 +36,12 @@ func (t TDengineRestful) String() string {
 	type noStringer TDengineRestful
 	safe := noStringer(t)
 	safe.Password = "[REDACTED]"
+	safe.Token = "[REDACTED]"
 	return fmt.Sprintf("%+v", safe)
+}
+
+func (t TDengineRestful) GoString() string {
+	return t.String()
 }
 
 func initTDengine() {
@@ -54,6 +60,10 @@ func initTDengine() {
 	viper.SetDefault("tdengine.password", "taosdata")
 	_ = viper.BindEnv("tdengine.password", "TAOS_KEEPER_TDENGINE_PASSWORD")
 	pflag.String("tdengine.password", "taosdata", `TDengine server's password. Env "TAOS_KEEPER_TDENGINE_PASSWORD"`)
+
+	viper.SetDefault("tdengine.token", "")
+	_ = viper.BindEnv("tdengine.token", "TAOS_KEEPER_TDENGINE_TOKEN")
+	pflag.String("tdengine.token", "", `TDengine token. Env "TAOS_KEEPER_TDENGINE_TOKEN"`)
 
 	viper.SetDefault("tdengine.usessl", false)
 	_ = viper.BindEnv("tdengine.usessl", "TAOS_KEEPER_TDENGINE_USESSL")

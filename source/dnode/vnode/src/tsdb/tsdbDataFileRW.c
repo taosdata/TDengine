@@ -132,6 +132,7 @@ struct SDataFileReader {
   STombFooter   tombFooter[1];
   TBrinBlkArray brinBlkArray[1];
   TTombBlkArray tombBlkArray[1];
+
 };
 
 static int32_t tsdbDataFileReadHeadFooter(SDataFileReader *reader) {
@@ -170,8 +171,8 @@ static int32_t tsdbDataFileReadHeadFooter(SDataFileReader *reader) {
 
 _exit:
   if (code) {
-    tsdbError("vgId:%d %s failed at %s:%d since %s", TD_VID(reader->config->tsdb->pVnode), __func__, __FILE__, lino,
-              tstrerror(code));
+    tsdbError("vgId:%d %s failed at %s:%d since %s, fname:%s", TD_VID(reader->config->tsdb->pVnode), __func__,
+              __FILE__, lino, tstrerror(code), reader->fd[ftype] ? reader->fd[ftype]->path : "n/a");
   }
   return code;
 }
@@ -196,8 +197,8 @@ static int32_t tsdbDataFileReadTombFooter(SDataFileReader *reader) {
 
 _exit:
   if (code) {
-    tsdbError("vgId:%d %s failed at %s:%d since %s", TD_VID(reader->config->tsdb->pVnode), __func__, __FILE__, lino,
-              tstrerror(code));
+    tsdbError("vgId:%d %s failed at %s:%d since %s, fname:%s", TD_VID(reader->config->tsdb->pVnode), __func__,
+              __FILE__, lino, tstrerror(code), reader->fd[ftype] ? reader->fd[ftype]->path : "n/a");
   }
   return code;
 }
@@ -317,8 +318,8 @@ int32_t tsdbDataFileReadBrinBlk(SDataFileReader *reader, const TBrinBlkArray **b
 
 _exit:
   if (code) {
-    tsdbError("vgId:%d %s failed at %s:%d since %s", TD_VID(reader->config->tsdb->pVnode), __func__, __FILE__, lino,
-              tstrerror(code));
+    tsdbError("vgId:%d %s failed at %s:%d since %s, fname:%s", TD_VID(reader->config->tsdb->pVnode), __func__,
+              __FILE__, lino, tstrerror(code), reader->fd[TSDB_FTYPE_HEAD] ? reader->fd[TSDB_FTYPE_HEAD]->path : "n/a");
     taosMemoryFree(data);
   }
   return code;
@@ -329,9 +330,10 @@ int32_t tsdbDataFileReadBrinBlock(SDataFileReader *reader, const SBrinBlk *brinB
   int32_t lino = 0;
 
   if (brinBlk->numOfPKs < 0 || brinBlk->numOfPKs > TD_MAX_PK_COLS) {
-    tsdbError("vgId:%d %s failed at %s:%d since brin block numOfPKs %d is out of range [0, %d] (file corrupted)",
+    tsdbError("vgId:%d %s failed at %s:%d since brin block numOfPKs %d is out of range [0, %d] (file corrupted),"
+              " fname:%s",
               TD_VID(reader->config->tsdb->pVnode), __func__, __FILE__, __LINE__, (int)brinBlk->numOfPKs,
-              (int)TD_MAX_PK_COLS);
+              (int)TD_MAX_PK_COLS, reader->fd[TSDB_FTYPE_HEAD] ? reader->fd[TSDB_FTYPE_HEAD]->path : "n/a");
     TSDB_CHECK_CODE(code = TSDB_CODE_FILE_CORRUPTED, lino, _exit);
   }
 
@@ -425,8 +427,9 @@ int32_t tsdbDataFileReadBrinBlock(SDataFileReader *reader, const SBrinBlk *brinB
 
 _exit:
   if (code) {
-    tsdbError("vgId:%d %s failed at %s:%d since %s", TD_VID(reader->config->tsdb->pVnode), __func__, __FILE__, lino,
-              tstrerror(code));
+    tsdbError("vgId:%d %s failed at %s:%d since %s, fname:%s, offset:%" PRId64 ", size:%" PRId64,
+              TD_VID(reader->config->tsdb->pVnode), __func__, __FILE__, lino, tstrerror(code),
+              reader->fd[TSDB_FTYPE_HEAD]->path, brinBlk->dp->offset, brinBlk->dp->size);
   }
   return code;
 }
@@ -462,8 +465,10 @@ int32_t tsdbDataFileReadBlockData(SDataFileReader *reader, const SBrinRecord *re
 
 _exit:
   if (code) {
-    tsdbError("vgId:%d %s fid %d failed at %s:%d since %s", TD_VID(reader->config->tsdb->pVnode), __func__, fid,
-              __FILE__, lino, tstrerror(code));
+    tsdbError("vgId:%d %s fid %d failed at %s:%d since %s, fname:%s, uid:%" PRId64
+              ", block offset:%" PRId64 ", block size:%d",
+              TD_VID(reader->config->tsdb->pVnode), __func__, fid, __FILE__, lino, tstrerror(code),
+              reader->fd[TSDB_FTYPE_DATA]->path, record->uid, record->blockOffset, record->blockSize);
   }
   return code;
 }
@@ -497,6 +502,11 @@ static int32_t tsdbReadBlockKeys(SDataFileReader *reader,
   if (checkIdentity &&
       (hdr->suid != record->suid || hdr->uid != record->uid ||
        hdr->nRow != record->numRow)) {
+    tsdbError("vgId:%d %s failed at %s:%d since identity mismatch, suid:%" PRId64 "/%" PRId64
+              " uid:%" PRId64 "/%" PRId64 " nRow:%d/%d, fname:%s",
+              TD_VID(reader->config->tsdb->pVnode), __func__, __FILE__, __LINE__, hdr->suid, record->suid, hdr->uid,
+              record->uid, hdr->nRow, record->numRow,
+              reader->fd[TSDB_FTYPE_DATA] ? reader->fd[TSDB_FTYPE_DATA]->path : "n/a");
     TSDB_CHECK_CODE(code = TSDB_CODE_FILE_CORRUPTED, lino, _exit);
   }
 
@@ -516,6 +526,11 @@ static int32_t tsdbReadBlockKeys(SDataFileReader *reader,
   }
 
 _exit:
+  if (code) {
+    tsdbError("vgId:%d %s failed at %s:%d since %s, fname:%s", TD_VID(reader->config->tsdb->pVnode), __func__,
+              __FILE__, lino, tstrerror(code),
+              reader->fd[TSDB_FTYPE_DATA] ? reader->fd[TSDB_FTYPE_DATA]->path : "n/a");
+  }
   return code;
 }
 
@@ -739,8 +754,9 @@ static int32_t tsdbReadRequestedColumns(SDataFileReader *reader,
 
 _exit:
   if (code) {
-    tsdbError("vgId:%d %s fid:%d failed at %s:%d since %s", TD_VID(reader->config->tsdb->pVnode), __func__, fid,
-              __FILE__, lino, tstrerror(code));
+    tsdbError("vgId:%d %s fid:%d failed at %s:%d since %s, fname:%s", TD_VID(reader->config->tsdb->pVnode), __func__,
+              fid, __FILE__, lino, tstrerror(code),
+              reader->fd[TSDB_FTYPE_DATA] ? reader->fd[TSDB_FTYPE_DATA]->path : "n/a");
   }
   return code;
 }
@@ -1008,6 +1024,7 @@ static void tsdbDataFileWriterDoClose(SDataFileWriter *writer) {
 
   tDestroyTSchema(writer->skmRow->pTSchema);
   tDestroyTSchema(writer->skmTb->pTSchema);
+
 }
 
 static int32_t tsdbDataFileWriterDoOpenReader(SDataFileWriter *writer) {
@@ -1281,7 +1298,7 @@ static int32_t tsdbDataFileWriteBrinRecord(SDataFileWriter *writer, const SBrinR
 
   for (;;) {
     code = tBrinBlockPut(writer->brinBlock, record);
-    if (code == TSDB_CODE_INVALID_PARA) {
+    if (code == TSDB_CODE_INVALID_PARA && writer->brinBlock->numOfRecords > 0) {
       // different records with different primary keys
       TAOS_CHECK_GOTO(tsdbDataFileWriteBrinBlock(writer), &lino, _exit);
       continue;
@@ -1392,7 +1409,8 @@ static int32_t tsdbDataFileDoWriteBlockData(SDataFileWriter *writer, SBlockData 
   }
 
   // append SBrinRecord
-  TAOS_CHECK_GOTO(tsdbDataFileWriteBrinRecord(writer, record), &lino, _exit);
+  code = tsdbDataFileWriteBrinRecord(writer, record);
+  TAOS_CHECK_GOTO(code, &lino, _exit);
 
   tBlockDataClear(bData);
 
@@ -1415,7 +1433,13 @@ static int32_t tsdbDataFileRewriteCarriedBlock(SDataFileWriter *writer, const SB
   // Zero-initialised so a failed read is still safe to destroy.
   SBlockData blockData = {0};
 
-  code = tsdbDataFileReadBlockData(writer->ctx->reader, record, &blockData);
+  /* The carried block may belong to another table than the one being written;
+   * decode it against its own schema. */
+  TABLEID tbid = {.suid = record->suid, .uid = record->uid};
+  code = tsdbUpdateSkmTb(writer->config->tsdb, &tbid, writer->config->skmTb);
+  if (code == 0) {
+    code = tsdbDataFileReadBlockData(writer->ctx->reader, record, &blockData);
+  }
   if (code == 0) {
     code = tsdbDataFileDoWriteBlockData(writer, &blockData);
   }
@@ -2146,6 +2170,7 @@ int32_t tsdbDataFileWriterOpen(const SDataFileWriterConfig *config, SDataFileWri
   }
 
   writer[0]->config[0] = config[0];
+
   return 0;
 }
 

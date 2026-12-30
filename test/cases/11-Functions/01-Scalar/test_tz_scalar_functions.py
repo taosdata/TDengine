@@ -1290,6 +1290,74 @@ class _TsArithDstMixin:
         self.check_ts_arith_dst_no_drift()
 
 
+class _TsArithLargeDurationMixin:
+    """Large day/week counts must not be narrowed in timestamp arithmetic."""
+
+    def _setup_ts_arith_large_duration_case(self):
+        tdLog.debug(f"start to execute {__file__}")
+        tdSql.query("select timezone()")
+        self._ts_arith_large_duration_tz = str(tdSql.getData(0, 0)).split(" ", 1)[0]
+
+    def check_ts_arith_large_duration(self):
+        """Day/week counts above 2^32 must not be narrowed modulo 2^32."""
+        base_sql = "cast('2020-01-01 00:00:00' as timestamp)"
+
+        tdSql.execute("SET TIMEZONE 'UTC'")
+        try:
+            tdSql.query(
+                "select "
+                f"cast({base_sql} as bigint), "
+                f"cast({base_sql} + 1d as bigint), "
+                f"cast({base_sql} + 2147483648d as bigint), "
+                f"cast({base_sql} + 4294967296d as bigint), "
+                f"cast({base_sql} + 4294967297d as bigint), "
+                f"cast({base_sql} + 103079215128h as bigint)"
+            )
+            tdSql.checkRows(1)
+            tdSql.checkData(0, 0, 1577836800000)
+            tdSql.checkData(0, 1, 1577923200000)
+            tdSql.checkData(0, 2, 185544165024000000)
+            tdSql.checkData(0, 3, 371086752211200000)
+            tdSql.checkData(0, 4, 371086752297600000)
+            tdSql.checkData(0, 5, 371086752297600000)
+
+            tdSql.query(
+                "select "
+                f"cast({base_sql} + 1w as bigint), "
+                f"cast({base_sql} + 4294967297w as bigint), "
+                f"cast({base_sql} + 721554505896h as bigint)"
+            )
+            tdSql.checkRows(1)
+            tdSql.checkData(0, 0, 1578441600000)
+            tdSql.checkData(0, 1, 2597597799062400000)
+            tdSql.checkData(0, 2, 2597597799062400000)
+        finally:
+            tdSql.execute(f"SET TIMEZONE '{self._ts_arith_large_duration_tz}'")
+
+    def test_ts_arith_large_duration(self):
+        """summary: Timestamp arithmetic with large day and week counts.
+
+        description: Day and week counts above 2^32 must not be narrowed
+            modulo 2^32. In UTC, ts + 4294967297d matches ts + 103079215128h
+            and ts + 4294967297w matches ts + 721554505896h.
+
+        Since: v3.4.4.2
+
+        Labels: common,ci
+
+        Jira: None
+
+        Catalog:
+            - Function:Scalar
+
+        History:
+            - 2026-12-02 Sanket Patel add regression coverage for issue 35809
+
+        """
+        self._setup_ts_arith_large_duration_case()
+        self.check_ts_arith_large_duration()
+
+
 class _TimezoneDisplayAbbrMixin:
     """timezone() display string should use 'UTC' as abbreviation for all fixed-offset formats."""
 
@@ -2339,6 +2407,7 @@ class TestTimezoneScalarFunctions(
     _DateTzMixin,
     _ToUnixTimestampTzMixin,
     _WeekFamilyTzMixin,
+    _TsArithLargeDurationMixin,
 ):
     def test_timezone_scalar_functions(self):
         """Timezone scalar function test suite.

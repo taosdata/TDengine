@@ -76,6 +76,7 @@ typedef struct {
   int32_t       stop;
   TdThread      asyncThread;
   TdThreadMutex buffMutex;
+  TdThreadMutex writeMutex;
   int32_t       writeInterval;
   int32_t       lastDuration;
   int32_t       lock;
@@ -164,6 +165,7 @@ static SLogBuff *taosLogBuffNew(int32_t bufSize);
 static void      taosCloseLogByFd(TdFilePtr pFile);
 static int32_t   taosInitNormalLog(const char *fn, int32_t maxFileNum);
 static void      taosWriteLog(SLogBuff *pLogBuf);
+static void      taosWriteLogImpl(SLogBuff *pLogBuf, bool force);
 static void      taosWriteSlowLog(SLogBuff *pLogBuf);
 
 static int32_t taosStartLog() {
@@ -352,6 +354,30 @@ static void taosStopLog() {
   }
 }
 
+static void taosFlushLogBuffer(SLogBuff *pLogBuf) {
+  if (pLogBuf == NULL || pLogBuf->pFile == NULL) {
+    return;
+  }
+
+  (void)taosThreadMutexLock(&pLogBuf->writeMutex);
+  // Force out what has already been pushed before this call. Lines pushed by
+  // other threads afterwards are not waited for; this is enough to guarantee
+  // the calling thread's own log lines are on disk.
+  taosWriteLogImpl(pLogBuf, true);
+  if (pLogBuf->pFile != NULL) {
+    TAOS_UNUSED(taosFsyncFile(pLogBuf->pFile));
+  }
+  (void)taosThreadMutexUnlock(&pLogBuf->writeMutex);
+}
+
+// Ensure queued log data is written and synced to the log files. This is safe to
+// call repeatedly and concurrently with logging threads; it never destroys the
+// logger state, so callers do not need to be exiting.
+void taosFlushLog() {
+  taosFlushLogBuffer(tsLogObj.logHandle);
+  taosFlushLogBuffer(tsLogObj.slowHandle);
+}
+
 void taosCloseLog() {
   taosStopLog();
 
@@ -362,6 +388,7 @@ void taosCloseLog() {
 
   if (tsLogObj.slowHandle != NULL) {
     (void)taosThreadMutexDestroy(&tsLogObj.slowHandle->buffMutex);
+    (void)taosThreadMutexDestroy(&tsLogObj.slowHandle->writeMutex);
     (void)taosCloseFile(&tsLogObj.slowHandle->pFile);
     taosMemoryFreeClear(tsLogObj.slowHandle->buffer);
     taosMemoryFreeClear(tsLogObj.slowHandle);
@@ -371,6 +398,7 @@ void taosCloseLog() {
     tsLogInited = 0;
 
     (void)taosThreadMutexDestroy(&tsLogObj.logHandle->buffMutex);
+    (void)taosThreadMutexDestroy(&tsLogObj.logHandle->writeMutex);
     (void)taosCloseFile(&tsLogObj.logHandle->pFile);
     taosMemoryFreeClear(tsLogObj.logHandle->buffer);
     (void)taosThreadMutexDestroy(&tsLogObj.logMutex);
@@ -943,6 +971,7 @@ void taosPrintSlowLog(const char *format, ...) {
   }
 
   char   *buffer = taosMemoryMalloc(LOG_MAX_LINE_DUMP_BUFFER_SIZE);
+  if (buffer == NULL) return;
   int32_t len = taosBuildLogHead(buffer, "");
 
   va_list argpointer;
@@ -990,6 +1019,10 @@ static SLogBuff *taosLogBuffNew(int32_t bufSize) {
   pLogBuf->writeInterval = LOG_DEFAULT_INTERVAL;
   pLogBuf->lock = 0;
   if (taosThreadMutexInit(&LOG_BUF_MUTEX(pLogBuf), NULL) < 0) goto _err;
+  if (taosThreadMutexInit(&pLogBuf->writeMutex, NULL) < 0) {
+    (void)taosThreadMutexDestroy(&LOG_BUF_MUTEX(pLogBuf));
+    goto _err;
+  }
   // tsem_init(&(pLogBuf->buffNotEmpty), 0, 0);
 
   return pLogBuf;
@@ -1075,7 +1108,7 @@ static void taosWriteSlowLog(SLogBuff *pLogBuf) {
   taosWriteLog(pLogBuf);
   atomic_store_32(&pLogBuf->lock, 0);
 }
-static void taosWriteLog(SLogBuff *pLogBuf) {
+static void taosWriteLogImpl(SLogBuff *pLogBuf, bool force) {
   (void)taosThreadMutexLock(&LOG_BUF_MUTEX(pLogBuf));
   int32_t start = LOG_BUF_START(pLogBuf);
   int32_t end = LOG_BUF_END(pLogBuf);
@@ -1088,7 +1121,7 @@ static void taosWriteLog(SLogBuff *pLogBuf) {
   }
 
   int32_t pollSize = taosGetLogRemainSize(pLogBuf, start, end);
-  if (pollSize < pLogBuf->minBuffSize) {
+  if (!force && pollSize < pLogBuf->minBuffSize) {
     pLogBuf->lastDuration += pLogBuf->writeInterval;
     if (pLogBuf->lastDuration < LOG_MAX_WAIT_MSEC) {
       return;
@@ -1136,6 +1169,12 @@ static void taosWriteLog(SLogBuff *pLogBuf) {
   }
 
   pLogBuf->writeInterval = 0;
+}
+
+static void taosWriteLog(SLogBuff *pLogBuf) {
+  (void)taosThreadMutexLock(&pLogBuf->writeMutex);
+  taosWriteLogImpl(pLogBuf, false);
+  (void)taosThreadMutexUnlock(&pLogBuf->writeMutex);
 }
 
 #define LOG_ROTATE_INTERVAL 3600

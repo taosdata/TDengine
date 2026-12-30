@@ -78,7 +78,7 @@ sign cannot be omitted.
 
 ### Windows Support
 
-Starting with `v3.5.0`, Windows supports connection timezones through `SET TIMEZONE` and the C API, as Linux and macOS do. It accepts IANA names, Windows standard names such as `China Standard Time` (mapped to `Asia/Shanghai`), and the fixed-offset formats above. Historical and DST rules are evaluated at the target instant.
+Starting with `v3.4.5`, Windows supports connection timezones through `SET TIMEZONE` and the C API, as Linux and macOS do. It accepts IANA names, Windows standard names such as `China Standard Time` (mapped to `Asia/Shanghai`), and the fixed-offset formats above. Historical and DST rules are evaluated at the target instant.
 
 On Windows, an inherited `TZ` must use a supported timezone format. Inputs such as `EST5EDT,M3.2.0,M11.1.0`, `EST5EDT`, and `est5edt` are unsupported. Creating a connection or clearing its connection timezone with such an input returns an `Invalid or unsupported timezone` error. A failed clear preserves the previous connection timezone. Supported IANA names and the Windows system default timezone retain historical and DST rules evaluated at the target instant.
 
@@ -597,9 +597,9 @@ FROM information_schema.ins_streams;
 
 ## Version Support Matrix
 
-The table lists when features were introduced. Windows connection timezones, historical rules, and DST are supported from `v3.5.0`; see [Windows Support](#windows-support).
+The table lists when features were introduced. Windows connection timezones, historical rules, and DST are supported from `v3.4.5`; see [Windows Support](#windows-support).
 
-| Feature | Before v3.4.2 | v3.4.2 | v3.4.3 | `v3.5.0` |
+| Feature | Before v3.4.2 | v3.4.2 | v3.4.3 | `v3.4.5` |
 | --- | --- | --- | --- | --- |
 | `timezone` config file (server/client) | ✅ | ✅ | ✅ | ✅ |
 | `TO_ISO8601` fixed-offset parameter | ✅ | ✅ | ✅ | ✅ |

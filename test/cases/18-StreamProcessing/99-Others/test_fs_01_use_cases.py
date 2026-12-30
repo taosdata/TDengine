@@ -48,6 +48,8 @@ from federated_query_common import (  # noqa: E402
 
 sys.path.insert(0, "cases/18-StreamProcessing/99-Others")
 from fs_common import (  # noqa: E402
+    create_sink_dbs,
+    drop_sink_dbs,
     ensure_snode,
     wait_stream_window_closed,
     FS_BASE_MS,
@@ -85,6 +87,7 @@ class TestFsUseCases(FsSharedFixtureMixin, FederatedQueryTestMixin):
     """FS §9 — Use cases (FS-UC-001..004)."""
 
     DB = "fs_uc"
+    US_DB = DB + "_us"
 
     # ------------------------------------------------------------------
     # Shared test data for FS-UC-001
@@ -123,15 +126,14 @@ class TestFsUseCases(FsSharedFixtureMixin, FederatedQueryTestMixin):
         cls.env = ExtSrcEnv()
         cls.env.ensure_env()
         ensure_snode()
-        tdSql.execute(f"DROP DATABASE IF EXISTS {cls.DB}")
-        tdSql.execute(f"CREATE DATABASE {cls.DB} PRECISION 'ms'")
+        create_sink_dbs(cls.US_DB, cls.DB)
         tdSql.execute(f"alter dnode 1 'debugflag 135'")
         tdSql.execute(f"alter dnode 1 'qdebugflag 143'")
 
     @classmethod
     def teardown_class(cls):
         try:
-            tdSql.execute(f"DROP DATABASE IF EXISTS {cls.DB}")
+            drop_sink_dbs(cls.US_DB, cls.DB)
         finally:
             cls.env.teardown_env()
 
@@ -145,15 +147,14 @@ class TestFsUseCases(FsSharedFixtureMixin, FederatedQueryTestMixin):
 
     def _verify(self, stream: str, sink: str, expected: list, label: str,
                 since_ms: int = None):
-        verify_sink_rows(self.DB, stream, sink, expected, label, since_ms=since_ms)
+        nano = label.endswith("_i")
+        db = self.DB if nano else self.US_DB
+        verify_sink_rows(db, stream, sink, expected, label, since_ms=since_ms,
+                         nano=nano)
 
     def _create_uc001_stream(self, stream: str, sink: str, src_name: str, mid: str,
                              mode: str = "trows"):
         """Create the FS-UC-001 INTERVAL stream and wait until Running.
-
-        _twstart precision differs by source type:
-          MySQL / PG  : microseconds  -> divide by 1_000 to get ms timestamp
-          InfluxDB    : nanoseconds   -> divide by 1_000_000 to get ms timestamp
 
         `mode` selects the calc SELECT's FROM clause:
           "trows"                : FROM %%trows (the default, trigger rows themselves)
@@ -162,9 +163,10 @@ class TestFsUseCases(FsSharedFixtureMixin, FederatedQueryTestMixin):
           "no_trows_with_range"   : FROM the ext table, WHERE ts within a fixed
                                      [_BASE_MS, _BASE_MS + 120_000] literal range
         """
-        # src_name ends with '_m' (MySQL), '_p' (PG), or '_i' (InfluxDB)
-        twstart_divisor = 1_000_000 if src_name.endswith("_i") else 1_000
-        ts_col = "time" if src_name.endswith("_i") else "ts"
+        nano = src_name.endswith("_i")
+        db = self.DB if nano else self.US_DB
+        ticks_per_ms = 1_000_000 if nano else 1_000
+        ts_col = "time" if nano else "ts"
         src_table = f"{src_name}.{mid}.src_t"
         from_clauses = {
             "trows": "%%trows",
@@ -173,24 +175,25 @@ class TestFsUseCases(FsSharedFixtureMixin, FederatedQueryTestMixin):
                 f"{src_table} where {ts_col} >=_twstart and {ts_col} < _twend"
             ),
             "no_trows_with_range": (
-                f"{src_table} where {ts_col} >= {self._BASE_MS * twstart_divisor} "
-                f"and {ts_col} <= {(self._BASE_MS + 120_000) * twstart_divisor}"
+                f"{src_table} where {ts_col} >= {self._BASE_MS * ticks_per_ms} "
+                f"and {ts_col} <= {(self._BASE_MS + 120_000) * ticks_per_ms}"
             ),
         }
 
-        tdSql.execute(f"USE {self.DB}")
+        tdSql.execute(f"USE {db}")
         tdSql.execute(f"DROP STREAM IF EXISTS {stream}")
-        tdSql.execute(f"DROP TABLE IF EXISTS {self.DB}.{sink}")
+        tdSql.execute(f"DROP TABLE IF EXISTS {db}.{sink}")
         tdSql.execute(
             f"CREATE STREAM {stream} INTERVAL(1m) SLIDING(1m) "
             f"FROM {src_table} "
-            f"INTO {self.DB}.{sink} AS "
-            f"SELECT cast(_twstart/{twstart_divisor} as timestamp) AS ts, "
+            f"INTO {db}.{sink} AS "
+            f"SELECT _twstart AS ts, "
             f"COUNT(*) AS cnt, AVG(val) AS avg_val "
             f"FROM {from_clauses[mode]}"
         )
         tdLog.info(f"[{src_name}] stream created; waiting for Running status...")
         tdStream.checkStreamStatus(stream)
+        return db
 
     # ------------------------------------------------------------------
     # Shared helpers for the uc001b InfluxDB PARTITION BY test family
@@ -213,9 +216,10 @@ class TestFsUseCases(FsSharedFixtureMixin, FederatedQueryTestMixin):
         to repeat identically for every closed window."""
         for sub_tbname, tail in expected_by_subtable.items():
             res = tdSql.getResult(
-                f"SELECT ts, {columns} FROM {self.DB}.`{sub_tbname}` ORDER BY ts"
+                f"SELECT CAST(ts AS BIGINT), {columns} "
+                f"FROM {self.DB}.`{sub_tbname}` ORDER BY ts"
             )
-            expected = [(self._ms_to_dt(ts_ms), *tail) for ts_ms in window_starts_ms]
+            expected = [(ms * 1_000_000, *tail) for ms in window_starts_ms]
             tdSql.checkEqual(res, expected)
 
     def test_uc_001b_influx_stable_no_partition_by(self):
@@ -248,7 +252,7 @@ class TestFsUseCases(FsSharedFixtureMixin, FederatedQueryTestMixin):
                 f"CREATE STREAM {stream} INTERVAL(1m) SLIDING(1m) "
                 f"FROM {src}.{i_db}.src_t "
                 f"INTO {self.DB}.{sink_stb} AS "
-                f"SELECT cast(_twstart/1000000 as timestamp) AS ts, "
+                f"SELECT _twstart AS ts, "
                 f"COUNT(*) AS cnt, AVG(val) AS avg_val "
                 f"FROM %%trows"
             )
@@ -266,10 +270,11 @@ class TestFsUseCases(FsSharedFixtureMixin, FederatedQueryTestMixin):
 
             window_starts_ms = [self._BASE_MS + k * 60_000 for k in range(4)]
             res = tdSql.getResult(
-                f"SELECT ts, cnt, avg_val FROM {self.DB}.{sink_stb} ORDER BY ts"
+                f"SELECT CAST(ts AS BIGINT), cnt, avg_val "
+                f"FROM {self.DB}.{sink_stb} ORDER BY ts"
             )
             expected = [
-                (self._ms_to_dt(ts_ms), 4, 2.5) for ts_ms in window_starts_ms
+                (ts_ms * 1_000_000, 4, 2.5) for ts_ms in window_starts_ms
             ]
             tdSql.checkEqual(res, expected)
 
@@ -311,7 +316,7 @@ class TestFsUseCases(FsSharedFixtureMixin, FederatedQueryTestMixin):
                 f"FROM {src}.{i_db}.src_t PARTITION BY tbname "
                 f"INTO {self.DB}.{sink_stb} "
                 f"OUTPUT_SUBTABLE(CONCAT('h_', tbname)) AS "
-                f"SELECT cast(_twstart/1000000 as timestamp) AS ts, "
+                f"SELECT _twstart AS ts, "
                 f"COUNT(*) AS cnt, AVG(val) AS avg_val, %%tbname "
                 f"FROM %%trows"
             )
@@ -385,7 +390,7 @@ class TestFsUseCases(FsSharedFixtureMixin, FederatedQueryTestMixin):
                 f"FROM {src}.{i_db}.src_t PARTITION BY tbname "
                 f"INTO {self.DB}.{sink_stb} "
                 f"OUTPUT_SUBTABLE(CONCAT('h_', tbname)) AS "
-                f"SELECT cast(_twstart/1000000 as timestamp) AS ts, "
+                f"SELECT _twstart AS ts, "
                 f"COUNT(*) AS cnt, AVG(val) AS avg_val, %%1 "
                 f"FROM %%trows"
             )
@@ -458,7 +463,7 @@ class TestFsUseCases(FsSharedFixtureMixin, FederatedQueryTestMixin):
                 f"FROM {src}.{i_db}.src_t PARTITION BY tbname,`tbname` "
                 f"INTO {self.DB}.{sink_stb} "
                 f"OUTPUT_SUBTABLE(CONCAT('h_', tbname)) AS "
-                f"SELECT cast(_twstart/1000000 as timestamp) AS ts, "
+                f"SELECT _twstart AS ts, "
                 f"COUNT(*) AS cnt, AVG(val) AS avg_val, %%1,%%tbname,cast(%%2 as varchar(64)) "
                 f"FROM %%trows"
             )
@@ -563,7 +568,7 @@ class TestFsUseCases(FsSharedFixtureMixin, FederatedQueryTestMixin):
                 f"FROM {src}.{i_db}.src_t PARTITION BY host, tbname, region "
                 f"INTO {self.DB}.{sink_stb} "
                 f"OUTPUT_SUBTABLE(CONCAT('hm_', tbname)) AS "
-                f"SELECT cast(_twstart/1000000 as timestamp) AS ts, "
+                f"SELECT _twstart AS ts, "
                 f"COUNT(*) AS cnt, AVG(val) AS avg_val, "
                 # host/region are InfluxDB tag columns; their ext-catalog type
                 # defaults to TSDB_MAX_BINARY_LEN (unbounded-length string,
@@ -679,7 +684,7 @@ class TestFsUseCases(FsSharedFixtureMixin, FederatedQueryTestMixin):
                 f"FROM {src}.{i_db}.src_t PARTITION BY host,`tbname` "
                 f"INTO {self.DB}.{sink_stb} "
                 f"OUTPUT_SUBTABLE(CONCAT('h_', cast(host as varchar(32)), '_', cast(`tbname` as varchar(32)))) AS "
-                f"SELECT cast(_twstart/1000000 as timestamp) AS ts, "
+                f"SELECT _twstart AS ts, "
                 f"COUNT(*) AS cnt, AVG(val) AS avg_val, cast(%%2 as varchar(32)) "
                 f"FROM %%trows"
             )
@@ -762,7 +767,7 @@ class TestFsUseCases(FsSharedFixtureMixin, FederatedQueryTestMixin):
                 f"FROM {src}.{i_db}.src_t PARTITION BY upper(host),`tbname` "
                 f"INTO {self.DB}.{sink_stb} "
                 f"OUTPUT_SUBTABLE(CONCAT('h_', cast(upper(host) as varchar(32)), '_', cast(`tbname` as varchar(32)))) AS "
-                f"SELECT cast(_twstart/1000000 as timestamp) AS ts, "
+                f"SELECT _twstart AS ts, "
                 f"COUNT(*) AS cnt, AVG(val) AS avg_val, cast(%%1 as varchar(32)), cast(%%2 as varchar(32)) "
                 f"FROM %%trows"
             )
@@ -821,7 +826,7 @@ class TestFsUseCases(FsSharedFixtureMixin, FederatedQueryTestMixin):
                 f"INTO {self.DB}.{sink_stb} "
                 f"OUTPUT_SUBTABLE(CONCAT('mc_', "
                 f"CAST(CONCAT(host, region) AS VARCHAR(32)))) AS "
-                f"SELECT cast(_twstart/1000000 as timestamp) AS ts, "
+                f"SELECT _twstart AS ts, "
                 f"COUNT(*) AS cnt, AVG(val) AS avg_val, "
                 f"CAST(%%1 AS VARCHAR(32)) AS partition_key, "
                 f"%%2 AS partition_length "
@@ -897,7 +902,7 @@ class TestFsUseCases(FsSharedFixtureMixin, FederatedQueryTestMixin):
                 f"INTO {self.DB}.{sink_stb} "
                 f"OUTPUT_SUBTABLE(CONCAT('dup_', "
                 f"CAST(UPPER(host) AS VARCHAR(32)))) AS "
-                f"SELECT cast(_twstart/1000000 as timestamp) AS ts, "
+                f"SELECT _twstart AS ts, "
                 f"COUNT(*) AS cnt, AVG(val) AS avg_val, "
                 f"CAST(%%1 AS VARCHAR(32)) AS upper_host, "
                 f"CAST(%%2 AS VARCHAR(32)) AS raw_host "
@@ -995,7 +1000,7 @@ class TestFsUseCases(FsSharedFixtureMixin, FederatedQueryTestMixin):
                 f"FROM {src}.{i_db}.{measurement} "
                 f"PARTITION BY `{long_tag_key}` "
                 f"INTO {self.DB}.{sink_stb} AS "
-                f"SELECT cast(_twstart/1000000 as timestamp) AS ts, "
+                f"SELECT _twstart AS ts, "
                 f"COUNT(*) AS cnt, CAST(%%1 AS VARCHAR(256)) AS tag_value "
                 f"FROM %%trows"
             )
@@ -1041,7 +1046,7 @@ class TestFsUseCases(FsSharedFixtureMixin, FederatedQueryTestMixin):
                 f"FROM {src}.{i_db}.{measurement} "
                 f"PARTITION BY tbname "
                 f"INTO {self.DB}.{sink_stb} AS "
-                f"SELECT cast(_twstart/1000000 as timestamp) AS ts, "
+                f"SELECT _twstart AS ts, "
                 f"COUNT(*) AS cnt, CAST(%%1 AS VARCHAR(256)) AS tag_value "
                 f"FROM %%trows"
             )
@@ -1115,10 +1120,10 @@ class TestFsUseCases(FsSharedFixtureMixin, FederatedQueryTestMixin):
             suffix = src_name[-1]
             db_or_bucket = f"{prefix}_{suffix}db"
 
-            self._create_uc001_stream(stream, sink, src_name, mid)
+            db = self._create_uc001_stream(stream, sink, src_name, mid)
             canary_ts = self._wait_reader_bootstrap(
                 src_name=src_name, db_or_bucket=db_or_bucket, stream=stream,
-                result_db=self.DB, result_tbl=sink, before_ms=self._BASE_MS)
+                result_db=db, result_tbl=sink, before_ms=self._BASE_MS)
             self._insert_rows(suffix, db_or_bucket, self._BATCH1, src_name)
             self._insert_rows(suffix, db_or_bucket, self._BATCH2, src_name)
             # The canary windows sit before the measured range, so they are not
@@ -1127,7 +1132,7 @@ class TestFsUseCases(FsSharedFixtureMixin, FederatedQueryTestMixin):
                          since_ms=None if canary_ts is None else self._BASE_MS)
 
             tdSql.execute(f"DROP STREAM IF EXISTS {stream}", queryTimes=30)
-            tdSql.execute(f"DROP TABLE IF EXISTS {self.DB}.{sink}")
+            tdSql.execute(f"DROP TABLE IF EXISTS {db}.{sink}")
 
         # Oracle IS supported by the ext trigger reader (streamReaderExt.c handles
         # EXT_SOURCE_ORACLE, and streamTriggerTask's identity check admits every
@@ -1177,14 +1182,14 @@ class TestFsUseCases(FsSharedFixtureMixin, FederatedQueryTestMixin):
             suffix = src_name[-1]
             db_or_bucket = f"{prefix}_{suffix}db"
 
-            self._create_uc001_stream(stream, sink, src_name, mid)
+            db = self._create_uc001_stream(stream, sink, src_name, mid)
 
             # The reader samples its history cutoff after checkStreamStatus()
             # returns; a canary window isolated from the measured ones proves
             # that sample already happened before batch1 is written.
             canary_ts = self._wait_reader_bootstrap(
                 src_name=src_name, db_or_bucket=db_or_bucket, stream=stream,
-                result_db=self.DB, result_tbl=sink, before_ms=self._BASE_MS)
+                result_db=db, result_tbl=sink, before_ms=self._BASE_MS)
             since_ms = None if canary_ts is None else self._BASE_MS
 
             # Phase 1: batch1 closes windows 08:00 and 08:01.
@@ -1196,7 +1201,7 @@ class TestFsUseCases(FsSharedFixtureMixin, FederatedQueryTestMixin):
             self._verify(stream, sink, EXPECTED2, src_name, since_ms=since_ms)
 
             tdSql.execute(f"DROP STREAM IF EXISTS {stream}", queryTimes=30)
-            tdSql.execute(f"DROP TABLE IF EXISTS {self.DB}.{sink}")
+            tdSql.execute(f"DROP TABLE IF EXISTS {db}.{sink}")
 
         # Oracle is supported by the ext trigger reader, so every standard
         # source (MySQL/PostgreSQL/InfluxDB/SQL Server/Oracle) is provisioned.
@@ -1233,20 +1238,21 @@ class TestFsUseCases(FsSharedFixtureMixin, FederatedQueryTestMixin):
             suffix = src_name[-1]
             db_or_bucket = f"{prefix}_{suffix}db"
 
-            self._create_uc001_stream(stream, sink, src_name, mid, mode="no_trows")
+            db = self._create_uc001_stream(stream, sink, src_name, mid,
+                                           mode="no_trows")
             # This mode re-reads the whole remote table, so the canary is only a
             # probe: it is deleted again before the measured batch, and its own
             # window (a closed window emits a COUNT row even without input) stays
             # out of the comparison through `since_ms`.
             canary_ts = self._wait_reader_bootstrap(
                 src_name=src_name, db_or_bucket=db_or_bucket, stream=stream,
-                result_db=self.DB, result_tbl=sink, before_ms=self._BASE_MS)
+                result_db=db, result_tbl=sink, before_ms=self._BASE_MS)
             self._insert_rows(suffix, db_or_bucket, self._BATCH1, src_name)
             self._verify(stream, sink, EXPECTED_NO_TROWS, src_name,
                          since_ms=None if canary_ts is None else self._BASE_MS)
 
             tdSql.execute(f"DROP STREAM IF EXISTS {stream}", queryTimes=30)
-            tdSql.execute(f"DROP TABLE IF EXISTS {self.DB}.{sink}")
+            tdSql.execute(f"DROP TABLE IF EXISTS {db}.{sink}")
 
         # Oracle is supported by the ext trigger reader, so every standard
         # source (MySQL/PostgreSQL/InfluxDB/SQL Server/Oracle) is provisioned.
@@ -1283,17 +1289,17 @@ class TestFsUseCases(FsSharedFixtureMixin, FederatedQueryTestMixin):
             suffix = src_name[-1]
             db_or_bucket = f"{prefix}_{suffix}db"
 
-            self._create_uc001_stream(stream, sink, src_name, mid,
-                                      mode="no_trows_with_wstart")
+            db = self._create_uc001_stream(stream, sink, src_name, mid,
+                                           mode="no_trows_with_wstart")
             canary_ts = self._wait_reader_bootstrap(
                 src_name=src_name, db_or_bucket=db_or_bucket, stream=stream,
-                result_db=self.DB, result_tbl=sink, before_ms=self._BASE_MS)
+                result_db=db, result_tbl=sink, before_ms=self._BASE_MS)
             self._insert_rows(suffix, db_or_bucket, self._BATCH1_MORE, src_name)
             self._verify(stream, sink, EXPECTED, src_name,
                          since_ms=None if canary_ts is None else self._BASE_MS)
 
             tdSql.execute(f"DROP STREAM IF EXISTS {stream}", queryTimes=30)
-            tdSql.execute(f"DROP TABLE IF EXISTS {self.DB}.{sink}")
+            tdSql.execute(f"DROP TABLE IF EXISTS {db}.{sink}")
 
         # Oracle is supported by the ext trigger reader, so every standard
         # source (MySQL/PostgreSQL/InfluxDB/SQL Server/Oracle) is provisioned.
@@ -1330,8 +1336,8 @@ class TestFsUseCases(FsSharedFixtureMixin, FederatedQueryTestMixin):
             suffix = src_name[-1]
             db_or_bucket = f"{prefix}_{suffix}db"
 
-            self._create_uc001_stream(stream, sink, src_name, mid,
-                                      mode="no_trows_with_range")
+            db = self._create_uc001_stream(stream, sink, src_name, mid,
+                                           mode="no_trows_with_range")
             # The calc fetch is pinned to a fixed literal range that covers only
             # the measured windows: the canary window still emits a row (a closed
             # window emits a COUNT row even when the range yields nothing), so the
@@ -1339,13 +1345,13 @@ class TestFsUseCases(FsSharedFixtureMixin, FederatedQueryTestMixin):
             # measured fetch.
             canary_ts = self._wait_reader_bootstrap(
                 src_name=src_name, db_or_bucket=db_or_bucket, stream=stream,
-                result_db=self.DB, result_tbl=sink, before_ms=self._BASE_MS)
+                result_db=db, result_tbl=sink, before_ms=self._BASE_MS)
             self._insert_rows(suffix, db_or_bucket, self._BATCH1_MORE, src_name)
             self._verify(stream, sink, EXPECTED, src_name,
                          since_ms=None if canary_ts is None else self._BASE_MS)
 
             tdSql.execute(f"DROP STREAM IF EXISTS {stream}", queryTimes=30)
-            tdSql.execute(f"DROP TABLE IF EXISTS {self.DB}.{sink}")
+            tdSql.execute(f"DROP TABLE IF EXISTS {db}.{sink}")
 
         # Oracle is supported by the ext trigger reader, so every standard
         # source (MySQL/PostgreSQL/InfluxDB/SQL Server/Oracle) is provisioned.
@@ -1370,10 +1376,9 @@ class TestFsUseCases(FsSharedFixtureMixin, FederatedQueryTestMixin):
         remote_db_nodata = "uc001_nodefault_mdb_nodata"
 
         self._cleanup_src(src)
-        ExtSrcEnv.mysql_create_db_cfg(self._mysql_cfg(), remote_db)
-        ExtSrcEnv.mysql_create_db_cfg(self._mysql_cfg(), remote_db_nodata)
-
         try:
+            ExtSrcEnv.mysql_create_db_cfg(self._mysql_cfg(), remote_db)
+            ExtSrcEnv.mysql_create_db_cfg(self._mysql_cfg(), remote_db_nodata)
             ExtSrcEnv.mysql_exec_cfg(self._mysql_cfg(), remote_db, [
                 "DROP TABLE IF EXISTS `src_t`",
                 "CREATE TABLE `src_t` ("
@@ -1382,22 +1387,22 @@ class TestFsUseCases(FsSharedFixtureMixin, FederatedQueryTestMixin):
             ])
             self._mk_mysql_real(src, database=remote_db_nodata)
 
-            tdSql.execute(f"USE {self.DB}")
+            tdSql.execute(f"USE {self.US_DB}")
             tdSql.execute(f"DROP STREAM IF EXISTS {stream}")
-            tdSql.execute(f"DROP TABLE IF EXISTS {self.DB}.{sink}")
+            tdSql.execute(f"DROP TABLE IF EXISTS {self.US_DB}.{sink}")
             tdSql.execute(
                 f"CREATE STREAM {stream} INTERVAL(1m) SLIDING(1m) "
                 f"FROM {src}.{remote_db}.src_t "
-                f"INTO {self.DB}.{sink} AS "
-                f"SELECT cast(_twstart/1000 as timestamp) AS ts, COUNT(*) AS cnt "
+                f"INTO {self.US_DB}.{sink} AS "
+                f"SELECT _twstart AS ts, COUNT(*) AS cnt "
                 f"FROM {src}.{remote_db}.src_t"
             )
             tdStream.checkStreamStatus(stream)
 
             self._insert_rows('m', remote_db, self._BATCH2, src)
-            wait_stream_window_closed(stream, self.DB, sink,
+            wait_stream_window_closed(stream, self.US_DB, sink,
                                       expected_rows=1, timeout=120)
-            tdSql.query(f"SELECT cnt FROM {self.DB}.{sink}")
+            tdSql.query(f"SELECT cnt FROM {self.US_DB}.{sink}")
             tdSql.checkData(0, 0, len(self._BATCH2))
             tdSql.query(
                 f"SELECT external_sources FROM information_schema.ins_streams "
@@ -1405,13 +1410,14 @@ class TestFsUseCases(FsSharedFixtureMixin, FederatedQueryTestMixin):
             tdSql.checkData(0, 0, 1, show=True)
 
             tdSql.execute(f"DROP STREAM {stream}")
-            tdSql.execute(f"DROP TABLE IF EXISTS {self.DB}.{sink}")
+            tdSql.execute(f"DROP TABLE IF EXISTS {self.US_DB}.{sink}")
         finally:
             self._cleanup_src(src)
-            try:
-                ExtSrcEnv.mysql_drop_db_cfg(self._mysql_cfg(), remote_db)
-            except Exception:
-                pass
+            for db in (remote_db, remote_db_nodata):
+                try:
+                    ExtSrcEnv.mysql_drop_db_cfg(self._mysql_cfg(), db)
+                except Exception as exc:
+                    tdLog.info(f"Failed to drop MySQL database {db}: {exc}")
 
     def test_uc_002_local_trigger_external_calc(self):
         """Run an external calculation from a local trigger table.
@@ -1445,32 +1451,33 @@ class TestFsUseCases(FsSharedFixtureMixin, FederatedQueryTestMixin):
             self._insert_rows("m", remote_db, external_rows, src)
             self._mk_mysql_real(src, database=remote_db)
 
-            tdSql.execute(f"USE {self.DB}")
+            tdSql.execute(f"USE {self.US_DB}")
             tdSql.execute(f"DROP STREAM IF EXISTS {stream}")
-            tdSql.execute(f"DROP TABLE IF EXISTS {self.DB}.{sink}")
-            tdSql.execute(f"DROP TABLE IF EXISTS {self.DB}.{local_trigger}")
+            tdSql.execute(f"DROP TABLE IF EXISTS {self.US_DB}.{sink}")
+            tdSql.execute(f"DROP TABLE IF EXISTS {self.US_DB}.{local_trigger}")
             tdSql.execute(
-                f"CREATE TABLE {self.DB}.{local_trigger} "
+                f"CREATE TABLE {self.US_DB}.{local_trigger} "
                 f"(ts TIMESTAMP, marker INT)"
             )
             tdSql.execute(
                 f"CREATE STREAM {stream} INTERVAL(1m) SLIDING(1m) "
-                f"FROM {self.DB}.{local_trigger} "
-                f"INTO {self.DB}.{sink} AS "
+                f"FROM {self.US_DB}.{local_trigger} "
+                f"INTO {self.US_DB}.{sink} AS "
                 f"SELECT _twstart AS ts, COUNT(*) AS ext_cnt, "
                 f"SUM(val) AS ext_sum, AVG(val) AS ext_avg "
                 f"FROM {src}.{remote_db}.src_t"
             )
             tdStream.checkStreamStatus(stream)
             tdLog.info(
-                f"[{stream}] running with local trigger {self.DB}.{local_trigger} "
+                f"[{stream}] running with local trigger "
+                f"{self.US_DB}.{local_trigger} "
                 f"and external calculation table {src}.{remote_db}.src_t"
             )
 
             for offset, marker in enumerate((1001, 1002, 1003, 1004)):
                 trigger_ms = self._BASE_MS + offset * 60_000
                 tdSql.execute(
-                    f"INSERT INTO {self.DB}.{local_trigger} VALUES "
+                    f"INSERT INTO {self.US_DB}.{local_trigger} VALUES "
                     f"('{self._dt_str(trigger_ms)}', {marker})"
                 )
             tdLog.info(f"[{stream}] inserted four local trigger rows")
@@ -1480,11 +1487,12 @@ class TestFsUseCases(FsSharedFixtureMixin, FederatedQueryTestMixin):
                 for offset in range(3)
             ]
             wait_stream_window_closed(
-                stream, self.DB, sink, expected_rows=len(expected), timeout=120
+                stream, self.US_DB, sink, expected_rows=len(expected),
+                timeout=120
             )
             actual = tdSql.getResult(
                 f"SELECT ts, ext_cnt, ext_sum, ext_avg "
-                f"FROM {self.DB}.{sink} ORDER BY ts"
+                f"FROM {self.US_DB}.{sink} ORDER BY ts"
             )
             tdSql.checkEqual(actual, expected)
             tdSql.query(
@@ -1496,8 +1504,8 @@ class TestFsUseCases(FsSharedFixtureMixin, FederatedQueryTestMixin):
             )
         finally:
             tdSql.execute(f"DROP STREAM IF EXISTS {stream}", queryTimes=30)
-            tdSql.execute(f"DROP TABLE IF EXISTS {self.DB}.{sink}")
-            tdSql.execute(f"DROP TABLE IF EXISTS {self.DB}.{local_trigger}")
+            tdSql.execute(f"DROP TABLE IF EXISTS {self.US_DB}.{sink}")
+            tdSql.execute(f"DROP TABLE IF EXISTS {self.US_DB}.{local_trigger}")
             self._cleanup_src(src)
             try:
                 ExtSrcEnv.mysql_drop_db_cfg(self._mysql_cfg(), remote_db)
@@ -1538,17 +1546,17 @@ class TestFsUseCases(FsSharedFixtureMixin, FederatedQueryTestMixin):
 
             stream = "s_uc003"
             sink = "sink_uc003"
-            tdSql.execute(f"USE {self.DB}")
+            tdSql.execute(f"USE {self.US_DB}")
             tdSql.execute(f"DROP STREAM IF EXISTS {stream}")
-            tdSql.execute(f"DROP TABLE IF EXISTS {self.DB}.{sink}")
+            tdSql.execute(f"DROP TABLE IF EXISTS {self.US_DB}.{sink}")
             # calc JOINs two real external tables (source A + source B). Using
             # %%trows in the join condition is rejected by the parser, so the calc
             # reads the ext table of source A directly and joins source B.
             tdSql.execute(
                 f"CREATE STREAM {stream} INTERVAL(1m) SLIDING(1m) "
                 f"FROM {src_a}.{db_a}.src_t "
-                f"INTO {self.DB}.{sink} AS "
-                f"SELECT cast(_twstart/1000 as timestamp) AS ts, "
+                f"INTO {self.US_DB}.{sink} AS "
+                f"SELECT _twstart AS ts, "
                 f"SUM(a.val + b.val) AS s "
                 f"FROM {src_a}.{db_a}.src_t a "
                 f"JOIN {src_b}.{db_b}.src_t b ON a.ts = b.ts"
@@ -1575,9 +1583,11 @@ class TestFsUseCases(FsSharedFixtureMixin, FederatedQueryTestMixin):
                 (self._ms_to_dt(self._BASE_MS + 120_000),  165.0),
                 (self._ms_to_dt(self._BASE_MS + 180_000),  165.0),
             ]
-            wait_stream_window_closed(stream, self.DB, sink,
+            wait_stream_window_closed(stream, self.US_DB, sink,
                                       expected_rows=len(EXPECTED), timeout=120)
-            res = tdSql.getResult(f"SELECT ts, s FROM {self.DB}.{sink} ORDER BY ts")
+            res = tdSql.getResult(
+                f"SELECT ts, s FROM {self.US_DB}.{sink} ORDER BY ts"
+            )
             tdSql.checkEqual(res, EXPECTED)
             tdSql.query(
                 f"SELECT external_sources FROM information_schema.ins_streams "
@@ -1586,7 +1596,7 @@ class TestFsUseCases(FsSharedFixtureMixin, FederatedQueryTestMixin):
             tdLog.info(f"[uc003] verified {len(EXPECTED)} joined sink rows OK")
 
             tdSql.execute(f"DROP STREAM {stream}")
-            tdSql.execute(f"DROP TABLE IF EXISTS {self.DB}.{sink}")
+            tdSql.execute(f"DROP TABLE IF EXISTS {self.US_DB}.{sink}")
         finally:
             self._cleanup_src(src_a, src_b)
             for db in (db_a, db_b):

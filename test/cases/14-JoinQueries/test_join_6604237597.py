@@ -36,6 +36,7 @@ class TestJoin:
         Since: v3.4.0.0
 
         Labels: common,ci,integration,functional
+
         Jira: None
 
         History:
@@ -55,6 +56,15 @@ class TestJoin:
         tdSql.execute(f"insert into un02 using unbalance_day tags(2) values('2025-10-02 00:00:00.000', 20251002, '2025-12-02 15:43:14.298', 72.989155, 42.018367, 2.2209);")
         tdSql.execute(f"insert into un03 using unbalance_day tags(3) values('2025-10-03 00:00:00.000', 20251003, '2025-12-03 15:43:14.298', 73.989155, 43.018367, 3.2209);")
         
+        expected = [
+            ("1", None, None, None, None, 1, 271, 271, 71.989155,
+             "2025-10-01 00:00:00.000", 1.2988121646, 41.018367, 1.2209),
+            ("2", None, None, None, None, 1, 272, 272, 72.989155,
+             "2025-10-02 00:00:00.000", 2.2988121646, 42.018367, 2.2209),
+            ("3", None, None, None, None, 1, 273, 273, 73.989155,
+             "2025-10-03 00:00:00.000", 3.2988121646, 43.018367, 3.2209),
+        ]
+
         tdSql.query(f"""select gis_code, bureau, pbname, rated, typedesc, 
         count(*) as day_count, sum(total_dur) as sum_total_dur, 
         sum(total_dur) / count(*) as avg_dur, 
@@ -83,34 +93,7 @@ class TestJoin:
         where a.gis_code = b.gis_code and a.ts = b.ts
         ) 
         partition by gis_code, bureau, pbname, rated, typedesc;""")
-        tdSql.checkRows(3)
-        tdSql.checkData(0, 0, 1)
-        tdSql.checkData(0, 1, None)
-        tdSql.checkData(0, 5, 1)
-        tdSql.checkData(0, 6, 271)
-        tdSql.checkData(0, 7, 271)
-        tdSql.checkData(0, 8, 71.989155)
-        tdSql.checkData(0, 9, '2025-10-01 00:00:00.000')
-        tdSql.checkData(0, 10, 1.2988121646)
-        tdSql.checkData(0, 11, 41.018367)
-        tdSql.checkData(1, 0, 2)
-        tdSql.checkData(1, 1, None)
-        tdSql.checkData(1, 5, 1)
-        tdSql.checkData(1, 6, 272)
-        tdSql.checkData(1, 7, 272)
-        tdSql.checkData(1, 8, 72.989155)
-        tdSql.checkData(1, 9, '2025-10-02 00:00:00.000')
-        tdSql.checkData(1, 10, 2.2988121646)
-        tdSql.checkData(1, 11, 42.018367)
-        tdSql.checkData(2, 0, 3)
-        tdSql.checkData(2, 1, None)
-        tdSql.checkData(2, 5, 1)
-        tdSql.checkData(2, 6, 273)
-        tdSql.checkData(2, 7, 273)
-        tdSql.checkData(2, 8, 73.989155)
-        tdSql.checkData(2, 9, '2025-10-03 00:00:00.000')
-        tdSql.checkData(2, 10, 3.2988121646)
-        tdSql.checkData(2, 11, 43.018367)
+        tdSql.checkEqual(sorted(tdSql.queryResult), expected)
 
         tdSql.query(f"""select gis_code, bureau, pbname, rated, typedesc, 
         count(*) as day_count, sum(total_dur) as sum_total_dur, 
@@ -140,31 +123,4 @@ class TestJoin:
         where a.gis_code = b.gis_code and a.ts = b.ts
         ) 
         partition by gis_code, bureau, pbname, rated, typedesc;""")
-        tdSql.checkRows(3)
-        tdSql.checkData(0, 0, 1)
-        tdSql.checkData(0, 1, None)
-        tdSql.checkData(0, 5, 1)
-        tdSql.checkData(0, 6, 271)
-        tdSql.checkData(0, 7, 271)
-        tdSql.checkData(0, 8, 71.989155)
-        tdSql.checkData(0, 9, '2025-10-01 00:00:00.000')
-        tdSql.checkData(0, 10, 1.2988121646)
-        tdSql.checkData(0, 11, 41.018367)
-        tdSql.checkData(1, 0, 2)
-        tdSql.checkData(1, 1, None)
-        tdSql.checkData(1, 5, 1)
-        tdSql.checkData(1, 6, 272)
-        tdSql.checkData(1, 7, 272)
-        tdSql.checkData(1, 8, 72.989155)
-        tdSql.checkData(1, 9, '2025-10-02 00:00:00.000')
-        tdSql.checkData(1, 10, 2.2988121646)
-        tdSql.checkData(1, 11, 42.018367)
-        tdSql.checkData(2, 0, 3)
-        tdSql.checkData(2, 1, None)
-        tdSql.checkData(2, 5, 1)
-        tdSql.checkData(2, 6, 273)
-        tdSql.checkData(2, 7, 273)
-        tdSql.checkData(2, 8, 73.989155)
-        tdSql.checkData(2, 9, '2025-10-03 00:00:00.000')
-        tdSql.checkData(2, 10, 3.2988121646)
-        tdSql.checkData(2, 11, 43.018367)
+        tdSql.checkEqual(sorted(tdSql.queryResult), expected)
