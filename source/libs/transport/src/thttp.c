@@ -17,16 +17,23 @@
 
 #ifndef TD_ASTRA_RPC
 #define _DEFAULT_SOURCE
+#define ALLOW_FORBID_FUNC
 // clang-format off
 #include "zlib.h"
 #include "thttp.h"
 #include <uv.h>
+#include "os.h"
+#if defined(WINDOWS)
+#define CURL_STATICLIB
+#endif
+#include "curl/curl.h"
 #include "taoserror.h"
 #include "transComm.h"
 
 // clang-format on
 
 #define HTTP_RECV_BUF_SIZE 1024
+#define HTTP_GET_DEFAULT_TIMEOUT_MS 20000LL
 
 static int32_t httpRefMgt = 0;
 static int32_t FAST_FAILURE_LIMIT = 1;
@@ -36,15 +43,24 @@ static int64_t httpDefaultChanId = -1;
 static int64_t httpSeqNum = 0;
 static int32_t httpRecvRefMgt = 0;
 
-typedef struct SHttpModule {
-  uv_loop_t*  loop;
-  SAsyncPool* asyncPool;
-  TdThread    thread;
-  SHashObj*   connStatusTable;
-  SHashObj*   connPool;
-  int8_t      quit;
-  int16_t     connNum;
-} SHttpModule;
+static TdThreadOnce curlGlobalInitOnce = PTHREAD_ONCE_INIT;
+static int32_t      curlGlobalInited = 0;
+
+typedef struct SHttpModule  SHttpModule;
+typedef struct SHttpGetReq SHttpGetReq;
+
+struct SHttpModule {
+  uv_loop_t*    loop;
+  SAsyncPool*   asyncPool;
+  TdThread      thread;
+  SHashObj*     connStatusTable;
+  SHashObj*     connPool;
+  int8_t        quit;
+  int16_t       connNum;
+  CURLM*        curlMulti;
+  uv_timer_t*   curlTimer;
+  SHttpGetReq*  curlReqs;
+};
 
 typedef struct SHttpMsg {
   queue         q;
@@ -60,6 +76,13 @@ typedef struct SHttpMsg {
   char*         qid;
 
   int64_t recvBufRid;
+
+  int8_t          isGet;
+  int8_t          allowInternalUrl;
+  int64_t         timeoutMs;
+  FAsyncHttpGetCb getCb;
+  void*           getCbParam;
+  char*           getUrl;
 } SHttpMsg;
 
 typedef struct SHttpClient {
@@ -77,6 +100,27 @@ typedef struct SHttpClient {
   int64_t recvBufRid;
 } SHttpClient;
 
+struct SHttpGetReq {
+  SHttpGetReq*    next;
+  SHttpModule*    http;
+  CURL*           easy;
+  FAsyncHttpGetCb cb;
+  void*           cbParam;
+  char*           url;
+  char*           buf;
+  int32_t         bufLen;
+  int32_t         bufCap;
+  int64_t         timeoutMs;
+  int64_t         seq;
+  int8_t          allowInternalUrl;
+};
+
+typedef struct SHttpGetSock {
+  uv_poll_t     poll;
+  curl_socket_t fd;
+  SHttpModule*  http;
+} SHttpGetSock;
+
 typedef struct SHttpConnList {
   queue q;
 
@@ -93,6 +137,7 @@ static TdThreadOnce transHttpInit = PTHREAD_ONCE_INIT;
 static void         transHttpEnvInit();
 
 static void    httpHandleReq(SHttpMsg* msg);
+static void    httpHandleGetReq(SHttpMsg* msg);
 static void    httpHandleQuit(SHttpMsg* msg);
 static int32_t httpSendQuit(SHttpModule* http, int64_t chanId);
 
@@ -274,7 +319,7 @@ static int32_t httpCreateMsg(const char* server, const char* uri, uint16_t port,
     return TSDB_CODE_INVALID_PARA;
   }
 
-  SHttpMsg* msg = taosMemoryMalloc(sizeof(SHttpMsg));
+  SHttpMsg* msg = taosMemoryCalloc(1, sizeof(SHttpMsg));
   if (msg == NULL) {
     *httpMsg = NULL;
     return terrno;
@@ -317,15 +362,20 @@ static void httpDestroyMsg(SHttpMsg* msg) {
   taosMemoryFree(msg->uri);
   taosMemoryFree(msg->cont);
   if (msg->qid != NULL) taosMemoryFree(msg->qid);
+  if (msg->getUrl != NULL) taosMemoryFree(msg->getUrl);
   taosMemoryFree(msg);
 }
 static void httpDestroyMsgWrapper(void* cont, void* param) {
   SHttpMsg* pMsg = cont;
+  if (pMsg == NULL) return;
   tWarn("http-report destroy msg, chanId:%" PRId64 ", seq:%" PRId64, pMsg->chanId, pMsg->seq);
+  if (pMsg->isGet && pMsg->getCb != NULL) {
+    pMsg->getCb(TSDB_CODE_HTTP_MODULE_QUIT, NULL, 0, pMsg->getCbParam);
+  }
   httpDestroyMsg(pMsg);
 }
 
-static void httpMayDiscardMsg(SHttpModule* http, SAsyncItem* item) {
+static void httpMayDiscardMsg(SHttpModule* http, SAsyncItem* item, queue* failQ) {
   SHttpMsg *msg = NULL, *quitMsg = NULL;
   if (atomic_load_8(&http->quit) == 0) {
     return;
@@ -338,7 +388,12 @@ static void httpMayDiscardMsg(SHttpModule* http, SAsyncItem* item) {
     if (!msg->quit) {
       tError("http-report failed to report chanId:%" PRId64 ", seq:%" PRId64 ", reason:%s", msg->chanId, msg->seq,
              tstrerror(TSDB_CODE_HTTP_MODULE_QUIT));
-      httpDestroyMsg(msg);
+      if (msg->isGet) {
+        // Invoke the callback after unlocking item->mtx so it cannot deadlock on a new request.
+        QUEUE_PUSH(failQ, &msg->q);
+      } else {
+        httpDestroyMsg(msg);
+      }
     } else {
       quitMsg = msg;
     }
@@ -374,6 +429,8 @@ static void httpAsyncCb(uv_async_t* handle) {
   SHttpMsg *msg = NULL, *quitMsg = NULL;
   queue     wq;
   QUEUE_INIT(&wq);
+  queue failQ;
+  QUEUE_INIT(&failQ);
 
   static int32_t BATCH_SIZE = 20;
   int32_t        count = 0;
@@ -382,7 +439,7 @@ static void httpAsyncCb(uv_async_t* handle) {
   if ((taosThreadMutexLock(&item->mtx)) != 0) {
     tError("http-report failed to lock mutex");
   }
-  httpMayDiscardMsg(http, item);
+  httpMayDiscardMsg(http, item, &failQ);
 
   while (!QUEUE_IS_EMPTY(&item->qmsg) && count++ < BATCH_SIZE) {
     queue* h = QUEUE_HEAD(&item->qmsg);
@@ -400,6 +457,17 @@ static void httpAsyncCb(uv_async_t* handle) {
     }
   }
 
+  while (!QUEUE_IS_EMPTY(&failQ)) {
+    queue* h = QUEUE_HEAD(&failQ);
+    QUEUE_REMOVE(h);
+    msg = QUEUE_DATA(h, SHttpMsg, q);
+    if (msg->getCb != NULL) {
+      msg->getCb(TSDB_CODE_HTTP_MODULE_QUIT, NULL, 0, msg->getCbParam);
+    }
+    httpDestroyMsg(msg);
+  }
+  msg = NULL;
+
   httpTrace(&wq);
 
   while (!QUEUE_IS_EMPTY(&wq)) {
@@ -408,6 +476,8 @@ static void httpAsyncCb(uv_async_t* handle) {
     msg = QUEUE_DATA(h, SHttpMsg, q);
     if (msg->quit) {
       quitMsg = msg;
+    } else if (msg->isGet) {
+      httpHandleGetReq(msg);
     } else {
       httpHandleReq(msg);
     }
@@ -534,6 +604,363 @@ static void clientConnCb(uv_connect_t* req, int32_t status) {
   TAOS_UNUSED(taosReleaseRef(httpRefMgt, chanId));
 }
 
+static void httpCurlGlobalInit(void) {
+  CURLcode rc = curl_global_init(CURL_GLOBAL_ALL);
+  if (rc != CURLE_OK) {
+    tError("http-get failed to initialize curl global state, reason:%s", curl_easy_strerror(rc));
+    return;
+  }
+  atomic_store_32(&curlGlobalInited, 1);
+}
+
+static FORCE_INLINE void httpCurlTimerCloseCb(uv_handle_t* handle) { taosMemoryFree(handle); }
+
+static FORCE_INLINE void httpCurlSockCloseCb(uv_handle_t* handle) {
+  SHttpGetSock* sock = (SHttpGetSock*)handle->data;
+  taosMemoryFree(sock);
+}
+
+static void httpGetReqFree(SHttpGetReq* req) {
+  if (req == NULL) return;
+  taosMemoryFree(req->url);
+  taosMemoryFree(req->buf);
+  taosMemoryFree(req);
+}
+
+static void httpGetReqUnlink(SHttpModule* http, SHttpGetReq* req) {
+  SHttpGetReq** pp = &http->curlReqs;
+  while (*pp != NULL) {
+    if (*pp == req) {
+      *pp = req->next;
+      req->next = NULL;
+      return;
+    }
+    pp = &(*pp)->next;
+  }
+}
+
+// Must run on the HTTP event thread. Reports finished easy handles and releases them.
+static void httpCurlCheckDone(SHttpModule* http) {
+  if (http == NULL || http->curlMulti == NULL) return;
+  int      left = 0;
+  CURLMsg* msg = NULL;
+  while ((msg = curl_multi_info_read(http->curlMulti, &left)) != NULL) {
+    if (msg->msg != CURLMSG_DONE) continue;
+    CURL* easy = msg->easy_handle;
+    CURLcode res = msg->data.result;
+    char*    priv = NULL;
+    (void)curl_easy_getinfo(easy, CURLINFO_PRIVATE, &priv);
+    (void)curl_multi_remove_handle(http->curlMulti, easy);
+    curl_easy_cleanup(easy);
+
+    SHttpGetReq* req = (SHttpGetReq*)priv;
+    if (req == NULL) continue;
+    req->easy = NULL;
+    httpGetReqUnlink(http, req);
+
+    int32_t code = (res == CURLE_OK) ? 0 : TSDB_CODE_RPC_NETWORK_ERROR;
+    if (res != CURLE_OK) {
+      tError("http-get failed, url:%s, seq:%" PRId64 ", code:%d, reason:%s", req->url != NULL ? req->url : "",
+             req->seq, (int32_t)res, curl_easy_strerror(res));
+    } else {
+      tDebug("http-get completed, url:%s, seq:%" PRId64 ", rspLen:%d", req->url != NULL ? req->url : "", req->seq,
+             req->bufLen);
+    }
+    FAsyncHttpGetCb cb = req->cb;
+    void*           cbParam = req->cbParam;
+    int32_t         rspLen = (code == 0) ? req->bufLen : 0;
+    const char*     rsp = (code == 0) ? req->buf : NULL;
+    if (cb != NULL) {
+      cb(code, rsp, rspLen, cbParam);
+    }
+    httpGetReqFree(req);
+  }
+}
+
+static void httpCurlSocketAction(SHttpModule* http, curl_socket_t s, int evBitmask) {
+  if (http == NULL || http->curlMulti == NULL) return;
+  int       running = 0;
+  CURLMcode mc = curl_multi_socket_action(http->curlMulti, s, evBitmask, &running);
+  if (mc != CURLM_OK) {
+    tError("http-get multi action failed, reason:%s", curl_multi_strerror(mc));
+  }
+  httpCurlCheckDone(http);
+}
+
+static void httpCurlTimerTimeoutCb(uv_timer_t* handle) {
+  SHttpModule* http = (SHttpModule*)handle->data;
+  if (http == NULL) return;
+  httpCurlSocketAction(http, CURL_SOCKET_TIMEOUT, 0);
+}
+
+static int httpCurlMultiTimerCb(CURLM* multi, long timeoutMs, void* userp) {
+  TAOS_UNUSED(multi);
+  SHttpModule* http = (SHttpModule*)userp;
+  if (http == NULL || http->curlTimer == NULL) return 0;
+  if (timeoutMs < 0) {
+    (void)uv_timer_stop(http->curlTimer);
+  } else {
+    if (timeoutMs == 0) timeoutMs = 1;
+    int err = uv_timer_start(http->curlTimer, httpCurlTimerTimeoutCb, (uint64_t)timeoutMs, 0);
+    if (err != 0) {
+      tError("http-get failed to start curl timer, reason:%s", uv_strerror(err));
+    }
+  }
+  return 0;
+}
+
+static void httpCurlPollCb(uv_poll_t* handle, int status, int events) {
+  SHttpGetSock* sock = (SHttpGetSock*)handle->data;
+  if (sock == NULL || sock->http == NULL) return;
+  int flags = 0;
+  if (status < 0) {
+    flags |= CURL_CSELECT_ERR;
+  }
+  if (events & UV_READABLE) flags |= CURL_CSELECT_IN;
+  if (events & UV_WRITABLE) flags |= CURL_CSELECT_OUT;
+  httpCurlSocketAction(sock->http, sock->fd, flags);
+}
+
+static int httpCurlSockCb(CURL* easy, curl_socket_t s, int what, void* userp, void* socketp) {
+  TAOS_UNUSED(easy);
+  SHttpModule* http = (SHttpModule*)userp;
+  if (http == NULL) return 0;
+
+  if (what == CURL_POLL_REMOVE) {
+    SHttpGetSock* sock = (SHttpGetSock*)socketp;
+    if (sock != NULL) {
+      (void)uv_poll_stop(&sock->poll);
+      if (!uv_is_closing((uv_handle_t*)&sock->poll)) {
+        uv_close((uv_handle_t*)&sock->poll, httpCurlSockCloseCb);
+      }
+      if (http->curlMulti != NULL) {
+        (void)curl_multi_assign(http->curlMulti, s, NULL);
+      }
+    }
+    return 0;
+  }
+
+  SHttpGetSock* sock = (SHttpGetSock*)socketp;
+  if (sock == NULL) {
+    sock = taosMemoryCalloc(1, sizeof(SHttpGetSock));
+    if (sock == NULL) {
+      tError("http-get failed to allocate poll handle for fd:%d, reason:%s", (int)s, tstrerror(terrno));
+      return 0;
+    }
+    int err = uv_poll_init_socket(http->loop, &sock->poll, s);
+    if (err != 0) {
+      tError("http-get failed to init poll for fd:%d, reason:%s", (int)s, uv_strerror(err));
+      taosMemoryFree(sock);
+      return 0;
+    }
+    sock->poll.data = sock;
+    sock->fd = s;
+    sock->http = http;
+    if (http->curlMulti != NULL) {
+      (void)curl_multi_assign(http->curlMulti, s, sock);
+    }
+  }
+
+  int events = 0;
+  if (what & CURL_POLL_IN) events |= UV_READABLE;
+  if (what & CURL_POLL_OUT) events |= UV_WRITABLE;
+  int err = uv_poll_start(&sock->poll, events, httpCurlPollCb);
+  if (err != 0) {
+    tError("http-get failed to start poll for fd:%d, reason:%s", (int)s, uv_strerror(err));
+  }
+  return 0;
+}
+
+static curl_socket_t httpCurlOpensocketCb(void* clientp, curlsocktype purpose, struct curl_sockaddr* address) {
+  const char* url = (const char*)clientp;
+  if (purpose == CURLSOCKTYPE_IPCXN && taosIsPrivateIp((const struct sockaddr*)&address->addr)) {
+    tError("http-get blocked connection to a private/internal address, url:%s", url != NULL ? url : "");
+    return CURL_SOCKET_BAD;
+  }
+  return socket(address->family, address->socktype, address->protocol);
+}
+
+static size_t httpCurlWriteCb(char* ptr, size_t size, size_t nmemb, void* userdata) {
+  SHttpGetReq* req = (SHttpGetReq*)userdata;
+  if (req == NULL || size == 0 || nmemb == 0 || ptr == NULL) return 0;
+  if (nmemb > (size_t)INT32_MAX / size) return 0;
+  size_t n = size * nmemb;
+  if ((int64_t)req->bufLen + (int64_t)n > (int64_t)INT32_MAX - 1) return 0;
+  int64_t need = (int64_t)req->bufLen + (int64_t)n + 1;
+  if (need > req->bufCap) {
+    int64_t cap = req->bufCap > 0 ? req->bufCap : 1024;
+    while (cap < need) {
+      cap *= 2;
+    }
+    char* buf = taosMemoryRealloc(req->buf, (size_t)cap);
+    if (buf == NULL) return 0;
+    req->buf = buf;
+    req->bufCap = (int32_t)cap;
+  }
+  (void)memcpy(req->buf + req->bufLen, ptr, n);
+  req->bufLen += (int32_t)n;
+  req->buf[req->bufLen] = '\0';
+  return n;
+}
+
+static void httpCurlCancelAll(SHttpModule* http) {
+  if (http == NULL) return;
+  while (http->curlReqs != NULL) {
+    SHttpGetReq* req = http->curlReqs;
+    http->curlReqs = req->next;
+    req->next = NULL;
+    if (req->easy != NULL && http->curlMulti != NULL) {
+      (void)curl_multi_remove_handle(http->curlMulti, req->easy);
+      curl_easy_cleanup(req->easy);
+      req->easy = NULL;
+    }
+    FAsyncHttpGetCb cb = req->cb;
+    void*           cbParam = req->cbParam;
+    if (cb != NULL) {
+      cb(TSDB_CODE_HTTP_MODULE_QUIT, NULL, 0, cbParam);
+    }
+    httpGetReqFree(req);
+  }
+}
+
+static void httpHandleGetReq(SHttpMsg* msg) {
+  int64_t         chanId = msg->chanId;
+  FAsyncHttpGetCb cb = msg->getCb;
+  void*           cbParam = msg->getCbParam;
+  SHttpModule*    http = taosAcquireRef(httpRefMgt, chanId);
+  if (http == NULL) {
+    int32_t code = terrno != 0 ? terrno : TSDB_CODE_HTTP_MODULE_QUIT;
+    if (cb != NULL) cb(code, NULL, 0, cbParam);
+    httpDestroyMsg(msg);
+    return;
+  }
+  if (atomic_load_8(&http->quit) || http->curlMulti == NULL) {
+    TAOS_UNUSED(taosReleaseRef(httpRefMgt, chanId));
+    if (cb != NULL) cb(TSDB_CODE_HTTP_MODULE_QUIT, NULL, 0, cbParam);
+    httpDestroyMsg(msg);
+    return;
+  }
+
+  SHttpGetReq* req = taosMemoryCalloc(1, sizeof(SHttpGetReq));
+  if (req == NULL) {
+    int32_t code = terrno != 0 ? terrno : TSDB_CODE_OUT_OF_MEMORY;
+    TAOS_UNUSED(taosReleaseRef(httpRefMgt, chanId));
+    if (cb != NULL) cb(code, NULL, 0, cbParam);
+    httpDestroyMsg(msg);
+    return;
+  }
+  req->http = http;
+  req->url = msg->getUrl;
+  msg->getUrl = NULL;
+  req->cb = cb;
+  req->cbParam = cbParam;
+  req->timeoutMs = msg->timeoutMs > 0 ? msg->timeoutMs : HTTP_GET_DEFAULT_TIMEOUT_MS;
+  req->allowInternalUrl = msg->allowInternalUrl;
+  req->seq = msg->seq;
+  int64_t seq = msg->seq;
+  httpDestroyMsg(msg);
+  msg = NULL;
+
+  int32_t code = 0;
+  req->easy = curl_easy_init();
+  if (req->easy == NULL) {
+    code = TSDB_CODE_THIRDPARTY_ERROR;
+  } else {
+    CURLcode crc = curl_easy_setopt(req->easy, CURLOPT_URL, req->url);
+    if (crc == CURLE_OK) crc = curl_easy_setopt(req->easy, CURLOPT_FOLLOWLOCATION, 0L);
+    if (crc == CURLE_OK) crc = curl_easy_setopt(req->easy, CURLOPT_NOSIGNAL, 1L);
+    if (crc == CURLE_OK) crc = curl_easy_setopt(req->easy, CURLOPT_TIMEOUT_MS, (long)req->timeoutMs);
+    if (crc == CURLE_OK) crc = curl_easy_setopt(req->easy, CURLOPT_HTTPGET, 1L);
+    if (crc == CURLE_OK) crc = curl_easy_setopt(req->easy, CURLOPT_WRITEFUNCTION, httpCurlWriteCb);
+    if (crc == CURLE_OK) crc = curl_easy_setopt(req->easy, CURLOPT_WRITEDATA, req);
+    if (crc == CURLE_OK) crc = curl_easy_setopt(req->easy, CURLOPT_PRIVATE, (char*)req);
+    if (crc == CURLE_OK && !req->allowInternalUrl) {
+      crc = curl_easy_setopt(req->easy, CURLOPT_OPENSOCKETFUNCTION, httpCurlOpensocketCb);
+      if (crc == CURLE_OK) crc = curl_easy_setopt(req->easy, CURLOPT_OPENSOCKETDATA, req->url);
+    }
+    if (crc != CURLE_OK) {
+      tError("http-get failed to configure curl, url:%s, seq:%" PRId64 ", reason:%s",
+             req->url != NULL ? req->url : "", seq, curl_easy_strerror(crc));
+      code = TSDB_CODE_THIRDPARTY_ERROR;
+    } else {
+      req->next = http->curlReqs;
+      http->curlReqs = req;
+      CURLMcode mc = curl_multi_add_handle(http->curlMulti, req->easy);
+      if (mc != CURLM_OK) {
+        tError("http-get failed to add easy handle, url:%s, seq:%" PRId64 ", reason:%s",
+               req->url != NULL ? req->url : "", seq, curl_multi_strerror(mc));
+        httpGetReqUnlink(http, req);
+        code = TSDB_CODE_THIRDPARTY_ERROR;
+      }
+    }
+  }
+  if (code != 0) {
+    if (req->easy != NULL) {
+      curl_easy_cleanup(req->easy);
+      req->easy = NULL;
+    }
+    if (cb != NULL) cb(code, NULL, 0, cbParam);
+    httpGetReqFree(req);
+    TAOS_UNUSED(taosReleaseRef(httpRefMgt, chanId));
+    return;
+  }
+
+  httpCurlSocketAction(http, CURL_SOCKET_TIMEOUT, 0);
+  TAOS_UNUSED(taosReleaseRef(httpRefMgt, chanId));
+}
+
+int32_t taosSendAsyncHttpGet(const char* url, int64_t timeoutMs, bool allowInternalUrl, FAsyncHttpGetCb cb,
+                             void* param) {
+  if (url == NULL || cb == NULL) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  TAOS_UNUSED(taosThreadOnce(&transHttpInit, transHttpEnvInit));
+  if (httpDefaultChanId < 0 || httpRefMgt == 0) {
+    return TSDB_CODE_HTTP_MODULE_QUIT;
+  }
+
+  SHttpMsg* msg = taosMemoryCalloc(1, sizeof(SHttpMsg));
+  if (msg == NULL) {
+    return terrno != 0 ? terrno : TSDB_CODE_OUT_OF_MEMORY;
+  }
+  msg->getUrl = taosStrdup(url);
+  if (msg->getUrl == NULL) {
+    int32_t code = terrno != 0 ? terrno : TSDB_CODE_OUT_OF_MEMORY;
+    taosMemoryFree(msg);
+    return code;
+  }
+  msg->isGet = 1;
+  msg->allowInternalUrl = allowInternalUrl ? 1 : 0;
+  msg->timeoutMs = timeoutMs > 0 ? timeoutMs : HTTP_GET_DEFAULT_TIMEOUT_MS;
+  msg->getCb = cb;
+  msg->getCbParam = param;
+  // Keep a local copy: once transAsyncSend() succeeds the event thread owns and may free msg immediately.
+  int64_t chanId = httpDefaultChanId;
+  msg->chanId = chanId;
+  msg->seq = atomic_fetch_add_64(&httpSeqNum, 1);
+
+  SHttpModule* load = taosAcquireRef(httpRefMgt, chanId);
+  if (load == NULL) {
+    int32_t code = terrno != 0 ? terrno : TSDB_CODE_HTTP_MODULE_QUIT;
+    httpDestroyMsg(msg);
+    return code;
+  }
+  if (atomic_load_8(&load->quit)) {
+    TAOS_UNUSED(taosReleaseRef(httpRefMgt, chanId));
+    httpDestroyMsg(msg);
+    return TSDB_CODE_HTTP_MODULE_QUIT;
+  }
+  int32_t code = transAsyncSend(load->asyncPool, &(msg->q));
+  if (code != 0) {
+    TAOS_UNUSED(taosReleaseRef(httpRefMgt, chanId));
+    httpDestroyMsg(msg);
+    return TSDB_CODE_HTTP_MODULE_QUIT;
+  }
+  msg = NULL;
+  TAOS_UNUSED(taosReleaseRef(httpRefMgt, chanId));
+  return 0;
+}
+
 int32_t httpSendQuit(SHttpModule* http, int64_t chanId) {
   SHttpMsg* msg = taosMemoryCalloc(1, sizeof(SHttpMsg));
   if (msg == NULL) {
@@ -560,8 +987,10 @@ static void httpWalkCb(uv_handle_t* handle, void* arg) {
   // impl later
   if (!uv_is_closing(handle)) {
     uv_handle_type type = uv_handle_get_type(handle);
-    if (uv_handle_get_type(handle) == UV_TCP) {
+    if (type == UV_TCP) {
       uv_close(handle, httpDestroyClientCb);
+    } else if (type == UV_POLL) {
+      uv_close(handle, httpCurlSockCloseCb);
     } else {
       uv_close(handle, NULL);
     }
@@ -576,6 +1005,15 @@ static void httpHandleQuit(SHttpMsg* msg) {
   tDebug("http-report receive quit, chanId:%" PRId64 ", seq:%" PRId64, chanId, seq);
   SHttpModule* http = taosAcquireRef(httpRefMgt, chanId);
   if (http == NULL) return;
+  httpCurlCancelAll(http);
+  if (http->curlTimer != NULL) {
+    uv_timer_t* timer = http->curlTimer;
+    http->curlTimer = NULL;
+    (void)uv_timer_stop(timer);
+    if (!uv_is_closing((uv_handle_t*)timer)) {
+      uv_close((uv_handle_t*)timer, httpCurlTimerCloseCb);
+    }
+  }
   uv_walk(http->loop, httpWalkCb, NULL);
   TAOS_UNUSED(taosReleaseRef(httpRefMgt, chanId));
 }
@@ -753,8 +1191,28 @@ static void httpModuleDestroy(SHttpModule* http) {
     TRANS_DESTROY_ASYNC_POOL_MSG(http->asyncPool, SHttpMsg, httpDestroyMsgWrapper, NULL);
     transAsyncPoolDestroy(http->asyncPool);
   }
+  if (http->curlMulti != NULL) {
+    CURLMcode mc = curl_multi_cleanup(http->curlMulti);
+    if (mc != CURLM_OK) {
+      tError("http-get failed to clean up curl multi, reason:%s", curl_multi_strerror(mc));
+    }
+    http->curlMulti = NULL;
+  }
+  if (http->curlTimer != NULL) {
+    uv_timer_t* timer = http->curlTimer;
+    http->curlTimer = NULL;
+    if (!uv_is_closing((uv_handle_t*)timer)) {
+      uv_close((uv_handle_t*)timer, httpCurlTimerCloseCb);
+      if (http->loop != NULL) {
+        (void)uv_run(http->loop, UV_RUN_NOWAIT);
+      }
+    }
+  }
   if (http->loop) {
-    TAOS_UNUSED(uv_loop_close(http->loop));
+    int32_t closeCode = uv_loop_close(http->loop);
+    if (closeCode != 0) {
+      tError("http-report failed to close uv loop, reason:%s", uv_strerror(closeCode));
+    }
     taosMemoryFree(http->loop);
   }
 
@@ -881,6 +1339,7 @@ static void transHttpDestroyRecvHandle(void* handle) {
 int64_t transInitHttpChanImpl();
 
 static void transHttpEnvInit() {
+  TAOS_UNUSED(taosThreadOnce(&curlGlobalInitOnce, httpCurlGlobalInit));
   httpRefMgt = taosOpenRef(64, transHttpDestroyHandle);
   httpDefaultChanId = transInitHttpChanImpl();
   httpSeqNum = 0;
@@ -892,6 +1351,10 @@ void transHttpEnvDestroy() {
   taosDestroyHttpChan(httpDefaultChanId);
   httpDefaultChanId = -1;
   taosCloseRef(httpRecvRefMgt);
+  if (atomic_load_32(&curlGlobalInited) != 0) {
+    curl_global_cleanup();
+    atomic_store_32(&curlGlobalInited, 0);
+  }
 }
 
 int64_t transInitHttpChanImpl() {
@@ -920,6 +1383,36 @@ int64_t transInitHttpChanImpl() {
     code = TSDB_CODE_THIRDPARTY_ERROR;
     goto _ERROR;
   }
+
+  http->curlMulti = curl_multi_init();
+  if (http->curlMulti == NULL) {
+    tError("http-report failed to init curl multi");
+    code = TSDB_CODE_THIRDPARTY_ERROR;
+    goto _ERROR;
+  }
+  CURLMcode mrc = curl_multi_setopt(http->curlMulti, CURLMOPT_SOCKETFUNCTION, httpCurlSockCb);
+  if (mrc == CURLM_OK) mrc = curl_multi_setopt(http->curlMulti, CURLMOPT_SOCKETDATA, http);
+  if (mrc == CURLM_OK) mrc = curl_multi_setopt(http->curlMulti, CURLMOPT_TIMERFUNCTION, httpCurlMultiTimerCb);
+  if (mrc == CURLM_OK) mrc = curl_multi_setopt(http->curlMulti, CURLMOPT_TIMERDATA, http);
+  if (mrc != CURLM_OK) {
+    tError("http-report failed to configure curl multi, reason:%s", curl_multi_strerror(mrc));
+    code = TSDB_CODE_THIRDPARTY_ERROR;
+    goto _ERROR;
+  }
+  http->curlTimer = taosMemoryCalloc(1, sizeof(uv_timer_t));
+  if (http->curlTimer == NULL) {
+    code = terrno;
+    goto _ERROR;
+  }
+  err = uv_timer_init(http->loop, http->curlTimer);
+  if (err != 0) {
+    tError("http-report failed to init curl timer, reason:%s", uv_strerror(err));
+    taosMemoryFree(http->curlTimer);
+    http->curlTimer = NULL;
+    code = TSDB_CODE_THIRDPARTY_ERROR;
+    goto _ERROR;
+  }
+  http->curlTimer->data = http;
 
   code = transAsyncPoolCreate(http->loop, 1, http, httpAsyncCb, &http->asyncPool);
   if (code != 0) {
@@ -1161,5 +1654,15 @@ int32_t taosSendRecvHttpReportWithQID(const char* server, const char* uri, uint1
 int32_t taosSendHttpReportWithQID(const char* server, const char* uri, uint16_t port, char* pCont, int32_t contLen,
                                   EHttpCompFlag flag, const char* qid) {
   return 0;
+}
+
+int32_t taosSendAsyncHttpGet(const char* url, int64_t timeoutMs, bool allowInternalUrl, FAsyncHttpGetCb cb,
+                             void* param) {
+  (void)url;
+  (void)timeoutMs;
+  (void)allowInternalUrl;
+  (void)cb;
+  (void)param;
+  return -1;
 }
 #endif
