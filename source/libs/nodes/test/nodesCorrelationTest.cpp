@@ -624,6 +624,27 @@ TEST(CorrelationContractTest, StableIdentityIgnoresDiagnosticColumnNames) {
   EXPECT_FALSE(nodesEqualNode(source.get(), copy.get()));
 }
 
+TEST(CorrelationContractTest, GroupConcatEqualityRespectsDeclaredResultWidth) {
+  auto makeGconcat = [](int32_t bytes) {
+    SFunctionNode* pFunc = nullptr;
+    EXPECT_EQ(TSDB_CODE_SUCCESS, nodesMakeNode(QUERY_NODE_FUNCTION, (SNode**)&pFunc));
+    tstrncpy(pFunc->functionName, "group_concat", TSDB_FUNC_NAME_LEN);
+    pFunc->funcType = FUNCTION_TYPE_GROUP_CONCAT;
+    pFunc->node.resType.type = TSDB_DATA_TYPE_VARCHAR;
+    pFunc->node.resType.bytes = bytes;
+    return NodePtr((SNode*)pFunc, nodesDestroyNode);
+  };
+
+  NodePtr wide = makeGconcat(65517);
+  NodePtr sameWide = makeGconcat(65517);
+  NodePtr narrow = makeGconcat(32757);
+
+  EXPECT_TRUE(nodesEqualNode(wide.get(), sameWide.get()));
+  // a stream output clamp narrows only the projection copy of group_concat, aggregate dedup must
+  // not treat it as the HAVING copy that still declares the maximum width
+  EXPECT_FALSE(nodesEqualNode(wide.get(), narrow.get()));
+}
+
 TEST(CorrelationContractTest, CloneAppendFailureReclaimsPartialCopyAndPreservesSource) {
   for (ENodeType type : {QUERY_NODE_CORRELATED_SUBQUERY, QUERY_NODE_CORRELATION_TEMPLATE}) {
     NodePtr source = makeFixture(type);

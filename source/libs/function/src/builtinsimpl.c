@@ -2150,14 +2150,13 @@ int32_t gconcatFunctionSetup(SqlFunctionCtx* pCtx, SResultRowEntryInfo* pResultI
 }
 
 static int32_t gconcatHelper(const char* input, char* output, bool hasNchar, int32_t type, VarDataLenT* dataLen,
-                             void* charsetCxt) {
+                             int32_t maxPayload, void* charsetCxt) {
   if (input == NULL) {
     return TSDB_CODE_SUCCESS;
   }
-  // The result buffer is a fixed TSDB_MAX_FIELD_LEN block (see gconcatFunction); bound the
-  // running concatenation or a long group (a virtual table column carrying full source
-  // values makes each term wider) overruns it.
-  const int32_t maxPayload = TSDB_MAX_FIELD_LEN - (int32_t)VARSTR_HEADER_SIZE;
+  // maxPayload follows the result buffer (a fixed TSDB_MAX_FIELD_LEN block, see gconcatFunction)
+  // and the declared result column, whichever is narrower, so a long group (a virtual table
+  // column carrying full source values makes each term wider) can never overrun either.
   if (hasNchar && type == TSDB_DATA_TYPE_VARCHAR) {
     TdUcs4* newBuf = taosMemoryCalloc((varDataLen(input) + 1) * TSDB_NCHAR_SIZE, 1);
     if (NULL == newBuf) {
@@ -2229,6 +2228,13 @@ int32_t gconcatFunction(SqlFunctionCtx* pCtx) {
 
   hasNchar = pRes->nchar;
 
+  // the declared result width is the hard limit: a stream may narrow its output column, and a
+  // value that does not fit it could be written into a row that cannot be read back
+  int32_t maxPayload = TSDB_MAX_FIELD_LEN - (int32_t)VARSTR_HEADER_SIZE;
+  if (pCtx->pExpr != NULL && pCtx->pExpr->base.resSchema.bytes > (int32_t)VARSTR_HEADER_SIZE) {
+    maxPayload = TMIN(maxPayload, pCtx->pExpr->base.resSchema.bytes - (int32_t)VARSTR_HEADER_SIZE);
+  }
+
   // computing based on the true data block
   char*            buf = pRes->result;
   SColumnInfoData* pCol = pInput->pData[numOfCols - 1];
@@ -2248,14 +2254,16 @@ int32_t gconcatFunction(SqlFunctionCtx* pCtx) {
 
       if (!rowHasValue && hasResultValue) {
         // concat the separator before the first non-null value of this row
-        code = gconcatHelper(sep, buf, hasNchar, pRes->type, &dataLen, NULL);
+        code = gconcatHelper(sep, buf, hasNchar, pRes->type, &dataLen, maxPayload, NULL);
         if (code) {
           goto _over;
         }
       }
 
       // concat this row's all columns
-      code = gconcatHelper(colDataGetData(pCol, r), buf, hasNchar, pInput->pData[c]->info.type, &dataLen, NULL);
+      code =
+          gconcatHelper(colDataGetData(pCol, r), buf, hasNchar, pInput->pData[c]->info.type, &dataLen, maxPayload,
+                        NULL);
       if (code) {
         goto _over;
       }

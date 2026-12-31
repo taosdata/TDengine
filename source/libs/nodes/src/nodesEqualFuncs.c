@@ -235,6 +235,12 @@ static bool functionNodeEqual(const SFunctionNode* a, const SFunctionNode* b) {
   COMPARE_SCALAR_FIELD(ignoreResultRowCount);
   COMPARE_NODE_LIST_FIELD(pParameterList);
   COMPARE_NODE_FIELD(pOver);
+  // a stream output clamp narrows only the projection copy of a group_concat; two calls that
+  // declare different result widths are not interchangeable, or aggregate dedup would keep the
+  // wider copy (e.g. the one in HAVING) and lose the width the output column imposes
+  if (FUNCTION_TYPE_GROUP_CONCAT == a->funcType && a->node.resType.bytes != b->node.resType.bytes) {
+    return false;
+  }
   if (a->funcType == FUNCTION_TYPE_SELECT_VALUE) {
     if ((a->node.relatedTo != b->node.relatedTo)) return false;
   } else {

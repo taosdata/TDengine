@@ -1322,6 +1322,33 @@ TEST(FunctionMgtTest, irateDistMethodAcceptsCompositePrimaryKeys) {
   }
 }
 
+TEST(FunctionMgtTest, groupConcatDistKeepsClampedResultWidth) {
+  ASSERT_EQ(TSDB_CODE_SUCCESS, fmFuncMgtInit());
+
+  const int8_t parameterTypes[] = {TSDB_DATA_TYPE_VARCHAR, TSDB_DATA_TYPE_VARCHAR};
+  SFunctionNode* pFunc =
+      createFunctionNode("group_concat", parameterTypes, 2);
+  ASSERT_NE(nullptr, pFunc);
+
+  char message[128] = {0};
+  ASSERT_EQ(TSDB_CODE_SUCCESS, fmGetFuncInfo(pFunc, message, sizeof(message)));
+
+  // a stream whose auto-derived output row is too wide narrows group_concat's result width
+  const int32_t clamped = 65513;
+  pFunc->node.resType.bytes = clamped;
+
+  SFunctionNode* pPartial = nullptr;
+  SFunctionNode* pMerge = nullptr;
+  int32_t code = fmGetDistMethod(pFunc, &pPartial, nullptr, &pMerge);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, code);
+  EXPECT_EQ(clamped, pPartial->node.resType.bytes);
+  EXPECT_EQ(clamped, pMerge->node.resType.bytes);
+
+  nodesDestroyNode((SNode*)pPartial);
+  nodesDestroyNode((SNode*)pMerge);
+  nodesDestroyNode((SNode*)pFunc);
+}
+
 TEST(FunctionMgtTest, rejectsUnexpectedArgumentsForZeroArgSqlWindowFunctions) {
   ASSERT_EQ(TSDB_CODE_SUCCESS, fmFuncMgtInit());
 

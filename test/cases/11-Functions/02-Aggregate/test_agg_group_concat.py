@@ -13,6 +13,8 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program. If not, see <http://www.gnu.org/licenses/>.
 
+import time
+
 from new_test_framework.utils import tdLog, tdSql, tdStream, sc, clusterComCheck
 
 
@@ -295,6 +297,188 @@ class TestAggGroupConcat:
         self._edge_cases()
         self._length_limit()
         tdStream.dropAllStreamsAndDbs()
+
+
+    def test_group_concat_overflow(self):
+        """Agg-basic: group_concat overflow safety and stream output sizing (#34504)
+
+        1. A group_concat result larger than the max field length must fail
+           with a clean error instead of crashing the server.
+        2. CREATE STREAM with group_concat plus other columns must not be
+           rejected because of the max-length estimate (issue #34504).
+
+        Catalog:
+            - Function:Aggregate
+
+        Since: v3.4.5.0
+
+        Labels: common,ci
+
+        Jira: None
+
+        History:
+            - 2026-07-17 bestdo77 Fix issue #34504
+
+        """
+        self._overflow_clean_error()
+        self._declared_width_bound()
+        self._stream_out_col_clamp()
+        self._stream_out_col_clamp_nchar()
+        self._stream_out_col_clamp_shared()
+        self._notify_only_width()
+        tdStream.dropAllStreamsAndDbs()
+
+    def _stream_out_col_clamp_shared(self):
+        self._prepare_db("db_gc_stream_shared")
+        tdSql.execute("CREATE STABLE s_pair (ts TIMESTAMP, v DOUBLE, s VARCHAR(16), f INT) TAGS (tb INT)")
+
+        tdSql.query("select * from information_schema.ins_snodes")
+        if tdSql.queryRows == 0:
+            tdSql.execute("create snode on dnode 1")
+
+        tdSql.execute("CREATE STREAM s_pair_stream COUNT_WINDOW(10) FROM s_pair PARTITION BY tbname INTO out_pair AS SELECT LAST(ts) AS ts, AVG(v) AS avg_v, GROUP_CONCAT(s, ',') AS s_arr, GROUP_CONCAT(CAST(f AS VARCHAR(4)), ',') AS f_arr FROM s_pair")
+        tdStream.checkStreamStatus("s_pair_stream")
+
+        # the group_concat columns must share the output row budget instead of the first one taking
+        # every byte, otherwise even a two value list cannot be produced
+        tdSql.query("desc out_pair")
+        widths = {}
+        for i in range(tdSql.queryRows):
+            widths[tdSql.getData(i, 0)] = tdSql.getData(i, 2)
+        assert widths["s_arr"] >= 32755, f"group_concat columns should share the row budget, got {widths}"
+        assert widths["f_arr"] >= 32755, f"group_concat columns should share the row budget, got {widths}"
+
+        # both concatenated lists must come out complete
+        tdSql.execute("create table ct_pair using s_pair tags(1)")
+        t0 = 1700400000000
+        rows = ",".join(f"({t0 + i * 1000}, 1.0, '1', 0)" for i in range(10))
+        tdSql.execute(f"insert into ct_pair values{rows}")
+
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            tdSql.query("select s_arr, f_arr from out_pair")
+            if tdSql.queryRows == 1:
+                break
+            time.sleep(0.5)
+        tdSql.checkRows(1)
+        tdSql.checkData(0, 0, ",".join(["1"] * 10))
+        tdSql.checkData(0, 1, ",".join(["0"] * 10))
+
+        tdLog.info("test_stream_out_col_clamp_shared passed")
+
+    def _notify_only_width(self):
+        self._prepare_db("db_gc_notify_only")
+        tdSql.execute("create table src (ts timestamp, a varchar(16), b varchar(16))")
+
+        tdSql.query("select * from information_schema.ins_snodes")
+        if tdSql.queryRows == 0:
+            tdSql.execute("create snode on dnode 1")
+
+        # a calc-notify-only stream has no output table, so its group_concat columns must keep the
+        # width they declare instead of being clamped to an output row budget
+        tdSql.query("describe create stream s_notify count_window(1) from src stream_options(CALC_NOTIFY_ONLY) notify('ws://localhost:12345') on(window_close) as select last(ts) as ts, group_concat(a, ',') as ga, group_concat(b, ',') as gb from src")
+        widths = {}
+        for i in range(tdSql.queryRows):
+            widths[tdSql.getData(i, 0)] = tdSql.getData(i, 2)
+        assert widths.get("ga") == 65515, f"notify-only group_concat column must not be clamped, got {widths}"
+        assert widths.get("gb") == 65515, f"notify-only group_concat column must not be clamped, got {widths}"
+
+        tdLog.info("test_notify_only_width passed")
+
+    def _declared_width_bound(self):
+        self._prepare_db("db_gc_declared")
+
+        # group_concat may not build a value wider than its declared result column (65517 bytes,
+        # that is 65515 payload bytes for varchar)
+        tdSql.execute("create table t_fit (ts timestamp, v varchar(65515))")
+        tdSql.execute(f"insert into t_fit values(1700400000000, '{'a' * 65515}')")
+        tdSql.query("select group_concat(v, ',') from t_fit")
+        tdSql.checkRows(1)
+        assert len(tdSql.getData(0, 0)) == 65515
+
+        tdSql.execute("create table t_over (ts timestamp, v varchar(65516))")
+        tdSql.execute(f"insert into t_over values(1700400000000, '{'a' * 65516}')")
+        tdSql.error("select group_concat(v, ',') from t_over",
+                    expectErrInfo="Query buffer limit has reached", fullMatched=False)
+
+        tdLog.info("test_declared_width_bound passed")
+
+    def _overflow_clean_error(self):
+        self._prepare_db("db_gc_toobig")
+        t0 = 1700400000000
+
+        tdSql.execute("create table t_big (ts timestamp, v varchar(128))")
+        # 600 rows x 121 bytes each exceed the max group_concat payload
+        val = "x" * 120
+        for b in range(6):
+            rows = ",".join(f"({t0 + (b * 100 + i) * 1000}, '{val}')" for i in range(100))
+            tdSql.execute(f"insert into t_big values{rows}")
+
+        # used to overflow a fixed buffer and crash the server (#34504)
+        tdSql.error("select group_concat(v, ',') from t_big",
+                    expectErrInfo="Query buffer limit has reached", fullMatched=False)
+
+        # the server must survive and keep serving queries
+        tdSql.query("select count(*) from t_big")
+        tdSql.checkData(0, 0, 600)
+
+        tdLog.info("test_overflow_clean_error passed")
+
+    def _stream_out_col_clamp(self):
+        self._prepare_db("db_gc_stream")
+
+        # exact schema from issue #34504
+        tdSql.execute("CREATE STABLE s_ptr_data (ts TIMESTAMP, test_value DOUBLE, test_value_str VARCHAR(16), test_flag INT, hi_limit DOUBLE, lo_limit DOUBLE) TAGS (factory VARCHAR(32), fileid VARCHAR(64), testnum INT, testtxt VARCHAR(256), headnum INT, sitenum INT, productid VARCHAR(64), lotid VARCHAR(64), sublotid VARCHAR(64), jobname VARCHAR(128), flowid VARCHAR(32), datatype VARCHAR(10), nodename VARCHAR(32), dutindex INT)")
+
+        tdSql.query("select * from information_schema.ins_snodes")
+        if tdSql.queryRows == 0:
+            tdSql.execute("create snode on dnode 1")
+
+        # used to fail with "Row length exceeds max length 65531" (#34504)
+        tdSql.execute("CREATE STREAM s1 COUNT_WINDOW(10) FROM s_ptr_data PARTITION BY tbname INTO output AS SELECT LAST(ts) AS ts, AVG(test_value) AS avg_test_value, GROUP_CONCAT(test_value_str, ',') AS test_value_array FROM s_ptr_data")
+
+        # the group_concat output column must be clamped so the output row fits
+        tdSql.query("desc output")
+        for i in range(tdSql.queryRows):
+            if tdSql.getData(i, 0) == "test_value_array":
+                width = tdSql.getData(i, 2)
+                assert width < 65515, f"group_concat out col should be clamped below 65515, got {width}"
+                break
+        else:
+            raise Exception("test_value_array column not found in stream output table")
+
+        tdLog.info("test_stream_out_col_clamp passed")
+
+    def _stream_out_col_clamp_nchar(self):
+        self._prepare_db("db_gc_stream_nchar")
+
+        tdSql.execute("CREATE STABLE s_nchar (ts TIMESTAMP, v DOUBLE, s NCHAR(16)) TAGS (tb INT)")
+
+        tdSql.query("select * from information_schema.ins_snodes")
+        if tdSql.queryRows == 0:
+            tdSql.execute("create snode on dnode 1")
+
+        tdSql.execute("CREATE STREAM s2 COUNT_WINDOW(10) FROM s_nchar PARTITION BY tbname INTO output_nchar AS SELECT LAST(ts) AS ts, AVG(v) AS avg_v, GROUP_CONCAT(s, ',') AS gc_s FROM s_nchar")
+
+        # an NCHAR output column must stay a whole number of characters wide, and the clamp has
+        # to keep the widest valid width that still fits the row:
+        # (65531 - 8 - 8 - VARSTR_HEADER_SIZE) / TSDB_NCHAR_SIZE = 16378 characters
+        tdSql.query("desc output_nchar")
+        for i in range(tdSql.queryRows):
+            if tdSql.getData(i, 0) == "gc_s":
+                chars = tdSql.getData(i, 2)
+                assert chars == 16378, f"NCHAR group_concat out col should keep 16378 chars, got {chars}"
+                break
+        else:
+            raise Exception("gc_s column not found in stream output table")
+
+        # the clamped width is usable: a value of exactly 16378 characters fits, one more does not
+        tdSql.execute("create table t_nchar_bound (ts TIMESTAMP, gc_s NCHAR(16378))")
+        tdSql.execute(f"insert into t_nchar_bound values(1700400000000, '{'a' * 16378}')")
+        tdSql.error(f"insert into t_nchar_bound values(1700400001000, '{'a' * 16379}')",
+                    expectErrInfo="Value too long", fullMatched=False)
+
+        tdLog.info("test_stream_out_col_clamp_nchar passed")
 
 
     def test_nchar_result_width(self):
