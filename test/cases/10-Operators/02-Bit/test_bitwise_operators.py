@@ -14,7 +14,10 @@
 # along with this program. If not, see <http://www.gnu.org/licenses/>.
 
 import os
+import platform
 import tempfile
+
+import pytest
 
 from new_test_framework.utils import tdLog, tdSql
 
@@ -815,6 +818,9 @@ class TestBitwiseOperators:
             - 2026-11-24 Bomin Zhang Created
 
         """
+        if platform.system().lower() == "windows":
+            pytest.skip("Windows shell redirection does not strip quotes from output file names")
+
         db = "bit_shell_db"
         tdSql.execute(f"drop database if exists {db}")
         tdSql.execute(f"create database {db}")
