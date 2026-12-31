@@ -866,6 +866,14 @@ static int32_t validateHistogramBinDesc(char* binDescStr, int8_t binType, char* 
     /* infinity is optional - treat absent as false */
     bool infinityVal = (cJSON_IsBool(infinity) && infinity->valueint != 0);
 
+    /* A four-key object without "infinity" carries an unknown key (e.g. "withnull"), which must be
+     * rejected instead of silently ignored; the three-key form (infinity omitted) stays valid. */
+    if (numOfParams == 4 && infinity == NULL) {
+      (void)snprintf(errMsg, msgLen, "%s", msg3);
+      cJSON_Delete(binDesc);
+      return TSDB_CODE_FUNC_HISTOGRAM_ERROR;
+    }
+
     if (!cJSON_IsNumber(start) || !cJSON_IsNumber(count) ||
         (infinity != NULL && !cJSON_IsBool(infinity))) {
       (void)snprintf(errMsg, msgLen, "%s", msg3);
@@ -1008,6 +1016,16 @@ static int32_t validateHistogramBinDesc(char* binDescStr, int8_t binType, char* 
   } else {
     (void)snprintf(errMsg, msgLen, "%s", msg3);
     cJSON_Delete(binDesc);
+    return TSDB_CODE_FUNC_HISTOGRAM_ERROR;
+  }
+
+  // Reject specs that would produce more than HISTOGRAM_MAX_BINS_NUM bins before they reach
+  // execution: the linear/log form with "infinity":true makes numOfBins = count + 3, so the
+  // aggregate's fixed interbuf (sized for HISTOGRAM_MAX_BINS_NUM bins) would be overrun.
+  if (numOfBins - 1 > HISTOGRAM_MAX_BINS_NUM) {
+    (void)snprintf(errMsg, msgLen, "HISTOGRAM function generates too many bins, reduce \"count\"");
+    cJSON_Delete(binDesc);
+    taosMemoryFree(intervals);
     return TSDB_CODE_FUNC_HISTOGRAM_ERROR;
   }
 

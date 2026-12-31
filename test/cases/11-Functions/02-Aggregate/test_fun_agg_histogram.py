@@ -400,6 +400,10 @@ class TestFunHistogram:
 
         err_sqls.append( Hsgschema( col=INT_COL, bin_type="linear_bin", linear_bin='{"start": 10, "width": 10, "count": 1001, "infinity": false , "linerBinNumber":5}', normalized=1 ) )
 
+        # count within [1,1000] but "infinity":true adds two bins, pushing the total past the bin limit
+        err_sqls.append( Hsgschema( col=INT_COL, bin_type="linear_bin", linear_bin='{"start": 0, "width": 1, "count": 1000, "infinity": true}', normalized=0 ) )
+        err_sqls.append( Hsgschema( col=INT_COL, bin_type="log_bin", log_bin='{"start": 1, "factor": 1.001, "count": 999, "infinity": true}', normalized=0 ) )
+
         err_sqls.append( Hsgschema( col=INT_COL, bin_type="log_bin", log_bin='{"start": 1, "factor":-100, "count": 10, "infinity": false}', normalized=1 ) )
 
         err_sqls.append( Hsgschema( col=INT_COL, bin_type="log_bin", log_bin='{"start": 1, "factor":0, "count": 10, "infinity": false}', normalized=1 ) )
@@ -646,11 +650,14 @@ class TestFunHistogram:
         #tdSql.close()
 
     def test_histogram_user_bin_limit(self):
-        """Reject USER_INPUT histograms above the supported bin limit.
+        """Reject histogram bin specs above the supported bin limit.
 
         1. Create a minimal numeric input table.
         2. Submit 1002 user-provided boundaries.
         3. Verify validation rejects the oversized interval array.
+        4. Verify the largest valid linear_bin and log_bin specs with "infinity": true return 1000 bins.
+        5. Verify count 1000 without "infinity" stays valid for linear_bin and log_bin.
+        6. Verify the over-limit linear_bin and log_bin specs fail with the bin limit message.
 
         Since: v3.4.0.0
 
@@ -664,3 +671,38 @@ class TestFunHistogram:
             "select histogram(value, 'USER_INPUT', "
             f"'{oversized_bins}', 0) from histogram_input"
         )
+
+        # "infinity": true adds two extra bins, so count 998 produces exactly HISTOGRAM_MAX_BINS_NUM (1000) bins
+        tdSql.query(
+            'select histogram(value, \'linear_bin\', '
+            '\'{"start": 0, "width": 1, "count": 998, "infinity": true}\', 0) from histogram_input'
+        )
+        tdSql.checkRows(1000)
+        tdSql.query(
+            'select histogram(value, \'log_bin\', '
+            '\'{"start": 1, "factor": 1.001, "count": 998, "infinity": true}\', 0) from histogram_input'
+        )
+        tdSql.checkRows(1000)
+
+        # Without "infinity", count 1000 itself already fills the 1000-bin cap
+        tdSql.query(
+            'select histogram(value, \'linear_bin\', '
+            '\'{"start": 0, "width": 1, "count": 1000}\', 0) from histogram_input'
+        )
+        tdSql.checkRows(1000)
+        tdSql.query(
+            'select histogram(value, \'log_bin\', '
+            '\'{"start": 1, "factor": 1.001, "count": 1000}\', 0) from histogram_input'
+        )
+        tdSql.checkRows(1000)
+
+        # One bin past the cap must fail with the bin limit message, not an unrelated validation error
+        for bin_type, spec in (
+            ("linear_bin", '{"start": 0, "width": 1, "count": 1000, "infinity": true}'),
+            ("log_bin", '{"start": 1, "factor": 1.001, "count": 999, "infinity": true}'),
+        ):
+            tdSql.error(
+                f"select histogram(value, '{bin_type}', '{spec}', 0) from histogram_input",
+                expectErrInfo="generates too many bins",
+                fullMatched=False,
+            )
