@@ -139,6 +139,10 @@ For how slot count and per-slot quotas are adjusted, see [Quotas and Slots](./02
 
 Online licensing follows the same overall flow as offline licensing. The difference is how the license is obtained: if CLS is connected to ELS, licenses authorized on ELS sync to CLS automatically; offline mode requires importing a file or similar channel.
 
+## Dongle Licensing
+
+CLS supports dongle licensing starting from version 1.4.0. If you need this option, contact after-sales support to obtain the hardware device.
+
 ## Connecting to CLS
 
 TSDB / IDMP clusters can communicate with CLS through configuration. After configuration succeeds, instance information appears on CLS cluster pages. For usage views, see [Usage and Availability](./03-usage-and-availability.md).
