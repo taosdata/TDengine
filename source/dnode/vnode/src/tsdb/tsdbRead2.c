@@ -2594,7 +2594,7 @@ typedef struct {
   SBlockData       data;
 } SHistoryBlock;
 
-enum { LOGICAL_SCAN_MAX_BYTES = 256 * 1024, LOGICAL_SCAN_MAX_COLS = 8 };
+enum { LOGICAL_SCAN_MAX_BYTES = 256 * 1024, LOGICAL_SCAN_MAX_COLS = 8, LOGICAL_SCAN_MAX_BLOCKS = 32 };
 
 typedef struct {
   int32_t       kind;
@@ -2619,21 +2619,38 @@ typedef struct {
 
 typedef struct SLogicalScanCache {
   SLogicalScanKey key;
-  SSDataBlock*    pBlock;
+  SSDataBlock*    blocks[LOGICAL_SCAN_MAX_BLOCKS];
+  int32_t         numBlocks;
   size_t          bytes;
   bool            waitingForBlock;
   bool            reserved;
 } SLogicalScanCache;
 
+static void destroyLogicalScanResult(SLogicalScanCache* result) {
+  for (int32_t index = 0; index < result->numBlocks; ++index) {
+    blockDataDestroy(result->blocks[index]);
+  }
+  taosMemoryFree(result);
+}
+
 static void clearLogicalScanCandidate(STsdbReader* reader) {
   SLogicalScanCache* candidate = reader->pLogicalScan;
   if (candidate != NULL) {
-    blockDataDestroy(candidate->pBlock);
-    if (candidate->reserved) {
+    const bool reserved = candidate->reserved;
+    destroyLogicalScanResult(candidate);
+    if (reserved) {
       tsdbReleasePendingScanCache(reader->pTsdb, LOGICAL_SCAN_MAX_BYTES);
     }
-    taosMemoryFreeClear(reader->pLogicalScan);
+    reader->pLogicalScan = NULL;
   }
+}
+
+static void releaseLogicalScanReplay(STsdbReader* reader) {
+  if (reader->pLogicalScanReplay != NULL) {
+    tsdbScanBlockCacheRelease(reader->pTsdb, reader->pLogicalScanReplay);
+    reader->pLogicalScanReplay = NULL;
+  }
+  reader->logicalScanReplayIndex = 0;
 }
 
 static bool logicalScanSourceIsOnDisk(const STsdbReader* reader, uint64_t uid) {
@@ -2717,11 +2734,11 @@ static bool buildLogicalScanKey(STsdbReader* reader, SLogicalScanKey* key) {
   return true;
 }
 
-static void destroyLogicalScanBlock(const void* key, size_t keyLen, void* value, void* arg) {
-  blockDataDestroy(value);
+static void destroyLogicalScanEntry(const void* key, size_t keyLen, void* value, void* arg) {
+  destroyLogicalScanResult(value);
 }
 
-static int32_t startLogicalScan(STsdbReader* reader, bool* replayed) {
+static void startLogicalScan(STsdbReader* reader) {
   reader->logicalScanStarted = true;
   SLogicalScanKey key;
   memset(&key, 0, sizeof(key));
@@ -2733,36 +2750,47 @@ static int32_t startLogicalScan(STsdbReader* reader, bool* replayed) {
                 reader->pIgnoreTables == NULL ? 0 : taosHashGetSize(*reader->pIgnoreTables), reader->suppInfo.numOfCols,
                 reader->idStr);
     }
-    return TSDB_CODE_SUCCESS;
+    return;
   }
   SLRUCache* cache = tsdbGetScanBlockCache(reader->pTsdb);
-  if (cache == NULL) return TSDB_CODE_SUCCESS;
+  if (cache == NULL) return;
 
   LRUHandle* handle = taosLRUCacheLookup(cache, &key, sizeof(key));
   if (handle != NULL) {
-    int32_t code = TSDB_CODE_SUCCESS;
     if (!atomic_load_8(&reader->pTsdb->scanBlockCacheDisabled)) {
-      SSDataBlock* result = reader->resBlockInfo.pResBlock;
-      int32_t blockId = result->info.id.blockId;
-      code = copyDataBlock(result, taosLRUCacheValue(cache, handle));
-      result->info.id.blockId = blockId;
-      if (code == TSDB_CODE_SUCCESS) {
-        result->info.version = reader->info.verRange.maxVer;
-        reader->logicalScanFinished = true;
-        reader->status.composedDataBlock = true;
-        *replayed = true;
-        tsdbDebug("replayed complete source scan, uid:%" PRIu64 ", rows:%" PRId64 ", %s",
-                  key.uid, result->info.rows, reader->idStr);
-      }
+      reader->pLogicalScanReplay = handle;
+      const SLogicalScanCache* result = taosLRUCacheValue(cache, handle);
+      tsdbDebug("replayed complete source scan, uid:%" PRIu64 ", blocks:%d, %s",
+                key.uid, result->numBlocks, reader->idStr);
+    } else {
+      tsdbScanBlockCacheRelease(reader->pTsdb, handle);
     }
-    tsdbScanBlockCacheRelease(reader->pTsdb, handle);
-    return code;
+    return;
   }
 
   SLogicalScanCache* candidate = taosMemoryCalloc(1, sizeof(*candidate));
   if (candidate != NULL) {
     memcpy(&candidate->key, &key, sizeof(key));
+    candidate->bytes = sizeof(*candidate) + sizeof(key) + 128;
     reader->pLogicalScan = candidate;
+  }
+}
+
+static int32_t replayLogicalScanBlock(STsdbReader* reader, bool* hasNext) {
+  SLRUCache* cache = atomic_load_ptr(&reader->pTsdb->scanBlockCache);
+  const SLogicalScanCache* cached = taosLRUCacheValue(cache, reader->pLogicalScanReplay);
+  SSDataBlock* result = reader->resBlockInfo.pResBlock;
+  int32_t blockId = result->info.id.blockId;
+  int32_t code = copyDataBlock(result, cached->blocks[reader->logicalScanReplayIndex]);
+  result->info.id.blockId = blockId;
+  if (code != TSDB_CODE_SUCCESS) return code;
+
+  result->info.version = reader->info.verRange.maxVer;
+  reader->status.composedDataBlock = true;
+  *hasNext = true;
+  if (++reader->logicalScanReplayIndex == cached->numBlocks) {
+    reader->logicalScanFinished = true;
+    releaseLogicalScanReplay(reader);
   }
   return TSDB_CODE_SUCCESS;
 }
@@ -2773,26 +2801,33 @@ static void captureLogicalScanBlock(STsdbReader* reader, const SSDataBlock* bloc
 
   if (block == NULL || !block->info.dataLoad || block->info.rows <= 0 || block->info.smaSourceRows != 0 ||
       block->info.id.uid != candidate->key.uid ||
-      blockDataGetMemorySize(block) + sizeof(candidate->key) + 128 > LOGICAL_SCAN_MAX_BYTES) {
+      candidate->numBlocks == LOGICAL_SCAN_MAX_BLOCKS ||
+      blockDataGetMemorySize(block) > LOGICAL_SCAN_MAX_BYTES - candidate->bytes) {
     clearLogicalScanCandidate(reader);
     return;
   }
-  candidate->reserved = tsdbReservePendingScanCache(reader->pTsdb, LOGICAL_SCAN_MAX_BYTES);
+  if (!candidate->reserved) {
+    candidate->reserved = tsdbReservePendingScanCache(reader->pTsdb, LOGICAL_SCAN_MAX_BYTES);
+  }
   if (!candidate->reserved) {
     tsdbTrace("source scan replay candidate skipped because pending cache budget is full, uid:%" PRIu64,
               candidate->key.uid);
     clearLogicalScanCandidate(reader);
     return;
   }
-  if (createOneDataBlock(block, true, &candidate->pBlock) != TSDB_CODE_SUCCESS) {
+  SSDataBlock* copy = NULL;
+  if (createOneDataBlock(block, true, &copy) != TSDB_CODE_SUCCESS) {
     clearLogicalScanCandidate(reader);
     return;
   }
-  candidate->bytes = blockDataGetMemorySize(candidate->pBlock) + sizeof(candidate->key) + 128;
-  if (candidate->bytes > LOGICAL_SCAN_MAX_BYTES) {
+  size_t bytes = blockDataGetMemorySize(copy);
+  if (bytes > LOGICAL_SCAN_MAX_BYTES - candidate->bytes) {
+    blockDataDestroy(copy);
     clearLogicalScanCandidate(reader);
     return;
   }
+  candidate->blocks[candidate->numBlocks++] = copy;
+  candidate->bytes += bytes;
   candidate->waitingForBlock = false;
 }
 
@@ -2801,17 +2836,20 @@ static void finishLogicalScan(STsdbReader* reader) {
   if (candidate == NULL) return;
 
   SLRUCache* cache = tsdbGetScanBlockCache(reader->pTsdb);
-  if (cache != NULL && candidate->pBlock != NULL &&
+  if (cache != NULL && candidate->numBlocks > 0 && !candidate->waitingForBlock &&
       (reader->pIgnoreTables == NULL || taosHashGetSize(*reader->pIgnoreTables) == 0)) {
-    SSDataBlock* block = candidate->pBlock;
-    candidate->pBlock = NULL;
+    const uint64_t uid = candidate->key.uid;
+    const uint64_t generation = candidate->key.generation;
+    const bool reserved = candidate->reserved;
+    reader->pLogicalScan = NULL;
     LRUHandle* handle = NULL;
-    LRUStatus status = taosLRUCacheInsert(cache, &candidate->key, sizeof(candidate->key), block, candidate->bytes,
-                                          destroyLogicalScanBlock, NULL, &handle, TAOS_LRU_PRIORITY_LOW, NULL);
+    LRUStatus status = taosLRUCacheInsert(cache, &candidate->key, sizeof(candidate->key), candidate, candidate->bytes,
+                                          destroyLogicalScanEntry, NULL, &handle, TAOS_LRU_PRIORITY_LOW, NULL);
+    if (reserved) tsdbReleasePendingScanCache(reader->pTsdb, LOGICAL_SCAN_MAX_BYTES);
     if (status == TAOS_LRU_STATUS_OK || status == TAOS_LRU_STATUS_OK_OVERWRITTEN) {
       tsdbScanBlockCacheRelease(reader->pTsdb, handle);
       tsdbTrace("cached complete source scan, uid:%" PRIu64 ", generation:%" PRIu64 ", %s",
-                candidate->key.uid, candidate->key.generation, reader->idStr);
+                uid, generation, reader->idStr);
     }
   }
   clearLogicalScanCandidate(reader);
@@ -6401,6 +6439,15 @@ _end:
   return code;
 }
 
+static int32_t prepareLogicalScanFile(STsdbReader* reader) {
+  reader->logicalScanFilePending = reader->info.cacheLogicalScan && !reader->logicalScanStarted &&
+                                   reader->type == TIMEWINDOW_RANGE_CONTAINED && !reader->groupReader &&
+                                   !reader->bFilesetDelimited &&
+                                   !atomic_load_8(&reader->pTsdb->scanBlockCacheDisabled);
+  if (reader->logicalScanFilePending) return TSDB_CODE_SUCCESS;
+  return initForFirstBlockInFile(reader, &reader->status.blockIter);
+}
+
 static bool fileBlockPartiallyRead(SFileBlockDumpInfo* pDumpInfo, bool asc) {
   return (!pDumpInfo->allDumped) &&
          ((pDumpInfo->rowIndex > 0 && asc) || (pDumpInfo->rowIndex < (pDumpInfo->totalRows - 1) && (!asc)));
@@ -7803,6 +7850,7 @@ int32_t tsdbSetTableList2(void* ptr, const void* pTableList, int32_t num) {
   int32_t      code = tsdbAcquireReader(reader);
   if (code != TSDB_CODE_SUCCESS) return code;
   clearLogicalScanCandidate(reader);
+  releaseLogicalScanReplay(reader);
   reader->logicalScanStarted = false;
   reader->logicalScanFinished = false;
   code = installReaderTables(reader, pTableList, NULL, num);
@@ -7816,12 +7864,11 @@ static int32_t doOpenReaderImpl(STsdbReader* pReader) {
   int32_t         code = TSDB_CODE_SUCCESS;
   int32_t         lino = 0;
   SReaderStatus*  pStatus = NULL;
-  SDataBlockIter* pBlockIter = NULL;
 
   TSDB_CHECK_NULL(pReader, code, lino, _end, TSDB_CODE_INVALID_PARA);
 
   pStatus = &pReader->status;
-  pBlockIter = &pStatus->blockIter;
+  pReader->logicalScanFilePending = false;
 
   if (pReader->bFilesetDelimited) {
     getMemTableTimeRange(pReader, &pReader->status.memTableMaxKey, &pReader->status.memTableMinKey);
@@ -7838,7 +7885,8 @@ static int32_t doOpenReaderImpl(STsdbReader* pReader) {
   if (pStatus->fileIter.numOfFiles == 0) {
     pStatus->loadFromFile = false;
   } else {
-    code = initForFirstBlockInFile(pReader, pBlockIter);
+    code = prepareLogicalScanFile(pReader);
+    TSDB_CHECK_CODE(code, lino, _end);
   }
 
   if (!pStatus->loadFromFile) {
@@ -8218,6 +8266,7 @@ void tsdbReaderClose2(void* ptr) {
   }
   clearLastScanBlock(pReader);
   clearLogicalScanCandidate(pReader);
+  releaseLogicalScanReplay(pReader);
   retainHistoryBlock(pReader);
   releaseSharedFileBlock(pReader);
   taosArrayDestroy(pReader->info.pFilterInputColIds);
@@ -8689,14 +8738,31 @@ static int32_t doTsdbNextDataBlock2(STsdbReader* pReader, bool* hasNext) {
 
   if (pReader->logicalScanFinished) goto _end;
   if (!pReader->logicalScanStarted) {
-    code = startLogicalScan(pReader, hasNext);
+    startLogicalScan(pReader);
+    if (pReader->pLogicalScanReplay != NULL && pReader->logicalScanFilePending) {
+      pReader->logicalScanFilePending = false;
+      tsdbTrace("skipped file scan initialization on source scan replay, %s", pReader->idStr);
+    }
+  }
+  if (pReader->pLogicalScanReplay != NULL) {
+    code = replayLogicalScanBlock(pReader, hasNext);
     TSDB_CHECK_CODE(code, lino, _end);
-    if (*hasNext) goto _end;
+    goto _end;
   }
 
   SReaderStatus* pStatus = &pReader->status;
   if (pStatus->uidList.numOfTables == 0) {
     goto _end;
+  }
+
+  if (pReader->logicalScanFilePending) {
+    pReader->logicalScanFilePending = false;
+    code = initForFirstBlockInFile(pReader, &pStatus->blockIter);
+    TSDB_CHECK_CODE(code, lino, _end);
+    if (!pStatus->loadFromFile) {
+      code = resetTableListIndex(pStatus, pReader->idStr);
+      TSDB_CHECK_CODE(code, lino, _end);
+    }
   }
 
   if (!pReader->bFilesetDelimited) {
@@ -8710,7 +8776,7 @@ static int32_t doTsdbNextDataBlock2(STsdbReader* pReader, bool* hasNext) {
   if (pReader->pLogicalScan != NULL) {
     if (!*hasNext) {
       finishLogicalScan(pReader);
-    } else if (pReader->pLogicalScan->waitingForBlock || pReader->pLogicalScan->pBlock != NULL) {
+    } else if (pReader->pLogicalScan->waitingForBlock) {
       clearLogicalScanCandidate(pReader);
     } else {
       pReader->pLogicalScan->waitingForBlock = true;
@@ -8729,6 +8795,7 @@ _end:
     if (pReader != NULL) {
       clearLastScanBlock(pReader);
       clearLogicalScanCandidate(pReader);
+      releaseLogicalScanReplay(pReader);
     }
     tsdbError("%s failed at line %d since %s", __func__, lino, tstrerror(code));
   }
@@ -9644,8 +9711,10 @@ int32_t tsdbReaderReset2(void* p, SQueryTableDataCond* pCond) {
   TSDB_CHECK_NULL(pCond, code, lino, _end, TSDB_CODE_INVALID_PARA);
 
   clearLogicalScanCandidate(pReader);
+  releaseLogicalScanReplay(pReader);
   pReader->logicalScanStarted = false;
   pReader->logicalScanFinished = false;
+  pReader->logicalScanFilePending = false;
 
   if (pReader->type == TIMEWINDOW_RANGE_EXTERNAL || pReader->innerReader[0] != NULL ||
       pReader->innerReader[1] != NULL) {
@@ -9767,7 +9836,7 @@ int32_t tsdbReaderReset2(void* p, SQueryTableDataCond* pCond) {
     code = resetTableListIndex(pStatus, pReader->idStr);
     TSDB_CHECK_CODE(code, lino, _end);
   } else {
-    code = initForFirstBlockInFile(pReader, pBlockIter);
+    code = prepareLogicalScanFile(pReader);
     if (code != TSDB_CODE_SUCCESS) {
       tsdbError("%p reset reader failed, numOfTables:%d, query range:%" PRId64 " - %" PRId64 " in query %s", pReader,
                 numOfTables, pReader->info.window.skey, pReader->info.window.ekey, pReader->idStr);
@@ -10164,7 +10233,12 @@ int32_t tsdbTakeReadSnap2(STsdbReader* pReader, _query_reseek_func_t reseek, STs
 
   // fs
   pSnap->scanGeneration = pTsdb->scanSnapshotGeneration;
-  code = tsdbFSCreateRefSnapshotWithoutLock(pTsdb->pFS, &pSnap->pfSetArray);
+  if (pReader->info.cacheLogicalScan && pReader->type == TIMEWINDOW_RANGE_CONTAINED &&
+      !atomic_load_8(&pTsdb->scanBlockCacheDisabled)) {
+    code = tsdbFSAcquireReadFileSetSnapshot(pTsdb->pFS, pSnap, id);
+  } else {
+    code = tsdbFSCreateRefSnapshotWithoutLock(pTsdb->pFS, &pSnap->pfSetArray);
+  }
   if (code) {
     if (pSnap->pNode) {
       tsdbUnrefMemTable(pTsdb->mem, pSnap->pNode, true);  // unref the previous refed mem
@@ -10211,7 +10285,7 @@ void tsdbUntakeReadSnap2(STsdbReader* pReader, STsdbReadSnap* pSnap, bool proact
     if (pSnap->pNode) taosMemoryFree(pSnap->pNode);
     if (pSnap->pINode) taosMemoryFree(pSnap->pINode);
 
-    tsdbFSDestroyRefSnapshot(&pSnap->pfSetArray);
+    tsdbFSReleaseReadFileSetSnapshot(pSnap);
 
     taosMemoryFree(pSnap);
   }

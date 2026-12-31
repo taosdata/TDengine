@@ -357,7 +357,7 @@ static bool streamResolvedPhysicalTransitionNeedsRedeploy(const SVTableResolveRe
                                                           const SArray *pRequestedCids);
 
 int32_t streamCacheCommitResolved(SStreamTriggerReaderInfo *reader, int32_t fullScanTableCount, SArray *cids,
-                                  SArray *tagCids, SSHashObj **ppUid2Result) {
+                                  SArray *tagCids, SSHashObj **ppUid2Result, int64_t genFloor) {
   int32_t code = 0;
   if (!reader || !reader->vtbCache || !ppUid2Result || !*ppUid2Result) return TSDB_CODE_INVALID_PARA;
   SStreamVTableInfoCache *pCache = reader->vtbCache;
@@ -439,6 +439,10 @@ int32_t streamCacheCommitResolved(SStreamTriggerReaderInfo *reader, int32_t full
   if (tagCids != NULL) {
     pCache->reqTagCids = taosArrayDup(tagCids, NULL);
     if (pCache->reqTagCids == NULL) { code = terrno; goto _exit; }
+  }
+  if (fullScan) {
+    pCache->genFloorSeen = genFloor;
+    stDebug("committed full virtual table cache, generation:%" PRId64, genFloor);
   }
   pCache->lastCheckMs = taosGetTimestampMs();
   pCache->valid       = true;
@@ -1124,9 +1128,9 @@ bool tagValueEqual(const STagValue *a, const STagValue *b) {
 
 // Sliced re-check tuning: every STREAM_VTB_RECHECK_INTERVAL_MS scans at most
 // STREAM_VTB_RECHECK_SLICE_SIZE uids. A full sweep of N uids therefore takes
-// roughly ceil(N / SLICE_SIZE) * INTERVAL_MS. With INTERVAL=1000 ms and
-// SLICE=1000, up to 1000 uids/sec are verified per vnode.
-#define STREAM_VTB_RECHECK_INTERVAL_MS 1000
+// roughly ceil(N / SLICE_SIZE) * INTERVAL_MS. With INTERVAL=5000 ms and
+// SLICE=1000, up to 200 uids/sec are verified per vnode.
+#define STREAM_VTB_RECHECK_INTERVAL_MS 5000
 #define STREAM_VTB_RECHECK_SLICE_SIZE  1000
 #define STREAM_VTB_RPC_TIMEOUT_MS      30000
 
@@ -1184,6 +1188,9 @@ unlock:
 }
 
 // Throttled hook called at the entry of every WAL meta request.
+// A vnode vtable generation change bypasses the periodic throttle and uid slice for one immediate
+// full sweep, so a virtual-table DDL is noticed before the reader advances past records using the
+// new binding. Callers must not advance the WAL cursor when this hook appends a patch row.
 // On tag change: returns TSDB_CODE_STREAM_VTB_TAG_CHANGED so caller bails out fast.
 // On col-only change: appends affected uids into rsp->tableBlock as TABLE_BLOCK_ADD_RECHECK. The row
 // version is this request's WAL cursor, not the version of a WAL record, so the trigger keeps these
@@ -1210,11 +1217,19 @@ unlock:
 //   *ppSliceUids == NULL when the recheck was throttled or the cache was
 //                  empty -- caller should treat this as a no-op success.
 // On failure returns the error code; all out-params are left NULL / 0.
+static int64_t streamRecheckCurrentGenFloor(SVnode *pVnode, const SStreamTriggerReaderInfo *pInfo) {
+  if (pVnode == NULL || pVnode->pMeta == NULL) return 0;
+  if (pInfo != NULL && pInfo->storageApi.metaFn.getVtableGenForAll != NULL) {
+    return pInfo->storageApi.metaFn.getVtableGenForAll(pVnode);
+  }
+  return metaGetVtableGenForAllFromVnode(pVnode);
+}
+
 static int32_t streamRecheckTakeSlice(SVnode *pVnode, SStreamVTableInfoCache *pCache,
                                       SStreamTriggerReaderInfo *pInfo,
                                       SArray **ppSliceUids, SArray **ppReqColCids,
                                       SArray **ppReqTagCids, int32_t *pBegin,
-                                      int32_t *pEnd, int32_t *pTotal) {
+                                      int32_t *pEnd, int32_t *pTotal, int64_t *pGenFloor) {
   int32_t code       = 0;
   SArray *sliceUids  = NULL;
   SArray *reqColCids = NULL;
@@ -1225,6 +1240,8 @@ static int32_t streamRecheckTakeSlice(SVnode *pVnode, SStreamVTableInfoCache *pC
   *ppReqColCids = NULL;
   *ppReqTagCids = NULL;
   *pBegin = *pEnd = *pTotal = 0;
+  int64_t genFloor = streamRecheckCurrentGenFloor(pVnode, pInfo);
+  *pGenFloor = genFloor;
 
   taosWLockLatch(&pCache->lock);
   if (pCache->terminalError != TSDB_CODE_SUCCESS) {
@@ -1232,12 +1249,18 @@ static int32_t streamRecheckTakeSlice(SVnode *pVnode, SStreamVTableInfoCache *pC
     goto _unlock;
   }
 
+  // A virtual-table DDL bumps the vnode generation: check immediately instead
+  // of waiting for the periodic throttle, and sweep every active vtable so the
+  // affected chain root is not hidden in a later slice.
+  bool genChanged = pCache->genFloorSeen != genFloor;
+
   // Double-checked throttle: concurrent caller may have just done a sweep.
   int64_t now = taosGetTimestampMs();
-  if (now - pCache->lastCheckMs < STREAM_VTB_RECHECK_INTERVAL_MS) {
+  if (!genChanged && now - pCache->lastCheckMs < STREAM_VTB_RECHECK_INTERVAL_MS) {
     taosWUnLockLatch(&pCache->lock);
     return 0;
   }
+  if (genChanged) pCache->sliceCursor = 0;
 
   // Refill uidSlice whenever the cursor wraps to 0 so newly registered vtables
   // (not yet in uid2Result) are picked up by the next sweep.
@@ -1252,13 +1275,14 @@ static int32_t streamRecheckTakeSlice(SVnode *pVnode, SStreamVTableInfoCache *pC
   total = (int32_t)taosArrayGetSize(pCache->uidSlice);
   if (total == 0) {
     pCache->lastCheckMs = taosGetTimestampMs();
+    pCache->genFloorSeen = genFloor;
     taosWUnLockLatch(&pCache->lock);
     stDebug("vgId:%d %s skip: cache empty", TD_VID(pVnode), __func__);
     return 0;
   }
 
   begin = pCache->sliceCursor;
-  end   = TMIN(begin + STREAM_VTB_RECHECK_SLICE_SIZE, total);
+  end   = genChanged ? total : TMIN(begin + STREAM_VTB_RECHECK_SLICE_SIZE, total);
   sliceUids = taosArrayInit(end - begin, sizeof(int64_t));
   if (sliceUids == NULL) { code = terrno; goto _unlock; }
   bool filterOrdinaryMembership = pInfo != NULL && !pInfo->isRollupReader && pInfo->tableList.uIdMap != NULL;
@@ -1273,6 +1297,9 @@ static int32_t streamRecheckTakeSlice(SVnode *pVnode, SStreamVTableInfoCache *pC
     }
   }
   if (filterOrdinaryMembership) taosRUnLockLatch(&pInfo->lock);
+  if (genChanged && taosArrayGetSize(sliceUids) == 0) {
+    pCache->genFloorSeen = genFloor;
+  }
 
   if (pCache->reqColCids != NULL) {
     reqColCids = taosArrayDup(pCache->reqColCids, NULL);
@@ -1284,7 +1311,7 @@ static int32_t streamRecheckTakeSlice(SVnode *pVnode, SStreamVTableInfoCache *pC
   }
 
   // Advance cursor and claim the throttle slot so concurrent callers skip.
-  pCache->sliceCursor = (end >= total) ? 0 : end;
+  pCache->sliceCursor = genChanged ? 0 : ((end >= total) ? 0 : end);
   pCache->lastCheckMs = taosGetTimestampMs();
 
 _unlock:
@@ -1938,12 +1965,13 @@ int32_t streamMaybeRecheckVTableCache(SVnode *pVnode, SStreamTriggerReaderInfo *
   SSHashObj *uid2Result   = NULL;
   SStreamVTableResolveFailureSet *failures = NULL;
   int32_t    begin = 0, end = 0, total = 0;
+  int64_t    genFloor = 0;
   int64_t    shareSuid = 0, shareGen = 0, shareFloor = 0;
   int64_t  (*shareGetRegGen)(void *, int64_t) = NULL;
 
   // ---- Phase 1: snapshot under lock ----
   code = streamRecheckTakeSlice(pVnode, pCache, pInfo, &sliceUids, &reqColCids, &reqTagCids,
-                                &begin, &end, &total);
+                                &begin, &end, &total, &genFloor);
   if (code != 0) goto _cleanup;
   if (sliceUids == NULL) return 0;  // throttled or empty cache
 
@@ -2018,6 +2046,7 @@ int32_t streamMaybeRecheckVTableCache(SVnode *pVnode, SStreamTriggerReaderInfo *
     code = streamRecheckDiffAndApplyOneUid(pVnode, pInfo, uid, uid2Result, changedUids);
   }
   if (code == TSDB_CODE_STREAM_VTABLE_NEED_REDEPLOY) pCache->terminalError = code;
+  if (code == TSDB_CODE_SUCCESS) pCache->genFloorSeen = genFloor;
   pCache->lastCheckMs = taosGetTimestampMs();
   taosWUnLockLatch(&pCache->lock);
 
@@ -5301,7 +5330,7 @@ bool vnodeIsVirtualSuperTable(void *pVnode, int64_t suid, int64_t txnId) {
 // existing literal outside pTagCids, including virtual-child owned tags.
 // ============================================================================
 static int32_t vnodeResolveVTableTags(void *pVnode, int64_t suid, SArray *pUidTagList, const SArray *pTagCids,
-                                      int64_t txnId, bool requireLocal) {
+                                     int64_t txnId, bool requireLocal, bool *pLiteralOnly) {
   if (pVnode == NULL || pUidTagList == NULL) return 0;
 
   int32_t      code         = 0;
@@ -5321,6 +5350,7 @@ static int32_t vnodeResolveVTableTags(void *pVnode, int64_t suid, SArray *pUidTa
   SSHashObj   *uid2Result = NULL;
   int32_t      nTagCols     = 0;
   int32_t      itemErrCode  = TSDB_CODE_SUCCESS;
+  bool         literalOnly = true;
   int32_t nUids = (int32_t)taosArrayGetSize(pUidTagList);
   if (nUids == 0) return 0;
 
@@ -5465,6 +5495,7 @@ static int32_t vnodeResolveVTableTags(void *pVnode, int64_t suid, SArray *pUidTa
         unresolvedCid = cid;
         break;
       }
+      if ((*ppTag)->fromRef) literalOnly = false;
     }
     if (unresolved) {
       // A whole batch of failed refs would otherwise flood the error log; only the
@@ -5584,6 +5615,7 @@ static int32_t vnodeResolveVTableTags(void *pVnode, int64_t suid, SArray *pUidTa
             __func__, suid, itemErrCode, code);
     code = itemErrCode;
   }
+  if (pLiteralOnly != NULL) *pLiteralOnly = literalOnly && code == TSDB_CODE_SUCCESS;
 
 _end:
   if (readerInited) metaReaderClear(&mr);
@@ -5599,10 +5631,166 @@ _end:
 
 int32_t vnodeResolveVTableTagChain(void *pVnode, int64_t suid, SArray *pUidTagList, const SArray *pTagCids,
                                    int64_t txnId) {
-  return vnodeResolveVTableTags(pVnode, suid, pUidTagList, pTagCids, txnId, false);
+  return vnodeResolveVTableTags(pVnode, suid, pUidTagList, pTagCids, txnId, false, NULL);
+}
+
+typedef struct SStreamLiteralTagCache {
+  int64_t  suid;
+  int64_t  entryGen;
+  int64_t  vtableGen;
+  size_t   count;
+  col_id_t cid;
+  bool     allChildren;
+  uint64_t uids[];
+} SStreamLiteralTagCache;
+
+static bool streamLiteralTagSnapshotMatches(SMeta *pMeta, const SStreamLiteralTagCache *pCache) {
+  return pCache->entryGen == atomic_load_64(&pMeta->tableEntryGen) &&
+         pCache->vtableGen == atomic_load_64(&pMeta->vtableGen) && !metaHasPendingTxnEntries(pMeta);
+}
+
+bool vnodeGetStreamLiteralTagGeneration(void *pVnode, int64_t suid, col_id_t cid, int64_t generation[2]) {
+  SVnode *pVn = pVnode;
+  SMeta *pMeta = pVn->pMeta;
+  bool valid = false;
+  metaRLock(pMeta);
+  if (taosThreadMutexLock(&pMeta->vtableGenLock) == TSDB_CODE_SUCCESS) {
+    const SStreamLiteralTagCache *pCache = pMeta->pStreamLiteralTagCache;
+    if (cid == 0 && !metaHasPendingTxnEntries(pMeta)) {
+      generation[0] = atomic_load_64(&pMeta->tableEntryGen);
+      generation[1] = atomic_load_64(&pMeta->vtableGen);
+      valid = true;
+    } else if (pCache != NULL && pCache->allChildren && pCache->suid == suid && pCache->cid == cid &&
+               streamLiteralTagSnapshotMatches(pMeta, pCache)) {
+      generation[0] = pCache->entryGen;
+      generation[1] = pCache->vtableGen;
+      valid = true;
+    }
+    (void)taosThreadMutexUnlock(&pMeta->vtableGenLock);
+  }
+  metaULock(pMeta);
+  return valid;
+}
+
+static int32_t streamLiteralTagsLookup(SMeta *pMeta, int64_t suid, col_id_t cid, SArray *pTags,
+                                       const int64_t allChildrenGeneration[2], bool *pHit) {
+  int32_t code = TSDB_CODE_SUCCESS;
+  size_t count = taosArrayGetSize(pTags);
+  *pHit = false;
+  metaRLock(pMeta);
+  if (taosThreadMutexLock(&pMeta->vtableGenLock) != TSDB_CODE_SUCCESS) {
+    metaULock(pMeta);
+    return TSDB_CODE_SUCCESS;
+  }
+  SStreamLiteralTagCache *pCache = pMeta->pStreamLiteralTagCache;
+  if (pCache == NULL || pCache->suid != suid || pCache->cid != cid || pCache->count != count ||
+      !streamLiteralTagSnapshotMatches(pMeta, pCache)) goto _end;
+  for (size_t i = 0; i < count; ++i) {
+    const STUidTagInfo *pTag = taosArrayGet(pTags, i);
+    if (pTag->uid != pCache->uids[i]) goto _end;
+  }
+
+  const uint8_t *pData = (const uint8_t *)(pCache->uids + count);
+  for (size_t i = 0; i < count; ++i) {
+    STUidTagInfo *pTag = taosArrayGet(pTags, i);
+    const STag *pValue = (const STag *)pData;
+    void *pCopy = taosMemoryMalloc(pValue->len);
+    if (pCopy == NULL) {
+      code = terrno;
+      goto _end;
+    }
+    memcpy(pCopy, pValue, pValue->len);
+    pData += pValue->len;
+    taosMemoryFree(pTag->pTagVal);
+    pTag->pTagVal = pCopy;
+  }
+  // A trigger may have populated the cache before a scan proved this is the full child list.
+  if (allChildrenGeneration != NULL && pCache->entryGen == allChildrenGeneration[0] &&
+      pCache->vtableGen == allChildrenGeneration[1]) {
+    pCache->allChildren = true;
+  }
+  *pHit = true;
+
+_end:
+  (void)taosThreadMutexUnlock(&pMeta->vtableGenLock);
+  metaULock(pMeta);
+  return code;
+}
+
+static void streamLiteralTagsStore(SMeta *pMeta, const SStreamLiteralTagCache *pSnapshot, SArray *pTags) {
+  const size_t count = pSnapshot->count;
+  size_t bytes = sizeof(*pSnapshot) + count * sizeof(uint64_t);
+  for (size_t i = 0; i < count; ++i) {
+    const STUidTagInfo *pTag = taosArrayGet(pTags, i);
+    const STag *pValue = pTag->pTagVal;
+    if (pValue == NULL || pValue->len < (int32_t)sizeof(STag)) return;
+    bytes += pValue->len;
+  }
+  if (bytes > 4 * 1024 * 1024) return;
+
+  SStreamLiteralTagCache *pCache = taosMemoryMalloc(bytes);
+  if (pCache == NULL) return;
+  *pCache = *pSnapshot;
+  uint8_t *pData = (uint8_t *)(pCache->uids + count);
+  for (size_t i = 0; i < count; ++i) {
+    const STUidTagInfo *pTag = taosArrayGet(pTags, i);
+    const STag *pValue = pTag->pTagVal;
+    pCache->uids[i] = pTag->uid;
+    memcpy(pData, pValue, pValue->len);
+    pData += pValue->len;
+  }
+  metaRLock(pMeta);
+  if (taosThreadMutexLock(&pMeta->vtableGenLock) == TSDB_CODE_SUCCESS) {
+    if (streamLiteralTagSnapshotMatches(pMeta, pCache)) {
+      taosMemoryFree(pMeta->pStreamLiteralTagCache);
+      pMeta->pStreamLiteralTagCache = pCache;
+      pCache = NULL;
+    }
+    (void)taosThreadMutexUnlock(&pMeta->vtableGenLock);
+  }
+  metaULock(pMeta);
+  taosMemoryFree(pCache);
+}
+
+int32_t vnodeResolveStreamVTableFilterTags(void *pVnode, int64_t suid, SArray *pUidTagList, const SArray *pTagCids,
+                                          const int64_t allChildrenGeneration[2]) {
+  if (!tsStreamVcColsCache || tsStreamVcColsCacheSize <= 0) {
+    stTrace("stream literal tag cache disabled, suid:%" PRId64, suid);
+    return vnodeResolveVTableTagChain(pVnode, suid, pUidTagList, pTagCids, 0);
+  }
+  SVnode *pVn = pVnode;
+  size_t count = taosArrayGetSize(pUidTagList);
+  if (pVn == NULL || pVn->pMeta == NULL || suid == 0 || count == 0 || count > 4096 ||
+      taosArrayGetSize(pTagCids) != 1 || metaHasPendingTxnEntries(pVn->pMeta)) {
+    return vnodeResolveVTableTagChain(pVnode, suid, pUidTagList, pTagCids, 0);
+  }
+
+  SMeta *pMeta = pVn->pMeta;
+  col_id_t cid = *(col_id_t *)taosArrayGet(pTagCids, 0);
+  bool hit = false;
+  int32_t code = streamLiteralTagsLookup(pMeta, suid, cid, pUidTagList, allChildrenGeneration, &hit);
+  if (code != TSDB_CODE_SUCCESS || hit) {
+    stDebug("vgId:%d stream literal tag lookup suid:%" PRId64 " cid:%d uids:%zu hit:%d code:0x%x",
+            TD_VID(pVn), suid, cid, count, hit, code);
+    return code;
+  }
+
+  SStreamLiteralTagCache snapshot = {.suid = suid, .cid = cid, .count = count,
+                                     .entryGen = atomic_load_64(&pMeta->tableEntryGen),
+                                     .vtableGen = atomic_load_64(&pMeta->vtableGen)};
+  snapshot.allChildren = allChildrenGeneration != NULL && snapshot.entryGen == allChildrenGeneration[0] &&
+                         snapshot.vtableGen == allChildrenGeneration[1];
+  bool literalOnly = false;
+  code = vnodeResolveVTableTags(pVnode, suid, pUidTagList, pTagCids, 0, false, &literalOnly);
+  if (code == TSDB_CODE_SUCCESS && literalOnly) {
+    streamLiteralTagsStore(pMeta, &snapshot, pUidTagList);
+  }
+  stDebug("vgId:%d stream literal tag refresh suid:%" PRId64 " cid:%d uids:%zu literal:%d code:0x%x",
+          TD_VID(pVn), suid, cid, count, literalOnly, code);
+  return code;
 }
 
 int32_t vnodeResolveLocalVTableTagChain(void *pVnode, int64_t suid, SArray *pUidTagList, const SArray *pTagCids,
                                         int64_t txnId) {
-  return vnodeResolveVTableTags(pVnode, suid, pUidTagList, pTagCids, txnId, true);
+  return vnodeResolveVTableTags(pVnode, suid, pUidTagList, pTagCids, txnId, true, NULL);
 }

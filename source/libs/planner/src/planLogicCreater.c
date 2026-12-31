@@ -62,6 +62,7 @@ typedef struct SLogicPlanContext {
   int32_t       nextExtScanAliasId;
   bool          streamExtWindowTreeChecked;
   bool          streamExtWindowTreeEnabled;
+  bool          streamWindowBatchSingleGroup;
   int32_t       setOpDepth;
 } SLogicPlanContext;
 
@@ -11138,6 +11139,8 @@ _return:
   return code;
 }
 
+static bool streamRollupAggregateEligible(const SPlanStreamContext* pStream, const SSelectStmt* pSelect);
+
 static int32_t createWindowLogicNodeByStreamExternal(SLogicPlanContext* pCxt, SExternalWindowNode* pExternal,
                                                      SSelectStmt* pSelect, SLogicNode** pLogicNode) {
   SWindowLogicNode* pWindow = NULL;
@@ -11157,6 +11160,11 @@ static int32_t createWindowLogicNodeByStreamExternal(SLogicPlanContext* pCxt, SE
   pWindow->extWinInputMode = streamDirectBaseTableIsBroadcastSafe(&pCxt->pPlanCxt->streamCxt, pSelect, true)
                                  ? EXT_WIN_INPUT_BROADCAST
                                  : EXT_WIN_INPUT_WINDOW_BOUND;
+  if (streamRollupAggregateEligible(&pCxt->pPlanCxt->streamCxt, pSelect)) {
+    pWindow->extWinInputMode = EXT_WIN_INPUT_ROLLUP_AGG;
+    pCxt->pPlanCxt->streamCxt.enableMultiGroupCalc = true;
+    planDebug("%s", "stream rollup uses shared descendant window states");
+  }
   PLAN_ERR_JRET(streamExtractWindowConditions(pSelect->pWhere, &pWindow->pWindowConditions));
   PLAN_ERR_JRET(streamRemoveWindowConditions(pCxt->pCurrRoot));
   if (nodeType(pSelect->pFromTable) == QUERY_NODE_REAL_TABLE) {
@@ -11849,6 +11857,142 @@ static bool streamDirectBaseTableContainsPartitionPlaceholder(SNode* pNode) {
   return false;
 }
 
+static bool streamRollupPathPlaceholder(const SNode* pNode) {
+  if (pNode == NULL || nodeType(pNode) != QUERY_NODE_FUNCTION) return false;
+  const SFunctionNode* pFunc = (const SFunctionNode*)pNode;
+  const SNode* pIndex = nodesListGetNode(pFunc->pParameterList, 1);
+  return pFunc->funcType == FUNCTION_TYPE_PLACEHOLDER_COLUMN && pIndex != NULL &&
+         nodeType(pIndex) == QUERY_NODE_VALUE && ((const SValueNode*)pIndex)->datum.i == 1;
+}
+
+static bool streamRollupPathBound(const SNode* pNode, const SColumnNode* pTag, EOperatorType op, char suffix) {
+  if (pNode == NULL || nodeType(pNode) != QUERY_NODE_OPERATOR) return false;
+  const SOperatorNode* pCompare = (const SOperatorNode*)pNode;
+  if (pCompare->opType != op || pCompare->pLeft == NULL || nodeType(pCompare->pLeft) != QUERY_NODE_COLUMN ||
+      ((const SColumnNode*)pCompare->pLeft)->colId != pTag->colId ||
+      ((const SColumnNode*)pCompare->pLeft)->colType != COLUMN_TYPE_TAG || pCompare->pRight == NULL) {
+    return false;
+  }
+  if (suffix == 0) return streamRollupPathPlaceholder(pCompare->pRight);
+  if (nodeType(pCompare->pRight) != QUERY_NODE_FUNCTION) return false;
+  const SFunctionNode* pConcat = (const SFunctionNode*)pCompare->pRight;
+  if (pConcat->funcType != FUNCTION_TYPE_CONCAT || LIST_LENGTH(pConcat->pParameterList) != 2 ||
+      !streamRollupPathPlaceholder(nodesListGetNode(pConcat->pParameterList, 0))) {
+    return false;
+  }
+  const SValueNode* pSuffix = (const SValueNode*)nodesListGetNode(pConcat->pParameterList, 1);
+  return pSuffix != NULL && nodeType(pSuffix) == QUERY_NODE_VALUE && !pSuffix->isNull &&
+         pSuffix->node.resType.type == TSDB_DATA_TYPE_VARCHAR && pSuffix->datum.p != NULL &&
+         varDataLen(pSuffix->datum.p) == 1 && varDataVal(pSuffix->datum.p)[0] == suffix;
+}
+
+static bool streamRollupPathCondition(const SNode* pNode, const SColumnNode* pTag) {
+  if (pNode == NULL || nodeType(pNode) != QUERY_NODE_LOGIC_CONDITION) return false;
+  const SLogicConditionNode* pOr = (const SLogicConditionNode*)pNode;
+  if (pOr->condType != LOGIC_COND_TYPE_OR || LIST_LENGTH(pOr->pParameterList) != 2 ||
+      !streamRollupPathBound(nodesListGetNode(pOr->pParameterList, 0), pTag, OP_TYPE_EQUAL, 0)) {
+    return false;
+  }
+  const SNode* pRange = nodesListGetNode(pOr->pParameterList, 1);
+  if (pRange == NULL || nodeType(pRange) != QUERY_NODE_LOGIC_CONDITION) return false;
+  const SLogicConditionNode* pAnd = (const SLogicConditionNode*)pRange;
+  return pAnd->condType == LOGIC_COND_TYPE_AND && LIST_LENGTH(pAnd->pParameterList) == 2 &&
+         streamRollupPathBound(nodesListGetNode(pAnd->pParameterList, 0), pTag, OP_TYPE_GREATER_EQUAL, '.') &&
+         streamRollupPathBound(nodesListGetNode(pAnd->pParameterList, 1), pTag, OP_TYPE_LOWER_THAN, '/');
+}
+
+static bool streamRollupWindowBound(const SNode* pNode) {
+  if (pNode == NULL || nodeType(pNode) != QUERY_NODE_OPERATOR) return false;
+  const SOperatorNode* pOp = (const SOperatorNode*)pNode;
+  EStreamExternalBoundKind bound = streamClassifyExternalWindowBound(pOp);
+  if (bound == STREAM_EXT_BOUND_INVALID || nodeType(pOp->pRight) != QUERY_NODE_FUNCTION) return false;
+  const SFunctionNode* pTime = (const SFunctionNode*)pOp->pRight;
+  return LIST_LENGTH(pTime->pParameterList) == 1 &&
+         pTime->funcType == (bound == STREAM_EXT_BOUND_LOWER ? FUNCTION_TYPE_TWSTART : FUNCTION_TYPE_TWEND);
+}
+
+static bool streamRollupAggregateCanMerge(const SFunctionNode* pFunc) {
+  const SNode* pArgument = nodesListGetNode(pFunc->pParameterList, 0);
+  if (pFunc->isDistinct || LIST_LENGTH(pFunc->pParameterList) != 1 || pArgument == NULL ||
+      nodeType(pArgument) != QUERY_NODE_COLUMN) {
+    return false;
+  }
+  int32_t type = ((const SColumnNode*)pArgument)->node.resType.type;
+  switch (pFunc->funcType) {
+    case FUNCTION_TYPE_COUNT:
+      return true;
+    case FUNCTION_TYPE_SUM:
+    case FUNCTION_TYPE_AVG:
+    case FUNCTION_TYPE_SPREAD:
+      return IS_NUMERIC_TYPE(type) && !IS_DECIMAL_TYPE(type);
+    case FUNCTION_TYPE_MIN:
+    case FUNCTION_TYPE_MAX:
+      return IS_SIGNED_NUMERIC_TYPE(type) || IS_FLOAT_TYPE(type);
+    default:
+      return false;
+  }
+}
+
+static bool streamRollupAggregateEligible(const SPlanStreamContext* pStream, const SSelectStmt* pSelect) {
+  if (LIST_LENGTH(pStream->pTriggerRollupTagList) != 1 || pStream->isNestedWindow ||
+      pStream->triggerWinType != QUERY_NODE_INTERVAL_WINDOW || pStream->pTriggerTable == NULL ||
+      (nodeType(pStream->pTriggerTable) != QUERY_NODE_REAL_TABLE &&
+       nodeType(pStream->pTriggerTable) != QUERY_NODE_VIRTUAL_TABLE) ||
+      nodeType(pSelect->pFromTable) != QUERY_NODE_VIRTUAL_TABLE || pSelect->pWhere == NULL ||
+      pSelect->pPartitionByList != NULL || pSelect->pGroupByList != NULL || pSelect->pHaving != NULL ||
+      pSelect->pLimit != NULL || pSelect->pSlimit != NULL || pSelect->pOrderByList != NULL ||
+      pSelect->hasIndefiniteRowsFunc || pSelect->hasMultiRowsFunc) {
+    return false;
+  }
+  const SVirtualTableNode* pSource = (const SVirtualTableNode*)pSelect->pFromTable;
+  const STableNode* pTrigger = (const STableNode*)pStream->pTriggerTable;
+  if (pSource->pMeta == NULL || !pSource->pMeta->virtualStb || pSource->pMeta->tableType != TSDB_SUPER_TABLE ||
+      pSource->pAlignCols != NULL || pSource->hasReferenceBinding || taosArrayGetSize(pSource->pExtSourceNames) != 0 ||
+      strcmp(pSource->table.dbName, pTrigger->dbName) != 0 ||
+      strcmp(pSource->table.tableName, pTrigger->tableName) != 0) {
+    return false;
+  }
+  const SNode* pTagNode = nodesListGetNode(pStream->pTriggerRollupTagList, 0);
+  if (pTagNode == NULL || nodeType(pTagNode) != QUERY_NODE_COLUMN) return false;
+  const SColumnNode* pTag = (const SColumnNode*)pTagNode;
+  if (pTag->node.resType.type != TSDB_DATA_TYPE_VARCHAR) return false;
+
+  bool hasPath = streamRollupPathCondition(pSelect->pWhere, pTag);
+  if (!hasPath && nodeType(pSelect->pWhere) == QUERY_NODE_LOGIC_CONDITION) {
+    const SLogicConditionNode* pWhere = (const SLogicConditionNode*)pSelect->pWhere;
+    if (pWhere->condType != LOGIC_COND_TYPE_AND) return false;
+    SNode* pTerm = NULL;
+    FOREACH(pTerm, pWhere->pParameterList) {
+      if (streamRollupPathCondition(pTerm, pTag)) {
+        if (hasPath) return false;
+        hasPath = true;
+      } else if (!streamRollupWindowBound(pTerm)) {
+        return false;
+      }
+    }
+  }
+  if (!hasPath) {
+    planDebug("rollup aggregate path check failed for tag:%d", pTag->colId);
+    return false;
+  }
+
+  const SNode* pFirst = nodesListGetNode(pSelect->pProjectionList, 0);
+  if (pFirst == NULL || nodeType(pFirst) != QUERY_NODE_FUNCTION ||
+      ((const SFunctionNode*)pFirst)->funcType != FUNCTION_TYPE_TWEND) {
+    return false;
+  }
+  bool hasAggregate = false;
+  SNode* pProjection = NULL;
+  FOREACH(pProjection, pSelect->pProjectionList) {
+    if (nodeType(pProjection) != QUERY_NODE_FUNCTION) return false;
+    const SFunctionNode* pFunc = (const SFunctionNode*)pProjection;
+    if (pFunc->funcType == FUNCTION_TYPE_TWEND || pFunc->funcType == FUNCTION_TYPE_PLACEHOLDER_ROLLUP_TBCOUNT) continue;
+    if (!streamRollupAggregateCanMerge(pFunc)) return false;
+    hasAggregate = true;
+  }
+  return hasAggregate;
+}
+
 static bool streamDirectBaseTablePartitionPlaceholdersMatch(SNode* pNode, const SPlanStreamContext* pStreamCxt) {
   if (NULL == pNode || !streamDirectBaseTableContainsPartitionPlaceholder(pNode)) {
     return true;
@@ -12109,6 +12253,70 @@ static bool streamSelectCanUseVtbAggLast(const SSelectStmt* pSelect, const SPlan
   return lastCount > 0;
 }
 
+static EDealRes streamCheckCumulativeWindowExpr(SNode* pNode, void* pContext) {
+  if (nodeType(pNode) == QUERY_NODE_FUNCTION) {
+    const SFunctionNode* func = (const SFunctionNode*)pNode;
+    const SNode* input = nodesListGetNode(func->pParameterList, 0);
+    if ((fmIsIndefiniteRowsFunc(func->funcId) && !fmIsCumulativeFunc(func->funcId)) ||
+        (func->funcType == FUNCTION_TYPE_DIFF &&
+         (LIST_LENGTH(func->pParameterList) != 2 || input == NULL || nodeType(input) != QUERY_NODE_COLUMN)) ||
+        func->funcType == FUNCTION_TYPE_LEAD || func->funcType == FUNCTION_TYPE_FILL_NEXT ||
+        (fmIsPlaceHolderFunc(func->funcId) && func->funcType != FUNCTION_TYPE_TWSTART &&
+         func->funcType != FUNCTION_TYPE_TWEND)) {
+      *(bool*)pContext = false;
+      return DEAL_RES_END;
+    }
+  }
+  return DEAL_RES_CONTINUE;
+}
+
+static bool streamCanBatchCumulativeWindows(const SPlanContext* plan, const SSelectStmt* select) {
+  const SPlanStreamContext* stream = &plan->streamCxt;
+  if (select->hasAggFuncs || select->hasGenericAnalysisFunc || select->pOrderByList != NULL ||
+      select->pFill != NULL || select->pHaving != NULL || stream->isNestedWindow || stream->hasForceOutput ||
+      stream->hasNotify || stream->triggerWinType != QUERY_NODE_INTERVAL_WINDOW ||
+      plan->pAstRoot != (const SNode*)select) {
+    return false;
+  }
+  if (nodeType(select->pFromTable) == QUERY_NODE_REAL_TABLE) {
+    const SRealTableNode* table = (const SRealTableNode*)select->pFromTable;
+    if (table->pMeta == NULL || table->placeholderType != SP_NONE ||
+        (table->pMeta->tableType != TSDB_NORMAL_TABLE && table->pMeta->tableType != TSDB_CHILD_TABLE)) {
+      return false;
+    }
+  } else if (nodeType(select->pFromTable) == QUERY_NODE_VIRTUAL_TABLE) {
+    const SVirtualTableNode* table = (const SVirtualTableNode*)select->pFromTable;
+    if (table->pMeta == NULL || table->pAlignCols != NULL || table->hasFilterCond || table->hasReferenceBinding ||
+        taosArrayGetSize(table->pExtSourceNames) != 0 ||
+        (table->placeholderType != SP_PARTITION_TBNAME &&
+         (table->placeholderType != SP_NONE ||
+          (table->pMeta->tableType != TSDB_VIRTUAL_NORMAL_TABLE && table->pMeta->tableType != TSDB_VIRTUAL_CHILD_TABLE)))) {
+      return false;
+    }
+  } else {
+    return false;
+  }
+  const STimeRangeNode* range = (const STimeRangeNode*)select->pTimeRange;
+  if (range == NULL || range->pStart == NULL || range->pEnd == NULL || nodeType(range->pStart) != QUERY_NODE_OPERATOR ||
+      nodeType(range->pEnd) != QUERY_NODE_OPERATOR) {
+    return false;
+  }
+  const SOperatorNode* start = (const SOperatorNode*)range->pStart;
+  const SOperatorNode* end = (const SOperatorNode*)range->pEnd;
+  if (streamClassifyExternalWindowBound(start) != STREAM_EXT_BOUND_LOWER ||
+      streamClassifyExternalWindowBound(end) != STREAM_EXT_BOUND_UPPER ||
+      nodeType(start->pRight) != QUERY_NODE_FUNCTION || nodeType(end->pRight) != QUERY_NODE_FUNCTION ||
+      ((const SFunctionNode*)start->pRight)->funcType != FUNCTION_TYPE_TWSTART ||
+      ((const SFunctionNode*)end->pRight)->funcType != FUNCTION_TYPE_TWEND ||
+      LIST_LENGTH(((const SFunctionNode*)start->pRight)->pParameterList) != 1 ||
+      LIST_LENGTH(((const SFunctionNode*)end->pRight)->pParameterList) != 1) {
+    return false;
+  }
+  bool supported = true;
+  nodesWalkExprs(select->pProjectionList, streamCheckCumulativeWindowExpr, &supported);
+  return supported;
+}
+
 static bool streamSelectCanBatchVirtualDiff(const SPlanContext* pPlanCxt, SSelectStmt* pSelect) {
   const SPlanStreamContext* pStreamCxt = &pPlanCxt->streamCxt;
   if (pPlanCxt->pAstRoot != (SNode*)pSelect || pStreamCxt->isNestedWindow ||
@@ -12197,7 +12405,8 @@ static int32_t streamCurrentSelectSatisfyExternalWindow(SLogicPlanContext* pCxt,
     return TSDB_CODE_SUCCESS;
   }
 
-  if (pSelect->hasIndefiniteRowsFunc && !streamSelectCanBatchVirtualDiff(pCxt->pPlanCxt, pSelect)) {
+  if (pSelect->hasIndefiniteRowsFunc && !streamSelectCanBatchVirtualDiff(pCxt->pPlanCxt, pSelect) &&
+      !streamCanBatchCumulativeWindows(pCxt->pPlanCxt, pSelect)) {
     planDebug("%s", "stream external window disabled: indefinite-row functions use per-window scans");
     return TSDB_CODE_SUCCESS;
   }
@@ -12345,6 +12554,10 @@ static int32_t createExternalWindowLogicNode(SLogicPlanContext* pCxt, SSelectStm
     return TSDB_CODE_SUCCESS;
   }
 
+  if (pSelect->hasIndefiniteRowsFunc) {
+    pCxt->streamWindowBatchSingleGroup = true;
+    planDebug("%s", "stream batches cumulative windows for a single calculation source");
+  }
   PLAN_ERR_RET(nodesMakeNode(QUERY_NODE_EXTERNAL_WINDOW, &pSelect->pWindow));
   PLAN_RET(createWindowLogicNodeByStreamExternal(pCxt, (SExternalWindowNode*)pSelect->pWindow, pSelect, pLogicNode));
 
@@ -14140,7 +14353,7 @@ int32_t createLogicPlan(SPlanContext* pCxt, SLogicSubplan** pLogicSubplan) {
     setLogicSubplanType(pCxt, pSubplan);
     code = adjustLogicNodeDataRequirement(pSubplan->pNode, DATA_ORDER_LEVEL_NONE);
   }
-  if (TSDB_CODE_SUCCESS == code) {
+  if (TSDB_CODE_SUCCESS == code && !cxt.streamWindowBatchSingleGroup && !pCxt->streamCxt.enableMultiGroupCalc) {
     code = streamEnableMultiGroupCalc(pCxt, pSubplan->pNode, hasGrouping, usesPartitionRows, hasUnsafeJoin);
   }
 

@@ -50,8 +50,8 @@ toc_max_heading_level: 4
 | countAlwaysReturnValue | both | count、hyperloglog、bit_and、bit_or、bit_xor 函数在输入数据为空或者 NULL 的情况下是否返回值 |
 | tagFilterCache | taosd | 是否缓存标签过滤结果 |
 | stableTagFilterCache | taosd | 流计算中，是否缓存标签等值条件的过滤结果，不会因为增删子表、更新标签值或修改超级表标签而失效 |
-| streamVcColsCache | taosd | 是否缓存虚拟超级表流式计算读取的列引用扫描结果 |
-| streamVcColsCacheSize | taosd | 虚拟超级表流式计算列引用扫描结果缓存的内存上限 |
+| streamVcColsCache | taosd | 是否缓存虚拟超级表流式计算读取的列引用扫描结果和字面量标签过滤源表选择结果 |
+| streamVcColsCacheSize | taosd | 虚拟超级表流式计算列引用扫描结果缓存的内存上限（0 同时禁用字面量标签过滤源表选择缓存） |
 | streamVtResolveShare | taosd | 是否在 vnode 内共享虚拟超级表流计算的 vtable 解析结果 |
 | streamVtResolveShareSize | taosd | 虚拟超级表流计算 vtable 解析结果共享缓存的内存上限 |
 | queryRspPolicy | taosd | 查询响应策略 |

@@ -326,6 +326,8 @@ int32_t        getNextBlockFromDownstreamChecked(SOperatorInfo* pOperator,
                                                  SSDataBlock** ppBlock);
 SSDataBlock*   getNextBlockFromDownstream(struct SOperatorInfo* pOperator, int32_t idx);
 SSDataBlock*   getNextBlockFromDownstreamRemainDetach(struct SOperatorInfo* pOperator, int32_t idx);
+int32_t        getNextBlockFromDownstreamRemainDetachChecked(SOperatorInfo* pOperator, int32_t idx,
+                                                            SSDataBlock** pResBlock);
 int64_t        getOperatorResultBlockId(struct SOperatorInfo* pOperator, int32_t idx);
 
 int32_t        createOperator(SPhysiNode* pPhyNode, SExecTaskInfo* pTaskInfo, SReadHandle* pHandle, SNode* pTagCond,

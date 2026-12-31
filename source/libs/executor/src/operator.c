@@ -1511,23 +1511,27 @@ _return:
  */
 SSDataBlock* getNextBlockFromDownstreamRemainDetach(struct SOperatorInfo* pOperator, int32_t idx) {
   SSDataBlock* p = NULL;
-  int32_t      code = TSDB_CODE_SUCCESS;
-  int32_t      lino = 0;
+  return getNextBlockFromDownstreamRemainDetachChecked(pOperator, idx, &p) == TSDB_CODE_SUCCESS ? p : NULL;
+}
+
+int32_t getNextBlockFromDownstreamRemainDetachChecked(SOperatorInfo* pOperator, int32_t idx,
+                                                     SSDataBlock** pResBlock) {
+  int32_t code = TSDB_CODE_SUCCESS;
+  int32_t lino = 0;
   recordOpExecBeforeDownstream(pOperator);
 
-  code = getNextBlockFromDownstreamRemainDetachImpl(pOperator, idx, &p);
+  code = getNextBlockFromDownstreamRemainDetachImpl(pOperator, idx, pResBlock);
   QUERY_CHECK_CODE(code, lino, _return);
 
-  code = blockDataCheck(p);
+  code = blockDataCheck(*pResBlock);
   QUERY_CHECK_CODE(code, lino, _return);
 
 _return:
-  recordOpExecAfterDownstream(pOperator, p && code == TSDB_CODE_SUCCESS ? p->info.rows : 0);
+  recordOpExecAfterDownstream(pOperator, code == TSDB_CODE_SUCCESS && *pResBlock ? (*pResBlock)->info.rows : 0);
   if (code) {
     qError("failed to get next data block from downstream at %s, line:%d code:%s", __func__, lino, tstrerror(code));
-    return NULL;
   }
-  return p;
+  return code;
 }
 
 int32_t optrDefaultGetNextExtFn(struct SOperatorInfo* pOperator, SOperatorParam* pParam, SSDataBlock** pRes) {

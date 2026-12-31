@@ -332,7 +332,15 @@ void destroyVtbUidTagListMap(void *info) {
   }
 }
 
+static void resetRollupSourceBatch(SRollupSourceBatch* batch) {
+  if (batch == NULL) return;
+  freeOperatorParam(batch->request, OP_GET_PARAM);
+  // nextBlock is returned by the exchange and still owned by its recycled block list.
+  *batch = (SRollupSourceBatch){0};
+}
+
 static void destroyVtbScanDynCtrlInfo(SVtbScanDynCtrlInfo* pVtbScan) {
+  resetRollupSourceBatch(&pVtbScan->sourceBatch);
   cleanupVtbRefResolveCtx(pVtbScan);
   blockDataDestroy(pVtbScan->pStreamRootVcCols);
   taosHashCleanup(pVtbScan->extTableMetaCache);
@@ -7396,6 +7404,7 @@ int32_t virtualTableScanBuildDownStreamOpParam(SOperatorInfo* pOperator, tb_uid_
   }
 
   pVtbScan->vtbScanParam = NULL;
+  pVtbScan->lastRequestIsNewDeployed = false;
   code = buildVtbScanOperatorParam(pInfo, &pVtbScan->vtbScanParam, uid);
   QUERY_CHECK_CODE(code, line, _return);
 
@@ -7443,6 +7452,7 @@ int32_t virtualTableScanBuildDownStreamOpParam(SOperatorInfo* pOperator, tb_uid_
 
       code = buildExchangeOperatorParamForVScan(&pExchangeParam, 0, pMap, &newSource);
       QUERY_CHECK_CODE(code, line, _return);
+      pVtbScan->lastRequestIsNewDeployed = true;
       if (dynShard >= 0) {
         ((SExchangeOperatorParam*)pExchangeParam->value)->basic.outputShardId = dynShard;
       }
@@ -7527,6 +7537,208 @@ _return:
   return code;
 }
 
+static int32_t virtualTableRollupSkipRead(SStreamRuntimeInfo* pRuntime, const SArray* pRefs, bool record,
+                                         bool* pSkip) {
+  *pSkip = false;
+  if (pRuntime == NULL || pRuntime->fetchInfo.pRollupReadOwners == NULL) {
+    return TSDB_CODE_SUCCESS;
+  }
+  SStreamFetchRuntimeInfo* pFetch = &pRuntime->fetchInfo;
+  const SColRefInfo* pRef = taosArrayGet(pRefs, 0);
+  if (pRef == NULL || pRef->uid == 0) return TSDB_CODE_STREAM_INTERNAL_ERROR;
+  uint64_t key[] = {pRef->uid, pFetch->rollupReadRoot};
+  const SStreamGroupValue** ppOwner = tSimpleHashGet(pFetch->pRollupReadOwners, key, sizeof(key));
+  if (ppOwner != NULL) {
+    const SValue* pOwner = &(*ppOwner)->data;
+    const SValue* pParent = &pFetch->pRollupReadPath->data;
+    if (pOwner->nData > pParent->nData && ((const char*)pOwner->pData)[pParent->nData] == '.' &&
+        memcmp(pOwner->pData, pParent->pData, pParent->nData) == 0) {
+      if (record) ++pFetch->rollupSkippedTables;
+      *pSkip = true;
+      return TSDB_CODE_SUCCESS;
+    }
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t readRollupSourceBatchBlock(void* context, void* source, SSDataBlock** result) {
+  SVtbScanDynCtrlInfo* scan = context;
+  SRollupSourceBatch* batch = &scan->sourceBatch;
+  *result = NULL;
+  if (batch->exhausted) return TSDB_CODE_SUCCESS;
+
+  SSDataBlock* block = batch->nextBlock;
+  if (block == NULL) {
+    SOperatorInfo* exchange = source;
+    if (exchange->operatorType != QUERY_NODE_PHYSICAL_PLAN_EXCHANGE) return TSDB_CODE_INTERNAL_ERROR;
+    int32_t code;
+    if (batch->request != NULL) {
+      SOperatorParam* request = batch->request;
+      batch->request = NULL;
+      exchange->status = OP_NOT_OPENED;
+      code = exchange->fpSet.getNextExtFn(exchange, request, &block);
+    } else {
+      code = exchange->fpSet.getNextFn(exchange, &block);
+    }
+    if (code != TSDB_CODE_SUCCESS) return code;
+    if (block == NULL) {
+      batch->exhausted = true;
+      return TSDB_CODE_SUCCESS;
+    }
+  }
+
+  const uint64_t index = block->info.id.groupId;
+  const uint64_t current = (uint64_t)(scan->curTableIdx - batch->firstTable) + 1;
+  if (index > (uint64_t)batch->count || index < current) {
+    qError("rollup source batch received out of order source index:%" PRIu64 ", expected:%" PRIu64, index, current);
+    return TSDB_CODE_INVALID_MSG;
+  }
+  if (index > current) {
+    batch->nextBlock = block;
+  } else {
+    batch->nextBlock = NULL;
+    block->info.id.groupId = 0;
+    *result = block;
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t buildRollupSourceBatchEntry(SOperatorInfo* pOperator, SArray* refs, SOrgTbInfo* info, bool* eligible) {
+  SDynQueryCtrlOperatorInfo* ctrl = pOperator->info;
+  *eligible = false;
+  for (size_t index = 0; index < taosArrayGetSize(refs); ++index) {
+    const SColRefInfo* ref = taosArrayGet(refs, index);
+    if (ref->colrefName == NULL || !colNeedScan(pOperator, ref->colId)) continue;
+    if (ref->refType != 0 || ref->extRefType != VCTB_SOURCE_LOCAL || info->colMap != NULL) return TSDB_CODE_SUCCESS;
+    SDynResolvedColRef* resolved = NULL;
+    TAOS_CHECK_RETURN(dynResolveFinalColRef(pOperator, ref->colrefName, &resolved));
+    if (resolved->fullColRef[0] == '\0' || resolved->extRefType != VCTB_SOURCE_LOCAL) return TSDB_CODE_SUCCESS;
+
+    const bool* tsOnly = taosHashGet(ctrl->vtbScan.readColSet, &ref->colId, sizeof(ref->colId));
+    if (tsOnly != NULL && *tsOnly) return TSDB_CODE_SUCCESS;
+    SName name = {0};
+    toName(ctrl->vtbScan.acctId, resolved->dbName, resolved->tbName, &name);
+    TAOS_CHECK_RETURN(tNameGetFullTableName(&name, info->tbName));
+    TAOS_CHECK_RETURN(getDbPrecision(pOperator, resolved->dbName, &info->srcPrecision));
+    info->dstPrecision = ctrl->vtbScan.dstPrecision;
+    if (info->srcPrecision != info->dstPrecision) return TSDB_CODE_SUCCESS;
+    info->vgId = resolved->vgId;
+    info->colMap = taosArrayInit(1, sizeof(SColIdNameKV));
+    if (info->colMap == NULL) return terrno;
+    SColIdNameKV col = {.colId = ref->colId};
+    tstrncpy(col.colName, resolved->colName, sizeof(col.colName));
+    if (taosArrayPush(info->colMap, &col) == NULL) return terrno;
+  }
+  *eligible = info->colMap != NULL;
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t prepareRollupSourceBatch(SOperatorInfo* pOperator) {
+  SDynQueryCtrlOperatorInfo* ctrl = pOperator->info;
+  SVtbScanDynCtrlInfo* scan = &ctrl->vtbScan;
+  SRollupSourceBatch* batch = &scan->sourceBatch;
+  SStreamRuntimeInfo* runtime = pOperator->pTaskInfo->pStreamRuntimeInfo;
+  if (runtime == NULL || runtime->fetchInfo.funcInfo.sessionId != STREAM_TRIGGER_HISTORY_SESSIONID ||
+      runtime->fetchInfo.pRollupReadOwners == NULL || !scan->isSuperTable || scan->pTagRefFilterCond != NULL ||
+      pOperator->pTaskInfo->timeAlignBatchActive) {
+    return TSDB_CODE_SUCCESS;
+  }
+
+  const int32_t start = scan->curTableIdx;
+  if (batch->count > 0 && start >= batch->firstTable && start < batch->firstTable + batch->count) {
+    return TSDB_CODE_SUCCESS;
+  }
+
+  resetRollupSourceBatch(batch);
+  if (scan->lastRequestIsNewDeployed) {
+    // The per-table request must register the runtime-deployed reader with the
+    // exchange before any batch request can reference the same vgroup.
+    return TSDB_CODE_SUCCESS;
+  }
+  batch->firstTable = start;
+  if ((size_t)start + 1 >= taosArrayGetSize(scan->childTableList)) return TSDB_CODE_SUCCESS;
+  SArray* entries = taosArrayInit(STREAM_ROLLUP_SOURCE_BATCH_TABLES, sizeof(SOrgTbInfo));
+  if (entries == NULL) return terrno;
+  int32_t code = TSDB_CODE_SUCCESS;
+  int32_t vgId = 0;
+  int32_t selected[STREAM_ROLLUP_SOURCE_BATCH_TABLES];
+  const int32_t end = TMIN((int32_t)taosArrayGetSize(scan->childTableList), start + STREAM_ROLLUP_SOURCE_BATCH_TABLES);
+  for (int32_t index = start; index < end; ++index) {
+    SArray* refs = taosArrayGetP(scan->childTableList, index);
+    bool skip = false;
+    code = virtualTableRollupSkipRead(runtime, refs, false, &skip);
+    if (code != TSDB_CODE_SUCCESS || (skip && index == start)) break;
+    if (skip) continue;
+    SOrgTbInfo entry = {0};
+    bool eligible = false;
+    code = buildRollupSourceBatchEntry(pOperator, refs, &entry, &eligible);
+    qTrace("%s rollup source batch candidate table:%d, eligible:%d, vgId:%d, code:0x%x",
+           GET_TASKID(pOperator->pTaskInfo), index, eligible, entry.vgId, code);
+    if (code != TSDB_CODE_SUCCESS || !eligible || (batch->count > 0 && entry.vgId != vgId) ||
+        taosHashGet(scan->newAddedVgInfo, &entry.vgId, sizeof(entry.vgId)) != NULL) {
+      destroySOrgTbInfo(&entry);
+      if (code != TSDB_CODE_SUCCESS || index == start) break;
+      continue;
+    }
+    bool duplicate = false;
+    for (int32_t previous = 0; previous < batch->count; ++previous) {
+      const SOrgTbInfo* prior = taosArrayGet(entries, previous);
+      if (strcmp(prior->tbName, entry.tbName) == 0) {
+        duplicate = true;
+        break;
+      }
+    }
+    if (duplicate) {
+      destroySOrgTbInfo(&entry);
+      continue;
+    }
+    if (taosArrayPush(entries, &entry) == NULL) {
+      code = terrno;
+      destroySOrgTbInfo(&entry);
+      break;
+    }
+    vgId = entry.vgId;
+    selected[batch->count] = index;
+    ++batch->count;
+  }
+
+  if (code == TSDB_CODE_SUCCESS && batch->count > 1) {
+    int32_t nonAdjacent = 0;
+    code = buildExchangeOperatorParamImpl(&batch->request, 0, QUERY_NODE_PHYSICAL_PLAN_TABLE_SCAN,
+                                          EX_SRC_TYPE_VSTB_SOURCE_BATCH_SCAN, vgId, 0, NULL, NULL, NULL, entries,
+                                          scan->window, NULL, false, true, false, false);
+    if (code == TSDB_CODE_SUCCESS) {
+      for (int32_t offset = 1; offset < batch->count; ++offset) {
+        int32_t dest = start + offset;
+        int32_t src = selected[offset];
+        if (src == dest) continue;
+        ++nonAdjacent;
+        SArray** pDest = taosArrayGet(scan->childTableList, dest);
+        SArray** pSrc = taosArrayGet(scan->childTableList, src);
+        TSWAP(*pDest, *pSrc);
+        if (scan->childTableNames != NULL) {
+          char saved[TSDB_TABLE_NAME_LEN];
+          char* pDestName = taosArrayGet(scan->childTableNames, dest);
+          char* pSrcName = taosArrayGet(scan->childTableNames, src);
+          memcpy(saved, pDestName, sizeof(saved));
+          memcpy(pDestName, pSrcName, sizeof(saved));
+          memcpy(pSrcName, saved, sizeof(saved));
+          int32_t* pDestIndex = taosHashGet(scan->childTableMap, pDestName, strlen(pDestName));
+          int32_t* pSrcIndex = taosHashGet(scan->childTableMap, pSrcName, strlen(pSrcName));
+          if (pDestIndex != NULL) *pDestIndex = dest;
+          if (pSrcIndex != NULL) *pSrcIndex = src;
+        }
+      }
+    }
+    qDebug("%s rollup source batch vgId:%d, sources:%d, first table:%d, candidate tables:%d, non-adjacent:%d, code:0x%x",
+           GET_TASKID(pOperator->pTaskInfo), vgId, batch->count, start, end - start, nonAdjacent, code);
+  } else {
+    batch->count = 0;
+  }
+  taosArrayDestroyEx(entries, destroySOrgTbInfo);
+  return code;
+}
+
 int32_t virtualTableScanGetNext(SOperatorInfo* pOperator, SSDataBlock** pRes) {
   int32_t                    code = TSDB_CODE_SUCCESS;
   int32_t                    line = 0;
@@ -7561,6 +7773,17 @@ int32_t virtualTableScanGetNext(SOperatorInfo* pOperator, SSDataBlock** pRes) {
       }
       QUERY_CHECK_NULL(pColRefInfo, code, line, _return, terrno)
 
+      bool skip = false;
+      code = virtualTableRollupSkipRead(pOperator->pTaskInfo->pStreamRuntimeInfo, pColRefInfo, true, &skip);
+      QUERY_CHECK_CODE(code, line, _return);
+      if (skip) {
+        if (++pVtbScan->curTableIdx >= taosArrayGetSize(pVtbScan->childTableList)) {
+          setOperatorCompleted(pOperator);
+          break;
+        }
+        continue;
+      }
+
       pVtbScan->useTagScan = false;
       tb_uid_t  uid = 0;
       int32_t   vgId = 0;
@@ -7576,6 +7799,13 @@ int32_t virtualTableScanGetNext(SOperatorInfo* pOperator, SSDataBlock** pRes) {
 
       code = virtualTableScanBuildDownStreamOpParam(pOperator, uid, vgId);
       QUERY_CHECK_CODE(code, line, _return);
+      code = prepareRollupSourceBatch(pOperator);
+      QUERY_CHECK_CODE(code, line, _return);
+      if (pVtbScan->sourceBatch.count > 0) {
+        SVTableScanOperatorParam* param = pVtbScan->vtbScanParam->value;
+        param->pSourceBatch = pVtbScan;
+        param->nextSourceBatchBlock = readRollupSourceBatchBlock;
+      }
       taosHashClear(pVtbScan->otbNameToOtbInfoMap);
       taosHashClear(pVtbScan->foreignSourceMap);
 
@@ -7652,6 +7882,21 @@ int32_t virtualTableScanGetNext(SOperatorInfo* pOperator, SSDataBlock** pRes) {
     }
 
     if (*pRes) {
+      SStreamRuntimeInfo* pRuntime = pOperator->pTaskInfo->pStreamRuntimeInfo;
+      tb_uid_t uid = (*pRes)->info.id.uid;
+      if (pRuntime != NULL && pRuntime->fetchInfo.pRollupReadOwners != NULL && uid != 0) {
+        SStreamFetchRuntimeInfo* pFetch = &pRuntime->fetchInfo;
+        uint64_t key[] = {uid, pFetch->rollupReadRoot};
+        if (tSimpleHashGet(pFetch->pRollupReadOwners, key, sizeof(key)) == NULL) {
+          if (tSimpleHashGetSize(pFetch->pRollupReadOwners) >= MAX_ROLLUP_READ_OWNERS) {
+            pFetch->rollupReadLimitExceeded = true;
+          } else {
+            code = tSimpleHashPut(pFetch->pRollupReadOwners, key, sizeof(key), &pFetch->pRollupReadPath,
+                                  sizeof(pFetch->pRollupReadPath));
+            QUERY_CHECK_CODE(code, line, _return);
+          }
+        }
+      }
       pVtbScan->lastTableIdx = pVtbScan->curTableIdx;
       break;
     } else {
@@ -7732,6 +7977,9 @@ int32_t vtbScanNext(SOperatorInfo* pOperator, SSDataBlock** pRes) {
   const SDynQueryCtrlPhysiNode* pPhysiNode = pOperator->pPhyNode;
   if (!OPTR_IS_OPENED(pOperator) && pPhysiNode->dynTbname) {
     updateDynTbUidIfNeeded(pVtbScan, pOperator->pTaskInfo->pStreamRuntimeInfo);
+  }
+  if (!OPTR_IS_OPENED(pOperator) || pOperator->pOperatorGetParam != NULL) {
+    resetRollupSourceBatch(&pVtbScan->sourceBatch);
   }
   if (pOperator->pOperatorGetParam) {
     if (pOperator->status == OP_EXEC_DONE) {

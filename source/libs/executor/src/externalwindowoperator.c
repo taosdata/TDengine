@@ -247,6 +247,8 @@ typedef struct SExternalWindowOperator {
   uint64_t           lastCGrpId;
   SExtWinTrigGrpCtx* pTGrpCtx;
   SSHashObj*          pGroupRegistry;  // trigger group id => operator-owned SExtWinTrigGrpCtx*
+  SSHashObj*          pRollupReadOwners;
+  SArray*             pRollupGroups;
   SExtWinBroadcastInput broadcastInput;  // operator-owned raw input for one qualified calc request
   SExtWinBroadcastKeyIndex*   pBroadcastKeyIndex;
   bool                        broadcastKeyIndexAttempted;
@@ -657,6 +659,10 @@ static void extWinClearGroupRegistry(SExternalWindowOperator* pExtW) {
     ppTCtx = tSimpleHashIterate(pExtW->pGroupRegistry, ppTCtx, &iter);
   }
   tSimpleHashCleanup(pExtW->pGroupRegistry);
+  tSimpleHashCleanup(pExtW->pRollupReadOwners);
+  pExtW->pRollupReadOwners = NULL;
+  taosArrayDestroy(pExtW->pRollupGroups);
+  pExtW->pRollupGroups = NULL;
   extWinDestroySharedBroadcastInput(pExtW);
   winInputPoolDestroy(pExtW->pBroadcastPool);
   tDestroyStreamCalcContextGroupViews(&pExtW->pBroadcastContextViews);
@@ -8884,6 +8890,182 @@ static int32_t extWinBroadcastOpen(SOperatorInfo* pOperator, SExternalWindowOper
   return TSDB_CODE_SUCCESS;
 }
 
+typedef struct {
+  uint64_t gid;
+  uint64_t root;
+  const SStreamGroupValue* path;
+  SSTriggerGroupCalcInfo* calc;
+  int32_t parent;
+} SExtWinRollupGroup;
+
+static int32_t extWinRollupDepthOrder(const void* left, const void* right) {
+  const SExtWinRollupGroup* first = left;
+  const SExtWinRollupGroup* second = right;
+  return (second->path->data.nData > first->path->data.nData) -
+         (second->path->data.nData < first->path->data.nData);
+}
+
+static bool extWinRollupSameWindows(const SArray* first, const SArray* second) {
+  int32_t count = taosArrayGetSize(first);
+  if (count != taosArrayGetSize(second)) return false;
+  for (int32_t index = 0; index < count; ++index) {
+    const SSTriggerCalcParam* left = taosArrayGet(first, index);
+    const SSTriggerCalcParam* right = taosArrayGet(second, index);
+    if (left->wstart != right->wstart || left->wend != right->wend) return false;
+  }
+  return true;
+}
+
+static bool extWinRollupContains(const SExtWinRollupGroup* parent, const SExtWinRollupGroup* child) {
+  const SValue* prefix = &parent->path->data;
+  const SValue* path = &child->path->data;
+  return path->nData > prefix->nData && ((const char*)path->pData)[prefix->nData] == '.' &&
+         memcmp(prefix->pData, path->pData, prefix->nData) == 0;
+}
+
+static int32_t extWinRollupMergeWindows(SOperatorInfo* pOperator, SExtWinCalcGrpCtx* pChild) {
+  SExternalWindowOperator* pExtW = pOperator->info;
+  SExtWinCalcGrpCtx* pParent = pExtW->pTGrpCtx->pCCtx;
+  SExprSupp* pExpr = &pOperator->exprSupp;
+  int32_t rowSize = pExtW->aggSup.resultRowSize;
+  for (int32_t index = 0; index < taosArrayGetSize(pChild->pWins); ++index) {
+    const SExtWinTimeWindow* pSourceWin = taosArrayGet(pChild->pWins, index);
+    if (pSourceWin->resWinIdx < 0) continue;
+    SResultRow* pSource = extWinGetResultRowByIdx(pExtW, pSourceWin->resWinIdx, rowSize);
+    if (!extWinRowHasSourceData(pSource)) continue;
+    SExtWinTimeWindow* pTargetWin = taosArrayGet(pParent->pWins, index);
+    if (pTargetWin->tw.skey != pSourceWin->tw.skey || pTargetWin->tw.ekey != pSourceWin->tw.ekey) {
+      return TSDB_CODE_STREAM_INTERNAL_ERROR;
+    }
+    extWinSetCurWinIdx(pOperator, index);
+    int32_t code = extWinAggSetWinOutputBuf(pOperator, pTargetWin, pExpr, &pExtW->aggSup, pOperator->pTaskInfo);
+    if (code != TSDB_CODE_SUCCESS) return code;
+    for (int32_t expr = 0; expr < pExpr->numOfExprs; ++expr) {
+      SqlFunctionCtx* pDest = &pExpr->pCtx[expr];
+      if (fmIsPlaceHolderFunc(pDest->functionId)) {
+        code = applyAggFunctionOnPartialTuples(pOperator->pTaskInfo, pDest, &pExtW->twAggSup.timeWindowData, 0, 0, 0, 1);
+      } else if (pDest->fpSet.combine != NULL && !pDest->isDistinctFunc && pDest->subsidiaries.num == 0) {
+        SqlFunctionCtx source = *pDest;
+        source.resultInfo = getResultEntryInfo(pSource, expr, pExpr->rowEntryInfoOffset);
+        code = pDest->fpSet.combine(pDest, &source);
+      }
+      if (code != TSDB_CODE_SUCCESS) return code;
+    }
+    SResultRow* pTarget = extWinGetResultRowByIdx(pExtW, pTargetWin->resWinIdx, rowSize);
+    pTarget->nOrigRows += pSource->nOrigRows;
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t extWinOpenRollupAggregate(SOperatorInfo* pOperator, SExternalWindowOperator* pExtW, bool allowReuse,
+                                        bool* pRetry) {
+  SExecTaskInfo* pTask = pOperator->pTaskInfo;
+  SStreamRuntimeInfo* pRuntime = pTask->pStreamRuntimeInfo;
+  SStreamRuntimeFuncInfo* pStream = &pRuntime->funcInfo;
+  SOperatorInfo* pChild = pOperator->pDownstream[0];
+  int32_t code = TSDB_CODE_SUCCESS;
+  int32_t lino = 0;
+  int32_t groupCount = taosArrayGetSize(pStream->pGroupCalcOrder);
+  bool share = allowReuse && groupCount > 1 && pExtW->pWindowConditions == NULL;
+  for (int32_t expr = 0; share && expr < pOperator->exprSupp.numOfExprs; ++expr) {
+    const SqlFunctionCtx* pCtx = &pOperator->exprSupp.pCtx[expr];
+    share = fmIsPlaceHolderFunc(pCtx->functionId) ||
+            (pCtx->fpSet.combine != NULL && !pCtx->isDistinctFunc && pCtx->subsidiaries.num == 0);
+  }
+  int32_t sharedGroups = 0;
+  int32_t skippedTables = 0;
+  pExtW->pRollupGroups = taosArrayInit_s(sizeof(SExtWinRollupGroup), groupCount);
+  QUERY_CHECK_NULL(pExtW->pRollupGroups, code, lino, _exit, terrno);
+  SExtWinRollupGroup* pGroups = taosArrayGet(pExtW->pRollupGroups, 0);
+  QUERY_CHECK_NULL(pGroups, code, lino, _exit, TSDB_CODE_STREAM_INTERNAL_ERROR);
+
+  for (int32_t index = 0; index < groupCount; ++index) {
+    SExtWinRollupGroup* pGroup = &pGroups[index];
+    TAOS_CHECK_EXIT(extWinGetExpectedGroup(pStream, index, &pGroup->gid, &pGroup->calc));
+    pGroup->path = taosArrayGet(pGroup->calc->pGroupColVals, 0);
+    pGroup->parent = -1;
+    share = share && pGroup->path != NULL && !pGroup->path->isNull &&
+            pGroup->path->data.type == TSDB_DATA_TYPE_VARCHAR && pGroup->path->data.pData != NULL &&
+            pGroup->path->data.nData > 0;
+  }
+  if (share) {
+    taosArraySort(pExtW->pRollupGroups, extWinRollupDepthOrder);
+    for (int32_t index = 0; index < groupCount; ++index) {
+      for (int32_t parent = index + 1; parent < groupCount; ++parent) {
+        if (extWinRollupContains(&pGroups[parent], &pGroups[index]) &&
+            extWinRollupSameWindows(pGroups[parent].calc->pParams, pGroups[index].calc->pParams)) {
+          pGroups[index].parent = parent;
+          ++sharedGroups;
+          break;
+        }
+      }
+    }
+    for (int32_t index = groupCount - 1; index >= 0; --index) {
+      const int32_t parent = pGroups[index].parent;
+      if (parent >= 0) {
+        if (pGroups[parent].root == 0) pGroups[parent].root = pGroups[parent].gid;
+        pGroups[index].root = pGroups[parent].root;
+      }
+    }
+  }
+  if (sharedGroups > 0) {
+    pExtW->pRollupReadOwners = tSimpleHashInit(128, taosGetDefaultHashFunction(TSDB_DATA_TYPE_UBIGINT));
+    QUERY_CHECK_NULL(pExtW->pRollupReadOwners, code, lino, _exit, terrno);
+  }
+
+  for (int32_t index = 0; index < groupCount; ++index) {
+    const SExtWinRollupGroup* pGroup = &pGroups[index];
+    TAOS_CHECK_EXIT(extWinActivateGroup(pOperator, pExtW, pGroup->calc, pGroup->gid, 0, false));
+    if (index > 0) {
+      TAOS_CHECK_EXIT(clearStatesForOperator(pChild));
+    }
+    pRuntime->fetchInfo.funcInfo = *pStream;
+    pRuntime->fetchInfo.funcInfo.isMultiGroupCalc = false;
+    pRuntime->fetchInfo.active = true;
+    pRuntime->fetchInfo.pRollupReadOwners = pGroup->root != 0 ? pExtW->pRollupReadOwners : NULL;
+    pRuntime->fetchInfo.pRollupReadPath = pGroup->path;
+    pRuntime->fetchInfo.rollupReadRoot = pGroup->root;
+    while (true) {
+      SSDataBlock* pBlock = NULL;
+      TAOS_CHECK_EXIT(getNextBlockFromDownstreamRemainDetachChecked(pOperator, 0, &pBlock));
+      if (pBlock == NULL) break;
+      extWinResetBlockCalcState(pExtW->pTGrpCtx->pCCtx);
+      extWinPrepareBlockScan(pOperator, pBlock);
+      TAOS_CHECK_EXIT(setInputDataBlock(&pOperator->exprSupp, pBlock, pExtW->binfo.inputTsOrder,
+                                      pBlock->info.scanFlag, true));
+      TAOS_CHECK_EXIT(extWinAggOpen(pOperator, pBlock));
+      if (pRuntime->fetchInfo.rollupReadLimitExceeded) {
+        qDebug("%s rollup aggregate exceeded the virtual table reuse limit, groups:%d, limit:%d",
+               GET_TASKID(pTask), groupCount, MAX_ROLLUP_READ_OWNERS);
+        *pRetry = true;
+        goto _exit;
+      }
+    }
+    skippedTables += pRuntime->fetchInfo.rollupSkippedTables;
+    qClearStreamFetchRuntime(pRuntime);
+    for (int32_t child = 0; child < index; ++child) {
+      if (pGroups[child].parent != index) continue;
+      SExtWinTrigGrpCtx* pChildCtx = extWinLookupTriggerGroup(pExtW, pGroups[child].gid);
+      QUERY_CHECK_NULL(pChildCtx, code, lino, _exit, TSDB_CODE_STREAM_INTERNAL_ERROR);
+      TAOS_CHECK_EXIT(extWinRollupMergeWindows(pOperator, pChildCtx->pCCtx));
+    }
+  }
+  TAOS_CHECK_EXIT(extWinAggHandleMultiTGrpEmptyWins(pOperator, pExtW));
+  qDebug("%s rollup aggregate batch groups:%d, merged groups:%d, skipped virtual table reads:%d",
+         GET_TASKID(pTask), groupCount, sharedGroups, skippedTables);
+
+_exit:
+  qClearStreamFetchRuntime(pRuntime);
+  tSimpleHashCleanup(pExtW->pRollupReadOwners);
+  pExtW->pRollupReadOwners = NULL;
+  taosArrayDestroy(pExtW->pRollupGroups);
+  pExtW->pRollupGroups = NULL;
+  if (code != TSDB_CODE_SUCCESS) {
+    qError("%s failed at line %d since %s", __func__, lino, tstrerror(code));
+  }
+  return code;
+}
+
 static bool extWinComputeNonStreamTimeRange(const SStreamRuntimeFuncInfo* pStream, STimeWindow* pRange) {
   *pRange = (STimeWindow){.skey = INT64_MAX, .ekey = INT64_MIN};
   if (pStream == NULL) return false;
@@ -9053,6 +9235,19 @@ static int32_t extWinOpen(SOperatorInfo* pOperator) {
   if (pExtW->inputMode == EXT_WIN_INPUT_BROADCAST) {
     if (!extWinUsesStreamingBroadcast(pOperator, pExtW)) {
       TAOS_CHECK_EXIT(extWinBroadcastOpen(pOperator, pExtW));
+    }
+    goto _input_done;
+  }
+  if (pExtW->inputMode == EXT_WIN_INPUT_ROLLUP_AGG && pInfo != NULL && pInfo->isMultiGroupCalc) {
+    bool retry = false;
+    bool historical = pInfo->sessionId >= STREAM_TRIGGER_HISTORY_SESSIONID;
+    TAOS_CHECK_EXIT(extWinOpenRollupAggregate(pOperator, pExtW, historical, &retry));
+    if (retry) {
+      extWinResetResultRows(pExtW);
+      pExtW->resWinIdx = 0;
+      extWinClearGroupRegistry(pExtW);
+      TAOS_CHECK_EXIT(clearStatesForOperator(pDownstream));
+      TAOS_CHECK_EXIT(extWinOpenRollupAggregate(pOperator, pExtW, false, &retry));
     }
     goto _input_done;
   }

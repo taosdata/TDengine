@@ -625,10 +625,18 @@ static int32_t avgTransferInfo(SqlFunctionCtx* pCtx, void* pInput, void* pOutput
   AVG_RES_SET_TYPE(pOutput, inputDT, type);
   if (IS_SIGNED_NUMERIC_TYPE(type)) {
     bool overflow = AVG_RES_GET_SUM_OVERFLOW(pInput, false, 0);
-    CHECK_OVERFLOW_SUM_SIGNED_BIG(pOutput, (overflow ? SUM_RES_GET_DSUM(&AVG_RES_GET_SUM(pInput)) : SUM_RES_GET_ISUM(&AVG_RES_GET_SUM(pInput))), overflow);
+    if (overflow) {
+      CHECK_OVERFLOW_SUM_SIGNED_BIG(pOutput, SUM_RES_GET_DSUM(&AVG_RES_GET_SUM(pInput)), true);
+    } else {
+      CHECK_OVERFLOW_SUM_SIGNED_BIG(pOutput, SUM_RES_GET_ISUM(&AVG_RES_GET_SUM(pInput)), false);
+    }
   } else if (IS_UNSIGNED_NUMERIC_TYPE(type)) {
     bool overflow = AVG_RES_GET_SUM_OVERFLOW(pInput, false, 0);
-    CHECK_OVERFLOW_SUM_UNSIGNED_BIG(pOutput, (overflow ? SUM_RES_GET_DSUM(&AVG_RES_GET_SUM(pInput)) : SUM_RES_GET_USUM(&AVG_RES_GET_SUM(pInput))), overflow);
+    if (overflow) {
+      CHECK_OVERFLOW_SUM_UNSIGNED_BIG(pOutput, SUM_RES_GET_DSUM(&AVG_RES_GET_SUM(pInput)), true);
+    } else {
+      CHECK_OVERFLOW_SUM_UNSIGNED_BIG(pOutput, SUM_RES_GET_USUM(&AVG_RES_GET_SUM(pInput)), false);
+    }
   } else if (IS_DECIMAL_TYPE(type)) {
     AVG_RES_SET_INPUT_SCALE(pOutput, AVG_RES_GET_INPUT_SCALE(pInput));
     bool overflow = false;
@@ -704,22 +712,12 @@ int32_t avgCombine(SqlFunctionCtx* pDestCtx, SqlFunctionCtx* pSourceCtx) {
   void*                pSBuf = GET_ROWCELL_INTERBUF(pSResInfo);
   type = (type == TSDB_DATA_TYPE_NULL) ? AVG_RES_GET_TYPE(pSBuf, pDestCtx->inputType) : type;
 
-  if (IS_SIGNED_NUMERIC_TYPE(type)) {
-    CHECK_OVERFLOW_SUM_SIGNED(pDBuf, SUM_RES_GET_ISUM(&AVG_RES_GET_SUM(pSBuf)));
-  } else if (IS_UNSIGNED_NUMERIC_TYPE(type)) {
-    CHECK_OVERFLOW_SUM_UNSIGNED(pDBuf, SUM_RES_GET_USUM(&AVG_RES_GET_SUM(pSBuf)));
-  } else if (IS_DECIMAL_TYPE(type)) {
-    bool overflow = false;
-    SUM_RES_INC_DECIMAL_SUM(&AVG_RES_GET_DECIMAL_SUM(pDBuf), &SUM_RES_GET_DECIMAL_SUM(&AVG_RES_GET_DECIMAL_SUM(pSBuf)), type);
-    if (overflow) {
-
-    }
-  } else {
-    SUM_RES_INC_DSUM(&AVG_RES_GET_SUM(pDBuf), SUM_RES_GET_DSUM(&AVG_RES_GET_SUM(pSBuf)));
+  int32_t code = avgTransferInfo(pDestCtx, pSBuf, pDBuf, type);
+  if (code == TSDB_CODE_SUCCESS) {
+    pDResInfo->numOfRes = TMAX(pDResInfo->numOfRes, pSResInfo->numOfRes);
+    pDResInfo->isNullRes &= pSResInfo->isNullRes;
   }
-  AVG_RES_INC_COUNT(pDBuf, pDestCtx->inputType, AVG_RES_GET_COUNT(pSBuf, true, pDestCtx->inputType));
-
-  return TSDB_CODE_SUCCESS;
+  return code;
 }
 
 int32_t avgFinalize(SqlFunctionCtx* pCtx, SSDataBlock* pBlock) {

@@ -1147,6 +1147,7 @@ static void metaCleanup(SMeta **ppMeta) {
     taosHashCleanup(pMeta->uidSuidHash);
     taosHashCleanup(pMeta->uidNameHash);
     taosHashCleanup(pMeta->vtableSuidGen);
+    taosMemoryFree(pMeta->pStreamLiteralTagCache);
     (void)taosThreadMutexDestroy(&pMeta->vtableGenLock);
     taosMemoryFreeClear(*ppMeta);
   }

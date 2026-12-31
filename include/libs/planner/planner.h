@@ -45,6 +45,7 @@ typedef struct SPlanStreamContext {
   // Borrowed parser AST inputs; valid only until qCreateQueryPlan() returns.
   SNode*      pTriggerTable;
   SNodeList*  pTriggerPartitionList;
+  SNodeList*  pTriggerRollupTagList;
   bool        enableMultiGroupCalc;
   SArray*     calcScanPlanArray;
   SNode*      triggerScanSubplan;

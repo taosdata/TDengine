@@ -129,9 +129,9 @@ class TestManualRecalcSharedScan:
     def test_virtual_cumulative_windows_keep_independent_state(self, request):
         """Keep independent state in overlapping cumulative windows.
 
-        Check DIFF batch reads during recalculation and during fill history
-        when a history Runner slot is available. Preserve per-window scans
-        for DIFF on an expression, CSUM and MAVG.
+        Check DIFF, CSUM and MAVG batch reads during recalculation, and DIFF
+        batch reads during fill history when a history Runner slot is available.
+        Preserve per-window scans for DIFF on an expression.
 
         Since: v3.4.4.7
         """
@@ -213,7 +213,7 @@ class TestManualRecalcSharedScan:
                 with path.open(encoding="utf-8", errors="replace") as log:
                     reads.extend((int(mode), int(end) - int(begin))
                                  for line in log for mode, begin, end in read_range.findall(line))
-            if name in ("d", "fill"):
+            if name != "expr":
                 assert any(mode == 1 and span > 2 * hour for mode, span in reads), reads
             else:
                 assert reads and all(mode == 0 and span < 2 * hour for mode, span in reads), reads

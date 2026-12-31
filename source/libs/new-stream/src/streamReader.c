@@ -3040,6 +3040,7 @@ int32_t streamVTableInfoCacheInit(SStreamVTableInfoCache *pCache) {
   pCache->sliceCursor = 0;
   pCache->terminalError = TSDB_CODE_SUCCESS;
   pCache->lastCheckMs = 0;
+  pCache->genFloorSeen = 0;
   pCache->valid       = false;
   pCache->bytesEstimate = 0;
   pCache->bytesSampledAtUs = 0;
@@ -3090,6 +3091,7 @@ void streamVTableInfoCacheDestroy(SStreamVTableInfoCache *pCache) {
   pCache->tblRefCache = NULL;
   pCache->uidSlice    = NULL;
   pCache->sliceCursor = 0;
+  pCache->genFloorSeen = 0;
   pCache->valid       = false;
 }
 

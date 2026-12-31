@@ -49,8 +49,8 @@ This document compares the configuration parameters of taosd (server-side) and t
 | countAlwaysReturnValue | both | Whether count/hyperloglog/bit_and/bit_or/bit_xor functions return a value when input data is empty or NULL |
 | tagFilterCache | taosd | Whether to cache tag filter results |
 | stableTagFilterCache | taosd | Whether to cache tag equal condition filter results.  It will not become invalid due to adding or deleting child tables or updating the tag values or modifying super table tags. |
-| streamVcColsCache | taosd | Whether to cache the column-reference scan result used by virtual super table stream calculations |
-| streamVcColsCacheSize | taosd | Memory limit for cached column-reference scan results used by virtual super table stream calculations |
+| streamVcColsCache | taosd | Whether to cache the column-reference scan result and literal tag-filter source selection used by virtual super table stream calculations |
+| streamVcColsCacheSize | taosd | Memory limit for cached column-reference scan results used by virtual super table stream calculations; 0 also disables the literal tag-filter source selection cache |
 | streamVtResolveShare | taosd | Whether to share resolved vtable column/tag maps across virtual super table stream readers within a vnode |
 | streamVtResolveShareSize | taosd | Memory limit for shared vtable resolve results used by virtual super table stream calculations |
 | queryRspPolicy | taosd | Query response strategy |

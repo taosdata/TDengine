@@ -130,6 +130,8 @@ void initMetadataAPI(SStoreMeta* pMeta) {
   pMeta->getTableTags = metaGetTableTags;
   pMeta->getTableTagsByUidVersion = metaGetTableTagsByUidsVersion;
   pMeta->resolveVTableTagChain    = vnodeResolveVTableTagChain;
+  pMeta->resolveStreamVTableFilterTags = vnodeResolveStreamVTableFilterTags;
+  pMeta->getStreamLiteralTagGeneration = vnodeGetStreamLiteralTagGeneration;
   pMeta->isVirtualSuperTable      = vnodeIsVirtualSuperTable;
 
   pMeta->getTableUidByName = metaGetTableUidByName;

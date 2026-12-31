@@ -608,6 +608,7 @@ typedef enum EWindowAlgorithm {
 typedef enum EExtWinInputMode {
   EXT_WIN_INPUT_WINDOW_BOUND,
   EXT_WIN_INPUT_BROADCAST,
+  EXT_WIN_INPUT_ROLLUP_AGG,
 } EExtWinInputMode;
 
 typedef struct SExtWindowFillInfo {

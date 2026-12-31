@@ -69,7 +69,7 @@ int32_t streamCollectVTableGroups(SStreamTriggerReaderInfo *reader, SArray *uids
 bool streamCacheEvictInactiveGroup(SStreamTriggerReaderInfo *reader, int64_t uid);
 // Pass the table-list length from the start of a full pull, or -1 for a targeted pull.
 int32_t streamCacheCommitResolved(SStreamTriggerReaderInfo *reader, int32_t fullScanTableCount, SArray *cids,
-                                  SArray *tagCids, SSHashObj **ppUid2Result);
+                                  SArray *tagCids, SSHashObj **ppUid2Result, int64_t genFloor);
 
 // Sample the current vtable generation (and vnode floor / revalidation callback)
 // before resolving, then intern resolved colMap/tagMap payloads into the vnode
@@ -200,6 +200,9 @@ void       streamDbRouteMemoDestroy(SStreamDbRouteMemo *pMemo);
 // transaction are resolved instead of being treated as missing.
 int32_t vnodeResolveVTableTagChain(void *pVnode, int64_t suid, SArray *pUidTagList, const SArray *pTagCids,
                                    int64_t txnId);
+int32_t vnodeResolveStreamVTableFilterTags(void *pVnode, int64_t suid, SArray *pUidTagList, const SArray *pTagCids,
+                                          const int64_t allChildrenGeneration[2]);
+bool vnodeGetStreamLiteralTagGeneration(void *pVnode, int64_t suid, col_id_t cid, int64_t generation[2]);
 
 // TIME_ALIGN Reader callback used while filtering or partitioning candidate children.
 int32_t vnodeResolveLocalVTableTagChain(void *pVnode, int64_t suid, SArray *pUidTagList, const SArray *pTagCids,

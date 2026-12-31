@@ -25,6 +25,7 @@
 #include "functionMgt.h"
 #include "os.h"
 #include "querynodes.h"
+#include "streamReader.h"
 #include "streamexecutorInt.h"
 #include "systable.h"
 #include "taoserror.h"
@@ -3160,6 +3161,7 @@ static int32_t createTableListInfoFromParam(SOperatorInfo* pOperator) {
 static void    bindFreshReaderStats(STableScanBase* pBase);
 static void    bindExistingReaderStats(STableScanBase* pBase);
 static int32_t deactivateTableScanReader(STableScanBase* pBase);
+static int32_t closeActiveVtableReader(STableScanInfo* pInfo);
 
 static int32_t doInitReader(STableScanInfo* pInfo, SExecTaskInfo* pTaskInfo, int32_t* pNum, STableKeyInfo** pList) {
   const char* idStr = GET_TASKID(pTaskInfo);
@@ -3474,6 +3476,140 @@ static void removeVtableReaderState(STableScanInfo* pInfo, uint64_t uid) {
   }
 }
 
+enum { STREAM_VTABLE_BINDING_MAX_COLS = 16, STREAM_VTABLE_BINDING_MAX_ENTRIES = 4096 };
+
+typedef struct {
+  char         table[TSDB_TABLE_FNAME_LEN];
+  bool         batch;
+  SColIdNameKV projection[STREAM_VTABLE_BINDING_MAX_COLS];
+} SVtableBindingKey;
+
+typedef struct {
+  uint64_t uid;
+  uint64_t suid;
+  SArray*  cols;
+  SArray*  slots;
+  int64_t  bytes;
+} SVtableSourceBinding;
+
+static void destroyVtableSourceBinding(void* value) {
+  SVtableSourceBinding* binding = value;
+  taosArrayDestroy(binding->cols);
+  taosArrayDestroy(binding->slots);
+  stStreamVcColsCacheRelease(binding->bytes);
+}
+
+static bool getVtableBindingGeneration(SOperatorInfo* op, int64_t generation[2]) {
+  const STableScanInfo* scan = op->info;
+  const SStoreMeta* meta = &op->pTaskInfo->storageAPI.metaFn;
+  return meta->getStreamLiteralTagGeneration != NULL &&
+         meta->getStreamLiteralTagGeneration(scan->base.readHandle.vnode, 0, 0, generation);
+}
+
+static size_t prepareVtableBindingKey(SOperatorInfo* op, const SOrgTbInfo* source, bool batch,
+                                     SVtableBindingKey* key) {
+  STableScanInfo* scan = op->info;
+  const SStreamRuntimeFuncInfo* runtime = GET_STM_RTINFO(op->pTaskInfo);
+  const STableScanPhysiNode* node = op->pPhyNode;
+  size_t count = taosArrayGetSize(source->colMap);
+  if (!tsStreamVcColsCache || runtime == NULL || !runtime->withExternalWindow ||
+      (runtime->sessionId != STREAM_TRIGGER_HISTORY_SESSIONID &&
+       (runtime->sessionId < STREAM_TRIGGER_FIRST_RECALC_SESSIONID ||
+        runtime->sessionId >= STREAM_TRIGGER_FIRST_RECALC_SESSIONID + STREAM_TRIGGER_RECALC_SESSIONS)) ||
+      !scan->virtualStableScan || scan->base.readHandle.txnId != 0 || scan->base.readHandle.vnode == NULL ||
+      node->alignSourceRange || node->alignSeedMode || count > STREAM_VTABLE_BINDING_MAX_COLS ||
+      (batch && scan->base.pdInfo.pExprSup != NULL)) {
+    return 0;
+  }
+
+  int64_t generation[2] = {0};
+  if (!getVtableBindingGeneration(op, generation)) return 0;
+  if (scan->pVtableBindingVnode != scan->base.readHandle.vnode ||
+      memcmp(scan->vtableBindingGeneration, generation, sizeof(generation)) != 0) {
+    if (taosHashGetSize(scan->pVtableSourceBindings) > 0) {
+      qDebug("%s invalidated stream vtable source bindings, vgId:%d, entries:%d",
+             GET_TASKID(op->pTaskInfo), op->pTaskInfo->id.vgId, taosHashGetSize(scan->pVtableSourceBindings));
+      taosHashClear(scan->pVtableSourceBindings);
+    }
+    scan->pVtableBindingVnode = scan->base.readHandle.vnode;
+    memcpy(scan->vtableBindingGeneration, generation, sizeof(generation));
+  }
+  tstrncpy(key->table, source->tbName, sizeof(key->table));
+  key->batch = batch;
+  for (size_t i = 0; i < count; ++i) {
+    const SColIdNameKV* col = taosArrayGet(source->colMap, i);
+    key->projection[i].colId = col->colId;
+    tstrncpy(key->projection[i].colName, col->colName, sizeof(key->projection[i].colName));
+  }
+  return offsetof(SVtableBindingKey, projection) + count * sizeof(key->projection[0]);
+}
+
+static bool reuseVtableSourceBinding(SOperatorInfo* op, const SVtableBindingKey* key, size_t size,
+                                    SVtableSourceBinding* binding) {
+  STableScanInfo* scan = op->info;
+  const SVtableSourceBinding* saved = size > 0 ? taosHashGet(scan->pVtableSourceBindings, key, size) : NULL;
+  if (saved == NULL) return false;
+  SArray* cols = taosArrayDup(saved->cols, NULL);
+  SArray* slots = taosArrayDup(saved->slots, NULL);
+  SArray* blockMap = taosArrayDup(saved->slots, NULL);
+  int64_t generation[2] = {0};
+  if (cols == NULL || slots == NULL || blockMap == NULL || !getVtableBindingGeneration(op, generation) ||
+      memcmp(scan->vtableBindingGeneration, generation, sizeof(generation)) != 0) {
+    taosArrayDestroy(cols);
+    taosArrayDestroy(slots);
+    taosArrayDestroy(blockMap);
+    return false;
+  }
+  *binding = (SVtableSourceBinding){.uid = saved->uid, .suid = saved->suid, .cols = cols, .slots = slots};
+  taosArrayRemoveDuplicate(slots, compareColIdSlotIdPair, NULL);
+  taosArrayDestroy(scan->pBlockColMap);
+  scan->pBlockColMap = blockMap;
+  qDebug("%s reused stream vtable source binding, uid:%" PRIu64 ", suid:%" PRIu64 ", batch:%d, columns:%zu",
+         GET_TASKID(op->pTaskInfo), binding->uid, binding->suid, key->batch, taosArrayGetSize(slots));
+  return true;
+}
+
+static void cacheVtableSourceBinding(SOperatorInfo* op, const SVtableBindingKey* key, size_t size,
+                                     const SVtableSourceBinding* binding) {
+  STableScanInfo* scan = op->info;
+  int64_t generation[2] = {0};
+  if (size == 0 || taosHashGetSize(scan->pVtableSourceBindings) >= STREAM_VTABLE_BINDING_MAX_ENTRIES ||
+      !getVtableBindingGeneration(op, generation) ||
+      memcmp(scan->vtableBindingGeneration, generation, sizeof(generation)) != 0) {
+    return;
+  }
+  if (scan->pVtableSourceBindings == NULL) {
+    scan->pVtableSourceBindings = taosHashInit(16, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BINARY), false,
+                                              HASH_NO_LOCK);
+    if (scan->pVtableSourceBindings == NULL) return;
+    taosHashSetFreeFp(scan->pVtableSourceBindings, destroyVtableSourceBinding);
+  }
+  SVtableSourceBinding saved = *binding;
+  saved.bytes = size + sizeof(saved) + 3 * sizeof(SArray) +
+                taosArrayGetSize(binding->cols) * sizeof(SColIdPair) +
+                taosArrayGetSize(binding->slots) * sizeof(SColIdSlotIdPair);
+  if (!stStreamVcColsCacheTryReserve(saved.bytes)) return;
+  saved.cols = taosArrayDup(binding->cols, NULL);
+  saved.slots = taosArrayDup(binding->slots, NULL);
+  if (saved.cols == NULL || saved.slots == NULL ||
+      taosHashPut(scan->pVtableSourceBindings, key, size, &saved, sizeof(saved)) != TSDB_CODE_SUCCESS) {
+    destroyVtableSourceBinding(&saved);
+    return;
+  }
+  qDebug("%s cached stream vtable source binding, uid:%" PRIu64 ", batch:%d, columns:%zu",
+         GET_TASKID(op->pTaskInfo), saved.uid, key->batch, taosArrayGetSize(saved.slots));
+}
+
+static int32_t setVtableSourceUid(STableListInfo* list, uint64_t uid, uint64_t groupId) {
+  list->oneTableForEachGroup = true;
+  taosHashClear(list->map);
+  taosArrayClear(list->pTableList);
+  const int32_t index = 0;
+  STableKeyInfo info = {.uid = uid, .groupId = groupId};
+  TAOS_CHECK_RETURN(taosHashPut(list->map, &uid, sizeof(uid), &index, sizeof(index)));
+  return taosArrayPush(list->pTableList, &info) != NULL ? TSDB_CODE_SUCCESS : terrno;
+}
+
 static int32_t createVTableScanInfoFromBatchParam(SOperatorInfo* pOperator) {
   int32_t                  code = 0;
   int32_t                  lino = 0;
@@ -3491,6 +3627,7 @@ static int32_t createVTableScanInfoFromBatchParam(SOperatorInfo* pOperator) {
   SOrgTbInfo*              pOrgTbInfo;
   bool                     isNewTable;
   uint64_t                 tableUid = 0;
+  uint64_t                 sourceSuid = 0;
 
   code = saveActiveVtableReaderState(pInfo);
   QUERY_CHECK_CODE(code, lino, _return);
@@ -3509,6 +3646,7 @@ static int32_t createVTableScanInfoFromBatchParam(SOperatorInfo* pOperator) {
     pInfo->cachedTagList = pParam->pTagList;
     pParam->pTagList = NULL;
     pInfo->cachedGroupId = pParam->groupid;
+    pInfo->batchReturnsSourceIndex = pParam->dynType == DYN_TYPE_VSTB_SOURCE_BATCH_SCAN;
 
     qDebug("vgId:%d dynamic vtable scan with batch param, total %zd tables to scan, groupid:%" PRIu64 ", %s",
            pTaskInfo->id.vgId, taosArrayGetSize(pInfo->pBatchColMap), pInfo->cachedGroupId, GET_TASKID(pTaskInfo));
@@ -3534,6 +3672,16 @@ static int32_t createVTableScanInfoFromBatchParam(SOperatorInfo* pOperator) {
 
   if (isNewTable) {
     taosMemoryFreeClear(pInfo->lastSampleTs);
+    SVtableBindingKey bindingKey = {0};
+    size_t bindingKeySize = prepareVtableBindingKey(pOperator, pOrgTbInfo, true, &bindingKey);
+    SVtableSourceBinding binding = {0};
+    if (reuseVtableSourceBinding(pOperator, &bindingKey, bindingKeySize, &binding)) {
+      tableUid = binding.uid;
+      sourceSuid = binding.suid;
+      pColArray = binding.cols;
+      pBlockColArray = binding.slots;
+      goto setBatchSource;
+    }
     pAPI->metaReaderFn.initReader(&orgTable, pInfo->base.readHandle.vnode, META_READER_LOCK, &pAPI->metaFn, pInfo->base.readHandle.txnId);
     code = pAPI->metaReaderFn.getTableEntryByName(&orgTable, strstr(pOrgTbInfo->tbName, ".") + 1);
     pAPI->metaReaderFn.readerReleaseLock(&orgTable);
@@ -3548,29 +3696,20 @@ static int32_t createVTableScanInfoFromBatchParam(SOperatorInfo* pOperator) {
         QUERY_CHECK_CODE(code, lino, _return);
         schema = &superTable.me.stbEntry.schemaRow;
         extSchema = superTable.me.pExtSchemas;
+        sourceSuid = superTable.me.uid;
         break;
       case TSDB_NORMAL_TABLE:
         schema = &orgTable.me.ntbEntry.schemaRow;
         extSchema = orgTable.me.pExtSchemas;
+        sourceSuid = 0;
         break;
       default:
         qError("invalid table type:%d", orgTable.me.type);
-        return TSDB_CODE_INVALID_PARA;
-        break;
+        code = TSDB_CODE_INVALID_PARA;
+        goto _return;
     }
 
-    pListInfo->oneTableForEachGroup = true;
-    taosHashClear(pListInfo->map);
-    taosArrayClear(pListInfo->pTableList);
-
-    uint64_t      pUid = orgTable.me.uid;
-    tableUid = pUid;
-    STableKeyInfo info = {.groupId = pInfo->cachedGroupId, .uid = pUid};
-    int32_t       tableIdx = 0;
-    code = taosHashPut(pListInfo->map, &pUid, sizeof(uint64_t), &tableIdx, sizeof(int32_t));
-    QUERY_CHECK_CODE(code, lino, _return);
-    QUERY_CHECK_NULL(taosArrayPush(pListInfo->pTableList, &info), code, lino, _return, terrno);
-    qDebug("add dynamic table scan uid:%" PRIu64 ", %" PRIu64 ", %s", info.uid, info.groupId, GET_TASKID(pTaskInfo));
+    tableUid = orgTable.me.uid;
 
     pColArray = taosArrayInit(schema->nCols, sizeof(SColIdPair));
     QUERY_CHECK_NULL(pColArray, code, lino, _return, terrno);
@@ -3649,6 +3788,13 @@ static int32_t createVTableScanInfoFromBatchParam(SOperatorInfo* pOperator) {
     pInfo->pBlockColMap = taosArrayDup(pBlockColArray, NULL);
     QUERY_CHECK_NULL(pInfo->pBlockColMap, code, lino, _return, terrno)
     taosArrayRemoveDuplicate(pBlockColArray, compareColIdSlotIdPair, NULL);
+    binding = (SVtableSourceBinding){.uid = tableUid, .suid = sourceSuid, .cols = pColArray,
+                                     .slots = pInfo->pBlockColMap};
+    cacheVtableSourceBinding(pOperator, &bindingKey, bindingKeySize, &binding);
+
+  setBatchSource:
+    code = setVtableSourceUid(pListInfo, tableUid, pInfo->cachedGroupId);
+    QUERY_CHECK_CODE(code, lino, _return);
   } else {
     pColArray = pInfo->lastColArray;
     pBlockColArray = pInfo->lastBlockColArray;
@@ -3722,13 +3868,12 @@ static int32_t createVTableScanInfoFromBatchParam(SOperatorInfo* pOperator) {
     };
     code = setVtableReaderState(pInfo, tableUid, &state);
     QUERY_CHECK_CODE(code, lino, _return);
-    pInfo->activeVtableReaderUid = tableUid;
   } else {
     pInfo->base.cond.twindows = savedReaderState.window;
     pInfo->activeVtableReaderUid = tableUid;
   }
 
-  pInfo->base.cond.suid = (orgTable.me.type == TSDB_CHILD_TABLE || orgTable.me.type == TSDB_VIRTUAL_CHILD_TABLE) ? superTable.me.uid : 0;
+  pInfo->base.cond.suid = sourceSuid;
   pInfo->currentGroupId = 0;
   pInfo->ignoreTag = true;
 
@@ -3756,7 +3901,7 @@ static int32_t createVTableScanInfoFromBatchParam(SOperatorInfo* pOperator) {
   QUERY_CHECK_CODE(code, lino, _return);
 
   if (isNewTable) {
-    code = closeTableScanReader(&pInfo->base);
+    code = closeActiveVtableReader(pInfo);
     QUERY_CHECK_CODE(code, lino, _return);
 
     taosRLockLatch(&pTaskInfo->lock);
@@ -3764,6 +3909,7 @@ static int32_t createVTableScanInfoFromBatchParam(SOperatorInfo* pOperator) {
     taosRUnLockLatch(&pTaskInfo->lock);
     QUERY_CHECK_CODE(code, lino, _return);
 
+    pInfo->activeVtableReaderUid = tableUid;
     pInfo->newReader = true;
     if (pInfo->lastColArray) {
       taosArrayDestroy(pInfo->lastColArray);
@@ -4053,6 +4199,8 @@ static int32_t createVTableScanInfoFromParam(SOperatorInfo* pOperator) {
   STableKeyInfo*           pList = NULL;
   SOrgTbInfo*              pOrgTbInfo;
   SArray*                  pMatchList = NULL;
+  uint64_t                 pUid = 0;
+  uint64_t                 sourceSuid = 0;
 
   code = saveActiveVtableReaderState(pInfo);
   QUERY_CHECK_CODE(code, lino, _return);
@@ -4066,6 +4214,17 @@ static int32_t createVTableScanInfoFromParam(SOperatorInfo* pOperator) {
   QUERY_CHECK_NULL(pOrgTbInfo, code, lino, _return, terrno);
 
   pInfo->activeAlignSource[0] = 0;
+  SVtableBindingKey bindingKey = {0};
+  size_t bindingKeySize = prepareVtableBindingKey(pOperator, pOrgTbInfo, false, &bindingKey);
+  size_t inputTagCount = taosArrayGetSize(pInfo->cachedTagList);
+  SVtableSourceBinding binding = {0};
+  if (reuseVtableSourceBinding(pOperator, &bindingKey, bindingKeySize, &binding)) {
+    pUid = binding.uid;
+    sourceSuid = binding.suid;
+    pColArray = binding.cols;
+    pBlockColArray = binding.slots;
+    goto setSingleSource;
+  }
   const char* name = strchr(pOrgTbInfo->tbName, '.') + 1;
   if (streamAlign && node->alignSeedMode) {
     code = getAlignSourceState(pInfo, isNewScanParam(pParam), name, strlen(name) + 1, &state);
@@ -4079,6 +4238,7 @@ static int32_t createVTableScanInfoFromParam(SOperatorInfo* pOperator) {
     case TSDB_CHILD_TABLE:
     case TSDB_VIRTUAL_CHILD_TABLE:
       schema = &source->stable.me.stbEntry.schemaRow;
+      sourceSuid = source->stable.me.uid;
       break;
     case TSDB_NORMAL_TABLE:
     case TSDB_VIRTUAL_NORMAL_TABLE:
@@ -4090,17 +4250,7 @@ static int32_t createVTableScanInfoFromParam(SOperatorInfo* pOperator) {
       goto _return;
   }
 
-  pListInfo->oneTableForEachGroup = true;
-  taosHashClear(pListInfo->map);
-  taosArrayClear(pListInfo->pTableList);
-
-  uint64_t      pUid = source->table.me.uid;
-  STableKeyInfo info = {.groupId = 0, .uid = pUid};
-  int32_t       tableIdx = 0;
-  code = taosHashPut(pListInfo->map, &pUid, sizeof(uint64_t), &tableIdx, sizeof(int32_t));
-  QUERY_CHECK_CODE(code, lino, _return);
-  QUERY_CHECK_NULL(taosArrayPush(pListInfo->pTableList, &info), code, lino, _return, terrno);
-  qDebug("add dynamic table scan uid:%" PRIu64 ", %s", info.uid, GET_TASKID(pTaskInfo));
+  pUid = source->table.me.uid;
 
   pColArray = taosArrayInit(schema->nCols, sizeof(SColIdPair));
   QUERY_CHECK_NULL(pColArray, code, lino, _return, terrno);
@@ -4249,6 +4399,17 @@ static int32_t createVTableScanInfoFromParam(SOperatorInfo* pOperator) {
   taosArrayRemoveDuplicate(pColArray, compareColIdPair, NULL);
   taosArrayRemoveDuplicate(pBlockColArray, compareColIdSlotIdPair, NULL);
 
+  // TAG values are statement input. Keep only physical data-column mappings.
+  if (inputTagCount == taosArrayGetSize(pInfo->cachedTagList) &&
+      (source->table.me.type == TSDB_CHILD_TABLE || source->table.me.type == TSDB_NORMAL_TABLE)) {
+    binding = (SVtableSourceBinding){.uid = pUid, .suid = sourceSuid, .cols = pColArray,
+                                     .slots = pInfo->pBlockColMap};
+    cacheVtableSourceBinding(pOperator, &bindingKey, bindingKeySize, &binding);
+  }
+
+setSingleSource:
+  code = setVtableSourceUid(pListInfo, pUid, 0);
+  QUERY_CHECK_CODE(code, lino, _return);
   code = initQueryTableDataCondWithColArray(&pInfo->base.cond, &pInfo->base.orgCond, &pInfo->base.readHandle, pColArray);
   QUERY_CHECK_CODE(code, lino, _return);
   int8_t initialScanFlag = initialVtableScanFlag(pInfo);
@@ -4300,10 +4461,7 @@ static int32_t createVTableScanInfoFromParam(SOperatorInfo* pOperator) {
     pInfo->scanTimes = 0;
     pInfo->base.scanFlag = initialScanFlag;
   }
-  pInfo->base.cond.suid =
-      (source->table.me.type == TSDB_CHILD_TABLE || source->table.me.type == TSDB_VIRTUAL_CHILD_TABLE)
-          ? source->stable.me.uid
-          : 0;
+  pInfo->base.cond.suid = sourceSuid;
   pInfo->currentGroupId = 0;
   pInfo->ignoreTag = true;
 
@@ -5749,6 +5907,10 @@ static int32_t mergeVtickBlock(STableScanInfo* pInfo, const SSDataBlock* pBlock,
 }
 
 static void clearVstbBatchDynamicTableScanInfo(STableScanInfo* pInfo) {
+  pInfo->batchReturnsSourceIndex = false;
+  if (pInfo->pBatchColMap != NULL) {
+    (void)closeActiveVtableReader(pInfo);
+  }
   taosMemoryFreeClear(pInfo->lastSampleTs);
   if (pInfo->pBatchColMap) {
     for (int32_t i = 0; i < taosArrayGetSize(pInfo->pBatchColMap); i++) {
@@ -5888,7 +6050,7 @@ static int32_t doVstbBatchDynamicTableScanNext(SOperatorInfo* pOperator, SSDataB
       QUERY_CHECK_CODE(code, lino, _end);
     }
 
-    res->info.id.groupId = pInfo->cachedGroupId;
+    res->info.id.groupId = pInfo->batchReturnsSourceIndex ? (uint64_t)pInfo->currentBatchIdx + 1 : pInfo->cachedGroupId;
     pInfo->pResBlock = res;
     // This is the block the operator publishes, and it was just rebuilt for this table, so the
     // refill template has to follow it. `res` is still ours here.
@@ -5945,6 +6107,7 @@ static int32_t doDynamicTableScanNext(SOperatorInfo* pOperator, ETableScanDynTyp
       break;
     }
     case DYN_TYPE_VSTB_BATCH_SCAN:
+    case DYN_TYPE_VSTB_SOURCE_BATCH_SCAN:
       code = doVstbBatchDynamicTableScanNext(pOperator, ppRes);
       QUERY_CHECK_CODE(code, lino, _end);
       break;
@@ -6469,6 +6632,51 @@ static void forceCloseTableScanReader(STableScanBase* pBase) {
   }
 }
 
+static void forgetCachedTableScanReader(STableScanInfo* pInfo, void* reader) {
+  if (pInfo->readerCache == NULL || reader == NULL) return;
+
+  while (true) {
+    void*    pIter = taosHashIterate(pInfo->readerCache, NULL);
+    uint64_t uid = 0;
+    bool     found = false;
+    while (pIter != NULL) {
+      void** pCached = (void**)pIter;
+      if (pCached != NULL && *pCached == reader) {
+        size_t keyLen = 0;
+        void*  key = taosHashGetKey(pIter, &keyLen);
+        if (key != NULL && keyLen == sizeof(uid)) {
+          uid = *(uint64_t*)key;
+          found = true;
+        }
+        taosHashCancelIterate(pInfo->readerCache, pIter);
+        break;
+      }
+      pIter = taosHashIterate(pInfo->readerCache, pIter);
+    }
+    if (!found) return;
+    int32_t code = taosHashRemove(pInfo->readerCache, &uid, sizeof(uid));
+    if (code != TSDB_CODE_SUCCESS && code != TSDB_CODE_NOT_FOUND) {
+      qError("failed to remove cached vtable reader, uid:%" PRIu64 " since %s", uid, tstrerror(code));
+      return;
+    }
+  }
+}
+
+static int32_t closeActiveVtableReader(STableScanInfo* pInfo) {
+  if (pInfo->base.dataReader == NULL) {
+    invalidateReaderCostBaseline(&pInfo->base);
+    return TSDB_CODE_SUCCESS;
+  }
+  forgetCachedTableScanReader(pInfo, pInfo->base.dataReader);
+  int32_t code = closeTableScanReader(&pInfo->base);
+  if (code != TSDB_CODE_SUCCESS) {
+    qError("failed to flush active vtable scan reader before close since %s", tstrerror(code));
+    forceCloseTableScanReader(&pInfo->base);
+    return code;
+  }
+  invalidateReaderCostBaseline(&pInfo->base);
+  return TSDB_CODE_SUCCESS;
+}
 
 void qFinishReaderGroupRead(qTaskInfo_t task) {
   TD_SEAM_VOID(qFinishReaderGroupRead, void (*)(qTaskInfo_t), (task));
@@ -6573,6 +6781,7 @@ static void cleanReaderForVTable(STableScanInfo* pInfo){
 
 static void destroyTableScanOperatorInfo(void* param) {
   STableScanInfo* pTableScanInfo = (STableScanInfo*)param;
+  taosHashCleanup(pTableScanInfo->pVtableSourceBindings);
   destroyStreamScanBatch(pTableScanInfo);
   clearReaderGroupOutput(pTableScanInfo);
   streamTagLookupDestroy(pTableScanInfo->pTagLookupPlan);
@@ -6643,6 +6852,9 @@ static void initTemporalCarry(STableScanInfo* pInfo, const STableScanPhysiNode* 
 }
 
 static int32_t resetTableScanReader(STableScanInfo* pInfo, bool reuseReader) {
+  if (pInfo->pBatchColMap != NULL) {
+    clearVstbBatchDynamicTableScanInfo(pInfo);
+  }
   if (reuseReader || pInfo->virtualStableScan) {
     return TSDB_CODE_SUCCESS;
   }
