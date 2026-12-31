@@ -26,6 +26,20 @@ static SHashObj    *gCqReportHash = NULL;
 static TdThreadMutex gCqReportLock;
 static bool         gCqReportReady = false;
 
+#ifdef BUILD_TEST_SEAM
+// The test and mnode worker share this hook. Install and clear it only
+// when no CQ table metadata request is in flight. Clear it on scope exit
+// before the context expires. The hook borrows the request body and uses
+// rpcMallocCont for any response body, which the caller frees.
+static MndCqTableMetaRpcFn gCqTableMetaRpc = NULL;
+static void *gCqTableMetaRpcContext = NULL;
+
+void mndCqTestSetTableMetaRpc(MndCqTableMetaRpcFn callback, void *context) {
+  gCqTableMetaRpc = callback;
+  gCqTableMetaRpcContext = context;
+}
+#endif
+
 static bool mndCqValidName(const char *name, size_t capacity) {
   return name != NULL && name[0] != '\0' && memchr(name, '\0', capacity) != NULL;
 }
@@ -1002,6 +1016,18 @@ static int32_t mndCqMapLocalTableMetaError(int32_t code) {
   return code;
 }
 
+static int32_t mndCqSendTableMetaReq(SMnode *mnode, SEpSet *epSet, SRpcMsg *req, SRpcMsg *rsp) {
+#ifdef BUILD_TEST_SEAM
+  if (gCqTableMetaRpc != NULL) {
+    int32_t code = gCqTableMetaRpc(req, rsp, gCqTableMetaRpcContext);
+    rpcFreeCont(req->pCont);
+    req->pCont = NULL;
+    return code;
+  }
+#endif
+  return rpcSendRecvWithTimeout(mnode->msgCb.clientRpc, epSet, req, rsp, NULL, tsStatusSRTimeoutMs);
+}
+
 static int32_t mndCqValidateLocalTableBinding(SMnode *mnode, const SCqSourceBinding *binding,
                                               SSHashObj *pDbVgroups, int64_t *ownerId) {
   if (mnode == NULL || binding == NULL || pDbVgroups == NULL || ownerId == NULL) {
@@ -1038,7 +1064,7 @@ static int32_t mndCqValidateLocalTableBinding(SMnode *mnode, const SCqSourceBind
   }
 
   SRpcMsg rsp = {0};
-  code = rpcSendRecvWithTimeout(mnode->msgCb.clientRpc, &epSet, &req, &rsp, NULL, tsStatusSRTimeoutMs);
+  code = mndCqSendTableMetaReq(mnode, &epSet, &req, &rsp);
   if (code == 0) code = rsp.code;
 
   STableMetaRsp meta = {0};
