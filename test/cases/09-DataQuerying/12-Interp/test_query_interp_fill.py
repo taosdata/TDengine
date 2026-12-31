@@ -15,6 +15,9 @@
 
 # -*- coding: utf-8 -*-
 from new_test_framework.utils.eutil import findTaosdLog
+from new_test_framework.utils.log_reader import LogReader
+from new_test_framework.utils.srvCtl import sc
+from new_test_framework.utils.sql import ci_scaled_retry
 from new_test_framework.utils.streamUtil import StreamItem, tdStream
 from new_test_framework.utils import tdLog, tdSql, etool, tdCom
 from new_test_framework.utils.common import TDCom, tdCom
@@ -27,6 +30,7 @@ import subprocess
 import random
 import queue
 import threading
+import time
 
 ROUND: int = 500
 
@@ -1436,6 +1440,123 @@ class TestInterpFill:
                 f"check_rows={check_rows}, limit={scan_limit}"
             )
 
+    def next_scan_evidence(self, logs, sql, inst, has_exchange):
+        start_re = re.compile(
+            r"\bQID:(0x[0-9a-f]+), [^\n]*\bTID:(0x[0-9a-f]+), "
+            r"EID:\d+ processQuery start, [^\n]*type:(query|merge-query), "
+            rf"[^\n]*SQL:{re.escape(sql)}, code:0x0,"
+        )
+        starts = [list(start_re.finditer(log)) for log in logs]
+        qids = {start[1] for file_starts in starts for start in file_starts}
+        assert len(qids) <= 1, f"multiple QIDs for FILL(NEXT): {qids}"
+        rotation_re = re.compile(r"\bnew log file:[01] is opened\b")
+        rotations = sum(len(rotation_re.findall(log)) for log in logs)
+        assert rotations <= 1, "logs rotated more than once during NEXT query"
+        rotated = rotations == 1
+        if not qids:
+            return None, rotated, "missing exact SQL start"
+
+        qid = next(iter(qids))
+        qid_re = re.compile(rf"\bQID:{qid}\b")
+        rotated |= sum(bool(qid_re.search(log)) for log in logs) > 1
+        scan_tids = {
+            start[2]
+            for file_starts in starts
+            for start in file_starts
+            if start[3] == "query"
+        }
+        assert len(scan_tids) <= 1, f"{qid} multiple scan tasks: {scan_tids}"
+        if not scan_tids:
+            return qid, rotated, "missing vnode query task start"
+
+        tid = next(iter(scan_tids))
+        task = f"TID:{tid} QID:{qid}"
+        stop_re = re.compile(
+            rf"\b{task}, tsdbReaderStepDone, step: NEXT done, "
+            rf"notifyTs: -?\d+, window\.skey: {inst + 1}\b"
+        )
+        batch_re = re.compile(rf"\b{task} task suspended, (\d+) rows\b")
+        eof_re = re.compile(
+            rf"\bQID:{qid}, [^\n]*\bTID:{tid}, "
+            r"EID:\d+ qExecTask end with empty res,"
+        )
+        summary_re = re.compile(
+            rf"\b{task} :cost summary:[^\n]*check rows:(\d+)"
+        )
+        complete = False
+        for log, file_starts in zip(logs, starts):
+            stop = stop_re.search(log)
+            if stop is None:
+                continue
+            tail = log[stop.end():]
+            if has_exchange:
+                batches = list(batch_re.finditer(tail))
+                # A confirmed violation takes precedence over rotation.
+                assert all(int(batch[1]) == 0 for batch in batches), (
+                    f"{task} produced rows after NEXT done: "
+                    f"{[batch[1] for batch in batches]}"
+                )
+                eof = eof_re.search(tail)
+                if not batches or eof is None or eof.start() < batches[0].end():
+                    continue
+                tail = tail[eof.end():]
+
+            summary = summary_re.search(tail)
+            if summary is None:
+                continue
+            if not has_exchange:
+                assert int(summary[1]) < 50000, (
+                    f"{task} local NEXT scan checked {summary[1]} rows"
+                )
+            if any(start[3] == "query" and start.end() < stop.start()
+                   for start in file_starts):
+                complete = True
+
+        missing = f"{task} missing ordered NEXT stop and scan completion"
+        return qid, rotated, "" if complete else missing
+
+    def check_next_scan_stopped(self, sql, inst, next_ref, has_exchange):
+        log_dir = sc.dnodeLogPath(1)
+        first_qid = None
+        for attempt in range(2):
+            # LogReader's file enumeration does not order entries globally.
+            readers = [
+                LogReader([os.path.join(log_dir, f"taosdlog.{slot}")])
+                for slot in range(2)
+            ]
+            tdSql.query(sql, queryTimes=1)
+            tdSql.checkRows(1)
+            tdSql.checkData(0, 0, inst)
+            tdSql.checkData(0, 1, True)
+            assert tdSql.queryResult[0][2] == next_ref, (
+                "fill(next) did not take the next-extension reference row"
+            )
+
+            logs = ["", ""]
+            deadline = time.monotonic() + ci_scaled_retry(5)
+            while True:
+                # The second sweep catches a rotation into either file
+                # during the first sweep without waiting for logs to go idle.
+                for _ in range(2):
+                    for slot, reader in enumerate(readers):
+                        logs[slot] += reader.read()
+                qid, rotated, missing = self.next_scan_evidence(
+                    logs, sql, inst, has_exchange
+                )
+                assert qid is None or qid != first_qid, (
+                    f"NEXT reused QID {qid} after log rotation"
+                )
+                if rotated:
+                    break
+                if not missing:
+                    return
+                assert time.monotonic() < deadline, f"{sql}: {missing}"
+                time.sleep(0.1)
+
+            assert attempt == 0, f"logs rotated again while checking {sql}"
+            first_qid = qid
+            tdLog.info(f"Log rotation during NEXT query {qid}; sampling again")
+
     def test_ext_window_early_stop(self):
         """Interp early-stop on the prev/next external-reader segments
 
@@ -1445,16 +1566,15 @@ class TestInterpFill:
 
         1. fill(next) on a single-instant range with no exact row: the fill
            reference is the first row after the instant, which lives in the
-           NEXT extension. The reader reaches it in the EXTERNAL_ROWS_NEXT
-           step; tsdbReaderStepDone must finalize the reader to
-           EXTERNAL_ROWS_DONE (asserted via the "step: NEXT done" tsdb debug
-           marker) instead of leaving it stuck at NEXT + currentStepDone.
+           NEXT extension. Confirm that the scan task receives the NEXT
+           stop notification and completes. With Exchange, require a new
+           scan batch with zero rows and an empty result at completion.
         2. fill(prev) on the same instant: the reference is the closest row
            in the PREV extension; the prev segment must stop at that row
            rather than draining the whole pre-range region.
 
-        Both assert the result value against the bounding row and bound the
-        scan cost with explain analyze check_rows.
+        Both check the output row against the bounding row. Keep scan-row
+        limits for local NEXT and for PREV.
 
         Catalog:
             - Query:Interp
@@ -1468,10 +1588,13 @@ class TestInterpFill:
             - 2026-11-04 Tony Zhang cover flushed STT data
 
         """
+        self.do_ext_window_early_stop()
+
+    def do_ext_window_early_stop(self):
         tdSql.execute("use fill_interp_test")
         # Exercise STT cursors even when all benchmark data fits in memory.
         tdSql.execute("flush database fill_interp_test")
-        # the prev/next finalize markers are emitted by the tsdb reader
+        # The NEXT stop marker is emitted by the TSDB reader.
         tdSql.execute("alter dnode 1 'tsdbDebugFlag 135'")
         try:
             # Work relative to the first row so the test is timezone
@@ -1486,41 +1609,15 @@ class TestInterpFill:
             tdSql.query(f"select v from ctb0 where ts = {inst + 500}")
             next_ref = tdSql.queryResult[0][0]
 
-            # fill(next): reference in NEXT, then NEXT -> DONE.
-            next_done_base = findTaosdLog(
-                "step: NEXT done", retry=1
-            )
             sql = (
                 "select cast(_irowts as bigint), _isfilled, "
                 f"interp(v) from ctb0 range({inst}) fill(next)"
             )
             tdSql.query(f"explain {sql}")
-            has_exchange = any(
-                "Exchange" in str(row[0])
-                for row in tdSql.queryResult
-            )
-            # One bounded remote fetch can already be in flight.
-            scan_limit = 65536 if has_exchange else 50000
-            tdSql.query(sql)
-            tdSql.checkRows(1)
-            tdSql.checkData(0, 0, inst)
-            tdSql.checkData(0, 1, True)
-            assert tdSql.queryResult[0][2] == next_ref, (
-                "fill(next) did not take the next-extension reference row"
-            )
-
-            check_rows = self.get_table_scan_check_rows(sql)
-            assert (
-                check_rows <= scan_limit
-                if has_exchange
-                else check_rows < scan_limit
-            ), (
-                "next-extension scan was not stopped early, "
-                f"check_rows={check_rows}, limit={scan_limit}"
-            )
-            assert (
-                findTaosdLog("step: NEXT done") > next_done_base
-            ), "NEXT step did not finalize"
+            plan = [str(row[0]) for row in tdSql.queryResult]
+            assert sum("-> Table Scan " in line for line in plan) == 1, plan
+            has_exchange = any("Exchange" in line for line in plan)
+            self.check_next_scan_stopped(sql, inst, next_ref, has_exchange)
 
             # fill(prev): stop after the PREV reference is resolved.
             sql = (
@@ -1535,6 +1632,7 @@ class TestInterpFill:
                 "fill(prev) did not take the prev-extension reference row"
             )
 
+            scan_limit = 65536 if has_exchange else 50000
             check_rows = self.get_table_scan_check_rows(sql)
             assert (
                 check_rows <= scan_limit
@@ -1546,6 +1644,7 @@ class TestInterpFill:
             )
         finally:
             tdSql.execute("alter dnode 1 'tsdbDebugFlag 131'")
+        tdLog.info("external window early stop .......... [passed]")
 
     def get_scan_operator_type(self, sql: str) -> str:
         """Run `explain` and return 'merge' if the scan is a Table Merge Scan,
