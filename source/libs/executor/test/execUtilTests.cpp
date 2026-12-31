@@ -45840,3 +45840,251 @@ TEST(DynQueryCtrlVtbRpcTest, LateUseDbRspAfterOperatorDestroyOnlyTouchesContext)
   EXPECT_EQ(TSDB_CODE_SUCCESS, request->fp(request->param, &buf, TSDB_CODE_SUCCESS));
   destroySendMsgInfo(request);
 }
+
+extern "C" int32_t dataInserterTestBuildDbVgInfoMap(void* clientRpc, const char* dbFName, SUseDbOutput* output);
+extern "C" int32_t dataInserterTestGetDbVgInfo(const char* dbFName, int32_t repeat, SDBVgInfo** ppDbVgInfo,
+                                               int32_t* pCacheSize);
+
+namespace {
+
+// Insert-into-stable resolves the target database's vgroups through TDMT_MND_GET_DB_INFO.
+// Regression coverage for 7275729694: an MNode error response used to be swallowed by the
+// callback, leaving the waiter to call queryBuildUseDbOutput() with a NULL rsp and free the
+// uninitialized output->dbVgroup pointer in freeUseDbOutput_tmp().
+int32_t gInserterUseDbRspCode = TSDB_CODE_SUCCESS;
+int32_t gInserterUseDbSendCount = 0;
+
+void initInserterUseDbMnodeEpset(void* dnode) {
+  gExecInfoInit(dnode, nullptr, [](void*, SEpSet* pEpSet) {
+    pEpSet->numOfEps = 1;
+    pEpSet->inUse = 0;
+    pEpSet->eps[0].port = 6031;
+    tstrncpy(pEpSet->eps[0].fqdn, "mnode-current", sizeof(pEpSet->eps[0].fqdn));
+  });
+}
+
+int32_t buildInserterUseDbRspBuf(void** ppBuf, int32_t* pLen) {
+  *ppBuf = nullptr;
+  *pLen = 0;
+  SUseDbRsp rsp = {};
+  tstrncpy(rsp.db, "1.db", sizeof(rsp.db));
+  rsp.uid = 4838;
+  rsp.vgVersion = 1;
+  rsp.hashMethod = 1;
+  rsp.pVgroupInfos = taosArrayInit(1, sizeof(SVgroupInfo));
+  if (rsp.pVgroupInfos == nullptr) {
+    return TSDB_CODE_OUT_OF_MEMORY;
+  }
+  SVgroupInfo vg = {};
+  vg.vgId = 2;
+  vg.hashBegin = 0;
+  vg.hashEnd = 0xFFFFFFFFu;
+  vg.epSet.numOfEps = 1;
+  vg.epSet.inUse = 0;
+  vg.epSet.eps[0].port = 6030;
+  tstrncpy(vg.epSet.eps[0].fqdn, "vg-ep", sizeof(vg.epSet.eps[0].fqdn));
+  vg.numOfTable = 3;
+  if (taosArrayPush(rsp.pVgroupInfos, &vg) == nullptr) {
+    tFreeSUsedbRsp(&rsp);
+    return TSDB_CODE_OUT_OF_MEMORY;
+  }
+  rsp.vgNum = 1;
+
+  int32_t code = TSDB_CODE_SUCCESS;
+  int32_t len = tSerializeSUseDbRsp(nullptr, 0, &rsp);
+  if (len > 0) {
+    void* buf = taosMemoryCalloc(1, len);
+    if (buf == nullptr || tSerializeSUseDbRsp(buf, len, &rsp) != len) {
+      taosMemoryFree(buf);
+      code = TSDB_CODE_INVALID_MSG;
+    } else {
+      *ppBuf = buf;
+      *pLen = len;
+    }
+  } else {
+    code = len < 0 ? len : TSDB_CODE_INVALID_MSG;
+  }
+  tFreeSUsedbRsp(&rsp);
+  return code;
+}
+
+int32_t inserterUseDbValidReplySend(void*, SEpSet*, int64_t*, SMsgSendInfo* message) {
+  ++gInserterUseDbSendCount;
+  void*   full = nullptr;
+  int32_t len = 0;
+  int32_t code = buildInserterUseDbRspBuf(&full, &len);
+  SDataBuf buf = {};
+  if (code == TSDB_CODE_SUCCESS) {
+    buf.len = len;
+    buf.pData = taosMemoryCalloc(1, len);
+    if (buf.pData == nullptr) {
+      code = TSDB_CODE_OUT_OF_MEMORY;
+    } else {
+      memcpy(buf.pData, full, len);
+    }
+  }
+  (void)message->fp(message->param, &buf, code);
+  taosMemoryFree(full);
+  destroySendMsgInfo(message);
+  return TSDB_CODE_SUCCESS;
+}
+
+int32_t inserterUseDbTruncatedReplySend(void*, SEpSet*, int64_t*, SMsgSendInfo* message) {
+  ++gInserterUseDbSendCount;
+  void*   full = nullptr;
+  int32_t len = 0;
+  int32_t code = buildInserterUseDbRspBuf(&full, &len);
+  SDataBuf buf = {};
+  if (code == TSDB_CODE_SUCCESS) {
+    int32_t cut = len > 4 ? len - 4 : 1;
+    buf.len = cut;
+    buf.pData = taosMemoryCalloc(1, cut);
+    if (buf.pData == nullptr) {
+      code = TSDB_CODE_OUT_OF_MEMORY;
+    } else {
+      memcpy(buf.pData, full, cut);
+    }
+  }
+  (void)message->fp(message->param, &buf, code);
+  taosMemoryFree(full);
+  destroySendMsgInfo(message);
+  return TSDB_CODE_SUCCESS;
+}
+
+int32_t inserterUseDbErrorReplySend(void*, SEpSet*, int64_t*, SMsgSendInfo* message) {
+  ++gInserterUseDbSendCount;
+  SDataBuf buf = {};
+  (void)message->fp(message->param, &buf, gInserterUseDbRspCode);
+  destroySendMsgInfo(message);
+  return TSDB_CODE_SUCCESS;
+}
+
+int32_t inserterUseDbSendFailure(void*, SEpSet*, int64_t*, SMsgSendInfo* message) {
+  ++gInserterUseDbSendCount;
+  // asyncSendMsgToServer owns the send info and frees it when sending fails; the
+  // callback is not invoked on this path.
+  destroySendMsgInfo(message);
+  return gInserterUseDbRspCode;
+}
+
+}  // namespace
+
+TEST(InsertUseDbRpcTest, MndErrorPropagatesAndCleansUpSafely) {
+  ExecInfoGuard guard;
+  initInserterUseDbMnodeEpset(reinterpret_cast<void*>(0x1));
+  gInserterUseDbRspCode = TSDB_CODE_MND_DB_NOT_EXIST;
+  gInserterUseDbSendCount = 0;
+  Stub stub;
+  stub.set(asyncSendMsgToServer, inserterUseDbErrorReplySend);
+  int32_t cacheSize = -1;
+  EXPECT_EQ(TSDB_CODE_MND_DB_NOT_EXIST, dataInserterTestGetDbVgInfo("1.db", 1, nullptr, &cacheSize));
+  stub.reset(asyncSendMsgToServer);
+  EXPECT_EQ(1, gInserterUseDbSendCount);
+  EXPECT_EQ(0, cacheSize);
+}
+
+TEST(InsertUseDbRpcTest, BrokenLinkMapsToNetworkError) {
+  ExecInfoGuard guard;
+  initInserterUseDbMnodeEpset(reinterpret_cast<void*>(0x1));
+  gInserterUseDbRspCode = TSDB_CODE_RPC_BROKEN_LINK;
+  gInserterUseDbSendCount = 0;
+  Stub stub;
+  stub.set(asyncSendMsgToServer, inserterUseDbErrorReplySend);
+  int32_t cacheSize = -1;
+  EXPECT_EQ(TSDB_CODE_RPC_NETWORK_ERROR, dataInserterTestGetDbVgInfo("1.db", 1, nullptr, &cacheSize));
+  stub.reset(asyncSendMsgToServer);
+  EXPECT_EQ(1, gInserterUseDbSendCount);
+  EXPECT_EQ(0, cacheSize);
+}
+
+TEST(InsertUseDbRpcTest, SendSyncFailurePropagatesCode) {
+  ExecInfoGuard guard;
+  initInserterUseDbMnodeEpset(reinterpret_cast<void*>(0x1));
+  gInserterUseDbRspCode = TSDB_CODE_RPC_NETWORK_UNAVAIL;
+  gInserterUseDbSendCount = 0;
+  Stub stub;
+  stub.set(asyncSendMsgToServer, inserterUseDbSendFailure);
+  int32_t cacheSize = -1;
+  EXPECT_EQ(TSDB_CODE_RPC_NETWORK_UNAVAIL, dataInserterTestGetDbVgInfo("1.db", 1, nullptr, &cacheSize));
+  stub.reset(asyncSendMsgToServer);
+  EXPECT_EQ(1, gInserterUseDbSendCount);
+  EXPECT_EQ(0, cacheSize);
+}
+
+TEST(InsertUseDbRpcTest, DeserializeFailureIsSafe) {
+  ExecInfoGuard guard;
+  initInserterUseDbMnodeEpset(reinterpret_cast<void*>(0x1));
+  void*   full = nullptr;
+  int32_t len = 0;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, buildInserterUseDbRspBuf(&full, &len));
+  ASSERT_GT(len, 4);
+  int32_t cut = len - 4;
+  SUseDbRsp probe = {};
+  int32_t   expected = tDeserializeSUseDbRsp(full, cut, &probe);
+  tFreeSUsedbRsp(&probe);
+  taosMemoryFree(full);
+  ASSERT_NE(TSDB_CODE_SUCCESS, expected);
+
+  gInserterUseDbSendCount = 0;
+  Stub stub;
+  stub.set(asyncSendMsgToServer, inserterUseDbTruncatedReplySend);
+  int32_t cacheSize = -1;
+  EXPECT_EQ(expected, dataInserterTestGetDbVgInfo("1.db", 1, nullptr, &cacheSize));
+  stub.reset(asyncSendMsgToServer);
+  EXPECT_EQ(1, gInserterUseDbSendCount);
+  EXPECT_EQ(0, cacheSize);
+}
+
+TEST(InsertUseDbRpcTest, SuccessBuildsVgInfo) {
+  ExecInfoGuard guard;
+  initInserterUseDbMnodeEpset(reinterpret_cast<void*>(0x1));
+  gInserterUseDbSendCount = 0;
+  Stub stub;
+  stub.set(asyncSendMsgToServer, inserterUseDbValidReplySend);
+  SUseDbOutput output = {};
+  EXPECT_EQ(TSDB_CODE_SUCCESS, dataInserterTestBuildDbVgInfoMap(reinterpret_cast<void*>(0x1), "1.db", &output));
+  stub.reset(asyncSendMsgToServer);
+  EXPECT_EQ(1, gInserterUseDbSendCount);
+  ASSERT_NE(nullptr, output.dbVgroup);
+  EXPECT_EQ(4838, output.dbId);
+  ASSERT_NE(nullptr, output.dbVgroup->vgArray);
+  EXPECT_EQ(1, (int32_t)taosArrayGetSize(output.dbVgroup->vgArray));
+  ASSERT_NE(nullptr, output.dbVgroup->vgHash);
+  EXPECT_EQ(1, (int32_t)taosHashGetSize(output.dbVgroup->vgHash));
+  SVgroupInfo* vg = static_cast<SVgroupInfo*>(taosArrayGet(output.dbVgroup->vgArray, 0));
+  ASSERT_NE(nullptr, vg);
+  EXPECT_EQ(2, vg->vgId);
+  EXPECT_STREQ("vg-ep", vg->epSet.eps[0].fqdn);
+  freeVgInfo(output.dbVgroup);
+}
+
+TEST(InsertUseDbRpcTest, CachedEntrySkipsRpc) {
+  ExecInfoGuard guard;
+  initInserterUseDbMnodeEpset(reinterpret_cast<void*>(0x1));
+  gInserterUseDbSendCount = 0;
+  Stub stub;
+  stub.set(asyncSendMsgToServer, inserterUseDbValidReplySend);
+  SDBVgInfo* dbInfo = nullptr;
+  int32_t    cacheSize = -1;
+  EXPECT_EQ(TSDB_CODE_SUCCESS, dataInserterTestGetDbVgInfo("1.db", 2, &dbInfo, &cacheSize));
+  stub.reset(asyncSendMsgToServer);
+  EXPECT_EQ(1, gInserterUseDbSendCount);
+  EXPECT_EQ(1, cacheSize);
+  ASSERT_NE(nullptr, dbInfo);
+  ASSERT_NE(nullptr, dbInfo->vgArray);
+  EXPECT_EQ(1, (int32_t)taosArrayGetSize(dbInfo->vgArray));
+  freeVgInfo(dbInfo);
+}
+
+TEST(InsertUseDbRpcTest, MnodeUnavailableIsSafe) {
+  ExecInfoGuard guard;
+  gExecInfo = SGlobalExecInfo{};
+  gInserterUseDbSendCount = 0;
+  Stub stub;
+  stub.set(asyncSendMsgToServer, inserterUseDbValidReplySend);
+  int32_t cacheSize = -1;
+  EXPECT_EQ(TSDB_CODE_APP_ERROR, dataInserterTestGetDbVgInfo("1.db", 1, nullptr, &cacheSize));
+  stub.reset(asyncSendMsgToServer);
+  EXPECT_EQ(0, gInserterUseDbSendCount);
+  EXPECT_EQ(0, cacheSize);
+}
