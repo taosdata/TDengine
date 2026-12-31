@@ -192,7 +192,7 @@ class TestStmtBasic:
         stablename = 'log'
         try:
             conn.execute("drop database if exists %s" % dbname)
-            conn.execute("create database if not exists %s PRECISION 'us' "  % dbname)
+            conn.execute("create database if not exists %s PRECISION 'us' KEEP 36500 "  % dbname)
             conn.select_db(dbname)
             conn.execute("create table if not exists %s(ts timestamp, bo bool, nil tinyint, ti tinyint, si smallint, ii int,\
                 bi bigint, tu tinyint unsigned, su smallint unsigned, iu int unsigned, bu bigint unsigned, \

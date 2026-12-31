@@ -25,7 +25,7 @@ class TestCreateStbKeep:
     def prepare_database(self):
         tdLog.info(f"prepare database")
         tdSql.execute("DROP DATABASE IF EXISTS test")
-        tdSql.execute("CREATE DATABASE IF NOT EXISTS test")
+        tdSql.execute("CREATE DATABASE IF NOT EXISTS test", use_server_keep=True)
         tdSql.execute("USE test")
 
 
@@ -80,7 +80,7 @@ class TestCreateStbKeep:
     def check_child_table_with_keep(self):
         tdLog.info(f"check child table with keep")
         tdSql.execute("USE test")
-        tdSql.execute("CREATE DATABASE db")
+        tdSql.execute("CREATE DATABASE db", use_server_keep=True)
         tdSql.execute("USE db")
         tdSql.execute("CREATE STABLE stb (ts TIMESTAMP, a INT, b FLOAT, c BINARY(10)) TAGS (e_id INT) KEEP 1d")
         tdSql.error(f"CREATE TABLE ctb USING stb TAGS (1) KEEP 1d",expectErrInfo="child table cannot set keep duration", fullMatched=False)
@@ -107,7 +107,7 @@ class TestCreateStbKeep:
 
     def check_stb_keep_ins_table(self):
         tdLog.info(f"check stb keep ins table")
-        tdSql.execute("CREATE DATABASE res_test")
+        tdSql.execute("CREATE DATABASE res_test", use_server_keep=True)
         tdSql.execute("USE res_test")
         tdSql.execute("CREATE STABLE stb (ts TIMESTAMP, a INT, b FLOAT, c BINARY(10)) TAGS (e_id INT)")
         tdSql.query("SELECT * FROM information_schema.ins_stables where db_name = 'res_test'")

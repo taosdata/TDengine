@@ -266,6 +266,22 @@ tdSql.query(f"select * from t where ts < {query_ts + 4 * 60000}")
 tdSql.checkRows(5)
 ```
 
+## 5.2 Test database retention
+
+By default, `tdSql.prepare()`, `tdSql.execute()` and `tdSql.query()` add `KEEP 36500` to a single `CREATE DATABASE` statement that omits both `KEEP` and `RETENTIONS`. Explicit options take precedence. An existing database reused with `IF NOT EXISTS` retains its settings. Direct driver calls, external tools and expected-error statements use the original SQL.
+
+For checks that depend on server defaults, including SHOW CREATE output, compact limits and timestamp rejection, request the server default on the specific creation call. For expiry tests, derive the data and expected boundaries from one time reference and the tested retention period.
+
+```python
+tdSql.prepare(dbname="defaults", use_server_keep=True)
+tdSql.execute("create database boundary precision 'ns'", use_server_keep=True)
+tdSql.execute("create database short_lived duration 1d keep 3d")
+```
+
+When a fixture writes historical timestamps outside this framework, set `KEEP 36500` on the original database creation statement or set `"keep": 36500` in taosBenchmark's `dbinfo`. A configuration with `"drop": "no"` reuses the database, so update the creating fixture instead.
+
+Set `TD_TEST_DB_KEEP_MODE=audit` to log candidate databases and call sites while sending the original SQL, or `TD_TEST_DB_KEEP_MODE=server` to disable automatic KEEP for the process. The default mode is `extended`. Neither mode changes explicit settings in driver calls or tool configurations.
+
 # 6. Add New Case to CI
 
 To add a new test case to the CI pipeline, include the case run command in the `test/ci/cases.task` file. For example:

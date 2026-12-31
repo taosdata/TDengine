@@ -76,7 +76,7 @@ class TestIntervalMore:
         tdLog.info("test auto-offset with an empty ts range (must not hang).")
         assert_supported_interval_hint_modes()
         tdSql.execute("drop database if exists auto_off")
-        tdSql.execute("create database auto_off keep 3650")
+        tdSql.execute("create database auto_off")
         tdSql.execute("use auto_off")
         tdSql.execute(
             "create stable stb (ts timestamp, col int) tags (t1 int)"

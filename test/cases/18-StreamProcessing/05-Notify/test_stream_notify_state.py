@@ -296,7 +296,7 @@ class TestStreamNotifyState:
             self.ensure_snode()
 
             tdSql.execute("drop database if exists test_stream_notify_state_single;")
-            tdSql.execute("create database test_stream_notify_state_single keep 3650;")
+            tdSql.execute("create database test_stream_notify_state_single;")
             tdSql.execute("use test_stream_notify_state_single;")
             tdSql.execute("create table ct0(ts timestamp, c1 int, v int);")
             tdSql.execute(
@@ -392,7 +392,7 @@ class TestStreamNotifyState:
             self.ensure_snode()
 
             tdSql.execute("drop database if exists test_stream_notify_state_multi;")
-            tdSql.execute("create database test_stream_notify_state_multi keep 3650;")
+            tdSql.execute("create database test_stream_notify_state_multi;")
             tdSql.execute("use test_stream_notify_state_multi;")
             tdSql.execute("create table ct0(ts timestamp, c1 int, c2 bool, v int);")
             tdSql.execute(
@@ -478,7 +478,7 @@ class TestStreamNotifyState:
             self.ensure_snode()
 
             tdSql.execute(f"drop database if exists {db_name};")
-            tdSql.execute(f"create database {db_name} keep 3650;")
+            tdSql.execute(f"create database {db_name};")
             tdSql.execute(f"use {db_name};")
             tdSql.execute("create table ct0(ts timestamp, c1 int, c2 int, v int);")
             tdSql.execute(
@@ -609,7 +609,7 @@ class TestStreamNotifyState:
             self.ensure_snode()
 
             tdSql.execute(f"drop database if exists {db_name};")
-            tdSql.execute(f"create database {db_name} keep 3650;")
+            tdSql.execute(f"create database {db_name};")
             tdSql.execute(f"use {db_name};")
             tdSql.execute("create table ct0(ts timestamp, c1 int, c2 int, c3 int, v int);")
             tdSql.execute(
@@ -738,7 +738,7 @@ class TestStreamNotifyState:
             self.ensure_snode()
 
             tdSql.execute(f"drop database if exists {db_name};")
-            tdSql.execute(f"create database {db_name} keep 3650;")
+            tdSql.execute(f"create database {db_name};")
             tdSql.execute(f"use {db_name};")
             tdSql.execute("create table ct0(ts timestamp, c1 int, c2 int, v int);")
             tdSql.execute(

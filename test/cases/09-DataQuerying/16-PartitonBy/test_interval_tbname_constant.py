@@ -22,7 +22,7 @@ class TestIntervalTbnameConstant:
 
     def do_interval_tbname_constant(self):
         tdSql.execute("drop database if exists interval_tbname_constant_ci")
-        tdSql.execute("create database interval_tbname_constant_ci keep 3650")
+        tdSql.execute("create database interval_tbname_constant_ci")
         tdSql.execute("use interval_tbname_constant_ci")
         tdSql.execute("create stable meters (ts timestamp, v int) tags (tag_id int)")
 

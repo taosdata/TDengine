@@ -206,7 +206,7 @@ class TestInsertDouble:
     #  ------- write timestamp ----------------
     #
     def do_write_timestamp(self):
-        tdSql.execute("create database test_insert_timestamp PRECISION 'ns';")
+        tdSql.execute("create database test_insert_timestamp PRECISION 'ns';", use_server_keep=True)
         tdSql.execute("use test_insert_timestamp;")
         tdSql.execute("create stable st(ts timestamp, c1 int) tags(id int);")
         tdSql.execute("create table test_t using st tags(1);")

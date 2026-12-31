@@ -106,7 +106,7 @@ class Test_Last:
         """
         dbname = "test_last_sma_null"
         tdSql.execute(f"drop database if exists {dbname}")
-        tdSql.execute(f"create database {dbname} duration 1 keep 3650 cachemodel 'none'")
+        tdSql.execute(f"create database {dbname} duration 1 cachemodel 'none'")
         tdSql.execute(f"use {dbname}")
         tdSql.execute("create table stb (ts timestamp, c_later int, c_all_null int, c_value int) tags (grp int)")
         tdSql.execute("create table ct0 using stb tags (1)")
@@ -165,7 +165,7 @@ class Test_Last:
         added_column_values = tuple(2000 + idx for idx in range(200))
 
         tdSql.execute(f"drop database if exists {dbname}")
-        tdSql.execute(f"create database {dbname} minrows 200 maxrows 200 duration 1 keep 3650 cachemodel 'none'")
+        tdSql.execute(f"create database {dbname} minrows 200 maxrows 200 duration 1 cachemodel 'none'")
         tdSql.execute(f"use {dbname}")
         tdSql.execute("create table stb (ts timestamp, c_value int) tags (grp int)")
         tdSql.execute("create table ct0 using stb tags (1)")
@@ -259,7 +259,7 @@ class Test_Last:
             - Tony Zhang, 2025/10/10, Created
 
         """
-        tdSql.execute("create database test_last_tag cachemodel 'both' keep 3650;")
+        tdSql.execute("create database test_last_tag cachemodel 'both';")
         tdSql.execute("use test_last_tag;")
         tdSql.execute("create table stb (ts timestamp, c1 int) tags (tag1 int, tag2 float)")
 
@@ -297,7 +297,7 @@ class Test_Last:
             - Tony zhang, 2025/10/10, created
 
         """
-        tdSql.execute("create database if not exists test_last_pk cachemodel 'both' keep 3650")
+        tdSql.execute("create database if not exists test_last_pk cachemodel 'both'")
         tdSql.execute("use test_last_pk")
         tdSql.execute("create table stb (ts timestamp,a int COMPOSITE key,b int,c int) tags(ta int,tb int,tc int)")
         tdSql.execute("create table aaat1 using stb tags(1,1,1)")

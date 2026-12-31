@@ -47,7 +47,7 @@ def expect_error(statement, fragments=None):
 
 
 def create_meter_table(db_name, table_name, rows=None):
-    execute(f"CREATE DATABASE IF NOT EXISTS {db_name} PRECISION 'ms' KEEP 3650")
+    execute(f"CREATE DATABASE IF NOT EXISTS {db_name} PRECISION 'ms'")
     execute(f"CREATE TABLE IF NOT EXISTS {db_name}.{table_name}(ts TIMESTAMP, current FLOAT, voltage INT, phase FLOAT)")
     rows = rows or []
     if rows:

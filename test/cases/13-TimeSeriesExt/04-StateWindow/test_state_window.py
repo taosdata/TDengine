@@ -252,7 +252,7 @@ class TestStateWindow:
 
     def check_multi_column_state_window_expr(self):
         tdSql.execute("drop database if exists test_multi_state_window_expr", show=True)
-        tdSql.execute("create database test_multi_state_window_expr keep 3650", show=True)
+        tdSql.execute("create database test_multi_state_window_expr", show=True)
         tdSql.execute("use test_multi_state_window_expr", show=True)
         tdSql.execute("create table ntb (ts timestamp, s1 int, s2 binary(10), v int)", show=True)
         tdSql.execute("""insert into ntb values
@@ -283,7 +283,7 @@ class TestStateWindow:
 
     def prepare_multi_column_state_window_invalid_env(self):
         tdSql.execute("drop database if exists test_multi_state_window_invalid", show=True)
-        tdSql.execute("create database test_multi_state_window_invalid keep 3650", show=True)
+        tdSql.execute("create database test_multi_state_window_invalid", show=True)
         tdSql.execute("use test_multi_state_window_invalid", show=True)
         tdSql.execute(
             "create table ntb (ts timestamp, s1 int, s2 bool, s3 binary(10), v double)",
@@ -339,7 +339,7 @@ class TestStateWindow:
 
     def check_multi_column_state_window_zeroth(self):
         tdSql.execute("drop database if exists test_multi_state_window_zeroth", show=True)
-        tdSql.execute("create database test_multi_state_window_zeroth keep 3650", show=True)
+        tdSql.execute("create database test_multi_state_window_zeroth", show=True)
         tdSql.execute("use test_multi_state_window_zeroth", show=True)
         tdSql.execute("create table ntb (ts timestamp, s1 int, s2 binary(10), v int)", show=True)
         tdSql.execute("""insert into ntb values
@@ -440,7 +440,7 @@ class TestStateWindow:
         
         tdLog.info("test state window start with null start")
         tdSql.execute("drop database if exists testdb")
-        tdSql.execute("create database if not exists testdb keep 3650", show=True)
+        tdSql.execute("create database if not exists testdb", show=True)
         tdSql.execute("use testdb")
         values = '''
                 ('2025-09-01 10:00:00', null,    20),
@@ -572,7 +572,7 @@ class TestStateWindow:
 
         """
         tdSql.execute("drop database if exists test_logic_state", show=True)
-        tdSql.execute("create database test_logic_state keep 3650", show=True)
+        tdSql.execute("create database test_logic_state", show=True)
         tdSql.execute("use test_logic_state", show=True)
         tdSql.execute("create table ntb (ts timestamp, c_int int, c_str varchar(10), v double)", show=True)
         tdSql.execute("""insert into ntb values

@@ -11,6 +11,7 @@
     "databases": [
         {
             "dbinfo": {
+                "keep": 36500,
                 "name": "dd",
                 "drop": "yes",
                 "precision": "ms",

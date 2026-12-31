@@ -391,19 +391,11 @@ class TestFq17UnsupportedOps(FederatedQueryVersionedMixin):
         cls._orig_tdsql_query_success_failed = tdSql.query_success_failed
         cls._orig_tdsql_querySuccessailed = tdSql.querySuccessailed
 
-        def _execute_no_retry(sql, queryTimes=10, show=False):
-            # Single-shot execute: no retry loop, no "Try to execute ... again" log.
-            tdSql.sql = sql
-            if show:
-                tdLog.info(sql)
-            try:
-                tdSql.affectedRows = tdSql.cursor.execute(sql)
-                return tdSql.affectedRows
-            except Exception as e:
-                raise Exception(repr(e))
+        def _execute_no_retry(sql, queryTimes=10, show=False, *, use_server_keep=False):
+            return cls._orig_tdsql_execute(sql, queryTimes=1, show=show, use_server_keep=use_server_keep)
 
         def _query_no_retry(sql, row_tag=None, queryTimes=10,
-                            count_expected_res=None, show=False, exit=True):
+                            count_expected_res=None, show=False, exit=True, *, use_server_keep=False):
             return cls._orig_tdsql_query(
                 sql,
                 row_tag=row_tag,
@@ -411,6 +403,7 @@ class TestFq17UnsupportedOps(FederatedQueryVersionedMixin):
                 count_expected_res=count_expected_res,
                 show=show,
                 exit=exit,
+                use_server_keep=use_server_keep,
             )
 
         def _query_success_failed_no_retry(sql, row_tag=None, queryTimes=10,

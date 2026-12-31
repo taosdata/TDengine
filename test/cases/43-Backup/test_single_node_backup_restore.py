@@ -296,7 +296,7 @@ class TestSingleNodeBackupRestore(SingleNodeBackupRestoreBase):
 
     def do_legacy_full_restore(self, password):
         tdSql.execute("DROP DATABASE IF EXISTS restore_legacy")
-        tdSql.execute("CREATE DATABASE restore_legacy VGROUPS 1 KEEP 3650")
+        tdSql.execute("CREATE DATABASE restore_legacy VGROUPS 1")
         tdSql.execute("CREATE TABLE restore_legacy.t (ts TIMESTAMP, v INT)")
         tdSql.execute("INSERT INTO restore_legacy.t VALUES (1735689600000, 7)")
         chain = self._start_backup("legacy_enc" if password else "legacy_plain", password)
@@ -358,7 +358,7 @@ class TestSingleNodeBackupRestore(SingleNodeBackupRestoreBase):
 
     def do_incremental_chain_mixed_manifest_format(self):
         tdSql.execute("DROP DATABASE IF EXISTS restore_mixed_fmt")
-        tdSql.execute("CREATE DATABASE restore_mixed_fmt VGROUPS 1 KEEP 3650")
+        tdSql.execute("CREATE DATABASE restore_mixed_fmt VGROUPS 1")
         tdSql.execute("CREATE TABLE restore_mixed_fmt.t (ts TIMESTAMP, v INT)")
         tdSql.execute("INSERT INTO restore_mixed_fmt.t VALUES (1735689600000, 11)")
         chain = self._start_backup("mixed_fmt")
@@ -708,7 +708,7 @@ class TestSingleNodeBackupRestore(SingleNodeBackupRestoreBase):
     def do_encrypted_chain_identity_validation(self):
         password = "Taos@123"
         tdSql.execute("DROP DATABASE IF EXISTS restore_chain_identity")
-        tdSql.execute("CREATE DATABASE restore_chain_identity VGROUPS 1 KEEP 3650")
+        tdSql.execute("CREATE DATABASE restore_chain_identity VGROUPS 1")
         tdSql.execute("CREATE TABLE restore_chain_identity.t (ts TIMESTAMP, v INT)")
         tdSql.execute("INSERT INTO restore_chain_identity.t VALUES (1735689600000, 1)")
         chain = self._start_backup("encrypted_chain_identity", password)

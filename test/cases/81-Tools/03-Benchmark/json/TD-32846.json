@@ -17,6 +17,7 @@
 	"continue_if_fail":	"no",
 	"databases":	[{
 			"dbinfo":	{
+				"keep": 36500,
 				"name":	"nws",
 				"drop":	"yes",
 				"wal_retention_size":10,

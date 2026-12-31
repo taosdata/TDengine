@@ -87,7 +87,7 @@ class TestSubqueryExternalWindowTriggerTypes:
     def prepare_schema(self):
         tdSql.execute(f"drop database if exists `{self.case_db}`")
         tdSql.execute(
-            f"create database `{self.case_db}` vgroups 1 precision 'ms' duration 5d keep 3650d "
+            f"create database `{self.case_db}` vgroups 1 precision 'ms' duration 5d "
             "stt_trigger 1 wal_retention_period 3600"
         )
         tdSql.execute(f"use `{self.case_db}`")

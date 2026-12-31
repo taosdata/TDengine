@@ -114,7 +114,7 @@ class TestTaosBackupMaxcols:
         ntbName = "ntb_wide"
 
         tdSql.execute("DROP DATABASE IF EXISTS %s" % dbName)
-        tdSql.execute("CREATE DATABASE %s KEEP 3650" % dbName)
+        tdSql.execute("CREATE DATABASE %s" % dbName)
         tdSql.execute("USE %s" % dbName)
 
         # 1. Create supertable: 3968 cols + 128 tags, 64-char names
@@ -191,7 +191,7 @@ class TestTaosBackupMaxcols:
         ntb_cols = self.NTB_COLUMNS  # 4096
 
         tdSql.execute("DROP DATABASE IF EXISTS %s" % dbName)
-        tdSql.execute("CREATE DATABASE %s KEEP 3650" % dbName)
+        tdSql.execute("CREATE DATABASE %s" % dbName)
         tdSql.execute("USE %s" % dbName)
 
         # -- Build supertable DDL --
@@ -422,7 +422,7 @@ class TestTaosBackupMaxcols:
         ntbName = "ntb_mblob"
 
         tdSql.execute("DROP DATABASE IF EXISTS %s" % dbName)
-        tdSql.execute("CREATE DATABASE %s KEEP 3650" % dbName)
+        tdSql.execute("CREATE DATABASE %s" % dbName)
         tdSql.execute("USE %s" % dbName)
 
         # Create supertable with BLOB column (only one blob column allowed per table)

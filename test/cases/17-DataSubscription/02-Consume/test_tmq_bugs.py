@@ -513,7 +513,7 @@ class TestTmqBugs:
         dbname = "db_stmt"
         try:
             conn.execute("drop database if exists %s" % dbname)
-            conn.execute("create database if not exists %s" % dbname)
+            conn.execute("create database if not exists %s KEEP 36500" % dbname)
             conn.select_db(dbname)
 
             conn.execute(

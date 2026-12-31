@@ -21,7 +21,7 @@ class TestTimeAlignManual:
             tdSql.execute(f"drop stream if exists {name}")
 
     def _sources(self, db, vgroups=1):
-        tdSql.prepare(dbname=db, drop=True, vgroups=vgroups, precision="ms", keep=3650)
+        tdSql.prepare(dbname=db, drop=True, vgroups=vgroups, precision="ms")
         tdSql.execute("create table volts (ts timestamp, value double)")
         tdSql.execute("create table amps (ts timestamp, value double)")
         tdSql.execute(

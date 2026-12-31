@@ -42,7 +42,7 @@ class TestStmtError:
         dbname = "pytest_taos_stmt"
         try:
             conn.execute("drop database if exists %s" % dbname)
-            conn.execute("create database if not exists %s" % dbname)
+            conn.execute("create database if not exists %s KEEP 36500" % dbname)
             conn.select_db(dbname)
 
             conn.execute(
@@ -116,7 +116,7 @@ class TestStmtError:
         dbname = "pytest_taos_stmt_error"
         try:
             conn.execute("drop database if exists %s" % dbname)
-            conn.execute("create database if not exists %s" % dbname)
+            conn.execute("create database if not exists %s KEEP 36500" % dbname)
             conn.select_db(dbname)
 
             conn.execute(
@@ -162,7 +162,7 @@ class TestStmtError:
         dbname = "pytest_taos_stmt_vtb_error"
         try:
             conn.execute("drop database if exists %s" % dbname)
-            conn.execute("create database if not exists %s" % dbname)
+            conn.execute("create database if not exists %s KEEP 36500" % dbname)
             conn.select_db(dbname)
 
             conn.execute(
@@ -356,7 +356,7 @@ class TestStmtError:
         dbname = "pytest_taos_stmt_no_param"
         try:
             conn.execute("drop database if exists %s" % dbname)
-            conn.execute("create database if not exists %s" % dbname)
+            conn.execute("create database if not exists %s KEEP 36500" % dbname)
             conn.select_db(dbname)
             conn.execute("create table t1 (ts timestamp, v int)")
             conn.execute("insert into t1 values(1626861392589, 42)")

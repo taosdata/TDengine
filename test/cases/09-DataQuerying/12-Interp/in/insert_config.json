@@ -17,6 +17,7 @@
     "databases": [
         {
             "dbinfo": {
+                "keep": 36500,
                 "name": "fill_interp_test",
                 "drop": "yes",
                 "vgroups": 1,

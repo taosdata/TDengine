@@ -31,7 +31,7 @@ class TestStreamTriggerSourceColumns:
         tdStream.ensureSnode()
 
     def prepare_streams(self):
-        tdSql.prepare(dbname=self.case_db, vgroups=1, keep=3650)
+        tdSql.prepare(dbname=self.case_db, vgroups=1)
         tdSql.execute("create table raw (ts timestamp, v int)")
         tdSql.execute("create table feedback (ts timestamp, v int)")
         tdSql.execute(

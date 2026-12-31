@@ -80,7 +80,7 @@ class TestDatabaseCreateAllOptions:
         # $data16_db : precision
 
         tdLog.info(f"====> create database db, with default")
-        tdSql.execute(f"create database db")
+        tdSql.execute(f"create database db", use_server_keep=True)
         tdSql.query(f"select * from information_schema.ins_databases")
         tdLog.info(f"rows: {tdSql.getRows()})")
         tdSql.checkRows(3)

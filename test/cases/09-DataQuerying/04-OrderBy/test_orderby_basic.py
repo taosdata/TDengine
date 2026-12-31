@@ -26,7 +26,7 @@ class TestOrderByBasic:
     def do_orderby_select_list(self):
         tdLog.info(f"=============== Start test Order By Select List")
 
-        tdSql.execute("create database if not exists db keep 3650;", show=1)
+        tdSql.execute("create database if not exists db;", show=1)
         tdSql.execute("use db;", show=1)
         tdSql.execute("create table tt (ts timestamp, v1 int, v2 int);", show=1)
         tdSql.execute("""

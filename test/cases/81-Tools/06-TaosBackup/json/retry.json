@@ -13,6 +13,7 @@
     "databases": [
         {
             "dbinfo": {
+                "keep": 36500,
                 "name": "redb",
                 "drop": "yes",
                 "vgroups": 8,

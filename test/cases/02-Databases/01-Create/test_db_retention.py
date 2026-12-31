@@ -209,7 +209,7 @@ class TestDbRetention:
         tdDnodes.start(1)
 
     def _create_db_write_and_flush(self, dbname):
-        tdSql.execute(f'create database {dbname} vgroups 1 stt_trigger 1')
+        tdSql.execute(f'create database {dbname} vgroups 1 stt_trigger 1', use_server_keep=True)
         tdSql.execute(f'use {dbname}')
         tdSql.execute(f'create table t1 (ts timestamp, a int) ')
         tdSql.execute(f'create table t2 (ts timestamp, a int) ')

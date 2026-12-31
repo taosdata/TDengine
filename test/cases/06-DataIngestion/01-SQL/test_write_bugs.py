@@ -155,7 +155,7 @@ class TestWriteBug:
         conn = taos.connect()
 
         conn.execute("drop database if exists reproduce")
-        conn.execute("CREATE DATABASE reproduce")
+        conn.execute("CREATE DATABASE reproduce KEEP 36500")
         conn.execute("USE reproduce")
 
         # influxDB

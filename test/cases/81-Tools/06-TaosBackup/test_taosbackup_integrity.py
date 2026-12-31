@@ -56,7 +56,7 @@ class TestTaosBackupIntegrity:
         self.makeDir(tmpdir)
 
         tdSql.execute("drop database if exists intdb")
-        tdSql.execute("create database intdb keep 3649 vgroups 2")
+        tdSql.execute("create database intdb vgroups 2")
         tdSql.execute("use intdb")
         tdSql.execute(
             "create table st(ts timestamp, c1 int, c2 double, c3 binary(20)) "
@@ -137,7 +137,7 @@ class TestTaosBackupIntegrity:
 
         for idx, db in enumerate(("mdb1", "mdb2", "mdb3")):
             tdSql.execute(f"drop database if exists {db}")
-            tdSql.execute(f"create database {db} keep 3649")
+            tdSql.execute(f"create database {db}")
             tdSql.execute(f"use {db}")
             tdSql.execute(
                 f"create table st(ts timestamp, c1 int) tags(t1 int)"
@@ -181,7 +181,7 @@ class TestTaosBackupIntegrity:
     def do_thread_num(self):
         """Verify -T thread count option produces correct results for T=1, T=4, T=8."""
         tdSql.execute("drop database if exists thrdb")
-        tdSql.execute("create database thrdb keep 3649")
+        tdSql.execute("create database thrdb")
         tdSql.execute("use thrdb")
         tdSql.execute(
             "create table st(ts timestamp, c1 int, c2 float) tags(t1 int)"
@@ -305,7 +305,7 @@ class TestTaosBackupIntegrity:
         self.makeDir(tmpdir_t1)
 
         tdSql.execute("drop database if exists incrdb")
-        tdSql.execute("create database incrdb keep 3649")
+        tdSql.execute("create database incrdb")
         tdSql.execute("use incrdb")
         tdSql.execute("create table nt(ts timestamp, v int)")
 
@@ -379,17 +379,17 @@ class TestTaosBackupIntegrity:
 
         # Case A: completely empty database (no tables)
         tdSql.execute("drop database if exists emptydb_a")
-        tdSql.execute("create database emptydb_a keep 3649")
+        tdSql.execute("create database emptydb_a")
 
         # Case B: database with STB but no child tables and no data
         tdSql.execute("drop database if exists emptydb_b")
-        tdSql.execute("create database emptydb_b keep 3649")
+        tdSql.execute("create database emptydb_b")
         tdSql.execute("use emptydb_b")
         tdSql.execute("create table st(ts timestamp, c1 int) tags(t1 int)")
 
         # Case C: database with STB + CTBs but zero data rows; also a zero-row NTB
         tdSql.execute("drop database if exists emptydb_c")
-        tdSql.execute("create database emptydb_c keep 3649")
+        tdSql.execute("create database emptydb_c")
         tdSql.execute("use emptydb_c")
         tdSql.execute("create table st(ts timestamp, c1 int) tags(t1 int)")
         for i in range(3):

@@ -157,7 +157,7 @@ class TestManualRecalcSharedScan:
             tdSql.execute(f"drop database if exists {db}")
 
         cleanup()
-        tdSql.execute(f"create database {db} vgroups 1 keep 3650")
+        tdSql.execute(f"create database {db} vgroups 1")
         request.addfinalizer(cleanup)
         tdSql.execute(f"create stable {db}.meters (ts timestamp, val int) tags(site int) virtual 1")
         for group in range(2):

@@ -11,6 +11,7 @@
     "databases": [
         {
             "dbinfo": {
+                "keep": 36500,
                 "name": "test1",
                 "drop": "yes",
                 "precision": "us",
@@ -100,6 +101,7 @@
         },
         {
             "dbinfo": {
+                "keep": 36500,
                 "name": "test2",
                 "drop": "yes",
                 "precision": "ns",

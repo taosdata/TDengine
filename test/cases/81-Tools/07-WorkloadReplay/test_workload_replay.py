@@ -631,7 +631,7 @@ class TestWorkloadReplayCli:
         now_ms = int(time.time() * 1000)
         old_ms = now_ms - 7 * 24 * 3600 * 1000
         sql = (
-            f"create database if not exists {db};"
+            f"create database if not exists {db} KEEP 36500;"
             f"use {db};"
             "create table if not exists t1 (ts timestamp, v int);"
             f"insert into t1 values ({now_ms}, 1);"
@@ -683,7 +683,7 @@ class TestWorkloadReplayCli:
         now_minute_ms = (int(time.time()) // 60) * 60 * 1000
         old_minute_ms = now_minute_ms - 7 * 24 * 3600 * 1000
         sql = (
-            f"create database if not exists {db};"
+            f"create database if not exists {db} KEEP 36500;"
             f"use {db};"
             "create table if not exists t1 (ts timestamp, v int);"
             f"insert into t1 values ({now_minute_ms}, 1);"
@@ -766,7 +766,7 @@ def connect():
 
 first = connect()
 second = connect()
-for sql in (f"create database if not exists {os.environ['WLR_DB']}".encode(),
+for sql in (f"create database if not exists {os.environ['WLR_DB']} KEEP 36500".encode(),
             f"create table if not exists {os.environ['WLR_DB']}.t1 (ts timestamp, v int)".encode()):
     result = lib.taos_query(first, sql)
     assert result and lib.taos_errno(result) == 0, sql
@@ -1011,7 +1011,7 @@ target_db = "b" * int(os.environ["WLR_DB_LENGTH"])
 connection = taos.connect(config=os.environ["WLR_CFG"], host=os.environ["WLR_HOST"],
                           port=int(os.environ["WLR_PORT"]), user=os.environ["WLR_USER"],
                           password=os.environ["WLR_PASSWORD"])
-for sql in (f"create database {source_db}", f"create database {target_db}",
+for sql in (f"create database {source_db} KEEP 36500", f"create database {target_db} KEEP 36500",
             f"create table {source_db}.t (ts timestamp, v int)",
             f"create table {target_db}.t (ts timestamp, v int)"):
     connection.query(sql).close()
@@ -1070,7 +1070,7 @@ source_db, target_db = "wlr_lane_source", "wlr_lane_target"
 connection = taos.connect(config=os.environ["WLR_CFG"], host=os.environ["WLR_HOST"],
                           port=int(os.environ["WLR_PORT"]), user=os.environ["WLR_USER"],
                           password=os.environ["WLR_PASSWORD"])
-for sql in (f"create database {source_db}", f"create database {target_db}",
+for sql in (f"create database {source_db} KEEP 36500", f"create database {target_db} KEEP 36500",
             f"create table {source_db}.t (ts timestamp, v int)",
             f"create table {target_db}.t (ts timestamp, v int)"):
     connection.query(sql).close()
@@ -1407,7 +1407,7 @@ import taos
 connection = taos.connect(config=os.environ["WLR_CFG"], host=os.environ["WLR_HOST"],
                           port=int(os.environ["WLR_PORT"]), user=os.environ["WLR_USER"],
                           password=os.environ["WLR_PASSWORD"])
-connection.query("create database wlr_sml_result").close()
+connection.query("create database wlr_sml_result KEEP 36500").close()
 connection.select_db("wlr_sml_result")
 assert connection.schemaless_insert(
     ["meters,site=a value=1i 1700000000000"], taos.SmlProtocol.LINE_PROTOCOL,
@@ -1581,7 +1581,7 @@ from taos.cinterface import taos_stmt_bind_single_param_batch
 connection = taos.connect(config=os.environ["WLR_CFG"], host=os.environ["WLR_HOST"],
                           port=int(os.environ["WLR_PORT"]), user=os.environ["WLR_USER"],
                           password=os.environ["WLR_PASSWORD"])
-connection.query("create database wlr_stmt1_bad").close()
+connection.query("create database wlr_stmt1_bad KEEP 36500").close()
 connection.query("create table wlr_stmt1_bad.t1 (ts timestamp, value int)").close()
 statement = connection.statement("insert into wlr_stmt1_bad.t1 values (?, ?)")
 binds = new_multi_binds(2)
@@ -1726,7 +1726,7 @@ import taos
 connection = taos.connect(config=os.environ["WLR_CFG"], host=os.environ["WLR_HOST"],
                           port=int(os.environ["WLR_PORT"]), user=os.environ["WLR_USER"],
                           password=os.environ["WLR_PASSWORD"])
-connection.query("create database wlr_stmt2_row").close()
+connection.query("create database wlr_stmt2_row KEEP 36500").close()
 connection.query("create table wlr_stmt2_row.t1 (ts timestamp, value int)").close()
 statement = connection.statement2("insert into wlr_stmt2_row.t1 values (?, ?)")
 statement.bind_param(None, None, [[[1700000000000], [42]]])
@@ -1808,7 +1808,7 @@ assert lib.taos_options(3, os.environ["WLR_CFG"].encode()) == 0
 connection = lib.taos_connect(os.environ["WLR_HOST"].encode(), os.environ["WLR_USER"].encode(),
                               os.environ["WLR_PASSWORD"].encode(), None, int(os.environ["WLR_PORT"]))
 assert connection
-for sql in (b"create database wlr_stmt2_missing_prepare",
+for sql in (b"create database wlr_stmt2_missing_prepare KEEP 36500",
             b"create table wlr_stmt2_missing_prepare.t1 (ts timestamp, value int)",
             b"create table wlr_stmt2_missing_prepare.t2 (ts timestamp, value int)"):
     result = lib.taos_query(connection, sql)
@@ -1886,7 +1886,7 @@ connection = taos.connect(config=os.environ["WLR_CFG"], host=os.environ["WLR_HOS
                           port=int(os.environ["WLR_PORT"]), user=os.environ["WLR_USER"],
                           password=os.environ["WLR_PASSWORD"])
 for database in ("wlr_missing_query_a", "wlr_missing_query_b"):
-    connection.query(f"create database {database}").close()
+    connection.query(f"create database {database} KEEP 36500").close()
     connection.query(f"create table {database}.t (ts timestamp, value int)").close()
 connection.query("use wlr_missing_query_a").close()
 use_sql = "use wlr_missing_query_b"
@@ -1948,7 +1948,7 @@ import taos
 connection = taos.connect(config=os.environ["WLR_CFG"], host=os.environ["WLR_HOST"],
                           port=int(os.environ["WLR_PORT"]), user=os.environ["WLR_USER"],
                           password=os.environ["WLR_PASSWORD"])
-connection.query("create database wlr_stmt2_short").close()
+connection.query("create database wlr_stmt2_short KEEP 36500").close()
 connection.query("create table wlr_stmt2_short.t1 (ts timestamp, value int)").close()
 statement = connection.statement2("insert into wlr_stmt2_short.t1 values (?, ?)")
 statement.bind_param(None, None, [[[1700000000000], [42]]])
@@ -2087,7 +2087,7 @@ import taos
 connection = taos.connect(config=os.environ["WLR_CFG"], host=os.environ["WLR_HOST"],
                           port=int(os.environ["WLR_PORT"]), user=os.environ["WLR_USER"],
                           password=os.environ["WLR_PASSWORD"])
-connection.query("create database wlr_stmt2_tags").close()
+connection.query("create database wlr_stmt2_tags KEEP 36500").close()
 connection.query("create stable wlr_stmt2_tags.stb (ts timestamp, value int) tags (site binary(32), region int)").close()
 connection.select_db("wlr_stmt2_tags")
 statement = connection.statement2("insert into ? using wlr_stmt2_tags.stb tags (?, ?) values (?, ?)")
@@ -2153,7 +2153,7 @@ assert lib.taos_options(3, os.environ["WLR_CFG"].encode()) == 0
 connection = lib.taos_connect(None, os.environ["WLR_USER"].encode(),
                               os.environ["WLR_PASSWORD"].encode(), None, 0)
 assert connection
-for sql in ("create database wlr_null_host", "create table wlr_null_host.t1 (ts timestamp, value int)",
+for sql in ("create database wlr_null_host KEEP 36500", "create table wlr_null_host.t1 (ts timestamp, value int)",
             "insert into wlr_null_host.t1 values (1700000000000, 42)"):
     result = lib.taos_query(connection, sql.encode())
     assert result and lib.taos_errno(result) == 0, sql
@@ -2334,7 +2334,7 @@ import taos
 connection = taos.connect(config=os.environ["WLR_CFG"], host=os.environ["WLR_HOST"],
                           port=int(os.environ["WLR_PORT"]), user=os.environ["WLR_USER"],
                           password=os.environ["WLR_PASSWORD"])
-connection.query("create database wlr_stmt2_zero_tags").close()
+connection.query("create database wlr_stmt2_zero_tags KEEP 36500").close()
 connection.query("create stable wlr_stmt2_zero_tags.stb (ts timestamp, value int) "
                  "tags (site int, region binary(32))").close()
 connection.close()
@@ -2440,7 +2440,7 @@ import taos
 connection = taos.connect(config=os.environ["WLR_CFG"], host=os.environ["WLR_HOST"],
                           port=int(os.environ["WLR_PORT"]), user=os.environ["WLR_USER"],
                           password=os.environ["WLR_PASSWORD"])
-connection.query("create database wlr_stmt2_callback").close()
+connection.query("create database wlr_stmt2_callback KEEP 36500").close()
 connection.query("create table wlr_stmt2_callback.t1 (ts timestamp, value int)").close()
 connection.close()
 
@@ -2586,7 +2586,7 @@ import taos
 connection = taos.connect(config=os.environ["WLR_CFG"], host=os.environ["WLR_HOST"],
                           port=int(os.environ["WLR_PORT"]), user=os.environ["WLR_USER"],
                           password=os.environ["WLR_PASSWORD"])
-connection.query("create database wlr_stmt2_exec_callback").close()
+connection.query("create database wlr_stmt2_exec_callback KEEP 36500").close()
 connection.query("create table wlr_stmt2_exec_callback.t1 (ts timestamp, value int)").close()
 connection.query("insert into wlr_stmt2_exec_callback.t1 values (1700000000000, 42)").close()
 connection.close()
@@ -2728,7 +2728,7 @@ import taos
 connection = taos.connect(config=os.environ["WLR_CFG"], host=os.environ["WLR_HOST"],
                           port=int(os.environ["WLR_PORT"]), user=os.environ["WLR_USER"],
                           password=os.environ["WLR_PASSWORD"])
-connection.query("create database wlr_stmt2_no_cols").close()
+connection.query("create database wlr_stmt2_no_cols KEEP 36500").close()
 connection.query("create stable wlr_stmt2_no_cols.stb (ts timestamp, value int) tags (site binary(32))").close()
 connection.query("create table wlr_stmt2_no_cols.t1 using wlr_stmt2_no_cols.stb tags ('north')").close()
 connection.select_db("wlr_stmt2_no_cols")
@@ -2788,7 +2788,7 @@ import ctypes
 connection = taos.connect(config=os.environ["WLR_CFG"], host=os.environ["WLR_HOST"],
                           port=int(os.environ["WLR_PORT"]), user=os.environ["WLR_USER"],
                           password=os.environ["WLR_PASSWORD"])
-connection.query("create database wlr_stmt2_table_first").close()
+connection.query("create database wlr_stmt2_table_first KEEP 36500").close()
 connection.query("create table wlr_stmt2_table_first.t1 (ts timestamp, value int)").close()
 bind_mode = os.environ["WLR_BIND_MODE"]
 if bind_mode.startswith("untyped-"):
@@ -2900,7 +2900,7 @@ import taos
 connection = taos.connect(config=os.environ["WLR_CFG"], host=os.environ["WLR_HOST"],
                           port=int(os.environ["WLR_PORT"]), user=os.environ["WLR_USER"],
                           password=os.environ["WLR_PASSWORD"])
-connection.query("create database wlr_stmt2_long_names").close()
+connection.query("create database wlr_stmt2_long_names KEEP 36500").close()
 connection.query("create stable wlr_stmt2_long_names.stb (ts timestamp, value int) tags (site int)").close()
 names = [f"t{index:02d}_" + "x" * 124 for index in range(32)]
 assert all(len(name) == 128 for name in names)
@@ -3136,7 +3136,7 @@ connection.close()
             chunks.append(f"insert into t1 values {values};")
         workload = (
             f"drop database if exists {db};"
-            f"create database {db};"
+            f"create database {db} KEEP 36500;"
             f"use {db};"
             "create table t1 (ts timestamp, c1 int);"
             + "".join(chunks)

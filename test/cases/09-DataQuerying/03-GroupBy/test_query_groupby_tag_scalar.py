@@ -42,7 +42,7 @@ class TestGroupByTagScalar:
         db = "group_tag_scalar_reuse"
         tdSql.execute(f"drop database if exists {db}")
         try:
-            tdSql.execute(f"create database {db} vgroups 2 keep 5000")
+            tdSql.execute(f"create database {db} vgroups 2")
             tdSql.execute(f"use {db}")
             tdSql.execute(
                 "create stable meters(ts timestamp, current double) "
@@ -86,7 +86,7 @@ class TestGroupByTagScalar:
         db = "group_tag_scalar_prune"
         tdSql.execute(f"drop database if exists {db}")
         try:
-            tdSql.execute(f"create database {db} vgroups 1 keep 5000")
+            tdSql.execute(f"create database {db} vgroups 1")
             tdSql.execute(f"use {db}")
             tdSql.execute(
                 "create stable meters(ts timestamp, v int) "
@@ -173,7 +173,7 @@ class TestGroupByTagScalar:
         db = "group_tag_scalar_shared"
         tdSql.execute(f"drop database if exists {db}")
         try:
-            tdSql.execute(f"create database {db} vgroups 1 keep 5000")
+            tdSql.execute(f"create database {db} vgroups 1")
             tdSql.execute(f"use {db}")
             tdSql.execute(
                 "create stable meters(ts timestamp, v int) "
@@ -419,7 +419,7 @@ class TestGroupByTagScalarLastCache:
         tdSql.execute(f"drop database if exists {db}")
         try:
             tdSql.execute(
-                f"create database {db} vgroups 1 keep 5000 cachemodel 'both'"
+                f"create database {db} vgroups 1 cachemodel 'both'"
             )
             tdSql.execute(f"use {db}")
             tdSql.execute(
@@ -530,7 +530,7 @@ class TestGroupByTagScalarCache:
         db = "group_tag_scalar_cache"
         tdSql.execute(f"drop database if exists {db}")
         try:
-            tdSql.execute(f"create database {db} vgroups 2 keep 5000")
+            tdSql.execute(f"create database {db} vgroups 2")
             tdSql.execute(f"use {db}")
             tdSql.execute(
                 "create stable cst(ts timestamp, v int) "

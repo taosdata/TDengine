@@ -231,7 +231,7 @@ class TestTaosBackupChinese:
         db = "设备监控"
 
         tdSql.execute(f"drop database if exists `{db}`")
-        tdSql.execute(f"create database `{db}` keep 3649")
+        tdSql.execute(f"create database `{db}`")
 
         # STB with Chinese column + tag names
         tdSql.execute(
@@ -421,7 +421,7 @@ class TestTaosBackupChinese:
         db = "db-中文-monitor"
 
         tdSql.execute(f"drop database if exists `{db}`")
-        tdSql.execute(f"create database `{db}` keep 3649")
+        tdSql.execute(f"create database `{db}`")
 
         tdSql.execute(
             f"create table `{db}`.`stb_传感器-v2`("
@@ -527,7 +527,7 @@ class TestTaosBackupChinese:
         # ── Sub-case A: @ in db, table and column names ──
         db_at = "db@monitor"
         tdSql.execute(f"drop database if exists `{db_at}`")
-        tdSql.execute(f"create database `{db_at}` keep 3649")
+        tdSql.execute(f"create database `{db_at}`")
         tdSql.execute(
             f"create table `{db_at}`.`tbl@sensor`("
             f"ts timestamp, `val@1` int, `tag@cn` nchar(10)"
@@ -542,7 +542,7 @@ class TestTaosBackupChinese:
         # ── Sub-case B: # ( ) in names ──
         db_sym = "db#test"
         tdSql.execute(f"drop database if exists `{db_sym}`")
-        tdSql.execute(f"create database `{db_sym}` keep 3649")
+        tdSql.execute(f"create database `{db_sym}`")
         tdSql.execute(
             f"create table `{db_sym}`.`tbl(v1)_传感器`("
             f"ts timestamp, `c#1` int, `描述` nchar(20)"
@@ -561,7 +561,7 @@ class TestTaosBackupChinese:
         # (Valid on both Linux ext4/xfs and Windows NTFS)
         db_sp = "db monitor"
         tdSql.execute(f"drop database if exists `{db_sp}`")
-        tdSql.execute(f"create database `{db_sp}` keep 3649")
+        tdSql.execute(f"create database `{db_sp}`")
         tdSql.execute(
             f"create table `{db_sp}`.`table name`("
             f"ts timestamp, `col name` nchar(20), `区域 代码` int"
@@ -665,7 +665,7 @@ class TestTaosBackupChinese:
         tmpdir = "./taosbackuptest/tmpdir_special_illegal"
 
         tdSql.execute(f"drop database if exists `{db}`")
-        tdSql.execute(f"create database `{db}` keep 3649")
+        tdSql.execute(f"create database `{db}`")
 
         tdSql.execute(
             f"create table `{db}`.`{stb}`("
@@ -967,7 +967,7 @@ class TestTaosBackupChinese:
         bin_ = self.binPath()
 
         tdSql.execute(f"drop database if exists `{db}`")
-        tdSql.execute(f"create database `{db}` keep 3649")
+        tdSql.execute(f"create database `{db}`")
         tdSql.execute(f"create table `{db}`.`表一`(ts timestamp, `说明` nchar(20))")
         tdSql.execute(
             f"insert into `{db}`.`表一` values"

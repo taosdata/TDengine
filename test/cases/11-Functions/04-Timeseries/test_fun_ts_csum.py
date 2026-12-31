@@ -344,7 +344,7 @@ class TestCsum:
 
     def csum_test_table(self,tbnum: int) -> None :
         tdSql.execute("drop database if exists db")
-        tdSql.execute("create database  if not exists db keep 3650")
+        tdSql.execute("create database  if not exists db")
         tdSql.execute("use db")
 
         tdSql.execute(

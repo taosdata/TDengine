@@ -135,8 +135,8 @@ class TestStreamSubqueryPerEvent:
         source = f"tsqsource{_run_id}"
         lookup = f"tsqlookup{_run_id}"
         day1, day2, day3, day4 = ("2026-05-01", "2026-05-02", "2026-05-03", "2026-05-04")
-        tdSql.execute(f"create database {source} vgroups 1 buffer 8 keep 3650")
-        tdSql.execute(f"create database {lookup} vgroups 3 buffer 8 keep 3650")
+        tdSql.execute(f"create database {source} vgroups 1 buffer 8")
+        tdSql.execute(f"create database {lookup} vgroups 3 buffer 8")
         tdSql.execute(f"create stable {source}.readings (ts timestamp, reading int) tags (lookup_key int)")
         tdSql.execute(f"create table {source}.reading_a using {source}.readings tags (42)")
         tdSql.execute(f"create stable {lookup}.filters (ts timestamp, lookup_key int, cutoff int) tags (part int)")

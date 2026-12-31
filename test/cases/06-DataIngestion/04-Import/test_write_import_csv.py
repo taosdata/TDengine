@@ -70,7 +70,7 @@ class TestInsertFromCsv:
     def prepare_database(self):
         tdLog.info(f"prepare database")
         tdSql.execute("DROP DATABASE IF EXISTS `vehicle_prod2`")
-        tdSql.execute("CREATE DATABASE `vehicle_prod2` BUFFER 32 CACHESIZE 1 CACHEMODEL 'last_row' COMP 2 DURATION 50d WAL_FSYNC_PERIOD 3000 MAXROWS 4096 MINROWS 100 STT_TRIGGER 1 KEEP 3650d,3650d,3650d PAGES 256 PAGESIZE 4 PRECISION 'ms' REPLICA 1 WAL_LEVEL 1 VGROUPS 2 SINGLE_STABLE 0 TABLE_PREFIX 0 TABLE_SUFFIX 0 TSDB_PAGESIZE 4 WAL_RETENTION_PERIOD 3600 WAL_RETENTION_SIZE 0 KEEP_TIME_OFFSET 0 ENCRYPT_ALGORITHM 'none' SS_CHUNKPAGES 262144 SS_KEEPLOCAL 5256000m SS_COMPACT 0 COMPACT_INTERVAL 0d COMPACT_TIME_RANGE 0d,0d COMPACT_TIME_OFFSET 0h ")
+        tdSql.execute("CREATE DATABASE `vehicle_prod2` BUFFER 32 CACHESIZE 1 CACHEMODEL 'last_row' COMP 2 DURATION 50d WAL_FSYNC_PERIOD 3000 MAXROWS 4096 MINROWS 100 STT_TRIGGER 1 PAGES 256 PAGESIZE 4 PRECISION 'ms' REPLICA 1 WAL_LEVEL 1 VGROUPS 2 SINGLE_STABLE 0 TABLE_PREFIX 0 TABLE_SUFFIX 0 TSDB_PAGESIZE 4 WAL_RETENTION_PERIOD 3600 WAL_RETENTION_SIZE 0 KEEP_TIME_OFFSET 0 ENCRYPT_ALGORITHM 'none' SS_CHUNKPAGES 262144 SS_KEEPLOCAL 5256000m SS_COMPACT 0 COMPACT_INTERVAL 0d COMPACT_TIME_RANGE 0d,0d COMPACT_TIME_OFFSET 0h ")
         tdSql.execute("USE vehicle_prod2")
         tdSql.execute("CREATE STABLE `up_topic` (`ts` TIMESTAMP ENCODE 'delta-i' COMPRESS 'lz4' LEVEL 'medium', `msg_id` BIGINT UNSIGNED ENCODE 'simple8b' COMPRESS 'lz4' LEVEL 'medium' PRIMARY KEY, `topic_content` VARCHAR(50) ENCODE 'disabled' COMPRESS 'lz4' LEVEL 'medium', `command_code` VARCHAR(3) ENCODE 'disabled' COMPRESS 'lz4' LEVEL 'medium', `msg` VARCHAR(1500) ENCODE 'disabled' COMPRESS 'lz4' LEVEL 'medium', `data_source` TINYINT UNSIGNED ENCODE 'simple8b' COMPRESS 'lz4' LEVEL 'medium') TAGS (`device_id` VARCHAR(50))")
 
@@ -188,7 +188,7 @@ class TestInsertFromCsv:
             csv_path = csv_file.name.replace("\\", "/")
         try:
             tdSql.execute(f"drop database if exists {database}")
-            tdSql.execute(f"create database {database} keep 3650")
+            tdSql.execute(f"create database {database}")
             tdSql.execute(f"create stable {database}.stb(ts timestamp, i int) tags({tags})")
             tdSql.execute(f"insert into {database}.stb(tbname,ts,i,{tag_names}) file '{csv_path}'")
             tdSql.execute(f"insert into {database}.stb(tbname,ts,i,{tag_names}) values('d3',1700000000003,13,{tag_values})")
@@ -225,7 +225,7 @@ class TestInsertFromCsv:
     def do_import_csv_with_boundary_quotes(self):
         database = "test_csv_boundary_quotes"
         tdSql.execute(f"drop database if exists {database}")
-        tdSql.execute(f"create database {database} keep 3650")
+        tdSql.execute(f"create database {database}")
         for quote, table in (('"', "double_quotes"), ("'", "single_quotes")):
             child = "d1" if quote == '"' else "s1"
             tdSql.execute(f"create stable {database}.{table}(ts timestamp, i int, s varchar(256)) tags(t int)")
@@ -304,7 +304,7 @@ class TestInsertFromCsv:
     def do_import_csv_with_token_separators(self):
         database = "test_csv_token_separators"
         tdSql.execute(f"drop database if exists {database}")
-        tdSql.execute(f"create database {database} keep 3650")
+        tdSql.execute(f"create database {database}")
         tdSql.execute(f"create stable {database}.stb(ts timestamp, i int, s varchar(256)) tags(t int)")
         for i, case in enumerate(("valid", "comma", "eof", "missing_comma")):
             child = f"d{i}"

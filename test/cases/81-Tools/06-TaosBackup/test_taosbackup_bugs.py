@@ -31,7 +31,7 @@ class TestTaosBackupBugs:
         """Create database `db` with 3 normal tables, each containing 5 rows."""
         tdSql.execute("drop database if exists db")
         pu = f"precision '{time_unit}'" if time_unit else ""
-        tdSql.execute(f"create database db keep 3649 {pu}")
+        tdSql.execute(f"create database db {pu}")
         tdSql.execute("use db")
         for tbl in ("t1", "t2", "t3"):
             tdSql.execute(f"create table {tbl} (ts timestamp, n int)")
@@ -117,7 +117,7 @@ class TestTaosBackupBugs:
         """Bug TS-2769 – verify that --start-time / --end-time long options work."""
         # Prepare a fresh ms-precision database
         tdSql.execute("drop database if exists db")
-        tdSql.execute("create database db keep 3649")
+        tdSql.execute("create database db")
         tdSql.execute("use db")
         for tbl in ("t1", "t2", "t3"):
             tdSql.execute(f"create table {tbl} (ts timestamp, n int)")

@@ -20,8 +20,8 @@ class TestTimeAlignRecovery:
         tdStream.ensureSnode(1)
 
     def _start(self, database, predicate, include_pressure=False, shared_pressure=False, seed_age_days=0, text=False,
-               remote_source=None):
-        tdSql.prepare(dbname=database, drop=True, vgroups=1)
+               remote_source=None, use_server_keep=False):
+        tdSql.prepare(dbname=database, drop=True, vgroups=1, use_server_keep=use_server_keep)
         self.base = (int(time.time()) // 60 - 2) * 60000
         pressure_col = ", pressure int" if shared_pressure else ""
         value_type = "varchar(4)" if text else "int"
@@ -220,7 +220,7 @@ class TestTimeAlignRecovery:
         """
         db = "ta_recovery_expired"
         self._start(db, "(beat=1 and temp_p=10) or (beat=2 and temp_p is null) or (beat=3 and temp_p=22)",
-                    seed_age_days=600)
+                    seed_age_days=600, use_server_keep=True)
         tdSql.execute(f"flush database {db}")
         self._first_round()
         tdSql.execute(f"alter database {db} keep 365")

@@ -58,7 +58,7 @@ class TestSingleNodeIncrementalBackupRestore(SingleNodeBackupRestoreBase):
 
     def do_incremental_restore(self):
         tdSql.execute("DROP DATABASE IF EXISTS restore_chain")
-        tdSql.execute("CREATE DATABASE restore_chain VGROUPS 2 KEEP 3650 DURATION 1")
+        tdSql.execute("CREATE DATABASE restore_chain VGROUPS 2 DURATION 1")
         tdSql.execute("CREATE TABLE restore_chain.t (ts TIMESTAMP, v INT, w INT)")
         tdSql.execute("CREATE TABLE restore_chain.old (ts TIMESTAMP, v INT)")
         tdSql.execute("CREATE STABLE restore_chain.st (ts TIMESTAMP, v INT) TAGS (site INT)")
@@ -249,8 +249,8 @@ class TestSingleNodeIncrementalBackupRestore(SingleNodeBackupRestoreBase):
     def do_incremental_meta_compact(self):
         tdSql.execute("DROP DATABASE IF EXISTS restore_compact")
         tdSql.execute("DROP DATABASE IF EXISTS restore_compact_empty")
-        tdSql.execute("CREATE DATABASE restore_compact VGROUPS 1 KEEP 3650 DURATION 1")
-        tdSql.execute("CREATE DATABASE restore_compact_empty VGROUPS 1 KEEP 3650")
+        tdSql.execute("CREATE DATABASE restore_compact VGROUPS 1 DURATION 1")
+        tdSql.execute("CREATE DATABASE restore_compact_empty VGROUPS 1")
         tdSql.execute("CREATE TABLE restore_compact.gone (ts TIMESTAMP, v INT)")
         tdSql.execute("CREATE TABLE restore_compact_empty.gone (ts TIMESTAMP, v INT)")
         tdSql.execute("CREATE STABLE restore_compact.st (ts TIMESTAMP, v INT) TAGS (site INT)")
@@ -348,7 +348,10 @@ class TestSingleNodeIncrementalBackupRestore(SingleNodeBackupRestoreBase):
         tdSql.execute("CREATE DATABASE restore_settings VGROUPS 2 DURATION 1 KEEP 3650 "
                       "STT_TRIGGER 2 WAL_RETENTION_PERIOD 3600 WAL_FSYNC_PERIOD 1000 KEEP_TIME_OFFSET 0h")
         tdSql.execute("CREATE TABLE restore_settings.t (ts TIMESTAMP, v INT)")
-        tdSql.execute("INSERT INTO restore_settings.t VALUES (1735689600000,1) (1738368000000,2)")
+        day_ms = 86_400_000
+        base_ts = (int(time.time() * 1000) // day_ms - 120) * day_ms + day_ms // 2
+        timestamps = [base_ts + offset * day_ms for offset in (0, 31, 59, 90)]
+        tdSql.execute(f"INSERT INTO restore_settings.t VALUES ({timestamps[0]},1) ({timestamps[1]},2)")
         chain = self._start_backup("incremental_settings")
         ids = [int(os.path.basename(chain))]
         expected = [self._backup_vnode_details(chain, ids[0], "restore_settings")]
@@ -357,10 +360,10 @@ class TestSingleNodeIncrementalBackupRestore(SingleNodeBackupRestoreBase):
         tdSql.execute("ALTER DATABASE restore_settings WAL_RETENTION_PERIOD 7200")
         tdSql.execute("ALTER DATABASE restore_settings WAL_FSYNC_PERIOD 2000")
         tdSql.execute("ALTER DATABASE restore_settings KEEP_TIME_OFFSET 3h")
-        tdSql.execute("INSERT INTO restore_settings.t VALUES (1735689600000,9) (1740787200000,3)")
+        tdSql.execute(f"INSERT INTO restore_settings.t VALUES ({timestamps[0]},9) ({timestamps[2]},3)")
         ids.append(self._start_incremental_backup(chain))
         expected.append(self._backup_vnode_details(chain, ids[-1], "restore_settings"))
-        tdSql.execute("INSERT INTO restore_settings.t VALUES (1743465600000,4)")
+        tdSql.execute(f"INSERT INTO restore_settings.t VALUES ({timestamps[3]},4)")
         ids.append(self._start_incremental_backup(chain))
         expected.append(self._backup_vnode_details(chain, ids[-1], "restore_settings"))
         ids.append(self._start_incremental_backup(chain))
@@ -435,7 +438,7 @@ class TestSingleNodeIncrementalBackupRestore(SingleNodeBackupRestoreBase):
 
     def do_incremental_virtual_table_restore(self):
         tdSql.execute("DROP DATABASE IF EXISTS restore_virtual")
-        tdSql.execute("CREATE DATABASE restore_virtual VGROUPS 1 KEEP 3650")
+        tdSql.execute("CREATE DATABASE restore_virtual VGROUPS 1")
         tdSql.execute("USE restore_virtual")
         tdSql.execute("CREATE TABLE source_data (ts TIMESTAMP, v INT)")
         tdSql.execute("INSERT INTO source_data VALUES (1735689600000, 1)")
@@ -478,7 +481,7 @@ class TestSingleNodeIncrementalBackupRestore(SingleNodeBackupRestoreBase):
 
     def do_incremental_rsma_restore(self):
         tdSql.execute("DROP DATABASE IF EXISTS restore_rsma")
-        tdSql.execute("CREATE DATABASE restore_rsma VGROUPS 1 KEEP 3650")
+        tdSql.execute("CREATE DATABASE restore_rsma VGROUPS 1")
         tdSql.execute("USE restore_rsma")
         tdSql.execute("CREATE STABLE restore_rsma.st (ts TIMESTAMP, v INT) TAGS (site INT)")
         tdSql.execute("CREATE TABLE restore_rsma.ct USING restore_rsma.st TAGS (1)")
@@ -522,7 +525,7 @@ class TestSingleNodeIncrementalBackupRestore(SingleNodeBackupRestoreBase):
 
     def do_incremental_blob_restore(self):
         tdSql.execute("DROP DATABASE IF EXISTS restore_blob")
-        tdSql.execute("CREATE DATABASE restore_blob VGROUPS 1 KEEP 3650")
+        tdSql.execute("CREATE DATABASE restore_blob VGROUPS 1")
         tdSql.execute("CREATE TABLE restore_blob.t (ts TIMESTAMP, b BLOB)")
         tdSql.execute("INSERT INTO restore_blob.t VALUES (1735689600000, 'old')")
         tdSql.execute("FLUSH DATABASE restore_blob")
@@ -621,7 +624,7 @@ class TestSingleNodeIncrementalBackupRestore(SingleNodeBackupRestoreBase):
 
     def do_incremental_tq_offsets(self):
         tdSql.execute("DROP DATABASE IF EXISTS restore_tq")
-        tdSql.execute("CREATE DATABASE restore_tq VGROUPS 1 KEEP 3650 WAL_RETENTION_PERIOD 3600")
+        tdSql.execute("CREATE DATABASE restore_tq VGROUPS 1 WAL_RETENTION_PERIOD 3600")
         for table in ("a", "b", "c"):
             tdSql.execute(f"CREATE TABLE restore_tq.{table} (ts TIMESTAMP, v INT)")
             tdSql.execute(f"INSERT INTO restore_tq.{table} VALUES (1735689600000, 1)")

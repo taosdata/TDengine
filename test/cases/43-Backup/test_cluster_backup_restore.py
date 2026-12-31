@@ -28,7 +28,7 @@ class TestClusterBackupRestore(ClusterBackupRestoreCase):
 
     def do_blob_redistribute(self):
         tdSql.execute("DROP DATABASE IF EXISTS sync_blob")
-        tdSql.execute("CREATE DATABASE sync_blob VGROUPS 1 REPLICA 1 KEEP 3650")
+        tdSql.execute("CREATE DATABASE sync_blob VGROUPS 1 REPLICA 1")
         tdSql.execute("CREATE TABLE sync_blob.t (ts TIMESTAMP, b BLOB)")
         tdSql.execute("INSERT INTO sync_blob.t VALUES (1735689600000, 'first')")
         tdSql.execute("FLUSH DATABASE sync_blob")
@@ -79,7 +79,7 @@ class TestClusterBackupRestore(ClusterBackupRestoreCase):
     def do_incremental_cluster_restore(self, password):
         for db, replica in (("inc_r3", 3), ("inc_r1", 1)):
             tdSql.execute(f"DROP DATABASE IF EXISTS {db}")
-            tdSql.execute(f"CREATE DATABASE {db} VGROUPS 2 REPLICA {replica} KEEP 3650 DURATION 1")
+            tdSql.execute(f"CREATE DATABASE {db} VGROUPS 2 REPLICA {replica} DURATION 1")
             tdSql.execute(f"CREATE TABLE {db}.t (ts TIMESTAMP, v INT)")
             tdSql.execute(f"INSERT INTO {db}.t VALUES (1735689600000, 1) (1738368000000, 2)")
         tag = "inc_encrypted" if password else "inc_plain"

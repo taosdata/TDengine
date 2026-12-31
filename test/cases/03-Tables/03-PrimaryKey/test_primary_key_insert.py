@@ -437,7 +437,7 @@ class TestCompositePrimaryKeyInsert:
         try:
             conn = taos.connect()
             conn.execute("drop database if exists influxDB")
-            conn.execute("CREATE DATABASE influxDB precision 'us'")
+            conn.execute("CREATE DATABASE influxDB precision 'us' KEEP 36500")
             conn.execute("USE influxDB")
             conn.execute("CREATE STABLE `meters` (`_ts` TIMESTAMP, `current` int primary key, `voltage` DOUBLE, `phase` DOUBLE) TAGS (`location` NCHAR(32), `groupid` NCHAR(2))")
             conn.execute("create table t_be97833a0e1f523fcdaeb6291d6fdf27 using meters tags('California.LosAngeles', 2)")
@@ -460,7 +460,7 @@ class TestCompositePrimaryKeyInsert:
         try:
             conn = taos.connect()
             conn.execute("drop database if exists OpenTSDB")
-            conn.execute("CREATE DATABASE OpenTSDB precision 'us'")
+            conn.execute("CREATE DATABASE OpenTSDB precision 'us' KEEP 36500")
             conn.execute("USE OpenTSDB")
             conn.execute("CREATE STABLE `meters_current` (`_ts` TIMESTAMP, `_value` INT primary key) TAGS (`location` NCHAR(32), `groupid` NCHAR(2))")
             conn.execute("CREATE TABLE `t_c66ea0b2497be26ca9d328b59c39dd61` USING `meters_current` (`location`, `groupid`) TAGS ('California.LosAngeles', '3')")
@@ -475,7 +475,7 @@ class TestCompositePrimaryKeyInsert:
         try:
             conn = taos.connect()
             conn.execute("drop database if exists OpenTSDBJson")
-            conn.execute("CREATE DATABASE OpenTSDBJson")
+            conn.execute("CREATE DATABASE OpenTSDBJson KEEP 36500")
             conn.execute("USE OpenTSDBJson")
             conn.execute("CREATE STABLE `meters_current` (`_ts` TIMESTAMP, `_value` varchar(10) primary key) TAGS (`location` VARCHAR(32), `groupid` DOUBLE)")
             conn.execute("CREATE TABLE `t_71d176bfc4c952b64d30d719004807a0` USING `meters_current` (`location`, `groupid`) TAGS ('California.SanFrancisco', 2.000000e+00)")

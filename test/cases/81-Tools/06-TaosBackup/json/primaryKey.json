@@ -14,6 +14,7 @@
     "databases": [
         {
             "dbinfo": {
+                "keep": 36500,
                 "name": "pridb",
                 "drop": "yes",
                 "vgroups": 2,

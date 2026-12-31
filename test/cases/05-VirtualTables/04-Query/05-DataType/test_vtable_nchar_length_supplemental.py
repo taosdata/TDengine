@@ -38,7 +38,7 @@ class TestVtableNcharLengthSupplemental:
         tdLog.info("=== Setup: Creating databases and tables for supplemental tests ===")
         
         tdSql.execute(f"DROP DATABASE IF EXISTS {cls.DB_NAME};")
-        tdSql.execute(f"CREATE DATABASE {cls.DB_NAME} KEEP 3650 DURATION 10 BUFFER 16;")
+        tdSql.execute(f"CREATE DATABASE {cls.DB_NAME} DURATION 10 BUFFER 16;")
         tdSql.execute(f"USE {cls.DB_NAME};")
 
         # Source table for basic tests
