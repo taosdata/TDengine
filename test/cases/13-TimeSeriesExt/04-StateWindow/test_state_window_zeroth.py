@@ -97,7 +97,7 @@ class TestStateWindowZeroth:
 
     def prepare_data(self):
         tdStream.createSnode()
-        tdSql.execute("create database if not exists test_state_window_zeroth keep 3650", show=True)
+        tdSql.execute("create database if not exists test_state_window_zeroth", show=True)
         tdSql.execute("use test_state_window_zeroth", show=True)
         tdSql.execute("create table stb (ts timestamp, cint int, cbool bool, cstr binary(20), cfloat float) tags (gid int)", show=True)
         tdSql.execute("create table ctb1 using stb tags(1)", show=True)

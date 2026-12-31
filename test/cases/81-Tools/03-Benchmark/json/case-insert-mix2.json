@@ -18,6 +18,7 @@
     "databases": [
         {
             "dbinfo": {
+                "keep": 36500,
                 "name": "mix2",
                 "drop": "yes",
                 "precision": "ms"

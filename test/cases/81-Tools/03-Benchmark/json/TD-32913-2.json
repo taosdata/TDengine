@@ -19,6 +19,7 @@
 	"continue_if_fail":	"no",
 	"databases":	[{
 			"dbinfo":	{
+				"keep": 36500,
 				"name":	"td32913db2",
 				"drop":	"yes",
 				"vgroups":	4,

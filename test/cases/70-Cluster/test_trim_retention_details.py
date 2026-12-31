@@ -159,7 +159,7 @@ class TestTrimRetentionDetailsLeaderSwitch:
             time.sleep(2)
         raise AssertionError(f'{expected} dnodes are not ready on the old version within {timeout}s')
 
-    def _leak_on_old_version(self, old):
+    def _leak_on_old_version(self, old, values):
         '''Trim several databases several times on the old version, so that it leaks many rows into
         ins_compact_details (no compact is ever run, so none of those rows should exist).'''
         self._cli(old, "alter all dnodes 'queryTrimIntervalSec 1'")
@@ -171,7 +171,7 @@ class TestTrimRetentionDetailsLeaderSwitch:
             self._cli(old, f'create stable {db}.{self.STB} (ts timestamp, v double) tags (tid int)')
             for i in range(5):
                 self._cli(old, f'create table {db}.t{i} using {db}.{self.STB} tags({i})')
-                self._cli(old, f'insert into {db}.t{i} values (1600000000000, 1) (1600000060000, 2) (1600000120000, 3)')
+                self._cli(old, f'insert into {db}.t{i} values {values}')
             self._cli(old, f'flush database {db}')
         leaked = 0
         for rnd in range(3):
@@ -365,11 +365,13 @@ class TestTrimRetentionDetailsLeaderSwitch:
         self._cli(old, f'create database {self.DB} replica 3 vgroups 4 duration 1d keep 3650d')
         time.sleep(10)
         self._cli(old, f'create stable {self.DB}.{self.STB} (ts timestamp, v double) tags (tid int)')
+        base_ts = (int(time.time()) // 86400 - 2) * 86_400_000 + 43_200_000
+        values = f'({base_ts}, 1) ({base_ts + 60_000}, 2) ({base_ts + 120_000}, 3)'
         for i in range(10):
             self._cli(old, f'create table {self.DB}.t{i} using {self.DB}.{self.STB} tags({i})')
-            self._cli(old, f'insert into {self.DB}.t{i} values (1600000000000, 1) (1600000060000, 2) (1600000120000, 3)')
+            self._cli(old, f'insert into {self.DB}.t{i} values {values}')
         self._cli(old, f'flush database {self.DB}')
-        leaked = self._leak_on_old_version(old)
+        leaked = self._leak_on_old_version(old, values)
         tdLog.info(f'====== {leaked} leaked compact detail rows on {self.BASE_VERSION}')
 
         # ---- cold upgrade: the leaked rows must be dropped once the mnode finished restoring ----

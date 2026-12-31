@@ -50,7 +50,7 @@ class TestTagBasic:
         db = "constant_tag_empty_groups"
         tdSql.execute(f"drop database if exists {db}")
         try:
-            tdSql.execute(f"create database {db} vgroups 1 keep 5000")
+            tdSql.execute(f"create database {db} vgroups 1")
             tdSql.execute(f"use {db}")
             tdSql.execute("create stable st(ts timestamp, v int) "
                           "tags(t_float_null float, iv bigint, label varchar(8))")
@@ -93,7 +93,7 @@ class TestTagBasic:
         db = "constant_tag_aggregate"
         tdSql.execute(f"drop database if exists {db}")
         try:
-            tdSql.execute(f"create database {db} vgroups 2 keep 5000")
+            tdSql.execute(f"create database {db} vgroups 2")
             tdSql.execute(f"use {db}")
             tdSql.execute("create stable st(ts timestamp, velocity double, v double) "
                           "tags(fleet varchar(16), f double, iv bigint, label varchar(16))")

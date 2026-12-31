@@ -21,7 +21,7 @@
                 "vgroups": 2,
                 "replica": 1,
                 "precision": "ms",
-                "keep": 3650,
+                "keep": 36500,
                 "minRows": 100,
                 "maxRows": 4096
             },

@@ -13,6 +13,7 @@
     "databases": [
         {
             "dbinfo": {
+                "keep": 36500,
                 "name": "binddb",
                 "drop": "yes",
                 "vgroups": 10

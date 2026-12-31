@@ -39,7 +39,7 @@ class TestExternalWindowEmptyGroupOrder:
             - 2026-10-19 OpenAI Added empty partial-aggregate ordering regression
         """
         db = f"ext_empty_order_{int(with_count)}"
-        tdSql.prepare(dbname=db, vgroups=4, keep=3650)
+        tdSql.prepare(dbname=db, vgroups=4)
         try:
             tdSql.execute(
                 f"create stable {db}.src (ts timestamp, voltage double, data_number bigint) "

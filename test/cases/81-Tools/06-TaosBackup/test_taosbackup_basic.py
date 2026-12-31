@@ -85,7 +85,7 @@ class TestTaosBackupBasic:
         tmpdir = "./taosbackuptest/tmpdir_basic"
 
         tdSql.execute("drop database if exists db")
-        tdSql.execute("create database db keep 3649")
+        tdSql.execute("create database db")
         tdSql.execute("use db")
         # All data types including NCHAR are tested here.
         # NCHAR columns are used in both data (via STMT2) and tags.
@@ -218,7 +218,7 @@ class TestTaosBackupBasic:
             """(Re)create the source db with fixed, deterministic data."""
             tdSql.execute("drop database if exists cmdb")
             tdSql.execute("drop database if exists cmdb_rst")
-            tdSql.execute("create database cmdb keep 3649")
+            tdSql.execute("create database cmdb")
             tdSql.execute("use cmdb")
             tdSql.execute(
                 "create table st(ts timestamp, c1 INT, c2 NCHAR(16)) "
@@ -410,7 +410,7 @@ class TestTaosBackupBasic:
             - 2026-03-04 Alex Duan Created
 
         """
-        ts = 1538548685000
+        ts = int(time.time() * 1000) - 1000
         tmpdir1 = "./taosbackuptest/tmp1"
         tmpdir2 = "./taosbackuptest/tmp2"
 
@@ -511,7 +511,7 @@ class TestTaosBackupBasic:
         tmpdir = "./taosbackuptest/tmpdir_schema"
 
         tdSql.execute("drop database if exists db")
-        tdSql.execute("create database db keep 3649")
+        tdSql.execute("create database db")
         tdSql.execute("use db")
         tdSql.execute(
             "create table st(ts timestamp, c1 int, c2 binary(16)) tags(t1 int)"
@@ -574,7 +574,7 @@ class TestTaosBackupBasic:
         tmpdir = "./taosbackuptest/tmpdir_ntb"
 
         tdSql.execute("drop database if exists db")
-        tdSql.execute("create database db keep 3649")
+        tdSql.execute("create database db")
         tdSql.execute("use db")
         tdSql.execute(
             "create table st(ts timestamp, c1 INT) tags(n1 INT)"
@@ -634,7 +634,7 @@ class TestTaosBackupBasic:
         tmpdir = "./taosbackuptest/tmpdir_stb"
 
         tdSql.execute("drop database if exists db")
-        tdSql.execute("create database db keep 3649")
+        tdSql.execute("create database db")
         tdSql.execute("use db")
         tdSql.execute(
             "create table st(ts timestamp, c1 INT) tags(n1 INT)"
@@ -696,7 +696,7 @@ class TestTaosBackupBasic:
         tmpdir = "./taosbackuptest/tmpdir_parquet"
 
         tdSql.execute("drop database if exists db")
-        tdSql.execute("create database db keep 3649")
+        tdSql.execute("create database db")
         tdSql.execute("use db")
         tdSql.execute(
             "create table st(ts timestamp, c1 int, c2 float, c3 binary(20)) tags(t1 int)"
@@ -867,7 +867,7 @@ class TestTaosBackupBasic:
 
         tdSql.prepare()
         tdSql.execute("drop database if exists db")
-        tdSql.execute("create database db keep 3649")
+        tdSql.execute("create database db")
         tdSql.execute("use db")
 
         maxCol = 300
@@ -941,7 +941,7 @@ class TestTaosBackupBasic:
         tmpdir = "./taosbackuptest/tmpdir_tag_threads"
 
         tdSql.execute("drop database if exists db")
-        tdSql.execute("create database db keep 3649")
+        tdSql.execute("create database db")
         tdSql.execute("use db")
         tdSql.execute(
             "create table st(ts timestamp, c1 int) tags(t1 int, t2 binary(16))"
@@ -998,7 +998,7 @@ class TestTaosBackupBasic:
         tmpdir = "./taosbackuptest/tmpdir_stmt_ver"
 
         tdSql.execute("drop database if exists db")
-        tdSql.execute("create database db keep 3649")
+        tdSql.execute("create database db")
         tdSql.execute("use db")
         tdSql.execute(
             "create table st(ts timestamp, c1 int, c2 binary(32)) tags(t1 int)"
@@ -1061,7 +1061,7 @@ class TestTaosBackupBasic:
         tmpdir = "./taosbackuptest/tmpdir_special_types"
 
         tdSql.execute("drop database if exists db")
-        tdSql.execute("create database db keep 3649")
+        tdSql.execute("create database db")
         tdSql.execute("use db")
 
         # Super table: VARBINARY, GEOMETRY, DECIMAL, BLOB columns; VARBINARY tag
@@ -1189,7 +1189,7 @@ class TestTaosBackupBasic:
         tmpdir = "./taosbackuptest/tmpdir_skip_empty_ctb"
 
         tdSql.execute("drop database if exists db")
-        tdSql.execute("create database db keep 3649")
+        tdSql.execute("create database db")
         tdSql.execute("use db")
         tdSql.execute("create table st(ts timestamp, c1 int) tags(t1 int)")
         tdSql.execute("create table t1 using st tags(1)")
@@ -1245,7 +1245,7 @@ class TestTaosBackupBasic:
         tmpdir = "./taosbackuptest/tmpdir_skip_empty_ntb"
 
         tdSql.execute("drop database if exists db")
-        tdSql.execute("create database db keep 3649")
+        tdSql.execute("create database db")
         tdSql.execute("use db")
         tdSql.execute("create table nt1(ts timestamp, c1 int)")
         tdSql.execute("insert into nt1 values(1640000000000, 42)")  # has data
@@ -1298,7 +1298,7 @@ class TestTaosBackupBasic:
         tmpdir = "./taosbackuptest/tmpdir_skip_time_range"
 
         tdSql.execute("drop database if exists db")
-        tdSql.execute("create database db keep 3649")
+        tdSql.execute("create database db")
         tdSql.execute("use db")
         tdSql.execute("create table st(ts timestamp, c1 int) tags(t1 int)")
         tdSql.execute("create table t1 using st tags(1)")
@@ -1364,7 +1364,7 @@ class TestTaosBackupBasic:
         tmpdir = "./taosbackuptest/tmpdir_complete_flag"
 
         tdSql.execute("drop database if exists db")
-        tdSql.execute("create database db keep 3649")
+        tdSql.execute("create database db")
         tdSql.execute("use db")
         tdSql.execute("create table st(ts timestamp, c1 int) tags(t1 int)")
         tdSql.execute("create table t1 using st tags(1)")
@@ -1415,7 +1415,7 @@ class TestTaosBackupBasic:
         tmpdir = "./taosbackuptest/tmpdir_prefilter_notf"
 
         tdSql.execute("drop database if exists db")
-        tdSql.execute("create database db keep 3649")
+        tdSql.execute("create database db")
         tdSql.execute("use db")
         tdSql.execute("create table st(ts timestamp, c1 int) tags(t1 int)")
 
@@ -1484,7 +1484,7 @@ class TestTaosBackupBasic:
         tmpdir = "./taosbackuptest/tmpdir_prefilter_tf"
 
         tdSql.execute("drop database if exists db")
-        tdSql.execute("create database db keep 3649")
+        tdSql.execute("create database db")
         tdSql.execute("use db")
         tdSql.execute("create table st(ts timestamp, c1 int) tags(t1 int)")
 
@@ -1577,7 +1577,7 @@ class TestTaosBackupBasic:
         tmpdir = "./taosbackuptest/tmpdir_prefilter_spec_tf"
 
         tdSql.execute("drop database if exists db")
-        tdSql.execute("create database db keep 3649")
+        tdSql.execute("create database db")
         tdSql.execute("use db")
         tdSql.execute("create table st(ts timestamp, c1 int) tags(t1 int)")
 
@@ -1800,7 +1800,7 @@ class TestTaosBackupBasic:
 
         # --- Setup: create DB with 2 STBs, 5 CTBs, 2 NTBs ---
         tdSql.execute("drop database if exists tldb")
-        tdSql.execute("create database tldb keep 3649")
+        tdSql.execute("create database tldb")
         tdSql.execute("use tldb")
 
         # STB st1: 3 child tables
@@ -1884,7 +1884,7 @@ class TestTaosBackupBasic:
 
         # --- Recreate source for next cases ---
         tdSql.execute("drop database if exists tldb")
-        tdSql.execute("create database tldb keep 3649")
+        tdSql.execute("create database tldb")
         tdSql.execute("use tldb")
         tdSql.execute("create table st1(ts timestamp, v int, s binary(20)) tags(tid int, loc nchar(10))")
         tdSql.execute("create table c1 using st1 tags(1, '北京')")
@@ -1938,7 +1938,7 @@ class TestTaosBackupBasic:
 
         # --- Recreate source for next cases ---
         tdSql.execute("drop database if exists tldb")
-        tdSql.execute("create database tldb keep 3649")
+        tdSql.execute("create database tldb")
         tdSql.execute("use tldb")
         tdSql.execute("create table st1(ts timestamp, v int, s binary(20)) tags(tid int, loc nchar(10))")
         tdSql.execute("create table c1 using st1 tags(1, '北京')")
@@ -1982,7 +1982,7 @@ class TestTaosBackupBasic:
 
         # --- Recreate source for Case D ---
         tdSql.execute("drop database if exists tldb")
-        tdSql.execute("create database tldb keep 3649")
+        tdSql.execute("create database tldb")
         tdSql.execute("use tldb")
         tdSql.execute("create table st1(ts timestamp, v int, s binary(20)) tags(tid int, loc nchar(10))")
         tdSql.execute("create table c1 using st1 tags(1, '北京')")

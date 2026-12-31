@@ -30,7 +30,7 @@ class TestKeepBasic:
         hours = 8
         # create
         keep_str = f"KEEP_TIME_OFFSET {hours}"
-        tdSql.execute(f"create database db {keep_str}")
+        tdSql.execute(f"create database db {keep_str}", use_server_keep=True)
 
         # check result
         tdSql.query("select `keep_time_offset` from  information_schema.ins_databases where name='db'")
@@ -92,6 +92,7 @@ class TestKeepBasic:
         Since: v3.0.0.0
 
         Labels: common,ci,integration,functional
+
         History:
             - 2023-9-27 Alex Duan Created
             - 2025-5-13 Huo Hong Migrated to new test framework

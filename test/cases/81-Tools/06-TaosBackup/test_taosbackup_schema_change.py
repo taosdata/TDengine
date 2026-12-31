@@ -280,7 +280,7 @@ class TestTaosBackupSchemaChange:
 
         # --- Prepare source DB ---
         tdSql.execute(f"drop database if exists {src_db}")
-        tdSql.execute(f"create database {src_db} keep 3649")
+        tdSql.execute(f"create database {src_db}")
         tdSql.execute(f"use {src_db}")
         tdSql.execute(
             f"create table st("
@@ -310,7 +310,7 @@ class TestTaosBackupSchemaChange:
 
         # --- Prepare destination DB with DIFFERENT tags on the same STB ---
         tdSql.execute(f"drop database if exists {dst_db}")
-        tdSql.execute(f"create database {dst_db} keep 3649")
+        tdSql.execute(f"create database {dst_db}")
         tdSql.execute(f"use {dst_db}")
         tdSql.execute(
             f"create table st("

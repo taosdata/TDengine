@@ -690,7 +690,7 @@ class TestQueryBugs:
     # ------------------- 7 ----------------
     #            
     def FIX_TS_3405(self):
-        tdSql.execute("CREATE DATABASE IF NOT EXISTS statistics2 REPLICA {} DURATION 14400m KEEP 5256000m,5256000m,5256000m PRECISION 'ms' MINROWS 100 MAXROWS 4096 COMP 2;".format(self.replicaVar))
+        tdSql.execute("CREATE DATABASE IF NOT EXISTS statistics2 REPLICA {} DURATION 14400m PRECISION 'ms' MINROWS 100 MAXROWS 4096 COMP 2;".format(self.replicaVar))
         tdSql.execute("use statistics2;")
 
         # create stable
@@ -742,7 +742,7 @@ class TestQueryBugs:
         # test case for https://jira.taosdata.com:18080/browse/TS-3398:
         # create db
         tdLog.info("Start the test case for ts_3398")
-        tdSql.execute("CREATE DATABASE IF NOT EXISTS statistics1 REPLICA {} DURATION 14400m KEEP 5256000m,5256000m,5256000m PRECISION 'ms' MINROWS 100 MAXROWS 4096 COMP 2;".format(self.replicaVar))
+        tdSql.execute("CREATE DATABASE IF NOT EXISTS statistics1 REPLICA {} DURATION 14400m PRECISION 'ms' MINROWS 100 MAXROWS 4096 COMP 2;".format(self.replicaVar))
         tdSql.execute("use statistics1;")
 
         # create stable
@@ -777,7 +777,7 @@ class TestQueryBugs:
         # test case for https://jira.taosdata.com:18080/browse/TS-3423:
         # create db
         tdLog.info("Start the test case for ts_3423")
-        tdSql.execute("CREATE DATABASE IF NOT EXISTS ts_3423 REPLICA {} DURATION 14400m KEEP 5256000m,5256000m,5256000m PRECISION 'ms' MINROWS 100 MAXROWS 4096 COMP 2;".format(self.replicaVar))
+        tdSql.execute("CREATE DATABASE IF NOT EXISTS ts_3423 REPLICA {} DURATION 14400m PRECISION 'ms' MINROWS 100 MAXROWS 4096 COMP 2;".format(self.replicaVar))
         tdSql.execute("use ts_3423;")
 
         # create stable
@@ -834,7 +834,7 @@ class TestQueryBugs:
     #            
     def FIX_TD_32548(self):
         tdSql.execute("drop database if exists td_32548;")
-        tdSql.execute("create database td_32548 cachemodel 'last_row' keep 3650,3650,3650;")
+        tdSql.execute("create database td_32548 cachemodel 'last_row';")
 
         tdSql.execute("use td_32548;")
 
@@ -861,7 +861,7 @@ class TestQueryBugs:
         # row is deleted, last() must keep scanning past the deleted row to an
         # older non-null value instead of returning the stale cached value.
         tdSql.execute("drop database if exists td_32548_both;")
-        tdSql.execute("create database td_32548_both cachemodel 'both' keep 3650,3650,3650;")
+        tdSql.execute("create database td_32548_both cachemodel 'both';")
 
         tdSql.execute("use td_32548_both;")
 
@@ -890,7 +890,7 @@ class TestQueryBugs:
         # tombstone. The last-cache reload of the flushed rows must not
         # re-cache the deleted row.
         tdSql.execute("drop database if exists td_32548_empty_mem;")
-        tdSql.execute("create database td_32548_empty_mem cachemodel 'last_row' keep 3650,3650,3650;")
+        tdSql.execute("create database td_32548_empty_mem cachemodel 'last_row';")
 
         tdSql.execute("use td_32548_empty_mem;")
 

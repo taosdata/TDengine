@@ -13,6 +13,7 @@
     "databases": [
         {
             "dbinfo": {
+                "keep": 36500,
                 "name": "varbin",
                 "drop": "yes",
                 "vgroups": 2,

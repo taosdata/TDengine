@@ -30,7 +30,7 @@ class TestTaosBackupDataTypes:
     #
     def do_taosbackup_type_big_int(self, mode=""):
         tdSql.execute("drop database if exists db")
-        tdSql.execute("create database db keep 3649")
+        tdSql.execute("create database db")
 
         tdSql.execute("create table db.st(ts timestamp, c1 BIGINT) tags(bntag BIGINT)")
         tdSql.execute("create table db.t1 using db.st tags(1)")
@@ -89,7 +89,7 @@ class TestTaosBackupDataTypes:
     #
     def do_taosbackup_type_binary(self, mode=""):
         tdSql.execute("drop database if exists db")
-        tdSql.execute("create database db keep 3649")
+        tdSql.execute("create database db")
 
         tdSql.execute(
             "create table db.st(ts timestamp, c1 BINARY(5), c2 BINARY(5)) tags(btag BINARY(5))"
@@ -147,7 +147,7 @@ class TestTaosBackupDataTypes:
     #
     def do_taosbackup_type_bool(self, mode=""):
         tdSql.execute("drop database if exists db")
-        tdSql.execute("create database db keep 3649")
+        tdSql.execute("create database db")
 
         tdSql.execute("create table db.st(ts timestamp, c1 BOOL) tags(btag BOOL)")
         tdSql.execute("create table db.t1 using db.st tags(true)")
@@ -199,7 +199,7 @@ class TestTaosBackupDataTypes:
     #
     def do_taosbackup_type_double(self, mode=""):
         tdSql.execute("drop database if exists db")
-        tdSql.execute("create database db keep 3649")
+        tdSql.execute("create database db")
 
         tdSql.execute("create table db.st(ts timestamp, c1 DOUBLE) tags(dbtag DOUBLE)")
         tdSql.execute("create table db.t1 using db.st tags(1.0)")
@@ -256,7 +256,7 @@ class TestTaosBackupDataTypes:
     #
     def do_taosbackup_type_float(self, mode=""):
         tdSql.execute("drop database if exists db")
-        tdSql.execute("create database db keep 3649")
+        tdSql.execute("create database db")
 
         tdSql.execute("create table db.st(ts timestamp, c1 FLOAT) tags(ftag FLOAT)")
         tdSql.execute("create table db.t1 using db.st tags(1.0)")
@@ -320,7 +320,7 @@ class TestTaosBackupDataTypes:
     #
     def do_taosbackup_type_int(self, mode=""):
         tdSql.execute("drop database if exists db")
-        tdSql.execute("create database db keep 3649")
+        tdSql.execute("create database db")
 
         tdSql.execute("create table db.st(ts timestamp, c1 INT) tags(ntag INT)")
         tdSql.execute("create table db.t1 using db.st tags(1)")
@@ -379,7 +379,7 @@ class TestTaosBackupDataTypes:
     #
     def do_taosbackup_type_json(self, mode=""):
         tdSql.execute("drop database if exists db")
-        tdSql.execute("create database db keep 3649")
+        tdSql.execute("create database db")
 
         tdSql.execute("create table db.st(ts timestamp, c1 int) tags(jtag JSON)")
         tdSql.execute('create table db.t1 using db.st tags(\'{"location": "beijing"}\')')
@@ -427,7 +427,7 @@ class TestTaosBackupDataTypes:
     #
     def do_taosbackup_type_small_int(self, mode=""):
         tdSql.execute("drop database if exists db")
-        tdSql.execute("create database db keep 3649")
+        tdSql.execute("create database db")
 
         tdSql.execute(
             "create table db.st(ts timestamp, c1 SMALLINT) tags(sntag SMALLINT)"
@@ -484,7 +484,7 @@ class TestTaosBackupDataTypes:
     #
     def do_taosbackup_type_tiny_int(self, mode=""):
         tdSql.execute("drop database if exists db")
-        tdSql.execute("create database db keep 3649")
+        tdSql.execute("create database db")
 
         tdSql.execute(
             "create table db.st(ts timestamp, c1 TINYINT) tags(tntag TINYINT)"
@@ -541,7 +541,7 @@ class TestTaosBackupDataTypes:
     #
     def do_taosbackup_type_unsigned_big_int(self, mode=""):
         tdSql.execute("drop database if exists db")
-        tdSql.execute("create database db keep 3649")
+        tdSql.execute("create database db")
 
         tdSql.execute(
             "create table db.st(ts timestamp, c1 BIGINT UNSIGNED) tags(ubntag BIGINT UNSIGNED)"
@@ -591,7 +591,7 @@ class TestTaosBackupDataTypes:
     #
     def do_taosbackup_type_unsigned_int(self, mode=""):
         tdSql.execute("drop database if exists db")
-        tdSql.execute("create database db keep 3649")
+        tdSql.execute("create database db")
 
         tdSql.execute(
             "create table db.st(ts timestamp, c1 INT UNSIGNED) tags(untag INT UNSIGNED)"
@@ -641,7 +641,7 @@ class TestTaosBackupDataTypes:
     #
     def do_taosbackup_type_unsigned_small_int(self, mode=""):
         tdSql.execute("drop database if exists db")
-        tdSql.execute("create database db keep 3649")
+        tdSql.execute("create database db")
 
         tdSql.execute(
             "create table db.st(ts timestamp, c1 SMALLINT UNSIGNED) tags(usntag SMALLINT UNSIGNED)"
@@ -691,7 +691,7 @@ class TestTaosBackupDataTypes:
     #
     def do_taosbackup_type_unsigned_tiny_int(self, mode=""):
         tdSql.execute("drop database if exists db")
-        tdSql.execute("create database db keep 3649")
+        tdSql.execute("create database db")
 
         tdSql.execute(
             "create table db.st(ts timestamp, c1 TINYINT UNSIGNED) tags(utntag TINYINT UNSIGNED)"
@@ -1028,7 +1028,7 @@ class TestTaosBackupDataTypes:
     def at_create_tables(self, db):
         """Create DB, STB (all non-JSON col + tag types), CTBs and NTB."""
         tdSql.execute(f"drop database if exists {db}")
-        tdSql.execute(f"create database {db} keep 3649")
+        tdSql.execute(f"create database {db}")
 
         # Super table: every non-JSON column type + every non-JSON tag type
         tdSql.execute(

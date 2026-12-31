@@ -260,7 +260,7 @@ class TestFunMax:
     def support_distributed_aggregate(self, dbname="testdb"):
 
         # prepate datas for  20 tables distributed at different vgroups
-        tdSql.execute(f"create database if not exists {dbname} keep 3650 duration 100 vgroups 5")
+        tdSql.execute(f"create database if not exists {dbname} duration 100 vgroups 5")
         tdSql.execute(f"use {dbname} ")
         tdSql.execute(
             f'''create table {dbname}.stb1
@@ -406,7 +406,7 @@ class TestFunMax:
     def prepare_datas_of_distribute(self, dbname="testdb"):
 
         # prepate datas for  20 tables distributed at different vgroups
-        tdSql.execute(f"create database if not exists {dbname} keep 3650 duration 100 vgroups 5")
+        tdSql.execute(f"create database if not exists {dbname} duration 100 vgroups 5")
         tdSql.execute(f" use {dbname} ")
         tdSql.execute(f"drop table if exists {dbname}.stb1")
         tdSql.execute(

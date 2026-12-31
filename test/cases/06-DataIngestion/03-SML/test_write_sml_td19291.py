@@ -32,7 +32,7 @@ class TestSml:
         conn = taos.connect()
         dbname = "td19291"
         conn.execute("drop database if exists %s" % dbname)
-        conn.execute("create database if not exists %s precision 'us'" % dbname)
+        conn.execute("create database if not exists %s precision 'us' KEEP 36500" % dbname)
         conn.select_db(dbname)
 
         lines = [

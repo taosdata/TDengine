@@ -116,11 +116,11 @@ class TestStreamNotifyRecovery:
                 pass
             time.sleep(0.5)
 
-    def create_database_with_retry(self, db_name, keep=3650, retries=6, interval_s=1.0):
+    def create_database_with_retry(self, db_name, retries=6, interval_s=1.0):
         last_exc = None
         for attempt in range(retries):
             try:
-                tdSql.execute(f"create database {db_name} keep {keep};")
+                tdSql.execute(f"create database {db_name};")
                 return
             except Exception as e:
                 last_exc = e

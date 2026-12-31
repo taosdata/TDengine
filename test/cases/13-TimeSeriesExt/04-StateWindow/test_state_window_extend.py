@@ -58,7 +58,7 @@ class TestStateWindowExtend:
     
     def prepare_data(self):
         tdSql.execute('''drop database if exists testdb''')
-        tdSql.execute('''create database if not exists testdb keep 3650''', show=True)
+        tdSql.execute('''create database if not exists testdb''', show=True)
         tdSql.execute('''use testdb''')
         values = '''
                  ('2025-09-01 10:00:00', null,    20), 

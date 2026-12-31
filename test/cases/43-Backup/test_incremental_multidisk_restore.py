@@ -46,7 +46,7 @@ class TestIncrementalMultidiskRestore(BackupRestoreTestBase):
 
     def do_incremental_multidisk_restore(self):
         tdSql.execute("DROP DATABASE IF EXISTS restore_disks")
-        tdSql.execute("CREATE DATABASE restore_disks VGROUPS 2 KEEP 3650")
+        tdSql.execute("CREATE DATABASE restore_disks VGROUPS 2")
         tdSql.execute("CREATE TABLE restore_disks.t (ts TIMESTAMP, v INT)")
         tdSql.execute("INSERT INTO restore_disks.t VALUES (1735689600000, 1)")
         chain = self._start_backup("chain")

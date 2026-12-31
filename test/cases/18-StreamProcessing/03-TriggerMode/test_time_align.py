@@ -469,7 +469,7 @@ class TestTimeAlign:
         History:
             - 2026-11-22 OpenAI Created
         """
-        self._prepare("dst_gap", keep=3650)
+        self._prepare("dst_gap")
         first = 1707550200123  # 2024-02-10 02:30:00.123 EST
         next_day = first + 86400000
         expiry = 1710055800123  # 2024-03-10 03:30:00.123 EDT

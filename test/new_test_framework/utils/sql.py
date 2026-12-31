@@ -48,6 +48,58 @@ _TRANSIENT_SQL_ERRORS = (
 )
 _TRIM_WAL_SQL_RE = re.compile(r"^\s*trim\s+database\s+(\S+)\s+wal\s*", re.I)
 _SHOW_CREATE_RE = re.compile(r"show\s+create\b", re.I)
+_SQL_SPACE = r"(?:\s|--[^\n]*(?:\n|\Z)|/\*(?:(?!\*/).)*\*/)"
+_CREATE_DATABASE = re.compile(
+    rf"{_SQL_SPACE}*create{_SQL_SPACE}+database{_SQL_SPACE}+"
+    rf"(?:if{_SQL_SPACE}+not{_SQL_SPACE}+exists{_SQL_SPACE}+)?"
+    r"(?P<name>`(?:``|[^`])+`|(?!if\b)[\w$]+)",
+    re.I | re.S,
+)
+_DB_OPTION_TOKEN = re.compile(
+    rf"(?P<skip>{_SQL_SPACE})"
+    r"|'(?:''|\\.|[^'\\])*'|\"(?:\"\"|\\.|[^\"\\])*\"|[\w$]+|[,.:;+-]",
+    re.S,
+)
+
+
+def _with_test_keep(sql, use_server_keep):
+    if use_server_keep or not isinstance(sql, str):
+        return sql
+    create = _CREATE_DATABASE.match(sql)
+    if not create:
+        return sql
+
+    position = end = create.end()
+    terminated = False
+    while position < len(sql):
+        token = _DB_OPTION_TOKEN.match(sql, position)
+        if not token:
+            return sql
+        position = token.end()
+        if token.lastgroup == "skip":
+            continue
+        if terminated or token.group().lower() in ("keep", "retentions"):
+            return sql
+        if token.group() == ";":
+            terminated = True
+        else:
+            end = position
+
+    mode = os.environ.get("TD_TEST_DB_KEEP_MODE", "extended")
+    if mode == "server":
+        return sql
+    if mode == "audit":
+        caller = sys._getframe(1)
+        while caller.f_code.co_filename == __file__ and caller.f_back:
+            caller = caller.f_back
+        tdLog.info(
+            f"[KEEP audit] {caller.f_code.co_filename}:{caller.f_lineno} "
+            f"database={create['name']} would add KEEP 36500"
+        )
+        return sql
+    if mode != "extended":
+        raise ValueError(f"Invalid TD_TEST_DB_KEEP_MODE: {mode}")
+    return sql[:end] + " KEEP 36500" + sql[end:]
 
 
 def _is_asan_ci_build():
@@ -236,13 +288,14 @@ class TDSql:
         testconn = taos.connect(**kwargs)
         self.cursor = testconn.cursor()
 
-    def prepare(self, dbname="db", drop=True, **kwargs):
+    def prepare(self, dbname="db", drop=True, *, use_server_keep=False, **kwargs):
         """
         Prepares the database by optionally dropping it if it exists, creating it, and setting it as the active database.
 
         Args:
             dbname (str, optional): The name of the database to be prepared. Defaults to "db".
             drop (bool, optional): If True, drops the database if it exists before creating it. Defaults to True.
+            use_server_keep (bool): Leave KEEP unspecified to test server defaults.
             **kwargs: Additional keyword arguments to be included in the database creation statement. If duration is not provided, it defaults to 100.
 
         Returns:
@@ -271,8 +324,8 @@ class TDSql:
             s += " duration 100"
         if "replica" not in kwargs:
             s += f" replica {self.replica}"
-        tdLog.debug(f"create database cmd: {s}")
-        self.execute(s)
+        self.execute(s, use_server_keep=use_server_keep)
+        tdLog.debug(f"create database cmd: {self.sql}")
 
         s = f"use {dbname}"
         self.execute(s)
@@ -359,6 +412,8 @@ class TDSql:
         count_expected_res=None,
         show=False,
         exit=True,
+        *,
+        use_server_keep=False,
     ):
         """
         Executes a SQL query and fetches the results.
@@ -369,6 +424,7 @@ class TDSql:
             queryTimes (int, optional): The number of times to attempt the query in case of failure. Defaults to 10.
             count_expected_res (optional): If provided, the method will repeatedly execute the query until the first result matches this value or the queryTimes limit is reached. Defaults to None.
             show (bool, optional): If True, the SQL statement will be logged before execution. Defaults to False.
+            use_server_keep (bool): Execute CREATE DATABASE without adding the test KEEP.
 
         Returns:
             int: The number of rows fetched if row_tag is not provided.
@@ -377,6 +433,7 @@ class TDSql:
         Raises:
             Exception: If the query fails after the specified number of attempts.
         """
+        sql = _with_test_keep(sql, use_server_keep)
         if show:
             tdLog.info(sql)
         self.sql = sql
@@ -544,7 +601,7 @@ class TDSql:
         except Exception as e:
             return None
     
-    def execute(self, sql, queryTimes=10, show=False):
+    def execute(self, sql, queryTimes=10, show=False, *, use_server_keep=False):
         """
         Executes a SQL statement.
 
@@ -552,6 +609,7 @@ class TDSql:
             sql (str): The SQL statement to be executed.
             queryTimes (int, optional): The number of times to attempt the execution in case of failure. Defaults to 10.
             show (bool, optional): If True, the SQL statement will be logged before execution. Defaults to False.
+            use_server_keep (bool): Execute CREATE DATABASE without adding the test KEEP.
 
         Returns:
             int: The number of affected rows.
@@ -559,6 +617,7 @@ class TDSql:
         Raises:
             Exception: If the execution fails after the specified number of attempts.
         """
+        sql = _with_test_keep(sql, use_server_keep)
         self.sql = sql
         if show:
             tdLog.info(sql)

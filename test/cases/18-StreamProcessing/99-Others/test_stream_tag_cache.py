@@ -224,7 +224,7 @@ class TestStreamTagCache:
     def check_all_types_basic(self):
         db_name = "test_basic"
         tb_name = "stb_basic"
-        tdSql.execute(f"create database if not exists {db_name} vgroups 1 keep 3650", show=1)
+        tdSql.execute(f"create database if not exists {db_name} vgroups 1", show=1)
         tdSql.execute(f"use {db_name}")
         tdSql.execute(f"""
             create table {tb_name} (ts timestamp, v int) tags (t1 bool,
@@ -327,7 +327,7 @@ class TestStreamTagCache:
     def check_all_types_alter(self):
         db_name = "test_alter"
         tb_name = "stb_alter"
-        tdSql.execute(f"create database if not exists {db_name} vgroups 1 keep 3650", show=1)
+        tdSql.execute(f"create database if not exists {db_name} vgroups 1", show=1)
         tdSql.execute(f"use {db_name}")
         tdSql.execute(f"""
             create table {tb_name} (ts timestamp, v int) tags (t_fix int, t1 bool,
@@ -472,7 +472,7 @@ class TestStreamTagCache:
     def check_null_tag_value(self):
         db_name = "test_null"
         tb_name = "stb_null"
-        tdSql.execute(f"create database if not exists {db_name} vgroups 1 keep 3650", show=1)
+        tdSql.execute(f"create database if not exists {db_name} vgroups 1", show=1)
         tdSql.execute(f"use {db_name}")
         tdSql.execute(f"""
             create table {tb_name} (ts timestamp, v int) tags (t_fix int, t1 bool,
@@ -639,7 +639,7 @@ class TestStreamTagCache:
     def check_create_drop_ctable(self):
         db_name = "test_create_drop"
         tb_name = "stb_table"
-        tdSql.execute(f"create database if not exists {db_name} vgroups 1 keep 3650", show=1)
+        tdSql.execute(f"create database if not exists {db_name} vgroups 1", show=1)
         tdSql.execute(f"use {db_name}")
         tdSql.execute(f"""
             create table {tb_name} (ts timestamp, v int) tags (t_fix int, t1 bool,
@@ -770,7 +770,7 @@ class TestStreamTagCache:
     def check_fallback_to_normal_cache(self):
         db_name = "test_fallback"
         tb_name = "stb_fallback"
-        tdSql.execute(f"create database if not exists {db_name} vgroups 1 keep 3650")
+        tdSql.execute(f"create database if not exists {db_name} vgroups 1")
         tdSql.execute(f"use {db_name}")
         tdSql.execute(f"create table {tb_name} (ts timestamp, v int) tags (t1 int);")
         tdSql.execute(f"create table ctb1 using {tb_name} tags (1);")

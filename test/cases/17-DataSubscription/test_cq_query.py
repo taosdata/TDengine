@@ -131,7 +131,7 @@ def _test_required_delay_and_invalid_time_options():
 
 def _test_multi_vgroup_query_uses_exchange():
     db_name = unique_name("cq_multi_vg")
-    execute(f"CREATE DATABASE IF NOT EXISTS {db_name} PRECISION 'ms' KEEP 3650 VGROUPS 2")
+    execute(f"CREATE DATABASE IF NOT EXISTS {db_name} PRECISION 'ms' VGROUPS 2")
     execute(
         f"CREATE STABLE IF NOT EXISTS {db_name}.meters"
         "(ts TIMESTAMP, current FLOAT) TAGS (site INT)"

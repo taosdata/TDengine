@@ -192,7 +192,7 @@ class TestStreamTagCache:
     def check_partial_columns(self):
         db_name = "test_partial_cols"
         tdSql.execute(f"drop database if exists {db_name}", show=1)
-        tdSql.execute(f"create database {db_name} vgroups 1 keep 3650", show=1)
+        tdSql.execute(f"create database {db_name} vgroups 1", show=1)
         tdSql.execute(f"use {db_name}")
         tdSql.execute(
             "create stable stb_src (ts timestamp, c0 int, c1 int, c2 int, c3 int) "
@@ -259,7 +259,7 @@ class TestStreamTagCache:
     def check_normal_table_partial_columns(self):
         db_name = "test_ntb_partial_cols"
         tdSql.execute(f"drop database if exists {db_name}", show=1)
-        tdSql.execute(f"create database {db_name} vgroups 1 keep 3650", show=1)
+        tdSql.execute(f"create database {db_name} vgroups 1", show=1)
         tdSql.execute(f"use {db_name}")
         tdSql.execute(
             "create table tb_src (ts timestamp, c0 int, c1 int, c2 int, c3 int);",
@@ -313,7 +313,7 @@ class TestStreamTagCache:
         db_name = "test_ntb_partial_alter"
         out_ntb = "out_ntb_alter_partial"
         tdSql.execute(f"drop database if exists {db_name}", show=1)
-        tdSql.execute(f"create database {db_name} vgroups 1 keep 3650", show=1)
+        tdSql.execute(f"create database {db_name} vgroups 1", show=1)
         tdSql.execute(f"use {db_name}")
         tdSql.execute(
             "create table tb_src (ts timestamp, c0 int, c1 int, c2 int, c3 int);",
@@ -363,7 +363,7 @@ class TestStreamTagCache:
     def check_partial_tags(self):
         db_name = "test_partial_tags"
         tdSql.execute(f"drop database if exists {db_name}", show=1)
-        tdSql.execute(f"create database {db_name} vgroups 1 keep 3650", show=1)
+        tdSql.execute(f"create database {db_name} vgroups 1", show=1)
         tdSql.execute(f"use {db_name}")
         tdSql.execute(
             "create stable stb_src (ts timestamp, c0 int, c1 int, c2 int, c3 int) tags (gid1 int, gid2 int, gid3 int);",
@@ -406,7 +406,7 @@ class TestStreamTagCache:
     def check_partial_columns_and_tags(self):
         db_name = "test_partial_both"
         tdSql.execute(f"drop database if exists {db_name}", show=1)
-        tdSql.execute(f"create database {db_name} vgroups 1 keep 3650", show=1)
+        tdSql.execute(f"create database {db_name} vgroups 1", show=1)
         tdSql.execute(f"use {db_name}")
         tdSql.execute(
             "create stable stb_src (ts timestamp, c0 int, c1 int, c2 int, c3 int) tags (gid1 int, gid2 int, gid3 int);",
@@ -449,7 +449,7 @@ class TestStreamTagCache:
         db_name = "test_partial_alter"
         out_stb = "out_alter_partial"
         tdSql.execute(f"drop database if exists {db_name}", show=1)
-        tdSql.execute(f"create database {db_name} vgroups 1 keep 3650", show=1)
+        tdSql.execute(f"create database {db_name} vgroups 1", show=1)
         tdSql.execute(f"use {db_name}")
         tdSql.execute(
             "create stable stb_src (ts timestamp, c0 int, c1 int, c2 int, c3 int) "
@@ -508,7 +508,7 @@ class TestStreamTagCache:
     def check_out_table_invalid_column_order(self):
         db_name = "test_col_order_invalid"
         tdSql.execute(f"drop database if exists {db_name}", show=1)
-        tdSql.execute(f"create database {db_name} vgroups 1 keep 3650", show=1)
+        tdSql.execute(f"create database {db_name} vgroups 1", show=1)
         tdSql.execute(f"use {db_name}")
         tdSql.execute(
             "create stable stb_src (ts timestamp, c0 int, c1 int, c2 int, c3 int) "
@@ -565,7 +565,7 @@ class TestStreamTagCache:
     def check_out_table_invalid_first_column(self):
         db_name = "test_col_first_invalid"
         tdSql.execute(f"drop database if exists {db_name}", show=1)
-        tdSql.execute(f"create database {db_name} vgroups 1 keep 3650", show=1)
+        tdSql.execute(f"create database {db_name} vgroups 1", show=1)
         tdSql.execute(f"use {db_name}")
         tdSql.execute(
             "create stable stb_src (ts timestamp, c0 int, c1 int, c2 int, c3 int) "
@@ -599,7 +599,7 @@ class TestStreamTagCache:
         db_name = "test_partial_tag_alter"
         out_stb = "out_alter_partial_tag"
         tdSql.execute(f"drop database if exists {db_name}", show=1)
-        tdSql.execute(f"create database {db_name} vgroups 1 keep 3650", show=1)
+        tdSql.execute(f"create database {db_name} vgroups 1", show=1)
         tdSql.execute(f"use {db_name}")
         tdSql.execute(
             "create stable stb_src (ts timestamp, c0 int, c1 int, c2 int, c3 int) "
@@ -648,7 +648,7 @@ class TestStreamTagCache:
         out_exist_tbname = "out_table"
         out_not_exist_tbname = "out_table_not_exist"
         out_more_cols = "out_table_more_cols"
-        tdSql.execute(f"create database if not exists {db_name} vgroups 1 keep 3650", show=1)
+        tdSql.execute(f"create database if not exists {db_name} vgroups 1", show=1)
         tdSql.execute(f"use {db_name}")
         tdSql.execute(f"create stable {out_exist_tbname} (ts timestamp, c1 int) tags (gid1 int, gid2 int);", show=1)
         tdSql.execute(f"alter table {out_exist_tbname} add column c2 int;", show=1)

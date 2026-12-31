@@ -375,7 +375,7 @@ class TestBackupSyntax:
     def do_incremental_snapshot_read(self):
         db = f"backup_read_{int(time.time() * 1000)}"
         backup_dir = self._unique_backup_dir("incremental_read")
-        tdSql.execute(f"CREATE DATABASE {db} VGROUPS 1 KEEP 3650 DURATION 1")
+        tdSql.execute(f"CREATE DATABASE {db} VGROUPS 1 DURATION 1")
         try:
             tdSql.execute(f"CREATE TABLE {db}.t (ts TIMESTAMP, v INT)")
             tdSql.execute(f"INSERT INTO {db}.t VALUES (1735689600000, 1) (1738368000000, 2)")
@@ -444,7 +444,7 @@ class TestBackupSyntax:
         populated = f"backup_filesets_{suffix}"
         empty = f"backup_empty_{suffix}"
         backup_dir = self._unique_backup_dir("filesets")
-        tdSql.execute(f"CREATE DATABASE {populated} VGROUPS 1 DURATION 1 KEEP 3650")
+        tdSql.execute(f"CREATE DATABASE {populated} VGROUPS 1 DURATION 1")
         tdSql.execute(f"CREATE DATABASE {empty} VGROUPS 1")
         try:
             tdSql.execute(f"CREATE TABLE {populated}.t (ts TIMESTAMP, v INT)")

@@ -15,6 +15,7 @@
     "num_of_records_per_req": 10,
     "databases": [{
         "dbinfo": {
+            "keep": 36500,
             "name": "db",
             "drop": "yes"
         },

@@ -79,7 +79,7 @@ class TestStateWindowMultiCol:
 
     def do_prepare_data(self):
         tdSql.execute("drop database if exists test_sw_mc")
-        tdSql.execute("create database test_sw_mc keep 3650")
+        tdSql.execute("create database test_sw_mc")
         tdSql.execute("use test_sw_mc")
 
         # normal table with int + bool columns

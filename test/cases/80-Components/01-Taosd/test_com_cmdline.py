@@ -93,7 +93,7 @@ class TestComCmdLine:
             - 2025-11-04 Alex Duan Migrated from uncatalog/system-test/0-others/test_dumpsdb.py
 
         """
-        tdSql.execute("create database db  keep 3649 ")
+        tdSql.execute("create database db")
 
         tdSql.execute("use db")
         tdSql.execute(

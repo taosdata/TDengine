@@ -576,7 +576,7 @@ class TestFunSample:
 
     def sample_test_table(self,tbnum: int, dbname="db") -> None :
         tdSql.execute(f"drop database if exists {dbname}")
-        tdSql.execute(f"create database  if not exists {dbname} keep 3650")
+        tdSql.execute(f"create database  if not exists {dbname}")
 
         tdSql.execute(
             f"create stable {dbname}.stb1 (\

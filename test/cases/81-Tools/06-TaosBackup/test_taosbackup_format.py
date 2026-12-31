@@ -735,7 +735,7 @@ class TestTaosBackupFormat:
 
         # --- Setup: create a DB with rich data types ---
         tdSql.execute(f"drop database if exists {src_db}")
-        tdSql.execute(f"create database {src_db} keep 3649 vgroups 2")
+        tdSql.execute(f"create database {src_db} vgroups 2")
         tdSql.execute(
             f"create stable {src_db}.meters"
             f"(ts timestamp, ic int, bi bigint, fc float, dc double,"
@@ -914,7 +914,7 @@ class TestTaosBackupFormat:
 
         # --- Setup: create STB with DECIMAL columns ---
         tdSql.execute(f"drop database if exists {src_db}")
-        tdSql.execute(f"create database {src_db} keep 3649 vgroups 2")
+        tdSql.execute(f"create database {src_db} vgroups 2")
         tdSql.execute(
             f"create stable {src_db}.{stb}"
             f"(ts timestamp, ic int, fc float,"

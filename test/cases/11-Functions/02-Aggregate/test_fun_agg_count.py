@@ -858,7 +858,7 @@ class TestFunCount:
     def prepare_datas_of_distribute(self, dbname="testdb"):
 
         # prepate datas for  20 tables distributed at different vgroups
-        tdSql.execute(f"create database if not exists {dbname} keep 3650 duration 100 vgroups 5")
+        tdSql.execute(f"create database if not exists {dbname} duration 100 vgroups 5")
         tdSql.execute(f" use {dbname} ")
         tdSql.execute(
             f'''create table {dbname}.stb1
@@ -1121,4 +1121,4 @@ class TestFunCount:
         self.do_count_null()
         self.do_count_partition()
         self.do_count_distribute()
-        self.do_count_interval()        
+        self.do_count_interval()

@@ -1094,7 +1094,7 @@ class TestDatatypeBlob:
         ts1 = 1735689601000
 
         tdSql.execute(f"drop database if exists {db}")
-        tdSql.execute(f"create database {db} vgroups 1 keep 3650")
+        tdSql.execute(f"create database {db} vgroups 1")
         tdSql.execute(f"create table {db}.{tb} (ts timestamp, b blob)")
 
         # baseline flushed row

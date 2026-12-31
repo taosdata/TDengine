@@ -234,7 +234,7 @@ class TestDbCompact:
                             ["compact_time_offset 1d", "Invalid option compact_time_offset unit: d, only h allowed"],
                             ["compact_interval 10m compact_time_range -120d,-60 compact_time_offset 1d", "Invalid option compact_time_offset unit: d, only h allowed"],
                             ]
-        tdSql.execute('create database if not exists db')
+        tdSql.execute('create database if not exists db', use_server_keep=True)
         for item in compact_err_list:
             tdSql.error(f"create database db {item[0]}", expectErrInfo=item[1], fullMatched=False)
             tdSql.error(f"alter database db {item[0]}", expectErrInfo=item[1], fullMatched=False)

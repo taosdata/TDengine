@@ -180,7 +180,7 @@ class TestLastCacheSchemaRefresh:
         original = "o" * 2048
         try:
             cursor.execute(f"DROP DATABASE IF EXISTS {db}")
-            cursor.execute(f"CREATE DATABASE {db} VGROUPS 1 "
+            cursor.execute(f"CREATE DATABASE {db} VGROUPS 1 KEEP 36500 "
                            "BUFFER 16 CACHEMODEL 'both'")
             index = 0
             for kind in ("VARCHAR", "NCHAR"):
@@ -260,7 +260,7 @@ class TestLastCacheSchemaRefresh:
         original = "o" * 2048
         try:
             cursor.execute(f"DROP DATABASE IF EXISTS {db}")
-            cursor.execute(f"CREATE DATABASE {db} VGROUPS 1 "
+            cursor.execute(f"CREATE DATABASE {db} VGROUPS 1 KEEP 36500 "
                            "BUFFER 16 CACHEMODEL 'both'")
             for index, function in enumerate(
                     ("LAST_ROW", "MIN", "MAX", "MODE")):
@@ -313,7 +313,7 @@ class TestLastCacheSchemaRefresh:
         db = "last_cache_virtual_width"
         try:
             cursor.execute(f"DROP DATABASE IF EXISTS {db}")
-            cursor.execute(f"CREATE DATABASE {db} VGROUPS 2 BUFFER 16")
+            cursor.execute(f"CREATE DATABASE {db} VGROUPS 2 BUFFER 16 KEEP 36500")
             cursor.execute(f"CREATE TABLE {db}.src "
                            "(ts TIMESTAMP, v VARCHAR(2048))")
             cursor.execute(f"INSERT INTO {db}.src VALUES "
@@ -359,7 +359,7 @@ class TestLastCacheSchemaRefresh:
         db = "last_cache_pk_width"
         try:
             cursor.execute(f"DROP DATABASE IF EXISTS {db}")
-            cursor.execute(f"CREATE DATABASE {db} VGROUPS 2 "
+            cursor.execute(f"CREATE DATABASE {db} VGROUPS 2 KEEP 36500 "
                            "BUFFER 16 CACHEMODEL 'both'")
             schema = "(ts TIMESTAMP, pk VARCHAR(16) PRIMARY KEY, v INT)"
             cursor.execute(f"CREATE TABLE {db}.ntb {schema}")

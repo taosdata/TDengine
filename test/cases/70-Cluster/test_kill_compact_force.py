@@ -48,7 +48,7 @@ class TestKillCompactForce:
         tdSql.execute(
             f"create database {self.DB} "
             f"replica {self.REPLICA} vgroups {self.VGROUPS} "
-            f"duration 1d keep 3650d"
+            f"duration 1d"
         )
         clusterComCheck.checkDbReady(self.DB)
 

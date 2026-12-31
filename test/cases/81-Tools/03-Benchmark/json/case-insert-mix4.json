@@ -14,6 +14,7 @@
     "databases": [
         {
             "dbinfo": {
+                "keep": 36500,
                 "name": "mix4",
                 "drop": "yes",
                 "stt_trigger": 6,

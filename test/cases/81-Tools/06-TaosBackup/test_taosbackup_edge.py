@@ -71,7 +71,7 @@ class TestTaosBackupEdge:
         # --- Case A: 63-character database name (just within the 64-char limit) ---
         long_db = "a" * 63
         tdSql.execute(f"drop database if exists {long_db}")
-        tdSql.execute(f"create database {long_db} keep 3649")
+        tdSql.execute(f"create database {long_db}")
         tdSql.execute(f"create table {long_db}.nt(ts timestamp, v int)")
         tdSql.execute(
             f"insert into {long_db}.nt values(1640000000000, 42)"
@@ -84,7 +84,7 @@ class TestTaosBackupEdge:
         short_db  = "namedb"
         long_tbl  = "t" + "b" * 179  # 180 chars total
         tdSql.execute(f"drop database if exists {short_db}")
-        tdSql.execute(f"create database {short_db} keep 3649")
+        tdSql.execute(f"create database {short_db}")
         tdSql.execute(f"create table {short_db}.{long_tbl}(ts timestamp, v int)")
         tdSql.execute(
             f"insert into {short_db}.{long_tbl} values(1640000000000, 7)"
@@ -94,7 +94,7 @@ class TestTaosBackupEdge:
         digit_db  = "digitdb"
         digit_tbl = "`3sensors`"
         tdSql.execute(f"drop database if exists {digit_db}")
-        tdSql.execute(f"create database {digit_db} keep 3649")
+        tdSql.execute(f"create database {digit_db}")
         tdSql.execute(f"create table {digit_db}.{digit_tbl}(ts timestamp, v int)")
         tdSql.execute(
             f"insert into {digit_db}.{digit_tbl} values(1640000000000, 99)"
@@ -138,7 +138,7 @@ class TestTaosBackupEdge:
     def do_outpath_edges(self):
         """Output path edge cases: spaces in directory name, absolute paths."""
         tdSql.execute("drop database if exists pathdb")
-        tdSql.execute("create database pathdb keep 3649")
+        tdSql.execute("create database pathdb")
         tdSql.execute("create table pathdb.nt(ts timestamp, v int)")
         tdSql.execute("insert into pathdb.nt values(1640000000000, 1)")
         tdSql.execute("insert into pathdb.nt values(1640000001000, 2)")
@@ -181,7 +181,7 @@ class TestTaosBackupEdge:
         self.makeDir(tmpdir_debug)
 
         tdSql.execute("drop database if exists debugdb")
-        tdSql.execute("create database debugdb keep 3649")
+        tdSql.execute("create database debugdb")
         tdSql.execute("use debugdb")
         tdSql.execute(
             "create table st(ts timestamp, c1 int) tags(t1 int)"
@@ -245,7 +245,7 @@ class TestTaosBackupEdge:
 
         # Prepare test database
         tdSql.execute("drop database if exists authdb")
-        tdSql.execute("create database authdb keep 3649")
+        tdSql.execute("create database authdb")
         tdSql.execute("use authdb")
         tdSql.execute("create table nt(ts timestamp, v int)")
         for i in range(5):
@@ -305,7 +305,7 @@ class TestTaosBackupEdge:
         self.makeDir(tmpdir)
 
         tdSql.execute("drop database if exists hotdb")
-        tdSql.execute("create database hotdb keep 3649")
+        tdSql.execute("create database hotdb")
         tdSql.execute("create table hotdb.nt(ts timestamp, v int)")
 
         # Pre-insert a known baseline of rows before backup starts

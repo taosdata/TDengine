@@ -21,7 +21,7 @@
                 "drop": "false",
                 "vgroups": 2,
                 "precision": "ms",
-                "keep": 3650
+                "keep": 36500
             },
             "super_tables": [
                 {

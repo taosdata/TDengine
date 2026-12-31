@@ -113,7 +113,7 @@ class TestFunAggDistributeAvgSpread:
     def prepare_datas_of_distribute_avg(self, dbname="testdb"):
 
         # prepate datas for  20 tables distributed at different vgroups
-        tdSql.execute(f"create database if not exists {dbname} keep 3650 duration 100 vgroups 5")
+        tdSql.execute(f"create database if not exists {dbname} duration 100 vgroups 5")
         tdSql.execute(f" use {dbname} ")
         tdSql.execute(
             f'''create table {dbname}.stb1
@@ -717,7 +717,7 @@ class TestFunAggDistributeAvgSpread:
     def prepare_datas_of_distribute_spread(self, dbname="testdb"):
 
         # prepate datas for  20 tables distributed at different vgroups
-        tdSql.execute(f"create database if not exists {dbname} keep 3650 duration 100 vgroups 5")
+        tdSql.execute(f"create database if not exists {dbname} duration 100 vgroups 5")
         tdSql.execute(f" use {dbname}")
         tdSql.execute(
             f'''create table {dbname}.stb1

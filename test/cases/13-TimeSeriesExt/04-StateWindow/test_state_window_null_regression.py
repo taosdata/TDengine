@@ -111,7 +111,7 @@ class TestStateWindowNullRegression:
     def do_prepare(self):
         tdSql.execute("drop database if exists test_sw_null_reg")
         tdSql.execute(
-            "create database test_sw_null_reg keep 3650"
+            "create database test_sw_null_reg"
         )
         tdSql.execute("use test_sw_null_reg")
         try:
@@ -120,7 +120,7 @@ class TestStateWindowNullRegression:
             tdLog.info("snode already exists, skip")
 
         tdSql.execute("drop database if exists test_sw_defer")
-        tdSql.execute("create database test_sw_defer keep 3650")
+        tdSql.execute("create database test_sw_defer")
 
         print("prepare .......................... [passed]\n")
 

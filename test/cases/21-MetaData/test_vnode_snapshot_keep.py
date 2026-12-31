@@ -134,7 +134,8 @@ class TestVnodeSnapshotKeep:
         tdSql.execute(f"drop database if exists {db_name}")
         tdSql.execute(
             f"create database {db_name} vgroups 1 replica 3 "
-            "wal_level 1 wal_retention_period 0 wal_roll_period 1"
+            "wal_level 1 wal_retention_period 0 wal_roll_period 1",
+            use_server_keep=True,
         )
         try:
             tdSql.execute(f"create table {db_name}.t1 (ts timestamp, v int)")

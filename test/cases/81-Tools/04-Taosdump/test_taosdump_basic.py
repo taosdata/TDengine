@@ -365,7 +365,7 @@ class TestTaosdumpBasic:
             tdLog.info(f"--- {tool_name} import+verify (diff_type) ---")
             # Ensure db exists with mismatched column types
             tdSql.execute("drop database if exists db")
-            tdSql.execute("create database db keep 3649")
+            tdSql.execute("create database db")
             tdSql.execute(
                 "create table db.tb(ts timestamp, c1 FLOAT, c2 DOUBLE, c3 BOOL, c4 BINARY(10), c5 NCHAR(10), c6 INT, c7 BOOL, c8 BINARY(10), c9 BOOL, c10 FLOAT, c11 DOUBLE, c12 BOOL, c13 INT, c14 BIGINT)"
             )

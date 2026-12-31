@@ -623,7 +623,7 @@ class TestDatabasePrecision:
         tb = tbPrefix + str(i)
 
         tdLog.info(f"=============== step1 ms db")
-        tdSql.prepare(dbname=db)
+        tdSql.prepare(dbname=db, use_server_keep=True)
         tdSql.execute(f"use {db}")
 
         # Default KEEP is 3650 days, so a fixed 2017 timestamp eventually falls out of range.

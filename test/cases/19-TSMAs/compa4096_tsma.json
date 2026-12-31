@@ -21,7 +21,7 @@
                 "replica": 1,
                 "duration": 10,
                 "precision": "ms",
-                "keep": 3650,
+                "keep": 36500,
                 "comp": 2,
                 "vgroups": 2,
                 "buffer": 1000
