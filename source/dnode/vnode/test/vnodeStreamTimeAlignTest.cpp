@@ -34,6 +34,7 @@
 #include "vnodeInt.h"
 #include "vnodeStreamVTable.h"
 
+extern "C" int32_t vnodeTestHandleAutoCreateTable(SVnode* vnode, SSubmitReq2* req, SSubmitRsp2* rsp);
 extern "C" int32_t vnodeTestFillWalTags(SStreamTriggerReaderInfo* reader, int64_t uid, int64_t version,
                                         bool strict, SSDataBlock* block);
 extern "C" int32_t vnodeTestCacheHistoryTags(SStreamTriggerReaderInfo* reader, int64_t uid, int64_t version);
@@ -42,6 +43,104 @@ extern "C" bool    vnodeTestWalIsArchiveSubmit(const SWalCont* wCont);
 SDmNotifyHandle dmNotifyHdl = {};
 
 namespace {
+TEST(StreamPrecreateTest, BatchSetupFailuresPrecedeExistingAndNewTableWrites) {
+  SVnode        vnode = {};
+  SSubmitReq2   req = {};
+  SSubmitRsp2   rsp = {};
+  SVCreateTbReq creates[2] = {};
+  req.aSubmitTbData = taosArrayInit_s(sizeof(SSubmitTbData), 2);
+  rsp.aCreateTbRsp = taosArrayInit(2, sizeof(SVCreateTbRsp));
+  for (int i = 0; i < 2; ++i) {
+    auto* item = static_cast<SSubmitTbData*>(taosArrayGet(req.aSubmitTbData, i));
+    item->flags = SUBMIT_REQ_ONLY_CREATE_TABLE;
+    item->pCreateTbReq = &creates[i];
+    creates[i].flags = TD_CREATE_SUB_TB_IN_STREAM;
+    creates[i].uid = i + 1;
+  }
+  Stub stub;
+  stub.set(
+      taosArrayInit, +[](size_t n, size_t size) -> SArray* {
+        EXPECT_EQ(2U, n);
+        EXPECT_EQ(sizeof(int64_t), size);
+        terrno = TSDB_CODE_OUT_OF_MEMORY;
+        return nullptr;
+      });
+  stub.set(
+      metaCreateTable2, +[](SMeta*, int64_t, SVCreateTbReq* req, STableMetaRsp** meta) -> int32_t {
+        if (req->uid == 1) return terrno = TSDB_CODE_TDB_TABLE_ALREADY_EXIST;
+        ADD_FAILURE() << "new table written after batch setup failed";
+        *meta = static_cast<STableMetaRsp*>(taosMemoryCalloc(1, sizeof(STableMetaRsp)));
+        (*meta)->tuid = req->uid;
+        return 0;
+      });
+  stub.set(
+      metaFetchEntryByUid, +[](SMeta*, int64_t, SMetaEntry** entry) -> int32_t {
+        static SMetaEntry stable = {};
+        static SSchema    column = {};
+        stable.type = TSDB_SUPER_TABLE;
+        stable.stbEntry.schemaRow.nCols = 1;
+        stable.stbEntry.schemaRow.pSchema = &column;
+        *entry = &stable;
+        return 0;
+      });
+  stub.set(metaFetchEntryFree, +[](SMetaEntry** entry) { *entry = nullptr; });
+  EXPECT_EQ(TSDB_CODE_OUT_OF_MEMORY, vnodeTestHandleAutoCreateTable(&vnode, &req, &rsp));
+  EXPECT_EQ(0U, taosArrayGetSize(rsp.aCreateTbRsp));
+
+  stub.reset(taosArrayInit);
+  stub.set(
+      metaTrackStreamCreateBatch, +[](SMeta*, int64_t version) -> int32_t {
+        EXPECT_EQ(1, version);
+        return TSDB_CODE_OUT_OF_MEMORY;
+      });
+  EXPECT_EQ(TSDB_CODE_OUT_OF_MEMORY, vnodeTestHandleAutoCreateTable(&vnode, &req, &rsp));
+  EXPECT_EQ(0U, taosArrayGetSize(rsp.aCreateTbRsp));
+  taosArrayDestroy(req.aSubmitTbData);
+  tDestroySSubmitRsp2(&rsp, TSDB_MSG_FLG_ENCODE);
+}
+
+TEST(StreamPrecreateTest, FailedMetaWriteKeepsPrefixAndStopsAtItsOwnIndex) {
+  Stub stub;
+  stub.set(metaTrackStreamCreateBatch, +[](SMeta*, int64_t) -> int32_t { return 0; });
+  stub.set(
+      metaCreateTable2, +[](SMeta*, int64_t, SVCreateTbReq* req, STableMetaRsp** meta) -> int32_t {
+        *meta = static_cast<STableMetaRsp*>(taosMemoryCalloc(1, sizeof(STableMetaRsp)));
+        (*meta)->tuid = req->uid;
+        return terrno = req->uid == 2 ? TSDB_CODE_OUT_OF_MEMORY : 0;
+      });
+  stub.set(
+      tqAddTbUidListForQuerySub, +[](STQ*, const SArray* uids) -> int32_t {
+        EXPECT_EQ(1U, taosArrayGetSize(uids));
+        EXPECT_EQ(1, *static_cast<int64_t*>(taosArrayGet(uids, 0)));
+        return 0;
+      });
+  SVnode vnode = {};
+  vnode.config.vgId = 8;
+  for (int count : {2, 3}) {
+    SSubmitReq2   req = {};
+    SSubmitRsp2   rsp = {};
+    SVCreateTbReq creates[3] = {};
+    req.aSubmitTbData = taosArrayInit_s(sizeof(SSubmitTbData), count);
+    for (int i = 0; i < count; ++i) {
+      auto* item = static_cast<SSubmitTbData*>(taosArrayGet(req.aSubmitTbData, i));
+      item->flags = SUBMIT_REQ_ONLY_CREATE_TABLE;
+      item->pCreateTbReq = &creates[i];
+      creates[i].flags = TD_CREATE_SUB_TB_IN_STREAM;
+      creates[i].uid = i + 1;
+    }
+    EXPECT_EQ(TSDB_CODE_OUT_OF_MEMORY, vnodeTestHandleAutoCreateTable(&vnode, &req, &rsp));
+    ASSERT_EQ(2U, taosArrayGetSize(rsp.aCreateTbRsp));
+    const auto* results = static_cast<SVCreateTbRsp*>(taosArrayGet(rsp.aCreateTbRsp, 0));
+    EXPECT_EQ(0, results[0].code);
+    EXPECT_EQ(1, results[0].pMeta->tuid);
+    EXPECT_EQ(8, results[0].pMeta->vgId);
+    EXPECT_EQ(1, results[1].index);
+    EXPECT_EQ(TSDB_CODE_OUT_OF_MEMORY, results[1].code);
+    taosArrayDestroy(req.aSubmitTbData);
+    tDestroySSubmitRsp2(&rsp, TSDB_MSG_FLG_ENCODE);
+  }
+}
+
 SStreamTriggerReaderInfo* activeReader = nullptr;
 SSTriggerTimeAlignDataRsp response = {};
 std::vector<char>         responseWire;

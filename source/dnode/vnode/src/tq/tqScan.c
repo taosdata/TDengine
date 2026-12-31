@@ -15,6 +15,7 @@
  * along with this program. If not, see <http://www.gnu.org/licenses/>.
  */
 
+#include "meta.h"
 #include "taoserror.h"
 #include "tarray.h"
 #include "tdef.h"
@@ -2567,6 +2568,29 @@ END:
   return code;
 }
 
+// A stream submit can stop before its last item. Only a table created at this exact version is an event.
+static int32_t tqFilterStreamPrecreates(STqReader* reader) {
+  SMeta* meta = reader->pVnode->pMeta;
+  for (int32_t i = 0; i < taosArrayGetSize(reader->submit.aSubmitTbData); ++i) {
+    SSubmitTbData* item = taosArrayGet(reader->submit.aSubmitTbData, i);
+    if (!item->pCreateTbReq || !(item->flags & SUBMIT_REQ_ONLY_CREATE_TABLE) ||
+        !(item->pCreateTbReq->flags & TD_CREATE_SUB_TB_IN_STREAM))
+      continue;
+    STbDbKey key = {.version = reader->msg.ver, .uid = item->uid};
+    metaRLock(meta);
+    int32_t code = tdbTbGet(meta->pTbDb, &key, sizeof(key), NULL, NULL);
+    if (code == TSDB_CODE_NOT_FOUND && item->uid) {
+      code = tdbTbGet(meta->pStreamCreateIdx, &key, sizeof(key), NULL, NULL);
+    }
+    metaULock(meta);
+    if (!code) continue;
+    if (code != TSDB_CODE_NOT_FOUND) return code;
+    tdDestroySVCreateTbReq(item->pCreateTbReq);
+    taosMemoryFreeClear(item->pCreateTbReq);
+  }
+  return terrno = TSDB_CODE_SUCCESS;
+}
+
 static void tqPreProcessSubmitMsg(STqHandle* pHandle, const SMqPollReq* pRequest, SArray** rawList){
   STqExecHandle* pExec = &pHandle->execHandle;
   STqReader* pReader = pExec->pTqReader;
@@ -2633,6 +2657,10 @@ static int32_t tqTaosxScanLog(STQ* pTq, STqHandle* pHandle, SPackedData submit, 
   }
   code = tqReaderSetSubmitMsg(pReader, submit.msgStr, submit.msgLen, submit.ver, rawList, &decoder);
   TSDB_CHECK_CODE(code, lino, END);
+  int32_t blockSz = taosArrayGetSize(pReader->submit.aSubmitTbData);
+  if (pHandle->fetchMeta == ONLY_META && blockSz > 1) {
+    TQ_ERR_GO_TO_END(tqFilterStreamPrecreates(pReader));
+  }
   tqPreProcessSubmitMsg(pHandle, pRequest, &rawList);
   // data could not contains same uid data in rawdata mode
   if (pRequest->rawData != 0 && terrno == TSDB_CODE_TMQ_RAW_DATA_SPLIT){
@@ -2653,7 +2681,6 @@ static int32_t tqTaosxScanLog(STQ* pTq, STqHandle* pHandle, SPackedData submit, 
     goto END;
   }
 
-  int32_t blockSz = taosArrayGetSize(pReader->submit.aSubmitTbData);
   while (pReader->nextBlk < blockSz) {
     code = tqProcessSubData(pTq, pHandle, pRsp, totalRows, pRequest, rawList,
                             submit.ver);
@@ -3180,6 +3207,10 @@ static int32_t tqExtractDataAndRspForDbStbSubscribe(STQ* pTq, STqHandle* pHandle
           terrno = 0;
         } else{
           fetchVer++;
+        }
+        // ONLY_META can carry pending creates across an ordinary write until the poll times out.
+        if (totalMetaRows > 0) {
+          SEND_BATCH_META_RSP
         }
         SEND_DATA_RSP
       } else {

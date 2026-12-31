@@ -73,6 +73,7 @@ void stTriggerTestSetClock(const int64_t *wallNs, const int64_t *monoNs) {
 #define STREAM_TRIGGER_CHECK_INTERVAL_MS  1000                    // 1s
 #define STREAM_TRIGGER_HISTORY_REDEPLOY_TIMEOUT_MS (60 * MILLISECOND_PER_SECOND)
 #define STREAM_TRIGGER_CHECK_INTERVAL_US  (STREAM_TRIGGER_CHECK_INTERVAL_MS * 1000LL)
+#define STREAM_CREATE_MAX_ATTEMPTS                        10
 #define STREAM_TRIGGER_IDLE_TIME_NS       1 * NANOSECOND_PER_SEC  // 1s, todo(kjq): increase the wait time to 10s
 #define STREAM_TRIGGER_NOTICE_RETRY_NS    (50 * NANOSECOND_PER_MSEC)
 #define STREAM_TRIGGER_ARCHIVE_REPOLL_NS  (50 * NANOSECOND_PER_MSEC)
@@ -1972,6 +1973,16 @@ static bool stTriggerTaskNeedGroupColVals(SStreamTriggerTask *pTask, bool create
          (pTask->placeHolderBitmap & PLACE_HOLDER_ROLLUP_TAG) || pTask->useDurationTagRuntime;
 }
 
+// Native Readers omit constants. A mapped all-constant partition has no dynamic values on the wire.
+static bool stTriggerTaskHasOnlyConstantPartitions(const SStreamTriggerTask *task) {
+  if (!LIST_LENGTH(task->pPartitionCols)) return false;
+  SNode *node = NULL;
+  FOREACH(node, task->pPartitionCols) {
+    if (nodeType(node) != QUERY_NODE_VALUE) return false;
+  }
+  return true;
+}
+
 static bool stTriggerTaskPrecreateNeedsGroupValues(SStreamTriggerTask *pTask) {
   if (pTask->isVirtualTable && BIT_FLAG_TEST_MASK(pTask->addOptions, STREAM_OPTION_PRECREATE_OUTPUT_ANALYZED)) {
     return BIT_FLAG_TEST_MASK(pTask->addOptions, STREAM_OPTION_OUTPUT_NEEDS_GROUP_VALUES);
@@ -2506,6 +2517,8 @@ static int32_t stRealtimeContextProcPullRsp(SSTriggerRealtimeContext *pContext, 
                                             bool *pFailureRecordedByChild);
 // Process the calc responses from runners.
 static int32_t stRealtimeContextProcCalcRsp(SSTriggerRealtimeContext *pContext, SRpcMsg *pRsp, bool completed);
+static int32_t stScheduleCreateBatches(SSTriggerRealtimeContext *ctx);
+static int32_t stRealtimeContextProcCreateRsp(SSTriggerRealtimeContext *ctx, SSTriggerCalcRequest *req, SRpcMsg *rsp);
 static int32_t stRealtimeContextUpdateExtCompletedCutoff(SSTriggerRealtimeContext *pContext,
                                                          SSTriggerCalcRequest    *pReq);
 static bool    stTriggerTaskCalcParamsMaxEnd(SArray *pParams, int64_t *pMaxEnd);
@@ -5829,13 +5842,15 @@ static int32_t stTimeAlignBoundaryRsp(SStreamTriggerTask *task, SSTriggerAHandle
     }
   }
 
+  // A replacement round already owns the unconfirmed startup groups. Do not enumerate them a second time.
+  bool resumePrecreate = context->pPendingCreateTableGids != NULL;
   // Publish the complete vector together. No history cutoff or saved cursor survives a partial admission failure.
   iter = 0;
   progress = NULL;
   while ((progress = tSimpleHashIterate(context->pReaderWalProgress, progress, &iter)) != NULL) {
     if (progress->timeAlignRound != id) continue;
     progress->previousSourceId = progress->timeAlignBoundSourceId;
-    if (context->boundDetermined || context->pRecovery) {
+    if (context->boundDetermined || context->pRecovery || resumePrecreate) {
       SSDataBlock block = {0};
       int32_t code = tDeserializeSStreamTsResponse(progress->timeAlignBoundRsp, progress->timeAlignBoundLen, &block);
       int64_t cursor = (int64_t)block.info.id.groupId;
@@ -5859,6 +5874,7 @@ static int32_t stTimeAlignBoundaryRsp(SStreamTriggerTask *task, SSTriggerAHandle
       if (--remaining == 0) {
         if (context->timeAlignRepairEnds) TAOS_CHECK_RETURN(stRealtimeContextTryQueueTimeAlignRepairs(context));
         context->curReaderIdx = 0;
+        if (resumePrecreate) return stScheduleCreateBatches(context);
         context->status = STRIGGER_CONTEXT_IDLE;
         if (context->pRecovery) return stTriggerTaskDriveNestedReplay(task, context->pRecovery, taosGetTimestampNs());
         return stRealtimeContextCheck(context);
@@ -6681,11 +6697,10 @@ static STriggerResultChecks **stFindResultRound(SStreamTriggerTask *task, int64_
   SSTriggerRealtimeContext *ctx = task->pRealtimeContext;
   if (!ctx || ctx->sessionId != session || ctx->timeAlignRound != round || ctx->timeAlignRestart)
     return NULL;
-  // The initial aligned boundary is already published before virtual precreation starts.
+  // The initial aligned boundary is already published before precreation starts.
   // Its create-only writes still need reader validation while the queue waits for runner slots.
-  if (!ctx->boundDetermined &&
-      !(task->isVirtualTable && ctx->status == STRIGGER_CONTEXT_DETERMINE_BOUND && !ctx->timeAlignBoundsPending &&
-        taosArrayGetSize(ctx->pPendingCreateTableGids) > 0))
+  if (!ctx->boundDetermined && !(ctx->status == STRIGGER_CONTEXT_DETERMINE_BOUND && !ctx->timeAlignBoundsPending &&
+                                 taosArrayGetSize(ctx->pPendingCreateTableGids) > 0))
     return NULL;
   *readers = ctx->pReaderWalProgress;
   return &ctx->resultChecks;
@@ -7142,6 +7157,7 @@ static bool stTriggerTaskPullResendSafe(const SSTriggerPullRequest *pReq, bool i
   switch (pReq->type) {
     case STRIGGER_PULL_SET_TABLE:
     case STRIGGER_PULL_GROUP_COL_VALUE:
+    case STRIGGER_PULL_GROUP_COL_VALUE_BATCH:
     case STRIGGER_PULL_VTABLE_INFO:
     case STRIGGER_PULL_VTABLE_PSEUDO_COL:
     case STRIGGER_PULL_OTABLE_INFO:
@@ -13390,8 +13406,7 @@ _end:
 
 static int32_t stTriggerTaskAcquireRequests(SStreamTriggerTask *pTask, int64_t sessionId,
                                             SSTriggerRequestReservation *pReservations, int32_t numReservations,
-                                            bool batchExclusive, bool virtualPrecreate,
-                                            SSTriggerCalcRequest **ppRequest) {
+                                            bool batchExclusive, bool precreate, SSTriggerCalcRequest **ppRequest) {
   int32_t            code = TSDB_CODE_SUCCESS;
   int32_t            lino = 0;
   int32_t            nCalcNodes = 0;
@@ -13446,7 +13461,7 @@ static int32_t stTriggerTaskAcquireRequests(SStreamTriggerTask *pTask, int64_t s
                        (history->pManualRecalcRequest != NULL || history->pManualRecalcGroups != NULL);
   bool virtualHistory = sessionId == STREAM_TRIGGER_HISTORY_SESSIONID && history != NULL && history->isHistory &&
                         pTask->isVirtualTable;
-  int32_t reservedSlots = nTotalSlots == 1 && (virtualPrecreate || manualHistory || virtualHistory) ? 0 : 1;
+  int32_t reservedSlots = nTotalSlots == 1 && (precreate || manualHistory || virtualHistory) ? 0 : 1;
   int64_t sessionRunning = *pRunningCnt;
   if (sessionId == STREAM_TRIGGER_HISTORY_SESSIONID || stIsRecalcSession(sessionId)) {
     const int64_t historySession = STREAM_TRIGGER_HISTORY_SESSIONID;
@@ -13918,6 +13933,17 @@ static int32_t stTriggerTaskReleaseRequests(SStreamTriggerTask *pTask, SSTrigger
       pRunning->runnerInitialized[idx] = completed;
       pGroup = tSimpleHashIterate(pReq->pGroupCalcInfos, pGroup, &iter);
     }
+  } else if (pReq->createGroups) {
+    for (size_t i = 0; i < taosArrayGetSize(pReq->createGroups); ++i) {
+      const SStreamCreateGroup *group = taosArrayGet(pReq->createGroups, i);
+      int64_t                   p[] = {pReq->sessionId, group->gid};
+      pRunning = tSimpleHashGet(pTask->pGroupRunning, p, sizeof(p));
+      QUERY_CHECK_CONDITION(pRunning && pRunning->runningRequests > 0, code, lino, _end, TSDB_CODE_INTERNAL_ERROR);
+      --pRunning->runningRequests;
+      pRunning->runnerInitialized[idx] = completed && group->code == TSDB_CODE_SUCCESS && group->uid != 0;
+    }
+    taosArrayDestroyEx(pReq->createGroups, tDestroyStreamCreateGroup);
+    pReq->createGroups = NULL;
   } else if (pReservations != NULL && numReservations > 0) {
     for (int32_t i = 0; i < numReservations; ++i) {
       int64_t p[] = {pReq->sessionId, pReservations[i].gid};
@@ -21024,8 +21050,7 @@ static int32_t stRealtimeContextProcExtPullRsp(SSTriggerRealtimeContext *pContex
         }
       }
     }
-    pContext->boundDetermined = true;
-    stDebug("ext: bound determined from LAST_TS_EXT reader task:%" PRIx64, pProgress->pTaskAddr->taskId);
+    stDebug("ext: received LAST_TS_EXT from reader task:%" PRIx64, pProgress->pTaskAddr->taskId);
     tDestroySSTriggerExtPullRsp(pExtRsp);
 
     // Keep the bootstrap watermark, but wait for virtual output precreation before reading rows.
@@ -21033,6 +21058,7 @@ static int32_t stRealtimeContextProcExtPullRsp(SSTriggerRealtimeContext *pContex
         pContext->status == STRIGGER_CONTEXT_DETERMINE_BOUND && stRealtimeContextHasWalProgress(pContext)) {
       goto _end;
     }
+    pContext->boundDetermined = true;
     ESTriggerPullType metaType =
         (pContext->walMode == STRIGGER_WAL_META_WITH_DATA) ? STRIGGER_PULL_META_DATA_EXT : STRIGGER_PULL_META_EXT;
     code = stRealtimeContextSendExtPullReq(pContext, pProgress, metaType, 0);
@@ -24747,10 +24773,10 @@ int32_t stTriggerTaskProcessRsp(SStreamTask *pStreamTask, SRpcMsg *pRsp, int64_t
                 !BIT_FLAG_TEST_MASK(pTask->addOptions, STREAM_OPTION_NESTED_WINDOW_PLAN) &&
                 (pReq->type == STRIGGER_PULL_WAL_META_NEW ||
                  pReq->type == STRIGGER_PULL_WAL_META_DATA_NEW)));
-          bool boundedMetadataPull =
-              !stTriggerTaskIsPreSendCongestion(pRsp->code) &&
-              !stTriggerTaskIsTransportFailure(pRsp->code) &&
-              (ordinaryVtableMetadataPull || timeAlignBindingMetadataPull);
+          bool boundedMetadataPull = !stTriggerTaskIsPreSendCongestion(pRsp->code) &&
+                                     !stTriggerTaskIsTransportFailure(pRsp->code) &&
+                                     (ordinaryVtableMetadataPull || timeAlignBindingMetadataPull ||
+                                      pReq->type == STRIGGER_PULL_GROUP_COL_VALUE_BATCH);
           if (boundedMetadataPull && !stTriggerTaskConsumeMissingTaskRetry(pReq)) {
             *pErrTaskId = pStreamTask->taskId;
             code = pRsp->code;
@@ -24841,6 +24867,13 @@ int32_t stTriggerTaskProcessRsp(SStreamTask *pStreamTask, SRpcMsg *pRsp, int64_t
     bool writerBusy = pRsp->code == TSDB_CODE_STREAM_INPUTQ_FULL && pReq->resultAdmission.roundId != 0;
     if (writerBusy) {
       ++pReq->calcAdmissionRejects;
+    }
+    if (pReq->createGroups) {
+      // Only this Trigger owns the batch outcome. A remote Runner is not in the local task registry.
+      code = stRealtimeContextProcCreateRsp(pTask->pRealtimeContext, pReq, pRsp);
+      localFailure = code != TSDB_CODE_SUCCESS;
+      QUERY_CHECK_CODE(code, lino, _end);
+      goto _end;
     }
     if (pAhandle->timeAlignRound && ((pAhandle->sessionId == STREAM_TRIGGER_HISTORY_SESSIONID &&
                                       pTask->pHistoryContext && pTask->pHistoryContext->timeAlignRestart) ||
@@ -28416,6 +28449,11 @@ _end:
   return code;
 }
 
+static void stDestroyPendingCreateEntry(void *ptr) {
+  SSTriggerPendingCreateTableEntry *entry = ptr;
+  taosArrayDestroyEx(entry->values, tDestroySStreamGroupValue);
+}
+
 static void stRealtimeContextDestroy(void *ptr) {
   SSTriggerRealtimeContext **ppContext = ptr;
   if (ppContext == NULL || *ppContext == NULL) {
@@ -28708,12 +28746,8 @@ static void stRealtimeContextDestroy(void *ptr) {
   tdListEmpty(&pContext->retryPullReqs);
   tdListEmpty(&pContext->dropTableReqs);
 
-  if (pContext->pPendingCreateTableGids != NULL) {
-    taosArrayDestroy(pContext->pPendingCreateTableGids);
-    pContext->pPendingCreateTableGids = NULL;
-  }
-  taosArrayDestroyEx(pContext->pPendingCreateGroupColVals, tDestroySStreamGroupValue);
-  taosArrayDestroy(pContext->pPendingCreateFallbackVgIds);
+  taosArrayDestroyEx(pContext->pPendingCreateTableGids, stDestroyPendingCreateEntry);
+  taosArrayDestroy(pContext->createPullGids);
 
   taosMemFreeClear(*ppContext);
   if (pTask != NULL) {
@@ -29833,62 +29867,23 @@ _end:
   return code;
 }
 
-static int32_t stRealtimeContextCollectCreateTableFallbacks(SSTriggerRealtimeContext *pContext,
-                                                            const SSTriggerPendingCreateTableEntry *pEntry) {
-  SStreamTriggerTask *pTask = pContext->pTask;
-  int32_t             after = pEntry->pProgress->pTaskAddr->nodeId;
-  int32_t             code = TSDB_CODE_SUCCESS;
-  int32_t             lino = 0;
-  SSHashObj          *pSeen = NULL;
-  SArray             *pVgIds = NULL;
-  code = stTriggerTaskEnsureVirtTableGidIndex(pTask);
-  QUERY_CHECK_CODE(code, lino, _end);
-  const SArray *const *ppTables = tSimpleHashGet(pTask->pVirtTableGidIndex, &pEntry->gid, sizeof(pEntry->gid));
-  if (ppTables == NULL || taosArrayGetSize(*ppTables) <= 1) return TSDB_CODE_SUCCESS;
-
-  pVgIds = taosArrayInit(0, sizeof(int32_t));
-  QUERY_CHECK_NULL(pVgIds, code, lino, _end, terrno);
-  pSeen = tSimpleHashInit(8, taosGetDefaultHashFunction(TSDB_DATA_TYPE_INT));
-  QUERY_CHECK_NULL(pSeen, code, lino, _end, terrno);
-  for (size_t i = 0; i < taosArrayGetSize(*ppTables); ++i) {
-    const SSTriggerVirtTableInfo *pInfo = taosArrayGetP(*ppTables, i);
-    if (pInfo->vgId <= after || tSimpleHashGet(pSeen, &pInfo->vgId, sizeof(pInfo->vgId)) != NULL) continue;
-    code = tSimpleHashPut(pSeen, &pInfo->vgId, sizeof(pInfo->vgId), NULL, 0);
-    QUERY_CHECK_CODE(code, lino, _end);
-    QUERY_CHECK_NULL(taosArrayPush(pVgIds, &pInfo->vgId), code, lino, _end, terrno);
+static int32_t stNextCreateReader(SSTriggerRealtimeContext *ctx, SSTriggerPendingCreateTableEntry *entry) {
+  if (!entry->hasFallbackReader) return TSDB_CODE_STREAM_NO_CONTEXT;
+  TAOS_CHECK_RETURN(stTriggerTaskEnsureVirtTableGidIndex(ctx->pTask));
+  const SArray *const *tables = tSimpleHashGet(ctx->pTask->pVirtTableGidIndex, &entry->gid, sizeof(entry->gid));
+  int32_t              after = entry->pProgress->pTaskAddr->nodeId;
+  int32_t              next = INT32_MAX;
+  for (size_t i = 0; tables && i < taosArrayGetSize(*tables); ++i) {
+    const SSTriggerVirtTableInfo *info = taosArrayGetP(*tables, i);
+    if (info->vgId > after && info->vgId < next) next = info->vgId;
   }
-  taosArraySort(pVgIds, compareInt32ValDesc);
-  pContext->pPendingCreateFallbackVgIds = pVgIds;
-  pVgIds = NULL;
-
-_end:
-  tSimpleHashCleanup(pSeen);
-  taosArrayDestroy(pVgIds);
-  if (code != TSDB_CODE_SUCCESS) {
-    ST_TASK_ELOG("%s failed at line %d since %s", __func__, lino, tstrerror(code));
-  }
-  return code;
+  if (next == INT32_MAX) return TSDB_CODE_STREAM_NO_CONTEXT;
+  entry->pProgress = tSimpleHashGet(ctx->pReaderWalProgress, &next, sizeof(next));
+  return entry->pProgress ? TSDB_CODE_SUCCESS : TSDB_CODE_INTERNAL_ERROR;
 }
 
-// Release the head's transient group values once its request is dispatched or deferred.
-static SSTriggerPendingCreateTableEntry *stRealtimeContextAdvancePendingCreateTable(
-    SSTriggerRealtimeContext *pContext) {
-  taosArrayDestroyEx(pContext->pPendingCreateGroupColVals, tDestroySStreamGroupValue);
-  pContext->pPendingCreateGroupColVals = NULL;
-  taosArrayDestroy(pContext->pPendingCreateFallbackVgIds);
-  pContext->pPendingCreateFallbackVgIds = NULL;
-  if (++pContext->pendingCreateTableIndex < taosArrayGetSize(pContext->pPendingCreateTableGids)) {
-    return taosArrayGet(pContext->pPendingCreateTableGids, pContext->pendingCreateTableIndex);
-  }
-  taosArrayDestroy(pContext->pPendingCreateTableGids);
-  pContext->pPendingCreateTableGids = NULL;
-  pContext->pendingCreateTableIndex = 0;
-  return NULL;
-}
-
-// send STRIGGER_PULL_GROUP_COL_VALUE for given (pProgress, gid); used when pulling groupInfo for pending create-table
-static int32_t stRealtimeContextSendPullReqForGid(SSTriggerRealtimeContext *pContext, SSTriggerWalProgress *pProgress,
-                                                  int64_t gid) {
+static int32_t stRealtimeContextSendGroupPull(SSTriggerRealtimeContext *pContext, SSTriggerWalProgress *pProgress,
+                                              int64_t gid, SArray *gids) {
   SStreamTriggerTask   *pTask = pContext->pTask;
   SSTriggerPullRequest *pReq = &pProgress->pullReq.base;
   SStreamTaskAddr      *pReader = pProgress->pTaskAddr;
@@ -29906,12 +29901,13 @@ static int32_t stRealtimeContextSendPullReqForGid(SSTriggerRealtimeContext *pCon
   }
 
   QUERY_CHECK_CONDITION(pProgress->pendingPulls == 0, code, lino, _end, TSDB_CODE_INTERNAL_ERROR);
-  pReq->type = STRIGGER_PULL_GROUP_COL_VALUE;
+  pReq->type = gids ? STRIGGER_PULL_GROUP_COL_VALUE_BATCH : STRIGGER_PULL_GROUP_COL_VALUE;
   pReq->readerTaskId = pReader->taskId;
   // Each group value pull is a new logical request on the shared progress request.
   pReq->retryCount = 0;
   pReq->retryDueNs = 0;
   pProgress->pullReq.groupColValueReq.gid = gid;
+  if (gids) pProgress->pullReq.groupColValueReq.gids = gids;
 
   code = stTriggerTaskAllocAhandle(pTask, pContext->sessionId, pReq, pReq->progressStepId, pReq->progressRequestToken,
                                    &msg.info.ahandle);
@@ -29932,11 +29928,15 @@ static int32_t stRealtimeContextSendPullReqForGid(SSTriggerRealtimeContext *pCon
   TRACE_SET_ROOTID(&msg.info.traceId, pTask->task.streamId);
   TRACE_SET_MSGID(&msg.info.traceId, tGenIdPI64());
   pProgress->pendingPulls++;
-  pProgress->pullType = STRIGGER_PULL_GROUP_COL_VALUE;
+  pProgress->pullType = pReq->type;
   pullMarked = true;
   code = tmsgSendReq(&pReader->epset, &msg);
   QUERY_CHECK_CODE(code, lino, _end);
-  ST_TASK_DLOG("send pull GROUP_COL_VALUE for gid:%" PRId64 " to node:%d", gid, pReader->nodeId);
+  if (gids) {
+    ST_TASK_DLOG("precreate pull groups:%zu reader:%d", taosArrayGetSize(gids), pReader->nodeId);
+  } else {
+    ST_TASK_DLOG("send pull GROUP_COL_VALUE for gid:%" PRId64 " to node:%d", gid, pReader->nodeId);
+  }
   return code;
 _end:
   if (pullMarked && pProgress != NULL && pProgress->pendingPulls > 0) {
@@ -29946,193 +29946,315 @@ _end:
     destroyAhandle(msg.info.ahandle);
   }
   if (code != TSDB_CODE_SUCCESS && pullClaimed) {
+    rpcFreeCont(msg.pCont);
     stRealtimeContextReleaseGroupColValuePull(pProgress);
   }
   return code;
 }
 
-// send one "create table only" calc request to runner for the given gid (uses reader response info)
-static int32_t stTriggerTaskSendCreateTableReq(SSTriggerRealtimeContext *pContext,
-                                               SSTriggerPendingCreateTableEntry *pEntry) {
-  SStreamTriggerTask   *pTask = pContext->pTask;
-  int64_t               sessionId = pContext->sessionId;
-  int64_t               gid = pEntry->gid;
-  int32_t               code = TSDB_CODE_SUCCESS;
-  int32_t               lino = 0;
-  SSTriggerCalcRequest *pCalcReq = NULL;
-  SStreamRunnerTarget  *pCalcRunner = NULL;
-  SRpcMsg               msg = {.msgType = TDMT_STREAM_TRIGGER_CALC};
-  bool                  needDestroyAhandle = false;
+static int32_t stRealtimeContextSendPullReqForGid(SSTriggerRealtimeContext *ctx, SSTriggerWalProgress *progress,
+                                                  int64_t gid) {
+  return stRealtimeContextSendGroupPull(ctx, progress, gid, NULL);
+}
 
-  pEntry->retryAt = 0;
-  if (pTask->isVirtualTable) {
-    SSTriggerRequestReservation reservation = {.gid = gid};
-    code = stTriggerTaskAcquireRequests(pTask, sessionId, &reservation, 1, false, true, &pCalcReq);
-    QUERY_CHECK_CODE(code, lino, _end);
-  } else {
-    code = stTriggerTaskAcquireRequest(pTask, sessionId, gid, &pCalcReq);
+static void    stDestroyNestedCalcAttempt(SRpcMsg *pMsg);
+static int32_t stPrepareNestedCalcAttempt(SStreamTriggerTask *pTask, int64_t sessionId, SSTriggerCalcRequest *pReq,
+                                          SRpcMsg *pMsg);
+static SStreamRunnerTarget *stFindNestedCalcRunner(SStreamTriggerTask *pTask, const SSTriggerCalcRequest *pReq);
+
+static bool stCreateCanRetry(int32_t code) {
+  return stTriggerTaskIsTransportFailure(code) || stTriggerTaskIsPreSendCongestion(code) ||
+         code == TSDB_CODE_NEED_RETRY || code == TSDB_CODE_STREAM_INPUTQ_FULL || code == TSDB_CODE_TXN_RESOURCE_BUSY ||
+         code == TSDB_CODE_STREAM_INSERT_TBINFO_NOT_FOUND || code == TSDB_CODE_TDB_INVALID_TABLE_SCHEMA_VER ||
+         code == TSDB_CODE_VND_INVALID_VGROUP_ID || code == TSDB_CODE_VND_HASH_MISMATCH;
+}
+
+static int32_t stSendCreateBatch(SSTriggerRealtimeContext *ctx, int32_t count, bool *sent) {
+  SStreamTriggerTask               *pTask = ctx->pTask;
+  SSTriggerRequestReservation       reservations[STREAM_CREATE_TABLE_BATCH_SIZE] = {0};
+  SSTriggerCalcRequest             *req = NULL;
+  SSTriggerPendingCreateTableEntry *first = taosArrayGet(ctx->pPendingCreateTableGids, ctx->pendingCreateTableIndex);
+  SRpcMsg                           msg = {0};
+  int32_t                           code = 0, lino = 0;
+  *sent = false;
+  for (int32_t i = 0; i < count; ++i) reservations[i].gid = first[i].gid;
+  // Allocate before taking the slot so even a local failure can release every reservation.
+  SArray *groups = taosArrayInit_s(sizeof(SStreamCreateGroup), count);
+  if (!groups) return terrno;
+  code =
+      stTriggerTaskAcquireRequests(pTask, ctx->sessionId, reservations, count, stUsesTimeAlignRows(pTask), true, &req);
+  if (!req) {
+    taosArrayDestroy(groups);
+    if (code || ctx->createBatchesInFlight) return code;
+    first->retryAt = taosGetTimestampNs() + STREAM_TRIGGER_IDLE_TIME_NS;
+    return stTriggerTaskAddWaitSession(pTask, ctx->sessionId, first->retryAt);
   }
-  if (code != TSDB_CODE_SUCCESS || pCalcReq == NULL) {
-    return TSDB_CODE_NEED_RETRY;  // no slot or busy, keep in queue and retry later
+
+  SSTriggerCalcSlot *slot = (SSTriggerCalcSlot *)req;
+  slot->createTableOnly = true;
+  slot->createStart = ctx->pendingCreateTableIndex;
+  req->createGroups = groups;
+  req->isMultiGroupCalc = false;
+  req->createTable = 1;
+  req->countWindowSize = 0;
+  for (int32_t i = 0; i < count; ++i) {
+    SStreamCreateGroup *group = taosArrayGet(groups, i);
+    group->gid = first[i].gid;
+    group->groupColVals = first[i].values;
+    first[i].values = NULL;
+    first[i].retryAt = 0;
+    if (pTask->isRollup && ctx->pRollupTbCount) {
+      const int32_t *tables = tSimpleHashGet(ctx->pRollupTbCount, &group->gid, sizeof(group->gid));
+      group->rollupTbCount = tables ? *tables : 0;
+    }
   }
-  ((SSTriggerCalcSlot *)pCalcReq)->createTableOnly = true;
-  pCalcReq->isMultiGroupCalc = false;
-  pCalcReq->createTable = 1;
   if (BIT_FLAG_TEST_MASK(pTask->addOptions, STREAM_OPTION_NESTED_WINDOW_PLAN)) {
-    pCalcReq->pContextPolicy = taosMemoryCalloc(1, sizeof(*pCalcReq->pContextPolicy));
-    if (pCalcReq->pContextPolicy == NULL) {
-      code = terrno;
-      lino = __LINE__;
-      goto _end;
-    }
-    pCalcReq->pContextPolicy->pEntries = taosArrayInit(1, sizeof(SStreamContextPolicyEntry));
-    if (pCalcReq->pContextPolicy->pEntries == NULL) {
-      code = terrno;
-      lino = __LINE__;
-      goto _end;
-    }
+    req->pContextPolicy = taosMemoryCalloc(1, sizeof(*req->pContextPolicy));
+    QUERY_CHECK_NULL(req->pContextPolicy, code, lino, _end, terrno);
+    req->pContextPolicy->pEntries = taosArrayInit(1, sizeof(SStreamContextPolicyEntry));
+    QUERY_CHECK_NULL(req->pContextPolicy->pEntries, code, lino, _end, terrno);
   }
   SSTriggerCalcParam syntheticCreateParam = {0};
-  if (taosArrayPush(pCalcReq->params, &syntheticCreateParam) == NULL) {
-    code = terrno;
-    lino = __LINE__;
-    goto _end;
-  }
-  if (stTriggerTaskPrecreateNeedsGroupValues(pTask) && taosArrayGetSize(pCalcReq->groupColVals) == 0) {
-    SArray *pValues = pContext->pPendingCreateGroupColVals;
-    if (!pEntry->transientGroupColVals) {
-      SArray **ppValues = tSimpleHashGet(pContext->pGroupColVals, &gid, sizeof(gid));
-      pValues = ppValues != NULL ? *ppValues : NULL;
-    }
-    for (size_t i = 0; i < taosArrayGetSize(pValues); i++) {
-      SStreamGroupValue *pValue = taosArrayGet(pValues, i);
-      SStreamGroupValue *pDst = taosArrayPush(pCalcReq->groupColVals, pValue);
-      QUERY_CHECK_NULL(pDst, code, lino, _end, terrno);
-      if (IS_VAR_DATA_TYPE(pValue->data.type) || pValue->data.type == TSDB_DATA_TYPE_DECIMAL) {
-        pDst->data.pData = NULL;
-        if (pDst->data.nData > 0) {
-          pDst->data.pData = taosMemoryMalloc(pDst->data.nData);
-          QUERY_CHECK_NULL(pDst->data.pData, code, lino, _end, terrno);
-          TAOS_MEMCPY(pDst->data.pData, pValue->data.pData, pDst->data.nData);
-        }
-      }
-    }
-  }
-  code = stTriggerTaskSetCalcReqRollupTbCount(pTask, pContext->pRollupTbCount, pCalcReq, gid);
+  QUERY_CHECK_NULL(taosArrayPush(req->params, &syntheticCreateParam), code, lino, _end, terrno);
+  SStreamRunnerTarget *runner = stFindNestedCalcRunner(pTask, req);
+  QUERY_CHECK_NULL(runner, code, lino, _end, TSDB_CODE_INTERNAL_ERROR);
+  code = stPrepareNestedCalcAttempt(pTask, ctx->sessionId, req, &msg);
   QUERY_CHECK_CODE(code, lino, _end);
-  int32_t nRunners = taosArrayGetSize(pTask->runnerList);
-  for (int32_t i = 0; i < nRunners; i++) {
-    pCalcRunner = TARRAY_GET_ELEM(pTask->runnerList, i);
-    if (pCalcRunner->addr.taskId == pCalcReq->runnerTaskId) {
-      break;
-    }
-    pCalcRunner = NULL;
-  }
-  if (pCalcRunner == NULL) {
-    code = TSDB_CODE_INTERNAL_ERROR;
-    lino = __LINE__;
-    goto _end;
-  }
-  code = tValidateSTriggerCalcRequest(pCalcReq);
-  if (code != TSDB_CODE_SUCCESS) {
-    lino = __LINE__;
-    goto _end;
-  }
-  code = stTriggerTaskAllocCalcAhandle(pTask, sessionId, pCalcReq, &msg.info.ahandle);
-  if (code != TSDB_CODE_SUCCESS) {
-    lino = __LINE__;
-    goto _end;
-  }
-  needDestroyAhandle = true;
-  msg.contLen = tSerializeSTriggerCalcRequest(NULL, 0, pCalcReq);
-  if (msg.contLen <= 0) {
-    code = TSDB_CODE_INTERNAL_ERROR;
-    lino = __LINE__;
-    goto _end;
-  }
-  msg.contLen += sizeof(SMsgHead);
-  msg.pCont = rpcMallocCont(msg.contLen);
-  if (msg.pCont == NULL) {
-    code = terrno;
-    lino = __LINE__;
-    goto _end;
-  }
-  SMsgHead *pMsgHead = (SMsgHead *)msg.pCont;
-  pMsgHead->contLen = htonl(msg.contLen);
-  pMsgHead->vgId = htonl(SNODE_HANDLE);
-  int32_t tlen =
-      tSerializeSTriggerCalcRequest((char *)msg.pCont + sizeof(SMsgHead), msg.contLen - sizeof(SMsgHead), pCalcReq);
-  if (tlen != msg.contLen - sizeof(SMsgHead)) {
-    code = TSDB_CODE_INTERNAL_ERROR;
-    lino = __LINE__;
-    goto _end;
-  }
-  TRACE_SET_ROOTID(&msg.info.traceId, pTask->task.streamId);
-  TRACE_SET_MSGID(&msg.info.traceId, tGenIdPI64());
-  stTriggerTaskRecordCalcDispatch(pCalcReq);
-  code = tmsgSendReq(&pCalcRunner->addr.epset, &msg);
-  if (code != TSDB_CODE_SUCCESS) {
-    lino = __LINE__;
-    goto _end;
-  }
+  stTriggerTaskRecordCalcDispatch(req);
+  code = tmsgSendReq(&runner->addr.epset, &msg);
+  QUERY_CHECK_CODE(code, lino, _end);
   stTaskStatsRecordTriggerEvent(pTask->pStats, STREAM_TRIGGER_EVENT_CALC_REQUEST, 1, streamTaskGetMonotonicUs());
-  ST_TASK_DLOG("pull rsp: send create-table-only calc request to runner task:%" PRIx64 " gid:%" PRId64,
-               pCalcRunner->addr.taskId, gid);
+  ctx->pendingCreateTableIndex += count;
+  ++ctx->createBatchesInFlight;
+  *sent = true;
+  ST_TASK_DLOG("precreate dispatch groups:%d runner:%" PRIx64 " inFlight:%d", count, req->runnerTaskId,
+               ctx->createBatchesInFlight);
   return TSDB_CODE_SUCCESS;
 
 _end:
-  if (code != TSDB_CODE_SUCCESS) {
-    ST_TASK_ELOG("%s failed at line %d since %s", __func__, lino, tstrerror(code));
+  stDestroyNestedCalcAttempt(&msg);
+  for (int32_t i = 0; i < count; ++i) {
+    SStreamCreateGroup *group = taosArrayGet(groups, i);
+    first[i].values = group->groupColVals;
+    group->groupColVals = NULL;
   }
-
-  if (msg.pCont != NULL) {
-    rpcFreeCont(msg.pCont);
-    msg.pCont = NULL;
-  }
-  if (needDestroyAhandle) {
-    destroyAhandle(msg.info.ahandle);
-  }
-  if (pCalcReq != NULL) {
-    int32_t releaseCode = stTriggerTaskReleaseRequest(pTask, &pCalcReq, false);
-    if (releaseCode != TSDB_CODE_SUCCESS) {
-      ST_TASK_ELOG("%s failed to release request since %s", __func__, tstrerror(releaseCode));
-      if (code == TSDB_CODE_SUCCESS) {
-        code = releaseCode;
-      }
-    }
-  }
-  if (pTask->isVirtualTable && code == TSDB_CODE_NEED_RETRY) {
-    // The request failed locally after acquiring a slot. There is no runner response to wake this queue.
-    pEntry->retryAt = taosGetTimestampNs() + STREAM_TRIGGER_IDLE_TIME_NS;
-    int32_t waitCode = stTriggerTaskAddWaitSession(pTask, sessionId, pEntry->retryAt);
-    if (waitCode != TSDB_CODE_SUCCESS) return waitCode;
-  }
-  return code;
+  TAOS_CHECK_RETURN(stTriggerTaskReleaseRequest(pTask, &req, false));
+  ST_TASK_WLOG("precreate dispatch failed at line %d since %s", lino, tstrerror(code));
+  if (!stCreateCanRetry(code) || first->attemptCount >= STREAM_CREATE_MAX_ATTEMPTS) return code;
+  ++first->attemptCount;
+  first->retryAt = taosGetTimestampNs() + STREAM_TRIGGER_IDLE_TIME_NS;
+  return stTriggerTaskAddWaitSession(pTask, ctx->sessionId, first->retryAt);
 }
 
-static int32_t stRealtimeContextContinueCreateTableQueue(SSTriggerRealtimeContext *pContext) {
-  SSTriggerPendingCreateTableEntry *pNext = stRealtimeContextAdvancePendingCreateTable(pContext);
-  if (pNext != NULL) {
-    return stRealtimeContextSendPullReqForGid(pContext, pNext->pProgress, pNext->gid);
+// Resolve a bounded window in Reader order without changing the queue order. While one batch is running,
+// prepare the next one. A full pool is woken by the next reply, including when only a single slot is usable.
+static int32_t stDispatchCreateBatches(SSTriggerRealtimeContext *ctx) {
+  SStreamTriggerTask *pTask = ctx->pTask;
+  if (ctx->createPullGids) return TSDB_CODE_SUCCESS;
+  size_t size = taosArrayGetSize(ctx->pPendingCreateTableGids);
+  while (ctx->pendingCreateTableIndex < size) {
+    int32_t                           count = TMIN(size - ctx->pendingCreateTableIndex, STREAM_CREATE_TABLE_BATCH_SIZE);
+    SSTriggerPendingCreateTableEntry *first = taosArrayGet(ctx->pPendingCreateTableGids, ctx->pendingCreateTableIndex);
+    SSTriggerWalProgress             *reader = NULL;
+    int64_t                           retryAt = 0;
+    for (int32_t i = 0; i < count; ++i) {
+      retryAt = TMAX(retryAt, first[i].retryAt);
+      if (first[i].resolved) continue;
+      if (!reader) {
+        reader = first[i].pProgress;
+        ctx->createPullGids = taosArrayInit(count, sizeof(int64_t));
+        if (!ctx->createPullGids) return terrno;
+      }
+      if (first[i].pProgress == reader && !taosArrayPush(ctx->createPullGids, &first[i].gid)) return terrno;
+    }
+    if (reader) {
+      int64_t gid = *(int64_t *)taosArrayGet(ctx->createPullGids, 0);
+      int32_t code = stRealtimeContextSendGroupPull(ctx, reader, gid, ctx->createPullGids);
+      if (!code) return TSDB_CODE_SUCCESS;
+      taosArrayDestroy(ctx->createPullGids);
+      ctx->createPullGids = NULL;
+      reader->pullReq.groupColValueReq.gids = NULL;
+      if (!stCreateCanRetry(code) || first->attemptCount >= STREAM_CREATE_MAX_ATTEMPTS) return code;
+      ++first->attemptCount;
+      first->retryAt = taosGetTimestampNs() + STREAM_TRIGGER_IDLE_TIME_NS;
+      return stTriggerTaskAddWaitSession(pTask, ctx->sessionId, first->retryAt);
+    }
+    if (retryAt && retryAt > taosGetTimestampNs()) {
+      first->retryAt = retryAt;
+      return stTriggerTaskAddWaitSession(pTask, ctx->sessionId, retryAt);
+    }
+    bool sent = false;
+    TAOS_CHECK_RETURN(stSendCreateBatch(ctx, count, &sent));
+    if (!sent) return TSDB_CODE_SUCCESS;
   }
-  pContext->boundDetermined = true;
-  pContext->status = STRIGGER_CONTEXT_IDLE;
+  if (!ctx->createBatchesInFlight) {
+    ST_TASK_DLOG("precreate complete, queue size:%zu", size);
+    taosArrayDestroyEx(ctx->pPendingCreateTableGids, stDestroyPendingCreateEntry);
+    ctx->pPendingCreateTableGids = NULL;
+    ctx->pendingCreateTableIndex = 0;
+    ctx->boundDetermined = true;
+    ctx->status = STRIGGER_CONTEXT_IDLE;
+    TAOS_CHECK_RETURN(stRealtimeContextTryQueueTimeAlignRepairs(ctx));
+  }
   return TSDB_CODE_SUCCESS;
 }
 
-static int32_t stRealtimeContextSubmitPendingCreateTable(SSTriggerRealtimeContext *pContext,
-                                                        SSTriggerPendingCreateTableEntry *pEntry) {
-  int32_t code = stTriggerTaskSendCreateTableReq(pContext, pEntry);
-  if (code == TSDB_CODE_NEED_RETRY) {
-    SStreamTriggerTask *pTask = pContext->pTask;
-    size_t waiting = taosArrayGetSize(pContext->pPendingCreateTableGids) - pContext->pendingCreateTableIndex;
-    ST_TASK_DLOG("retry nodelay create-table for gid:%" PRId64 " attempt:%d queued:%zu nextWake:%" PRId64,
-                 pEntry->gid, pEntry->attemptCount, waiting, pEntry->retryAt);
-    pEntry->attemptCount++;
-    return TSDB_CODE_SUCCESS;
+static int32_t stScheduleCreateBatches(SSTriggerRealtimeContext *ctx) {
+  // Other slots can still reply after a local error. Draining them must never turn that error into completion.
+  if (!ctx->createError) ctx->createError = stDispatchCreateBatches(ctx);
+  return ctx->createError;
+}
+
+static int32_t stResolveCreateGroup(SSTriggerRealtimeContext *ctx, SSTriggerPendingCreateTableEntry *entry,
+                                    SStreamCreateGroup *group) {
+  bool needsValues = stTriggerTaskPrecreateNeedsGroupValues(ctx->pTask);
+  if (group->code == TSDB_CODE_STREAM_NO_CONTEXT || (!group->code && !taosArrayGetSize(group->groupColVals))) {
+    // A missing group is distinct from a successful lookup with no dynamic partition values.
+    if (needsValues && (group->code || !stTriggerTaskHasOnlyConstantPartitions(ctx->pTask))) {
+      return stNextCreateReader(ctx, entry);
+    }
+  } else {
+    TAOS_CHECK_RETURN(group->code);
+    if (needsValues && !entry->transientGroupColVals) {
+      TAOS_CHECK_RETURN(stCloneNestedExternalWindowData(group->groupColVals, &entry->values));
+    } else if (needsValues) {
+      entry->values = group->groupColVals;
+      group->groupColVals = NULL;
+    }
+    if (!entry->transientGroupColVals && !tSimpleHashGet(ctx->pGroupColVals, &entry->gid, sizeof(entry->gid))) {
+      TAOS_CHECK_RETURN(
+          tSimpleHashPut(ctx->pGroupColVals, &entry->gid, sizeof(entry->gid), &group->groupColVals, POINTER_BYTES));
+      group->groupColVals = NULL;
+    }
   }
-  TAOS_CHECK_RETURN(code);
-  return stRealtimeContextContinueCreateTableQueue(pContext);
+  entry->resolved = true;
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t stProcessCreatePull(SSTriggerRealtimeContext *ctx, SSTriggerWalProgress *progress, SRpcMsg *rsp) {
+  SArray *groups = NULL;
+  int32_t code = rsp->code, lino = 0;
+  size_t  count = taosArrayGetSize(ctx->createPullGids);
+  if (ctx->createError) goto _end;
+  QUERY_CHECK_CODE(code, lino, _end);
+  QUERY_CHECK_CONDITION(count && progress->pullReq.groupColValueReq.gids == ctx->createPullGids, code, lino, _end,
+                        TSDB_CODE_INVALID_MSG);
+  code = tDeserializeStreamCreateGroups(rsp->pCont, rsp->contLen, &groups);
+  QUERY_CHECK_CODE(code, lino, _end);
+  QUERY_CHECK_CONDITION(count == taosArrayGetSize(groups), code, lino, _end, TSDB_CODE_INVALID_MSG);
+  size_t pos = 0;
+  size_t end = TMIN(taosArrayGetSize(ctx->pPendingCreateTableGids),
+                    ctx->pendingCreateTableIndex + STREAM_CREATE_TABLE_BATCH_SIZE);
+  for (size_t i = ctx->pendingCreateTableIndex; i < end && pos < count; ++i) {
+    SSTriggerPendingCreateTableEntry *entry = taosArrayGet(ctx->pPendingCreateTableGids, i);
+    if (entry->resolved || entry->pProgress != progress) continue;
+    SStreamCreateGroup *group = taosArrayGet(groups, pos);
+    int64_t             expected = *(int64_t *)taosArrayGet(ctx->createPullGids, pos++);
+    QUERY_CHECK_CONDITION(entry->gid == expected && group->gid == expected && !group->uid, code, lino, _end,
+                          TSDB_CODE_INVALID_MSG);
+    code = stResolveCreateGroup(ctx, entry, group);
+    QUERY_CHECK_CODE(code, lino, _end);
+  }
+  QUERY_CHECK_CONDITION(pos == count, code, lino, _end, TSDB_CODE_INVALID_MSG);
+
+_end:
+  taosArrayDestroyEx(groups, tDestroyStreamCreateGroup);
+  taosArrayDestroy(ctx->createPullGids);
+  ctx->createPullGids = NULL;
+  progress->pullReq.groupColValueReq.gids = NULL;
+  if (ctx->createError) return TSDB_CODE_SUCCESS;
+  if (code) {
+    SStreamTriggerTask *pTask = ctx->pTask;
+    ST_TASK_ELOG("precreate pull failed at line %d since %s", lino, tstrerror(code));
+    ctx->createError = code;
+    return code;
+  }
+  return stScheduleCreateBatches(ctx);
+}
+
+static int32_t stProcessCreateResults(SSTriggerRealtimeContext *ctx, SSTriggerCalcRequest *req, SRpcMsg *rsp) {
+  SStreamTriggerTask *pTask = ctx->pTask;
+  SArray             *results = NULL;
+  int32_t             code = 0, lino = 0, failed = 0;
+  size_t              start = ((SSTriggerCalcSlot *)req)->createStart;
+  size_t              count = taosArrayGetSize(req->createGroups);
+  QUERY_CHECK_CONDITION(ctx->createBatchesInFlight > 0 && start + count <= ctx->pendingCreateTableIndex, code, lino,
+                        _end, TSDB_CODE_INVALID_STATE);
+  if (!rsp->code) {
+    code = tDeserializeStreamCreateGroups(rsp->pCont, rsp->contLen, &results);
+    QUERY_CHECK_CODE(code, lino, _end);
+    QUERY_CHECK_CONDITION(taosArrayGetSize(results) == count, code, lino, _end, TSDB_CODE_INVALID_MSG);
+  }
+  // A successful transport alone proves nothing. Match every reply to its position and require a table id.
+  bool allDeferred = results != NULL;
+  for (size_t i = 0; i < count; ++i) {
+    SStreamCreateGroup *group = taosArrayGet(req->createGroups, i);
+    if (results) {
+      const SStreamCreateGroup *result = taosArrayGet(results, i);
+      QUERY_CHECK_CONDITION(group->gid == result->gid && !result->groupColVals && (result->code || result->uid), code,
+                            lino, _end, TSDB_CODE_INVALID_MSG);
+      group->code = result->code;
+      group->uid = result->uid;
+    } else {
+      group->code = rsp->code;
+    }
+    if (group->code) ++failed;
+    if (group->code != TSDB_CODE_MSG_NOT_PROCESSED) allDeferred = false;
+  }
+  bool writerBusy = req->resultAdmission.roundId && rsp->code == TSDB_CODE_STREAM_INPUTQ_FULL;
+  for (size_t i = 0; i < count; ++i) {
+    SStreamCreateGroup *group = taosArrayGet(req->createGroups, i);
+    if (!group->code) continue;
+    SSTriggerPendingCreateTableEntry retry =
+        *(SSTriggerPendingCreateTableEntry *)taosArrayGet(ctx->pPendingCreateTableGids, start + i);
+    bool skipped = results && group->code == TSDB_CODE_MSG_NOT_PROCESSED;
+    bool cancelled = ctx->timeAlignRestart && group->code == TSDB_CODE_STREAM_EXEC_CANCELLED;
+    bool charge = !writerBusy && !cancelled && !skipped;
+    // A busy predecessor consumes only its own budget. Bound a fully deferred batch independently.
+    retry.deferredBatches = allDeferred ? retry.deferredBatches + 1 : 0;
+    if ((charge && (!stCreateCanRetry(group->code) || retry.attemptCount >= STREAM_CREATE_MAX_ATTEMPTS)) ||
+        retry.deferredBatches >= STREAM_CREATE_MAX_ATTEMPTS) {
+      ST_TASK_ELOG("precreate failed gid:%" PRId64 " runner:%" PRIx64 " attempt:%d reason:%s", group->gid,
+                   req->runnerTaskId, retry.attemptCount, tstrerror(group->code));
+      if (!ctx->createError) ctx->createError = group->code;
+      continue;
+    }
+    if (ctx->createError) continue;
+    if (charge) ++retry.attemptCount;
+    retry.admissionDelayMs = writerBusy ? (retry.admissionDelayMs ? TMIN(2 * retry.admissionDelayMs, 5000)
+                                                                  : STREAM_TRIGGER_CHECK_INTERVAL_MS)
+                                        : 0;
+    int32_t delayMs = writerBusy ? retry.admissionDelayMs : STREAM_ACT_MIN_DELAY_MSEC;
+    retry.retryAt = skipped && !allDeferred ? 0 : taosGetTimestampNs() + (int64_t)delayMs * NANOSECOND_PER_MSEC;
+    retry.values = group->groupColVals;
+    QUERY_CHECK_NULL(taosArrayPush(ctx->pPendingCreateTableGids, &retry), code, lino, _end, terrno);
+    group->groupColVals = NULL;
+  }
+  // Compact only on retries, after the final live slot has finished reading the old offsets.
+  if (failed && ctx->createBatchesInFlight == 1 && ctx->pendingCreateTableIndex >= STREAM_CREATE_TABLE_BATCH_SIZE &&
+      ctx->pendingCreateTableIndex >= taosArrayGetSize(ctx->pPendingCreateTableGids) / 2) {
+    taosArrayPopFrontBatch(ctx->pPendingCreateTableGids, ctx->pendingCreateTableIndex);
+    ctx->pendingCreateTableIndex = 0;
+  }
+  ST_TASK_DLOG("precreate confirmed groups:%zu failed:%d", count - failed, failed);
+_end:
+  taosArrayDestroyEx(results, tDestroyStreamCreateGroup);
+  if (code) ST_TASK_ELOG("precreate reply failed at line %d since %s", lino, tstrerror(code));
+  return code;
+}
+
+static int32_t stRealtimeContextProcCreateRsp(SSTriggerRealtimeContext *ctx, SSTriggerCalcRequest *req, SRpcMsg *rsp) {
+  bool    draining = ctx->createError != 0;
+  int32_t code = draining ? 0 : stProcessCreateResults(ctx, req, rsp);
+  int32_t release = stTriggerTaskReleaseRequest(ctx->pTask, &req, !draining && !code);
+  --ctx->createBatchesInFlight;
+  if (draining) return release;
+  if (!ctx->createError) ctx->createError = code ? code : release;
+  if (ctx->createError) return ctx->createError;
+  if (ctx->timeAlignRestart) return stTriggerTaskAddWaitSession(ctx->pTask, ctx->sessionId, taosGetTimestampNs());
+  TAOS_CHECK_RETURN(stScheduleCreateBatches(ctx));
+  if (ctx->status == STRIGGER_CONTEXT_IDLE) return stRealtimeContextCheck(ctx);
+  return TSDB_CODE_SUCCESS;
 }
 
 static bool stRealtimeContextExtRecoveryCoversCalcRange(SSTriggerRealtimeContext *pContext,
@@ -32916,7 +33038,7 @@ static int32_t stRealtimeContextRetryPullRequest(SSTriggerRealtimeContext *pCont
                                    &msg.info.ahandle);
   QUERY_CHECK_CODE(code, lino, _end);
   stSetTimeAlignWalRoute(msg.info.ahandle, pReq, pReader->nodeId);
-  if (pReq->type == STRIGGER_PULL_GROUP_COL_VALUE) {
+  if (pReq->type == STRIGGER_PULL_GROUP_COL_VALUE || pReq->type == STRIGGER_PULL_GROUP_COL_VALUE_BATCH) {
     SSTriggerWalProgress *pProgress =
         tSimpleHashGet(pContext->pReaderWalProgress, &pReader->nodeId, sizeof(pReader->nodeId));
     SSTriggerGroupColValueRequest *pGroupColReq = (SSTriggerGroupColValueRequest *)pReq;
@@ -34429,7 +34551,8 @@ static int32_t stQueueTimeAlignRepairs(SSTriggerRealtimeContext *ctx) {
 }
 
 static int32_t stRealtimeContextTryQueueTimeAlignRepairs(SSTriggerRealtimeContext *ctx) {
-  if (ctx == NULL || ctx->timeAlignRepairEnds == NULL ||
+  // A repair can consume the last Runner slot while a rejected precreate is waiting for its timer.
+  if (ctx == NULL || ctx->timeAlignRepairEnds == NULL || ctx->pPendingCreateTableGids ||
       stRealtimeContextRestartReplayDecisionPending(ctx)) {
     return TSDB_CODE_SUCCESS;
   }
@@ -34578,8 +34701,31 @@ static int32_t stMoveAlignedRepairs(SSTriggerRealtimeContext *old, SSTriggerReal
   return 0;
 }
 
+static int32_t stRestorePendingCreates(SSTriggerRealtimeContext *fresh, const SSTriggerRealtimeContext *old) {
+  size_t count = taosArrayGetSize(old->pPendingCreateTableGids) - old->pendingCreateTableIndex;
+  if (!count) return TSDB_CODE_SUCCESS;
+  fresh->pPendingCreateTableGids = taosArrayInit_s(sizeof(SSTriggerPendingCreateTableEntry), count);
+  if (!fresh->pPendingCreateTableGids) return terrno;
+  // All slots have drained. Cancelled groups are back in the queue beside the unsent tail.
+  // Re-resolve their values only after the replacement Readers have published the new boundary.
+  for (size_t i = 0; i < count; ++i) {
+    const SSTriggerPendingCreateTableEntry *prior =
+        taosArrayGet(old->pPendingCreateTableGids, old->pendingCreateTableIndex + i);
+    SSTriggerPendingCreateTableEntry *entry = taosArrayGet(fresh->pPendingCreateTableGids, i);
+    int32_t                           vg = prior->pProgress->pTaskAddr->nodeId;
+    entry->pProgress = tSimpleHashGet(fresh->pReaderWalProgress, &vg, sizeof(vg));
+    if (!entry->pProgress) return TSDB_CODE_STREAM_NO_CONTEXT;
+    entry->gid = prior->gid;
+    entry->attemptCount = prior->attemptCount;
+    entry->hasFallbackReader = prior->hasFallbackReader;
+    entry->transientGroupColVals = prior->transientGroupColVals;
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
 static int32_t stRestartRealtimeTimeAlignRound(SStreamTriggerTask *task) {
   SSTriggerRealtimeContext *old = task->pRealtimeContext;
+  if (old->createError) return old->createError;
   int64_t                   running = 0;
   TAOS_CHECK_RETURN(stTriggerTaskGetRunningReq(task, old->sessionId, &running));
   if (running)
@@ -34589,17 +34735,27 @@ static int32_t stRestartRealtimeTimeAlignRound(SStreamTriggerTask *task) {
   int32_t code = stRealtimeContextInit(fresh, task, STRIGGER_REALTIME_CONTEXT_LIVE);
   if (code) goto fail;
   bool replayState = stStateTrueForRequiresWalReplay(task) && stUsesTimeAlignRows(task);
-  if (!replayState) {
+  // A cancelled first boundary has neither a published cursor nor an interval to repair.
+  bool firstBound = task->nodelayCreateSubtable && !old->boundDetermined && !old->pPendingCreateTableGids;
+  if (!replayState && !firstBound) {
     fresh->timeAlignRepairEnds = tSimpleHashInit(8, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT));
     if (!fresh->timeAlignRepairEnds) {
       code = terrno;
       goto fail;
     }
+    // A second replacement can arrive before the resumed creates have released the first repair.
+    int32_t repairIter = 0;
+    TSKEY  *end = NULL;
+    while (old->pPendingCreateTableGids && (end = tSimpleHashIterate(old->timeAlignRepairEnds, end, &repairIter))) {
+      code =
+          stRaiseTimeAlignRepairEnd(fresh->timeAlignRepairEnds, *(const int64_t *)tSimpleHashGetKey(end, NULL), *end);
+      if (code) goto fail;
+    }
   }
   int32_t                  iter = 0;
   SSTriggerRealtimeGroup **group = NULL;
   while ((group = tSimpleHashIterate(old->pGroups, group, &iter))) {
-    if (!replayState) {
+    if (fresh->timeAlignRepairEnds) {
       code = stRaiseTimeAlignRepairEnd(fresh->timeAlignRepairEnds, (*group)->gid, (*group)->newThreshold);
       if (code) goto fail;
     }
@@ -34657,6 +34813,8 @@ static int32_t stRestartRealtimeTimeAlignRound(SStreamTriggerTask *task) {
       reader->previousSourceId = prior->previousSourceId;
     }
   }
+  code = stRestorePendingCreates(fresh, old);
+  if (code) goto fail;
   code = stMoveAlignedRepairs(old, fresh);
   if (code) goto fail;
   fresh->stateTrueForHistoryApplied = old->stateTrueForHistoryApplied;
@@ -34667,7 +34825,7 @@ static int32_t stRestartRealtimeTimeAlignRound(SStreamTriggerTask *task) {
       stRealtimeContextHasWalProgress(fresh) &&
       (old->restartReplayDecisionPending || stRealtimeContextRestartReplayLookupPending(fresh));
   fresh->haveReadCheckpoint = true;
-  fresh->boundDetermined = true;
+  fresh->boundDetermined = !fresh->pPendingCreateTableGids && !firstBound;
   bool recovering = old->recovering || fresh->restartReplayDecisionPending;
   if (replayState) {
     int32_t               recoveryIter = 0;
@@ -35715,13 +35873,13 @@ static int32_t stRealtimeContextCheckAt(SSTriggerRealtimeContext *pContext, int6
       (wasDrainingWal && stRealtimeContextHasPendingWalPulls(pContext)))
     goto _end;
 
-  // Group-value replies and slot releases normally advance virtual output precreation.
-  if (pTask->isVirtualTable && pContext->status == STRIGGER_CONTEXT_DETERMINE_BOUND &&
-      taosArrayGetSize(pContext->pPendingCreateTableGids) > 0) {
-    SSTriggerPendingCreateTableEntry *pEntry =
+  // Reader replies and slot releases drive precreation. A local rejection has only a timer to wake it.
+  if (pContext->status == STRIGGER_CONTEXT_DETERMINE_BOUND && pContext->pPendingCreateTableGids) {
+    if (pContext->pendingCreateTableIndex >= taosArrayGetSize(pContext->pPendingCreateTableGids)) goto _end;
+    SSTriggerPendingCreateTableEntry *entry =
         taosArrayGet(pContext->pPendingCreateTableGids, pContext->pendingCreateTableIndex);
-    if (pEntry->retryAt == 0 || pEntry->retryAt > now) goto _end;
-    code = stRealtimeContextSubmitPendingCreateTable(pContext, pEntry);
+    if (!entry->retryAt || entry->retryAt > now) goto _end;
+    code = stScheduleCreateBatches(pContext);
     QUERY_CHECK_CODE(code, lino, _end);
     if (pContext->status == STRIGGER_CONTEXT_DETERMINE_BOUND) goto _end;
   }
@@ -38372,17 +38530,13 @@ static int32_t stRealtimeContextProcPullRsp(SSTriggerRealtimeContext *pContext, 
       }
 
     _resumeLastTs:
-      // all readers responded; send first GROUP_COL_VALUE pull for nodelay create-table if any
+      // Wait for all LAST_TS replies before resolving the first precreation batch.
       if (pTask->nodelayCreateSubtable && pTask->isVirtualTable) {
         code = stRealtimeContextQueueVirtualCreateTables(pContext);
         QUERY_CHECK_CODE(code, lino, _end);
       }
-      if (pContext->pPendingCreateTableGids != NULL &&
-          taosArrayGetSize(pContext->pPendingCreateTableGids) > 0) {
-        SSTriggerPendingCreateTableEntry *pFirst =
-            taosArrayGet(pContext->pPendingCreateTableGids, pContext->pendingCreateTableIndex);
-        QUERY_CHECK_NULL(pFirst, code, lino, _end, TSDB_CODE_INTERNAL_ERROR);
-        code = stRealtimeContextSendPullReqForGid(pContext, pFirst->pProgress, pFirst->gid);
+      if (taosArrayGetSize(pContext->pPendingCreateTableGids)) {
+        code = stScheduleCreateBatches(pContext);
         QUERY_CHECK_CODE(code, lino, _end);
         goto _end;
       }
@@ -38989,6 +39143,7 @@ static int32_t stRealtimeContextProcPullRsp(SSTriggerRealtimeContext *pContext, 
       break;
     }
 
+    case STRIGGER_PULL_GROUP_COL_VALUE_BATCH:
     case STRIGGER_PULL_GROUP_COL_VALUE: {
       SSTriggerGroupColValueRequest *pRequest = (SSTriggerGroupColValueRequest *)pReq;
       SSTriggerWalProgress          *pProgress = pAhandle->pullOwner;
@@ -39010,6 +39165,13 @@ static int32_t stRealtimeContextProcPullRsp(SSTriggerRealtimeContext *pContext, 
         QUERY_CHECK_CONDITION(pProgress->groupColValuePullGid == pRequest->gid, code, lino, _end,
                               TSDB_CODE_INVALID_MSG);
         stRealtimeContextReleaseGroupColValuePull(pProgress);
+      }
+      if (pReq->type == STRIGGER_PULL_GROUP_COL_VALUE_BATCH) {
+        QUERY_CHECK_CONDITION(pContext->status == STRIGGER_CONTEXT_DETERMINE_BOUND, code, lino, _end,
+                              TSDB_CODE_INVALID_STATE);
+        code = stProcessCreatePull(pContext, pProgress, pRsp);
+        QUERY_CHECK_CODE(code, lino, _end);
+        break;
       }
       if (pContext->notifyGroupColValuePending) {
         QUERY_CHECK_CONDITION(pContext->notifyGroupColValueGid == pRequest->gid, code, lino, _end,
@@ -39063,65 +39225,6 @@ static int32_t stRealtimeContextProcPullRsp(SSTriggerRealtimeContext *pContext, 
         QUERY_CHECK_CODE(code, lino, _end);
         break;
       }
-      if (pContext->status == STRIGGER_CONTEXT_DETERMINE_BOUND && pContext->pPendingCreateTableGids != NULL) {
-        SSTriggerPendingCreateTableEntry *pFirst =
-            taosArrayGet(pContext->pPendingCreateTableGids, pContext->pendingCreateTableIndex);
-        QUERY_CHECK_CONDITION(pFirst != NULL && pFirst->gid == pRequest->gid, code, lino, _end, TSDB_CODE_INVALID_MSG);
-        bool missingVirtualValues = pTask->isVirtualTable && pRsp->code == TSDB_CODE_STREAM_NO_CONTEXT;
-        bool needsGroupValues = stTriggerTaskPrecreateNeedsGroupValues(pTask);
-        if (missingVirtualValues && needsGroupValues && pFirst->hasFallbackReader) {
-          if (pContext->pPendingCreateFallbackVgIds == NULL) {
-            code = stRealtimeContextCollectCreateTableFallbacks(pContext, pFirst);
-            QUERY_CHECK_CODE(code, lino, _end);
-          }
-          if (taosArrayGetSize(pContext->pPendingCreateFallbackVgIds) > 0) {
-            const int32_t *pVgId = taosArrayPop(pContext->pPendingCreateFallbackVgIds);
-            SSTriggerWalProgress *pNextReader = tSimpleHashGet(pContext->pReaderWalProgress, pVgId, sizeof(*pVgId));
-            QUERY_CHECK_NULL(pNextReader, code, lino, _end, TSDB_CODE_INTERNAL_ERROR);
-            pFirst->pProgress = pNextReader;
-            code = stRealtimeContextSendPullReqForGid(pContext, pNextReader, pFirst->gid);
-            QUERY_CHECK_CODE(code, lino, _end);
-            break;
-          }
-        }
-        if (missingVirtualValues && BIT_FLAG_TEST_MASK(pTask->addOptions, STREAM_OPTION_PRECREATE_OUTPUT_ANALYZED)) {
-          if (needsGroupValues) {
-            ST_TASK_WLOG("defer nodelay create-table for virtual group:%" PRId64 " on vnode:%d: missing group values",
-                         pRequest->gid, pProgress->pTaskAddr->nodeId);
-            code = stRealtimeContextContinueCreateTableQueue(pContext);
-          } else {
-            // The output can be created without recording a missing value in the calculation cache.
-            code = stRealtimeContextSubmitPendingCreateTable(pContext, pFirst);
-          }
-        } else {
-          SStreamGroupInfo groupInfo = {0};
-          if (pRsp->contLen > 0) {
-            code = tDeserializeSStreamGroupInfo(pRsp->pCont, pRsp->contLen, &groupInfo);
-            if (code != TSDB_CODE_SUCCESS) {
-              taosArrayDestroyEx(groupInfo.gInfo, tDestroySStreamGroupValue);
-              QUERY_CHECK_CODE(code, lino, _end);
-            }
-          }
-          if (pFirst->transientGroupColVals) {
-            pContext->pPendingCreateGroupColVals = groupInfo.gInfo;
-          } else {
-            code =
-                tSimpleHashPut(pContext->pGroupColVals, &pRequest->gid, sizeof(int64_t), &groupInfo.gInfo, POINTER_BYTES);
-            if (code != TSDB_CODE_SUCCESS) {
-              taosArrayDestroyEx(groupInfo.gInfo, tDestroySStreamGroupValue);
-              QUERY_CHECK_CODE(code, lino, _end);
-            }
-          }
-          code = stRealtimeContextSubmitPendingCreateTable(pContext, pFirst);
-        }
-        QUERY_CHECK_CODE(code, lino, _end);
-        if (pContext->status == STRIGGER_CONTEXT_IDLE) {
-          code = stTriggerTaskAttributeChildFailure(stRealtimeContextCheckForTurn(pContext, nowNs),
-                                                    pFailureRecordedByChild);
-          QUERY_CHECK_CODE(code, lino, _end);
-        }
-        break;
-      }
       switch (pContext->status) {
         case STRIGGER_CONTEXT_CHECK_CONDITION: {
           SStreamGroupInfo groupInfo = {0};
@@ -39153,20 +39256,10 @@ static int32_t stRealtimeContextProcPullRsp(SSTriggerRealtimeContext *pContext, 
           if (stTriggerTaskCanDrainWalCheckpoint(pTask) &&
               stTriggerTaskNeedGroupColVals(
                   pTask, pTask->multiGroupBatch || (pContext->pCalcReq && pContext->pCalcReq->createTable))) {
-            if (!groupInfo.gInfo && pRsp->code == TSDB_CODE_SUCCESS && pRsp->contLen > 0) {
-              // A mapped partition consisting only of constants has no dynamic values on the wire.
-              bool   constantsOnly = LIST_LENGTH(pTask->pPartitionCols) > 0;
-              SNode *node = NULL;
-              FOREACH(node, pTask->pPartitionCols) {
-                if (nodeType(node) != QUERY_NODE_VALUE) {
-                  constantsOnly = false;
-                  break;
-                }
-              }
-              if (constantsOnly) {
-                groupInfo.gInfo = taosArrayInit(0, sizeof(SStreamGroupValue));
-                QUERY_CHECK_NULL(groupInfo.gInfo, code, lino, _end, terrno);
-              }
+            if (!groupInfo.gInfo && pRsp->code == TSDB_CODE_SUCCESS && pRsp->contLen > 0 &&
+                stTriggerTaskHasOnlyConstantPartitions(pTask)) {
+              groupInfo.gInfo = taosArrayInit(0, sizeof(SStreamGroupValue));
+              QUERY_CHECK_NULL(groupInfo.gInfo, code, lino, _end, terrno);
             }
             if (!groupInfo.gInfo) {
               // NO_CONTEXT only describes this Reader's local groupIdMap. Retain the window and its WAL cut.
@@ -40003,37 +40096,11 @@ static int32_t stRealtimeContextProcCalcRsp(SSTriggerRealtimeContext *pContext, 
       }
     }
 
-    // retry pending create-table when slot freed (previous attempt may have failed due to no slot)
-    if (pContext->status == STRIGGER_CONTEXT_DETERMINE_BOUND && pContext->pPendingCreateTableGids != NULL &&
-        taosArrayGetSize(pContext->pPendingCreateTableGids) > 0) {
-      SSTriggerPendingCreateTableEntry *pFirst =
-          taosArrayGet(pContext->pPendingCreateTableGids, pContext->pendingCreateTableIndex);
-      if (pFirst != NULL) {
-        // Virtual precreation starts after the LAST_TS barrier and pulls values for one group at a time.
-        bool pullPending = pTask->isVirtualTable
-                               ? pFirst->pProgress->groupColValuePullInFlight &&
-                                     pFirst->pProgress->groupColValuePullGid == pFirst->gid
-                               : stRealtimeContextHasPendingWalPulls(pContext);
-        if (pullPending || pFirst->retryAt != 0) goto _end;
-        // Slot-freed retry path: STRIGGER_PULL_GROUP_COL_VALUE may not have run for this gid, so pGroupColVals
-        // can lack an entry; stTriggerTaskSendCreateTableReq only fills from hash  -  pull first if missing.
-        bool needTagForCreate = stTriggerTaskPrecreateNeedsGroupValues(pTask);
-        if (needTagForCreate && !pFirst->transientGroupColVals && pContext->pGroupColVals != NULL) {
-          void *hx = tSimpleHashGet(pContext->pGroupColVals, &pFirst->gid, sizeof(int64_t));
-          if (hx == NULL) {
-            code = stRealtimeContextSendPullReqForGid(pContext, pFirst->pProgress, pFirst->gid);
-            QUERY_CHECK_CODE(code, lino, _end);
-            goto _end;
-          }
-        }
-        code = stRealtimeContextSubmitPendingCreateTable(pContext, pFirst);
-        QUERY_CHECK_CODE(code, lino, _end);
-        if (pContext->status == STRIGGER_CONTEXT_IDLE) {
-          code = stTriggerTaskAttributeChildFailure(stRealtimeContextCheck(pContext), &failureRecordedByChild);
-          QUERY_CHECK_CODE(code, lino, _end);
-        }
-        goto _end;
-      }
+    if (pContext->status == STRIGGER_CONTEXT_DETERMINE_BOUND && pContext->pPendingCreateTableGids) {
+      if (stRealtimeContextHasPendingWalPulls(pContext)) goto _end;
+      code = stScheduleCreateBatches(pContext);
+      QUERY_CHECK_CODE(code, lino, _end);
+      goto _end;
     }
 
     // A capped TIME_ALIGN batch can leave more finalized work for the same group. If an input

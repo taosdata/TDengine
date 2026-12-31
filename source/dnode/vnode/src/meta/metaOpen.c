@@ -428,6 +428,9 @@ static int32_t metaOpenInternal(SVnode *pVnode, SMeta **ppMeta, const char *meta
   code = tdbTbOpen("stream.task.db", sizeof(int64_t), -1, taskIdxKeyCmpr, pMeta->pEnv, &pMeta->pStreamDb, 0);
   TSDB_CHECK_CODE(code, lino, _exit);
 
+  code = tdbTbOpen("stream.create.idx", sizeof(STbDbKey), 0, tbDbKeyCmpr, pMeta->pEnv, &pMeta->pStreamCreateIdx, 0);
+  TSDB_CHECK_CODE(code, lino, _exit);
+
   // open pTxnIdx  -  small B+ tree tracking pending txn entries (key=uid, value=STxnIdxVal)
   code = tdbTbOpen("txn.idx", sizeof(tb_uid_t), sizeof(STxnIdxVal), uidIdxKeyCmpr, pMeta->pEnv, &pMeta->pTxnIdx, 0);
   TSDB_CHECK_CODE(code, lino, _exit);
@@ -866,6 +869,47 @@ int32_t metaForceRepairCleanupTmpDir(const char *tmpDir) {
   return 0;
 }
 
+// Expand batch markers from the original table.db before a rebuild discards old versions.
+// Already expanded keys survive later rebuilds without replaying dropped children into live indexes.
+static int32_t metaCopyStreamCreateKeysImpl(SMeta *src, SMeta *dst, int64_t version, bool expandBatch) {
+  TBC     *cursor = NULL;
+  STbDbKey start = {.version = version, .uid = INT64_MIN};
+  int      cmp = 0;
+  int32_t  code = tdbTbcOpen(expandBatch ? src->pTbDb : src->pStreamCreateIdx, &cursor, NULL);
+  if (code) return code;
+  code = tdbTbcMoveTo(cursor, &start, sizeof(start), &cmp);
+  if (!code && cmp > 0) code = tdbTbcMoveToNext(cursor);
+  while (!code && tdbTbcIsValid(cursor)) {
+    if (atomic_load_8(&src->pVnode->closing)) {
+      code = TSDB_CODE_VND_STOPPED;
+      break;
+    }
+    const void *data = NULL;
+    int         len = 0;
+    code = tdbTbcGet(cursor, &data, &len, NULL, NULL);
+    if (code) break;
+    STbDbKey key;
+    if (len != sizeof(key)) {
+      code = TSDB_CODE_FILE_CORRUPTED;
+      break;
+    }
+    memcpy(&key, data, sizeof(key));
+    if (expandBatch && key.version != version) break;
+    if (!expandBatch && !key.uid) {
+      code = metaCopyStreamCreateKeysImpl(src, dst, key.version, true);
+    } else {
+      code = tdbTbInsert(dst->pStreamCreateIdx, &key, sizeof(key), NULL, 0, dst->txn);
+    }
+    if (!code) code = tdbTbcMoveToNext(cursor);
+  }
+  tdbTbcClose(cursor);
+  return code;
+}
+
+int32_t metaCopyStreamCreateKeys(SMeta *src, SMeta *dst, int64_t minVersion) {
+  return metaCopyStreamCreateKeysImpl(src, dst, minVersion, false);
+}
+
 static int32_t metaForceRepair(SMeta **ppMeta, EDmRepairStrategy repairStrategy) {
   int32_t code = TSDB_CODE_SUCCESS;
   SMeta  *pNewMeta = NULL;
@@ -915,6 +959,13 @@ static int32_t metaForceRepair(SMeta **ppMeta, EDmRepairStrategy repairStrategy)
       metaError("vgId:%d, %s failed at %s:%d since %s", TD_VID(pVnode), __func__, __FILE__, __LINE__, tstrerror(code));
       goto _exit;
     }
+  }
+
+  // Repair precedes WAL open. Keep all available keys until compaction knows the retention boundary.
+  code = metaCopyStreamCreateKeys(pMeta, pNewMeta, INT64_MIN);
+  if (code) {
+    metaError("vgId:%d failed to preserve stream creates, reason:%s", TD_VID(pVnode), tstrerror(code));
+    goto _exit;
   }
 
   code = metaCommit(pNewMeta, pNewMeta->txn);
@@ -1128,6 +1179,7 @@ static void metaCleanup(SMeta **ppMeta) {
     if (pMeta->pTxnIdx) tdbTbClose(pMeta->pTxnIdx);
     if (pMeta->pTxnMeta) tdbTbClose(pMeta->pTxnMeta);
     if (pMeta->pStreamDb) tdbTbClose(pMeta->pStreamDb);
+    if (pMeta->pStreamCreateIdx) tdbTbClose(pMeta->pStreamCreateIdx);
     if (pMeta->pNcolIdx) tdbTbClose(pMeta->pNcolIdx);
     if (pMeta->pBtimeIdx) tdbTbClose(pMeta->pBtimeIdx);
     if (pMeta->pSmaIdx) tdbTbClose(pMeta->pSmaIdx);
@@ -1212,6 +1264,7 @@ void metaCloseStorage(SMeta *pMeta) {
   if (pMeta->pTxnIdx) tdbTbClose(pMeta->pTxnIdx);
   if (pMeta->pTxnMeta) tdbTbClose(pMeta->pTxnMeta);
   if (pMeta->pStreamDb) tdbTbClose(pMeta->pStreamDb);
+  if (pMeta->pStreamCreateIdx) tdbTbClose(pMeta->pStreamCreateIdx);
   if (pMeta->pNcolIdx) tdbTbClose(pMeta->pNcolIdx);
   if (pMeta->pBtimeIdx) tdbTbClose(pMeta->pBtimeIdx);
   if (pMeta->pSmaIdx) tdbTbClose(pMeta->pSmaIdx);

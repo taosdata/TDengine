@@ -4136,6 +4136,9 @@ extern "C" int32_t getStreamInsertTableInfo(int64_t streamId, int64_t groupId, i
 #ifdef BUILD_TEST
 extern "C" int32_t dataInserterTestInitTableInfo(SStreamInserterParam* pParam, SStreamDataInserterInfo* pInfo);
 extern "C" int32_t dataInserterTestUpdateTableInfo(SStreamDataInserterInfo* pInfo, SSubmitRsp2* pRsp, int8_t tbType);
+extern "C" void    dataInserterTestConsumeCreateReply(SStreamDataInserterInfo *info, SArray *positions, SArray *tables,
+                                                      int32_t vgId, SDataBuf *reply, int32_t code,
+                                                      SStreamInserterParam *stream);
 extern "C" int32_t dataInserterTestRemoveTableInfo(int64_t streamId, int64_t groupId, int8_t tbType);
 extern "C" int64_t dataInserterTestSharedSchemaCount(void);
 extern "C" bool scanTestCanMaterializeSmaAsOneRow(const SOperatorInfo* pOperator, const STableScanBase* pTableScanInfo);
@@ -10937,6 +10940,141 @@ class StreamInsertSchemaSharingTest : public ::testing::Test {
 
   SArray* fields_ = nullptr;
 };
+
+TEST_F(StreamInsertSchemaSharingTest, PrecreateUsesSubmitIndexesAndKeepsSuccessfulTablesOnPartialFailure) {
+  ASSERT_EQ(Init(1, 1, "child_one"), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(Init(1, 2, "child_two"), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(Init(1, 3, "child_three"), TSDB_CODE_SUCCESS);
+  SStreamDataInserterInfo info = {};
+  info.streamId = 1;
+  info.createGroups = taosArrayInit_s(sizeof(SStreamCreateGroup), 3);
+  auto   *groups = static_cast<SStreamCreateGroup *>(taosArrayGet(info.createGroups, 0));
+  SArray *positions = taosArrayInit(3, sizeof(int32_t));
+  SArray *tables = taosArrayInit_s(sizeof(SSubmitTbData), 3);
+  for (int32_t i = 0; i < 3; ++i) {
+    groups[i].gid = i + 1;
+    int32_t index = 2 - i;
+    ASSERT_NE(taosArrayPush(positions, &index), nullptr);
+    static_cast<SSubmitTbData *>(taosArrayGet(tables, i))->suid = 100;
+  }
+  STableMetaRsp meta = {};
+  meta.vgId = 8;
+  meta.tableType = TSDB_CHILD_TABLE;
+  meta.suid = 100;
+  meta.sversion = 1;
+  meta.tuid = 333;
+  SVCreateTbRsp ok = {};
+  ok.pMeta = &meta;
+  SVCreateTbRsp failed = {};
+  failed.index = 1;
+  failed.code = TSDB_CODE_STREAM_INPUTQ_FULL;
+  SSubmitRsp2 response = {};
+  response.aCreateTbRsp = taosArrayInit(2, sizeof(SVCreateTbRsp));
+  ASSERT_NE(taosArrayPush(response.aCreateTbRsp, &failed), nullptr);
+  ASSERT_NE(taosArrayPush(response.aCreateTbRsp, &ok), nullptr);
+  SStreamInserterParam stream = {};
+  stream.tbType = TSDB_SUPER_TABLE;
+  stream.pFields = fields_;
+  stream.pTagFields = taosArrayInit_s(sizeof(SFieldWithOptions), 1);
+  auto *tag = static_cast<SFieldWithOptions *>(taosArrayGet(stream.pTagFields, 0));
+  tstrncpy(tag->name, "device", sizeof(tag->name));
+  tag->type = TSDB_DATA_TYPE_INT;
+  tag->bytes = sizeof(int32_t);
+  auto consume = [&](int32_t status) {
+    SEncoder encoder = {};
+    uint8_t  bytes[2048] = {};
+    tEncoderInit(&encoder, bytes, sizeof(bytes));
+    ASSERT_EQ(tEncodeSSubmitRsp2(&encoder, &response), TSDB_CODE_SUCCESS);
+    SDataBuf reply = {};
+    reply.pData = bytes;
+    reply.len = encoder.pos;
+    dataInserterTestConsumeCreateReply(&info, positions, tables, 8, &reply, status, &stream);
+    tEncoderClear(&encoder);
+  };
+  // The last table was never attempted. The successful result for submit index 0 belongs to group 3.
+  ASSERT_NO_FATAL_FAILURE(consume(TSDB_CODE_NEED_RETRY));
+  EXPECT_EQ(groups[0].code, TSDB_CODE_NEED_RETRY);
+  EXPECT_EQ(groups[1].code, TSDB_CODE_STREAM_INPUTQ_FULL);
+  EXPECT_EQ(groups[2].code, TSDB_CODE_SUCCESS);
+  EXPECT_EQ(groups[2].uid, 333);
+  SInsertTableInfo **cached = nullptr;
+  ASSERT_EQ(getStreamInsertTableInfo(1, 3, TSDB_SUPER_TABLE, &cached), TSDB_CODE_SUCCESS);
+  EXPECT_EQ((*cached)->uid, 333);
+  EXPECT_EQ((*cached)->vgid, 8);
+  taosHashRelease(gStreamGrpTableHash, cached);
+  // The vnode reserves a result before creation. A name conflict stops it at that index.
+  auto *conflict = static_cast<SVCreateTbRsp *>(taosArrayGet(response.aCreateTbRsp, 0));
+  conflict->code = 0;
+  ASSERT_NO_FATAL_FAILURE(consume(TSDB_CODE_TDB_TABLE_IN_OTHER_STABLE));
+  EXPECT_EQ(groups[0].code, TSDB_CODE_MSG_NOT_PROCESSED);
+  EXPECT_EQ(groups[1].code, TSDB_CODE_TDB_TABLE_IN_OTHER_STABLE);
+  EXPECT_EQ(groups[2].code, TSDB_CODE_SUCCESS);
+  EXPECT_EQ(groups[2].uid, 333);
+
+  // The failed table may already have a UID in its response before the metadata write fails.
+  conflict->code = TSDB_CODE_OUT_OF_MEMORY;
+  conflict->pMeta = &meta;
+  ASSERT_NO_FATAL_FAILURE(consume(TSDB_CODE_OUT_OF_MEMORY));
+  EXPECT_EQ(TSDB_CODE_MSG_NOT_PROCESSED, groups[0].code);
+  EXPECT_EQ(TSDB_CODE_OUT_OF_MEMORY, groups[1].code);
+  EXPECT_EQ(0, groups[1].uid);
+  EXPECT_EQ(333, groups[2].uid);
+  conflict->code = 0;
+
+  // The newly created prefix has only identity metadata. A later existing child returns its full schema.
+  SSchema columns[3] = {};
+  columns[0].colId = PRIMARYKEY_TIMESTAMP_COL_ID;
+  columns[0].type = TSDB_DATA_TYPE_TIMESTAMP;
+  columns[0].bytes = sizeof(int64_t);
+  tstrncpy(columns[0].name, "ts", sizeof(columns[0].name));
+  columns[1].colId = 2;
+  columns[1].type = columns[2].type = TSDB_DATA_TYPE_INT;
+  columns[1].bytes = columns[2].bytes = sizeof(int32_t);
+  tstrncpy(columns[1].name, "v", sizeof(columns[1].name));
+  columns[2].colId = 3;
+  tstrncpy(columns[2].name, "device", sizeof(columns[2].name));
+  STableMetaRsp existing = meta;
+  existing.tuid = 222;
+  existing.sversion = 3;
+  existing.numOfColumns = 2;
+  existing.numOfTags = 1;
+  existing.pSchemas = columns;
+  SSchemaExt extensions[2] = {};
+  existing.pSchemaExt = extensions;
+  conflict->pMeta = &existing;
+  ASSERT_NO_FATAL_FAILURE(consume(TSDB_CODE_TDB_TABLE_ALREADY_EXIST));
+  EXPECT_EQ(groups[0].code, TSDB_CODE_MSG_NOT_PROCESSED);
+  EXPECT_EQ(groups[1].code, TSDB_CODE_SUCCESS);
+  EXPECT_EQ(groups[1].uid, 222);
+  EXPECT_EQ(groups[2].code, TSDB_CODE_SUCCESS);
+  EXPECT_EQ(groups[2].uid, 333);
+  ASSERT_EQ(getStreamInsertTableInfo(1, 2, TSDB_SUPER_TABLE, &cached), TSDB_CODE_SUCCESS);
+  EXPECT_EQ((*cached)->version, 3);
+  taosHashRelease(gStreamGrpTableHash, cached);
+  conflict->pMeta = nullptr;
+
+  // A missing result on a successful submit and a duplicate index are both invalid.
+  ASSERT_NO_FATAL_FAILURE(consume(TSDB_CODE_SUCCESS));
+  EXPECT_EQ(groups[0].code, TSDB_CODE_INVALID_MSG);
+  conflict->index = 0;
+  ASSERT_NO_FATAL_FAILURE(consume(TSDB_CODE_SUCCESS));
+  EXPECT_EQ(groups[2].code, TSDB_CODE_INVALID_MSG);
+  taosArrayClear(response.aCreateTbRsp);
+  for (int32_t i = 0; i < 3; ++i) {
+    ok.index = i;
+    ASSERT_NE(taosArrayPush(response.aCreateTbRsp, &ok), nullptr);
+  }
+  ASSERT_NO_FATAL_FAILURE(consume(TSDB_CODE_STREAM_INSERT_SCHEMA_NOT_MATCH));
+  for (int32_t i = 0; i < 3; ++i) {
+    EXPECT_EQ(groups[i].code, TSDB_CODE_STREAM_INSERT_SCHEMA_NOT_MATCH);
+    EXPECT_EQ(groups[i].uid, 0);
+  }
+  taosArrayDestroy(response.aCreateTbRsp);
+  taosArrayDestroy(tables);
+  taosArrayDestroy(positions);
+  taosArrayDestroy(info.createGroups);
+  taosArrayDestroy(stream.pTagFields);
+}
 
 TEST_F(StreamInsertSchemaSharingTest, NormalTableUsesOneEntryPerStreamAcrossGroups) {
   for (int64_t groupId = 1; groupId <= 512; ++groupId) {

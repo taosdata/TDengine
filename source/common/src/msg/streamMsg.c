@@ -7234,6 +7234,10 @@ void    tDestroySTriggerOrigTableInfoRsp(SSTriggerOrigTableInfoRsp* pRsp){
 }
 
 void tDestroySTriggerPullRequest(SSTriggerPullRequestUnion* pReq) {
+  if (pReq != NULL && pReq->base.type == STRIGGER_PULL_GROUP_COL_VALUE_BATCH) {
+    taosArrayDestroy(pReq->groupColValueReq.gids);
+    pReq->groupColValueReq.gids = NULL;
+  }
   if (pReq != NULL && pReq->base.type == STRIGGER_PULL_FIRST_TS) {
     taosArrayDestroy(pReq->firstTsReq.uids);
     pReq->firstTsReq.uids = NULL;
@@ -7744,6 +7748,18 @@ int32_t tSerializeSTriggerPullRequest(void* buf, int32_t bufLen, const SSTrigger
       if (pRequest->withGroupColVals || pReq->timeAlignWalRound || pRequest->requireAllVersions) {
         TAOS_CHECK_EXIT(tEncodeBool(&encoder, pRequest->withGroupColVals));
         TAOS_CHECK_EXIT(tEncodeU64(&encoder, pRequest->requestId));
+      }
+      break;
+    }
+    case STRIGGER_PULL_GROUP_COL_VALUE_BATCH: {
+      const SArray* gids = ((const SSTriggerGroupColValueRequest*)pReq)->gids;
+      size_t        count = taosArrayGetSize(gids);
+      if (!count || count > STREAM_CREATE_TABLE_BATCH_SIZE || gids->elemSize != sizeof(int64_t)) {
+        TAOS_CHECK_EXIT(TSDB_CODE_INVALID_PARA);
+      }
+      TAOS_CHECK_EXIT(tEncodeI32(&encoder, (int32_t)count));
+      for (size_t i = 0; i < count; ++i) {
+        TAOS_CHECK_EXIT(tEncodeI64(&encoder, *(int64_t*)taosArrayGet(gids, i)));
       }
       break;
     }
@@ -8368,6 +8384,18 @@ int32_t tDeserializeSTriggerPullRequest(void* buf, int32_t bufLen, SSTriggerPull
         TAOS_CHECK_EXIT(tDecodeU64(&decoder, &pRequest->requestId));
       }
       pRequest->requireAllVersions = false;
+      break;
+    }
+    case STRIGGER_PULL_GROUP_COL_VALUE_BATCH: {
+      int32_t count = 0;
+      TAOS_CHECK_EXIT(tDecodeI32(&decoder, &count));
+      if (count <= 0 || count > STREAM_CREATE_TABLE_BATCH_SIZE) TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+      SArray* gids = pReq->groupColValueReq.gids = taosArrayInit_s(sizeof(int64_t), count);
+      if (!gids) TAOS_CHECK_EXIT(terrno);
+      for (int32_t i = 0; i < count; ++i) {
+        TAOS_CHECK_EXIT(tDecodeI64(&decoder, taosArrayGet(gids, i)));
+      }
+      pReq->groupColValueReq.gid = *(int64_t*)taosArrayGet(gids, 0);
       break;
     }
     case STRIGGER_PULL_GROUP_COL_VALUE: {
@@ -9074,6 +9102,78 @@ static int32_t tDeserializeStriggerGroupColVals(SDecoder* pDecoder, SArray** ppG
     }
   }
 _exit:
+  return code;
+}
+
+void tDestroyStreamCreateGroup(void* group) {
+  SStreamCreateGroup* item = group;
+  taosArrayDestroyEx(item->groupColVals, tDestroySStreamGroupValue);
+  item->groupColVals = NULL;
+}
+
+static int32_t tEncodeCreateGroups(SEncoder* encoder, const SArray* groups, int32_t vgId) {
+  size_t count = taosArrayGetSize(groups);
+  if (!count || count > STREAM_CREATE_TABLE_BATCH_SIZE || groups->elemSize != sizeof(SStreamCreateGroup)) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  TAOS_CHECK_RETURN(tEncodeI32(encoder, (int32_t)count));
+  for (size_t i = 0; i < count; ++i) {
+    const SStreamCreateGroup* group = taosArrayGet(groups, i);
+    TAOS_CHECK_RETURN(tEncodeI64(encoder, group->gid));
+    TAOS_CHECK_RETURN(tEncodeI32(encoder, group->code));
+    TAOS_CHECK_RETURN(tEncodeI64(encoder, group->uid));
+    TAOS_CHECK_RETURN(tEncodeI32(encoder, group->rollupTbCount));
+    TAOS_CHECK_RETURN(tSerializeStriggerGroupColVals(encoder, group->groupColVals, vgId));
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t tDecodeCreateGroups(SDecoder* decoder, SArray** groups) {
+  int32_t count = 0;
+  TAOS_CHECK_RETURN(tDecodeI32(decoder, &count));
+  if (count <= 0 || count > STREAM_CREATE_TABLE_BATCH_SIZE || *groups) return TSDB_CODE_INVALID_MSG;
+  *groups = taosArrayInit_s(sizeof(SStreamCreateGroup), count);
+  if (!*groups) return terrno;
+  for (int32_t i = 0; i < count; ++i) {
+    SStreamCreateGroup* group = taosArrayGet(*groups, i);
+    TAOS_CHECK_RETURN(tDecodeI64(decoder, &group->gid));
+    TAOS_CHECK_RETURN(tDecodeI32(decoder, &group->code));
+    TAOS_CHECK_RETURN(tDecodeI64(decoder, &group->uid));
+    TAOS_CHECK_RETURN(tDecodeI32(decoder, &group->rollupTbCount));
+    TAOS_CHECK_RETURN(tDeserializeStriggerGroupColVals(decoder, &group->groupColVals));
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+int32_t tSerializeStreamCreateGroups(void* buf, int32_t len, const SArray* groups, int32_t vgId) {
+  SEncoder encoder = {0};
+  int32_t  code = 0, lino = 0;
+  tEncoderInit(&encoder, buf, len);
+  TAOS_CHECK_EXIT(tStartEncode(&encoder));
+  TAOS_CHECK_EXIT(tEncodeCreateGroups(&encoder, groups, vgId));
+  tEndEncode(&encoder);
+  code = encoder.pos;
+_exit:
+  tEncoderClear(&encoder);
+  return code;
+}
+
+int32_t tDeserializeStreamCreateGroups(void* buf, int32_t len, SArray** groups) {
+  if (!buf || len <= 0 || !groups || *groups) return TSDB_CODE_INVALID_MSG;
+  SDecoder decoder = {0};
+  int32_t  code = 0, lino = 0;
+  tDecoderInit(&decoder, buf, len);
+  TAOS_CHECK_EXIT(tStartDecode(&decoder));
+  TAOS_CHECK_EXIT(tDecodeCreateGroups(&decoder, groups));
+  if (!tDecodeIsEnd(&decoder)) TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+  tEndDecode(&decoder);
+  if (!tDecodeIsEnd(&decoder)) TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+_exit:
+  if (code) {
+    taosArrayDestroyEx(*groups, tDestroyStreamCreateGroup);
+    *groups = NULL;
+  }
+  tDecoderClear(&decoder);
   return code;
 }
 
@@ -12060,6 +12160,21 @@ int32_t tAttachStreamResultAdmission(void** buf, int32_t* len, const SStreamResu
 
 int32_t tValidateSTriggerCalcRequest(const SSTriggerCalcRequest* pReq) {
   if (pReq == NULL) return TSDB_CODE_INVALID_PARA;
+  if (pReq->createGroups) {
+    size_t count = taosArrayGetSize(pReq->createGroups);
+    if (!tIsCanonicalCreateOnlyRequest(pReq) || !tArrayIsSemanticallyEmpty(pReq->groupColVals) || !count ||
+        count > STREAM_CREATE_TABLE_BATCH_SIZE || pReq->createGroups->elemSize != sizeof(SStreamCreateGroup) ||
+        pReq->vtableCompletedWins || pReq->countWindowSize || pReq->rollupTbCount) {
+      return TSDB_CODE_INVALID_PARA;
+    }
+    for (size_t i = 0; i < count; ++i) {
+      const SStreamCreateGroup* group = taosArrayGet(pReq->createGroups, i);
+      if ((!i && group->gid != pReq->gid) || group->uid || group->code ||
+          (group->groupColVals && group->groupColVals->elemSize != sizeof(SStreamGroupValue))) {
+        return TSDB_CODE_INVALID_PARA;
+      }
+    }
+  }
 
   const SStreamResultAdmission* a = &pReq->resultAdmission;
   if (a->streamId || a->triggerTaskId || a->runnerTaskId || a->sessionId || a->roundId || a->calcToken ||
@@ -12228,6 +12343,12 @@ int32_t tSerializeSTriggerCalcRequest(void* buf, int32_t bufLen, const SSTrigger
     TAOS_CHECK_EXIT(tStartEncodeStreamTailFrame(&encoder, STREAM_VTABLE_RETRY_PROGRESS_FRAME_MAGIC,
                                                 STREAM_VTABLE_RETRY_PROGRESS_FRAME_VERSION, 0));
     TAOS_CHECK_EXIT(tEncodeI32(&encoder, pCodecReq->vtableCompletedWins));
+    tEndEncodeStreamTailFrame(&encoder);
+  }
+  if (pCodecReq->createGroups) {
+    TAOS_CHECK_EXIT(
+        tStartEncodeStreamTailFrame(&encoder, STREAM_CREATE_GROUPS_FRAME_MAGIC, STREAM_CREATE_GROUPS_FRAME_VERSION, 0));
+    TAOS_CHECK_EXIT(tEncodeCreateGroups(&encoder, pCodecReq->createGroups, -1));
     tEndEncodeStreamTailFrame(&encoder);
   }
   if (pCodecReq->countWindowSize > 0 && taosArrayGetSize(pCodecReq->params) > 1) {
@@ -12488,6 +12609,19 @@ static int32_t tDeserializeSTriggerCalcRequestImpl(void* buf, int32_t bufLen, SS
       TAOS_CHECK_EXIT(code);
       continue;
     }
+    if (frame.magic == STREAM_CREATE_GROUPS_FRAME_MAGIC) {
+      if (frame.version != STREAM_CREATE_GROUPS_FRAME_VERSION || frame.flags != 0 || pReq->createGroups) {
+        tFinishDecodeStreamTailFrame(&frame, false);
+        TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
+      }
+      code = tDecodeCreateGroups(&frame.payloadDecoder, &pReq->createGroups);
+      if (code == TSDB_CODE_SUCCESS)
+        code = tFinishDecodeStreamTailFrame(&frame, true);
+      else
+        tFinishDecodeStreamTailFrame(&frame, false);
+      TAOS_CHECK_EXIT(code);
+      continue;
+    }
     if (frame.magic == STREAM_COUNT_WINDOW_DEF_FRAME_MAGIC) {
       if (countWindowDefSeen || frame.version != STREAM_COUNT_WINDOW_DEF_FRAME_VERSION || frame.flags != 0) {
         code = TSDB_CODE_INVALID_MSG;
@@ -12654,6 +12788,8 @@ _exit:
 
 void tDestroySTriggerCalcRequest(SSTriggerCalcRequest* pReq) {
   if (pReq != NULL) {
+    taosArrayDestroyEx(pReq->createGroups, tDestroyStreamCreateGroup);
+    pReq->createGroups = NULL;
     if (pReq->params != NULL) {
       taosArrayDestroyEx(pReq->params, tDestroySSTriggerCalcParam);
       pReq->params = NULL;

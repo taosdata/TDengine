@@ -2160,6 +2160,78 @@ TEST(StreamMsgTest, CreateRequestRejectsExplicitInvalidCharset) {
   EXPECT_STREQ("", dst.charset);
 }
 
+TEST(StreamMsgTest, PrecreateBatchPreservesReaderValuesAndCreateOnlyShape) {
+  SSTriggerCalcRequest src = {};
+  src.streamId = 1;
+  src.runnerTaskId = 2;
+  src.sessionId = 3;
+  src.triggerType = STREAM_TRIGGER_EVENT;
+  src.gid = 4;
+  src.createTable = 1;
+  src.params = taosArrayInit_s(sizeof(SSTriggerCalcParam), 1);
+  int32_t legacy = tSerializeSTriggerCalcRequest(nullptr, 0, &src);
+  ASSERT_GT(legacy, 0);
+  src.createGroups = taosArrayInit_s(sizeof(SStreamCreateGroup), 2);
+  auto* groups = static_cast<SStreamCreateGroup*>(taosArrayGet(src.createGroups, 0));
+  groups[0].gid = 4;
+  groups[1].gid = 5;
+  groups[1].rollupTbCount = 9;
+  groups[1].groupColVals = taosArrayInit_s(sizeof(SStreamGroupValue), 2);
+  auto* values = static_cast<SStreamGroupValue*>(taosArrayGet(groups[1].groupColVals, 0));
+  values[0].isNull = true;
+  values[1].isTbname = true;
+  values[1].uid = 7;
+  values[1].vgId = 11;
+  values[1].data.type = TSDB_DATA_TYPE_VARCHAR;
+  values[1].data.pData = reinterpret_cast<uint8_t*>(taosStrdup("source"));
+  values[1].data.nData = 6;
+  int32_t len = tSerializeSTriggerCalcRequest(nullptr, 0, &src);
+  ASSERT_GT(len, legacy);
+  std::vector<uint8_t> bytes(len);
+  ASSERT_EQ(tSerializeSTriggerCalcRequest(bytes.data(), len, &src), len);
+  SSTriggerCalcRequest decoded = {};
+  ASSERT_EQ(tDeserializeSTriggerCalcRequest(bytes.data(), len, &decoded), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(taosArrayGetSize(decoded.params), 1U);
+  ASSERT_EQ(taosArrayGetSize(decoded.createGroups), 2U);
+  const auto* second = static_cast<SStreamCreateGroup*>(taosArrayGet(decoded.createGroups, 1));
+  EXPECT_EQ(second->gid, 5);
+  EXPECT_EQ(second->rollupTbCount, 9);
+  ASSERT_EQ(taosArrayGetSize(second->groupColVals), 2U);
+  const auto* copied = static_cast<SStreamGroupValue*>(taosArrayGet(second->groupColVals, 0));
+  EXPECT_TRUE(copied[0].isNull);
+  EXPECT_TRUE(copied[1].isTbname);
+  EXPECT_EQ(copied[1].uid, 7);
+  EXPECT_EQ(copied[1].vgId, 11);
+  EXPECT_EQ(copied[1].data.nData, 6);
+  EXPECT_EQ(memcmp(copied[1].data.pData, "source", 6), 0);
+  tDestroySTriggerCalcRequest(&decoded);
+  src.createTable = 0;
+  EXPECT_LT(tSerializeSTriggerCalcRequest(nullptr, 0, &src), 0);
+  src.createTable = 1;
+  groups[1].uid = 42;
+  EXPECT_LT(tSerializeSTriggerCalcRequest(nullptr, 0, &src), 0);
+  tDestroySTriggerCalcRequest(&src);
+}
+
+TEST(StreamMsgTest, PrecreateRepliesRejectEmptyOversizedAndTruncatedBatches) {
+  SArray* groups = taosArrayInit_s(sizeof(SStreamCreateGroup), STREAM_CREATE_TABLE_BATCH_SIZE + 1);
+  ASSERT_NE(groups, nullptr);
+  EXPECT_LT(tSerializeStreamCreateGroups(nullptr, 0, groups, -1), 0);
+  taosArrayPop(groups);
+  int32_t len = tSerializeStreamCreateGroups(nullptr, 0, groups, -1);
+  ASSERT_GT(len, 0);
+  std::vector<uint8_t> bytes(len + 1);
+  ASSERT_EQ(tSerializeStreamCreateGroups(bytes.data(), len, groups, -1), len);
+  SArray* decoded = nullptr;
+  EXPECT_NE(tDeserializeStreamCreateGroups(bytes.data(), len - 1, &decoded), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(decoded, nullptr);
+  EXPECT_NE(tDeserializeStreamCreateGroups(bytes.data(), len + 1, &decoded), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(decoded, nullptr);
+  taosArrayClear(groups);
+  EXPECT_LT(tSerializeStreamCreateGroups(nullptr, 0, groups, -1), 0);
+  taosArrayDestroy(groups);
+}
+
 TEST(StreamMsgTest, TriggerCalcRequestCarriesVtableRetryProgress) {
   SArray* params = taosArrayInit(0, sizeof(SSTriggerCalcParam));
   ASSERT_NE(params, nullptr);

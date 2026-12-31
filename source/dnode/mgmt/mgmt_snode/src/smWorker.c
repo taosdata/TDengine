@@ -53,8 +53,8 @@ static void smProcessSnodeQueue(SQueueInfo *pInfo, SRpcMsg *pMsg) {
   const STraceId *trace = &pMsg->info.traceId;
 
   dDebug("msg:%p %d, get from snode worker queue", pMsg, pMsg->msgType);
-  
-  int32_t code = sndProcessStreamMsg(pMgmt->pSnode, pInfo->workerCb, pMsg);
+
+  int32_t code = sndProcessStreamMsg(pMgmt->pSnode, pInfo->workerCb, pMsg, pInfo->timestamp);
   if (code < 0) {
     dGError("snd, msg:%p failed to process stream msg %s since %s", pMsg, TMSG_INFO(pMsg->msgType), tstrerror(code));
   }

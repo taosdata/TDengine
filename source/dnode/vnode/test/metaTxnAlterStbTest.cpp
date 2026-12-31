@@ -42,6 +42,7 @@
 #include "stub.h"
 
 extern "C" {
+#include "dmRepair.h"
 #include "meta.h"
 #include "taoserror.h"
 #include "tarray.h"
@@ -1017,6 +1018,47 @@ class BoundStreamOutputTest : public ::testing::Test {
     tDecoderClear(&decoder);
   }
 };
+
+TEST_F(BoundStreamOutputTest, UidRepairPreservesStreamCreatesBeforeAndAfterCompaction) {
+  // One previously compacted key and one batch that still has its original table.db entries.
+  STbDbKey retained = {99, uid_ - 2};
+  ASSERT_EQ(0, tdbTbInsert(meta_->pStreamCreateIdx, &retained, sizeof(retained), nullptr, 0, meta_->txn));
+  ASSERT_EQ(0, metaTrackStreamCreateBatch(meta_, 101));
+  SVDropTbReq drop = {};
+  drop.name = const_cast<char*>("bound_output");
+  drop.suid = kSuid;
+  drop.uid = uid_;
+  ASSERT_EQ(0, metaDropTable2(meta_, 102, &drop));
+  ASSERT_EQ(0, metaTrackStreamCreateBatch(meta_, 103));  // Nothing was applied.
+  TXN* txn = meta_->txn;
+  ASSERT_EQ(0, metaPrepareAsyncCommit(meta_));
+  ASSERT_EQ(0, metaFinishCommit(meta_, txn));
+  metaClose(&meta_);
+  vnode_.pMeta = nullptr;
+
+  Stub stub;
+  stub.set(dmRepairFlowEnabled, +[]() { return true; });
+  stub.set(dmRepairHasBackupPath, +[]() { return true; });
+  stub.set(dmRepairBackupPath, +[]() { return kTestDir; });
+  stub.set(
+      dmRepairGetMetaVnodeOpt, +[](int32_t) -> const SRepairMetaVnodeOpt* {
+        static const SRepairMetaVnodeOpt opt = {DM_REPAIR_STRATEGY_META_FROM_UID};
+        return &opt;
+      });
+  ASSERT_EQ(0, metaOpen(&vnode_, &meta_, 0));
+  vnode_.pMeta = meta_;
+  auto lookup = [&](int64_t version, int64_t uid) {
+    STbDbKey key = {version, uid};
+    return tdbTbGet(meta_->pStreamCreateIdx, &key, sizeof(key), nullptr, nullptr);
+  };
+  EXPECT_EQ(0, lookup(retained.version, retained.uid));
+  EXPECT_EQ(0, lookup(101, uid_));
+  EXPECT_EQ(TSDB_CODE_NOT_FOUND, lookup(101, uid_ + 1));
+  EXPECT_EQ(TSDB_CODE_NOT_FOUND, lookup(101, 0));
+  EXPECT_EQ(TSDB_CODE_NOT_FOUND, lookup(103, 0));
+  SMetaInfo info = {};
+  EXPECT_NE(0, metaGetInfo(meta_, uid_, &info, nullptr));
+}
 
 TEST_F(BoundStreamOutputTest, KeepsExactBoundaryInEveryPrecision) {
   for (int8_t precision = 0; precision <= 2; ++precision) {

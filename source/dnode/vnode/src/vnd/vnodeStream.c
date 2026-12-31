@@ -8887,6 +8887,47 @@ end:
   return code;
 }
 
+static int32_t vnodeProcessStreamGroupBatch(SVnode* pVnode, SRpcMsg* pMsg, const SArray* gids,
+                                            SStreamTriggerReaderInfo* reader, SStreamReaderResponseStats* stats) {
+  int32_t  code = 0, lino = 0, len = 0;
+  void*    buf = NULL;
+  size_t   count = taosArrayGetSize(gids);
+  SArray** refs[STREAM_CREATE_TABLE_BATCH_SIZE] = {0};
+  SArray*  groups = NULL;
+  STREAM_CHECK_CONDITION_GOTO(!count || count > STREAM_CREATE_TABLE_BATCH_SIZE, TSDB_CODE_INVALID_MSG);
+  groups = taosArrayInit_s(sizeof(SStreamCreateGroup), count);
+  STREAM_CHECK_NULL_GOTO(groups, terrno);
+  // Borrow the group values until both sizing and serialization have finished.
+  for (size_t i = 0; i < count; ++i) {
+    SStreamCreateGroup* group = taosArrayGet(groups, i);
+    group->gid = *(int64_t*)taosArrayGet(gids, i);
+    refs[i] = taosHashAcquire(reader->groupIdMap, &group->gid, sizeof(group->gid));
+    if (refs[i]) {
+      group->groupColVals = *refs[i];
+    } else {
+      group->code = TSDB_CODE_STREAM_NO_CONTEXT;
+    }
+  }
+  len = tSerializeStreamCreateGroups(NULL, 0, groups, TD_VID(pVnode));
+  STREAM_CHECK_CONDITION_GOTO(len < 0, len);
+  buf = rpcMallocCont(len);
+  STREAM_CHECK_NULL_GOTO(buf, terrno);
+  len = tSerializeStreamCreateGroups(buf, len, groups, TD_VID(pVnode));
+  STREAM_CHECK_CONDITION_GOTO(len < 0, len);
+end:
+  for (size_t i = 0; i < taosArrayGetSize(groups); ++i) {
+    if (refs[i]) taosHashRelease(reader->groupIdMap, refs[i]);
+  }
+  taosArrayDestroy(groups);
+  if (code) {
+    rpcFreeCont(buf);
+    buf = NULL;
+    len = 0;
+  }
+  sendTriggerPullRsp(pMsg, reader, buf, len, code, stats);
+  return code;
+}
+
 static int32_t vnodeProcessStreamGroupColValueReq(SVnode* pVnode, SRpcMsg* pMsg, SSTriggerPullRequestUnion* req,
                                                   SStreamTriggerReaderInfo*   sStreamReaderInfo,
                                                   SStreamReaderResponseStats* pRspStats) {
@@ -10113,6 +10154,7 @@ int32_t vnodeProcessStreamReaderMsg(SVnode* pVnode, SRpcMsg* pMsg, SQueueInfo *p
         case STRIGGER_PULL_TIME_ALIGN_RELEASE:
         case STRIGGER_PULL_TIME_ALIGN_DATA_CLOSE:
         case STRIGGER_PULL_SET_TABLE:
+        case STRIGGER_PULL_GROUP_COL_VALUE_BATCH:
         case STRIGGER_PULL_GROUP_COL_VALUE:
         case STRIGGER_PULL_VTABLE_INFO:
         case STRIGGER_PULL_VTABLE_PSEUDO_COL:
@@ -10197,6 +10239,10 @@ int32_t vnodeProcessStreamReaderMsg(SVnode* pVnode, SRpcMsg* pMsg, SQueueInfo *p
       case STRIGGER_PULL_TSDB_DATA:
       case STRIGGER_PULL_TSDB_DATA_NEXT:
         STREAM_CHECK_RET_GOTO(vnodeProcessStreamTsdbVirtalDataReq(pVnode, pMsg, &req, sStreamReaderInfo, &rspStats));
+        break;
+      case STRIGGER_PULL_GROUP_COL_VALUE_BATCH:
+        STREAM_CHECK_RET_GOTO(
+            vnodeProcessStreamGroupBatch(pVnode, pMsg, req.groupColValueReq.gids, sStreamReaderInfo, &rspStats));
         break;
       case STRIGGER_PULL_GROUP_COL_VALUE:
         STREAM_CHECK_RET_GOTO(vnodeProcessStreamGroupColValueReq(pVnode, pMsg, &req, sStreamReaderInfo, &rspStats));
