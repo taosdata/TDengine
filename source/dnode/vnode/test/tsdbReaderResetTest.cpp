@@ -21,6 +21,7 @@
 
 #include <cstdarg>
 #include <cstdio>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -281,6 +282,45 @@ TEST_F(TsdbReaderResetTest, NullConditionIsRejectedEvenWhenOldWindowIsEmpty) {
 
   EXPECT_EQ(TSDB_CODE_INVALID_PARA, tsdbReaderReset2(reader_, nullptr));
   EXPECT_EQ(0, snapshotStubState_.takeCalls);
+}
+
+TEST_F(TsdbReaderResetTest, ExternalReaderRebindsBorrowedBlockForAllPhases) {
+  auto external = makeCond(10, 20);
+  external.type = TIMEWINDOW_RANGE_EXTERNAL;
+  external.extTwindows[0] = {1, 9};
+  external.extTwindows[1] = {21, 30};
+
+  SSDataBlock* block = nullptr;
+  ASSERT_EQ(0, createDataBlock(&block));
+  std::unique_ptr<SSDataBlock, decltype(&blockDataDestroy)> original(block, blockDataDestroy);
+  auto ts = createColumnInfoData(TSDB_DATA_TYPE_TIMESTAMP, sizeof(TSKEY), PRIMARYKEY_TIMESTAMP_COL_ID);
+  ASSERT_EQ(0, blockDataAppendColInfo(original.get(), &ts));
+  ASSERT_EQ(0, tsdbReaderOpen2(&vnode_, &external, &table_, 1, original.get(), &reader_, "rebind", nullptr));
+  auto* reader = static_cast<STsdbReader*>(reader_);
+  ASSERT_NE(nullptr, reader);
+  ASSERT_NE(nullptr, reader->innerReader[0]);
+  ASSERT_NE(nullptr, reader->innerReader[1]);
+  auto expectBinding = [&](SSDataBlock* expected) {
+    auto* primary = expected ? taosArrayGet(expected->pDataBlock, slot_) : nullptr;
+    for (auto* phase : {reader, reader->innerReader[0], reader->innerReader[1]}) {
+      EXPECT_EQ(expected, phase->resBlockInfo.pResBlock);
+      EXPECT_EQ(primary, phase->status.pPrimaryTsCol);
+      EXPECT_FALSE(phase->resBlockInfo.freeBlock);
+    }
+  };
+
+  ASSERT_EQ(0, createDataBlock(&block));
+  std::unique_ptr<SSDataBlock, decltype(&blockDataDestroy)> replacement(block, blockDataDestroy);
+  EXPECT_EQ(TSDB_CODE_INVALID_PARA, tsdbSetDataBlock(reader, replacement.get()));
+  expectBinding(original.get());
+
+  ASSERT_EQ(0, blockDataAppendColInfo(replacement.get(), &ts));
+  ASSERT_EQ(0, tsdbSetDataBlock(reader, replacement.get()));
+  expectBinding(replacement.get());
+  ASSERT_EQ(0, tsdbSetDataBlock(reader, nullptr));
+  expectBinding(nullptr);
+  ASSERT_EQ(0, tsdbSetDataBlock(reader, original.get()));
+  expectBinding(original.get());
 }
 
 TEST_F(TsdbReaderResetTest, ExternalReaderResetRemainsRejected) {
