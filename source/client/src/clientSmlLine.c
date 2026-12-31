@@ -317,7 +317,10 @@ static int32_t smlProcessTagLine(SSmlHandle *info, char **sql, char *sqlEnd){
     }
 
     cnt++;
-    if (IS_SPACE(*sql,escapeChar)) {
+    // The value loop above stops at sqlEnd, so the cursor may already sit on the
+    // end of the caller's buffer here. A raw line is not NUL terminated, so
+    // IS_SPACE() would read one byte past it.
+    if (*sql >= sqlEnd || IS_SPACE(*sql,escapeChar)) {
       break;
     }
     (*sql)++;
@@ -480,7 +483,10 @@ static int32_t smlParseColLine(SSmlHandle *info, char **sql, char *sqlEnd, SSmlL
     }
 
     cnt++;
-    if (IS_SPACE(*sql,escapeChar)) {
+    // Same end-of-buffer case as smlProcessTagLine(): a line whose last field
+    // runs up to sqlEnd (no timestamp and no trailing separator) leaves the
+    // cursor on sqlEnd, which IS_SPACE() must not dereference.
+    if (*sql >= sqlEnd || IS_SPACE(*sql,escapeChar)) {
       break;
     }
     (*sql)++;
@@ -492,7 +498,9 @@ static int32_t smlParseColLine(SSmlHandle *info, char **sql, char *sqlEnd, SSmlL
 int32_t smlParseInfluxString(SSmlHandle *info, char *sql, char *sqlEnd, SSmlLineInfo *elements) {
   if (!sql) return TSDB_CODE_SML_INVALID_DATA;
   JUMP_SPACE(sql, sqlEnd)
-  if (unlikely(*sql == COMMA)) return TSDB_CODE_SML_INVALID_DATA;
+  // An all-blank line leaves sql on sqlEnd; the measure length check below
+  // rejects it, so only skip the comma test instead of reading sqlEnd[0].
+  if (unlikely(sql < sqlEnd && *sql == COMMA)) return TSDB_CODE_SML_INVALID_DATA;
   elements->measure = sql;
   // parse measure
   // an escape is a backslash directly followed by ',', ' ' or '\'; count pairs,
@@ -535,7 +543,8 @@ int32_t smlParseInfluxString(SSmlHandle *info, char *sql, char *sqlEnd, SSmlLine
   elements->measureTagsLen = tmp - elements->measure;
   elements->measureTag = elements->measure;
   // parse tag
-  if (*sql == COMMA) sql++;
+  // A line that is only a measure name ends here, with sql on sqlEnd.
+  if (sql < sqlEnd && *sql == COMMA) sql++;
   elements->tags = sql;
 
   int ret = smlParseTagLine(info, &sql, sqlEnd, elements);

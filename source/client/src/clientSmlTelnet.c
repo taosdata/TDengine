@@ -78,7 +78,8 @@ static int32_t smlProcessTagTelnet(SSmlHandle *info, char *data, char *sqlEnd){
   const char *sql = data;
   while (sql < sqlEnd) {
     JUMP_SPACE(sql, sqlEnd)
-    if (unlikely(*sql == '\0' || *sql == '\n')) break;
+    // Trailing blanks leave sql on sqlEnd, which a raw line does not terminate.
+    if (unlikely(sql >= sqlEnd || *sql == '\0' || *sql == '\n')) break;
 
     const char *key = sql;
     size_t      keyLen = 0;
