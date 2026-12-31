@@ -3489,7 +3489,9 @@ TEST(StreamCalcRequestAdmissionTest, RejectsZeroAndMoreThan40960Params) {
 }
 
 TEST(StreamCalcRequestAdmissionTest, EnforcesRequestWideGroupedParamBoundary) {
-  for (const auto& counts : {std::pair<int32_t, int32_t>{40959, 1}, std::pair<int32_t, int32_t>{40960, 1}}) {
+  constexpr int32_t maxWindows = STREAM_MULTI_GROUP_CALC_REQ_MAX_WIN_NUM;
+  for (const auto& counts : {std::pair<int32_t, int32_t>{maxWindows - 1, 1},
+                             std::pair<int32_t, int32_t>{maxWindows, 1}}) {
     SCOPED_TRACE(counts.first);
     SSTriggerCalcRequest request = makeMultiGroupCalcRequest();
     tDestroyStreamContextPolicy(&request.pContextPolicy);
@@ -3505,9 +3507,13 @@ TEST(StreamCalcRequestAdmissionTest, EnforcesRequestWideGroupedParamBoundary) {
       info->pParams = taosArrayInit_s(sizeof(SSTriggerCalcParam), sizes[i]);
       ASSERT_NE(nullptr, info->pParams);
     }
-    if (counts.first == 40959) {
+    if (counts.first == maxWindows - 1) {
       EXPECT_EQ(TSDB_CODE_SUCCESS, tValidateSTriggerCalcRequest(&request));
-      EXPECT_GT(tSerializeSTriggerCalcRequest(nullptr, 0, &request), 0);
+      auto bytes = serializeCalcRequest(request);
+      SSTriggerCalcRequest decoded = {};
+      ASSERT_EQ(TSDB_CODE_SUCCESS, tDeserializeSTriggerCalcRequest(bytes.data(), bytes.size(), &decoded));
+      EXPECT_EQ(TSDB_CODE_SUCCESS, tValidateSTriggerCalcRequest(&decoded));
+      tDestroySTriggerCalcRequest(&decoded);
     } else {
       EXPECT_NE(TSDB_CODE_SUCCESS, tValidateSTriggerCalcRequest(&request));
       EXPECT_LT(tSerializeSTriggerCalcRequest(nullptr, 0, &request), 0);
@@ -7693,12 +7699,40 @@ TEST(StreamRunnerFetchFrameTest, DecoderRejectsUnknownVersionTypeAndNonExactLeng
                       UINT32_MAX);
   expectRunnerFetchFrameDecodeFailure(negativeCount);
 
-  auto excessiveCount = valid;
-  writeRunnerFetchU32(&excessiveCount, sizeof(uint32_t) + sizeof(uint8_t) + sizeof(int8_t) + sizeof(uint64_t),
-                      STREAM_CALC_REQ_MAX_WIN_NUM + 1);
-  expectRunnerFetchFrameDecodeFailure(excessiveCount);
+  auto mismatchedCount = valid;
+  writeRunnerFetchU32(&mismatchedCount, sizeof(uint32_t) + sizeof(uint8_t) + sizeof(int8_t) + sizeof(uint64_t), 3);
+  expectRunnerFetchFrameDecodeFailure(mismatchedCount);
 
   tDestroySStreamRunnerFetchFrame(&source);
+}
+
+TEST(StreamRunnerFetchFrameTest, DecoderEnforcesLineageCountLimit) {
+  constexpr int32_t maxLineage = STREAM_MULTI_GROUP_CALC_REQ_MAX_WIN_NUM;
+  constexpr size_t countOffset = sizeof(uint32_t) + sizeof(uint8_t) + sizeof(int8_t) + sizeof(uint64_t);
+  SStreamRunnerFetchFrame source = {};
+  source.type = STREAM_RUNNER_FETCH_DATA;
+  source.baseGId = 101;
+  source.pLineage = taosArrayInit_s(sizeof(int64_t), maxLineage);
+  ASSERT_NE(nullptr, source.pLineage);
+  for (int32_t index = 0; index < maxLineage; ++index) {
+    *static_cast<int64_t*>(taosArrayGet(source.pLineage, index)) = packLineage(index, index);
+  }
+  auto bytes = serializeRunnerFetchFrame(source);
+  tDestroySStreamRunnerFetchFrame(&source);
+  ASSERT_EQ(countOffset + sizeof(uint32_t) + maxLineage * sizeof(uint64_t), bytes.size());
+
+  SStreamRunnerFetchFrame decoded = {};
+  ASSERT_EQ(TSDB_CODE_SUCCESS, tDeserializeSStreamRunnerFetchFrame(bytes.data(), bytes.size(), &decoded));
+  EXPECT_EQ(static_cast<size_t>(maxLineage), taosArrayGetSize(decoded.pLineage));
+  EXPECT_EQ(TSDB_CODE_SUCCESS, tValidateSStreamRunnerFetchFrame(&decoded, maxLineage));
+  tDestroySStreamRunnerFetchFrame(&decoded);
+
+  const size_t appendOffset = bytes.size();
+  bytes.resize(appendOffset + sizeof(uint64_t));
+  writeRunnerFetchU64(&bytes, appendOffset, packLineage(maxLineage, maxLineage));
+  writeRunnerFetchU32(&bytes, 0, static_cast<uint32_t>(bytes.size() - sizeof(uint32_t)));
+  writeRunnerFetchU32(&bytes, countOffset, maxLineage + 1);
+  expectRunnerFetchFrameDecodeFailure(bytes);
 }
 
 TEST(StreamRunnerFetchFrameTest, StrictShapeRejectsLegacyZeroGidAndWrongLineageOwnership) {

@@ -4869,7 +4869,7 @@ static int32_t encodeReaderFetchBatch(SEncoder* pEncoder, const SArray* pBlocks,
   int32_t code = TSDB_CODE_SUCCESS;
   int32_t lino = 0;
   size_t  itemCount = pBlocks == NULL ? 0 : taosArrayGetSize(pBlocks);
-  if (itemCount > STREAM_CALC_REQ_MAX_WIN_NUM || itemCount > INT32_MAX) return TSDB_CODE_INVALID_PARA;
+  if (itemCount > STREAM_MULTI_GROUP_CALC_REQ_MAX_WIN_NUM) return TSDB_CODE_INVALID_PARA;
 
   TAOS_CHECK_EXIT(tEncodeU8(pEncoder, STREAM_READER_FETCH_BATCH_VERSION));
   TAOS_CHECK_EXIT(tEncodeI32(pEncoder, (int32_t)itemCount));

@@ -60,7 +60,7 @@ int32_t tValidateSStreamRunnerFetchFrame(const SStreamRunnerFetchFrame* pFrame, 
   if (pFrame == NULL || pFrame->baseGId == 0) return TSDB_CODE_INVALID_MSG;
 
   size_t lineageSize = pFrame->pLineage == NULL ? 0 : taosArrayGetSize(pFrame->pLineage);
-  if (lineageSize > STREAM_CALC_REQ_MAX_WIN_NUM) return TSDB_CODE_INVALID_MSG;
+  if (lineageSize > STREAM_MULTI_GROUP_CALC_REQ_MAX_WIN_NUM) return TSDB_CODE_INVALID_MSG;
   int32_t lineageCount = (int32_t)lineageSize;
 
   switch (pFrame->type) {
@@ -159,7 +159,7 @@ int32_t tDeserializeSStreamRunnerFetchFrame(const void* buf, int32_t bufLen, SSt
   lineageCount = be32toh(lineageCount);
   uint32_t expectedFrameLen =
       sizeof(uint8_t) + sizeof(int8_t) + sizeof(uint64_t) + sizeof(uint32_t) + lineageCount * sizeof(uint64_t);
-  if (lineageCount > STREAM_CALC_REQ_MAX_WIN_NUM || frameLen != expectedFrameLen) {
+  if (lineageCount > STREAM_MULTI_GROUP_CALC_REQ_MAX_WIN_NUM || frameLen != expectedFrameLen) {
     TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
   }
 
@@ -376,7 +376,7 @@ int32_t tDecodeStreamReaderFetchBatch(const void* pData, int32_t len, SArray** p
   int32_t itemCount = 0;
   TAOS_CHECK_EXIT(tDecodeI32(&decoder, &itemCount));
   const size_t minimumItemSize = sizeof(uint8_t) + sizeof(uint64_t) + sizeof(uint8_t);
-  if (itemCount < 0 || itemCount > STREAM_CALC_REQ_MAX_WIN_NUM ||
+  if (itemCount < 0 || itemCount > STREAM_MULTI_GROUP_CALC_REQ_MAX_WIN_NUM ||
       (size_t)itemCount > TD_CODER_REMAIN_CAPACITY(&decoder) / minimumItemSize) {
     TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
   }
@@ -8689,9 +8689,10 @@ static int32_t tEncodeStreamPrevWindowParams(SEncoder* pEncoder, const SArray* p
 
 static int32_t tEncodeStreamPrevWindowReads(SEncoder* pEncoder, const SArray* pReads, int8_t kind, int64_t owner,
                                             int32_t* pCount) {
-  for (int32_t i = 0; i < taosArrayGetSize(pReads); ++i) {
-    const SSTriggerGroupReadInfo* pRead = taosArrayGet(pReads, i);
-    if (pRead == NULL) return TSDB_CODE_INVALID_PARA;
+  const size_t size = taosArrayGetSize(pReads);
+  if (size > INT32_MAX) return TSDB_CODE_INVALID_PARA;
+  for (int32_t i = 0; i < (int32_t)size; ++i) {
+    const SSTriggerGroupReadInfo* pRead = TARRAY_GET_ELEM(pReads, i);
     TAOS_CHECK_RETURN(tEncodeStreamPrevWindowValue(pEncoder, &pRead->firstParam, kind, owner, i, pCount));
     TAOS_CHECK_RETURN(tEncodeStreamPrevWindowValue(pEncoder, &pRead->lastParam, kind + 1, owner, i, pCount));
   }
@@ -8728,6 +8729,12 @@ static int32_t tEncodeStreamPrevWindowFrame(SEncoder* pEncoder, const SStreamPre
   TAOS_CHECK_RETURN(tStartEncodeStreamTailFrame(pEncoder, STREAM_PREV_WINDOW_FRAME_MAGIC,
                                                  STREAM_PREV_WINDOW_FRAME_VERSION, 0));
   TAOS_CHECK_RETURN(tEncodeI32(pEncoder, count));
+  if (pEncoder->data == NULL) {
+    const uint64_t bytes = (uint64_t)count * (sizeof(int8_t) + sizeof(int32_t) + 3 * sizeof(int64_t));
+    TAOS_CHECK_RETURN(streamEncoderEnsureSize(pEncoder, bytes));
+    pEncoder->pos += (uint32_t)bytes;
+    return TSDB_CODE_SUCCESS;
+  }
   count = 0;
   TAOS_CHECK_RETURN(tEncodeStreamPrevWindowEntries(pEncoder, pView, &count));
   tEndEncodeStreamTailFrame(pEncoder);
@@ -11766,11 +11773,14 @@ int32_t tPrepareStreamFetchRuntimeView(const SStreamFetchContextSelection* pSele
         taosArrayGetSize(*ppCanonical) != taosArrayGetSize(pCurrent->curGrpRead)) {
       return TSDB_CODE_INVALID_PARA;
     }
-    for (int32_t i = 0; i < taosArrayGetSize(*ppCanonical); ++i) {
-      const SSTriggerGroupReadInfo* pExpected = taosArrayGet(*ppCanonical, i);
-      const SSTriggerGroupReadInfo* pActual = taosArrayGet(pCurrent->curGrpRead, i);
-      if (pExpected == NULL || pActual == NULL || memcmp(pExpected, pActual, sizeof(*pExpected)) != 0) {
-        return TSDB_CODE_INVALID_PARA;
+    if (*ppCanonical != pCurrent->curGrpRead) {
+      const size_t readCount = taosArrayGetSize(*ppCanonical);
+      for (size_t readIndex = 0; readIndex < readCount; ++readIndex) {
+        const SSTriggerGroupReadInfo* pExpected = taosArrayGet(*ppCanonical, readIndex);
+        const SSTriggerGroupReadInfo* pActual = taosArrayGet(pCurrent->curGrpRead, readIndex);
+        if (pExpected == NULL || pActual == NULL || memcmp(pExpected, pActual, sizeof(*pExpected)) != 0) {
+          return TSDB_CODE_INVALID_PARA;
+        }
       }
     }
   }
@@ -12009,10 +12019,10 @@ static int32_t tMaterializeDecodedCreateOnlyParam(SSTriggerCalcRequest* pReq) {
   return TSDB_CODE_SUCCESS;
 }
 
-static int32_t tValidateCalcParamArray(const SArray* pParams, uint64_t* pTotal) {
+static int32_t tValidateCalcParamArray(const SArray* pParams, uint64_t maxWindows, uint64_t* pTotal) {
   if (pParams == NULL || pParams->elemSize != sizeof(SSTriggerCalcParam)) return TSDB_CODE_INVALID_PARA;
   const uint64_t count = taosArrayGetSize(pParams);
-  if (count == 0 || count > STREAM_CALC_REQ_MAX_WIN_NUM || *pTotal > STREAM_CALC_REQ_MAX_WIN_NUM - count) {
+  if (count == 0 || count > maxWindows || *pTotal > maxWindows - count) {
     return TSDB_CODE_INVALID_PARA;
   }
   *pTotal += count;
@@ -12032,7 +12042,7 @@ static int32_t tValidateGroupCalcInfos(const SSTriggerCalcRequest* pReq, uint64_
         (pInfo->pGroupColVals != NULL && pInfo->pGroupColVals->elemSize != sizeof(SStreamGroupValue))) {
       return TSDB_CODE_INVALID_PARA;
     }
-    int32_t code = tValidateCalcParamArray(pInfo->pParams, pTotal);
+    int32_t code = tValidateCalcParamArray(pInfo->pParams, STREAM_MULTI_GROUP_CALC_REQ_MAX_WIN_NUM, pTotal);
     if (code != TSDB_CODE_SUCCESS) return code;
     if (pInfo->createTable && taosArrayGetSize(pInfo->pParams) == 1 &&
         tIsSyntheticCreateParam(taosArrayGet(pInfo->pParams, 0))) {
@@ -12193,7 +12203,7 @@ int32_t tValidateSTriggerCalcRequest(const SSTriggerCalcRequest* pReq) {
     if (pReq->groupColVals != NULL && pReq->groupColVals->elemSize != sizeof(SStreamGroupValue)) {
       return TSDB_CODE_INVALID_PARA;
     }
-    code = tValidateCalcParamArray(pReq->params, &total);
+    code = tValidateCalcParamArray(pReq->params, STREAM_CALC_REQ_MAX_WIN_NUM, &total);
   } else {
     if (pReq->gid != 0 || !tArrayIsSemanticallyEmpty(pReq->params) || !tArrayIsSemanticallyEmpty(pReq->groupColVals) ||
         pReq->createTable != 0 || pReq->rollupTbCount != 0) {
@@ -12202,7 +12212,7 @@ int32_t tValidateSTriggerCalcRequest(const SSTriggerCalcRequest* pReq) {
     code = tValidateGroupCalcInfos(pReq, &total);
     if (code == TSDB_CODE_SUCCESS) code = tValidateGroupReadInfos(pReq);
   }
-  if (code != TSDB_CODE_SUCCESS || total == 0 || total > STREAM_CALC_REQ_MAX_WIN_NUM) {
+  if (code != TSDB_CODE_SUCCESS || total == 0) {
     return code == TSDB_CODE_SUCCESS ? TSDB_CODE_INVALID_PARA : code;
   }
   if (pReq->vtableCompletedWins < 0 || pReq->vtableCompletedWins > STREAM_CALC_REQ_MAX_WIN_NUM ||
@@ -12452,7 +12462,7 @@ static int32_t tDeserializeSTriggerCalcRequestImpl(void* buf, int32_t bufLen, SS
   } else {
     int32_t nGroups = 0;
     TAOS_CHECK_EXIT(tDecodeI32(&decoder, &nGroups));
-    if (nGroups < 0 || nGroups > STREAM_CALC_REQ_MAX_WIN_NUM ||
+    if (nGroups < 0 || nGroups > STREAM_MULTI_GROUP_CALC_REQ_MAX_WIN_NUM ||
         (uint32_t)nGroups > (decoder.size - decoder.pos) / (sizeof(int64_t) + sizeof(int32_t) * 3 + 1)) {
       TAOS_CHECK_EXIT(TSDB_CODE_INVALID_MSG);
     }

@@ -5918,8 +5918,8 @@ TEST_F(StreamRunnerTest, TaskDestroyStopsOperatorBeforeCleaningRetainedOwners) {
   gRunnerDestroyRuntime = nullptr;
 }
 
-TEST_F(StreamRunnerTest, AcceptsRequestWide40960Params) {
-  ASSERT_TRUE(prepareRunnerMultiGroupRequest(&request_, {101}, STREAM_CALC_REQ_MAX_WIN_NUM, false));
+TEST_F(StreamRunnerTest, AcceptsRequestWide100000Params) {
+  ASSERT_TRUE(prepareRunnerMultiGroupRequest(&request_, {101}, STREAM_MULTI_GROUP_CALC_REQ_MAX_WIN_NUM, false));
   task_.topTask = false;
   auto *pExec = Exec();
   ASSERT_NE(pExec, nullptr);
@@ -5950,8 +5950,8 @@ TEST_F(StreamRunnerTest, AcceptsRequestWide40960Params) {
   EXPECT_TRUE(eof.value.outFinished);
 }
 
-TEST_F(StreamRunnerTest, RejectsRequestWide40961BeforeAcquire) {
-  ASSERT_TRUE(prepareRunnerMultiGroupRequest(&request_, {101}, STREAM_CALC_REQ_MAX_WIN_NUM + 1, false));
+TEST_F(StreamRunnerTest, RejectsRequestWide100001BeforeAcquire) {
+  ASSERT_TRUE(prepareRunnerMultiGroupRequest(&request_, {101}, STREAM_MULTI_GROUP_CALC_REQ_MAX_WIN_NUM + 1, false));
 
   SListNode *pUnusedExec = tdListPopHead(task_.execMgr.pFreeExecs);
   ASSERT_NE(pUnusedExec, nullptr);

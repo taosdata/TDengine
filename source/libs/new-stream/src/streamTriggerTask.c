@@ -5529,9 +5529,18 @@ static bool stUsesTimeAlignRows(const SStreamTriggerTask *task) {
 
 // The cap bounds a wire request; it does not decide when windows become eligible to dispatch.
 static int32_t stTriggerTaskCalcBatchLimit(const SStreamTriggerTask *pTask) {
-  if (pTask == NULL || !stUsesTimeAlignRows(pTask)) return STREAM_CALC_REQ_MAX_WIN_NUM;
-  int32_t configured = atomic_load_32(&tsStreamTimeAlignCalcMaxWindows);
-  return TMAX(1, TMIN(configured, STREAM_CALC_REQ_MAX_WIN_NUM));
+  if (pTask == NULL) return STREAM_CALC_REQ_MAX_WIN_NUM;
+  if (stUsesTimeAlignRows(pTask)) {
+    int32_t configured = atomic_load_32(&tsStreamTimeAlignCalcMaxWindows);
+    return TMAX(1, TMIN(configured, STREAM_CALC_REQ_MAX_WIN_NUM));
+  }
+  if (!pTask->multiGroupBatch || pTask->triggerType != STREAM_TRIGGER_SLIDING || pTask->interval.interval <= 0 ||
+      BIT_FLAG_TEST_MASK(pTask->addOptions, STREAM_OPTION_NESTED_WINDOW_PLAN)) {
+    return STREAM_CALC_REQ_MAX_WIN_NUM;
+  }
+
+  int32_t configured = atomic_load_32(&tsStreamMultiGroupCalcMaxWindows);
+  return TMAX(1, TMIN(configured, STREAM_MULTI_GROUP_CALC_REQ_MAX_WIN_NUM));
 }
 
 static void stTriggerTaskRecordCalcDispatch(SSTriggerCalcRequest *pReq) {
@@ -5566,7 +5575,7 @@ static void stTriggerTaskLogCalcAdmission(SStreamTriggerTask *pTask, SSTriggerCa
 static int32_t stTriggerTaskCalcRequestBatchLimit(const SStreamTriggerTask *pTask,
                                                   const SSTriggerCalcRequest *pReq) {
   if (pReq != NULL && pReq->calcBatchLimit > 0) {
-    return TMIN(pReq->calcBatchLimit, STREAM_CALC_REQ_MAX_WIN_NUM);
+    return TMIN(pReq->calcBatchLimit, STREAM_MULTI_GROUP_CALC_REQ_MAX_WIN_NUM);
   }
   return stTriggerTaskCalcBatchLimit(pTask);
 }
@@ -13750,6 +13759,10 @@ static int32_t stTriggerTaskAcquireRequests(SStreamTriggerTask *pTask, int64_t s
   pReq->assembledParamCount = 0;
   pReq->historySourceReadUnits = 0;
   pReq->calcBatchLimit = stTriggerTaskCalcBatchLimit(pTask);
+  if (pTask->multiGroupBatch && !stUsesTimeAlignRows(pTask) && pReq->calcBatchLimit != STREAM_CALC_REQ_MAX_WIN_NUM) {
+    ST_TASK_DLOG("bounded grouped calc request, session:%" PRId64 ", readers:%zu, window limit:%d",
+                 sessionId, taosArrayGetSize(pTask->readerList), pReq->calcBatchLimit);
+  }
   pReq->progressStepId = 0;
   pReq->progressRequestToken = 0;
   pReq->vtableCompletedWins = 0;
@@ -13965,7 +13978,9 @@ static int32_t stTriggerTaskCalcRequestParamCount(const SSTriggerCalcRequest *pR
   } else {
     count = taosArrayGetSize(pReq->params);
   }
-  if (count < 0 || count > STREAM_CALC_REQ_MAX_WIN_NUM || count > INT32_MAX) return TSDB_CODE_INVALID_PARA;
+  const int32_t maxWindows = pReq->isMultiGroupCalc ? STREAM_MULTI_GROUP_CALC_REQ_MAX_WIN_NUM
+                                                  : STREAM_CALC_REQ_MAX_WIN_NUM;
+  if (count < 0 || count > maxWindows) return TSDB_CODE_INVALID_PARA;
   *pCount = (int32_t)count;
   return TSDB_CODE_SUCCESS;
 }
@@ -14012,10 +14027,12 @@ static int32_t stTriggerTaskFinalizeCalcRequest(SSTriggerCalcRequest *pReq) {
   if (groupCount <= 0) return TSDB_CODE_INVALID_PARA;
   int64_t                       scannedParamCount = 0;
   int32_t                       iter = 0;
+  const int32_t                  maxWindows = pReq->isMultiGroupCalc ? STREAM_MULTI_GROUP_CALC_REQ_MAX_WIN_NUM
+                                                                    : STREAM_CALC_REQ_MAX_WIN_NUM;
   const SSTriggerGroupCalcInfo *pGroup = tSimpleHashIterate(pReq->pGroupCalcInfos, NULL, &iter);
   while (pGroup != NULL) {
     scannedParamCount += taosArrayGetSize(pGroup->pParams);
-    if (scannedParamCount > STREAM_CALC_REQ_MAX_WIN_NUM || scannedParamCount > INT32_MAX) {
+    if (scannedParamCount > maxWindows) {
       return TSDB_CODE_INVALID_PARA;
     }
     pGroup = tSimpleHashIterate(pReq->pGroupCalcInfos, (void *)pGroup, &iter);
@@ -44582,7 +44599,7 @@ static int32_t stHistoryContextCheck(SSTriggerHistoryContext *pContext) {
       _history_group_send_calc:
         if (useGroupedAccumulator) {
           const int32_t requestLimit =
-              TMIN(slicedSliding ? STREAM_HISTORY_SLIDING_MAX_WINDOWS : STREAM_CALC_REQ_MAX_WIN_NUM,
+              TMIN(slicedSliding ? STREAM_HISTORY_SLIDING_MAX_WINDOWS : STREAM_MULTI_GROUP_CALC_REQ_MAX_WIN_NUM,
                    stTriggerTaskCalcRequestBatchLimit(pTask, pContext->pCalcReq));
           int32_t requestCount = 0;
           code = stTriggerTaskCalcRequestParamCount(pContext->pCalcReq, &requestCount);
@@ -44933,7 +44950,8 @@ _history_force_close:
     int32_t requestCount = 0;
     code = stTriggerTaskCalcRequestParamCount(pContext->pCalcReq, &requestCount);
     QUERY_CHECK_CODE(code, lino, _end);
-    int32_t sliceLimit = slicedSliding ? STREAM_HISTORY_SLIDING_MAX_WINDOWS : STREAM_CALC_REQ_MAX_WIN_NUM;
+    int32_t sliceLimit =
+        slicedSliding ? STREAM_HISTORY_SLIDING_MAX_WINDOWS : STREAM_MULTI_GROUP_CALC_REQ_MAX_WIN_NUM;
     if (rollupSliceGroups > 0) {
       int32_t expandedLimit = stHistoryRollupExpandedWindowLimit(pContext, rollupSliceGroups);
       sliceLimit = TMAX(STREAM_HISTORY_SLIDING_MAX_WINDOWS, rollupSliceGroups * TMAX(1, expandedLimit));
@@ -56630,7 +56648,7 @@ static int32_t stHistoryGroupRetrievePendingCalc(SSTriggerHistoryGroup *pGroup) 
   if (code != TSDB_CODE_SUCCESS) return code;
   const int32_t requestLimit =
       TMIN(stHistoryContextSliceSliding(pGroup->pContext) ? STREAM_HISTORY_SLIDING_MAX_WINDOWS
-                                                          : STREAM_CALC_REQ_MAX_WIN_NUM,
+                                                          : STREAM_MULTI_GROUP_CALC_REQ_MAX_WIN_NUM,
            stTriggerTaskCalcRequestBatchLimit(pGroup->pContext->pTask, pGroup->pContext->pCalcReq));
   if (requestCount >= requestLimit) return TSDB_CODE_SUCCESS;
   int32_t appended = 0;
