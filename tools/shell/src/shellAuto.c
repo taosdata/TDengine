@@ -488,7 +488,8 @@ char* functions[] = {
     "octet_length(",
     "time_format(",    "get_format(",
     "date_add(",       "date_sub(",
-    "subdate(",        "maketime(",
+    "subdate(",        "adddate(",
+    "maketime(",
     "makedate(",       "sec_to_time(",
     "case ",           "when "
 };

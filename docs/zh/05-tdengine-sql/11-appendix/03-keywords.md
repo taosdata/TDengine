@@ -26,6 +26,7 @@ description: 保留关键字列表
 | `ACCOUNT`         | |
 | `ACCOUNTS`        | |
 | `ADD`             | |
+| `ADDDATE`         | `v3.4.5.1`+，非保留 |
 | `AES_DECRYPT`     | `v3.4.0.3`+ |
 | `AES_ENCRYPT`     | `v3.4.0.3`+ |
 | `AFTER`           | |

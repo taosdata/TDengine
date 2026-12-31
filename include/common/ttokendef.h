@@ -20,27 +20,34 @@
 
 #include "taos_lemon_token.h"
 
-#define TK_NK_SPACE   600
-#define TK_NK_COMMENT 601
-#define TK_NK_ILLEGAL 602
-// #define TK_NK_HEX           603  // hex number  0x123
-#define TK_NK_OCT 604  // oct number
-// #define TK_NK_BIN           605  // bin format data 0b111
-#define TK_BATCH_SCAN          606
-#define TK_NO_BATCH_SCAN       607
-#define TK_SORT_FOR_GROUP      608
-#define TK_PARTITION_FIRST     609
-#define TK_PARA_TABLES_SORT    610
-#define TK_SMALLDATA_TS_SORT   611
-#define TK_HASH_JOIN           612
-#define TK_SKIP_TSMA           613
-#define TK_SKIP_TSMA           613
-#define TK_WIN_OPTIMIZE_BATCH  614
-#define TK_WIN_OPTIMIZE_SINGLE 615
-#define TK_SMALLDATA_SCAN_SORT 616
-#define TK_MERGE_JOIN          617
-#define TK_JOIN_ALGO           618
-#define TK_PARA_CONTROL         619
+/* Lemon assigns terminal ids from 1. These tokenizer-only ids must stay above
+ * every lemon terminal; otherwise keywords such as STRICT alias TK_NK_ILLEGAL. */
+#define TK_NK_SPACE   700
+#define TK_NK_COMMENT 701
+#define TK_NK_ILLEGAL 702
+// #define TK_NK_HEX           703  // hex number  0x123
+#define TK_NK_OCT 704  // oct number
+// #define TK_NK_BIN           705  // bin format data 0b111
+#define TK_BATCH_SCAN          706
+#define TK_NO_BATCH_SCAN       707
+#define TK_SORT_FOR_GROUP      708
+#define TK_PARTITION_FIRST     709
+#define TK_PARA_TABLES_SORT    710
+#define TK_SMALLDATA_TS_SORT   711
+#define TK_HASH_JOIN           712
+#define TK_SKIP_TSMA           713
+#define TK_SKIP_TSMA           713
+#define TK_WIN_OPTIMIZE_BATCH  714
+#define TK_WIN_OPTIMIZE_SINGLE 715
+#define TK_SMALLDATA_SCAN_SORT 716
+#define TK_MERGE_JOIN          717
+#define TK_JOIN_ALGO           718
+#define TK_PARA_CONTROL         719
+
+#if defined(TK_STAR) && (TK_STAR >= TK_NK_SPACE || TK_STATEMENT >= TK_NK_SPACE || TK_STRICT >= TK_NK_SPACE || \
+                         TK_STRING >= TK_NK_SPACE || TK_TIMES >= TK_NK_SPACE || TK_VARIABLE >= TK_NK_SPACE)
+#error "lemon token ids collided with tokenizer special tokens; raise TK_NK_SPACE"
+#endif
 
 #define TK_NK_NIL 65535
 

@@ -186,6 +186,23 @@ class TestMysqlDatetimeFunctionsPart3:
             ("SUBDATE('2024-03-01', -1)", "2024-03-02"),
             ("SUBDATE('2024-02-29', 1)", "2024-02-28"),
             ("SUBDATE('2025-01-01', 1)", "2024-12-31"),
+            ("ADDDATE('2008-01-02', INTERVAL 31 DAY)", "2008-02-02"),
+            ("ADDDATE('2008-01-02', 31)", "2008-02-02"),
+            ("ADDDATE('2008-01-02', '31')", "2008-02-02"),
+            ("ADDDATE('2024-03-01', -1)", "2024-02-29"),
+            ("adddate('2009-01-30', interval 1 month)", "2009-02-28"),
+            ("ADDDATE('2024-03-31', INTERVAL 1 MONTH)", "2024-04-30"),
+            ("ADDDATE('2024-02-29', INTERVAL 1 YEAR)", "2025-02-28"),
+            ("ADDDATE('2020-12-31 23:59:59', INTERVAL 1 SECOND)", "2021-01-01 00:00:00"),
+            ("ADDDATE('2024-01-01', INTERVAL 1.5 SECOND)", "2024-01-01 00:00:01.500000"),
+            ("ADDDATE('2100-12-31 23:59:59', INTERVAL '1:1' MINUTE_SECOND)", "2101-01-01 00:01:00"),
+            ("ADDDATE('2025-01-01 00:00:00', INTERVAL '-1 1:1:1' DAY_SECOND)", "2024-12-30 22:58:59"),
+            ("ADDDATE('1900-01-01 00:00:00', INTERVAL '-1 10' DAY_HOUR)", "1899-12-30 14:00:00"),
+            ("ADDDATE('2006-07-00', INTERVAL 1 DAY)", None),
+            ("ADDDATE('9999-12-31 23:59:59.999999', INTERVAL 1 MICROSECOND)", None),
+            ("ADDDATE(NULL, 1)", None),
+            ("ADDDATE('2024-01-01', NULL)", None),
+            ("ADDDATE(NULL, INTERVAL 1 DAY)", None),
             ("DATE_ADD('9999-12-31 23:59:59.999999', INTERVAL 1 MICROSECOND)", None),
             ("DATE_ADD('0001-01-01', INTERVAL -1 DAY)", None),
             ("DATE_ADD('2024-02-30', INTERVAL 1 DAY)", None),
@@ -226,6 +243,13 @@ class TestMysqlDatetimeFunctionsPart3:
             tdSql.checkData(0, 0, expected)
         tdSql.query("select date_add(ts, INTERVAL 1 DAY), date_sub(ts, INTERVAL 1 SECOND) from t order by ts")
         assert tdSql.checkDataType(0, 0, "TIMESTAMP")
+        tdSql.query("select adddate(ts, INTERVAL 1 DAY), adddate(ts, 1) from t order by ts")
+        assert tdSql.checkDataType(0, 0, "TIMESTAMP")
+        assert tdSql.checkDataType(0, 1, "TIMESTAMP")
+        tdSql.query("select cast(adddate(ts, INTERVAL 1 DAY) as bigint) - cast(ts as bigint), "
+                    "cast(adddate(ts, 1) as bigint) - cast(ts as bigint) from t order by ts")
+        tdSql.checkData(0, 0, 86400000000)
+        tdSql.checkData(0, 1, 86400000000)
         tdSql.query("select date_format(date_add(ts, INTERVAL 1 DAY), '%Y-%m-%d %H:%i:%s.%f'), "
                     "date_format(date_sub(ts, INTERVAL 1 SECOND), '%Y-%m-%d %H:%i:%s.%f') from t order by ts")
         tdSql.checkData(0, 0, "2024-03-01 12:34:56.123456")
@@ -248,9 +272,14 @@ class TestMysqlDatetimeFunctionsPart3:
             "select DATE_SUB('2024-01-01', 1)",
             "select SUBDATE('2024-01-01', 1, 2)",
             "select SUBDATE('2024-01-01')",
+            "select ADDDATE('2024-01-01')",
+            "select ADDDATE('2024-01-01', 1, 2)",
+            "select ADDDATE(20240101, 1)",
+            "select ADDDATE('2024-01-01', INTERVAL 1 DAYS)",
+            "select ADDDATE('2024-01-01', INTERVAL 1 'DAY')",
         ):
             tdSql.error(sql)
-        print("DATE_ADD / DATE_SUB / SUBDATE ....... [ passed ]")
+        print("DATE_ADD / DATE_SUB / SUBDATE / ADDDATE ....... [ passed ]")
 
     def do_maketime_makedate(self):
         time_cases = (
@@ -423,7 +452,7 @@ class TestMysqlDatetimeFunctionsPart3:
         """MySQL-compatible date and time functions (part 3)
 
         1. Cover TIME_FORMAT, GET_FORMAT, MAKETIME and MAKEDATE.
-        2. Cover DATE_ADD, DATE_SUB and SUBDATE with INTERVAL syntax and all units.
+        2. Cover DATE_ADD, DATE_SUB, SUBDATE and ADDDATE with INTERVAL syntax and all units.
         3. Cover NULL, invalid arguments, month-end, leap year and precision boundaries.
         4. Cover timezone conversion, DST gap and fold semantics, and database precisions.
 
@@ -438,6 +467,7 @@ class TestMysqlDatetimeFunctionsPart3:
 
         History:
             - 2026-12-16 Implement MySQL date and time functions part 3.
+            - 2026-12-30 Add ADDDATE coverage.
         """
         self.prepare()
         try:

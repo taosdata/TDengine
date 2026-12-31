@@ -609,6 +609,37 @@ SELECT MAKETIME(1, 2, 3);       -- 1970-01-01 01:02:03
 SELECT MAKETIME(24, 0, 0);      -- NULL
 ```
 
+### ADDDATE
+
+```sql
+ADDDATE(date, INTERVAL expr unit)
+ADDDATE(date, days)
+```
+
+**Function Classification**: Scalar function.
+
+**Function Description**: The `INTERVAL` form is equivalent to [DATE_ADD](#date_add). The `days` form adds the given number of days and accepts negative values.
+
+**Version**: `v3.4.5.1`
+
+**Return Type**: Same as [DATE_ADD](#date_add).
+
+**Applicable Data Types**: The rules for `date` and `days`/`expr` are the same as for [DATE_ADD](#date_add).
+
+**Usage**:
+
+- `ADDDATE(date, days)` is equivalent to `ADDDATE(date, INTERVAL days DAY)`; a negative `days` subtracts days.
+- NULL handling, date validity, interval units, and output format follow [DATE_ADD](#date_add).
+
+**Example**:
+
+```sql
+SELECT ADDDATE('2008-01-02', INTERVAL 31 DAY);    -- 2008-02-02
+SELECT ADDDATE('2008-01-02', 31);                 -- 2008-02-02
+SELECT ADDDATE('2009-01-30', INTERVAL 1 MONTH);   -- 2009-02-28
+SELECT ADDDATE('2024-03-01', -1);                 -- 2024-02-29
+```
+
 ### SUBDATE
 
 ```sql

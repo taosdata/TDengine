@@ -2538,7 +2538,8 @@ static int32_t mysqlTimeFunctionImpl(SScalarParam* input, int32_t inputNum, SSca
       }
       case FUNCTION_TYPE_MYSQL_DATE_ADD:
       case FUNCTION_TYPE_MYSQL_DATE_SUB:
-      case FUNCTION_TYPE_MYSQL_SUBDATE: {
+      case FUNCTION_TYPE_MYSQL_SUBDATE:
+      case FUNCTION_TYPE_MYSQL_ADDDATE: {
         bool     isTimestamp = GET_PARAM_TYPE(&input[0]) == TSDB_DATA_TYPE_TIMESTAMP;
         bool     hasInputTime = false;
         int32_t  subMicroNanos = 0;
@@ -2559,7 +2560,7 @@ static int32_t mysqlTimeFunctionImpl(SScalarParam* input, int32_t inputNum, SSca
         if (valid) {
           char     unitBuffer[32];
           const char* unitName = NULL;
-          bool     daysForm = op == FUNCTION_TYPE_MYSQL_SUBDATE && argumentCount == 2;
+          bool     daysForm = (op == FUNCTION_TYPE_MYSQL_SUBDATE || op == FUNCTION_TYPE_MYSQL_ADDDATE) && argumentCount == 2;
           if (daysForm) {
             unitName = "DAY";
           } else {

@@ -28,6 +28,7 @@ The reserved keywords are listed below:
 | `ACCOUNT`         | |
 | `ACCOUNTS`        | |
 | `ADD`             | |
+| `ADDDATE`         | `v3.4.5.1`+, non-reserved |
 | `AES_DECRYPT`     | `v3.4.0.3`+ |
 | `AES_ENCRYPT`     | `v3.4.0.3`+ |
 | `AFTER`           | |

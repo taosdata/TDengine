@@ -627,6 +627,37 @@ SELECT MAKETIME(1, 2, 3);       -- 1970-01-01 01:02:03
 SELECT MAKETIME(24, 0, 0);      -- NULL
 ```
 
+### ADDDATE
+
+```sql
+ADDDATE(date, INTERVAL expr unit)
+ADDDATE(date, days)
+```
+
+**函数分类**：标量函数。
+
+**功能说明**：`INTERVAL` 形式与 [DATE_ADD](#date_add) 等价；`days` 形式按天加上指定天数，支持负数。
+
+**版本**：`v3.4.5.1`
+
+**返回结果类型**：同 [DATE_ADD](#date_add)。
+
+**适用数据类型**：`date` 与 `days`/`expr` 的规则同 [DATE_ADD](#date_add)。
+
+**使用说明**
+
+- `ADDDATE(date, days)` 等价于 `ADDDATE(date, INTERVAL days DAY)`；负 `days` 表示减少天数。
+- 其余 NULL、日期合法性、区间单位和输出格式规则同 [DATE_ADD](#date_add)。
+
+**示例**
+
+```sql
+SELECT ADDDATE('2008-01-02', INTERVAL 31 DAY);    -- 2008-02-02
+SELECT ADDDATE('2008-01-02', 31);                 -- 2008-02-02
+SELECT ADDDATE('2009-01-30', INTERVAL 1 MONTH);   -- 2009-02-28
+SELECT ADDDATE('2024-03-01', -1);                 -- 2024-02-29
+```
+
 ### SUBDATE
 
 ```sql

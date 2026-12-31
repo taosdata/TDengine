@@ -4039,7 +4039,8 @@ static int32_t translateMySqlTime(SFunctionNode* pFunc, char* pErrBuf, int32_t l
       }
     } else if ((pFunc->funcType == FUNCTION_TYPE_MYSQL_DATE_ADD ||
                 pFunc->funcType == FUNCTION_TYPE_MYSQL_DATE_SUB ||
-                pFunc->funcType == FUNCTION_TYPE_MYSQL_SUBDATE) &&
+                pFunc->funcType == FUNCTION_TYPE_MYSQL_SUBDATE ||
+                pFunc->funcType == FUNCTION_TYPE_MYSQL_ADDDATE) &&
                count == 3 && i == 2) {
       valid = nodeType(arg) == QUERY_NODE_VALUE && ((SValueNode*)arg)->literal != NULL &&
               mysqlTimeUnitValid(((SValueNode*)arg)->literal);
@@ -4109,7 +4110,8 @@ static int32_t translateMySqlTime(SFunctionNode* pFunc, char* pErrBuf, int32_t l
       break;
     case FUNCTION_TYPE_MYSQL_DATE_ADD:
     case FUNCTION_TYPE_MYSQL_DATE_SUB:
-    case FUNCTION_TYPE_MYSQL_SUBDATE: {
+    case FUNCTION_TYPE_MYSQL_SUBDATE:
+    case FUNCTION_TYPE_MYSQL_ADDDATE: {
       SDataType* dateType = getSDataTypeFromNode(nodesListGetNode(pFunc->pParameterList, 0));
       if (dateType != NULL && dateType->type == TSDB_DATA_TYPE_TIMESTAMP) {
         resultType = TSDB_DATA_TYPE_TIMESTAMP;
@@ -12126,6 +12128,9 @@ const SBuiltinFuncDefinition funcMgtBuiltins[] = {
     .sprocessFunc = factorialFunction,
     .finalizeFunc = NULL,
   },
+  // ADDDATE is appended at the very end: the array index is the funcId carried in serialized plans.
+  MYSQL_TIME_BUILTIN3("adddate", FUNCTION_TYPE_MYSQL_ADDDATE, 2, 3,
+                      MYSQL_TIME_DATE_TYPES, MYSQL_TIME_INTERVAL_EXPR_TYPES, MYSQL_TIME_STRING_TYPES),
 };
 
 // clang-format on
