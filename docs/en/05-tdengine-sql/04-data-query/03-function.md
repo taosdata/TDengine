@@ -6559,7 +6559,7 @@ HISTOGRAM(expr, bin_type, bin_description, normalized)
        "start" indicates the starting point of data, "factor" indicates the exponential growth factor, "count" is the number of regular bins, "infinity" indicates whether to add (-inf, inf) as the interval start and end points,
        generating intervals as [-inf, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0, +inf], that is, 5 regular bins plus the two extra bins added by "infinity": true, 7 bins in total.
 
-  - Bin limit: the total number of generated bins must not exceed 1000. "infinity": true adds two extra bins (one at each end), so "count" must be in [1, 998] when "infinity" is true, and in [1, 1000] when "infinity" is false or omitted.
+  - Bin limit: the total number of generated bins must not exceed 1000. "infinity": true adds two extra bins (one at each end), so "count" must be in [1, 998] when "infinity" is true, and in [1, 1000] when "infinity" is false.
 - normalized: Whether to normalize the results to between 0 and 1. Valid inputs are 0 and 1.
 
 ## Comparison Functions
