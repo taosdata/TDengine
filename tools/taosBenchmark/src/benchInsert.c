@@ -85,6 +85,12 @@ static int getSuperTableFromServerTaosc(
     if (code != 0) {
         infoPrint("stable %s does not exist, will create one\n",
                   stbInfo->stbName);
+        // A failed query still owns a request object that holds a reference on
+        // the connection. Freeing it before closeBenchConn lets both the
+        // request and the connection reach their base ref count at exit;
+        // otherwise taos_cleanup() waits for the request pool to drain and
+        // every benchmark run pays an extra ~10 s before process exit.
+        taos_free_result(res);
         closeBenchConn(conn);
         return TSDB_CODE_NOT_FOUND;
     }
