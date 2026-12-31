@@ -70,10 +70,11 @@ int32_t sndGetLoad(SSnode *pSnode, SSnodeLoad *pLoad);
  * @brief Process a query message.
  *
  * @param pSnode The snode object.
- * @param pMsg The request message
- * @param pRsp The response message
+ * @param pWorkerCb The worker callback.
+ * @param pMsg The request message.
+ * @param queuedAtUs Local queue timestamp in microseconds, or zero if dispatched directly.
  */
-int32_t sndProcessStreamMsg(SSnode *pSnode, void* pWorkerCb, SRpcMsg *pMsg);
+int32_t sndProcessStreamMsg(SSnode *pSnode, void *pWorkerCb, SRpcMsg *pMsg, int64_t queuedAtUs);
 
 #ifdef __cplusplus
 }

@@ -108,7 +108,7 @@ class SnodeMessageTest : public testing::Test {
     msg.pCont = body;
     msg.contLen = length;
     msg.code = error;
-    return sndProcessStreamMsg(&node, nullptr, &msg);
+    return sndProcessStreamMsg(&node, nullptr, &msg, 0);
   }
 
   std::vector<char> checkpoint(int32_t version, int64_t start) {
@@ -578,6 +578,11 @@ class SnodeResultWaitTest : public SnodeMessageTest {
   void*                       timerArg = nullptr;
   bool                        rejectTimer = false;
   bool                        completeOnWake = false;
+  SRpcMsg                     queued{};
+  int32_t                     queueError = TSDB_CODE_UTIL_QUEUE_OUT_OF_MEMORY;
+  int32_t                     firstResult = 0;
+  int32_t                     wakeDelay = 0;
+  int64_t                     nowUs = MICROSECOND_PER_SECOND;
   int                         cancelled = 0;
   int                         posts = 0;
 
@@ -592,27 +597,36 @@ class SnodeResultWaitTest : public SnodeMessageTest {
       EXPECT_EQ(TDMT_STREAM_TASK_RESUME, wake->msgType);
       ++self->posts;
       if (self->completeOnWake) {
-        EXPECT_EQ(0, sndProcessStreamMsg(&self->node, nullptr, wake));
+        EXPECT_EQ(0, sndProcessStreamMsg(&self->node, nullptr, wake, 0));
         EXPECT_EQ(0, self->node.activeResultWriters);
         EXPECT_EQ(1, self->node.activeResultPosts);
         return 0;
       }
-      return TSDB_CODE_UTIL_QUEUE_OUT_OF_MEMORY;
+      if (!self->queueError) self->queued = *wake;
+      return self->queueError;
     };
     hooks.set(
         taosTmrStart, +[](TAOS_TMR_CALLBACK callback, int32_t ms, void* arg, void*) -> tmr_h {
           EXPECT_GT(ms, 0);
           if (self->rejectTimer) return nullptr;
+          self->wakeDelay = ms;
           self->timerCallback = callback;
           self->timerArg = arg;
           return arg;
         });
     hooks.set(
         stRunnerTaskExecuteResumable,
-        +[](SStreamRunnerTask*, SSTriggerCalcRequest*, int64_t, SStreamResultWait* wait) -> int32_t {
+        +[](SStreamRunnerTask* task, SSTriggerCalcRequest* req, int64_t, SStreamResultWait* wait) -> int32_t {
+          if (taosHasRWWFlag(&task->task.entryLock)) wait->cancelled = true;
           if (wait->cancelled) {
             ++self->cancelled;
             return TSDB_CODE_STREAM_EXEC_CANCELLED;
+          }
+          if (req->createGroups) {
+            auto* groups = static_cast<SStreamCreateGroup*>(taosArrayGet(req->createGroups, 0));
+            groups[0].code = self->firstResult;
+            groups[0].uid = self->firstResult ? 0 : 101;
+            if (self->completeOnWake) groups[1].uid = 102;
           }
           if (self->completeOnWake) return 0;
           wait->delayMs = 10;
@@ -632,18 +646,47 @@ class SnodeResultWaitTest : public SnodeMessageTest {
     self = nullptr;
     SnodeMessageTest::TearDown();
   }
-  int32_t start() {
+  int32_t start(bool precreate = false) {
     SSTriggerCalcRequest calc{};
     calc.streamId = kStreamId;
     calc.runnerTaskId = kTaskId;
     calc.sessionId = STREAM_TRIGGER_REALTIME_SESSIONID;
     calc.createTable = 1;
+    if (precreate) {
+      hooks.set(streamTaskGetMonotonicUs, +[]() -> int64_t { return self->nowUs; });
+      queueError = TSDB_CODE_OUT_OF_RPC_MEMORY_QUEUE;
+      calc.gid = 1;
+      calc.params = taosArrayInit_s(sizeof(SSTriggerCalcParam), 1);
+      calc.createGroups = taosArrayInit_s(sizeof(SStreamCreateGroup), 2);
+      auto* groups = static_cast<SStreamCreateGroup*>(taosArrayGet(calc.createGroups, 0));
+      groups[0].gid = 1;
+      groups[1].gid = 2;
+    }
     calc.resultAdmission = {kStreamId, kTaskId + 1, kTaskId, calc.sessionId, 2, 3, 0, 1};
     int32_t len = tSerializeSTriggerCalcRequest(nullptr, 0, &calc);
-    if (len <= 0) return len;
+    if (len <= 0) {
+      tDestroySTriggerCalcRequest(&calc);
+      return len;
+    }
     std::vector<char> body(sizeof(SMsgHead) + len);
     EXPECT_EQ(len, tSerializeSTriggerCalcRequest(body.data() + sizeof(SMsgHead), len, &calc));
+    tDestroySTriggerCalcRequest(&calc);
     return process(TDMT_STREAM_TRIGGER_CALC, body.data(), body.size());
+  }
+  void checkGroups(int32_t pendingCode) {
+    ASSERT_EQ(0, responseCode);
+    SArray* results = nullptr;
+    ASSERT_EQ(0,
+              tDeserializeStreamCreateGroups(responseBody.data(), static_cast<int32_t>(responseBody.size()), &results));
+    ASSERT_EQ(2U, taosArrayGetSize(results));
+    const auto* groups = static_cast<SStreamCreateGroup*>(taosArrayGet(results, 0));
+    EXPECT_EQ(1, groups[0].gid);
+    EXPECT_EQ(firstResult, groups[0].code);
+    EXPECT_EQ(firstResult ? 0 : 101, groups[0].uid);
+    EXPECT_EQ(2, groups[1].gid);
+    EXPECT_EQ(pendingCode, groups[1].code);
+    EXPECT_EQ(pendingCode ? 0 : 102, groups[1].uid);
+    taosArrayDestroyEx(results, tDestroyStreamCreateGroup);
   }
   static void fireOnStop(bool) { self->fire(); }
   void fire() {
@@ -655,6 +698,151 @@ class SnodeResultWaitTest : public SnodeMessageTest {
 };
 
 SnodeResultWaitTest* SnodeResultWaitTest::self = nullptr;
+
+TEST_F(SnodeResultWaitTest, PrecreateBacksOffAndResumesAfterQueueCongestion) {
+  ASSERT_EQ(0, start(true));
+  for (int32_t delay : {50, 100, 200, 400, 800, 1000, 1000}) {
+    nowUs += wakeDelay * 1000LL;
+    ASSERT_NO_FATAL_FAILURE(fire());
+    ASSERT_EQ(1, node.activeResultWriters);
+    EXPECT_EQ(nullptr, node.readyResults);
+    EXPECT_EQ(0, cancelled);
+    EXPECT_TRUE(responseBody.empty());
+    EXPECT_EQ(delay, wakeDelay);
+    queueError = TSDB_CODE_UTIL_QUEUE_OUT_OF_MEMORY;
+  }
+  completeOnWake = true;
+  ASSERT_NO_FATAL_FAILURE(fire());
+  EXPECT_EQ(8, posts);
+  EXPECT_EQ(0, cancelled);
+  checkGroups(0);
+}
+
+TEST_F(SnodeResultWaitTest, PrecreateQueueRetryTimerFailureReturnsTheCompletedPrefix) {
+  ASSERT_EQ(0, start(true));
+  rejectTimer = true;
+  ASSERT_NO_FATAL_FAILURE(fire());
+  EXPECT_EQ(1, cancelled);
+  EXPECT_EQ(0, node.activeResultWriters);
+  EXPECT_EQ(nullptr, node.readyResults);
+  checkGroups(queueError);
+}
+
+TEST_F(SnodeResultWaitTest, PrecreateQueueDeadlinePreservesConfirmedAndPermanentResults) {
+  for (int32_t result : {0, TSDB_CODE_TDB_TABLE_IN_OTHER_STABLE}) {
+    firstResult = result;
+    ASSERT_EQ(0, start(true));
+    nowUs += (static_cast<int64_t>(tsReadTimeout) - 1) * MICROSECOND_PER_SECOND;
+    ASSERT_NO_FATAL_FAILURE(fire());
+    EXPECT_EQ(0, node.activeResultWriters);
+    EXPECT_EQ(nullptr, node.readyResults);
+    ASSERT_NO_FATAL_FAILURE(checkGroups(queueError));
+  }
+  EXPECT_EQ(2, cancelled);
+}
+
+TEST_F(SnodeResultWaitTest, UndeployAfterEnqueuePreservesResultsAcrossTimeAlignRestart) {
+  hooks.set(
+      stRunnerTaskUndeploy, +[](SStreamRunnerTask** task, bool) -> int32_t {
+        // Release the fixture's stack-owned Runner after its last ticket.
+        taosWUnLockLatch(&(*task)->task.entryLock);
+        return 0;
+      });
+  hooks.set(tdListAppend, +[](SList*, const void*) -> int32_t { return 0; });
+  trigger.addOptions = STREAM_OPTION_TIME_ALIGN;
+  trigger.triggerType = STREAM_TRIGGER_STATE;
+  trigger.task.nodeId = 1;
+  trigger.realtimeStarted = 1;
+
+  for (int32_t result : {0, TSDB_CODE_PAR_INVALID_IDENTIFIER_NAME}) {
+    firstResult = result;
+    ASSERT_EQ(0, start(true));
+    queueError = 0;
+    ASSERT_NO_FATAL_FAILURE(fire());
+    ASSERT_NE(nullptr, node.readyResults);
+    EXPECT_EQ(1, node.activeResultWriters);
+    EXPECT_NE(0, taosWTryForceLockLatch(&runner.task.entryLock));
+    EXPECT_EQ(0, sndProcessStreamMsg(&node, nullptr, &queued, 0));
+    EXPECT_EQ(nullptr, node.readyResults);
+    EXPECT_EQ(0, node.activeResultWriters);
+    EXPECT_EQ(posts, cancelled);
+    EXPECT_EQ(0, runner.task.entryLock);
+    EXPECT_NO_FATAL_FAILURE(checkGroups(TSDB_CODE_STREAM_EXEC_CANCELLED));
+
+    // Feed the serialized snode reply into the Trigger while it drains the previous round.
+    SSTriggerRealtimeContext ctx{};
+    trigger.pRealtimeContext = &ctx;
+    ctx.pTask = &trigger;
+    ctx.sessionId = STREAM_TRIGGER_REALTIME_SESSIONID;
+    ctx.timeAlignRestart = true;
+    ctx.createBatchesInFlight = 1;
+    ctx.pendingCreateTableIndex = 2;
+    ctx.pPendingCreateTableGids = taosArrayInit_s(sizeof(SSTriggerPendingCreateTableEntry), 2);
+
+    trigger.runnerList = taosArrayInit_s(sizeof(SStreamRunnerTarget), 1);
+    static_cast<SStreamRunnerTarget*>(taosArrayGet(trigger.runnerList, 0))->addr.taskId = kTaskId;
+    trigger.pCalcNodes = taosArrayInit_s(sizeof(SSTriggerCalcNode), 1);
+    auto* calcNode = static_cast<SSTriggerCalcNode*>(taosArrayGet(trigger.pCalcNodes, 0));
+    calcNode->pSlots = taosArrayInit_s(sizeof(SSTriggerCalcSlot), 1);
+    auto& slot = *static_cast<SSTriggerCalcSlot*>(taosArrayGet(calcNode->pSlots, 0));
+    slot.generation = 1;
+    slot.req.sessionId = ctx.sessionId;
+    slot.req.runnerTaskId = kTaskId;
+    slot.req.createGroups = taosArrayInit_s(sizeof(SStreamCreateGroup), 2);
+    trigger.pGroupRunning = tSimpleHashInit(2, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BINARY));
+    trigger.pSessionRunning = tSimpleHashInit(1, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT));
+    int64_t running = 1;
+    ASSERT_EQ(
+        0, tSimpleHashPut(trigger.pSessionRunning, &ctx.sessionId, sizeof(ctx.sessionId), &running, sizeof(running)));
+    SSTriggerGroupRunning* groups[2]{};
+    for (int i = 0; i < 2; ++i) {
+      auto* entry = static_cast<SSTriggerPendingCreateTableEntry*>(taosArrayGet(ctx.pPendingCreateTableGids, i));
+      entry->gid = i + 1;
+      entry->attemptCount = 1;
+      static_cast<SStreamCreateGroup*>(taosArrayGet(slot.req.createGroups, i))->gid = entry->gid;
+      int64_t key[] = {ctx.sessionId, entry->gid};
+      char    reservation[sizeof(SSTriggerGroupRunning) + sizeof(bool)]{};
+      ASSERT_EQ(0, tSimpleHashPut(trigger.pGroupRunning, key, sizeof(key), reservation, sizeof(reservation)));
+      groups[i] = static_cast<SSTriggerGroupRunning*>(tSimpleHashGet(trigger.pGroupRunning, key, sizeof(key)));
+      groups[i]->runningRequests = 1;
+    }
+    SSTriggerAHandle handle{};
+    handle.param = &slot.req;
+    handle.sessionId = ctx.sessionId;
+    SMsgSendInfo send{};
+    send.param = &handle;
+    send.requestObjRefId = slot.generation;
+    SRpcMsg rsp{};
+    rsp.msgType = TDMT_STREAM_TRIGGER_CALC_RSP;
+    rsp.info.ahandle = &send;
+    rsp.code = responseCode;
+    rsp.pCont = responseBody.data();
+    rsp.contLen = static_cast<int32_t>(responseBody.size());
+    int64_t errorTaskId = 0;
+    EXPECT_EQ(result, stTriggerTaskProcessRsp(&trigger.task, &rsp, &errorTaskId));
+    EXPECT_EQ(result, ctx.createError);
+    EXPECT_EQ(0, ctx.createBatchesInFlight);
+    EXPECT_EQ(1, TD_DLIST_NELES(&calcNode->idleSlots));
+    EXPECT_EQ(0, groups[0]->runningRequests);
+    EXPECT_EQ(0, groups[1]->runningRequests);
+    EXPECT_EQ(!result, groups[0]->runnerInitialized[0]);
+    EXPECT_FALSE(groups[1]->runnerInitialized[0]);
+    EXPECT_FALSE(ctx.boundDetermined);
+    EXPECT_EQ(result ? 2U : 3U, taosArrayGetSize(ctx.pPendingCreateTableGids));
+    if (!result) {
+      auto* retry = static_cast<SSTriggerPendingCreateTableEntry*>(taosArrayGetLast(ctx.pPendingCreateTableGids));
+      EXPECT_EQ(2, retry->gid);
+      EXPECT_EQ(1, retry->attemptCount);
+    }
+    tSimpleHashCleanup(trigger.pSessionRunning);
+    tSimpleHashCleanup(trigger.pGroupRunning);
+    taosArrayDestroy(calcNode->pSlots);
+    taosArrayDestroy(trigger.pCalcNodes);
+    taosArrayDestroy(trigger.runnerList);
+    taosArrayDestroy(ctx.pPendingCreateTableGids);
+    trigger.pRealtimeContext = nullptr;
+  }
+}
 
 TEST_F(SnodeResultWaitTest, QueueFailureFinalizesTheOriginalCalculation) {
   ASSERT_EQ(0, start());

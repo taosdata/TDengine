@@ -13,7 +13,11 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program. If not, see <http://www.gnu.org/licenses/>.
 
+import ctypes
+import json
 import time
+from taos.cinterface import _libtaos
+from taos.tmq import Consumer
 from new_test_framework.utils import tdSql, tdLog, tdStream, StreamItem
 
 class TestStreamAutoCreateOutputTable:
@@ -141,6 +145,287 @@ class TestStreamAutoCreateOutputTable:
             retry=60,
         )
         tdSql.query(f"select count(*) from {db}.out_empty_label")
+        tdSql.checkData(0, 0, 0)
+
+    def test_nodelay_batched_virtual_output(self, request):
+        """Precreate the entire filtered output set with one available Runner slot.
+
+        Check names, tags, table ids and distribution before inserting any rows.
+        Include an incomplete final batch and verify the first real window.
+
+        Since: v3.4.5.0
+
+        Catalog:
+            - StreamProcessing:Others
+
+        Labels: common,ci,regression
+
+        Feishu: https://project.feishu.cn/taosdata_td/defect/detail/7149081992
+
+        History:
+            - 2026-12-30 Codex Added batched precreation coverage.
+        """
+        tdStream.ensureSnode()
+        db = "nodelay_batch"
+        drop = f"drop database if exists {db} force"
+        tdSql.execute(drop)
+        request.addfinalizer(lambda: tdSql.execute(drop))
+        tdSql.execute(f"create database {db} vgroups 4 keep 36500")
+        tdSql.execute(f"create stable {db}.src(ts timestamp, v int) tags(device int)")
+        tdSql.execute(f"create stable {db}.vst(ts timestamp, v int) tags(device int) virtual 1")
+        total = 503
+        tdSql.execute("create table " + " ".join(f"{db}.s{i} using {db}.src tags({i})" for i in range(total)))
+        tdSql.execute(
+            "create vtable " + " ".join(
+                f"{db}.v{i} (v from {db}.s{i}.v) using {db}.vst tags({i})" for i in range(total)
+            )
+        )
+
+        settings = {}
+        try:
+            # The realtime scheduler reserves one of the two slots.
+            for name, value in (("numOfStreamRunnerDeploys", 1), ("numOfStreamRunnerReplicas", 2)):
+                tdSql.query(f"show dnode 1 variables like '{name}'")
+                settings[name] = tdSql.getData(0, 2)
+                tdSql.execute(f"alter dnode 1 '{name}' '{value}'")
+            tdSql.execute(
+                f"create stream {db}.batch_event event_window(start with v=1 end with v=2) "
+                f"from {db}.vst partition by tbname, device "
+                "stream_options(ignore_disorder|event_type(window_close)|pre_filter(device>0 and v>=0)) "
+                f"into {db}.out_result nodelay_create_subtable output_subtable(concat('out_',tbname)) "
+                "tags (srcname varchar(128) as tbname, num int as device) "
+                "as select _twstart as ts, last(v) as val from %%tbname where _c0 >= _twstart and _c0 <= _twend"
+            )
+            tdStream.checkStreamStatus("batch_event")
+            expected = {(f"out_v{i}", f"v{i}", i) for i in range(1, total)}
+            tdSql.checkResultsByFunc(
+                sql="select uid, vgroup_id from information_schema.ins_tables "
+                f"where db_name='{db}' and stable_name='out_result'",
+                func=lambda: tdSql.getRows() == len(expected),
+                retry=60,
+            )
+            uids = {tdSql.getData(i, 0) for i in range(tdSql.getRows())}
+            tdSql.checkEqual(len(uids), len(expected))
+            tdSql.checkEqual(all(uids), True)
+            tdSql.checkEqual(len({tdSql.getData(i, 1) for i in range(tdSql.getRows())}) > 1, True)
+            tdSql.query(f"select tags tbname,srcname,num from {db}.out_result")
+            actual = {tuple(tdSql.getData(i, j) for j in range(3)) for i in range(tdSql.getRows())}
+            tdSql.checkEqual(actual, expected)
+            tdSql.query(f"select count(*) from {db}.out_result")
+            tdSql.checkData(0, 0, 0)
+            ts = int(time.time() * 1000)
+            tdSql.execute(f"insert into {db}.s502 values({ts},1)({ts + 1},2)({ts + 2},0)")
+            tdSql.checkResultsByArray(
+                sql=f"select tbname,val from {db}.out_result", exp_result=[["out_v502", 2]], retry=60
+            )
+        finally:
+            for name, value in settings.items():
+                tdSql.execute(f"alter dnode 1 '{name}' '{value}'")
+
+    def test_nodelay_partial_creation_subscription(self, request):
+        """Only publish successful creates when a later output name conflicts.
+
+        Check query delivery and replay the successful prefix after a tag
+        change, individual drops and a parent drop across two compactions.
+        Exclude the pre-existing table and the unexecuted suffix.
+
+        Since: v3.4.5.0
+
+        Catalog:
+            - StreamProcessing:Others
+
+        Labels: common,ci,regression
+
+        Feishu: https://project.feishu.cn/taosdata_td/defect/detail/7149081992
+
+        History:
+            - 2026-12-30 Codex Added partial creation subscription coverage.
+        """
+        tdStream.ensureSnode()
+        db = "nodelay_partial"
+        topic = "nodelay_partial_topic"
+        meta_topic = topic + "_meta"
+        drop_db = f"drop database if exists {db} force"
+        drop_topic = f"drop topic if exists {topic}"
+        drop_meta = f"drop topic if exists {meta_topic}"
+        tdSql.executes([drop_meta, drop_topic, drop_db])
+        request.addfinalizer(lambda: tdSql.execute(drop_db))
+        request.addfinalizer(lambda: tdSql.execute(drop_topic))
+        request.addfinalizer(lambda: tdSql.execute(drop_meta))
+        tdSql.executes(
+            [
+                f"create database {db} vgroups 1 keep 36500 wal_retention_period 3600",
+                f"create table {db}.src(ts timestamp, v int)",
+                f"create stable {db}.vst(ts timestamp, v int) tags(device int) virtual 1",
+                f"create vtable {db}.v0(v from {db}.src.v) using {db}.vst tags(0)",
+                f"create vtable {db}.v1(v from {db}.src.v) using {db}.vst tags(1)",
+                f"create vtable {db}.v2(v from {db}.src.v) using {db}.vst tags(2)",
+                f"create vtable {db}.v3(v from {db}.src.v) using {db}.vst tags(3)",
+                f"create vtable {db}.v4(v from {db}.src.v) using {db}.vst tags(4)",
+                f"create stable {db}.out_result(ts timestamp, val int) tags(srcname varchar(128))",
+                f"create table {db}.seed using {db}.out_result tags('seed')",
+                f"create topic {topic} as select ts,val from {db}.out_result",
+            ]
+        )
+        # Virtual tbname groups are dispatched in UID order. Make the third one fail.
+        tdSql.query(
+            f"select table_name from information_schema.ins_tables where db_name='{db}' and stable_name='vst' order by uid"
+        )
+        first, second, conflict, last, existing = (tdSql.getData(i, 0) for i in range(5))
+        tdSql.execute(f"create table {db}.out_{conflict}(ts timestamp, val int)")
+        tdSql.execute(f"create table {db}.out_{existing} using {db}.out_result tags('existing')")
+        tdSql.execute(f"create topic {meta_topic} only meta as database {db}")
+        tdSql.execute(f"create table {db}.begin_marker(ts timestamp, v int)")
+        consumer = Consumer({"group.id": topic, "auto.offset.reset": "earliest", "enable.auto.commit": "false",
+                             "td.connect.user": "root", "td.connect.pass": "taosdata"})
+
+        def read_to(marker):
+            rows = []
+            deadline = time.monotonic() + 30
+            while marker not in rows and time.monotonic() < deadline:
+                msg = consumer.poll(1)
+                if msg:
+                    if msg.error():
+                        raise msg.error()
+                    for block in msg.value():
+                        rows.extend(row[1] for row in block.fetchall())
+            return rows
+
+        try:
+            consumer.subscribe([topic])
+            tdSql.execute(f"insert into {db}.seed values(now,-1)")
+            tdSql.checkEqual(read_to(-1), [-1])
+            tdSql.execute(
+                f"create stream {db}.nd_partial event_window(start with v=1 end with v=2) "
+                f"from {db}.vst partition by tbname "
+                f"into {db}.out_result nodelay_create_subtable output_subtable(concat('out_',tbname)) "
+                "tags (srcname varchar(128) as tbname) "
+                "as select _twstart as ts, last(v) as val from %%tbname where _c0 >= _twstart and _c0 <= _twend"
+            )
+            tdSql.checkResultsByArray(
+                sql=f"select status from information_schema.ins_streams where db_name='{db}' and stream_name='nd_partial'",
+                exp_result=[["Failed"]], retry=60,
+            )
+            tdSql.execute(f"insert into {db}.out_{first} values(now,7)")
+            tdSql.execute(f"insert into {db}.seed values(now+1s,-2)")
+            tdSql.checkEqual(read_to(-2), [7, -2])
+        finally:
+            consumer.unsubscribe()
+            consumer.close()
+
+        tdSql.query(f"select table_name from information_schema.ins_tables where db_name='{db}' "
+                    f"and table_name='out_{last}'")
+        tdSql.checkRows(0)
+        tdSql.execute(f"drop stream {db}.nd_partial")
+        tdSql.execute(f"alter table {db}.out_{first} set tag srcname='changed'")
+        tdSql.execute(f"drop table {db}.out_{second}")
+        tdSql.execute(f"drop table {db}.out_{existing}")
+
+        def compact_meta():
+            tdSql.execute(f"compact database {db} meta_only force")
+            deadline = time.monotonic() + 90
+            while time.monotonic() < deadline:
+                tdSql.query("show compacts")
+                if all(tdSql.getData(i, 1) != db for i in range(tdSql.queryRows)):
+                    break
+                time.sleep(0.5)
+            else:
+                tdLog.exit(f"Metadata compaction did not finish for {db}")
+
+        compact_meta()
+        tdSql.execute(f"create table {db}.end_marker(ts timestamp, v int)")
+        expected = [f"out_{first}", f"out_{second}"]
+        tdSql.checkEqual(self.read_precreate_metadata(meta_topic, meta_topic), expected)
+
+        # DROP STABLE has no individual child drop records. Replay with a fresh group.
+        tdSql.execute(drop_topic)
+        tdSql.execute(f"drop stable {db}.out_result")
+        compact_meta()
+        tdSql.checkEqual(self.read_precreate_metadata(meta_topic, meta_topic + "_dropped"), expected)
+
+    def read_precreate_metadata(self, topic, group):
+        # A marker in the same vgroup proves the failed batch has been consumed.
+        consumer = Consumer({"group.id": group, "auto.offset.reset": "earliest", "enable.auto.commit": "false",
+                             "experimental.snapshot.enable": "false", "msg.enable.batchmeta": "0",
+                             "td.connect.user": "root", "td.connect.pass": "taosdata"})
+        _libtaos.tmq_get_json_meta.argtypes = [ctypes.c_void_p]
+        _libtaos.tmq_get_json_meta.restype = ctypes.c_void_p
+        _libtaos.tmq_free_json_meta.argtypes = [ctypes.c_void_p]
+        _libtaos.tmq_free_json_meta.restype = None
+        names = None
+        try:
+            consumer.subscribe([topic])
+            deadline = time.monotonic() + 30
+            while time.monotonic() < deadline:
+                msg = consumer.poll(1)
+                if not msg:
+                    continue
+                if msg.error():
+                    raise msg.error()
+                ptr = _libtaos.tmq_get_json_meta(msg.msg)
+                if not ptr:
+                    continue
+                try:
+                    data = json.loads(ctypes.string_at(ptr))
+                finally:
+                    _libtaos.tmq_free_json_meta(ptr)
+                for item in data.get("metas") or [data]:
+                    if item.get("type") != "create":
+                        continue
+                    for table in item.get("createList") or [item]:
+                        name = table.get("tableName")
+                        if name == "begin_marker":
+                            names = []
+                        if names is None:
+                            continue
+                        if name == "end_marker":
+                            return names
+                        if item.get("tableType") == "child" and name and name.startswith("out_v"):
+                            names.append(name)
+            tdLog.exit(f"Missing metadata marker after precreation, saw {names}")
+        finally:
+            consumer.unsubscribe()
+            consumer.close()
+
+    def test_nodelay_constant_partition(self, request):
+        """Precreate one output for a physical stable partitioned by a constant.
+
+        The mapped Reader group has no dynamic columns. Its output table and tag
+        must already exist before any new input arrives.
+
+        Since: v3.4.5.0
+
+        Catalog:
+            - StreamProcessing:Others
+
+        Labels: common,ci,regression
+
+        Feishu: https://project.feishu.cn/taosdata_td/defect/detail/7149081992
+
+        History:
+            - 2026-12-30 Codex Added constant partition coverage.
+        """
+        tdStream.ensureSnode()
+        db = "nodelay_constant"
+        drop_db = f"drop database if exists {db} force"
+        tdSql.execute(drop_db)
+        request.addfinalizer(lambda: tdSql.execute(drop_db))
+        tdSql.executes(
+            [
+                f"create database {db} vgroups 1 keep 36500",
+                f"create stable {db}.src(ts timestamp, v int) tags(device int)",
+                f"create table {db}.s0 using {db}.src tags(1)",
+                f"insert into {db}.s0 values(1770000000000,1)",
+                f"create stream {db}.nd_constant interval(1h) from {db}.src partition by 'all' "
+                f"into {db}.out_result nodelay_create_subtable output_subtable('out_all') "
+                "tags (srcname varchar(128) as 'all') "
+                f"as select _twstart as ts, last(v) as val from {db}.src where _c0 >= _twstart and _c0 < _twend",
+            ]
+        )
+        tdSql.checkResultsByArray(
+            sql=f"select tags tbname,srcname from {db}.out_result", exp_result=[["out_all", "all"]], retry=60
+        )
+        tdSql.query(f"select count(*) from {db}.out_result")
         tdSql.checkData(0, 0, 0)
 
     def test_nodelay_window_dependent_virtual_output(self, request):

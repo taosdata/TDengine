@@ -833,6 +833,15 @@ static int32_t metaBuildCreateChildTableRsp(SMeta *pMeta, const SMetaEntry *pEnt
   return code;
 }
 
+// Reserve the version before applying the first create. The marker itself never proves a table was created.
+int32_t metaTrackStreamCreateBatch(SMeta *pMeta, int64_t version) {
+  STbDbKey key = {.version = version, .uid = 0};
+  metaWLock(pMeta);
+  int32_t code = tdbTbInsert(pMeta->pStreamCreateIdx, &key, sizeof(key), NULL, 0, pMeta->txn);
+  metaULock(pMeta);
+  return code;
+}
+
 static int32_t metaCreateChildTable(SMeta *pMeta, int64_t version, SVCreateTbReq *pReq, STableMetaRsp **ppRsp) {
   int32_t code = TSDB_CODE_SUCCESS;
 

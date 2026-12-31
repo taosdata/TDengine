@@ -1584,7 +1584,7 @@ class StreamRunnerTest : public ::testing::Test {
     msg.msgType = TDMT_STREAM_FETCH_FROM_CACHE;
     msg.contLen = bodyLen;
     msg.pCont = body.data();
-    return sndProcessStreamMsg(snode_, nullptr, &msg);
+    return sndProcessStreamMsg(snode_, nullptr, &msg, 0);
   }
 
   int32_t processRunnerFetch(SResFetchReq *request) {
@@ -1600,10 +1600,10 @@ class StreamRunnerTest : public ::testing::Test {
     msg.msgType = TDMT_STREAM_FETCH_FROM_RUNNER;
     msg.contLen = bodyLen;
     msg.pCont = body.data();
-    return sndProcessStreamMsg(snode_, nullptr, &msg);
+    return sndProcessStreamMsg(snode_, nullptr, &msg, 0);
   }
 
-  int32_t processPublicCalc(void *worker = nullptr) {
+  int32_t processPublicCalc(void *worker = nullptr, int64_t queuedAtUs = 0) {
     const int32_t bodyLen = tSerializeSTriggerCalcRequest(nullptr, 0, &request_);
     if (bodyLen <= 0) {
       ADD_FAILURE() << "failed to size trigger calc request: " << bodyLen;
@@ -1628,7 +1628,7 @@ class StreamRunnerTest : public ::testing::Test {
     }
     reinterpret_cast<SMsgHead *>(msg.pCont)->contLen = htonl(msg.contLen);
 
-    const int32_t code = sndProcessStreamMsg(snode_, worker, &msg);
+    const int32_t code = sndProcessStreamMsg(snode_, worker, &msg, queuedAtUs);
     rpcFreeCont(msg.pCont);
     return code;
   }
@@ -2984,6 +2984,25 @@ TEST_F(StreamRunnerTest, RunnerPeriodLoggerFailureDoesNotAffectHeartbeat) {
   ASSERT_EQ(gRunnerDebugLogs.size(), 1);
   EXPECT_NE(gRunnerDebugLogs.front().find("failed to rotate or log task statistics"), std::string::npos);
   tCleanupStreamHbMsg(&heartbeat, true);
+}
+
+TEST_F(StreamRunnerTest, TimeAlignPrecreateBacksOffWhilePreviousExecutionStillOwnsTheOnlyReplica) {
+  task_.addOptions = STREAM_OPTION_TIME_ALIGN;
+  request_.runnerTaskId = task_.task.taskId;
+  request_.streamId = task_.task.streamId;
+  request_.resultAdmission = {request_.streamId, 123, request_.runnerTaskId, request_.sessionId, 92, 0, 1, 3};
+  request_.countWindowSize = 0;
+  request_.params = taosArrayInit_s(sizeof(SSTriggerCalcParam), 1);
+  request_.createGroups = taosArrayInit_s(sizeof(SStreamCreateGroup), 1);
+  ASSERT_NE(nullptr, request_.createGroups);
+  static_cast<SStreamCreateGroup *>(taosArrayGet(request_.createGroups, 0))->gid = request_.gid;
+  ASSERT_EQ(0, tValidateSTriggerCalcRequest(&request_));
+  auto *busy = tdListPopHead(task_.execMgr.pFreeExecs);
+  ASSERT_NE(nullptr, busy);
+  tdListAppendNode(task_.execMgr.pRunningExecs, busy);
+  EXPECT_EQ(TSDB_CODE_STREAM_INPUTQ_FULL, stRunnerTaskExecute(&task_, &request_, 1000));
+  EXPECT_EQ(1, listNEles(task_.execMgr.pRunningExecs));
+  EXPECT_EQ(0, gCalls.sinkCalls);
 }
 
 TEST_F(StreamRunnerTest, BrandNewZeroWindowRequestOnReusedExecCreatesTableWithoutExecutingOrNotifying) {
@@ -7868,6 +7887,31 @@ class StreamRunnerAdmissionBatchTest : public StreamRunnerTest {
     gStreamGrpTableHash = nullptr;
     StreamRunnerTest::TearDown();
   }
+  static void replyToCreate(SMsgSendInfo *held) {
+    auto         *msg = static_cast<SSubmitReq2Msg *>(held->msgInfo.pData);
+    STableMetaRsp meta = {};
+    meta.tableType = TSDB_CHILD_TABLE;
+    meta.sversion = 1;
+    meta.vgId = ntohl(msg->header.vgId);
+    meta.suid = 88;
+    meta.tuid = 100 + meta.vgId;
+    SVCreateTbRsp created = {};
+    created.pMeta = &meta;
+    SSubmitRsp2 result = {};
+    result.aCreateTbRsp = taosArrayInit(1, sizeof(created));
+    ASSERT_NE(nullptr, taosArrayPush(result.aCreateTbRsp, &created));
+    SEncoder enc = {};
+    SDataBuf reply = {};
+    reply.pData = taosMemoryMalloc(2048);
+    tEncoderInit(&enc, static_cast<uint8_t *>(reply.pData), 2048);
+    ASSERT_EQ(0, tEncodeSSubmitRsp2(&enc, &result));
+    reply.len = enc.pos;
+    tEncoderClear(&enc);
+    taosArrayDestroy(result.aCreateTbRsp);
+    ASSERT_EQ(0, held->fp(held->param, &reply, 0));
+    destroySendMsgInfo(held);
+  }
+  void checkQueuedPrecreateTimeout();
   bool pumpUntilReplies(int32_t count) {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
     while (gCalcResponseCount < count) {
@@ -7876,12 +7920,12 @@ class StreamRunnerAdmissionBatchTest : public StreamRunnerTest {
       SRpcMsg resume = resumeQueue_.front();
       resumeQueue_.pop_front();
       lock.unlock();
-      (void)sndProcessStreamMsg(snode_, &worker_, &resume);
+      (void)sndProcessStreamMsg(snode_, &worker_, &resume, 0);
       if (duplicateWake_) {
         duplicateWake_ = false;
         const auto    writes = transport_.arrivals.size();
         const int32_t operators = gCalls.executeCalls;
-        (void)sndProcessStreamMsg(snode_, &worker_, &resume);
+        (void)sndProcessStreamMsg(snode_, &worker_, &resume, 0);
         EXPECT_EQ(writes, transport_.arrivals.size());
         EXPECT_EQ(operators, gCalls.executeCalls);
       }
@@ -7898,6 +7942,286 @@ class StreamRunnerAdmissionBatchTest : public StreamRunnerTest {
   DataSinkHandle          sink_ = nullptr;
   SStreamInserterParam   *inserterParam_ = nullptr;
 };
+
+TEST_F(StreamRunnerAdmissionBatchTest, OrdinaryPrecreateReturnsFastUidBeforeQueuedRequestTimesOut) {
+  task_.addOptions &= ~STREAM_OPTION_TIME_ALIGN;
+  request_.resultAdmission = {};
+  checkQueuedPrecreateTimeout();
+}
+
+TEST_F(StreamRunnerAdmissionBatchTest, TimeAlignPrecreateReturnsFastUidBeforeQueuedRequestTimesOut) {
+  checkQueuedPrecreateTimeout();
+}
+
+void StreamRunnerAdmissionBatchTest::checkQueuedPrecreateTimeout() {
+  request_.createTable = 1;
+  request_.gid = 1;
+  request_.countWindowSize = 0;
+  *static_cast<SSTriggerCalcParam *>(taosArrayGet(request_.params, 0)) = {};
+  request_.createGroups = taosArrayInit_s(sizeof(SStreamCreateGroup), 2);
+  for (int i = 0; i < 2; ++i) {
+    static_cast<SStreamCreateGroup *>(taosArrayGet(request_.createGroups, i))->gid = i + 1;
+  }
+  ASSERT_EQ(0, tValidateSTriggerCalcRequest(&request_));
+  task_.output.outTblType = inserterParam_->tbType = TSDB_SUPER_TABLE;
+  inserterParam_->suid = 88;
+  inserterParam_->sver = 1;
+  inserterParam_->stbname = taosStrdup("out");
+  SFieldWithOptions field = {};
+  tstrncpy(field.name, "device", sizeof(field.name));
+  field.type = TSDB_DATA_TYPE_BIGINT;
+  field.bytes = sizeof(int64_t);
+  task_.output.outTags = taosArrayInit(1, sizeof(field));
+  inserterParam_->pTagFields = taosArrayInit(1, sizeof(field));
+  ASSERT_NE(nullptr, taosArrayPush(task_.output.outTags, &field));
+  ASSERT_NE(nullptr, taosArrayPush(inserterParam_->pTagFields, &field));
+  SColumnNode *expr = nullptr;
+  ASSERT_EQ(0, nodesMakeNode(QUERY_NODE_COLUMN, reinterpret_cast<SNode **>(&expr)));
+  expr->node.resType.type = field.type;
+  expr->node.resType.bytes = field.bytes;
+  ASSERT_EQ(0, nodesListMakeStrictAppend(&task_.output.pTagValExprs, reinterpret_cast<SNode *>(expr)));
+  stub_.set(streamCalcOutputTbName, mockStreamCalcOutputTbName);
+  stub_.set(streamCalcOneScalarExpr, mockStreamCalcTagExpr);
+  stub_.reset(getDbVgInfoForExec);
+  stub_.set(
+      getDbVgInfoForExec, +[](void *, const char *, const char *name, SVgroupInfo *vg) -> int32_t {
+        vg->vgId = strcmp(name, "group_1") == 0 ? 7 : 8;
+        return 0;
+      });
+
+  static SMsgSendInfo *slow;
+  static SArray       *results;
+  static int32_t       fastVg;
+  static int           sends;
+  fastVg = 0;
+  slow = nullptr;
+  results = nullptr;
+  sends = 0;
+  stub_.reset(asyncSendMsgToServer);
+  stub_.set(
+      asyncSendMsgToServer, +[](void *, SEpSet *, int64_t *, SMsgSendInfo *send) -> int32_t {
+        ++sends;
+        auto *msg = static_cast<SSubmitReq2Msg *>(send->msgInfo.pData);
+        if (sends == 1) {
+          // TIME_ALIGN checks one target at a time. Either vgroup may be first in the route hash.
+          fastVg = ntohl(msg->header.vgId);
+          gCalls.monotonicUs = 106 * MICROSECOND_PER_SECOND;
+          replyToCreate(send);
+        } else {
+          EXPECT_NE(fastVg, ntohl(msg->header.vgId));
+          EXPECT_EQ(nullptr, slow);
+          slow = send;
+        }
+        return 0;
+      });
+  stub_.reset(rpcSendResponse);
+  stub_.set(
+      rpcSendResponse, +[](const SRpcMsg *msg) -> int32_t {
+        ++gCalcResponseCount;
+        EXPECT_EQ(0, msg->code);
+        EXPECT_EQ(0, tDeserializeStreamCreateGroups(msg->pCont, msg->contLen, &results));
+        rpcFreeCont(msg->pCont);
+        return 0;
+      });
+
+  // Enqueue at 100s, dispatch at 105s, first UID at 106s. The late reply at 165s misses the outer 164s limit.
+  gCalls.monotonicUs = 105 * MICROSECOND_PER_SECOND;
+  Stub clock;
+  clock.set(
+      taosClockGetTime, +[](int, struct timespec *ts) -> int32_t {
+        ts->tv_sec = 105;
+        ts->tv_nsec = 0;
+        return 0;
+      });
+  static const auto advance = []() {
+    EXPECT_EQ(2, sends);
+    if (gCalls.monotonicUs == 106 * MICROSECOND_PER_SECOND) {
+      gCalls.monotonicUs = 161 * MICROSECOND_PER_SECOND;
+    } else if (gCalls.monotonicUs == 161 * MICROSECOND_PER_SECOND) {
+      gCalls.monotonicUs = 162 * MICROSECOND_PER_SECOND;
+    } else if (slow) {
+      gCalls.monotonicUs = 165 * MICROSECOND_PER_SECOND;
+      replyToCreate(slow);
+      slow = nullptr;
+    }
+  };
+  if (request_.resultAdmission.roundId) {
+    clock.set(
+        taosTmrStart, +[](TAOS_TMR_CALLBACK callback, int32_t, void *arg, void *) -> tmr_h {
+          advance();
+          callback(arg, nullptr);
+          return arg;
+        });
+  } else {
+    // The asynchronous logger sleeps too. Only the Runner may advance this clock or deliver a receipt.
+    static const auto runner = std::this_thread::get_id();
+    clock.set(
+        taosMsleep, +[](int32_t ms) {
+          if (std::this_thread::get_id() == runner)
+            advance();
+          else
+            std::this_thread::sleep_for(std::chrono::milliseconds(ms));
+        });
+  }
+  auto saved = tsReadTimeout;
+  tsReadTimeout = 64;
+  int32_t code = processPublicCalc(&worker_, 100 * MICROSECOND_PER_SECOND);
+  if (request_.resultAdmission.roundId) {
+    EXPECT_EQ(0, gCalcResponseCount.load());
+    duplicateWake_ = true;
+    EXPECT_TRUE(pumpUntilReplies(1));
+  }
+  tsReadTimeout = saved;
+  EXPECT_EQ(0, code);
+  EXPECT_EQ(2, sends);
+  EXPECT_EQ(162 * MICROSECOND_PER_SECOND, gCalls.monotonicUs);
+  EXPECT_EQ(1, gCalcResponseCount.load());
+  EXPECT_NE(nullptr, slow);
+  if (slow) {
+    gCalls.monotonicUs = 165 * MICROSECOND_PER_SECOND;
+    replyToCreate(slow);
+    slow = nullptr;
+  }
+  EXPECT_EQ(1, gCalcResponseCount.load());
+  ASSERT_EQ(2U, taosArrayGetSize(results));
+  auto *groups = static_cast<SStreamCreateGroup *>(taosArrayGet(results, 0));
+  EXPECT_EQ(1, groups[0].gid);
+  EXPECT_EQ(2, groups[1].gid);
+  const int fast = fastVg == 7 ? 0 : 1;
+  EXPECT_EQ(100 + fastVg, groups[fast].uid);
+  EXPECT_EQ(0, groups[fast].code);
+  EXPECT_EQ(0, groups[1 - fast].uid);
+  EXPECT_EQ(TSDB_CODE_RPC_TIMEOUT, groups[1 - fast].code);
+  taosArrayDestroyEx(results, tDestroyStreamCreateGroup);
+  results = nullptr;
+}
+
+TEST_F(StreamRunnerAdmissionBatchTest, TimeAlignPrecreateReturnsSharedTableIdsBeforeTheOuterTimeout) {
+  inserterParam_->tbType = TSDB_SUPER_TABLE;
+  inserterParam_->suid = 88;
+  inserterParam_->sver = 1;
+  inserterParam_->stbname = taosStrdup("out");
+  inserterParam_->pTagFields = taosArrayInit_s(sizeof(SFieldWithOptions), 1);
+  auto *tag = static_cast<SFieldWithOptions *>(taosArrayGet(inserterParam_->pTagFields, 0));
+  tag->type = TSDB_DATA_TYPE_INT;
+  tag->bytes = sizeof(int32_t);
+  tstrncpy(tag->name, "device", sizeof(tag->name));
+  SArray *tags = taosArrayInit_s(sizeof(SStreamTagInfo), 1);
+  static_cast<SStreamTagInfo *>(taosArrayGet(tags, 0))->val.data.type = TSDB_DATA_TYPE_INT;
+  SStreamResultWait       wait = {};
+  SStreamDataInserterInfo info = {};
+  info.streamId = task_.task.streamId;
+  info.resultAdmission = &request_.resultAdmission;
+  info.resultWait = &wait;
+  info.createGroups = taosArrayInit_s(sizeof(SStreamCreateGroup), 4);
+  info.createTables = taosArrayInit_s(sizeof(SStreamCreateTable), 4);
+  auto *groups = static_cast<SStreamCreateGroup *>(taosArrayGet(info.createGroups, 0));
+  for (int i = 0; i < 4; ++i) {
+    groups[i].gid = i + 1;
+    auto *table = static_cast<SStreamCreateTable *>(taosArrayGet(info.createTables, i));
+    tstrncpy(table->name, i % 2 ? "b" : "a", sizeof(table->name));
+    table->tagVals = tags;
+  }
+  stub_.reset(getDbVgInfoForExec);
+  stub_.set(
+      getDbVgInfoForExec, +[](void *, const char *, const char *name, SVgroupInfo *vg) -> int32_t {
+        vg->vgId = name[0] == 'a' ? 7 : 8;
+        return 0;
+      });
+  static SMsgSendInfo *held;
+  held = nullptr;
+  stub_.reset(asyncSendMsgToServer);
+  stub_.set(
+      asyncSendMsgToServer, +[](void *, SEpSet *, int64_t *, SMsgSendInfo *send) -> int32_t {
+        EXPECT_EQ(nullptr, held);
+        held = send;
+        return 0;
+      });
+  SInputData input = {};
+  input.pStreamDataInserterInfo = &info;
+  input.pTask = &task_;
+  auto put = [&]() {
+    bool more = false;
+    auto saved = tsReadTimeout;
+    tsReadTimeout = 64;
+    int32_t code = dsPutDataBlock(sink_, &input, &more);
+    tsReadTimeout = saved;
+    return code;
+  };
+  // Two targets take 45s each. The first reply must reach the Trigger before the second dispatch.
+  for (int round = 0; round < 2; ++round) {
+    info.createStartUs = gCalls.monotonicUs;
+    ASSERT_EQ(TSDB_CODE_ACTION_IN_PROGRESS, put());
+    ASSERT_NE(nullptr, held);
+    auto       *msg = static_cast<SSubmitReq2Msg *>(held->msgInfo.pData);
+    SDecoder    decoder = {};
+    SSubmitReq2 submit = {};
+    tDecoderInit(&decoder, reinterpret_cast<uint8_t *>(msg->data),
+                 held->msgInfo.len - sizeof(*msg) - STREAM_RESULT_ADMISSION_WIRE_SIZE);
+    ASSERT_EQ(0, tDecodeSubmitReq(&decoder, &submit, nullptr));
+    EXPECT_EQ(1U, taosArrayGetSize(submit.aSubmitTbData));
+    tDestroySubmitReq(&submit, TSDB_MSG_FLG_DECODE);
+    tDecoderClear(&decoder);
+    int32_t vgId = ntohl(msg->header.vgId);
+    gCalls.monotonicUs += 45 * MICROSECOND_PER_SECOND;
+    ASSERT_NO_FATAL_FAILURE(replyToCreate(held));
+    held = nullptr;
+    ASSERT_EQ(0, put());
+    ASSERT_EQ(nullptr, held);
+    ASSERT_EQ(nullptr, wait.sinkState);
+    for (int i = static_cast<int>(taosArrayGetSize(info.createGroups)) - 1; i >= 0; --i) {
+      if (7 + (groups[i].gid - 1) % 2 == vgId) {
+        EXPECT_EQ(0, groups[i].code);
+        EXPECT_EQ(100 + vgId, groups[i].uid);
+        taosArrayRemove(info.createGroups, i);
+        taosArrayRemove(info.createTables, i);
+      } else {
+        EXPECT_EQ(TSDB_CODE_MSG_NOT_PROCESSED, groups[i].code);
+        EXPECT_EQ(0, groups[i].uid);
+        groups[i].code = 0;
+      }
+    }
+    EXPECT_EQ(round == 0 ? 2U : 0U, taosArrayGetSize(info.createGroups));
+  }
+
+  // A late callback still owns the transport receipt, but the Trigger has its own timeout result.
+  auto *late = static_cast<SStreamCreateGroup *>(taosArrayReserve(info.createGroups, 1));
+  auto *table = static_cast<SStreamCreateTable *>(taosArrayReserve(info.createTables, 1));
+  late->gid = 5;
+  tstrncpy(table->name, "stalled", sizeof(table->name));
+  table->tagVals = tags;
+  info.createStartUs = gCalls.monotonicUs;
+  ASSERT_EQ(TSDB_CODE_ACTION_IN_PROGRESS, put());
+  ASSERT_NE(nullptr, held);
+  gCalls.monotonicUs += 63 * MICROSECOND_PER_SECOND;
+  ASSERT_EQ(0, put());
+  ASSERT_EQ(nullptr, wait.sinkState);
+  EXPECT_EQ(TSDB_CODE_RPC_TIMEOUT, late->code);
+  SDataBuf afterTimeout = {};
+  EXPECT_EQ(0, held->fp(held->param, &afterTimeout, TSDB_CODE_STREAM_EXEC_CANCELLED));
+  destroySendMsgInfo(held);
+  held = nullptr;
+  EXPECT_EQ(TSDB_CODE_RPC_TIMEOUT, late->code);
+  EXPECT_EQ(0, late->uid);
+
+  // The reply arrived while the snode could not enqueue its resume ticket.
+  late->code = 0;
+  info.createStartUs = gCalls.monotonicUs;
+  ASSERT_EQ(TSDB_CODE_ACTION_IN_PROGRESS, put());
+  ASSERT_NE(nullptr, held);
+  SDataBuf beforeCancel = {};
+  ASSERT_EQ(0, held->fp(held->param, &beforeCancel, TSDB_CODE_TDB_TABLE_IN_OTHER_STABLE));
+  destroySendMsgInfo(held);
+  held = nullptr;
+  wait.cancelled = true;
+  EXPECT_EQ(TSDB_CODE_STREAM_EXEC_CANCELLED, put());
+  EXPECT_EQ(nullptr, wait.sinkState);
+  EXPECT_EQ(TSDB_CODE_TDB_TABLE_IN_OTHER_STABLE, late->code);
+  EXPECT_EQ(0, late->uid);
+  taosArrayDestroy(info.createTables);
+  taosArrayDestroy(info.createGroups);
+  taosArrayDestroy(tags);
+}
 
 // Exercise Runner -> real inserter -> encoded submit -> reply -> Runner stats.
 class BoundStreamRunnerOutputTest : public StreamRunnerAdmissionBatchTest,

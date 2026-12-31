@@ -118,6 +118,9 @@ typedef struct STokenBucket       STokenBucket;
 #define STREAM_RESULT_ADMISSION_TIMEOUT_MS          5000
 #define STREAM_VTABLE_RETRY_PROGRESS_FRAME_MAGIC    UINT32_C(0x4e575652)
 #define STREAM_VTABLE_RETRY_PROGRESS_FRAME_VERSION  1
+#define STREAM_CREATE_GROUPS_FRAME_MAGIC            UINT32_C(0x43524750)
+#define STREAM_CREATE_GROUPS_FRAME_VERSION          1
+#define STREAM_CREATE_TABLE_BATCH_SIZE              500
 #define STREAM_COUNT_WINDOW_DEF_FRAME_MAGIC         UINT32_C(0x4e574357)
 #define STREAM_COUNT_WINDOW_DEF_FRAME_VERSION       1
 // Negative marker that cannot collide with a WAL version. Empty WAL responses
@@ -1677,6 +1680,7 @@ typedef enum ESTriggerPullType {
   STRIGGER_PULL_TIME_ALIGN_RELEASE,
   STRIGGER_PULL_TIME_ALIGN_WAL_CHECK,
   STRIGGER_PULL_TIME_ALIGN_WAL_RANGE,
+  STRIGGER_PULL_GROUP_COL_VALUE_BATCH,
   STRIGGER_PULL_TYPE_MAX,
 } ESTriggerPullType;
 
@@ -1923,6 +1927,7 @@ typedef struct SSTriggerWalMetaDataNewRequest {
 typedef struct SSTriggerGroupColValueRequest {
   SSTriggerPullRequest base;
   int64_t              gid;
+  SArray*              gids;  // Ordered int64_t group ids, batch pulls only.
 } SSTriggerGroupColValueRequest;
 
 typedef struct SSTriggerVirTableInfoRequest {
@@ -2264,6 +2269,19 @@ int32_t tDeserializeStreamResultAdmission(void* buf, int32_t len, SStreamResultA
 // Appends the mandatory admission trailer to an ordinary submit buffer allocated by taosMemoryMalloc.
 int32_t tAttachStreamResultAdmission(void** buf, int32_t* len, const SStreamResultAdmission* admission);
 
+// One position in a precreation batch, preserved from the Reader through the Runner reply.
+typedef struct SStreamCreateGroup {
+  int64_t gid;
+  SArray* groupColVals;  // SArray<SStreamGroupValue>, absent in the Runner reply
+  int32_t rollupTbCount;
+  int32_t code;
+  int64_t uid;
+} SStreamCreateGroup;
+
+void    tDestroyStreamCreateGroup(void* group);
+int32_t tSerializeStreamCreateGroups(void* buf, int32_t len, const SArray* groups, int32_t vgId);
+int32_t tDeserializeStreamCreateGroups(void* buf, int32_t len, SArray** groups);
+
 typedef struct SSTriggerCalcRequest {
   int64_t streamId;
   int64_t runnerTaskId;
@@ -2281,6 +2299,8 @@ typedef struct SSTriggerCalcRequest {
   SArray* groupColVals;  // SArray<SStreamGroupValue>, only provided at the first calculation of the group
   int8_t  createTable;
   int32_t rollupTbCount;
+
+  SArray* createGroups;  // SArray<SStreamCreateGroup>, batched create-only requests
 
   // The following fields are used for multi-group calculation
   SSHashObj* pGroupCalcInfos;  // SSHashObj<gid int64_t, info SSTriggerGroupCalcInfo>, valid when isMultiGroupCalc is true
@@ -2321,7 +2341,7 @@ typedef struct SSTriggerCalcRequest {
   int64_t firstCalcDispatchMonoUs;  // no serialize; first attempt of this admission round
   int64_t lastCalcDispatchMonoUs;   // no serialize; excludes the final Runner execution interval
   uint32_t calcAdmissionRejects;    // no serialize; INPUTQ_FULL responses for this round
-  int64_t timeAlignStartMonoUs;     // no serialize; set after the SNode writer slot is acquired
+  int64_t  resultStartMonoUs;             // no serialize; local precreate enqueue or TIME_ALIGN writer admission
   uint32_t calcAdmissionReportedRejects;  // no serialize; reject count already present in prior samples
   int64_t countWindowSize;          // Trigger definition; serialized only when batch execution is enabled
 } SSTriggerCalcRequest;

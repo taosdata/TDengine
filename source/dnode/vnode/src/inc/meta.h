@@ -49,6 +49,9 @@ int metaEncodeEntry(SEncoder* pCoder, const SMetaEntry* pME);
 int metaDecodeEntry(SDecoder* pCoder, SMetaEntry* pME);
 int metaDecodeEntryImpl(SDecoder* pCoder, SMetaEntry* pME, bool headerOnly);
 
+int32_t metaTrackStreamCreateBatch(SMeta* pMeta, int64_t version);
+int32_t metaCopyStreamCreateKeys(SMeta* src, SMeta* dst, int64_t minVersion);
+
 // metaQuery ==================
 int metaGetTableEntryByVersion(SMetaReader* pReader, int64_t version, tb_uid_t uid);
 int32_t metaGetTableVersions(SMeta* pMeta, int64_t version, SHashObj* pVersions);
@@ -195,6 +198,7 @@ struct SMeta {
 
   // stream
   TTB* pStreamDb;
+  TTB* pStreamCreateIdx;  // (submit version, 0) before compaction, (submit version, created UID) afterwards
 
   SMetaCache* pCache;
 

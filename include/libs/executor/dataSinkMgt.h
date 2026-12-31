@@ -134,6 +134,11 @@ static inline int32_t dsCalcBufStatus(const SDataSinkMgtCfg* pCfg, int32_t block
 
 int32_t dsDataSinkMgtInit(SDataSinkMgtCfg* cfg, SStorageAPI* pAPI, void** ppSinkManager);
 
+typedef struct SStreamCreateTable {
+  char    name[TSDB_TABLE_NAME_LEN];
+  SArray* tagVals;
+} SStreamCreateTable;
+
 typedef struct SStreamDataInserterInfo {
   bool    isAutoCreateTable;
   int8_t  triggerPrecision;  // trigger precision + 1; zero disables expired-row filtering
@@ -144,6 +149,9 @@ typedef struct SStreamDataInserterInfo {
   SArray* pTagVals;  // SArray<SStreamTagInfo>
   const struct SStreamResultAdmission* resultAdmission;
   struct SStreamResultWait*            resultWait;
+  SArray*                              createGroups;   // SArray<SStreamCreateGroup>, results returned in place
+  SArray*                              createTables;   // SArray<SStreamCreateTable>, borrowed on the initial call
+  int64_t                              createStartUs;  // local monotonic start of the precreate request budget
 } SStreamDataInserterInfo;
 
 typedef struct SInputData {

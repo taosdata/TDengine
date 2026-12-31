@@ -565,7 +565,7 @@ _scan:
   for (uint64_t i = 0; i < nSubmitTbData; i++) {
     bool expiredPrefix = false;
     code = vnodePreProcessSubmitTbData(pVnode, pCoder, btimeMs, ctimeMs, filterCutoff,
-                                      boundOutput && nSubmitTbData == 1 ? &expiredPrefix : NULL, pArchiveUid);
+                                       boundOutput && nSubmitTbData == 1 ? &expiredPrefix : NULL, pArchiveUid);
     TSDB_CHECK_CODE(code, lino, _exit);
     if (expiredPrefix) {
       // Release the decoder before filtering can replace its backing message.
@@ -4077,6 +4077,21 @@ static int32_t vnodeHandleAutoCreateTable(SVnode      *pVnode,    // vnode
       }
     }
 
+    bool streamBatch = numTbData > 1 && (pTbData->flags & SUBMIT_REQ_ONLY_CREATE_TABLE) &&
+                       (pTbData->pCreateTbReq->flags & (TD_CREATE_SUB_TB_IN_STREAM | TD_CREATE_NORMAL_TB_IN_STREAM));
+    // Reserve the whole list before confirming any existing table or writing a new one.
+    if (streamBatch && !newTbUids) {
+      newTbUids = taosArrayInit(numTbData, sizeof(int64_t));
+      if (!newTbUids) return terrno;
+      if (pTbData->pCreateTbReq->flags & TD_CREATE_SUB_TB_IN_STREAM) {
+        code = metaTrackStreamCreateBatch(pVnode->pMeta, version);
+        if (code) {
+          taosArrayDestroy(newTbUids);
+          return code;
+        }
+      }
+    }
+
     // Do create table
     vDebug("vgId:%d start to handle auto create table, version:%" PRId64, TD_VID(pVnode), version);
 
@@ -4112,16 +4127,29 @@ static int32_t vnodeHandleAutoCreateTable(SVnode      *pVnode,    // vnode
 
       // stream: get sver from meta, write to pCreateTbRsp, and need to check crateTbReq is same as meta.
       code = buildExistTableInStreamRsp(pVnode, pTbData, pCreateTbRsp);
+      if (streamBatch && (pTbData->pCreateTbReq->flags & TD_CREATE_SUB_TB_IN_STREAM) &&
+          code == TSDB_CODE_TDB_TABLE_ALREADY_EXIST && pCreateTbRsp->pMeta) {
+        // The Runner checks this existing child's full schema independently of the other creates.
+        pCreateTbRsp->code = code;
+        code = terrno = 0;
+        continue;
+      }
       if (code) {
         vInfo("vgId:%d failed to create table in stream:%s, code(0x%0x):%s", TD_VID(pVnode),
               pTbData->pCreateTbReq->name, code, tstrerror(code));
-        taosArrayDestroy(newTbUids);
-        return code;
       }
     } else {
       code = terrno;
       vError("vgId:%d, %s failed at %s:%d since %s, version:%" PRId64, TD_VID(pVnode), __func__, __FILE__, __LINE__,
              tstrerror(code), version);
+    }
+    if (code) {
+      // A failed create-only batch leaves its successful prefix in meta. Publish those UIDs before returning.
+      if (pTbData->flags & SUBMIT_REQ_ONLY_CREATE_TABLE) {
+        // Metadata can be populated before its write fails. Never acknowledge that table by UID alone.
+        if (streamBatch) pCreateTbRsp->code = code;
+        break;
+      }
       taosArrayDestroy(newTbUids);
       return code;
     }
@@ -4141,6 +4169,12 @@ static int32_t vnodeHandleAutoCreateTable(SVnode      *pVnode,    // vnode
   taosArrayDestroy(newTbUids);
   return code;
 }
+
+#ifdef BUILD_TEST
+int32_t vnodeTestHandleAutoCreateTable(SVnode *vnode, SSubmitReq2 *req, SSubmitRsp2 *rsp) {
+  return vnodeHandleAutoCreateTable(vnode, 1, req, rsp);
+}
+#endif
 
 static void addExistTableInfoIntoRes(SVnode *pVnode, SSubmitReq2 *pRequest, SSubmitRsp2 *pResponse,
                                      SSubmitTbData *pTbData, int32_t index) {

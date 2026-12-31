@@ -322,18 +322,13 @@ void destroyInserterGrpInfo() {
   }
 }
 
-static int32_t checkInsertTableResponse(const SSubmitRes* pSubmitRes, const SInsertTableInfo* res,
-                                       bool* pTableChanged) {
-  int32_t code = TSDB_CODE_SUCCESS;
-  if (!pSubmitRes->pRsp) {
-    stError("create table response is NULL");
-    return TSDB_CODE_MND_STREAM_INTERNAL_ERROR;
-  }
-  if (pSubmitRes->pRsp->aCreateTbRsp->size < 1) {
-    stError("create table response size is less than 1");
-    return TSDB_CODE_MND_STREAM_INTERNAL_ERROR;
-  }
-  SVCreateTbRsp* pCreateTbRsp = taosArrayGet(pSubmitRes->pRsp->aCreateTbRsp, 0);
+static const SVCreateTbRsp* firstCreateResponse(const SSubmitRsp2* rsp) {
+  return rsp && taosArrayGetSize(rsp->aCreateTbRsp) ? taosArrayGet(rsp->aCreateTbRsp, 0) : NULL;
+}
+
+static int32_t checkInsertTableResponse(const SVCreateTbRsp* pCreateTbRsp, const SInsertTableInfo* res,
+                                        bool* pTableChanged) {
+  if (!pCreateTbRsp) return TSDB_CODE_MND_STREAM_INTERNAL_ERROR;
   if (pCreateTbRsp->code != 0 && pCreateTbRsp->code != TSDB_CODE_TDB_TABLE_ALREADY_EXIST) {
     stError("create table failed, code:%d", pCreateTbRsp->code);
     return pCreateTbRsp->code;
@@ -355,9 +350,8 @@ static int32_t checkInsertTableResponse(const SSubmitRes* pSubmitRes, const SIns
   return TSDB_CODE_SUCCESS;
 }
 
-static int32_t createNewInsertTbInfo(const SSubmitRes* pSubmitRes, SInsertTableInfo* pOldInsertTbInfo,
+static int32_t createNewInsertTbInfo(const SVCreateTbRsp* pCreateTbRsp, SInsertTableInfo* pOldInsertTbInfo,
                                      SInsertTableInfo** ppNewInsertTbInfo) {
-  SVCreateTbRsp* pCreateTbRsp = taosArrayGet(pSubmitRes->pRsp->aCreateTbRsp, 0);
   if (pCreateTbRsp->code != 0 && pCreateTbRsp->code != TSDB_CODE_TDB_TABLE_ALREADY_EXIST) {
     stError("create table failed, code:%d", pCreateTbRsp->code);
     return pCreateTbRsp->code;
@@ -398,8 +392,8 @@ static int32_t createNewInsertTbInfo(const SSubmitRes* pSubmitRes, SInsertTableI
   return TSDB_CODE_SUCCESS;
 }
 
-static int32_t updateInsertGrpTableInfo(SStreamDataInserterInfo* pInserterInfo, const SSubmitRes* pSubmitRes,
-                                       int8_t tbType) {
+static int32_t updateInsertGrpTableInfo(SStreamDataInserterInfo* pInserterInfo, const SVCreateTbRsp* pCreateTbRsp,
+                                        int8_t tbType) {
   int32_t            code = TSDB_CODE_SUCCESS;
   int32_t            lino = 0;
   int64_t            key[2] = {0};
@@ -412,12 +406,12 @@ static int32_t updateInsertGrpTableInfo(SStreamDataInserterInfo* pInserterInfo, 
   }
 
   bool tableChanged = false;
-  code = checkInsertTableResponse(pSubmitRes, *ppTbRes, &tableChanged);
+  code = checkInsertTableResponse(pCreateTbRsp, *ppTbRes, &tableChanged);
   QUERY_CHECK_CODE(code, lino, _exit);
 
   if (tableChanged) {
     SInsertTableInfo* pNewInfo = NULL;
-    code = createNewInsertTbInfo(pSubmitRes, *ppTbRes, &pNewInfo);
+    code = createNewInsertTbInfo(pCreateTbRsp, *ppTbRes, &pNewInfo);
     QUERY_CHECK_CODE(code, lino, _exit);
     QUERY_CHECK_NULL(pNewInfo, code, lino, _exit, TSDB_CODE_MND_STREAM_INTERNAL_ERROR);
 
@@ -513,8 +507,7 @@ int32_t dataInserterTestInitTableInfo(SStreamInserterParam* pParam, SStreamDataI
 }
 
 int32_t dataInserterTestUpdateTableInfo(SStreamDataInserterInfo* pInfo, SSubmitRsp2* pRsp, int8_t tbType) {
-  SSubmitRes response = {.pRsp = pRsp};
-  return updateInsertGrpTableInfo(pInfo, &response, tbType);
+  return updateInsertGrpTableInfo(pInfo, firstCreateResponse(pRsp), tbType);
 }
 
 int32_t dataInserterTestRemoveTableInfo(int64_t streamId, int64_t groupId, int8_t tbType) {
@@ -608,13 +601,12 @@ static bool isSupportedNTableSchema(const STableMetaRsp* pTableMetaRsp, const SS
   return colsIsSupported(pTableMetaRsp, pInserterParam);
 }
 
-static int32_t checkAndSaveCreateGrpTableInfo(const SSubmitRes* pSubmitRes, SDataInserterHandle* pInserthandle,
+static int32_t checkAndSaveCreateGrpTableInfo(const SVCreateTbRsp* pCreateTbRsp, SDataInserterHandle* pInserthandle,
                                               SStreamDataInserterInfo* pInserterInfo) {
   int32_t     code = TSDB_CODE_SUCCESS;
   int8_t      tbType = pInserthandle->pParam->streamInserterParam->tbType;
 
-  SVCreateTbRsp*        pCreateTbRsp = taosArrayGet(pSubmitRes->pRsp->aCreateTbRsp, 0);
-  SSchema*              pExistRow = pCreateTbRsp->pMeta->pSchemas;
+  if (!pCreateTbRsp || !pCreateTbRsp->pMeta) return TSDB_CODE_INVALID_MSG;
   SStreamInserterParam* pInserterParam = pInserthandle->pParam->streamInserterParam;
 
   if (tbType == TSDB_CHILD_TABLE || tbType == TSDB_SUPER_TABLE) {
@@ -632,7 +624,7 @@ static int32_t checkAndSaveCreateGrpTableInfo(const SSubmitRes* pSubmitRes, SDat
     return TSDB_CODE_MND_STREAM_INTERNAL_ERROR;
   }
 
-  return updateInsertGrpTableInfo(pInserterInfo, pSubmitRes, tbType);
+  return updateInsertGrpTableInfo(pInserterInfo, pCreateTbRsp, tbType);
 }
 
 static void inserterCallbackRefRelease(SDataInserterHandle* pInserter) {
@@ -713,7 +705,8 @@ static void applySubmitReply(SDataInserterHandle* pInserter, SSubmitRes* pSubmit
     }
 
     if (putParam != NULL && putParam->isAutoCreateTable) {
-      code2 = updateInsertGrpTableInfo(putParam, pSubmitRes, pInserter->pParam->streamInserterParam->tbType);
+      code2 = updateInsertGrpTableInfo(putParam, firstCreateResponse(pSubmitRes->pRsp),
+                                       pInserter->pParam->streamInserterParam->tbType);
     }
 
     if (putParam != NULL && putParam->affectedRows >= 0) {
@@ -741,7 +734,7 @@ static void applySubmitReply(SDataInserterHandle* pInserter, SSubmitRes* pSubmit
     tDecoderInit(&coder, pMsg->pData, pMsg->len);
     code2 = tDecodeSSubmitRsp2(&coder, pSubmitRes->pRsp);
     if (code2 == TSDB_CODE_SUCCESS) {
-      code2 = checkAndSaveCreateGrpTableInfo(pSubmitRes, pInserter, putParam);
+      code2 = checkAndSaveCreateGrpTableInfo(firstCreateResponse(pSubmitRes->pRsp), pInserter, putParam);
     }
     tDestroySSubmitRsp2(pSubmitRes->pRsp, TSDB_MSG_FLG_DECODE);
     taosMemoryFree(pSubmitRes->pRsp);
@@ -2566,9 +2559,6 @@ int32_t buildStreamSubmitReqFromBlock(SStreamRunnerTask* pTask, SDataInserterHan
                                       SStreamDataInserterInfo* pInserterInfo, SSubmitReq2** ppReq,
                                       const SSDataBlock* pDataBlock, SVgroupInfo* vgInfo,
                                       SBuildInsertDataInfo* tbDataInfo) {
-  SSubmitReq2* pReq = *ppReq;
-  int32_t      numOfBlks = 0;
-
   int32_t               code = TSDB_CODE_SUCCESS;
   int32_t               lino = 0;
   SStreamInserterParam* pInsertParam = pInserter->pParam->streamInserterParam;
@@ -2579,17 +2569,12 @@ int32_t buildStreamSubmitReqFromBlock(SStreamRunnerTask* pTask, SDataInserterHan
   int32_t               colNum = 0;
   int32_t               rows = 0;
 
-  if (NULL == pReq) {
-    if (!(pReq = taosMemoryCalloc(1, sizeof(SSubmitReq2)))) {
-      code = terrno;
-      QUERY_CHECK_CODE(code, lino, _end);
-    }
-    *ppReq = pReq;
-
-    if (!(pReq->aSubmitTbData = taosArrayInit(1, sizeof(SSubmitTbData)))) {
-      code = terrno;
-      QUERY_CHECK_CODE(code, lino, _end);
-    }
+  // Batched precreation chooses the submit container after resolving the table's target vgroup.
+  if (ppReq && !*ppReq) {
+    *ppReq = taosMemoryCalloc(1, sizeof(SSubmitReq2));
+    QUERY_CHECK_NULL(*ppReq, code, lino, _end, terrno);
+    (*ppReq)->aSubmitTbData = taosArrayInit(1, sizeof(SSubmitTbData));
+    QUERY_CHECK_NULL((*ppReq)->aSubmitTbData, code, lino, _end, terrno);
   }
 
   if (pDataBlock) {
@@ -2964,6 +2949,278 @@ static int32_t sendStreamSubmitBatch(void* rpc, SStreamSubmitBatch* batch) {
   return asyncSendMsgToServer(rpc, &batch->eps, NULL, send);
 }
 
+// Several Reader groups can resolve to the same output table within one submit.
+typedef struct {
+  int32_t group;
+  int32_t submit;
+} SStreamCreatePosition;
+
+typedef struct {
+  int32_t            vgId;
+  SSHashObj*         byName;
+  SSubmitReq2        req;
+  SArray*            positions;
+  SStreamSubmitBatch batch;
+} SStreamCreateVg;
+
+static void destroyCreateVg(void* ptr) {
+  SStreamCreateVg* vg = ptr;
+  tDestroySubmitReq(&vg->req, TSDB_MSG_FLG_ENCODE);
+  taosArrayDestroy(vg->positions);
+  tSimpleHashCleanup(vg->byName);
+  taosMemoryFree(vg->batch.encoded);
+  releaseStreamSubmitReceipt(vg->batch.receipt);
+}
+
+static int32_t appendCreateTable(SDataInserterHandle* inserter, SStreamRunnerTask* pTask, SStreamDataInserterInfo* info,
+                                 SSHashObj* routes, int32_t pos) {
+  SStreamCreateGroup*     group = taosArrayGet(info->createGroups, pos);
+  SStreamCreateTable*     table = taosArrayGet(info->createTables, pos);
+  SStreamDataInserterInfo one = {.isAutoCreateTable = true,
+                                 .streamId = info->streamId,
+                                 .groupId = group->gid,
+                                 .tbName = table->name,
+                                 .pTagVals = table->tagVals};
+  SVgroupInfo             target = {0};
+  SBuildInsertDataInfo    data = {0};
+  int32_t                 code = 0, lino = 0;
+  TAOS_CHECK_EXIT(initInsertProcessInfo(&data, 0));
+  data.isLastBlock = true;
+  TAOS_CHECK_EXIT(buildStreamSubmitReqFromBlock(pTask, inserter, &one, NULL, NULL, &target, &data));
+  SStreamCreateVg* vg = NULL;
+  bool             inserted = false;
+  TAOS_CHECK_EXIT(
+      tSimpleHashGetOrInsert(routes, &target.vgId, sizeof(target.vgId), sizeof(*vg), (void**)&vg, &inserted));
+  if (inserted) {
+    vg->vgId = target.vgId;
+    vg->batch.eps = target.epSet;
+    vg->byName = tSimpleHashInit(8, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BINARY));
+    vg->positions = taosArrayInit(8, sizeof(SStreamCreatePosition));
+    vg->req.aSubmitTbData = taosArrayInit(8, sizeof(SSubmitTbData));
+  }
+  if (!vg->byName || !vg->positions || !vg->req.aSubmitTbData) TAOS_CHECK_EXIT(TSDB_CODE_OUT_OF_MEMORY);
+  // Keep the first create and its tags. Publishing the same existing UID twice in one WAL record
+  // would prevent a raw subscriber from advancing. Each group still needs its own cache and result.
+  const char*           name = data.pTbData.pCreateTbReq->name;
+  const int32_t*        index = tSimpleHashGet(vg->byName, name, strlen(name));
+  SStreamCreatePosition position = {.group = pos,
+                                    .submit = index ? *index : (int32_t)taosArrayGetSize(vg->req.aSubmitTbData)};
+  if (!taosArrayPush(vg->positions, &position)) TAOS_CHECK_EXIT(terrno);
+  if (index) goto _exit;
+  if (!taosArrayPush(vg->req.aSubmitTbData, &data.pTbData)) {
+    taosArrayPop(vg->positions);
+    TAOS_CHECK_EXIT(terrno);
+  }
+  code = tSimpleHashPut(vg->byName, name, strlen(name), &position.submit, sizeof(position.submit));
+  if (!code) return TSDB_CODE_SUCCESS;
+  taosArrayPop(vg->req.aSubmitTbData);
+  taosArrayPop(vg->positions);
+_exit:
+  tDestroySubmitTbData(&data.pTbData, TSDB_MSG_FLG_ENCODE);
+  return code;
+}
+
+static int32_t saveCreateResult(SDataInserterHandle* inserter, SStreamDataInserterInfo* info, const SStreamCreateVg* vg,
+                                SStreamCreateGroup* group, const SVCreateTbRsp* result, int32_t submitCode) {
+  if (result->code && result->code != TSDB_CODE_TDB_TABLE_ALREADY_EXIST) return result->code;
+  const STableMetaRsp* meta = result->pMeta;
+  if (!meta) return submitCode ? submitCode : TSDB_CODE_INVALID_MSG;
+  const SSubmitTbData* data = taosArrayGet(vg->req.aSubmitTbData, result->index);
+  if (!meta->tuid || meta->vgId != vg->vgId || (data->suid && data->suid != meta->suid) ||
+      (meta->tbName[0] && (!data->pCreateTbReq || strcmp(meta->tbName, data->pCreateTbReq->name) != 0)))
+    return TSDB_CODE_INVALID_MSG;
+  SStreamDataInserterInfo one = {.streamId = info->streamId, .groupId = group->gid};
+  int8_t                  type = inserter->pParam->streamInserterParam->tbType;
+  if (submitCode == TSDB_CODE_TDB_TABLE_ALREADY_EXIST || submitCode == TSDB_CODE_TDB_INVALID_TABLE_SCHEMA_VER ||
+      result->code == TSDB_CODE_TDB_TABLE_ALREADY_EXIST) {
+    TAOS_CHECK_RETURN(checkAndSaveCreateGrpTableInfo(result, inserter, &one));
+  } else {
+    TAOS_CHECK_RETURN(updateInsertGrpTableInfo(&one, result, type));
+  }
+  group->uid = meta->tuid;
+  return TSDB_CODE_SUCCESS;
+}
+
+static void consumeCreateReply(SDataInserterHandle* inserter, SStreamDataInserterInfo* info, const SStreamCreateVg* vg,
+                               int32_t code) {
+  SStreamSubmitReceipt* receipt = vg->batch.receipt;
+  size_t                count = taosArrayGetSize(vg->req.aSubmitTbData);
+  SDecoder              decoder = {0};
+  SSubmitRsp2           rsp = {0};
+  const SVCreateTbRsp*  results[STREAM_CREATE_TABLE_BATCH_SIZE] = {0};
+  // The vnode reserves an indexed result before creating each table and can stop at the first error.
+  bool    stoppedAtTable = false;
+  int32_t lastIndex = -1;
+  if (receipt && receipt->reply.pData && receipt->reply.len > 0) {
+    tDecoderInit(&decoder, receipt->reply.pData, receipt->reply.len);
+    int32_t rc = tDecodeSSubmitRsp2(&decoder, &rsp);
+    if (rc) code = rc;
+    bool allAcknowledged = taosArrayGetSize(rsp.aCreateTbRsp) == count;
+    for (size_t i = 0; i < taosArrayGetSize(rsp.aCreateTbRsp); ++i) {
+      const SVCreateTbRsp* result = taosArrayGet(rsp.aCreateTbRsp, i);
+      if (result->index < 0 || result->index >= count || results[result->index]) {
+        code = TSDB_CODE_INVALID_MSG;
+        stoppedAtTable = false;
+        memset(results, 0, sizeof(results));
+        break;
+      }
+      results[result->index] = result;
+      lastIndex = TMAX(lastIndex, result->index);
+      if (result->code || !result->pMeta) allAcknowledged = false;
+      if (code && (result->code == code || (!result->code && !result->pMeta))) stoppedAtTable = true;
+    }
+    // An unexplained submit failure is not a confirmation, even with a full list of metadata.
+    if (allAcknowledged && code && code != TSDB_CODE_TDB_TABLE_ALREADY_EXIST &&
+        code != TSDB_CODE_TDB_INVALID_TABLE_SCHEMA_VER) {
+      lastIndex = -1;
+      memset(results, 0, sizeof(results));
+    }
+  }
+  // Only the stopping table inherits the submit error. Earlier creates may have identity-only metadata.
+  bool    partial = stoppedAtTable || (lastIndex >= 0 && code == TSDB_CODE_TDB_TABLE_ALREADY_EXIST);
+  int32_t missing = partial ? TSDB_CODE_MSG_NOT_PROCESSED : code;
+  bool    invalidateRoute = false;
+  for (size_t i = 0; i < taosArrayGetSize(vg->positions); ++i) {
+    const SStreamCreatePosition* position = taosArrayGet(vg->positions, i);
+    SStreamCreateGroup*          group = taosArrayGet(info->createGroups, position->group);
+    int32_t                      index = position->submit;
+    group->uid = 0;
+    group->code = results[index]
+                      ? saveCreateResult(inserter, info, vg, group, results[index], index == lastIndex ? code : 0)
+                      : (missing && index > lastIndex ? missing : TSDB_CODE_INVALID_MSG);
+    invalidateRoute |= group->code == TSDB_CODE_VND_INVALID_VGROUP_ID || group->code == TSDB_CODE_VND_HASH_MISMATCH;
+  }
+  if (invalidateRoute) rmDbVgInfoFromCache(inserter->pParam->streamInserterParam->dbFName);
+  tDestroySSubmitRsp2(&rsp, TSDB_MSG_FLG_DECODE);
+  tDecoderClear(&decoder);
+}
+
+#ifdef BUILD_TEST
+void dataInserterTestConsumeCreateReply(SStreamDataInserterInfo* info, SArray* positions, SArray* tables, int32_t vgId,
+                                        SDataBuf* reply, int32_t code, SStreamInserterParam* stream) {
+  SInserterParam       param = {.streamInserterParam = stream};
+  SDataInserterHandle  inserter = {.pParam = &param};
+  SStreamSubmitReceipt receipt = {.reply = *reply};
+  SStreamCreateVg      vg = {.vgId = vgId, .req.aSubmitTbData = tables, .batch.receipt = &receipt};
+  vg.positions = taosArrayInit_s(sizeof(SStreamCreatePosition), taosArrayGetSize(positions));
+  for (int32_t i = 0; i < taosArrayGetSize(positions); ++i) {
+    SStreamCreatePosition* pos = taosArrayGet(vg.positions, i);
+    pos->group = i;
+    pos->submit = *(int32_t*)taosArrayGet(positions, i);
+  }
+  consumeCreateReply(&inserter, info, &vg, code);
+  taosArrayDestroy(vg.positions);
+}
+#endif
+
+static int32_t putStreamCreateBatch(SDataInserterHandle* inserter, SStreamRunnerTask* pTask,
+                                    SStreamDataInserterInfo* info) {
+  SStreamResultWait* wait = info->resultWait;
+  size_t             count = taosArrayGetSize(info->createGroups);
+  if (!wait || !count || count > STREAM_CREATE_TABLE_BATCH_SIZE) return TSDB_CODE_INVALID_PARA;
+  SSHashObj*       routes = wait->sinkState;
+  SStreamCreateVg* vg = NULL;
+  int32_t          iter = 0;
+  if (wait->cancelled || taosHasRWWFlag(&pTask->task.entryLock)) {
+    // A receipt can become ready while the snode is trying to enqueue a continuation.
+    while (routes && (vg = tSimpleHashIterate(routes, vg, &iter))) {
+      SStreamSubmitReceipt* receipt = vg->batch.receipt;
+      if (receipt && atomic_val_compare_exchange_32(&receipt->ready, 0, 0)) {
+        consumeCreateReply(inserter, info, vg, receipt->code);
+      } else if (!receipt && vg->batch.encoded) {
+        consumeCreateReply(inserter, info, vg, TSDB_CODE_MSG_NOT_PROCESSED);
+      }
+    }
+    tSimpleHashCleanup(routes);
+    wait->sinkState = NULL;
+    return TSDB_CODE_STREAM_EXEC_CANCELLED;
+  }
+  if (!routes) {
+    if (taosArrayGetSize(info->createTables) != count) return TSDB_CODE_INVALID_PARA;
+    routes = tSimpleHashInit(8, taosGetDefaultHashFunction(TSDB_DATA_TYPE_INT));
+    if (!routes) return terrno;
+    tSimpleHashSetFreeFp(routes, destroyCreateVg);
+    wait->sinkState = routes;
+    for (int32_t i = 0; i < count; ++i) {
+      SStreamCreateGroup* group = taosArrayGet(info->createGroups, i);
+      if (!group->code) group->code = appendCreateTable(inserter, pTask, info, routes, i);
+    }
+    while ((vg = tSimpleHashIterate(routes, vg, &iter))) {
+      if (!taosArrayGetSize(vg->positions)) continue;
+      SStreamSubmitBatch* batch = &vg->batch;
+      int32_t             code = submitReqToMsg(vg->vgId, 1, &vg->req, &batch->encoded, &batch->len);
+      if (!code && info->resultAdmission) {
+        code = tAttachStreamResultAdmission(&batch->encoded, &batch->len, info->resultAdmission);
+      }
+      if (code) {
+        taosMemoryFreeClear(batch->encoded);
+        consumeCreateReply(inserter, info, vg, code);
+      }
+    }
+  }
+  // TIME_ALIGN validates each target against the same Readers. Keep one check outstanding per Runner
+  // batch, retaining its encoded submit across admission waits. Ordinary targets still run in parallel.
+  bool    pending = false;
+  bool    timed = info->createStartUs != 0;
+  int64_t timeout = (int64_t)tsReadTimeout * MICROSECOND_PER_SECOND;
+  // Keep two seconds for the outer reply. Only sequential TIME_ALIGN checks need the earlier send cutoff.
+  int64_t replyLimit = timeout - 2 * MICROSECOND_PER_SECOND;
+  int64_t sendLimit = info->resultAdmission ? timeout / 2 : replyLimit;
+  iter = 0;
+  while ((vg = tSimpleHashIterate(routes, vg, &iter))) {
+    SStreamSubmitBatch* batch = &vg->batch;
+    if (!batch->receipt && !batch->encoded) continue;
+    int64_t elapsed = timed ? streamTaskGetMonotonicUs() - info->createStartUs : 0;
+    bool    defer = timed && elapsed >= sendLimit;
+    if (!batch->receipt) {
+      if (defer) {
+        consumeCreateReply(inserter, info, vg, TSDB_CODE_MSG_NOT_PROCESSED);
+        continue;
+      }
+      int32_t code = sendStreamSubmitBatch(inserter->pParam->readHandle->pMsgCb->clientRpc, batch);
+      ST_TASK_DLOG("precreate submit vgid:%d groups:%zu code:%d tables:%zu", vg->vgId, taosArrayGetSize(vg->positions),
+                   code, taosArrayGetSize(vg->req.aSubmitTbData));
+      if (code || !info->resultAdmission) taosMemoryFreeClear(batch->encoded);
+      if (code) {
+        releaseStreamSubmitReceipt(batch->receipt);
+        batch->receipt = NULL;
+        consumeCreateReply(inserter, info, vg, code);
+        continue;
+      }
+    }
+    SStreamSubmitReceipt* receipt = batch->receipt;
+    if (!receipt) continue;
+    if (!atomic_val_compare_exchange_32(&receipt->ready, 0, 0)) {
+      if (timed && elapsed >= replyLimit) {
+        // RPC owns a separate reference. A late callback must not touch the returned group results.
+        releaseStreamSubmitReceipt(receipt);
+        batch->receipt = NULL;
+        consumeCreateReply(inserter, info, vg, TSDB_CODE_RPC_TIMEOUT);
+        continue;
+      }
+      wait->delayMs = 1;
+      if (info->resultAdmission) return TSDB_CODE_ACTION_IN_PROGRESS;
+      pending = true;
+      continue;
+    }
+    if (info->resultAdmission && !defer && receipt->code == TSDB_CODE_NEED_RETRY && !receipt->reply.len) {
+      releaseStreamSubmitReceipt(receipt);
+      batch->receipt = NULL;
+      batch->backoffMs = batch->backoffMs ? TMIN(2 * batch->backoffMs, 1000) : 50;
+      wait->delayMs = batch->backoffMs;
+      return TSDB_CODE_ACTION_IN_PROGRESS;
+    }
+    consumeCreateReply(inserter, info, vg, receipt->code);
+    taosMemoryFreeClear(batch->encoded);
+    releaseStreamSubmitReceipt(receipt);
+    batch->receipt = NULL;
+  }
+  if (pending) return TSDB_CODE_ACTION_IN_PROGRESS;
+  tSimpleHashCleanup(routes);
+  wait->sinkState = NULL;
+  return TSDB_CODE_SUCCESS;
+}
+
 static void discardStreamSubmitBatch(SStreamResultWait* wait) {
   SStreamSubmitBatch* batch = wait ? wait->sinkState : NULL;
   if (!batch) return;
@@ -3059,6 +3316,11 @@ static int32_t putStreamDataBlockWithProducerImpl(SDataSinkHandle* pHandle, int3
   }
   if (pInserter->explain) return 0;
   SStreamDataInserterInfo* info = pInput->pStreamDataInserterInfo;
+  if (info->createGroups) {
+    code = putStreamCreateBatch(pInserter, pTask, info);
+    if (!code) *pContinue = true;
+    return code;
+  }
   SStreamResultWait*       wait = info->resultWait;
   SStreamSubmitBatch*      batch = wait ? wait->sinkState : NULL;
   bool                     retriedSchema = batch && batch->retriedSchema;

@@ -140,6 +140,7 @@ typedef enum {
   STREAM_RUNNER_ACQUIRE_OBSERVER,
   // Appended: inserting above would renumber the members dev already has.
   STREAM_RUNNER_ACQUIRE_ABORT_FETCH,
+  STREAM_RUNNER_ACQUIRE_ALIGNED_PRECREATE,
 } EStreamRunnerAcquireMode;
 
 static void stRunnerRecordBlocking(void* param, bool blocking) {
@@ -577,11 +578,12 @@ static int32_t stRunnerTaskAcquireExec(SStreamRunnerTask* pTask, int32_t execId,
     return code;
   }
   ST_TASK_DLOG("get task exec with execId:%d mode:%d", execId, mode);
-  if (mode == STREAM_RUNNER_ACQUIRE_BRAND_NEW || mode == STREAM_RUNNER_ACQUIRE_LEGACY_FREE_REUSE) {
+  bool brandNew = mode == STREAM_RUNNER_ACQUIRE_BRAND_NEW || mode == STREAM_RUNNER_ACQUIRE_ALIGNED_PRECREATE;
+  if (brandNew || mode == STREAM_RUNNER_ACQUIRE_LEGACY_FREE_REUSE) {
     SListNode* pNode = tdListGetHead(pMgr->pFreeExecs);
     while (pNode) {
       SStreamRunnerTaskExecution* pExec = (SStreamRunnerTaskExecution*)pNode->data;
-      if ((execId == -1 && mode == STREAM_RUNNER_ACQUIRE_BRAND_NEW) || pExec->runtimeInfo.execId == execId) {
+      if ((execId == -1 && brandNew) || pExec->runtimeInfo.execId == execId) {
         if (pExec->pGroupedContinuation != NULL) {
           code = TSDB_CODE_STREAM_TASK_IVLD_STATUS;
           goto _exit;
@@ -595,7 +597,12 @@ static int32_t stRunnerTaskAcquireExec(SStreamRunnerTask* pTask, int32_t execId,
       pNode = pNode->dl_next_;
     }
   }
-  const bool recoverPendingAbort = mode == STREAM_RUNNER_ACQUIRE_BRAND_NEW && execId != -1;
+  // An earlier timed-out dispatch can still own the only replica. Let the Trigger back off.
+  if (mode == STREAM_RUNNER_ACQUIRE_ALIGNED_PRECREATE && listNEles(pMgr->pRunningExecs)) {
+    code = TSDB_CODE_STREAM_INPUTQ_FULL;
+    goto _exit;
+  }
+  const bool recoverPendingAbort = brandNew && execId != -1;
   if (recoverPendingAbort || mode == STREAM_RUNNER_ACQUIRE_RETAINED_CONTINUATION ||
       mode == STREAM_RUNNER_ACQUIRE_ABORT_FETCH) {
     SListNode* pNode = tdListGetHead(pMgr->pRunningExecs);
@@ -1288,6 +1295,59 @@ static uint64_t stRunnerCountNotificationRows(const SStreamRunnerTask* pTask, co
     }
   }
   return rows;
+}
+
+static void stRunnerFreeCreateTable(void* ptr) {
+  SStreamCreateTable* table = ptr;
+  taosArrayDestroyEx(table->tagVals, stRunnerFreeTagInfo);
+}
+
+static int32_t stRunnerPrecreate(SStreamRunnerTask* pTask, SStreamRunnerTaskExecution* exec, SSTriggerCalcRequest* req,
+                                 SStreamRunnerResultState* frame) {
+  if (!frame->wait || pTask->notification.calcNotifyOnly) return TSDB_CODE_INVALID_MSG;
+  SStreamDataInserterInfo* insert = &frame->insert;
+  if (!frame->writing) {
+    *insert =
+        (SStreamDataInserterInfo){.streamId = pTask->task.streamId,
+                                  .resultAdmission = exec->resultAdmission.roundId ? &exec->resultAdmission : NULL,
+                                  .resultWait = frame->wait,
+                                  .createGroups = req->createGroups,
+                                  .createStartUs = req->resultStartMonoUs};
+    size_t count = taosArrayGetSize(req->createGroups);
+    insert->createTables = taosArrayInit_s(sizeof(SStreamCreateTable), count);
+    if (!insert->createTables) return terrno;
+    SStreamRuntimeFuncInfo* runtime = &exec->runtimeInfo.funcInfo;
+    SArray*                 savedValues = runtime->pStreamPartColVals;
+    for (size_t i = 0; i < count; ++i) {
+      SStreamCreateGroup* group = taosArrayGet(req->createGroups, i);
+      SStreamCreateTable* table = taosArrayGet(insert->createTables, i);
+      runtime->groupId = group->gid;
+      runtime->rollupTbCount = group->rollupTbCount;
+      runtime->pStreamPartColVals = group->groupColVals;
+      if (pTask->output.outTblType == TSDB_NORMAL_TABLE && exec->tbname[0]) {
+        tstrncpy(table->name, exec->tbname, sizeof(table->name));
+      } else {
+        group->code = streamCalcOutputTbName(pTask->pSubTableExpr, table->name, runtime);
+      }
+      if (!group->code) group->code = stRunnerInitTbTagVal(pTask, exec, &table->tagVals);
+      runtime->pStreamPartColVals = savedValues;
+      tDestroyStreamCreateGroup(group);
+    }
+    runtime->groupId = req->gid;
+    runtime->rollupTbCount = req->rollupTbCount;
+    frame->writing = true;
+  }
+  if (stRunnerTaskWaitQuit(pTask)) frame->wait->cancelled = true;
+  SInputData input = {.pStreamDataInserterInfo = insert, .pTask = pTask};
+  bool       cont = false;
+  int32_t    code = dsPutDataBlock(exec->pSinkHandle, &input, &cont);
+  // On re-entry the sink owns the encoded submits and their position maps.
+  taosArrayDestroyEx(insert->createTables, stRunnerFreeCreateTable);
+  insert->createTables = NULL;
+  if (code == TSDB_CODE_ACTION_IN_PROGRESS) return code;
+  frame->writing = false;
+  if (!code) frame->createTable = false;
+  return code;
 }
 
 static int32_t stRunnerOutputBlock(SStreamRunnerTask* pTask, SStreamRunnerTaskExecution* pExec, SSDataBlock* pBlock,
@@ -2911,6 +2971,7 @@ static int32_t stRunnerExecuteRequest(SStreamRunnerTask* pTask, SSTriggerCalcReq
   tDestroySStreamRunnerFetchBatch(&pReq->outBatch);
   pReq->outFinished = true;
   pReq->vtableRetryStartWins = pReq->vtableCompletedWins;
+  if (pReq->createGroups && (!pTask->topTask || !pReq->brandNew)) return TSDB_CODE_INVALID_MSG;
   const bool legacyCreateOnly = stRunnerIsLegacyCreateOnlyRequest(pReq);
   const bool canonicalCreateOnly = stRunnerIsCanonicalCreateOnlyRequest(pReq);
   ST_TASK_DLOG("[runner calc]start, gid:%" PRId64 ", topTask: %d, brandNew:%d", pReq->gid, pTask->topTask, pReq->brandNew);
@@ -2944,12 +3005,15 @@ static int32_t stRunnerExecuteRequest(SStreamRunnerTask* pTask, SSTriggerCalcReq
     stateLockHeld = true;
   }
   acquireMode = pReq->brandNew ? STREAM_RUNNER_ACQUIRE_BRAND_NEW : STREAM_RUNNER_ACQUIRE_RETAINED_CONTINUATION;
+  if (pReq->createGroups && pReq->resultAdmission.roundId && pReq->execId == -1)
+    acquireMode = STREAM_RUNNER_ACQUIRE_ALIGNED_PRECREATE;
   code = stRunnerTaskAcquireExec(pTask, pReq->execId, acquireMode, &pExec);
   if (code != TSDB_CODE_SUCCESS && !pReq->brandNew && !pReq->isMultiGroupCalc) {
     acquireMode = STREAM_RUNNER_ACQUIRE_LEGACY_FREE_REUSE;
     code = stRunnerTaskAcquireExec(pTask, pReq->execId, acquireMode, &pExec);
   }
   if (stateLockHeld) TAOS_UNUSED(taosThreadMutexUnlock(&pTask->execMgr.stateLock));
+  if (code == TSDB_CODE_STREAM_INPUTQ_FULL) return code;
   if (code == TSDB_CODE_SUCCESS && pReq->brandNew && pExec->fetchAbortPending) {
     ST_TASK_DLOG("new runner calculation recovering pending fetch abort, execId:%d", pReq->execId);
     code = stRunnerResetTaskExec(pTask, pExec, true);
@@ -3516,7 +3580,9 @@ static int32_t stRunnerExecuteRequest(SStreamRunnerTask* pTask, SSTriggerCalcReq
     if (pTask->topTask && frame->createTable) {
       frame->step = RESULT_CREATE_ONLY;
     createOnly:
-      code = stRunnerOutputBlock(pTask, pExec, NULL, &frame->createTable, &frame->failureClassified);
+      code = pReq->createGroups
+                 ? stRunnerPrecreate(pTask, pExec, pReq, frame)
+                 : stRunnerOutputBlock(pTask, pExec, NULL, &frame->createTable, &frame->failureClassified);
       if (code != TSDB_CODE_SUCCESS) {
         lino = __LINE__;
       } else if (frame->createTable) {
@@ -3778,7 +3844,7 @@ _cleanup:
     const SStreamTimeAlignRequestStats* pStats = &pExec->runtimeInfo.timeAlignStats;
     int32_t completed = TMAX(0, TMIN(pExec->runtimeInfo.funcInfo.curOutIdx, frame->winNum) - frame->firstWinIdx);
     uint64_t avgCalcUs = completed > 0 ? frame->completedCalcDurationUs / (uint64_t)completed : 0;
-    int64_t requestWallStartUs = pReq->timeAlignStartMonoUs > 0 ? pReq->timeAlignStartMonoUs : requestStartMonoUs;
+    int64_t  requestWallStartUs = pReq->resultStartMonoUs > 0 ? pReq->resultStartMonoUs : requestStartMonoUs;
     ST_TASK_ILOG(
         "record=time_align_request stream_id=%" PRIx64 " task_id=%" PRIx64 " session_id=%" PRId64
         " gid=%" PRId64 " round_id=%" PRIu64 " code=%d window_count=%d source_reset_count=%" PRIu64
@@ -3863,7 +3929,7 @@ _cleanup:
 }
 
 int32_t stRunnerTaskExecute(SStreamRunnerTask* task, SSTriggerCalcRequest* req, int64_t start) {
-  if (task && req && task->topTask && req->brandNew && req->resultAdmission.roundId) {
+  if (task && req && task->topTask && req->brandNew && (req->resultAdmission.roundId || req->createGroups)) {
     // Direct callers use the synchronous API. The snode schedules these same steps on its runner queue.
     SStreamResultWait wait = {0};
     int32_t           code = stRunnerTaskExecuteResumable(task, req, start, &wait);
@@ -3879,7 +3945,8 @@ int32_t stRunnerTaskExecute(SStreamRunnerTask* task, SSTriggerCalcRequest* req, 
 
 int32_t stRunnerTaskExecuteResumable(SStreamRunnerTask* task, SSTriggerCalcRequest* req, int64_t start,
                                      SStreamResultWait* wait) {
-  if (!task || !req || !wait || !task->topTask || !req->resultAdmission.roundId) return TSDB_CODE_INVALID_PARA;
+  if (!task || !req || !wait || !task->topTask || (!req->resultAdmission.roundId && !req->createGroups))
+    return TSDB_CODE_INVALID_PARA;
   SStreamRunnerResultState* state = wait->runnerState;
   if (!state) {
     if (wait->cancelled || stRunnerTaskWaitQuit(task)) return TSDB_CODE_STREAM_EXEC_CANCELLED;

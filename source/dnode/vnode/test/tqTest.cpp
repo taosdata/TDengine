@@ -40,10 +40,11 @@
 
 SDmNotifyHandle dmNotifyHdl = {}; // zero-init (state = 0)
 
-#include "tq.h"
 #include "executor.h"
+#include "meta.h"
 #include "stub.h"
 #include "tdatablock.h"
+#include "tq.h"
 int main(int argc, char **argv) {
   testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();
@@ -373,6 +374,163 @@ TEST(testCase, replay_success_publishes_next_block_after_response_is_ready) {
   blockDataDestroy(replayReadBlocks[0]);
   blockDataDestroy(replayReadBlocks[1]);
   resetReplayTestState();
+}
+
+TEST(testCase, only_meta_timeout_after_ordinary_write_delivers_pending_creates_once) {
+  static std::atomic<int64_t>     now{0};
+  static int64_t                  writeVersion;
+  static int64_t                  nextOffset;
+  static int32_t                  emptyReplies;
+  static std::vector<std::string> names;
+  Stub                            stub;
+  stub.set(
+      taosClockGetTime, +[](int, struct timespec* ts) -> int32_t {
+        ts->tv_sec = now;
+        ts->tv_nsec = 0;
+        return 0;
+      });
+  stub.set(
+      walFetchHead, +[](SWalReader* reader, int64_t ver) {
+        reader->pHead->head.version = ver;
+        reader->pHead->head.msgType = TDMT_VND_SUBMIT;
+        return TSDB_CODE_SUCCESS;
+      });
+  stub.set(
+      walFetchBody, +[](SWalReader* reader) -> int32_t {
+        auto&         head = reader->pHead->head;
+        SSubmitTbData tables[2] = {};
+        SVCreateTbReq creates[2] = {};
+        STag          tag = {};
+        tag.len = sizeof(tag);
+        SArray rows = {};
+        SRow   row = {};
+        row.len = sizeof(row);
+        row.ts = 42;
+        SRow*  ptr = &row;
+        SArray items = {};
+        items.pData = tables;
+        items.elemSize = sizeof(tables[0]);
+        items.size = items.capacity = head.version == writeVersion || writeVersion == 3 ? 1 : 2;
+        for (size_t i = 0; i < items.size; ++i) {
+          tables[i].aRowP = &rows;
+          tables[i].uid = 100 + head.version + i;
+          if (head.version == writeVersion) {
+            // One existing-table write, with no create request. Only this read takes the poll past its deadline.
+            ++now;
+            rows.pData = &ptr;
+            rows.size = rows.capacity = 1;
+            rows.elemSize = sizeof(ptr);
+            continue;
+          }
+          creates[i].type = TSDB_CHILD_TABLE;
+          creates[i].flags = TD_CREATE_SUB_TB_IN_STREAM;
+          creates[i].name = const_cast<char*>(tables[i].uid == 101 ? "A" : "B");
+          creates[i].uid = tables[i].uid;
+          creates[i].ctb.stbName = const_cast<char*>("out");
+          creates[i].ctb.suid = tables[i].suid = 88;
+          creates[i].ctb.pTag = reinterpret_cast<uint8_t*>(&tag);
+          tables[i].flags = SUBMIT_REQ_AUTO_CREATE_TABLE | SUBMIT_REQ_ONLY_CREATE_TABLE;
+          tables[i].pCreateTbReq = &creates[i];
+        }
+        SSubmitReq2 submit = {};
+        submit.aSubmitTbData = &items;
+        SEncoder enc = {};
+        tEncoderInit(&enc, reinterpret_cast<uint8_t*>(head.body) + sizeof(SSubmitReq2Msg), 1024);
+        int32_t code = tEncodeSubmitReq(&enc, &submit);
+        head.bodyLen = sizeof(SSubmitReq2Msg) + enc.pos;
+        tEncoderClear(&enc);
+        return code;
+      });
+  stub.set(metaRLock, +[](SMeta*) {});
+  stub.set(metaULock, +[](SMeta*) {});
+  stub.set(tdbTbGet, +[](TTB*, const void*, int, void**, int*) { return TSDB_CODE_SUCCESS; });
+  stub.set(metaGetTableCreateTime, +[](SMeta*, tb_uid_t, int) -> int64_t { return INT64_MAX; });
+  stub.set(
+      tqSendDataRsp, +[](STqHandle*, const SRpcMsg*, const SMqPollReq*, SMqDataRsp* rsp, int32_t, int32_t) {
+        ++emptyReplies;
+        EXPECT_EQ(0, rsp->blockNum);
+        nextOffset = rsp->rspOffset.version;
+        return TSDB_CODE_SUCCESS;
+      });
+  stub.set(
+      tmsgSendRsp, +[](SRpcMsg* msg) {
+        auto* head = static_cast<SMqRspHead*>(msg->pCont);
+        ASSERT_EQ(TMQ_MSG_TYPE__POLL_BATCH_META_RSP, head->mqMsgType);
+        SMqBatchMetaRsp batch = {};
+        SDecoder        dec = {};
+        tDecoderInit(&dec, reinterpret_cast<uint8_t*>(head + 1), msg->contLen - sizeof(*head));
+        ASSERT_EQ(0, tDecodeSTqOffsetVal(&dec, &batch.rspOffset));
+        ASSERT_EQ(0, tDecodeMqBatchMetaRsp(&dec, &batch));
+        tDecoderClear(&dec);
+        nextOffset = batch.rspOffset.version;
+        for (size_t i = 0; i < taosArrayGetSize(batch.batchMetaReq); ++i) {
+          auto*      raw = static_cast<uint8_t*>(taosArrayGetP(batch.batchMetaReq, i));
+          int32_t    len = *static_cast<int32_t*>(taosArrayGet(batch.batchMetaLen, i));
+          SMqMetaRsp meta = {};
+          tDecoderInit(&dec, raw + sizeof(SMqRspHead), len - sizeof(SMqRspHead));
+          ASSERT_EQ(0, tDecodeMqMetaRsp(&dec, &meta));
+          tDecoderClear(&dec);
+          ASSERT_EQ(TDMT_VND_CREATE_TABLE, meta.resMsgType);
+          SVCreateTbBatchReq req = {};
+          tDecoderInit(&dec, static_cast<uint8_t*>(meta.metaRsp) + sizeof(SMsgHead),
+                       meta.metaRspLen - sizeof(SMsgHead));
+          ASSERT_EQ(0, tDecodeSVCreateTbBatchReq(&dec, &req));
+          for (int32_t j = 0; j < req.nReqs; ++j) names.emplace_back(req.pReqs[j].name);
+          tDeleteSVCreateTbBatchReq(&req);
+          tDecoderClear(&dec);
+          tDeleteMqMetaRsp(&meta);
+        }
+        tDeleteMqBatchMetaRsp(&batch);
+        rpcFreeCont(msg->pCont);
+      });
+
+  SWal wal = {};
+  ASSERT_EQ(0, taosThreadRwlockInit(&wal.mutex, nullptr));
+  wal.vers.firstVer = 1;
+  std::vector<char> record(sizeof(SWalCkHead) + sizeof(SSubmitReq2Msg) + 1024);
+  SWalReader        walReader = {};
+  walReader.pWal = &wal;
+  walReader.pHead = reinterpret_cast<SWalCkHead*>(record.data());
+  SMeta  meta = {};
+  SVnode vnode = {};
+  vnode.pMeta = &meta;
+  STQ queue = {};
+  queue.pVnode = &vnode;
+  STqReader reader = {};
+  reader.pVnode = &vnode;
+  reader.pWalReader = &walReader;
+  STqHandle handle = {};
+  handle.pWalReader = &walReader;
+  handle.execHandle.pTqReader = &reader;
+  handle.execHandle.subType = TOPIC_SUB_TYPE__DB;
+  handle.fetchMeta = ONLY_META;
+  SMqPollReq request = {};
+  request.reqOffset.type = TMQ_OFFSET__LOG;
+  request.enableBatchMeta = 1;
+  request.minPollRows = 2;
+  request.timeout = 100;
+  SRpcMsg msg = {};
+  // Two separate creates meet the threshold. Two in one submit wait until the following write times out.
+  for (int version : {3, 2}) {
+    SCOPED_TRACE(version);
+    writeVersion = version;
+    now = 10;
+    emptyReplies = 0;
+    names.clear();
+    nextOffset = 0;
+    wal.vers.lastVer = wal.vers.commitVer = wal.vers.appliedVer = version;
+    request.reqOffset.version = 1;
+    ASSERT_EQ(0, tqExtractDataForMq(&queue, &handle, &request, &msg));
+    EXPECT_EQ(0, emptyReplies);
+    EXPECT_EQ(3, nextOffset);
+    EXPECT_EQ(std::vector<std::string>({"A", "B"}), names);
+    request.reqOffset.version = nextOffset;
+    ASSERT_EQ(0, tqExtractDataForMq(&queue, &handle, &request, &msg));
+    EXPECT_EQ(1, emptyReplies);
+    EXPECT_EQ(version + 1, nextOffset);
+    EXPECT_EQ(std::vector<std::string>({"A", "B"}), names);
+  }
+  EXPECT_EQ(0, taosThreadRwlockDestroy(&wal.mutex));
 }
 
 TEST(testCase, wal_poll_retries_from_requested_offset_after_block_failure) {

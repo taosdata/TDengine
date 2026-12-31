@@ -4747,6 +4747,11 @@ TEST_F(StreamTriggerTaskTest, AlignedStateDeployMapsRealtimeAndHistoryOutputSlot
   taosMemoryFree(msg.calcCacheScanPlan);
 }
 
+namespace {
+static std::vector<char> precreatePayload(const std::vector<int64_t>& gids, bool result,
+                                          const std::vector<int32_t>& codes, const SStreamGroupValue* value);
+}  // namespace
+
 class RealtimePipelineHarness {
  public:
   static constexpr int64_t kStreamId = 0x900;
@@ -4756,6 +4761,8 @@ class RealtimePipelineHarness {
   static constexpr int64_t kGid = 42;
   static constexpr int64_t kUid = 1001;
   static constexpr int32_t kVgId = 7;
+
+  int32_t runnerReplicas = 2;
 
   ~RealtimePipelineHarness() {
     for (auto& attempt : calcAttempts_) attempt.cleanupTransport();
@@ -4952,7 +4959,7 @@ class RealtimePipelineHarness {
         return false;
       }
       pRunner->addr.taskId = kRunnerTaskId;
-      pRunner->execReplica = 2;
+      pRunner->execReplica = runnerReplicas;
     } else {
       for (int32_t i = 0; i < runnerCount; ++i) {
         if (i > 0) {
@@ -5386,6 +5393,18 @@ class RealtimePipelineHarness {
       return TSDB_CODE_INVALID_MSG;
     }
     return processPull(index, TDMT_STREAM_TRIGGER_PULL_RSP, 0, payload, len);
+  }
+
+  int32_t respondCreatePull(const std::vector<int64_t>& gids) {
+    SStreamGroupValue tag = {};
+    tag.data.type = TSDB_DATA_TYPE_BIGINT;
+    tag.data.val = 1;
+    auto  bytes = precreatePayload(gids, false, {}, &tag);
+    void* payload = rpcMallocCont(bytes.size());
+    if (!payload) return terrno;
+    memcpy(payload, bytes.data(), bytes.size());
+    return processPull(findPull(STRIGGER_PULL_GROUP_COL_VALUE_BATCH), TDMT_STREAM_TRIGGER_PULL_RSP, 0, payload,
+                       bytes.size());
   }
 
   int32_t respondPullCode(ESTriggerPullType type, int32_t code, bool external = false) {
@@ -5822,7 +5841,16 @@ class RealtimePipelineHarness {
     SRpcMsg response = {.msgType = TDMT_STREAM_TRIGGER_CALC_RSP, .code = responseCode};
     response.info.ahandle = pAttempt->pSendInfo;
     std::vector<uint8_t> payload;
-    if (vtableCompletedWins > 0) {
+    if (pAttempt->decoded.createGroups && !responseCode) {
+      std::vector<int64_t> gids;
+      for (size_t i = 0; i < taosArrayGetSize(pAttempt->decoded.createGroups); ++i) {
+        gids.push_back(static_cast<SStreamCreateGroup*>(taosArrayGet(pAttempt->decoded.createGroups, i))->gid);
+      }
+      auto bytes = precreatePayload(gids, true, {}, nullptr);
+      payload.assign(bytes.begin(), bytes.end());
+      response.pCont = payload.data();
+      response.contLen = payload.size();
+    } else if (vtableCompletedWins > 0) {
       SSTriggerCalcResponse calcRsp = {};
       calcRsp.vtableCompletedWins = vtableCompletedWins;
       int32_t              len = tSerializeSTriggerCalcResponse(nullptr, 0, &calcRsp);
@@ -28836,6 +28864,109 @@ static bool replaceStateTimeAlignReader(RealtimePipelineHarness& harness) {
   return code == 0;
 }
 
+TEST_F(StreamNestedRealtimeTest, TimeAlignFirstBoundReplacementKeepsPrecreateAndRealtimeNotifications) {
+  RealtimePipelineHarness harness;
+  ASSERT_TRUE(harness.init(RealtimePipelinePlan::LegacyParityEvent, false, STRIGGER_EVENT_WINDOW_NONE,
+                           STRIGGER_EVENT_WINDOW_OPEN | STRIGGER_EVENT_WINDOW_CLOSE));
+  harness.task()->addOptions |= STREAM_OPTION_TIME_ALIGN | NOTIFY_ON_FAILURE_PAUSE;
+  harness.task()->task.nodeId = 1;
+  harness.task()->nodelayCreateSubtable = 1;
+  harness.retainCalcAttempts();
+  ASSERT_TRUE(harness.start());
+  ASSERT_FALSE(harness.context()->boundDetermined);
+  ASSERT_TRUE(replaceStateTimeAlignReader(harness));
+  EXPECT_EQ(nullptr, harness.context()->timeAlignRepairEnds);
+  ASSERT_TRUE(admitStateTimeAlignPage(harness, 2, 0));
+  ASSERT_EQ(0, harness.respondCreatePull({42}));
+  ASSERT_EQ(1, harness.calcAttemptCount());
+  ASSERT_EQ(0, harness.dispatchCalcAttempt(0, 0));
+  ASSERT_TRUE(harness.context()->boundDetermined);
+  ASSERT_EQ(0, harness.feedZeroRowWalCode(2));
+  ASSERT_TRUE(finishStateTimeAlignPage(harness));
+  ASSERT_TRUE(harness.dispatchSerializedRealtimeStart());
+  SSTriggerTimeAlignRoundRequest bound = {};
+  ASSERT_TRUE(harness.pendingBound(harness.reader(0)->taskId, &bound));
+  EXPECT_TRUE(bound.resumeWal);
+  ASSERT_TRUE(admitStateTimeAlignPage(harness, 3, 2000));
+  EXPECT_EQ(0, atomic_load_32(&harness.task()->timeAlignRepairs));
+  ASSERT_TRUE(harness.feedParityRows({{1000, false, 0, 1, 0}, {2000, false, 0, 0, 1}}));
+  ASSERT_TRUE(finishStateTimeAlignPage(harness));
+  EXPECT_NE(std::string::npos, gLegacyNotifyPayload.find("WINDOW_OPEN"));
+  EXPECT_NE(std::string::npos, gLegacyNotifyPayload.find("WINDOW_CLOSE"));
+}
+
+TEST_F(StreamNestedRealtimeTest, TimeAlignReplacementRebindsPendingPrecreateGroupsAfterNewBoundary) {
+  for (int slots : {1, 2}) {
+    SCOPED_TRACE(slots);
+    RealtimePipelineHarness harness;
+    harness.runnerReplicas = slots;
+    harness.retainCalcAttempts();
+    ASSERT_TRUE(harness.init(RealtimePipelinePlan::LegacyParityState, false, STRIGGER_EVENT_WINDOW_NONE,
+                             STRIGGER_EVENT_WINDOW_OPEN));
+    harness.task()->addOptions |= STREAM_OPTION_TIME_ALIGN;
+    harness.task()->task.nodeId = 1;
+    ASSERT_TRUE(startStateTimeAlignWal(harness, 3, 100));
+    auto* old = harness.context();
+    harness.task()->nodelayCreateSubtable = 1;
+    old->boundDetermined = false;
+    old->timeAlignRestart = true;
+    old->pPendingCreateTableGids = taosArrayInit_s(sizeof(SSTriggerPendingCreateTableEntry), 3);
+    ASSERT_NE(old->pPendingCreateTableGids, nullptr);
+    old->pendingCreateTableIndex = 1;
+    for (int i = 0; i < 3; ++i) {
+      auto* entry = static_cast<SSTriggerPendingCreateTableEntry*>(taosArrayGet(old->pPendingCreateTableGids, i));
+      entry->gid = 42 + i;
+      entry->pProgress =
+          const_cast<SSTriggerWalProgress*>(recoveryWalProgress(harness, RealtimePipelineHarness::kVgId));
+      entry->attemptCount = 2;
+      entry->resolved = true;
+    }
+    ASSERT_TRUE(replaceStateTimeAlignReader(harness));
+    auto* fresh = harness.context();
+    ASSERT_NE(fresh, old);
+    ASSERT_FALSE(fresh->boundDetermined);
+    EXPECT_EQ(0, harness.pendingPullCount(STRIGGER_PULL_GROUP_COL_VALUE_BATCH));
+    int64_t gid = 42;
+    TSKEY   cutoff = 100;
+    ASSERT_EQ(0, tSimpleHashPut(harness.task()->pHistoryCutoffTime, &gid, sizeof(gid), &cutoff, sizeof(cutoff)));
+    ASSERT_TRUE(admitStateTimeAlignPage(harness, 4, 110));
+    ASSERT_FALSE(fresh->boundDetermined);
+    EXPECT_EQ(0, atomic_load_32(&harness.task()->timeAlignRepairs));
+    ASSERT_NE(nullptr, fresh->timeAlignRepairEnds);
+    const auto* end = static_cast<TSKEY*>(tSimpleHashGet(fresh->timeAlignRepairEnds, &gid, sizeof(gid)));
+    ASSERT_NE(nullptr, end);
+    EXPECT_EQ(110, *end);
+    ASSERT_EQ(1, harness.pendingPullCount(STRIGGER_PULL_GROUP_COL_VALUE_BATCH));
+    ASSERT_EQ(2U, taosArrayGetSize(fresh->createPullGids));
+    auto* progress = recoveryWalProgress(harness, RealtimePipelineHarness::kVgId);
+    ASSERT_NE(progress, nullptr);
+    for (int i = 0; i < 2; ++i) {
+      auto* entry = static_cast<SSTriggerPendingCreateTableEntry*>(
+          taosArrayGet(fresh->pPendingCreateTableGids, fresh->pendingCreateTableIndex + i));
+      EXPECT_EQ(progress, entry->pProgress);
+      EXPECT_EQ(2, entry->attemptCount);
+      EXPECT_EQ(43 + i, *static_cast<int64_t*>(taosArrayGet(fresh->createPullGids, i)));
+    }
+    ASSERT_EQ(0, harness.respondCreatePull({43, 44}));
+    ASSERT_EQ(1, harness.calcAttemptCount());
+    ASSERT_EQ(0, harness.dispatchCalcAttempt(0, TSDB_CODE_STREAM_INPUTQ_FULL));
+    EXPECT_EQ(0, atomic_load_32(&harness.task()->timeAlignRepairs));
+    EXPECT_EQ(0, fresh->createBatchesInFlight);
+    for (size_t i = fresh->pendingCreateTableIndex; i < taosArrayGetSize(fresh->pPendingCreateTableGids); ++i) {
+      auto* entry = static_cast<SSTriggerPendingCreateTableEntry*>(taosArrayGet(fresh->pPendingCreateTableGids, i));
+      entry->retryAt = taosGetTimestampNs() - 1;
+    }
+    ASSERT_TRUE(harness.dispatchSerializedRealtimeStart());
+    ASSERT_EQ(2, harness.calcAttemptCount());
+    ASSERT_NE(nullptr, harness.calcAttempt(1)->decoded.createGroups);
+    EXPECT_EQ(0, atomic_load_32(&harness.task()->timeAlignRepairs));
+    ASSERT_EQ(0, harness.dispatchCalcAttempt(1, 0));
+    EXPECT_TRUE(fresh->boundDetermined);
+    EXPECT_EQ(nullptr, fresh->timeAlignRepairEnds);
+    EXPECT_EQ(1, atomic_load_32(&harness.task()->timeAlignRepairs));
+  }
+}
+
 TEST_F(StreamNestedRealtimeTest, StateTrueForTimeAlignReplacementReadsGapBeforeNewBoundary) {
   for (auto type : {TRUE_FOR_COUNT_ONLY, TRUE_FOR_DURATION_ONLY, TRUE_FOR_AND, TRUE_FOR_OR}) {
     SCOPED_TRACE(type);
@@ -47994,33 +48125,37 @@ struct CreateTableRequestState {
 
 CreateTableRequestState gCreateTableRequestState;
 
-struct NodelayGroupColPullState {
-  int32_t                    sendCalls = 0;
-  std::vector<int64_t>       gids;
-  std::vector<SMsgSendInfo*> sendInfos;
-};
-
-NodelayGroupColPullState gNodelayGroupColPullState;
-
-int32_t captureNodelayGroupColPull(const SEpSet*, SRpcMsg* pMsg) {
-  ++gNodelayGroupColPullState.sendCalls;
-  SSTriggerPullRequestUnion request = {};
-  if (pMsg->pCont != nullptr && pMsg->contLen > static_cast<int32_t>(sizeof(SMsgHead)) &&
-      tDeserializeSTriggerPullRequest(static_cast<char*>(pMsg->pCont) + sizeof(SMsgHead),
-                                      pMsg->contLen - sizeof(SMsgHead), &request) == TSDB_CODE_SUCCESS) {
-    gNodelayGroupColPullState.gids.push_back(request.groupColValueReq.gid);
-    tDestroySTriggerPullRequest(&request);
+static std::vector<char> precreatePayload(const std::vector<int64_t>& gids, bool result,
+                                          const std::vector<int32_t>& codes = {},
+                                          const SStreamGroupValue*    value = nullptr) {
+  SArray* groups = taosArrayInit_s(sizeof(SStreamCreateGroup), gids.size());
+  SArray* values = nullptr;
+  if (value) {
+    values = taosArrayInit(1, sizeof(*value));
+    taosArrayPush(values, value);
   }
-  gNodelayGroupColPullState.sendInfos.push_back(static_cast<SMsgSendInfo*>(pMsg->info.ahandle));
-  rpcFreeCont(pMsg->pCont);
-  pMsg->pCont = nullptr;
-  pMsg->info.ahandle = nullptr;
-  return TSDB_CODE_SUCCESS;
+  for (size_t i = 0; i < gids.size(); ++i) {
+    auto* item = static_cast<SStreamCreateGroup*>(taosArrayGet(groups, i));
+    item->gid = gids[i];
+    item->code = i < codes.size() ? codes[i] : 0;
+    if (result && !item->code) item->uid = 100 + i;
+    if (!result && !item->code) item->groupColVals = values;
+  }
+  int32_t len = tSerializeStreamCreateGroups(nullptr, 0, groups, -1);
+  EXPECT_GT(len, 0);
+  std::vector<char> payload(len > 0 ? len : 0);
+  EXPECT_EQ(tSerializeStreamCreateGroups(payload.data(), len, groups, -1), len);
+  taosArrayDestroy(values);
+  taosArrayDestroy(groups);
+  return payload;
 }
 
-int32_t acquireNoCreateTableRequest(SStreamTriggerTask*, int64_t, int64_t, SSTriggerCalcRequest** ppRequest) {
-  *ppRequest = nullptr;
-  return TSDB_CODE_SUCCESS;
+static std::vector<char> precreateReaderPayload(const std::vector<int64_t>& gids, int32_t code = 0,
+                                                const SStreamGroupValue* value = nullptr) {
+  SStreamGroupValue defaultTag = {};
+  defaultTag.data.type = TSDB_DATA_TYPE_BIGINT;
+  defaultTag.data.val = 1;
+  return precreatePayload(gids, false, {code}, value ? value : &defaultTag);
 }
 
 int32_t captureCreateTableRequest(const SEpSet*, SRpcMsg* pMsg) {
@@ -48100,7 +48235,10 @@ class StreamCalcRequestAdmissionCreateTableProducerTest : public ::testing::Test
     ASSERT_NE(context_.pReaderWalProgress, nullptr);
     walProgress_.pTaskAddr = static_cast<SStreamTaskAddr*>(taosArrayGet(task_.readerList, 0));
     walProgress_.pendingPulls = 1;
-    walProgress_.pullReq.base.type = STRIGGER_PULL_GROUP_COL_VALUE;
+    walProgress_.pullReq.base.type = STRIGGER_PULL_GROUP_COL_VALUE_BATCH;
+    context_.createPullGids = taosArrayInit(1, sizeof(int64_t));
+    ASSERT_NE(taosArrayPush(context_.createPullGids, &kCreateTableGroupId), nullptr);
+    walProgress_.pullReq.groupColValueReq.gids = context_.createPullGids;
     walProgress_.pullReq.base.readerTaskId = kReaderTaskId;
     walProgress_.pullReq.base.sessionId = kRealtimeSessionId;
     walProgress_.pullReq.groupColValueReq.gid = kCreateTableGroupId;
@@ -48127,7 +48265,10 @@ class StreamCalcRequestAdmissionCreateTableProducerTest : public ::testing::Test
     }
     tDestroySTriggerCalcRequest(&gCreateTableRequestState.decodedRequest);
 
-    taosArrayDestroy(context_.pPendingCreateTableGids);
+    taosArrayDestroy(context_.createPullGids);
+    taosArrayDestroyEx(context_.pPendingCreateTableGids, [](void* ptr) {
+      taosArrayDestroyEx(static_cast<SSTriggerPendingCreateTableEntry*>(ptr)->values, tDestroySStreamGroupValue);
+    });
     tSimpleHashCleanup(context_.pReaderWalProgress);
     tSimpleHashCleanup(context_.pGroupColVals);
     if (task_.pCalcNodes != nullptr) {
@@ -48169,6 +48310,9 @@ TEST_F(StreamCalcRequestAdmissionCreateTableProducerTest, NodelayCreateRequestCo
   response.msgType = TDMT_STREAM_TRIGGER_PULL_RSP;
   response.code = TSDB_CODE_SUCCESS;
   response.info.ahandle = &responseSendInfo;
+  auto payload = precreateReaderPayload({kCreateTableGroupId});
+  response.pCont = payload.data();
+  response.contLen = static_cast<int32_t>(payload.size());
 
   int64_t errorTaskId = 0;
   ASSERT_EQ(stTriggerTaskProcessRsp(&task_.task, &response, &errorTaskId), TSDB_CODE_SUCCESS);
@@ -48197,13 +48341,15 @@ TEST_F(StreamCalcRequestAdmissionCreateTableProducerTest, NodelayCreateRequestCo
   EXPECT_EQ(gCreateTableRequestState.decodedRequest.gid, kCreateTableGroupId);
   EXPECT_FALSE(gCreateTableRequestState.decodedRequest.isMultiGroupCalc);
 
-  SSTriggerCalcRequest* pPooledRequest = &pSlot->req;
-  ASSERT_EQ(stTriggerTaskReleaseRequest(&task_, &pPooledRequest, false), TSDB_CODE_SUCCESS);
-  EXPECT_EQ(nullptr, pPooledRequest);
-  SMsgSendInfo* pCalcSendInfo = gCreateTableRequestState.pCalcSendInfo;
-  destroyAhandle(pCalcSendInfo);
-  gCreateTableRequestState.pCalcSendInfo = nullptr;
-
+  ASSERT_EQ(taosArrayGetSize(gCreateTableRequestState.decodedRequest.createGroups), 1U);
+  EXPECT_FALSE(context_.boundDetermined);
+  auto results = precreatePayload({kCreateTableGroupId}, true);
+  response.msgType = TDMT_STREAM_TRIGGER_CALC_RSP;
+  response.pCont = results.data();
+  response.contLen = static_cast<int32_t>(results.size());
+  response.info.ahandle = gCreateTableRequestState.pCalcSendInfo;
+  ASSERT_EQ(stTriggerTaskProcessRsp(&task_.task, &response, &errorTaskId), TSDB_CODE_SUCCESS);
+  EXPECT_FALSE(pSlot->createTableOnly);
   EXPECT_EQ(context_.pPendingCreateTableGids, nullptr);
   EXPECT_TRUE(context_.boundDetermined);
   EXPECT_EQ(context_.status, STRIGGER_CONTEXT_IDLE);
@@ -48213,6 +48359,7 @@ class StreamTriggerNodelayResponseTest : public StreamCalcRequestAdmissionCreate
  protected:
   struct PendingResponse {
     int64_t       gid = 0;
+    std::vector<int64_t> gids;
     int32_t       vgId = 0;
     SMsgSendInfo* sendInfo = nullptr;
   };
@@ -48235,7 +48382,7 @@ class StreamTriggerNodelayResponseTest : public StreamCalcRequestAdmissionCreate
     ASSERT_NE(progress_, nullptr);
     progress_->groupColValuePullInFlight = true;
     progress_->groupColValuePullGid = kCreateTableGroupId;
-    progress_->pullType = STRIGGER_PULL_GROUP_COL_VALUE;
+    progress_->pullType = STRIGGER_PULL_GROUP_COL_VALUE_BATCH;
   }
 
   void SetRunnerSlots(int32_t slots) {
@@ -48256,8 +48403,6 @@ class StreamTriggerNodelayResponseTest : public StreamCalcRequestAdmissionCreate
     for (auto* sendInfo : extPulls_) destroyAhandle(sendInfo);
     stTestClearResultChecks(&context_);
     tSimpleHashCleanup(task_.resultDispatches);
-    taosArrayDestroyEx(context_.pPendingCreateGroupColVals, tDestroySStreamGroupValue);
-    taosArrayDestroy(context_.pPendingCreateFallbackVgIds);
     stTriggerTaskInvalidateInternalGroupIndex(&task_);
     for (SArray* array : virtualArrays_) taosArrayDestroy(array);
     tSimpleHashCleanup(task_.pOrigTableInfos);
@@ -48275,9 +48420,17 @@ class StreamTriggerNodelayResponseTest : public StreamCalcRequestAdmissionCreate
     response.sendInfo = sendInfo;
     if (msg->msgType == TDMT_STREAM_TRIGGER_PULL) {
       if (handle->paramType != STRIGGER_AHANDLE_PARAM_RESULT_VALIDATE &&
-          static_cast<SSTriggerPullRequest*>(handle->param)->type == STRIGGER_PULL_GROUP_COL_VALUE) {
-        response.gid = static_cast<SSTriggerGroupColValueRequest*>(handle->param)->gid;
+          static_cast<SSTriggerPullRequest*>(handle->param)->type == STRIGGER_PULL_GROUP_COL_VALUE_BATCH) {
+        SSTriggerPullRequestUnion decoded = {};
+        EXPECT_EQ(tDeserializeSTriggerPullRequest(static_cast<char*>(msg->pCont) + sizeof(SMsgHead),
+                                                  msg->contLen - sizeof(SMsgHead), &decoded),
+                  TSDB_CODE_SUCCESS);
+        response.gid = decoded.groupColValueReq.gid;
         response.vgId = ntohl(static_cast<SMsgHead*>(msg->pCont)->vgId);
+        for (size_t i = 0; i < taosArrayGetSize(decoded.groupColValueReq.gids); ++i) {
+          response.gids.push_back(*static_cast<int64_t*>(taosArrayGet(decoded.groupColValueReq.gids, i)));
+        }
+        tDestroySTriggerPullRequest(&decoded);
       }
       current_->pulls_.push_back(response);
     } else if (msg->msgType == TDMT_STREAM_TRIGGER_PULL_EXT) {
@@ -48287,6 +48440,14 @@ class StreamTriggerNodelayResponseTest : public StreamCalcRequestAdmissionCreate
       EXPECT_EQ(msg->msgType, TDMT_STREAM_TRIGGER_CALC);
       EXPECT_EQ(request->createTable, 1);
       response.gid = request->gid;
+      SSTriggerCalcRequest decoded = {};
+      EXPECT_EQ(tDeserializeSTriggerCalcRequest(static_cast<char*>(msg->pCont) + sizeof(SMsgHead),
+                                                msg->contLen - sizeof(SMsgHead), &decoded),
+                TSDB_CODE_SUCCESS);
+      for (size_t i = 0; i < taosArrayGetSize(decoded.createGroups); ++i) {
+        response.gids.push_back(static_cast<SStreamCreateGroup*>(taosArrayGet(decoded.createGroups, i))->gid);
+      }
+      tDestroySTriggerCalcRequest(&decoded);
       current_->creates_.push_back(response);
     }
     rpcFreeCont(msg->pCont);
@@ -48303,8 +48464,8 @@ class StreamTriggerNodelayResponseTest : public StreamCalcRequestAdmissionCreate
     response.info.ahandle = sendInfo;
     response.pCont = payload;
     response.contLen = len;
-    int64_t errorTaskId = 0;
-    return stTriggerTaskProcessRsp(&task_.task, &response, &errorTaskId);
+    errorTaskId_ = 0;
+    return stTriggerTaskProcessRsp(&task_.task, &response, &errorTaskId_);
   }
 
   int32_t RespondInitialPull(void* payload = nullptr, int32_t len = 0, SSTriggerWalProgress* progress = nullptr) {
@@ -48314,6 +48475,10 @@ class StreamTriggerNodelayResponseTest : public StreamCalcRequestAdmissionCreate
     handle.pullOwner = progress;
     SMsgSendInfo sendInfo = {};
     sendInfo.param = &handle;
+    if (progress->pullReq.base.type == STRIGGER_PULL_GROUP_COL_VALUE_BATCH) {
+      auto batch = precreateReaderPayload({kCreateTableGroupId});
+      return Dispatch(TDMT_STREAM_TRIGGER_PULL_RSP, &sendInfo, batch.data(), static_cast<int32_t>(batch.size()));
+    }
     return Dispatch(TDMT_STREAM_TRIGGER_PULL_RSP, &sendInfo, payload, len);
   }
 
@@ -48327,10 +48492,57 @@ class StreamTriggerNodelayResponseTest : public StreamCalcRequestAdmissionCreate
     return code;
   }
 
-  int32_t RespondPull(size_t index, int32_t code = TSDB_CODE_SUCCESS) {
-    return Respond(pulls_, index, TDMT_STREAM_TRIGGER_PULL_RSP, nullptr, 0, code);
+  int32_t RespondPull(size_t index, int32_t code = TSDB_CODE_SUCCESS, const SStreamGroupValue* value = nullptr) {
+    if (index >= pulls_.size()) return TSDB_CODE_INVALID_PARA;
+    if (pulls_[index].gids.empty()) return Respond(pulls_, index, TDMT_STREAM_TRIGGER_PULL_RSP, nullptr, 0, code);
+    auto payload = precreateReaderPayload(pulls_[index].gids, code, value);
+    return Respond(pulls_, index, TDMT_STREAM_TRIGGER_PULL_RSP, payload.data(), static_cast<int32_t>(payload.size()));
   }
-  int32_t RespondCreate(size_t index) { return Respond(creates_, index, TDMT_STREAM_TRIGGER_CALC_RSP); }
+
+  int32_t RespondResults(size_t index, const std::vector<int32_t>& codes) {
+    if (index >= creates_.size() || creates_[index].gids.size() != codes.size()) return TSDB_CODE_INVALID_PARA;
+    auto payload = precreatePayload(creates_[index].gids, true, codes);
+    return Respond(creates_, index, TDMT_STREAM_TRIGGER_CALC_RSP, payload.data(), static_cast<int32_t>(payload.size()));
+  }
+
+  int32_t RespondCreate(size_t index, int32_t code = TSDB_CODE_SUCCESS, size_t failed = 0) {
+    if (index >= creates_.size() || failed >= creates_[index].gids.size()) return TSDB_CODE_INVALID_PARA;
+    std::vector<int32_t> codes(creates_[index].gids.size());
+    codes[failed] = code;
+    return RespondResults(index, codes);
+  }
+
+  void EnableCreateRetry() {
+    task_.realtimeStarted = 1;
+    stub_.set(tdListAppend, +[](SList*, const void*) { return TSDB_CODE_SUCCESS; });
+  }
+
+  void WakePendingCreates() {
+    for (size_t i = context_.pendingCreateTableIndex; i < taosArrayGetSize(context_.pPendingCreateTableGids); ++i) {
+      auto* entry = static_cast<SSTriggerPendingCreateTableEntry*>(taosArrayGet(context_.pPendingCreateTableGids, i));
+      entry->retryAt = taosGetTimestampNs() - 1;
+    }
+    WakeCreateRetry();
+  }
+
+  SStreamCreateGroup* CreateGroup(size_t index, size_t pos) {
+    auto* handle = static_cast<SSTriggerAHandle*>(creates_[index].sendInfo->param);
+    auto* req = static_cast<SSTriggerCalcRequest*>(handle->param);
+    return static_cast<SStreamCreateGroup*>(taosArrayGet(req->createGroups, pos));
+  }
+
+  void WakeCreateRetry() {
+    SSTriggerCtrlRequest control = {};
+    control.type = STRIGGER_CTRL_START;
+    control.streamId = task_.task.streamId;
+    control.taskId = task_.task.taskId;
+    control.sessionId = context_.sessionId;
+    int32_t len = tSerializeSTriggerCtrlRequest(nullptr, 0, &control);
+    ASSERT_GT(len, 0);
+    std::vector<char> payload(len);
+    ASSERT_EQ(tSerializeSTriggerCtrlRequest(payload.data(), len, &control), len);
+    ASSERT_EQ(Dispatch(TDMT_STREAM_TRIGGER_CTRL, nullptr, payload.data(), len), TSDB_CODE_SUCCESS);
+  }
 
   void RespondLastTs(std::initializer_list<int64_t> uids, SSTriggerWalProgress* progress = nullptr) {
     SStreamTsResponse response = {};
@@ -48355,29 +48567,9 @@ class StreamTriggerNodelayResponseTest : public StreamCalcRequestAdmissionCreate
 
   void RespondEmptyLastTs(SSTriggerWalProgress* progress = nullptr) { RespondLastTs({}, progress); }
 
-  void RespondWithGroupValue(size_t index, const SStreamGroupValue& value) {
-    SStreamGroupInfo info = {};
-    info.gInfo = taosArrayInit(1, sizeof(value));
-    ASSERT_NE(info.gInfo, nullptr);
-    ASSERT_NE(taosArrayPush(info.gInfo, &value), nullptr);
-    ASSERT_LT(index, pulls_.size());
-    int32_t len = tSerializeSStreamGroupInfo(nullptr, 0, &info, pulls_[index].vgId);
-    ASSERT_GT(len, 0);
-    std::vector<char> payload(len);
-    ASSERT_EQ(tSerializeSStreamGroupInfo(payload.data(), len, &info, pulls_[index].vgId), len);
-    taosArrayDestroy(info.gInfo);
-    ASSERT_EQ(Respond(pulls_, index, TDMT_STREAM_TRIGGER_PULL_RSP, payload.data(), len), TSDB_CODE_SUCCESS);
-  }
+  void CheckTimeoutRetry();
 
-  void AppendGroup(int64_t gid) {
-    SSTriggerPendingCreateTableEntry entry = {};
-    entry.gid = gid;
-    entry.pProgress = progress_;
-    entry.attemptCount = 1;
-    ASSERT_NE(taosArrayPush(context_.pPendingCreateTableGids, &entry), nullptr);
-  }
-
-  void PrepareVirtualSources() {
+  void PrepareVirtualSources(int32_t groups = 2) {
     task_.isVirtualTable = true;
     task_.addOptions |= STREAM_OPTION_PRECREATE_OUTPUT_ANALYZED | STREAM_OPTION_OUTPUT_NEEDS_GROUP_VALUES;
     task_.virTableInfoReady = true;
@@ -48405,13 +48597,21 @@ class StreamTriggerNodelayResponseTest : public StreamCalcRequestAdmissionCreate
       for (int64_t virtualUid : {1002, 1001}) ASSERT_NE(taosArrayPush(info.pVtbUids, &virtualUid), nullptr);
       ASSERT_EQ(tSimpleHashPut(task_.pOrigTableInfos, &uid, sizeof(uid), &info, sizeof(info)), TSDB_CODE_SUCCESS);
     }
+    for (int64_t i = 2; i < groups; ++i) {
+      int64_t gid = kCreateTableGroupId + i;
+      ASSERT_NE(taosArrayPush(virtualArrays_[0], &gid), nullptr);
+    }
     taosArrayClear(context_.pPendingCreateTableGids);
+    taosArrayDestroy(context_.createPullGids);
+    context_.createPullGids = nullptr;
+    progress_->pullReq.groupColValueReq.gids = nullptr;
     progress_->groupColValuePullInFlight = false;
     progress_->groupColValuePullGid = 0;
     progress_->pullReq.base.type = STRIGGER_PULL_LAST_TS;
     progress_->pullType = STRIGGER_PULL_LAST_TS;
   }
 
+  int64_t                                   errorTaskId_ = 0;
   static StreamTriggerNodelayResponseTest* current_;
   SSTriggerWalProgress*                    progress_ = nullptr;
   std::vector<PendingResponse>             pulls_;
@@ -48422,55 +48622,331 @@ class StreamTriggerNodelayResponseTest : public StreamCalcRequestAdmissionCreate
 
 StreamTriggerNodelayResponseTest* StreamTriggerNodelayResponseTest::current_ = nullptr;
 
-TEST_F(StreamTriggerNodelayResponseTest, CalcResponseWaitsForCachedGroupPullBeforeAdvancing) {
-  AppendGroup(kCreateTableGroupId);
-  AppendGroup(kCreateTableGroupId + 1);
+TEST_F(StreamTriggerNodelayResponseTest, LastDispatchAloneDoesNotFinishPrecreation) {
   ASSERT_EQ(RespondInitialPull(), TSDB_CODE_SUCCESS);
   ASSERT_EQ(creates_.size(), 1U);
-  ASSERT_EQ(pulls_.size(), 1U);
+  EXPECT_FALSE(context_.boundDetermined);
   ASSERT_EQ(RespondCreate(0), TSDB_CODE_SUCCESS);
-  EXPECT_EQ(taosArrayGetSize(context_.pPendingCreateTableGids) - context_.pendingCreateTableIndex, 2U);
-  EXPECT_EQ(creates_.size(), 1U);
-  EXPECT_TRUE(progress_->groupColValuePullInFlight);
-  ASSERT_EQ(RespondPull(0), TSDB_CODE_SUCCESS);
-  ASSERT_EQ(pulls_.size(), 2U);
-  EXPECT_EQ(pulls_[1].gid, kCreateTableGroupId + 1);
-  ASSERT_EQ(RespondPull(1), TSDB_CODE_SUCCESS);
-  ASSERT_EQ(creates_.size(), 3U);
   EXPECT_TRUE(context_.boundDetermined);
-  ASSERT_EQ(RespondCreate(1), TSDB_CODE_SUCCESS);
-  ASSERT_EQ(RespondCreate(2), TSDB_CODE_SUCCESS);
 }
 
-TEST_F(StreamTriggerNodelayResponseTest, LastCachedGroupPullMustReturnBeforeInitializationFinishes) {
-  AppendGroup(kCreateTableGroupId);
-  ASSERT_EQ(RespondInitialPull(), TSDB_CODE_SUCCESS);
-  ASSERT_EQ(RespondCreate(0), TSDB_CODE_SUCCESS);
+TEST_F(StreamTriggerNodelayResponseTest, OneSlotBatchesGroupsAndWaitsForConfirmation) {
+  PrepareVirtualSources();
+  ASSERT_NO_FATAL_FAILURE(SetRunnerSlots(1));
+  ASSERT_NO_FATAL_FAILURE(RespondEmptyLastTs());
+  ASSERT_EQ(RespondPull(0), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(pulls_.size(), 1U);
+  ASSERT_EQ(creates_.size(), 1U);
   EXPECT_FALSE(context_.boundDetermined);
-  EXPECT_EQ(context_.status, STRIGGER_CONTEXT_DETERMINE_BOUND);
-  EXPECT_EQ(RespondPull(0), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(RespondCreate(0), TSDB_CODE_SUCCESS);
   EXPECT_TRUE(context_.boundDetermined);
   EXPECT_EQ(context_.pPendingCreateTableGids, nullptr);
+}
+
+TEST_F(StreamTriggerNodelayResponseTest, GroupColPullHasSingleInFlightRequestPerReader) {
+  PrepareVirtualSources(2 * STREAM_CREATE_TABLE_BATCH_SIZE + 2);
+  ASSERT_NO_FATAL_FAILURE(RespondEmptyLastTs());
+  ASSERT_EQ(RespondPull(0), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(RespondPull(1), TSDB_CODE_SUCCESS);
   ASSERT_EQ(creates_.size(), 2U);
+  ASSERT_EQ(pulls_.size(), 3U);
+  ASSERT_EQ(RespondCreate(0), TSDB_CODE_SUCCESS);
   ASSERT_EQ(RespondCreate(1), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(taosArrayGetSize(context_.pPendingCreateTableGids) - context_.pendingCreateTableIndex, 2U);
+  EXPECT_EQ(pulls_.size(), 3U);
+  EXPECT_EQ(progress_->pendingPulls, 1);
+  EXPECT_TRUE(progress_->groupColValuePullInFlight);
+  EXPECT_FALSE(context_.boundDetermined);
+  ASSERT_EQ(RespondPull(2), TSDB_CODE_SUCCESS);
+  EXPECT_FALSE(progress_->groupColValuePullInFlight);
+  ASSERT_EQ(creates_.size(), 3U);
+  EXPECT_FALSE(context_.boundDetermined);
+  ASSERT_EQ(RespondCreate(2), TSDB_CODE_SUCCESS);
+  EXPECT_TRUE(context_.boundDetermined);
+}
+
+TEST_F(StreamTriggerNodelayResponseTest, SingleSlotHoldsResolvedTailUntilFirstBatchReturns) {
+  PrepareVirtualSources(STREAM_CREATE_TABLE_BATCH_SIZE + 1);
+  ASSERT_NO_FATAL_FAILURE(SetRunnerSlots(1));
+  ASSERT_NO_FATAL_FAILURE(RespondEmptyLastTs());
+  ASSERT_EQ(RespondPull(0), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(RespondPull(1), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(creates_.size(), 1U);
+  EXPECT_EQ(creates_[0].gids.size(), STREAM_CREATE_TABLE_BATCH_SIZE);
+  EXPECT_EQ(context_.createBatchesInFlight, 1);
+  EXPECT_FALSE(context_.boundDetermined);
+  ASSERT_EQ(RespondCreate(0), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(creates_.size(), 2U);
+  EXPECT_EQ(creates_[1].gids, std::vector<int64_t>({kCreateTableGroupId + STREAM_CREATE_TABLE_BATCH_SIZE}));
+  EXPECT_FALSE(context_.boundDetermined);
+  ASSERT_EQ(RespondCreate(1), TSDB_CODE_SUCCESS);
+  EXPECT_TRUE(context_.boundDetermined);
+  EXPECT_EQ(context_.createBatchesInFlight, 0);
 }
 
 TEST_F(StreamTriggerNodelayResponseTest, SlotReleaseResumesCreateAfterGroupPullHasReturned) {
-  AppendGroup(kCreateTableGroupId + 1);
-  AppendGroup(kCreateTableGroupId + 2);
-  ASSERT_EQ(RespondInitialPull(), TSDB_CODE_SUCCESS);
+  PrepareVirtualSources(2 * STREAM_CREATE_TABLE_BATCH_SIZE + 3);
+  ASSERT_NO_FATAL_FAILURE(RespondEmptyLastTs());
   ASSERT_EQ(RespondPull(0), TSDB_CODE_SUCCESS);
   ASSERT_EQ(RespondPull(1), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(RespondPull(2), TSDB_CODE_SUCCESS);
   EXPECT_FALSE(progress_->groupColValuePullInFlight);
   EXPECT_FALSE(context_.boundDetermined);
   ASSERT_EQ(creates_.size(), 2U);
-  ASSERT_EQ(RespondCreate(0), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(context_.createBatchesInFlight, 2);
+  ASSERT_EQ(RespondCreate(1), TSDB_CODE_SUCCESS);
   ASSERT_EQ(creates_.size(), 3U);
-  EXPECT_EQ(creates_[2].gid, kCreateTableGroupId + 2);
+  EXPECT_EQ(creates_[2].gid, kCreateTableGroupId + 2 * STREAM_CREATE_TABLE_BATCH_SIZE);
+  EXPECT_EQ(creates_[2].gids.size(), 3U);
+  ASSERT_EQ(RespondCreate(2), TSDB_CODE_SUCCESS);
+  EXPECT_FALSE(context_.boundDetermined);
+  ASSERT_EQ(RespondCreate(0), TSDB_CODE_SUCCESS);
   EXPECT_TRUE(context_.boundDetermined);
   EXPECT_EQ(context_.pPendingCreateTableGids, nullptr);
+}
+
+TEST_F(StreamTriggerNodelayResponseTest, PartialFailureReleasesSlotAndRetriesOnlyFailedGroupWithItsValues) {
+  PrepareVirtualSources(3);
+  ASSERT_NO_FATAL_FAILURE(SetRunnerSlots(1));
+  ASSERT_NO_FATAL_FAILURE(RespondEmptyLastTs());
+  SStreamGroupValue value = {};
+  value.data.type = TSDB_DATA_TYPE_BIGINT;
+  value.data.val = 987;
+  ASSERT_EQ(RespondPull(0, 0, &value), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(creates_.size(), 1U);
+  auto* node = static_cast<SSTriggerCalcNode*>(taosArrayGet(task_.pCalcNodes, 0));
+  EXPECT_EQ(TD_DLIST_NELES(&node->idleSlots), 0);
+  static int32_t waits;
+  waits = 0;
+  task_.realtimeStarted = 1;
+  stub_.set(
+      tdListAppend, +[](SList*, const void*) {
+        ++waits;
+        return TSDB_CODE_SUCCESS;
+      });
+  ASSERT_EQ(RespondCreate(0, TSDB_CODE_NEED_RETRY, 1), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(TD_DLIST_NELES(&node->idleSlots), 1);
+  EXPECT_EQ(context_.createBatchesInFlight, 0);
+  EXPECT_FALSE(context_.boundDetermined);
+  EXPECT_EQ(waits, 1);
+  for (int64_t i = 0; i < 3; ++i) {
+    int64_t key[] = {context_.sessionId, kCreateTableGroupId + i};
+    auto*   running = static_cast<SSTriggerGroupRunning*>(tSimpleHashGet(task_.pGroupRunning, key, sizeof(key)));
+    ASSERT_NE(running, nullptr);
+    EXPECT_EQ(running->runningRequests, 0);
+    EXPECT_EQ(running->runnerInitialized[0], i != 1);
+  }
+  ASSERT_EQ(context_.pendingCreateTableIndex, 3U);
+  ASSERT_EQ(taosArrayGetSize(context_.pPendingCreateTableGids), 4U);
+  auto* retry = static_cast<SSTriggerPendingCreateTableEntry*>(taosArrayGet(context_.pPendingCreateTableGids, 3));
+  EXPECT_EQ(retry->gid, kCreateTableGroupId + 1);
+  retry->retryAt = taosGetTimestampNs() - 1;
+  ASSERT_NO_FATAL_FAILURE(WakeCreateRetry());
+  ASSERT_EQ(creates_.size(), 2U);
+  EXPECT_EQ(pulls_.size(), 1U);
+  EXPECT_EQ(creates_[1].gids, std::vector<int64_t>({kCreateTableGroupId + 1}));
+  auto* group = CreateGroup(1, 0);
+  ASSERT_EQ(taosArrayGetSize(group->groupColVals), 1U);
+  EXPECT_EQ(static_cast<SStreamGroupValue*>(taosArrayGet(group->groupColVals, 0))->data.val, value.data.val);
+  EXPECT_FALSE(context_.boundDetermined);
   ASSERT_EQ(RespondCreate(1), TSDB_CODE_SUCCESS);
-  ASSERT_EQ(RespondCreate(2), TSDB_CODE_SUCCESS);
+  EXPECT_TRUE(context_.boundDetermined);
+  EXPECT_EQ(TD_DLIST_NELES(&node->idleSlots), 1);
+}
+
+TEST_F(StreamTriggerNodelayResponseTest, UnattemptedSuffixSurvivesTenCompatibleExistingTables) {
+  PrepareVirtualSources(11);
+  ASSERT_NO_FATAL_FAILURE(SetRunnerSlots(1));
+  ASSERT_NO_FATAL_FAILURE(RespondEmptyLastTs());
+  ASSERT_EQ(RespondPull(0), TSDB_CODE_SUCCESS);
+  EnableCreateRetry();
+  for (size_t i = 0; i < 10; ++i) {
+    ASSERT_EQ(creates_.size(), i + 1);
+    ASSERT_EQ(creates_[i].gids.size(), 11U - i);
+    EXPECT_EQ(creates_[i].gids.front(), kCreateTableGroupId + i);
+    std::vector<int32_t> codes(11 - i, TSDB_CODE_MSG_NOT_PROCESSED);
+    codes[0] = TSDB_CODE_SUCCESS;
+    ASSERT_EQ(RespondResults(i, codes), TSDB_CODE_SUCCESS);
+    EXPECT_FALSE(context_.boundDetermined);
+  }
+  ASSERT_EQ(creates_.size(), 11U);
+  EXPECT_EQ(creates_.back().gids, std::vector<int64_t>({kCreateTableGroupId + 10}));
+  ASSERT_EQ(RespondCreate(10), TSDB_CODE_SUCCESS);
+  EXPECT_TRUE(context_.boundDetermined);
+}
+
+TEST_F(StreamTriggerNodelayResponseTest, OrdinaryTimeoutRetriesOnlyTheUnconfirmedGroup) { CheckTimeoutRetry(); }
+
+TEST_F(StreamTriggerNodelayResponseTest, TimeAlignTimeoutRetriesOnlyTheUnconfirmedGroup) {
+  task_.addOptions |= STREAM_OPTION_TIME_ALIGN;
+  task_.triggerType = STREAM_TRIGGER_STATE;
+  task_.task.nodeId = 1;
+  context_.timeAlignRound = progress_->timeAlignRound = 1;
+  CheckTimeoutRetry();
+}
+
+void StreamTriggerNodelayResponseTest::CheckTimeoutRetry() {
+  PrepareVirtualSources(2);
+  ASSERT_NO_FATAL_FAILURE(SetRunnerSlots(1));
+  ASSERT_NO_FATAL_FAILURE(RespondEmptyLastTs());
+  ASSERT_EQ(0, RespondPull(0));
+  EnableCreateRetry();
+  auto* node = static_cast<SSTriggerCalcNode*>(taosArrayGet(task_.pCalcNodes, 0));
+  ASSERT_EQ(1U, creates_.size());
+  EXPECT_EQ(0, TD_DLIST_NELES(&node->idleSlots));
+  EXPECT_EQ(1, context_.createBatchesInFlight);
+  if (context_.timeAlignRound) EXPECT_EQ(1, tSimpleHashGetSize(task_.resultDispatches));
+  ASSERT_EQ(0, RespondResults(0, {0, TSDB_CODE_RPC_TIMEOUT}));
+  EXPECT_EQ(1, TD_DLIST_NELES(&node->idleSlots));
+  if (context_.timeAlignRound) EXPECT_EQ(0, tSimpleHashGetSize(task_.resultDispatches));
+  EXPECT_EQ(0, context_.createBatchesInFlight);
+  EXPECT_FALSE(context_.boundDetermined);
+  ASSERT_NO_FATAL_FAILURE(WakePendingCreates());
+  ASSERT_EQ(2U, creates_.size());
+  EXPECT_EQ(std::vector<int64_t>({kCreateTableGroupId + 1}), creates_[1].gids);
+  EXPECT_EQ(0, TD_DLIST_NELES(&node->idleSlots));
+  EXPECT_EQ(1, context_.createBatchesInFlight);
+  ASSERT_EQ(0, RespondCreate(1));
+  EXPECT_EQ(1, TD_DLIST_NELES(&node->idleSlots));
+  if (context_.timeAlignRound) EXPECT_EQ(0, tSimpleHashGetSize(task_.resultDispatches));
+  EXPECT_EQ(0, context_.createBatchesInFlight);
+  EXPECT_TRUE(context_.boundDetermined);
+}
+
+TEST_F(StreamTriggerNodelayResponseTest, TransactionBusyRetriesOnlyPendingTablesAndPreservesOwnershipChecks) {
+  PrepareVirtualSources(3);
+  ASSERT_NO_FATAL_FAILURE(SetRunnerSlots(1));
+  ASSERT_NO_FATAL_FAILURE(RespondEmptyLastTs());
+  ASSERT_EQ(RespondPull(0), 0);
+  EnableCreateRetry();
+  ASSERT_EQ(RespondResults(0, {0, TSDB_CODE_TXN_RESOURCE_BUSY, TSDB_CODE_MSG_NOT_PROCESSED}), 0);
+  EXPECT_EQ(0, context_.createBatchesInFlight);
+  ASSERT_EQ(1U, creates_.size());
+  ASSERT_NO_FATAL_FAILURE(WakePendingCreates());
+  ASSERT_EQ(2U, creates_.size());
+  EXPECT_EQ(creates_[1].gids, std::vector<int64_t>({kCreateTableGroupId + 1, kCreateTableGroupId + 2}));
+  EXPECT_EQ(RespondResults(1, {0, TSDB_CODE_TDB_TABLE_IN_OTHER_STABLE}), TSDB_CODE_TDB_TABLE_IN_OTHER_STABLE);
+  EXPECT_FALSE(context_.boundDetermined);
+  EXPECT_EQ(0, context_.createBatchesInFlight);
+}
+
+TEST_F(StreamTriggerNodelayResponseTest, SkippedTableKeepsItsRetryBudgetWhenTheFirstIsBusy) {
+  PrepareVirtualSources(2);
+  ASSERT_NO_FATAL_FAILURE(SetRunnerSlots(1));
+  ASSERT_NO_FATAL_FAILURE(RespondEmptyLastTs());
+  ASSERT_EQ(0, RespondPull(0));
+  EnableCreateRetry();
+  for (size_t i = 0; i < 9; ++i) {
+    ASSERT_EQ(i + 1, creates_.size());
+    ASSERT_EQ(0, RespondResults(i, {TSDB_CODE_TXN_RESOURCE_BUSY, TSDB_CODE_MSG_NOT_PROCESSED}));
+    ASSERT_NO_FATAL_FAILURE(WakePendingCreates());
+  }
+  ASSERT_EQ(10U, creates_.size());
+  ASSERT_EQ(0, RespondResults(9, {0, TSDB_CODE_TXN_RESOURCE_BUSY}));
+  EXPECT_FALSE(context_.boundDetermined);
+  EXPECT_EQ(0, context_.createBatchesInFlight);
+  ASSERT_NO_FATAL_FAILURE(WakePendingCreates());
+  ASSERT_EQ(11U, creates_.size());
+  EXPECT_EQ(creates_.back().gids, std::vector<int64_t>({kCreateTableGroupId + 1}));
+  ASSERT_EQ(0, RespondCreate(10));
+  EXPECT_TRUE(context_.boundDetermined);
+  EXPECT_EQ(0, context_.createBatchesInFlight);
+}
+
+TEST_F(StreamTriggerNodelayResponseTest, EntirelyDeferredBatchesBackOffAndStop) {
+  PrepareVirtualSources(2);
+  ASSERT_NO_FATAL_FAILURE(RespondEmptyLastTs());
+  ASSERT_EQ(0, RespondPull(0));
+  EnableCreateRetry();
+  for (size_t i = 0; i < 10; ++i) {
+    ASSERT_EQ(i + 1, creates_.size());
+    ASSERT_EQ(i == 9 ? TSDB_CODE_MSG_NOT_PROCESSED : 0,
+              RespondResults(i, {TSDB_CODE_MSG_NOT_PROCESSED, TSDB_CODE_MSG_NOT_PROCESSED}));
+    ASSERT_EQ(0, context_.createBatchesInFlight);
+    if (i != 9) ASSERT_NO_FATAL_FAILURE(WakePendingCreates());
+  }
+  EXPECT_FALSE(context_.boundDetermined);
+}
+
+TEST_F(StreamTriggerNodelayResponseTest, NoProgressStillExhaustsCreateRetries) {
+  PrepareVirtualSources();
+  ASSERT_NO_FATAL_FAILURE(RespondEmptyLastTs());
+  ASSERT_EQ(RespondPull(0), TSDB_CODE_SUCCESS);
+  EnableCreateRetry();
+  for (size_t i = 0; i < 10; ++i) {
+    int32_t cause = i % 2 == 0 ? TSDB_CODE_NEED_RETRY : TSDB_CODE_TXN_RESOURCE_BUSY;
+    ASSERT_EQ(RespondResults(i, {cause, TSDB_CODE_MSG_NOT_PROCESSED}), i == 9 ? cause : TSDB_CODE_SUCCESS);
+    if (i != 9) ASSERT_NO_FATAL_FAILURE(WakePendingCreates());
+  }
+  EXPECT_EQ(context_.createBatchesInFlight, 0);
+  EXPECT_FALSE(context_.boundDetermined);
+}
+
+TEST_F(StreamTriggerNodelayResponseTest, LaterSuccessCannotHidePermanentFailure) {
+  PrepareVirtualSources(STREAM_CREATE_TABLE_BATCH_SIZE + 1);
+  ASSERT_NO_FATAL_FAILURE(RespondEmptyLastTs());
+  ASSERT_EQ(RespondPull(0), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(RespondPull(1), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(creates_.size(), 2U);
+  EXPECT_EQ(RespondCreate(0, TSDB_CODE_STREAM_INSERT_SCHEMA_NOT_MATCH, 1), TSDB_CODE_STREAM_INSERT_SCHEMA_NOT_MATCH);
+  EXPECT_EQ(errorTaskId_, task_.task.taskId);
+  EXPECT_EQ(RespondCreate(1), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(context_.createError, TSDB_CODE_STREAM_INSERT_SCHEMA_NOT_MATCH);
+  EXPECT_FALSE(context_.boundDetermined);
+  EXPECT_EQ(context_.createBatchesInFlight, 0);
+  EXPECT_EQ(creates_.size(), 2U);
+  auto* node = static_cast<SSTriggerCalcNode*>(taosArrayGet(task_.pCalcNodes, 0));
+  EXPECT_EQ(TD_DLIST_NELES(&node->idleSlots), 3);
+}
+
+TEST_F(StreamTriggerNodelayResponseTest, RemoteRunnerFailureIsReportedByTheLocalTrigger) {
+  PrepareVirtualSources(STREAM_CREATE_TABLE_BATCH_SIZE + 1);
+  task_.task.nodeId = 1;
+  auto* runner = static_cast<SStreamRunnerTarget*>(taosArrayGet(task_.runnerList, 0));
+  runner->addr.nodeId = 2;
+  ASSERT_NE(runner->addr.taskId, task_.task.taskId);
+  ASSERT_NO_FATAL_FAILURE(RespondEmptyLastTs());
+  ASSERT_EQ(RespondPull(0), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(RespondPull(1), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(RespondCreate(0), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(RespondCreate(1, TSDB_CODE_TDB_TABLE_IN_OTHER_STABLE), TSDB_CODE_TDB_TABLE_IN_OTHER_STABLE);
+  EXPECT_EQ(errorTaskId_, task_.task.taskId);
+  EXPECT_EQ(context_.createBatchesInFlight, 0);
+  EXPECT_FALSE(context_.boundDetermined);
+}
+
+TEST_F(StreamTriggerNodelayResponseTest, IncompleteReplyCannotConfirmBatch) {
+  PrepareVirtualSources();
+  ASSERT_NO_FATAL_FAILURE(RespondEmptyLastTs());
+  ASSERT_EQ(RespondPull(0), TSDB_CODE_SUCCESS);
+  auto payload = precreatePayload({kCreateTableGroupId}, true);
+  EXPECT_EQ(Respond(creates_, 0, TDMT_STREAM_TRIGGER_CALC_RSP, payload.data(), static_cast<int32_t>(payload.size())),
+            TSDB_CODE_INVALID_MSG);
+  EXPECT_FALSE(context_.boundDetermined);
+  EXPECT_EQ(context_.createBatchesInFlight, 0);
+}
+
+TEST_F(StreamTriggerNodelayResponseTest, SuccessRequiresNonzeroTableId) {
+  PrepareVirtualSources();
+  ASSERT_NO_FATAL_FAILURE(RespondEmptyLastTs());
+  ASSERT_EQ(RespondPull(0), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(creates_.size(), 1U);
+  auto payload = precreatePayload(creates_[0].gids, false);
+  EXPECT_EQ(Respond(creates_, 0, TDMT_STREAM_TRIGGER_CALC_RSP, payload.data(), static_cast<int32_t>(payload.size())),
+            TSDB_CODE_INVALID_MSG);
+  EXPECT_FALSE(context_.boundDetermined);
+  EXPECT_EQ(context_.createBatchesInFlight, 0);
+}
+
+TEST_F(StreamTriggerNodelayResponseTest, ReaderMustReturnRequestedGroupOrder) {
+  PrepareVirtualSources();
+  ASSERT_NO_FATAL_FAILURE(RespondEmptyLastTs());
+  auto payload = precreatePayload({kCreateTableGroupId + 1, kCreateTableGroupId}, false);
+  EXPECT_EQ(Respond(pulls_, 0, TDMT_STREAM_TRIGGER_PULL_RSP, payload.data(), static_cast<int32_t>(payload.size())),
+            TSDB_CODE_INVALID_MSG);
+  EXPECT_TRUE(creates_.empty());
+  EXPECT_FALSE(progress_->groupColValuePullInFlight);
+  EXPECT_FALSE(context_.boundDetermined);
 }
 
 TEST_F(StreamTriggerNodelayResponseTest, PhysicalSourcesCreateEachVirtualGroupOnlyOnce) {
@@ -48479,14 +48955,13 @@ TEST_F(StreamTriggerNodelayResponseTest, PhysicalSourcesCreateEachVirtualGroupOn
   ASSERT_NO_FATAL_FAILURE(RespondLastTs({2001, 2002}));
   EXPECT_EQ(taosArrayGetSize(context_.pPendingCreateTableGids), 2);
   ASSERT_EQ(RespondPull(0), TSDB_CODE_SUCCESS);
-  ASSERT_EQ(RespondPull(1), TSDB_CODE_SUCCESS);
-  EXPECT_EQ(pulls_.size(), 2U);
-  ASSERT_EQ(creates_.size(), 2U);
-  EXPECT_NE(creates_[0].gid, creates_[1].gid);
+  EXPECT_EQ(pulls_.size(), 1U);
+  ASSERT_EQ(creates_.size(), 1U);
+  EXPECT_EQ(creates_[0].gids, std::vector<int64_t>({kCreateTableGroupId, kCreateTableGroupId + 1}));
+  EXPECT_FALSE(context_.boundDetermined);
+  ASSERT_EQ(RespondCreate(0), TSDB_CODE_SUCCESS);
   EXPECT_TRUE(context_.boundDetermined);
   EXPECT_EQ(context_.pPendingCreateTableGids, nullptr);
-  ASSERT_EQ(RespondCreate(0), TSDB_CODE_SUCCESS);
-  ASSERT_EQ(RespondCreate(1), TSDB_CODE_SUCCESS);
 }
 
 TEST_F(StreamTriggerNodelayResponseTest, EmptySourcesStillCreateVirtualGroups) {
@@ -48501,32 +48976,25 @@ TEST_F(StreamTriggerNodelayResponseTest, EmptySourcesStillCreateVirtualGroups) {
   ASSERT_NO_FATAL_FAILURE(RespondEmptyLastTs());
   EXPECT_EQ(taosArrayGetSize(context_.pPendingCreateTableGids), 2);
   EXPECT_EQ(tSimpleHashGetSize(task_.pHistoryCutoffTime), 0);
-  ASSERT_EQ(RespondPull(0), TSDB_CODE_SUCCESS);
   SStreamGroupValue value = {};
   value.data.type = TSDB_DATA_TYPE_VARCHAR;
-  ASSERT_NO_FATAL_FAILURE(RespondWithGroupValue(1, value));
+  ASSERT_EQ(RespondPull(0, 0, &value), TSDB_CODE_SUCCESS);
   ASSERT_EQ(creates_.size(), 1U);
-  EXPECT_EQ(taosArrayGetSize(context_.pPendingCreateGroupColVals), 1U);
   EXPECT_EQ(tSimpleHashGetSize(context_.pGroupColVals), 0);
-  EXPECT_FALSE(context_.boundDetermined);
-  ASSERT_EQ(RespondCreate(0), TSDB_CODE_SUCCESS);
-  ASSERT_EQ(creates_.size(), 2U);
-  ASSERT_EQ(pulls_.size(), 2U);
-  EXPECT_EQ(pulls_[0].gid, sharedGid);
-  EXPECT_EQ(pulls_[1].gid, sharedGid + 1);
-  EXPECT_EQ(creates_[0].gid, sharedGid);
-  EXPECT_EQ(creates_[1].gid, sharedGid + 1);
-  auto* handle = static_cast<SSTriggerAHandle*>(creates_[1].sendInfo->param);
-  auto* req = static_cast<SSTriggerCalcRequest*>(handle->param);
-  ASSERT_EQ(taosArrayGetSize(req->groupColVals), 1U);
-  const auto* tag = static_cast<const SStreamGroupValue*>(taosArrayGet(req->groupColVals, 0));
+  ASSERT_EQ(pulls_.size(), 1U);
+  EXPECT_EQ(pulls_[0].gids, std::vector<int64_t>({sharedGid, sharedGid + 1}));
+  EXPECT_EQ(creates_[0].gids, pulls_[0].gids);
+  auto* group = CreateGroup(0, 1);
+  ASSERT_NE(group, nullptr);
+  ASSERT_EQ(taosArrayGetSize(group->groupColVals), 1U);
+  const auto* tag = static_cast<const SStreamGroupValue*>(taosArrayGet(group->groupColVals, 0));
   EXPECT_EQ(tag->data.type, TSDB_DATA_TYPE_VARCHAR);
   EXPECT_FALSE(tag->isNull);
   EXPECT_EQ(tag->data.nData, 0);
   EXPECT_EQ(tag->data.pData, nullptr);
-  EXPECT_EQ(context_.pPendingCreateGroupColVals, nullptr);
+  EXPECT_FALSE(context_.boundDetermined);
+  ASSERT_EQ(RespondCreate(0), TSDB_CODE_SUCCESS);
   EXPECT_TRUE(context_.boundDetermined);
-  ASSERT_EQ(RespondCreate(1), TSDB_CODE_SUCCESS);
 }
 
 TEST_F(StreamTriggerNodelayResponseTest, EmptyVirtualGroupsWithWindowDependentOutputWaitForData) {
@@ -48557,9 +49025,10 @@ TEST_F(StreamTriggerNodelayResponseTest, LegacyVirtualDeploymentPrecreatesOnlyGr
   ASSERT_EQ(pulls_.size(), 1U);
   EXPECT_EQ(pulls_[0].gid, kCreateTableGroupId);
   ASSERT_EQ(RespondPull(0), TSDB_CODE_SUCCESS);
-  EXPECT_TRUE(context_.boundDetermined);
+  EXPECT_FALSE(context_.boundDetermined);
   ASSERT_EQ(creates_.size(), 1U);
   ASSERT_EQ(RespondCreate(0), TSDB_CODE_SUCCESS);
+  EXPECT_TRUE(context_.boundDetermined);
 }
 
 TEST_F(StreamTriggerNodelayResponseTest, VirtualOutputsWithoutGroupDependenciesDoNotWaitForMissingValues) {
@@ -48569,39 +49038,50 @@ TEST_F(StreamTriggerNodelayResponseTest, VirtualOutputsWithoutGroupDependenciesD
   task_.placeHolderBitmap = PLACE_HOLDER_PARTITION_IDX;
   ASSERT_NO_FATAL_FAILURE(RespondLastTs({2001}));
   ASSERT_EQ(RespondPull(0, TSDB_CODE_STREAM_NO_CONTEXT), TSDB_CODE_SUCCESS);
-  ASSERT_EQ(RespondPull(1, TSDB_CODE_STREAM_NO_CONTEXT), TSDB_CODE_SUCCESS);
   ASSERT_EQ(creates_.size(), 1U);
+  EXPECT_EQ(creates_[0].gids.size(), 2U);
   EXPECT_FALSE(context_.boundDetermined);
   ASSERT_EQ(RespondCreate(0), TSDB_CODE_SUCCESS);
-  ASSERT_EQ(creates_.size(), 2U);
-  EXPECT_EQ(pulls_.size(), 2U);
-  EXPECT_EQ(tSimpleHashGetSize(context_.pGroupColVals), 0);
+  EXPECT_EQ(pulls_.size(), 1U);
+  EXPECT_EQ(tSimpleHashGet(context_.pGroupColVals, &kCreateTableGroupId, sizeof(kCreateTableGroupId)), nullptr);
   EXPECT_TRUE(context_.boundDetermined);
-  ASSERT_EQ(RespondCreate(1), TSDB_CODE_SUCCESS);
 }
 
 TEST_F(StreamTriggerNodelayResponseTest, MissingVirtualGroupMetadataDoesNotBecomeNullTags) {
   PrepareVirtualSources();
   ASSERT_NO_FATAL_FAILURE(RespondEmptyLastTs());
   ASSERT_EQ(pulls_.size(), 1U);
-  ASSERT_EQ(RespondPull(0, TSDB_CODE_STREAM_NO_CONTEXT), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(RespondPull(0, TSDB_CODE_STREAM_NO_CONTEXT), TSDB_CODE_STREAM_NO_CONTEXT);
   EXPECT_TRUE(creates_.empty());
+  EXPECT_FALSE(context_.boundDetermined);
   EXPECT_EQ(task_.pVirtTableGidIndex, nullptr);
-  ASSERT_EQ(pulls_.size(), 2U);
-  EXPECT_EQ(pulls_[1].gid, kCreateTableGroupId + 1);
+}
 
+TEST_F(StreamTriggerNodelayResponseTest, ReaderSuccessWithoutRequiredValuesCannotCreateTables) {
+  PrepareVirtualSources();
+  ASSERT_NO_FATAL_FAILURE(RespondEmptyLastTs());
+  ASSERT_EQ(pulls_.size(), 1U);
+  auto payload = precreatePayload(pulls_[0].gids, false);
+  EXPECT_EQ(Respond(pulls_, 0, TDMT_STREAM_TRIGGER_PULL_RSP, payload.data(), static_cast<int32_t>(payload.size())),
+            TSDB_CODE_STREAM_NO_CONTEXT);
+  EXPECT_TRUE(creates_.empty());
+  EXPECT_FALSE(context_.boundDetermined);
+}
+
+TEST_F(StreamTriggerNodelayResponseTest, NullGroupValueIsPresentAndCanBeUsedAsTag) {
+  PrepareVirtualSources();
+  ASSERT_NO_FATAL_FAILURE(RespondEmptyLastTs());
   SStreamGroupValue value = {};
   value.isNull = true;
   value.data.type = TSDB_DATA_TYPE_BIGINT;
-  ASSERT_NO_FATAL_FAILURE(RespondWithGroupValue(1, value));
+  ASSERT_EQ(RespondPull(0, 0, &value), TSDB_CODE_SUCCESS);
   ASSERT_EQ(creates_.size(), 1U);
-  EXPECT_EQ(creates_[0].gid, kCreateTableGroupId + 1);
-  auto* handle = static_cast<SSTriggerAHandle*>(creates_[0].sendInfo->param);
-  auto* request = static_cast<SSTriggerCalcRequest*>(handle->param);
-  ASSERT_EQ(taosArrayGetSize(request->groupColVals), 1U);
-  EXPECT_TRUE(static_cast<SStreamGroupValue*>(taosArrayGet(request->groupColVals, 0))->isNull);
-  EXPECT_TRUE(context_.boundDetermined);
+  auto* group = CreateGroup(0, 1);
+  ASSERT_NE(group, nullptr);
+  ASSERT_EQ(taosArrayGetSize(group->groupColVals), 1U);
+  EXPECT_TRUE(static_cast<SStreamGroupValue*>(taosArrayGet(group->groupColVals, 0))->isNull);
   ASSERT_EQ(RespondCreate(0), TSDB_CODE_SUCCESS);
+  EXPECT_TRUE(context_.boundDetermined);
 }
 
 TEST_F(StreamTriggerNodelayResponseTest, UnboundVirtualGroupsDoNotNeedOriginalSources) {
@@ -48610,15 +49090,84 @@ TEST_F(StreamTriggerNodelayResponseTest, UnboundVirtualGroupsDoNotNeedOriginalSo
   ASSERT_NO_FATAL_FAILURE(RespondEmptyLastTs());
   EXPECT_EQ(taosArrayGetSize(context_.pPendingCreateTableGids), 2);
   ASSERT_EQ(RespondPull(0), TSDB_CODE_SUCCESS);
-  ASSERT_EQ(RespondPull(1), TSDB_CODE_SUCCESS);
-  ASSERT_EQ(creates_.size(), 2U);
-  EXPECT_TRUE(context_.boundDetermined);
+  ASSERT_EQ(creates_.size(), 1U);
+  EXPECT_EQ(creates_[0].gids.size(), 2U);
   ASSERT_EQ(RespondCreate(0), TSDB_CODE_SUCCESS);
-  ASSERT_EQ(RespondCreate(1), TSDB_CODE_SUCCESS);
+  EXPECT_TRUE(context_.boundDetermined);
+}
+
+TEST_F(StreamTriggerNodelayResponseTest, TimeAlignBusyWriterDoesNotConsumeTableAttempts) {
+  PrepareVirtualSources();
+  ASSERT_NO_FATAL_FAILURE(SetRunnerSlots(1));
+  task_.addOptions |= STREAM_OPTION_TIME_ALIGN;
+  task_.triggerType = STREAM_TRIGGER_STATE;
+  task_.task.nodeId = 1;
+  context_.timeAlignRound = progress_->timeAlignRound = 1;
+  ASSERT_NO_FATAL_FAILURE(RespondEmptyLastTs());
+  ASSERT_EQ(RespondPull(0), TSDB_CODE_SUCCESS);
+  EnableCreateRetry();
+  for (size_t i = 0; i < 11; ++i) {
+    ASSERT_EQ(creates_.size(), i + 1);
+    ASSERT_EQ(Respond(creates_, i, TDMT_STREAM_TRIGGER_CALC_RSP, nullptr, 0, TSDB_CODE_STREAM_INPUTQ_FULL), 0);
+    EXPECT_EQ(context_.createBatchesInFlight, 0);
+    EXPECT_FALSE(context_.boundDetermined);
+    ASSERT_NO_FATAL_FAILURE(WakePendingCreates());
+  }
+  ASSERT_EQ(creates_.size(), 12U);
+  EXPECT_EQ(creates_.front().gids, creates_.back().gids);
+  ASSERT_EQ(RespondCreate(11), 0);
+  EXPECT_TRUE(context_.boundDetermined);
+  EXPECT_EQ(pulls_.size(), 1U);
+}
+
+TEST_F(StreamTriggerNodelayResponseTest, TimeAlignRestartKeepsOnlyCancelledGroupAndUnsentTail) {
+  PrepareVirtualSources(STREAM_CREATE_TABLE_BATCH_SIZE + 1);
+  ASSERT_NO_FATAL_FAILURE(SetRunnerSlots(1));
+  task_.addOptions |= STREAM_OPTION_TIME_ALIGN;
+  task_.triggerType = STREAM_TRIGGER_STATE;
+  task_.task.nodeId = 1;
+  context_.timeAlignRound = progress_->timeAlignRound = 1;
+  ASSERT_NO_FATAL_FAILURE(RespondEmptyLastTs());
+  ASSERT_EQ(RespondPull(0), 0);
+  ASSERT_EQ(RespondPull(1), 0);
+  EnableCreateRetry();
+  context_.timeAlignRestart = true;
+  context_.timeAlignRound = 0;
+  ASSERT_EQ(RespondCreate(0, TSDB_CODE_STREAM_EXEC_CANCELLED, 1), 0);
+  EXPECT_EQ(context_.createBatchesInFlight, 0);
+  EXPECT_FALSE(context_.boundDetermined);
+  EXPECT_EQ(creates_.size(), 1U);
+  std::vector<int64_t> pending;
+  for (size_t i = context_.pendingCreateTableIndex; i < taosArrayGetSize(context_.pPendingCreateTableGids); ++i) {
+    auto* entry = static_cast<SSTriggerPendingCreateTableEntry*>(taosArrayGet(context_.pPendingCreateTableGids, i));
+    pending.push_back(entry->gid);
+  }
+  EXPECT_EQ(pending,
+            std::vector<int64_t>({kCreateTableGroupId + STREAM_CREATE_TABLE_BATCH_SIZE, kCreateTableGroupId + 1}));
+}
+
+TEST_F(StreamTriggerNodelayResponseTest, TimeAlignRestartDoesNotMaskPermanentCreateFailure) {
+  PrepareVirtualSources();
+  task_.addOptions |= STREAM_OPTION_TIME_ALIGN;
+  task_.triggerType = STREAM_TRIGGER_STATE;
+  task_.task.nodeId = 1;
+  context_.timeAlignRound = progress_->timeAlignRound = 1;
+  ASSERT_NO_FATAL_FAILURE(RespondEmptyLastTs());
+  ASSERT_EQ(RespondPull(0), TSDB_CODE_SUCCESS);
+  EnableCreateRetry();
+  context_.timeAlignRestart = true;
+  context_.timeAlignRound = 0;
+  EXPECT_EQ(RespondResults(0, {TSDB_CODE_PAR_INVALID_IDENTIFIER_NAME, TSDB_CODE_STREAM_EXEC_CANCELLED}),
+            TSDB_CODE_PAR_INVALID_IDENTIFIER_NAME);
+  EXPECT_EQ(context_.createError, TSDB_CODE_PAR_INVALID_IDENTIFIER_NAME);
+  EXPECT_EQ(errorTaskId_, task_.task.taskId);
+  EXPECT_EQ(context_.createBatchesInFlight, 0);
+  EXPECT_FALSE(context_.boundDetermined);
+  EXPECT_EQ(creates_.size(), 1U);
 }
 
 TEST_F(StreamTriggerNodelayResponseTest, TimeAlignAdmitsFirstPrecreateWriteWhileSecondGroupWaits) {
-  PrepareVirtualSources();
+  PrepareVirtualSources(STREAM_CREATE_TABLE_BATCH_SIZE + 1);
   ASSERT_NO_FATAL_FAILURE(SetRunnerSlots(1));
   task_.addOptions |= STREAM_OPTION_TIME_ALIGN;
   task_.triggerType = STREAM_TRIGGER_STATE;
@@ -48663,13 +49212,13 @@ TEST_F(StreamTriggerNodelayResponseTest, TimeAlignAdmitsFirstPrecreateWriteWhile
   auto* second = static_cast<SSTriggerAHandle*>(creates_[1].sendInfo->param);
   auto* secondSlot = static_cast<SSTriggerCalcSlot*>(second->param);
   EXPECT_TRUE(secondSlot->createTableOnly);
-  EXPECT_EQ(secondSlot->req.gid, kCreateTableGroupId + 1);
+  EXPECT_EQ(secondSlot->req.gid, kCreateTableGroupId + STREAM_CREATE_TABLE_BATCH_SIZE);
   ASSERT_EQ(RespondCreate(1), TSDB_CODE_SUCCESS);
   EXPECT_FALSE(secondSlot->createTableOnly);
 }
 
 TEST_F(StreamTriggerNodelayResponseTest, TimeAlignRetriesFirstPrecreateAfterLocalAdmissionFailure) {
-  PrepareVirtualSources();
+  PrepareVirtualSources(STREAM_CREATE_TABLE_BATCH_SIZE + 1);
   ASSERT_NO_FATAL_FAILURE(SetRunnerSlots(1));
   task_.addOptions |= STREAM_OPTION_TIME_ALIGN;
   task_.triggerType = STREAM_TRIGGER_STATE;
@@ -48698,16 +49247,7 @@ TEST_F(StreamTriggerNodelayResponseTest, TimeAlignRetriesFirstPrecreateAfterLoca
   entry->retryAt = taosGetTimestampNs() - 1;
   stub_.reset(taosSecureRandBytes);
 
-  SSTriggerCtrlRequest control = {};
-  control.type = STRIGGER_CTRL_START;
-  control.streamId = task_.task.streamId;
-  control.taskId = task_.task.taskId;
-  control.sessionId = context_.sessionId;
-  int32_t len = tSerializeSTriggerCtrlRequest(nullptr, 0, &control);
-  ASSERT_GT(len, 0);
-  std::vector<char> payload(len);
-  ASSERT_EQ(tSerializeSTriggerCtrlRequest(payload.data(), len, &control), len);
-  ASSERT_EQ(Dispatch(TDMT_STREAM_TRIGGER_CTRL, nullptr, payload.data(), len), TSDB_CODE_SUCCESS);
+  ASSERT_NO_FATAL_FAILURE(WakeCreateRetry());
   ASSERT_EQ(creates_.size(), 1U);
   EXPECT_EQ(creates_[0].gid, kCreateTableGroupId);
   ASSERT_EQ(pulls_.size(), 2U);
@@ -48772,27 +49312,19 @@ TEST_P(StreamTriggerSharedGroupPrecreateTest, WaitsForBothVnodesAndUsesFallbackT
   SStreamGroupValue value = {};
   value.data.type = TSDB_DATA_TYPE_BIGINT;
   value.data.val = 987;
-  ASSERT_NO_FATAL_FAILURE(RespondWithGroupValue(1, value));
+  ASSERT_EQ(RespondPull(1, 0, &value), TSDB_CODE_SUCCESS);
   ASSERT_EQ(creates_.size(), 1U);
-  EXPECT_EQ(creates_[0].gid, sharedGid);
-  auto* handle = static_cast<SSTriggerAHandle*>(creates_[0].sendInfo->param);
-  auto* request = static_cast<SSTriggerCalcRequest*>(handle->param);
-  ASSERT_EQ(taosArrayGetSize(request->groupColVals), 1U);
-  EXPECT_EQ(static_cast<SStreamGroupValue*>(taosArrayGet(request->groupColVals, 0))->data.val, value.data.val);
-  EXPECT_EQ(tSimpleHashGetSize(context_.pGroupColVals), legacyDeploy ? 1 : 0);
-  EXPECT_EQ(context_.pPendingCreateGroupColVals, nullptr);
-  EXPECT_EQ(context_.pPendingCreateFallbackVgIds, nullptr);
-  ASSERT_EQ(pulls_.size(), 3U);
-  EXPECT_EQ(pulls_[2].gid, kCreateTableGroupId + 1);
-  EXPECT_EQ(pulls_[2].vgId, secondReader.nodeId);
-
-  ASSERT_EQ(RespondCreate(0), TSDB_CODE_SUCCESS);
-  EXPECT_EQ(creates_.size(), 1U);
+  EXPECT_EQ(creates_[0].gids, std::vector<int64_t>({sharedGid, sharedGid + 1}));
+  EXPECT_EQ(pulls_[1].gids, creates_[0].gids);
+  auto* group = CreateGroup(0, 0);
+  ASSERT_NE(group, nullptr);
+  ASSERT_EQ(taosArrayGetSize(group->groupColVals), 1U);
+  EXPECT_EQ(static_cast<SStreamGroupValue*>(taosArrayGet(group->groupColVals, 0))->data.val, value.data.val);
+  EXPECT_EQ(tSimpleHashGetSize(context_.pGroupColVals), legacyDeploy ? 2 : 0);
+  EXPECT_EQ(context_.createPullGids, nullptr);
+  EXPECT_EQ(pulls_.size(), 2U);
   EXPECT_FALSE(context_.boundDetermined);
-  ASSERT_EQ(RespondPull(2), TSDB_CODE_SUCCESS);
-  ASSERT_EQ(creates_.size(), 2U);
-  EXPECT_EQ(creates_[1].gid, kCreateTableGroupId + 1);
-  ASSERT_EQ(RespondCreate(1), TSDB_CODE_SUCCESS);
+  ASSERT_EQ(RespondCreate(0), TSDB_CODE_SUCCESS);
   EXPECT_TRUE(context_.boundDetermined);
 }
 
@@ -48802,7 +49334,7 @@ INSTANTIATE_TEST_SUITE_P(Deployments, StreamTriggerSharedGroupPrecreateTest, ::t
                          });
 
 TEST_F(StreamTriggerNodelayResponseTest, EmptyExternalPollDoesNotInterruptVirtualPrecreation) {
-  PrepareVirtualSources();
+  PrepareVirtualSources(STREAM_CREATE_TABLE_BATCH_SIZE + 1);
   ASSERT_NO_FATAL_FAILURE(SetRunnerSlots(2));
   ASSERT_NO_FATAL_FAILURE(RespondEmptyLastTs());
   ASSERT_EQ(RespondPull(0), TSDB_CODE_SUCCESS);
@@ -48839,13 +49371,13 @@ TEST_F(StreamTriggerNodelayResponseTest, EmptyExternalPollDoesNotInterruptVirtua
   context_.haveReadCheckpoint = false;
   ASSERT_EQ(RespondCreate(0), TSDB_CODE_SUCCESS);
   ASSERT_EQ(creates_.size(), 2U);
-  EXPECT_EQ(creates_[1].gid, kCreateTableGroupId + 1);
-  EXPECT_EQ(context_.pPendingCreateTableGids, nullptr);
+  EXPECT_EQ(creates_[1].gid, kCreateTableGroupId + STREAM_CREATE_TABLE_BATCH_SIZE);
   ASSERT_EQ(RespondCreate(1), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(context_.pPendingCreateTableGids, nullptr);
 }
 
 TEST_F(StreamTriggerNodelayResponseTest, VirtualCreateOnlyResponsePreservesExternalWindowCutoff) {
-  PrepareVirtualSources();
+  PrepareVirtualSources(STREAM_CREATE_TABLE_BATCH_SIZE + 1);
   ASSERT_NO_FATAL_FAILURE(RespondEmptyLastTs());
   ASSERT_EQ(RespondPull(0), TSDB_CODE_SUCCESS);
 
@@ -48916,12 +49448,12 @@ TEST_F(StreamTriggerNodelayResponseTest, ExternalBootstrapDefersReadingUntilVirt
   EXPECT_EQ(*watermark, sample.ts);
 
   EXPECT_EQ(RespondPull(0), TSDB_CODE_SUCCESS);
-  EXPECT_EQ(RespondPull(1), TSDB_CODE_SUCCESS);
+  EXPECT_TRUE(extPulls_.empty());
+  EXPECT_FALSE(context_.boundDetermined);
+  EXPECT_EQ(RespondCreate(0), TSDB_CODE_SUCCESS);
   EXPECT_EQ(extPulls_.size(), 1U);
   EXPECT_EQ(extProgress->pullType, STRIGGER_PULL_META_DATA_EXT);
   EXPECT_EQ(context_.pPendingCreateTableGids, nullptr);
-  EXPECT_EQ(RespondCreate(0), TSDB_CODE_SUCCESS);
-  EXPECT_EQ(RespondCreate(1), TSDB_CODE_SUCCESS);
   context_.pReaderExtProgress = nullptr;
   task_.pExtOrigTableRefs = nullptr;
   destroyExternalCheckpointFixture(&ext);
@@ -49167,98 +49699,6 @@ TEST_F(StreamTriggerVirtualMergerSourceTest, ReusesExternalSliceViewForEachVirtu
   stNewVtableMergerReset(merger_);
   SetTarget(kSecondVirtualUid, 0x7402, STRIGGER_READER_KIND_EXTERNAL, kExternalReaderId);
   ExpectMergedValues(kSecondVirtualUid, 0, 22, false);
-}
-
-TEST(StreamTriggerNodelayCreateTableTest, GroupColPullHasSingleInFlightRequestPerReader) {
-  gNodelayGroupColPullState = {};
-  Stub stub;
-  stub.set(tmsgSendReq, captureNodelayGroupColPull);
-  stub.set(stTriggerTaskAcquireRequest, acquireNoCreateTableRequest);
-  stub.set(stTriggerTaskReleaseRequest, releaseTriggerRetryRequestForCheck);
-
-  SStreamTriggerTask task = {};
-  task.task.type = STREAM_TRIGGER_TASK;
-  task.task.streamId = 0x110;
-  task.task.taskId = 0x111;
-  task.addOptions = STREAM_OPTION_NESTED_WINDOW_PLAN;
-  task.nodelayCreateSubtable = 1;
-  task.hasPartitionBy = true;
-
-  SStreamTaskAddr      reader = {.taskId = 0x112, .nodeId = 7};
-  SSTriggerWalProgress progress = {.pTaskAddr = &reader};
-  progress.pullReq.base.streamId = task.task.streamId;
-  progress.pullReq.base.sessionId = kRealtimeSessionId;
-  progress.pullReq.base.triggerTaskId = task.task.taskId;
-
-  SSTriggerRealtimeContext context = {};
-  context.pTask = &task;
-  context.sessionId = kRealtimeSessionId;
-  context.status = STRIGGER_CONTEXT_DETERMINE_BOUND;
-  context.pReaderWalProgress = tSimpleHashInit(1, taosGetDefaultHashFunction(TSDB_DATA_TYPE_INT));
-  ASSERT_NE(context.pReaderWalProgress, nullptr);
-  ASSERT_EQ(
-      tSimpleHashPut(context.pReaderWalProgress, &reader.nodeId, sizeof(reader.nodeId), &progress, sizeof(progress)),
-      TSDB_CODE_SUCCESS);
-  auto* pProgress = static_cast<SSTriggerWalProgress*>(
-      tSimpleHashGet(context.pReaderWalProgress, &reader.nodeId, sizeof(reader.nodeId)));
-  ASSERT_NE(pProgress, nullptr);
-  context.pGroupColVals = tSimpleHashInit(8, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT));
-  ASSERT_NE(context.pGroupColVals, nullptr);
-  context.pPendingCreateTableGids = taosArrayInit(1, sizeof(SSTriggerPendingCreateTableEntry));
-  ASSERT_NE(context.pPendingCreateTableGids, nullptr);
-  SSTriggerPendingCreateTableEntry pending = {
-      .gid = kCreateTableGroupId,
-      .pProgress = pProgress,
-      .attemptCount = 1,
-  };
-  ASSERT_NE(taosArrayPush(context.pPendingCreateTableGids, &pending), nullptr);
-  task.pRealtimeContext = &context;
-
-  auto dispatchCalcResponse = [&task]() {
-    SSTriggerCalcRequest request = {.runnerTaskId = kRunnerTaskId, .sessionId = kRealtimeSessionId};
-    SSTriggerAHandle     responseAhandle = {};
-    responseAhandle.param = &request;
-    SMsgSendInfo responseSendInfo = {};
-    responseSendInfo.param = &responseAhandle;
-    SRpcMsg response = {.msgType = TDMT_STREAM_TRIGGER_CALC_RSP, .code = TSDB_CODE_SUCCESS};
-    response.info.ahandle = &responseSendInfo;
-    int64_t errorTaskId = 0;
-    return stTriggerTaskProcessRsp(&task.task, &response, &errorTaskId);
-  };
-
-  ASSERT_EQ(dispatchCalcResponse(), TSDB_CODE_SUCCESS);
-  ASSERT_EQ(dispatchCalcResponse(), TSDB_CODE_SUCCESS);
-  EXPECT_EQ(gNodelayGroupColPullState.sendCalls, 1);
-  ASSERT_EQ(gNodelayGroupColPullState.gids.size(), 1U);
-  EXPECT_EQ(gNodelayGroupColPullState.gids[0], kCreateTableGroupId);
-
-  ASSERT_EQ(gNodelayGroupColPullState.sendInfos.size(), 1U);
-  SRpcMsg pullResponse = {.msgType = TDMT_STREAM_TRIGGER_PULL_RSP, .code = TSDB_CODE_SUCCESS};
-  pullResponse.info.ahandle = gNodelayGroupColPullState.sendInfos[0];
-  int64_t errorTaskId = 0;
-  SSHashObj* pReaderWalProgress = context.pReaderWalProgress;
-  context.pReaderWalProgress = nullptr;
-  int32_t code = stTriggerTaskProcessRsp(&task.task, &pullResponse, &errorTaskId);
-  context.pReaderWalProgress = pReaderWalProgress;
-  ASSERT_EQ(code, TSDB_CODE_SUCCESS);
-  destroyAhandle(gNodelayGroupColPullState.sendInfos[0]);
-  gNodelayGroupColPullState.sendInfos[0] = nullptr;
-  EXPECT_FALSE(pProgress->groupColValuePullInFlight);
-
-  auto* pFirst = static_cast<SSTriggerPendingCreateTableEntry*>(taosArrayGet(context.pPendingCreateTableGids, 0));
-  ASSERT_NE(pFirst, nullptr);
-  pFirst->gid = kCreateTableGroupId + 1;
-  ASSERT_EQ(dispatchCalcResponse(), TSDB_CODE_SUCCESS);
-  ASSERT_EQ(gNodelayGroupColPullState.gids.size(), 2U);
-  EXPECT_EQ(gNodelayGroupColPullState.gids[1], kCreateTableGroupId + 1);
-
-  for (SMsgSendInfo* pSendInfo : gNodelayGroupColPullState.sendInfos) {
-    destroyAhandle(pSendInfo);
-  }
-
-  taosArrayDestroy(context.pPendingCreateTableGids);
-  tSimpleHashCleanup(context.pGroupColVals);
-  tSimpleHashCleanup(context.pReaderWalProgress);
 }
 
 int32_t compareRealtimeMaxDelayGroups(const HeapNode* lhs, const HeapNode* rhs) {

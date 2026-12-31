@@ -862,9 +862,13 @@ typedef struct {
   int64_t               gid;
   SSTriggerWalProgress *pProgress;
   int64_t               retryAt;      // Wall-clock wakeup after a local send failure.
-  int32_t               attemptCount;  // 1-based, incremented on each NEED_RETRY for logging
+  int32_t               attemptCount;  // 1-based, excludes admission waits and unattempted tables.
+  int32_t               admissionDelayMs;
+  int8_t                deferredBatches;  // Consecutive replies in which no table was attempted.
   bool                  transientGroupColVals;
   bool                  hasFallbackReader;
+  bool                  resolved;
+  SArray               *values;  // Owned until transferred to a create-only slot.
 } SSTriggerPendingCreateTableEntry;
 
 typedef enum ESTriggerWalMode {
@@ -1156,8 +1160,9 @@ struct SSTriggerRealtimeContext {
   // LAST_TS create-table: need groupInfo before send create-table req; pull GROUP_COL_VALUE first
   SArray *pPendingCreateTableGids;  // SArray<SSTriggerPendingCreateTableEntry>, (gid, pProgress) per reader
   size_t  pendingCreateTableIndex;  // First entry awaiting a successful create request.
-  SArray *pPendingCreateGroupColVals;  // Owned values for an empty virtual group at the queue head.
-  SArray *pPendingCreateFallbackVgIds;  // Distinct backup vnodes for the queue head, stored in reverse pull order.
+  SArray *createPullGids;           // One outstanding Reader request for the current batch.
+  int32_t createBatchesInFlight;
+  int32_t createError;
   TD_DLIST(SSTriggerRealtimeGroup) groupsWithAlignedWork;  // groups following a corrected window chain
   int32_t calcGroupValueMisses;   // While nonzero, the current calculation still needs its partition values.
   int64_t calcGroupValueWakeId;   // Identifies the delayed retry of the original Reader.
@@ -1369,6 +1374,7 @@ typedef struct SSTriggerCalcSlot {
   int64_t              vtableRetryDeadlineMs;
   int32_t              vtableRetryDelayMs;
   bool                 createTableOnly;
+  size_t               createStart;                // Index in the pending queue, stable across retry appends.
   bool                 countWindowDefUnsupported;  // old Runner rejected the optional definition frame
   TD_DLIST_NODE(SSTriggerCalcSlot);
 } SSTriggerCalcSlot;

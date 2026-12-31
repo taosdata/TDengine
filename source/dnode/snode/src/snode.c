@@ -118,6 +118,20 @@ static int32_t finishTriggerCalc(SSTriggerCalcRequest* req, void* taskAddr, cons
       req->vtableRetryRspLen = 0;
     }
   }
+  if (!code && req && req->createGroups) {
+    int32_t len = tSerializeStreamCreateGroups(NULL, 0, req->createGroups, -1);
+    if (len <= 0) {
+      code = len < 0 ? len : TSDB_CODE_INVALID_MSG;
+    } else if (!(pCont = rpcMallocCont(len))) {
+      code = terrno;
+    } else if (tSerializeStreamCreateGroups(pCont, len, req->createGroups, -1) != len) {
+      rpcFreeCont(pCont);
+      pCont = NULL;
+      code = TSDB_CODE_INVALID_MSG;
+    } else {
+      contLen = len;
+    }
+  }
   tDestroySTriggerCalcRequest(req);
   SRpcMsg rsp = {
       .code = code, .msgType = TDMT_STREAM_TRIGGER_CALC_RSP, .contLen = contLen, .pCont = pCont, .info = *info};
@@ -128,6 +142,15 @@ static int32_t finishTriggerCalc(SSTriggerCalcRequest* req, void* taskAddr, cons
 
 static int32_t finishResultCalc(SSnodeResultCalc* calc, int32_t code) {
   SSnode* node = calc->node;
+  if (calc->req.createGroups && code &&
+      (calc->wait.cancelled || (calc->ticket && code == TSDB_CODE_STREAM_EXEC_CANCELLED))) {
+    // Cancellation can also arrive after the resume ticket was queued. Keep receipts collected by the sink.
+    for (size_t i = 0; i < taosArrayGetSize(calc->req.createGroups); ++i) {
+      SStreamCreateGroup* group = taosArrayGet(calc->req.createGroups, i);
+      if (!group->code && !group->uid) group->code = code;
+    }
+    code = TSDB_CODE_SUCCESS;
+  }
   code = finishTriggerCalc(&calc->req, calc->taskAddr, &calc->reply, code);
   taosMemoryFree(calc);
   (void)taosThreadMutexLock(&node->resultLock);
@@ -172,6 +195,16 @@ static void wakeResultCalc(void* param, void* timer) {
   int32_t code = tmsgPutToQueue(&node->msgCb, STREAM_RUNNER_QUEUE, &wake);
   if (code) {
     calc = takeResultCalc(node, wake.info.qId);
+    if (calc && calc->req.createGroups &&
+        (code == TSDB_CODE_OUT_OF_RPC_MEMORY_QUEUE || code == TSDB_CODE_UTIL_QUEUE_OUT_OF_MEMORY)) {
+      // Keep the same writer and receipts. Leave the same response margin as the submit wait.
+      int64_t elapsed = streamTaskGetMonotonicUs() - calc->req.resultStartMonoUs;
+      calc->wait.delayMs = TMIN(1000, TMAX(50, 2 * calc->wait.delayMs));
+      if (elapsed + calc->wait.delayMs * 1000LL < (tsReadTimeout - 2) * MICROSECOND_PER_SECOND &&
+          taosTmrStart(wakeResultCalc, calc->wait.delayMs, calc, node->resultTimer)) {
+        calc = NULL;  // The timer owns the calculation again.
+      }
+    }
     if (calc) (void)cancelResultCalc(calc, code);
   }
   (void)taosThreadMutexLock(&node->resultLock);
@@ -193,7 +226,7 @@ static int32_t runResultCalc(SSnodeResultCalc* calc, void* worker) {
   return 0;
 }
 
-static int32_t handleTriggerCalcReq(SSnode* node, void* worker, SRpcMsg* msg) {
+static int32_t handleTriggerCalcReq(SSnode* node, void* worker, SRpcMsg* msg, int64_t queuedAtUs) {
   SSTriggerCalcRequest req = {0};
   SStreamRunnerTask*   task = NULL;
   void*                taskAddr = NULL;
@@ -209,6 +242,16 @@ static int32_t handleTriggerCalcReq(SSnode* node, void* worker, SRpcMsg* msg) {
   req.curWinIdx = 0;
   req.vtableRetryRspRetain = true;
 
+  if (req.createGroups) {
+    // Include local queue time in both precreation paths. Use only the monotonic clock while waiting for replies.
+    req.resultStartMonoUs = startUs;
+    if (queuedAtUs > 0) {
+      int64_t ageUs = taosGetTimestampUs() - queuedAtUs;
+      int64_t queuedMonoUs = streamTaskGetMonotonicUs() - ageUs;
+      req.resultStartMonoUs = TMAX(1, TMIN(startUs, queuedMonoUs));
+    }
+  }
+
   if (task->topTask && !task->notification.calcNotifyOnly && req.resultAdmission.roundId &&
       BIT_FLAG_TEST_MASK(task->addOptions, STREAM_OPTION_TIME_ALIGN)) {
     (void)taosThreadMutexLock(&node->resultLock);
@@ -223,7 +266,7 @@ static int32_t handleTriggerCalcReq(SSnode* node, void* worker, SRpcMsg* msg) {
         code = terrno;
       else {
         ++node->activeResultWriters;
-        req.timeAlignStartMonoUs = streamTaskGetMonotonicUs();
+        if (!req.createGroups) req.resultStartMonoUs = streamTaskGetMonotonicUs();
       }
     }
     (void)taosThreadMutexUnlock(&node->resultLock);
@@ -1165,7 +1208,7 @@ _exit:
 }
 
 
-int32_t sndProcessStreamMsg(SSnode *pSnode, void *pWorkerCb, SRpcMsg *pMsg) {
+int32_t sndProcessStreamMsg(SSnode *pSnode, void *pWorkerCb, SRpcMsg *pMsg, int64_t queuedAtUs) {
   int32_t code = 0, lino = 0;
   switch (pMsg->msgType) {
     // Only the local result timer places this message on the runner queue.
@@ -1175,7 +1218,7 @@ int32_t sndProcessStreamMsg(SSnode *pSnode, void *pWorkerCb, SRpcMsg *pMsg) {
       break;
     }
     case TDMT_STREAM_TRIGGER_CALC:
-      TAOS_CHECK_EXIT(handleTriggerCalcReq(pSnode, pWorkerCb, pMsg));
+      TAOS_CHECK_EXIT(handleTriggerCalcReq(pSnode, pWorkerCb, pMsg, queuedAtUs));
       break;
     case TDMT_STREAM_DELETE_CHECKPOINT:
       TAOS_CHECK_EXIT(handleSyncDeleteCheckPointReq(pSnode, pMsg));
