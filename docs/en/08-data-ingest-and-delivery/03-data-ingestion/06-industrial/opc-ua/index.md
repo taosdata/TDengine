@@ -17,26 +17,20 @@ This page ingests ordinary Point values. For notifications such as alarms and st
 
 :::
 
-:::warning
-
-A single OPC UA collection task must not exceed 2000 Points. If the number of Points to collect exceeds 2000, split the task.
-
-:::
-
 ## 1. Prepare one controllable Point {#prepare-one-controllable-point}
 
 Confirm each item below before starting. The actual collection host is the taosX host or selected taosX-Agent host; the browser host does not necessarily perform reads.
 
-| Item | Required materials or result | Owner |
-| --- | --- | --- |
-| Components and licensing | Matching taosX, taosX-Agent, and OPC plugin versions, with the required features licensed | TDengine TSDB administrator. |
-| Collection location | Actual collection host can access the source endpoint; when using an agent, it can connect to taosX | Deployment operations staff. For port directions, see [Pre-installation and deployment checks](../../../07-deployment-and-security/01-preflight-and-installation.md). |
-| Source endpoint | Host, port, path, and namespace; published address accessible from the collection host | OPC UA administrator. |
-| Cross-subnet communication | Firewalls, security gateways, and access control lists (ACLs) allow traffic in both directions on the TCP connection from the collection host to the OPC UA endpoint. The server sends responses and subscription notifications over this connection without opening a new one | Network administrator. |
-| Secure channel | Security mode and policy; when needed, PEM client certificate, private key, and source trust | Source and certificate administrators. See [OPC UA client certificates](01-certificates.md). |
-| User identity | Anonymous, username/password, or user certificate allowed by the source; at least browse, read, and subscribe permissions for selected Points | Source administrator. Do not grant write/control permissions for ordinary collection. |
-| Test Point | One `Double` Point approved for testing, with complete NodeId, current value, quality, and source timestamp | Obtain permission before changing values; do not change production control Points. |
-| Target permissions | Separate test database and actual write identity, with table creation and write permissions for the selected model | Authorized TDengine TSDB administrator. |
+| Item                       | Required materials or result                                                                                                                                                                                                                                                   | Owner                                                                                                                                                                 |
+| -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Components and licensing   | Matching taosX, taosX-Agent, and OPC plugin versions, with the required features licensed                                                                                                                                                                                      | TDengine TSDB administrator.                                                                                                                                          |
+| Collection location        | Actual collection host can access the source endpoint; when using an agent, it can connect to taosX                                                                                                                                                                            | Deployment operations staff. For port directions, see [Pre-installation and deployment checks](../../../07-deployment-and-security/01-preflight-and-installation.md). |
+| Source endpoint            | Host, port, path, and namespace; published address accessible from the collection host                                                                                                                                                                                         | OPC UA administrator.                                                                                                                                                 |
+| Cross-subnet communication | Firewalls, security gateways, and access control lists (ACLs) allow traffic in both directions on the TCP connection from the collection host to the OPC UA endpoint. The server sends responses and subscription notifications over this connection without opening a new one | Network administrator.                                                                                                                                                |
+| Secure channel             | Security mode and policy; when needed, PEM client certificate, private key, and source trust                                                                                                                                                                                   | Source and certificate administrators. See [OPC UA client certificates](01-certificates.md).                                                                          |
+| User identity              | Anonymous, username/password, or user certificate allowed by the source; at least browse, read, and subscribe permissions for selected Points                                                                                                                                  | Source administrator. Do not grant write/control permissions for ordinary collection.                                                                                 |
+| Test Point                 | One `Double` Point approved for testing, with complete NodeId, current value, quality, and source timestamp                                                                                                                                                                    | Obtain permission before changing values; do not change production control Points.                                                                                    |
+| Target permissions         | Separate test database and actual write identity, with table creation and write permissions for the selected model                                                                                                                                                             | Authorized TDengine TSDB administrator.                                                                                                                               |
 
 Have an authorized TDengine TSDB administrator run `CREATE DATABASE opcua_demo PRECISION 'ms';` in the taosExplorer Data Browser or taos CLI. Use another database name if an object of the same name already exists.
 
@@ -102,12 +96,12 @@ To reduce source request pressure, first use an approved small Point set and a s
 
 The Point set has four tabs. Only the current tab's configuration is submitted:
 
-| Tab | Supported operations |
-| --- | --- |
-| Select Data Points | Select ordinary Points by root node, namespace, and expression, and configure target templates. |
-| Upload CSV Configuration File | Upload a reviewed fixed Point list and define target mappings per Point. |
-| Select Points from Tree | Browse and select ordinary Points, configure target mappings, and apply them to the task. |
-| Alarms and Events | Subscribe to events using `event` mode; the model differs from ordinary Point values. |
+| Tab                           | Supported operations                                                                            |
+| ----------------------------- | ----------------------------------------------------------------------------------------------- |
+| Select Data Points            | Select ordinary Points by root node, namespace, and expression, and configure target templates. |
+| Upload CSV Configuration File | Upload a reviewed fixed Point list and define target mappings per Point.                        |
+| Select Points from Tree       | Browse and select ordinary Points, configure target mappings, and apply them to the task.       |
+| Alarms and Events             | Subscribe to events using `event` mode; the model differs from ordinary Point values.           |
 
 Create separate tasks for ordinary Points and events. A numeric CSV cannot serve as an event model. Switching tabs retains their individual drafts but does not merge them for submission.
 
@@ -121,25 +115,25 @@ For batch Point downloads, full column definitions, time primary keys, tags, Nod
 
 Rule-based ordinary-Point tasks can enable **Automatically Synchronize New Points** to browse the saved scope periodically and add new matching Points. This is disabled by default and does not apply to fixed CSV or event mode. It cannot be combined with the existing `Append` or `Update` modes. The Point update interval controls browsing, not `observe` sampling. Its configured period is not a guarantee of new-Point ingestion latency.
 
-| Method | Purpose | Confirm before maintenance |
-| --- | --- | --- |
-| Automatically Synchronize New Points | Ingest new nodes matching the rules | New node types and targets must be compatible. Disappeared nodes are not automatically cleaned up as historical deletions, and source type changes do not automatically change target structures. |
-| `None` | No existing dynamic updates | Maintain the Point list or configuration separately for later additions. |
-| `Append` | Existing append-only update method | Do not enable together with automatic synchronization of new Points. |
-| `Update` | Existing addition and deletion synchronization | Check impact on target tables and historical data first. This is not a risk-free Point refresh. |
+| Method                               | Purpose                                        | Confirm before maintenance                                                                                                                                                                        |
+| ------------------------------------ | ---------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Automatically Synchronize New Points | Ingest new nodes matching the rules            | New node types and targets must be compatible. Disappeared nodes are not automatically cleaned up as historical deletions, and source type changes do not automatically change target structures. |
+| `None`                               | No existing dynamic updates                    | Maintain the Point list or configuration separately for later additions.                                                                                                                          |
+| `Append`                             | Existing append-only update method             | Do not enable together with automatic synchronization of new Points.                                                                                                                              |
+| `Update`                             | Existing addition and deletion synchronization | Check impact on target tables and historical data first. This is not a risk-free Point refresh.                                                                                                   |
 
 When editing or copying existing tasks, check saved values rather than assuming they match a new task. To add a few Points manually to an existing CSV task, follow [Manually add a few Points](02-point-mapping.md#manually-add-a-few-points): back up the Point list in use, check update mode, complete the dialog, and verify new and existing Points. `None` performs no periodic Point-list updates; successful appending does not mean immediate runtime effect. Changing a Point list does not require reinstalling taosX-Agent.
 
 ### 3.3 Production topics {#production-topics}
 
-| Task | Main page |
-| --- | --- |
-| Issue, verify, and upload client certificates | [OPC UA client certificates](01-certificates.md) |
-| Batch Point lists, templates, and CSV escaping | [OPC UA Point mapping CSV](02-point-mapping.md) |
-| Ignition endpoints, identities, and certificate trust | [Connect to Ignition OPC UA Server](03-ignition.md) |
-| GE certificate trust and user association | [Connect to GE CSS OPC UA Server](04-ge-server.md) |
-| Write node Properties as tags | [Map OPC UA Properties to tags](05-property-tags.md) |
-| Event types, lifecycles, and notification ingestion | [OPC UA alarms and events](06-alarms-and-events.md) |
+| Task                                                  | Main page                                            |
+| ----------------------------------------------------- | ---------------------------------------------------- |
+| Issue, verify, and upload client certificates         | [OPC UA client certificates](01-certificates.md)     |
+| Batch Point lists, templates, and CSV escaping        | [OPC UA Point mapping CSV](02-point-mapping.md)      |
+| Ignition endpoints, identities, and certificate trust | [Connect to Ignition OPC UA Server](03-ignition.md)  |
+| GE certificate trust and user association             | [Connect to GE CSS OPC UA Server](04-ge-server.md)   |
+| Write node Properties as tags                         | [Map OPC UA Properties to tags](05-property-tags.md) |
+| Event types, lifecycles, and notification ingestion   | [OPC UA alarms and events](06-alarms-and-events.md)  |
 
 Measure before adjusting batches, write concurrency, logs, and raw retention using [Tuning and resource control](../../../08-operations/05-tuning-and-resources.md). Do not apply other sources' defaults based on the connector name. Store-and-forward protects data already received and successfully cached. The cache path belongs to the actual collection host, not the browser host. For operations and boundaries, see [Restart, checkpoints, and store-and-forward](../../../08-operations/04-restart-and-recovery.md).
 
@@ -163,13 +157,13 @@ Compare source records at the same time and check target values and source times
 
 ## 5. Troubleshooting {#troubleshooting}
 
-| Symptom | Check |
-| --- | --- |
-| Plugin not found | Check the actual collection host, not the browser host. |
+| Symptom                             | Check                                                                                                                                                                                                                       |
+| ----------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Plugin not found                    | Check the actual collection host, not the browser host.                                                                                                                                                                     |
 | Connection times out across subnets | Verify the endpoint address and port. Ask the network administrator to check firewall or security gateway logs for both IP addresses at the time of the failure to see whether requests pass but return traffic is blocked. |
-| Secure connection fails | Check policy, mode, certificate trust, and user identity separately; do not disable production security policies. |
-| No Points in the list | Check namespace, NodeId, expression, and browse permissions. |
-| No table or no updates | Check actual expanded table names and case, and changes in Point values/source timestamps. |
+| Secure connection fails             | Check policy, mode, certificate trust, and user identity separately; do not disable production security policies.                                                                                                           |
+| No Points in the list               | Check namespace, NodeId, expression, and browse permissions.                                                                                                                                                                |
+| No table or no updates              | Check actual expanded table names and case, and changes in Point values/source timestamps.                                                                                                                                  |
 
 For other task, write, and runtime problems, see [Troubleshooting by symptom](../../../08-operations/06-troubleshooting.md).
 
