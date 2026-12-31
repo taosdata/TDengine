@@ -117,6 +117,24 @@ int32_t mndCheckObjPrivilegeRecF(SMnode *pMnode, SUserObj *pUser, EPrivType priv
                                  int64_t ownerId, const char *objFName, const char *tbName) {
   return 0;
 }
+// Returns true when the ALTER USER request carries any option other than a pure
+// password change. Keep in sync with SAlterUserReq: a non-superuser is only
+// allowed to change its own password, so any extra option turns the request into
+// an administrative user-management operation that needs superuser rights.
+static bool mndAlterUserHasNonPasswordOpts(const SAlterUserReq *pAlter) {
+  if (pAlter == NULL) {
+    return false;
+  }
+  return pAlter->isView || pAlter->hasTotpseed || pAlter->hasEnable || pAlter->hasSysinfo ||
+         pAlter->hasCreatedb || pAlter->hasChangepass || pAlter->hasSessionPerUser || pAlter->hasConnectTime ||
+         pAlter->hasConnectIdleTime || pAlter->hasCallPerSession || pAlter->hasVnodePerCall ||
+         pAlter->hasFailedLoginAttempts || pAlter->hasPasswordLifeTime || pAlter->hasPasswordReuseTime ||
+         pAlter->hasPasswordReuseMax || pAlter->hasPasswordLockTime || pAlter->hasPasswordGraceTime ||
+         pAlter->hasInactiveAccountTime || pAlter->hasAllowTokenNum || pAlter->hasSecurityLevel ||
+         pAlter->numIpRanges > 0 || pAlter->numDropIpRanges > 0 || pAlter->numTimeRanges > 0 ||
+         pAlter->numDropTimeRanges > 0;
+}
+
 int32_t mndCheckAlterUserPrivilege(SMnode *pMnode, const char *opUser, const char *opToken, SUserObj *pUser,
                                    SAlterUserReq *pAlter) {
   int32_t   code = 0, lino = 0;
@@ -130,14 +148,17 @@ int32_t mndCheckAlterUserPrivilege(SMnode *pMnode, const char *opUser, const cha
   if (pOperUser->superUser) {
     goto _OVER;
   }
-  if (pAlter->hasPassword) {
-    if (strncmp(pUser->user, pOperUser->user, TSDB_USER_LEN) == 0) {
-      if (pAlter->numIpRanges > 0 || pAlter->numDropIpRanges > 0) {
-        // user can not alter its own ip white list
-        TAOS_CHECK_GOTO(TSDB_CODE_MND_NO_RIGHTS, &lino, _OVER);
-      }
-      goto _OVER;
-    }
+  // In the community build a non-superuser may only change its own password
+  // (ALTER SELF PASS). The request must not carry any other user-management
+  // option: previously the check only looked at hasPassword (and rejected own
+  // IP ranges), so a combined statement such as
+  //   ALTER USER self PASS '...' SYSINFO 1 CREATEDB 1 ENABLE 1
+  // rode the self-password-change branch and applied the privileged options
+  // without superuser authorization. Reject all non-password options here.
+  if (pAlter != NULL && pAlter->hasPassword &&
+      strncmp(pUser->user, pOperUser->user, TSDB_USER_LEN) == 0 &&
+      !mndAlterUserHasNonPasswordOpts(pAlter)) {
+    goto _OVER;
   }
 
   TAOS_CHECK_GOTO(TSDB_CODE_MND_NO_RIGHTS, &lino, _OVER);
