@@ -386,7 +386,10 @@ static void monitorWriteSlowLog2File(MonitorSlowLogData* slowLogData, char* tmpP
     }
     taosGetTmpfilePath(tmpPath, clusterId, path);
     tscInfo("monitor create slow log file:%s", path);
-    pFile = taosOpenFile(path, TD_FILE_CREATE | TD_FILE_WRITE | TD_FILE_APPEND | TD_FILE_READ | TD_FILE_TRUNC);
+    // The directory is shared with every other local user, so the name has to be ours: an entry
+    // already sitting there is refused instead of being truncated and written through.
+    pFile = taosOpenFile(
+        path, TD_FILE_CREATE | TD_FILE_EXCL | TD_FILE_NOFOLLOW | TD_FILE_WRITE | TD_FILE_APPEND | TD_FILE_READ);
     if (pFile == NULL) {
       tscError("failed to open file:%s since %d", path, terrno);
       return;
@@ -519,8 +522,8 @@ static void processFileRemoved(SlowLogClient* pClient) {
   }
   pClient->pFile = NULL;
 
-  TdFilePtr pFile =
-      taosOpenFile(pClient->path, TD_FILE_CREATE | TD_FILE_WRITE | TD_FILE_APPEND | TD_FILE_READ | TD_FILE_TRUNC);
+  TdFilePtr pFile = taosOpenFile(
+      pClient->path, TD_FILE_CREATE | TD_FILE_EXCL | TD_FILE_NOFOLLOW | TD_FILE_WRITE | TD_FILE_APPEND | TD_FILE_READ);
   if (pFile == NULL) {
     tscError("%s failed to open file:%s since %d", __func__, pClient->path, terrno);
   } else {
@@ -722,7 +725,10 @@ static void monitorSendAllSlowLogFromTempDir(int64_t clusterId) {
     }
 
     tscInfo("%s monitor opening file:%s at beginning", __func__, filename);
-    TdFilePtr pFile = taosOpenFile(filename, TD_FILE_READ | TD_FILE_WRITE);
+    // An entry here is picked up by name alone, so it has to be proven ours before its bytes are
+    // read out and reported: taosOpenPrivateFile() refuses a symbolic link, a non-regular file and
+    // any file that is not owned by the effective user.
+    TdFilePtr pFile = taosOpenPrivateFile(filename, TD_FILE_READ);
     if (pFile == NULL) {
       tscError("failed to open file:%s since %s", filename, terrstr());
       continue;
