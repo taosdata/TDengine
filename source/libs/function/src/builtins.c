@@ -36,6 +36,7 @@
 #include "tmysqltime.h"
 #include "ttime.h"
 #include "ttypes.h"
+#include "tvariant.h"
 
 static int32_t buildFuncErrMsg(char* pErrBuf, int32_t len, int32_t errCode, const char* pFormat, ...) {
   va_list vArgList;
@@ -2549,6 +2550,110 @@ static EFuncReturnRows diffEstReturnRows(SFunctionNode* pFunc) {
                                                                                 : FUNC_RETURN_ROWS_N_MINUS_1;
 }
 
+/*
+ * Narrow unsigned value nodes may carry a sign-extended datum (nodesSetValueNodeValue stores
+ * them through the signed type of the same width), while the executor reads the low-order
+ * bytes of typeData. Normalize to the source type width so both agree.
+ */
+static uint64_t lagLeadUnsignedDefaultValue(const SValueNode* pDefault) {
+  uint64_t value = pDefault->datum.u;
+  switch (pDefault->node.resType.type) {
+    case TSDB_DATA_TYPE_UTINYINT:
+      return (uint8_t)value;
+    case TSDB_DATA_TYPE_USMALLINT:
+      return (uint16_t)value;
+    case TSDB_DATA_TYPE_UINT:
+      return (uint32_t)value;
+    default:
+      return value;
+  }
+}
+
+/*
+ * Non-strict literal conversion saturates integer literals that exceed the 64-bit bounds and
+ * swallows the conversion failure, so validate plain decimal literals against the bounds.
+ */
+static bool lagLeadIntegerLiteralInRange(const SValueNode* pDefault) {
+  const char* pLiteral = pDefault->literal;
+  if (NULL == pLiteral || pLiteral[0] == '\0') {
+    return true;
+  }
+
+  const char* p = pLiteral;
+  if ('+' == *p || '-' == *p) {
+    ++p;
+  }
+  if ('\0' == *p) {
+    return true;
+  }
+  for (const char* c = p; *c != '\0'; ++c) {
+    if (*c < '0' || *c > '9') {
+      return true;  // hex/binary/duration and other literal forms keep the existing handling
+    }
+  }
+
+  int32_t len = (int32_t)strlen(pLiteral);
+  if (IS_UNSIGNED_NUMERIC_TYPE(pDefault->node.resType.type)) {
+    uint64_t value = 0;
+    return TSDB_CODE_SUCCESS == toUInteger(pLiteral, len, 10, &value);
+  }
+
+  int64_t value = 0;
+  return TSDB_CODE_SUCCESS == toInteger(pLiteral, len, 10, &value);
+}
+
+static bool lagLeadIntegerDefaultInRange(const SValueNode* pDefault, uint8_t inputType) {
+  if (!IS_INTEGER_TYPE(pDefault->node.resType.type)) {
+    return true;
+  }
+
+  if (IS_SIGNED_NUMERIC_TYPE(pDefault->node.resType.type)) {
+    int64_t value = pDefault->datum.i;
+    switch (inputType) {
+      case TSDB_DATA_TYPE_TINYINT:
+        return IS_VALID_TINYINT(value);
+      case TSDB_DATA_TYPE_SMALLINT:
+        return IS_VALID_SMALLINT(value);
+      case TSDB_DATA_TYPE_INT:
+        return IS_VALID_INT(value);
+      case TSDB_DATA_TYPE_BIGINT:
+        return true;
+      case TSDB_DATA_TYPE_UTINYINT:
+        return value >= 0 && value <= UINT8_MAX;
+      case TSDB_DATA_TYPE_USMALLINT:
+        return value >= 0 && value <= UINT16_MAX;
+      case TSDB_DATA_TYPE_UINT:
+        return value >= 0 && value <= UINT32_MAX;
+      case TSDB_DATA_TYPE_UBIGINT:
+        return value >= 0;
+      default:
+        return true;
+    }
+  }
+
+  uint64_t value = lagLeadUnsignedDefaultValue(pDefault);
+  switch (inputType) {
+    case TSDB_DATA_TYPE_TINYINT:
+      return value <= INT8_MAX;
+    case TSDB_DATA_TYPE_SMALLINT:
+      return value <= INT16_MAX;
+    case TSDB_DATA_TYPE_INT:
+      return value <= INT32_MAX;
+    case TSDB_DATA_TYPE_BIGINT:
+      return value <= INT64_MAX;
+    case TSDB_DATA_TYPE_UTINYINT:
+      return value <= UINT8_MAX;
+    case TSDB_DATA_TYPE_USMALLINT:
+      return value <= UINT16_MAX;
+    case TSDB_DATA_TYPE_UINT:
+      return value <= UINT32_MAX;
+    case TSDB_DATA_TYPE_UBIGINT:
+      return true;
+    default:
+      return true;
+  }
+}
+
 static int32_t validateLagLeadDefaultType(SFunctionNode* pFunc, char* pErrBuf, int32_t len) {
   int32_t numOfParams = LIST_LENGTH(pFunc->pParameterList);
   if (numOfParams < 3) {
@@ -2597,6 +2702,12 @@ static int32_t validateLagLeadDefaultType(SFunctionNode* pFunc, char* pErrBuf, i
 
   if (!compatible) {
     return invaildFuncParaTypeErrMsg(pErrBuf, len, pFunc->functionName);
+  }
+
+  SValueNode* pDefault = (SValueNode*)nodesListGetNode(pFunc->pParameterList, 2);
+  if (pDefault->placeholderNo == 0 && IS_INTEGER_TYPE(pInputType->type) && IS_INTEGER_TYPE(pDefaultType->type) &&
+      (!lagLeadIntegerLiteralInRange(pDefault) || !lagLeadIntegerDefaultInRange(pDefault, pInputType->type))) {
+    return invaildFuncParaValueErrMsg(pErrBuf, len, pFunc->functionName);
   }
 
   return TSDB_CODE_SUCCESS;
