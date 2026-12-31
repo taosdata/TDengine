@@ -124,6 +124,7 @@ struct RunnerCallState {
   int32_t                                  notifyBuildCode = TSDB_CODE_SUCCESS;
   int32_t                                  forceOutputCode = TSDB_CODE_SUCCESS;
   int32_t                                  notifyBuildCalls = 0;
+  std::vector<std::pair<uint64_t, bool>>   notifyBatches;
   int32_t                                  requiredNotifyAttempts = 0;
   bool                                     sinkBlockIsNull = false;
   bool                                     autoCreateTable = false;
@@ -713,7 +714,9 @@ int32_t mockStreamSendNotifyContentInRound(SStreamTask *, SStreamNotifyPersistRo
 }
 
 int32_t mockStreamBuildBlockResultNotifyContent(const SStreamRunnerTask *, const SSDataBlock *, char **ppContent,
-                                                const SArray *, int32_t, int32_t, bool *pHasNotifyRows) {
+                                                const SArray *, int32_t, int32_t, uint64_t offset, bool finished,
+                                                bool *pHasNotifyRows) {
+  gCalls.notifyBatches.emplace_back(offset, finished);
   const int32_t call = gCalls.notifyBuildCalls++;
   const int32_t code = call < gCalls.notifyBuildCodes.size() ? gCalls.notifyBuildCodes[call] : gCalls.notifyBuildCode;
   if (code != TSDB_CODE_SUCCESS) return code;
@@ -3758,20 +3761,22 @@ TEST_F(StreamRunnerTest, LastPublishedGroupFailureFailsWholeRequest) {
   ASSERT_NE(pExec, nullptr);
   pExec->runtimeInfo.funcInfo.withExternalWindow = true;
   gCalls.pRuntimeInfo = &pExec->runtimeInfo;
-  gCalls.executeGroupIds = {101, 101, 202, 202, 303};
-  gCalls.executeBlocks = {NewMultiGroupDataBlock(1, 101), NewMultiGroupEog(101), NewMultiGroupDataBlock(1, 202),
-                          NewMultiGroupEog(202), NewMultiGroupDataBlock(1, 303)};
-  gCalls.executeFinished = {false, false, false, false, false};
+  gCalls.executeGroupIds = {101, 101, 202, 202, 303, 303};
+  gCalls.executeBlocks = {NewMultiGroupDataBlock(1, 101), NewMultiGroupEog(101),
+                          NewMultiGroupDataBlock(1, 202), NewMultiGroupEog(202),
+                          NewMultiGroupDataBlock(1, 303), NewMultiGroupEog(303)};
+  gCalls.executeFinished = {false, false, false, false, false, false};
   gCalls.requiredNotifyCodes = {TSDB_CODE_SUCCESS, TSDB_CODE_SUCCESS, TSDB_CODE_INVALID_PARA};
 
   EXPECT_EQ(stRunnerTaskExecute(&task_, &request_, 1000), TSDB_CODE_INVALID_PARA);
-  EXPECT_EQ(gCalls.executeCalls, 5);
+  EXPECT_EQ(gCalls.executeCalls, 6);
+  EXPECT_EQ(gCalls.requiredNotifyAttempts, 3);
   EXPECT_EQ(gCalls.sinkGroupIds, (std::vector<int64_t>{101, 202, 303}));
   ASSERT_EQ(gCalls.notificationIdentities.size(), 3);
   EXPECT_EQ(gCalls.notificationIdentities[0].gid, 101);
   EXPECT_EQ(gCalls.notificationIdentities[1].gid, 202);
   EXPECT_EQ(gCalls.notificationIdentities[2].gid, 303);
-  EXPECT_EQ(gCalls.resetAtExecuteCalls, (std::vector<int32_t>{0, 5}));
+  EXPECT_EQ(gCalls.resetAtExecuteCalls, (std::vector<int32_t>{0, 6}));
   EXPECT_EQ(listNEles(task_.execMgr.pFreeExecs), 1);
   EXPECT_EQ(listNEles(task_.execMgr.pRunningExecs), 0);
 }
@@ -5997,6 +6002,7 @@ TEST_F(StreamRunnerTest, MultipleBlocksForOneWindowRecordOneReadySample) {
 
   EXPECT_EQ(gCalls.executeCalls, 3);
   EXPECT_EQ(gCalls.sinkCalls, 2);
+  EXPECT_EQ(gCalls.notifyBatches, (std::vector<std::pair<uint64_t, bool>>{{0, false}, {3, true}}));
   const SStreamRunnerPeriodStats stats = RotateRunnerStats();
   EXPECT_EQ(stats.resultLatency.samples, 1);
   EXPECT_EQ(stats.resultLatency.totalUs, 3000);
@@ -6622,12 +6628,136 @@ TEST_F(StreamRunnerTest, ExternalWindowContinuationBlocksRecordOneReadySample) {
   EXPECT_EQ(gCalls.executeCalls, 2);
   EXPECT_EQ(gCalls.sinkCalls, 2);
   EXPECT_EQ(gCalls.notifyCalls, 2);
+  EXPECT_EQ(gCalls.notifyBatches, (std::vector<std::pair<uint64_t, bool>>{{0, false}, {3, true}}));
   const SStreamRunnerPeriodStats stats = RotateRunnerStats();
   EXPECT_EQ(stats.resultLatency.samples, 1);
   EXPECT_EQ(stats.resultLatency.totalUs, 3000);
   EXPECT_EQ(stats.outputRows, 7);
   EXPECT_EQ(stats.outputBlocks, 2);
   EXPECT_EQ(stats.notifyFailureCount, 0);
+}
+
+TEST_F(StreamRunnerTest, ExternalNotificationOffsetsFollowWindowBoundariesInsideBlocks) {
+  SetWindows(3);
+  auto *exec = Exec();
+  ASSERT_NE(exec, nullptr);
+  exec->runtimeInfo.funcInfo.withExternalWindow = true;
+  gCalls.pRuntimeInfo = &exec->runtimeInfo;
+  task_.notification.calcNotifyOnly = true;
+  gCalls.executeBlocks = {NewBlock(5), NewBlock(6), NewBlock(2), nullptr};
+  gCalls.executeFinished = {false, false, false, true};
+  gCalls.executeWindowIndexes = {NewWindowIndexes({packRunnerLineage(0, 0), packRunnerLineage(1, 2)}),
+                                 NewWindowIndexes({packRunnerLineage(1, 0), packRunnerLineage(2, 4)}),
+                                 NewWindowIndexes({packRunnerLineage(2, 0)})};
+
+  ASSERT_EQ(stRunnerTaskExecute(&task_, &request_, 1000), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(gCalls.notifyBatches,
+            (std::vector<std::pair<uint64_t, bool>>{{0, true}, {0, false}, {3, true}, {0, false}, {2, true}}));
+  EXPECT_EQ(gCalls.requiredNotifyAttempts, 3);
+  const SStreamRunnerPeriodStats stats = RotateRunnerStats();
+  EXPECT_EQ(stats.outputRows, 13);
+  EXPECT_EQ(stats.outputBlocks, 3);
+}
+
+TEST_F(StreamRunnerTest, OverlappingWindowsKeepBothSlicesWhenTheBlockEndsAtALowerIndex) {
+  SetWindows(2);
+  auto *exec = Exec();
+  ASSERT_NE(exec, nullptr);
+  exec->runtimeInfo.funcInfo.withExternalWindow = true;
+  gCalls.pRuntimeInfo = &exec->runtimeInfo;
+  task_.notification.calcNotifyOnly = true;
+  task_.addOptions |= CALC_SLIDING_OVERLAP;
+  gCalls.executeBlocks = {NewBlock(4096), NewBlock(3800), NewBlock(800), nullptr};
+  gCalls.executeFinished = {false, false, false, true};
+  gCalls.executeWindowIndexes = {NewWindowIndexes({packRunnerLineage(0, 0)}),
+                                 NewWindowIndexes({packRunnerLineage(1, 0), packRunnerLineage(0, 3000)}),
+                                 NewWindowIndexes({packRunnerLineage(1, 0)})};
+
+  ASSERT_EQ(stRunnerTaskExecute(&task_, &request_, 1000), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(RotateRunnerStats().outputRows, 4896 + 3800);
+  EXPECT_EQ(gCalls.notifyBatches,
+            (std::vector<std::pair<uint64_t, bool>>{{0, false}, {0, false}, {4096, true}, {3000, true}}));
+}
+
+TEST_F(StreamRunnerTest, AlternatingExternalWindowsOnlyFinishOnTheirOwnLastBatch) {
+  SetWindows(2);
+  auto *exec = Exec();
+  ASSERT_NE(exec, nullptr);
+  exec->runtimeInfo.funcInfo.withExternalWindow = true;
+  gCalls.pRuntimeInfo = &exec->runtimeInfo;
+  task_.notification.calcNotifyOnly = true;
+  task_.addOptions |= CALC_SLIDING_OVERLAP;
+  gCalls.executeBlocks = {NewBlock(4096), NewBlock(4096), NewBlock(4096), NewBlock(4096), nullptr};
+  gCalls.executeFinished = {false, false, false, false, true};
+  gCalls.executeWindowIndexes = {NewWindowIndexes({0}), NewWindowIndexes({1}), NewWindowIndexes({0}),
+                                 NewWindowIndexes({1})};
+
+  ASSERT_EQ(stRunnerTaskExecute(&task_, &request_, 1000), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(RotateRunnerStats().outputRows, 2 * 8192);
+  EXPECT_EQ(gCalls.notifyBatches,
+            (std::vector<std::pair<uint64_t, bool>>{{0, false}, {0, false}, {4096, true}, {4096, true}}));
+}
+
+TEST_F(StreamRunnerTest, OverlappingWindowBatchesEndWithTheirPublishedGroup) {
+  ASSERT_TRUE(prepareRunnerMultiGroupRequest(&request_, {101, 202}, 2, false));
+  auto *exec = Exec();
+  ASSERT_NE(exec, nullptr);
+  exec->runtimeInfo.funcInfo.withExternalWindow = true;
+  gCalls.pRuntimeInfo = &exec->runtimeInfo;
+  task_.notification.calcNotifyOnly = true;
+  task_.addOptions |= CALC_SLIDING_OVERLAP;
+  gCalls.executeGroupIds = {101, 101, 101, 202, 202};
+  gCalls.executeBlocks = {NewMultiGroupDataBlock(5, 101), NewMultiGroupDataBlock(4, 101), NewMultiGroupEog(101),
+                          NewMultiGroupDataBlock(3, 202), NewMultiGroupEog(202),          nullptr};
+  gCalls.executeFinished = {false, false, false, false, false, true};
+  gCalls.executeWindowIndexes = {NewWindowIndexes({0, packRunnerLineage(1, 2)}), NewWindowIndexes({0}), nullptr,
+                                 NewWindowIndexes({0, packRunnerLineage(1, 1)}), nullptr};
+
+  ASSERT_EQ(stRunnerTaskExecute(&task_, &request_, 1000), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(gCalls.notifyBatches,
+            (std::vector<std::pair<uint64_t, bool>>{{0, false}, {2, true}, {0, true}, {0, true}, {0, true}}));
+  ASSERT_EQ(gCalls.notificationIdentities.size(), 5U);
+  for (size_t i = 0; i < gCalls.notificationIdentities.size(); ++i) {
+    EXPECT_EQ(gCalls.notificationIdentities[i].gid, i < 3 ? 101 : 202);
+  }
+  EXPECT_EQ(RotateRunnerStats().outputRows, 12);
+}
+
+TEST_F(StreamRunnerTest, SkippedExternalBatchLeavesGapOnlyInItsOwnWindow) {
+  SetWindows(2);
+  auto *exec = Exec();
+  ASSERT_NE(exec, nullptr);
+  exec->runtimeInfo.funcInfo.withExternalWindow = true;
+  gCalls.pRuntimeInfo = &exec->runtimeInfo;
+  task_.notification.calcNotifyOnly = true;
+  gCalls.executeBlocks = {NewBlock(2), NewBlock(4), NewBlock(5), nullptr};
+  gCalls.executeFinished = {false, false, false, true};
+  gCalls.executeWindowIndexes = {NewWindowIndexes({packRunnerLineage(0, 0)}),
+                                 NewWindowIndexes({packRunnerLineage(0, 0)}),
+                                 NewWindowIndexes({packRunnerLineage(0, 0), packRunnerLineage(1, 3)})};
+  gCalls.notifyBuildCodes = {TSDB_CODE_SUCCESS, TSDB_CODE_STREAM_INVALID_NOTIFY};
+
+  ASSERT_EQ(stRunnerTaskExecute(&task_, &request_, 1000), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(gCalls.notifyBatches,
+            (std::vector<std::pair<uint64_t, bool>>{{0, false}, {2, false}, {6, true}, {0, true}}));
+  EXPECT_EQ(gCalls.requiredNotifyAttempts, 2);
+  const SStreamRunnerPeriodStats stats = RotateRunnerStats();
+  EXPECT_EQ(stats.notifyFailureCount, 1);
+  EXPECT_EQ(stats.outputRows, 7);
+}
+
+TEST_F(StreamRunnerTest, SingleExternalWindowContinuesWithoutRowIndexes) {
+  SetWindows(1);
+  auto *exec = Exec();
+  ASSERT_NE(exec, nullptr);
+  exec->runtimeInfo.funcInfo.withExternalWindow = true;
+  task_.notification.calcNotifyOnly = true;
+  gCalls.executeBlocks = {NewBlock(3), NewBlock(4), nullptr};
+  gCalls.executeFinished = {false, false, true};
+
+  ASSERT_EQ(stRunnerTaskExecute(&task_, &request_, 1000), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(gCalls.notifyBatches, (std::vector<std::pair<uint64_t, bool>>{{0, false}, {3, true}}));
+  EXPECT_EQ(RotateRunnerStats().resultLatency.samples, 1);
 }
 
 TEST_F(StreamRunnerTest, ExternalReadySampleSurvivesNotificationPreparationFailure) {

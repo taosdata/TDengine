@@ -223,7 +223,7 @@ int32_t streamBuildEventNotifyContent(const SSDataBlock* pInputBlock, const SNod
 int32_t streamBuildNotifyTriggerId(int64_t groupId, int64_t windowStart, const char* conditionPath, char* triggerId);
 int32_t streamBuildBlockResultNotifyContent(const SStreamRunnerTask* pTask, const SSDataBlock* pBlock, char** ppContent,
                                             const SArray* pFields, const int32_t startRow, const int32_t endRow,
-                                            bool* pHasNotifyRows);
+                                            uint64_t rowOffset, bool finished, bool* pHasNotifyRows);
 // Copy a counted tbname group value; absent or ineligible names produce an empty string.
 int32_t streamGetNotifyTriggerTableName(bool partByTbname, const SArray* pValues, char* pName, int32_t nameSize);
 int32_t streamSendNotifyContent(SStreamTask* pTask, const char* streamName, const char* tableName,

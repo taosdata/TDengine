@@ -40,7 +40,7 @@ For [stored notifications](06-notification-persistence.md#table), `msg` contains
 
 - Identify the stream by `streamName`. The regular source table has no grouping by subtable, so `triggerTableName` is empty. `tableName` names the result table.
 - Check `eventType` for an open, close or other event. Process event-only messages even if there is no `result`.
-- Identify the whole message by `messageId`. To pair an open with its close, match `triggerId` within a stream and group. Different streams can produce the same `triggerId`. Deduplicating by that field alone can discard another stream's event.
+- Identify the whole message by `messageId`. Within a stream and group, `triggerId` helps pair an open with its close. Different streams or windows can share a `triggerId`. Deduplicating by that field alone can discard valid events.
 
 ## Read a calculation result {#read-result}
 
@@ -68,7 +68,16 @@ In the [filtered meter notification](04-notifications.md#meter-alert), the secon
 }
 ```
 
-Here `result.data[0].n` is 3 because the window contains three samples. The value of `result.curSize` is 1 because the notification carries one result row. The closing voltage is `triggerCondition.fieldValues.voltage`, or 249. For multiple rows, read the column names and values in each element of `data`. The current implementation sets `curOffset` to 0 and `finish` to `true`.
+Here `result.data[0].n` is 3 because the window contains three samples. The value of `result.curSize` is 1 because the notification carries one result row. The closing voltage is `triggerCondition.fieldValues.voltage`, or 249. For multiple rows, read the column names and values in each element of `data`.
+
+For any trigger type, one calculation can produce several batches. When batches arrive in order, track the current calculation for each combination of `streamName`, `groupId`, `eventType` and `triggerId`. A batch with `result.finish = true` ends that calculation.
+
+- `result.curOffset` counts the rows that matched the notification filter in all earlier batches. The first offset is 0. Each subsequent offset should equal the previous batch’s `curOffset` plus its `curSize`.
+- Only the last batch has `result.finish` set to `true`. A single batch has `curOffset` set to 0 and `finish` set to `true`.
+
+After you receive the last batch, check that the offsets start at 0 and have no gaps. For example, if the first batch contains 10 rows and the second starts at offset 15, five rows are missing.
+
+A later calculation can reuse all four values. For example, with `COUNT_WINDOW(1)`, two rows in the same group with the same timestamp and different primary key values each form a separate window. Both close events can have the same four values, and each starts at offset 0. If the last batch is missing or batches arrive out of order, those four fields alone cannot reliably tell the two calculations apart.
 
 The [`meter_alarm_only` example](04-notifications.md#calc-notify-only) sends the same result with `n = 3` and `triggerTableName = "d1"`. This stream omits `INTO` and creates no output table. Process the alert even when the message omits `tableName`.
 

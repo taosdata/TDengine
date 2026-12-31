@@ -13,13 +13,14 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program. If not, see <http://www.gnu.org/licenses/>.
 
+import json
 import os
 import re
 import shutil
 import time
 
 from new_test_framework.utils import tdLog, tdSql, tdStream
-from notify_check import NotifyLog
+from notify_check import NotifyLog, expect_event
 from stream_notify_server import (
     start_notify_server_background,
     stop_notify_server_background,
@@ -96,6 +97,113 @@ class TestNestedWindowNotify:
             - 2026-08-16 GPT-5 Added P0 nested multi-start EVENT coverage
         """
         self._run_isolated("nw_notify_event", self._check_multi_start_event_ids)
+
+    def test_nested_event_history_result_batches(self):
+        """Deliver every matching row of a nested event window across result blocks.
+
+        Check window identity, filtered offsets and the final batch before moving
+        from a large historical window with a filtered tail to a small window.
+
+        Catalog:
+            - Streams:05-Notify:NestedWindow
+
+        Since: v3.4.5.0
+
+        Labels: common,ci,integration,functional
+
+        Feishu: https://project.feishu.cn/taosdata_td/defect/detail/7266524258
+
+        History:
+            - 2026-12-29 Added multi-block history notification coverage
+        """
+        self._run_isolated("nw_batches", self._check_event_batches)
+
+    def test_result_batches_across_trigger_types(self):
+        """Keep batch offsets and completion flags independent of the trigger.
+
+        Check filtered gaps, a filtered tail and the next window for both
+        single-window and external-window execution.
+
+        Catalog:
+            - Streams:05-Notify:NestedWindow
+
+        Since: v3.4.5.0
+
+        Labels: common,ci,integration,functional
+
+        Feishu: https://project.feishu.cn/taosdata_td/defect/detail/7266524258
+
+        History:
+            - 2026-12-30 Added cross-trigger notification coverage
+        """
+        self._run_isolated("result_batches", self._check_trigger_batches)
+
+    def test_overlapping_window_batches(self):
+        """Keep all rows and independent batch offsets for overlapping intervals.
+
+        Verify both windows when a result block contains the later window
+        followed by the earlier one, and when their blocks alternate.
+
+        Catalog:
+            - Streams:05-Notify:NestedWindow
+
+        Since: v3.4.5.0
+
+        Labels: common,ci,integration,functional
+
+        Feishu: https://project.feishu.cn/taosdata_td/defect/detail/7266524258
+
+        History:
+            - 2026-12-30 Added overlapping interval notification coverage
+        """
+        self._run_isolated("overlap", self._check_overlapping_batches)
+
+    def test_nested_event_persisted_batch_gap(self):
+        """Expose a missing batch in the offsets of a persisted nested event.
+
+        Only the first and last batches fit in the notification table. The
+        next window must still start at offset zero.
+
+        Catalog:
+            - Streams:05-Notify:NestedWindow
+
+        Since: v3.4.5.0
+
+        Labels: common,ci,integration,functional
+
+        Feishu: https://project.feishu.cn/taosdata_td/defect/detail/7266524258
+
+        History:
+            - 2026-12-29 Added coverage for oversized persist-only batches
+        """
+        tdStream.dropAllStreamsAndDbs()
+        try:
+            tdSql.execute("create database nw_notices vgroups 1 precision 'us'")
+            first, second = self._create_event_batches(
+                "notify() on(window_close) where seq_no = 4 or (seq_no >= 4096 and seq_no <= 8192) "
+                "notify_options(notify_history) notify_persist('nw_notices')"
+            )
+
+            def persisted_events():
+                return [event for (msg,) in tdSql.queryResult for event in json.loads(msg)["events"]]
+
+            tdSql.checkResultsByFunc(
+                "select msg from nw_notices.stream_notifications order by ts",
+                lambda: len(persisted_events()) >= 3,
+                retry=self.RETRY_SECONDS,
+            )
+            events = persisted_events()
+            assert [e["windowStart"] for e in events] == [first, first, second]
+            assert events[0]["triggerId"] == events[1]["triggerId"] != events[2]["triggerId"]
+            results = [e["result"] for e in events]
+            assert [[row["seq_no"] for row in r["data"]] for r in results] == [[4], [8192], [4]]
+            assert [(r["curOffset"], r["curSize"], r["finish"]) for r in results] == [
+                (0, 1, False),
+                (4097, 1, True),
+                (0, 1, True),
+            ]
+        finally:
+            tdStream.dropAllStreamsAndDbs()
 
     def test_calc_notify_only_does_not_write_result(self):
         """Nested CALC_NOTIFY_ONLY notifies without writing a result table.
@@ -305,6 +413,150 @@ class TestNestedWindowNotify:
         assert all(
             event.get("parentTriggerId") == parent_id for event in events[1:]
         ), events
+
+    def _create_event_batches(self, notify_clause):
+        tdSql.prepare(dbname="nw_batches", vgroups=1)
+        tdSql.executes(
+            [
+                "create table lots (ts timestamp, lot int)",
+                "create table readings (ts timestamp, temp int, seq_no int)",
+                "create stable meters (ts timestamp, lot int, temp int, seq_no int) tags(site int) virtual 1",
+                "create vtable meter (lots.lot, readings.temp, readings.seq_no) using meters tags(1)",
+            ]
+        )
+        first = 1796140800000
+        second = first + 9100000
+        tdSql.execute(f"insert into lots values ({first},1) ({second},2) ({second + 30000},3)")
+        for start, count in [(first, 9000), (second, 16)]:
+            values = " ".join(f"({start + i * 1000},220,{i})" for i in range(count))
+            tdSql.execute(f"insert into readings values {values} ({start + count * 1000},140,-1)")
+        tdSql.execute(f"insert into readings values ({second + 30000},140,-1) ({second + 90000},140,-1)")
+        rules = "lot:PREV(30d):;temp:PREV(30d):;seq_no:PREV(30d):"
+        tdSql.execute(
+            "create stream s_batches window(state_window(lot) extend(1) as outer_win, "
+            "event_window(start with temp >= 200 end with temp < 200) true_for(start(10s)) as leaf) "
+            f"from table(time_align(table meters, '{rules}')) partition by tbname "
+            "stream_options(fill_history|flush_on_outer_close|calc_notify_only|event_type(window_close)) "
+            f"{notify_clause} "
+            f"as select _c0 as sample_ts, seq_no from table(time_align(table %%tbname, '{rules}')) "
+            "where _c0 >= _twstart and _c0 < _twend and temp >= 200"
+        )
+        tdSql.checkResultsByFunc(
+            "select status, history_progress_pct from information_schema.ins_streams where stream_name='s_batches'",
+            lambda: tdSql.getData(0, 0) == "Failed"
+            or (tdSql.getData(0, 0) == "Running" and tdSql.getData(0, 1) == 100),
+            retry=self.RETRY_SECONDS,
+        )
+        tdSql.checkData(0, 0, "Running")
+        return first, second
+
+    def _check_event_batches(self, log_path):
+        first, second = self._create_event_batches(
+            f"notify('ws://localhost:{NOTIFY_PORT}/nw_batches') on(window_close) "
+            "where seq_no >= 4 and seq_no < 8000 notify_options(notify_history)"
+        )
+        expect_event(log_path, eventType="WINDOW_CLOSE", windowStart=second, retries=self.RETRY_SECONDS)
+        events = self._load_events(log_path)
+        assert all(e["windowIndex"] == -1 for e in events)
+        trigger_ids = self._assert_result_batches(events, first, second, list(range(4, 8000)), list(range(4, 16)))
+        self._assert_canonical_trigger_ids(trigger_ids)
+
+    def _check_trigger_batches(self, log_path):
+        tdSql.prepare(dbname="result_batches", vgroups=1)
+        first = 1796140800000
+        second = first + 60000
+        tdSql.executes(
+            [
+                "create table tick (ts timestamp, lot int, hot int)",
+                "create table samples (ts timestamp, seq_no int)",
+                f"insert into tick values ({first},1,1) ({first + 25000},1,0) "
+                f"({second},2,1) ({second + 20},2,0) ({second + 60000},3,1) ({second + 85000},3,0)",
+            ]
+        )
+        for start, count in [(first, 25000), (second, 20)]:
+            for pos in range(0, count, 2500):
+                values = " ".join(f"({start + i},{i})" for i in range(pos, min(pos + 2500, count)))
+                tdSql.execute(f"insert into samples values {values}")
+        tdSql.execute("flush database result_batches")
+
+        # ORDER BY also exercises execution without the external window operator.
+        triggers = [
+            ("single_event", "event_window(start with hot=1 end with hot=0)", " order by ts"),
+            ("single_count", "count_window(2)", ""),
+            ("single_state", "state_window(hot) extend(1)", ""),
+            ("single_interval", "interval(60s)", ""),
+            ("nested_count", "window(state_window(lot) extend(1) as outer_win, count_window(2) as leaf)", " order by ts"),
+            ("nested_state", "window(state_window(lot) extend(1) as outer_win, state_window(hot) extend(1) as leaf)", ""),
+        ]
+        for name, trigger, order in triggers:
+            tdSql.execute(
+                f"create stream {name} {trigger} from tick "
+                "stream_options(fill_history|calc_notify_only|event_type(window_close)) "
+                f"notify('ws://localhost:{NOTIFY_PORT}/result_batches') on(window_close) "
+                "where (seq_no >= 4 and seq_no < 18) or (seq_no >= 16120 and seq_no < 19654) "
+                "notify_options(notify_history) "
+                f"as select ts, seq_no from samples where ts >= _twstart and ts < _twend{order}"
+            )
+
+        for name, _, _ in triggers:
+            stream = f"result_batches.{name}"
+            expect_event(log_path, streamName=stream, windowStart=second, retries=self.RETRY_SECONDS)
+            events = [e.raw for e in NotifyLog(log_path).find(streamName=stream)]
+            short = list(range(4, 18))
+            self._assert_result_batches(events, first, second, short + list(range(16120, 19654)), short)
+
+    def _check_overlapping_batches(self, log_path):
+        tdSql.prepare(dbname="nw_overlap", vgroups=1)
+        first = 1796140800000
+        second = first + 60000
+        tdSql.execute("create table tick (ts timestamp, v int)")
+        tdSql.execute(f"insert into tick values ({second},1) ({first + 179999},2) ({first + 180000},3)")
+        # Put a prefix in the first interval only and all remaining rows in both.
+        cases = [("mixed", 4896, 1096), ("alternating", 8192, 0)]
+        for name, count, prefix in cases:
+            tdSql.execute(f"create table samples_{name} (ts timestamp, seq_no int)")
+            for pos in range(0, count, 2000):
+                values = " ".join(f"({second - prefix + i},{i})" for i in range(pos, min(pos + 2000, count)))
+                tdSql.execute(f"insert into samples_{name} values {values}")
+        tdSql.execute("flush database nw_overlap")
+
+        for name, _, _ in cases:
+            tdSql.execute(
+                f"create stream s_{name} interval(120s) sliding(60s) from tick "
+                "stream_options(fill_history|calc_notify_only|event_type(window_close)) "
+                f"notify('ws://localhost:{NOTIFY_PORT}/overlap') on(window_close) notify_options(notify_history) "
+                f"as select ts, seq_no from samples_{name} where ts >= _twstart and ts < _twend"
+            )
+        self._wait_stable_event_count(log_path, 8)
+        for name, count, prefix in cases:
+            events = [e.raw for e in NotifyLog(log_path).find(streamName=f"nw_overlap.s_{name}")]
+            self._assert_result_batches(
+                events, first, second, list(range(count)), list(range(prefix, count)), split_second=True
+            )
+
+    @staticmethod
+    def _assert_result_batches(events, first, second, first_rows, second_rows, split_second=False):
+        assert {e["windowStart"] for e in events} == {first, second}
+        trigger_ids = []
+        for start, expected in [(first, first_rows), (second, second_rows)]:
+            batches = [e for e in events if e["windowStart"] == start]
+            if start == first or split_second:
+                assert len(batches) > 1
+            else:
+                assert len(batches) == 1
+            trigger_ids.append(batches[0]["triggerId"])
+            samples = []
+            for i, event in enumerate(batches):
+                assert event["eventType"] == "WINDOW_CLOSE"
+                assert event["triggerId"] == trigger_ids[-1]
+                result = event["result"]
+                assert result["curOffset"] == len(samples)
+                assert result["curSize"] == len(result["data"]) > 0
+                assert result["finish"] is (i == len(batches) - 1)
+                samples.extend(row["seq_no"] for row in result["data"])
+            assert samples == expected
+        assert trigger_ids[0] != trigger_ids[1]
+        return trigger_ids
 
     def _check_calc_notify_only(self, log_path):
         tdSql.executes(
