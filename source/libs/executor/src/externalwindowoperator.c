@@ -225,7 +225,11 @@ typedef struct SExternalWindowOperator {
   bool               projSuppBatchable;  // projSupp has no row/lineage-dependent functions
   int32_t*           pProjWriteSlots;    // unique output slots written by projSupp in slice copy-back
   int32_t            numOfProjWriteSlots;
+  bool               scalarNeedsWindowCalc;  // scalar precalc exprs reference per-window placeholders
+  SArray*            scalarWindowExprIdx;    // SArray<int32_t>, precalc exprs needing per-window eval
+  SArray*            scalarStaticExprIdx;    // SArray<int32_t>, precalc exprs independent of window params
   int32_t            primaryTsIndex;
+  int32_t            primaryTsEndIndex;  // merge-aligned only: child _twend column slot, -1 when absent
   EExtWinMode        mode;
   EFillMode          fillMode;
   bool               hasLeadFunc;
@@ -265,6 +269,8 @@ typedef struct SExternalWindowOperator {
   SArray*            pOutputBlocks;  // SArray<SList*>, for each window, we have a list of blocks
   SListNode*         pLastBlkNode; 
   SSDataBlock*       pTmpBlock;
+  SSDataBlock*       pBitDurationRawBlock;       // raw input block kept for dynamic bit_duration predecessor eval
+  int32_t            bitDurationProjectedWinIdx;  // window index of the dynamic precalc values in the input block
   SSDataBlock*       pProjTmpBlock;  // scratch output for projection or sequence functions
   size_t                    resultCacheLimit;
   size_t                    resultCacheBytes;
@@ -328,6 +334,11 @@ typedef struct SExternalWindowOperator {
 } SExternalWindowOperator;
 
 static int32_t extWinCreateEmptyInputBlock(SOperatorInfo* pOperator, SSDataBlock** ppBlock);
+static int32_t extWinRefreshScalarWindowCalc(SExternalWindowOperator* pExtW);
+static bool    extWinBitDurationUsesWindowScalar(SOperatorInfo* pOperator, const SExternalWindowOperator* pExtW);
+static int32_t extWinProjectScalarExprs(SOperatorInfo* pOperator, SExternalWindowOperator* pExtW,
+                                        SSDataBlock* pResultBlock, SSDataBlock* pSrcBlock,
+                                        const SArray* pSkipExprIdx);
 
 typedef struct SExtWinBlockSnapshot {
   SList*       pList;
@@ -1305,6 +1316,7 @@ static void destroyExternalWindowOperatorInfo(void* param) {
   taosArrayDestroy(pInfo->pPseudoColInfo);
   taosArrayDestroy(pInfo->fillMatchInfo.pList);
   blockDataDestroy(pInfo->pTmpBlock);
+  blockDataDestroy(pInfo->pBitDurationRawBlock);
   blockDataDestroy(pInfo->pProjTmpBlock);
   blockDataDestroy(pInfo->pEmptyInputBlock);
   taosMemoryFreeClear(pInfo->pProjWriteSlots);
@@ -1322,6 +1334,8 @@ static void destroyExternalWindowOperatorInfo(void* param) {
   taosArrayDestroy(pInfo->pGrpIds);
   taosArrayDestroy(pInfo->pCTGrpIds);
   taosArrayDestroy(pInfo->pNullOutputSlots);
+  taosArrayDestroy(pInfo->scalarWindowExprIdx);
+  taosArrayDestroy(pInfo->scalarStaticExprIdx);
 #if defined(BUILD_TEST)
   taosArrayDestroy(pInfo->pBroadcastReplayObservations);
 #endif
@@ -1438,6 +1452,7 @@ static int32_t extWinResetCompletedDownstream(SOperatorInfo* pDownstream) {
 typedef struct SMergeAlignedExternalWindowOperator {
   SExternalWindowOperator* pExtW;
   int64_t                  curTs;
+  int64_t                  curTsEnd;  // window end paired with curTs for same-start windows
   SResultRow*              pResultRow;
   SSDataBlock*             pNewGroup;
   // Nested external windows share one task, so the task-global stream cursor
@@ -1496,6 +1511,71 @@ static int64_t* extWinExtractTsCol(SSDataBlock* pBlock, int32_t primaryTsIndex, 
   }
 
   return tsCols;
+}
+
+// Merged shard rows carry the _twend placeholder column (the trigger param's raw
+// window end) so same-start windows can be told apart. Returns NULL when the
+// plan does not provide it (legacy/unsplit paths).
+static int64_t* extWinExtractTsEndCol(SSDataBlock* pBlock, int32_t primaryTsEndIndex) {
+  if (pBlock == NULL || pBlock->pDataBlock == NULL || !pBlock->info.dataLoad || primaryTsEndIndex < 0) {
+    return NULL;
+  }
+  SColumnInfoData* pColDataInfo = taosArrayGet(pBlock->pDataBlock, primaryTsEndIndex);
+  if (pColDataInfo == NULL || pColDataInfo->pData == NULL) {
+    return NULL;
+  }
+  return (int64_t*)pColDataInfo->pData;
+}
+
+// The raw _twend placeholder value equals the normalized merge window end minus
+// this adjustment. It must stay paired with the +1 in extWinInitCGrpCtx's
+// merge-aligned window construction.
+static int64_t extWinMergeEndAdjust(const SOperatorInfo* pOperator) {
+  int32_t triggerType = 0;
+  if (pOperator != NULL && pOperator->pTaskInfo != NULL && pOperator->pTaskInfo->pStreamRuntimeInfo != NULL) {
+    triggerType = pOperator->pTaskInfo->pStreamRuntimeInfo->funcInfo.triggerType;
+  }
+  return triggerType != STREAM_TRIGGER_SLIDING ? 1 : 0;
+}
+
+static int64_t extWinMergeWindowTsEnd(const STimeWindow* pWin, int64_t endAdjust) {
+  // PERIOD streams may use INT64_MAX as an unbounded window end. The normalized
+  // end then stays at the sentinel and must not be decremented into INT64_MAX-1.
+  if (pWin->ekey == INT64_MAX) {
+    return INT64_MAX;
+  }
+  return pWin->ekey - endAdjust;
+}
+
+static int64_t extWinNormalizeWindowEnd(int64_t wend, int32_t triggerType) {
+  if (triggerType == STREAM_TRIGGER_SLIDING || wend == INT64_MAX) {
+    return wend;
+  }
+  return wend == INT64_MAX - 1 ? INT64_MAX : wend + 1;
+}
+
+static int32_t extWinExprFuncType(const SqlFunctionCtx* pCtx) {
+  if (pCtx == NULL || pCtx->pExpr == NULL || pCtx->pExpr->pExpr == NULL ||
+      pCtx->pExpr->pExpr->nodeType != QUERY_NODE_FUNCTION) {
+    return -1;
+  }
+  return pCtx->pExpr->pExpr->_function.functionType;
+}
+
+// Raw _twend value for filled rows, matching the placeholder pseudo-function
+// value (pParams->wend) read by normal rows.
+static int64_t extWinFillRawTwEnd(SOperatorInfo* pOperator, const SExtWinTimeWindow* pWin, int32_t funcType) {
+  // Only stream trigger placeholders use the raw _twend value; batch
+  // external-window queries (including their translated _wend) keep the
+  // normalized window end.
+  if (funcType == FUNCTION_TYPE_TWEND && pOperator->pTaskInfo != NULL &&
+      pOperator->pTaskInfo->execModel == OPTR_EXEC_MODEL_STREAM) {
+    if (pWin->tw.ekey == INT64_MAX) {
+      return INT64_MAX;
+    }
+    return pWin->tw.ekey - extWinMergeEndAdjust(pOperator);
+  }
+  return pWin->tw.ekey;
 }
 
 static FORCE_INLINE SExternalWindowOperator* extWinGetCoreInfo(SOperatorInfo* pOperator) {
@@ -1826,11 +1906,16 @@ static int32_t extWinInitCGrpCtx(SExternalWindowOperator* pExtW, SExecTaskInfo* 
   SExtWinTimeWindow* pWin = taosArrayGet(pCtx->pWins, 0);
 
   if (pExtW->isMergeAlignedExtW) {
+    bool hasTsEnd = pExtW->primaryTsEndIndex >= 0;
     for (int32_t i = 0; i < size; ++i) {
       SSTriggerCalcParam* pParam = taosArrayGet(pGroup->pParams, i);
 
       pWin[i].tw.skey = pParam->wstart;
-      pWin[i].tw.ekey = pParam->wstart + 1;
+      // With the _twend column the merge can tell same-start windows apart, so
+      // keep each window's real (normalized) end. Params with an identical
+      // (wstart, wend) pair still collapse into one merged window.
+      pWin[i].tw.ekey = hasTsEnd ? extWinNormalizeWindowEnd(pParam->wend, pInfo->triggerType)
+                                 : pParam->wstart + 1;
       pWin[i].resWinIdx = -1;
     }
   } else if (pExtW->timeRangeExpr && pExtW->timeRangeExpr->needCalc) {
@@ -1849,7 +1934,7 @@ static int32_t extWinInitCGrpCtx(SExternalWindowOperator* pExtW, SExecTaskInfo* 
       SSTriggerCalcParam* pParam = taosArrayGet(pGroup->pParams, i);
 
       pWin[i].tw.skey = pParam->wstart;
-      pWin[i].tw.ekey = pParam->wend + ((pInfo->triggerType != STREAM_TRIGGER_SLIDING) ? 1 : 0);
+      pWin[i].tw.ekey = extWinNormalizeWindowEnd(pParam->wend, pInfo->triggerType);
       pWin[i].resWinIdx = -1;
 
       qDebug("%s the %d/%d ext window initialized, TR[%" PRId64 ", %" PRId64 ")", 
@@ -2276,20 +2361,25 @@ static int32_t mergeAlignExtWinSetOutputBuf(SOperatorInfo* pOperator, SResultRow
 }
 
 static int32_t mergeAlignExtWinGetWinFromTs(SOperatorInfo* pOperator, SExternalWindowOperator* pExtW,
-                                            TSKEY ts, STimeWindow** ppWin) {
+                                            TSKEY ts, TSKEY tsEnd, bool hasTsEnd, STimeWindow** ppWin) {
   SMergeAlignedExternalWindowOperator* pMAExtW = pOperator->info;
   int32_t                              blkWinIdx = TMAX(pMAExtW->curWinIdx, 0);
+  int64_t                              endAdjust = extWinMergeEndAdjust(pOperator);
 
   // TODO handle desc order
   for (int32_t i = blkWinIdx; i < pExtW->pTGrpCtx->pCCtx->pWins->size; ++i) {
     STimeWindow* pWin = taosArrayGet(pExtW->pTGrpCtx->pCCtx->pWins, i);
-    if (ts == pWin->skey) {
+    bool    sameStart = ts == pWin->skey;
+    int64_t winEnd = extWinMergeWindowTsEnd(pWin, endAdjust);
+    if (sameStart && (!hasTsEnd || tsEnd == winEnd)) {
       pMAExtW->curWinIdx = i;
       extWinSetCurWinIdx(pOperator, i);
       *ppWin = pWin;
       return TSDB_CODE_SUCCESS;
-    } else if (ts < pWin->skey) {
-      qError("invalid ts %" PRId64 " for tgrp %" PRIu64 " current window idx %d skey %" PRId64, ts, pExtW->lastTGrpId, i, pWin->skey);
+    }
+    if (ts < pWin->skey) {
+      qError("invalid ts %" PRId64 " for tgrp %" PRIu64 " current window idx %d skey %" PRId64 " end %" PRId64,
+             ts, pExtW->lastTGrpId, i, pWin->skey, pWin->ekey);
       return TSDB_CODE_STREAM_INTERNAL_ERROR;
     }
   }
@@ -2315,6 +2405,7 @@ static int32_t extWinPatchWindowPseudoCols(SExprSupp* pSup, SSDataBlock* pBlock,
     if (FUNCTION_TYPE_WSTART == funcType || FUNCTION_TYPE_TWSTART == funcType) {
       value = pWin->skey;
     } else if (FUNCTION_TYPE_WEND == funcType || FUNCTION_TYPE_TWEND == funcType) {
+      // Normalized window end; not the raw _twend merge-key column value.
       value = pWin->ekey;
     } else if (FUNCTION_TYPE_WDURATION == funcType || FUNCTION_TYPE_TWDURATION == funcType) {
       value = pWin->ekey - pWin->skey;
@@ -2411,23 +2502,38 @@ static int32_t mergeAlignExtWinAggDo(SOperatorInfo* pOperator, SResultRowInfo* p
 
   int32_t startPos = 0;
   int64_t* tsCols = extWinExtractTsCol(pBlock, pExtW->primaryTsIndex, pTaskInfo);
-  TSKEY ts = getStartTsKey(&pBlock->info.window, tsCols);
+  int64_t* tsEndCols = extWinExtractTsEndCol(pBlock, pExtW->primaryTsEndIndex);
+  bool     hasTsEnd = tsEndCols != NULL;
+  TSKEY    ts = getStartTsKey(&pBlock->info.window, tsCols);
+  TSKEY    tsEnd = hasTsEnd ? tsEndCols[0] : 0;
 
   pMAExtW->curWinIdx = 0;
   extWinSetCurWinIdx(pOperator, 0);
-  code = mergeAlignExtWinGetWinFromTs(pOperator, pExtW, ts, &pWin);
+  code = mergeAlignExtWinGetWinFromTs(pOperator, pExtW, ts, tsEnd, hasTsEnd, &pWin);
   if (code) {
-    qError("failed to get time window for tgrp %" PRIu64 " ts:%" PRId64 ", prim ts index:%d, error:%s", 
+    qError("failed to get time window for tgrp %" PRIu64 " ts:%" PRId64 ", prim ts index:%d, error:%s",
       pExtW->lastTGrpId, ts, pExtW->primaryTsIndex, tstrerror(code));
     TAOS_CHECK_EXIT(code);
   }
 
   int32_t newWinIdx = pMAExtW->curWinIdx;
 
-  if (pMAExtW->curTs != INT64_MIN && pMAExtW->curTs != pWin->skey) {
+  if (pMAExtW->curTs != INT64_MIN &&
+      (pMAExtW->curTs != pWin->skey || (hasTsEnd && pMAExtW->curTsEnd != tsEnd))) {
+    // The previous block ended with a same-start OPEN window; the new block may
+    // start with its CLOSE window. Finalize the pending result under its own
+    // window index before switching to the new window so OPEN/CLOSE lineage and
+    // notifications stay attached to the right window.
+    int32_t pendingWinIdx = pMAExtW->curWinIdx;
+    int32_t prevWinIdx =
+        pMAExtW->pResultRow != NULL ? pMAExtW->pResultRow->winIdx : pMAExtW->lastFinalizedWinIdx;
+    pMAExtW->curWinIdx = prevWinIdx;
+    extWinSetCurWinIdx(pOperator, prevWinIdx);
     TAOS_CHECK_EXIT(mergeAlignExtWinFinalizeResult(pOperator, pResultRowInfo, pResultBlock));
-    pMAExtW->lastFinalizedWinIdx = pMAExtW->curWinIdx;
+    pMAExtW->lastFinalizedWinIdx = prevWinIdx;
     resetResultRow(pMAExtW->pResultRow, pExtW->aggSup.resultRowSize - sizeof(SResultRow));
+    pMAExtW->curWinIdx = pendingWinIdx;
+    extWinSetCurWinIdx(pOperator, pendingWinIdx);
   }
 
   if (pExtW->isDynWindow && pMAExtW->lastFinalizedWinIdx + 1 < newWinIdx) {
@@ -2439,12 +2545,16 @@ static int32_t mergeAlignExtWinAggDo(SOperatorInfo* pOperator, SResultRowInfo* p
 
   int32_t currPos = startPos;
   pMAExtW->curTs = pWin->skey;
-  
+  pMAExtW->curTsEnd = hasTsEnd ? tsEnd : pWin->ekey;
+
   while (++currPos < pBlock->info.rows) {
-    if (tsCols[currPos] == pMAExtW->curTs) continue;
+    if (tsCols[currPos] == pMAExtW->curTs &&
+        (!hasTsEnd || tsEndCols[currPos] == pMAExtW->curTsEnd)) {
+      continue;
+    }
 
     qDebug("current ts:%" PRId64 ", startPos:%d, currPos:%d, tsCols[currPos]:%" PRId64,
-      pMAExtW->curTs, startPos, currPos, tsCols[currPos]); 
+      pMAExtW->curTs, startPos, currPos, tsCols[currPos]);
     TAOS_CHECK_EXIT(applyAggFunctionOnPartialTuples(pTaskInfo, pSup->pCtx, &pExtW->twAggSup.timeWindowData, startPos,
                                            currPos - startPos, pBlock->info.rows, pSup->numOfExprs));
 
@@ -2452,7 +2562,8 @@ static int32_t mergeAlignExtWinAggDo(SOperatorInfo* pOperator, SResultRowInfo* p
     pMAExtW->lastFinalizedWinIdx = pMAExtW->curWinIdx;
     resetResultRow(pMAExtW->pResultRow, pExtW->aggSup.resultRowSize - sizeof(SResultRow));
 
-    TAOS_CHECK_EXIT(mergeAlignExtWinGetWinFromTs(pOperator, pExtW, tsCols[currPos], &pWin));
+    TAOS_CHECK_EXIT(mergeAlignExtWinGetWinFromTs(pOperator, pExtW, tsCols[currPos],
+                                                 hasTsEnd ? tsEndCols[currPos] : 0, hasTsEnd, &pWin));
     newWinIdx = pMAExtW->curWinIdx;
 
     if (pExtW->isDynWindow && pMAExtW->lastFinalizedWinIdx + 1 < newWinIdx) {
@@ -2462,10 +2573,11 @@ static int32_t mergeAlignExtWinAggDo(SOperatorInfo* pOperator, SResultRowInfo* p
 
     qDebug("ext window align2 start:%" PRId64 ", end:%" PRId64, pWin->skey, pWin->ekey);
     startPos = currPos;
-    
+
     TAOS_CHECK_EXIT(mergeAlignExtWinSetOutputBuf(pOperator, pResultRowInfo, pWin, &pMAExtW->pResultRow, pSup, &pExtW->aggSup));
 
     pMAExtW->curTs = pWin->skey;
+    pMAExtW->curTsEnd = hasTsEnd ? tsEndCols[currPos] : pWin->ekey;
   }
 
   code = applyAggFunctionOnPartialTuples(pTaskInfo, pSup->pCtx, &pExtW->twAggSup.timeWindowData, startPos,
@@ -2484,19 +2596,24 @@ _exit:
 static int32_t mergeAlignExtWinBuildWinRowIdx(SOperatorInfo* pOperator, SSDataBlock* pInput, SSDataBlock* pResult) {
   SExternalWindowOperator* pExtW = extWinGetCoreInfo(pOperator);
   int64_t* tsCols = extWinExtractTsCol(pInput, pExtW->primaryTsIndex, pOperator->pTaskInfo);
+  int64_t* tsEndCols = extWinExtractTsEndCol(pInput, pExtW->primaryTsEndIndex);
+  bool     hasTsEnd = tsEndCols != NULL;
   STimeWindow* pWin = NULL;
   int32_t code = 0, lino = 0;
   int64_t prevTs = INT64_MIN;
-  
+  int64_t prevTsEnd = INT64_MIN;
+
   for (int32_t i = 0; i < pInput->info.rows; ++i) {
-    if (prevTs == tsCols[i]) {
+    if (prevTs == tsCols[i] && (!hasTsEnd || prevTsEnd == tsEndCols[i])) {
       continue;
     }
-    
-    TAOS_CHECK_EXIT(mergeAlignExtWinGetWinFromTs(pOperator, pExtW, tsCols[i], &pWin));
+
+    TAOS_CHECK_EXIT(mergeAlignExtWinGetWinFromTs(pOperator, pExtW, tsCols[i], hasTsEnd ? tsEndCols[i] : 0,
+                                                 hasTsEnd, &pWin));
     TAOS_CHECK_EXIT(extWinAppendWinIdx(pOperator->pTaskInfo, pExtW->pWinRowIdx, pResult, extWinGetCurWinIdx(pOperator), pInput->info.rows - i));
 
     prevTs = tsCols[i];
+    prevTsEnd = hasTsEnd ? tsEndCols[i] : INT64_MIN;
   }
 
 _exit:
@@ -2510,12 +2627,57 @@ _exit:
 
 static int32_t mergeAlignExtWinProjectDo(SOperatorInfo* pOperator, SResultRowInfo* pResultRowInfo, SSDataBlock* pBlock,
                                             SSDataBlock* pResultBlock) {
-  SExternalWindowOperator* pExtW = extWinGetCoreInfo(pOperator);
-  SExprSupp*               pExprSup = &pExtW->scalarSupp;
-  int32_t                  code = 0, lino = 0;
-  
-  TAOS_CHECK_EXIT(projectApplyFunctions(pExprSup->pExprInfo, pResultBlock, pBlock, pExprSup->pCtx, pExprSup->numOfExprs, NULL,
-                        GET_STM_RTINFO(pOperator->pTaskInfo), pOperator->pTaskInfo));
+  SExternalWindowOperator*             pExtW = extWinGetCoreInfo(pOperator);
+  SMergeAlignedExternalWindowOperator* pMAExtW = pOperator->info;
+  SExprSupp*                           pExprSup = &pExtW->scalarSupp;
+  int32_t                              code = 0, lino = 0;
+
+  if (pExtW->scalarNeedsWindowCalc && pExprSup->pExprInfo != NULL && pBlock->info.rows > 0) {
+    // A merge-aligned block can carry rows for several windows (same window
+    // start timestamp). Re-evaluate projections per window so placeholder
+    // functions see the window's own curIdx. Slicing partitions the block
+    // rows, so total scalar projection work stays linear in block rows.
+    int32_t  savedWinIdx = pMAExtW->curWinIdx;
+    int64_t* tsCols = extWinExtractTsCol(pBlock, pExtW->primaryTsIndex, pOperator->pTaskInfo);
+    int64_t* tsEndCols = extWinExtractTsEndCol(pBlock, pExtW->primaryTsEndIndex);
+    bool     hasTsEnd = tsEndCols != NULL;
+    int32_t  row = 0;
+    while (row < pBlock->info.rows) {
+      int32_t end = row + 1;
+      while (end < pBlock->info.rows && tsCols[end] == tsCols[row] &&
+             (!hasTsEnd || tsEndCols[end] == tsEndCols[row])) {
+        ++end;
+      }
+      STimeWindow* pWin = NULL;
+      TAOS_CHECK_EXIT(mergeAlignExtWinGetWinFromTs(pOperator, pExtW, tsCols[row], hasTsEnd ? tsEndCols[row] : 0,
+                                                   hasTsEnd, &pWin));
+
+      if (pExtW->pTmpBlock == NULL) {
+        TAOS_CHECK_EXIT(createOneDataBlock(pBlock, false, &pExtW->pTmpBlock));
+      } else {
+        blockDataCleanup(pExtW->pTmpBlock);
+      }
+      TAOS_CHECK_EXIT(blockDataEnsureCapacity(pExtW->pTmpBlock, end - row));
+      TAOS_CHECK_EXIT(blockDataMergeNRows(pExtW->pTmpBlock, pBlock, row, end - row));
+      pExtW->pTmpBlock->info.id = pBlock->info.id;
+      pExtW->pTmpBlock->info.window = pBlock->info.window;
+      pExtW->pTmpBlock->info.scanFlag = pBlock->info.scanFlag;
+      pExtW->pTmpBlock->info.version = pBlock->info.version;
+      pExtW->pTmpBlock->info.dataLoad = pBlock->info.dataLoad;
+      pExtW->pTmpBlock->info.blankFill = pBlock->info.blankFill;
+      pExtW->pTmpBlock->info.smaSourceRows = pBlock->info.smaSourceRows;
+      tstrncpy(pExtW->pTmpBlock->info.parTbName, pBlock->info.parTbName, TSDB_TABLE_NAME_LEN);
+      TAOS_CHECK_EXIT(extWinProjectScalarExprs(pOperator, pExtW, pResultBlock, pExtW->pTmpBlock, NULL));
+      row = end;
+    }
+    // mergeAlignExtWinBuildWinRowIdx replays the same window lookup from the
+    // block start to build the window lineage array.
+    pMAExtW->curWinIdx = savedWinIdx;
+  } else {
+    TAOS_CHECK_EXIT(projectApplyFunctions(pExprSup->pExprInfo, pResultBlock, pBlock, pExprSup->pCtx,
+                                          pExprSup->numOfExprs, NULL, GET_STM_RTINFO(pOperator->pTaskInfo),
+                                          pOperator->pTaskInfo));
+  }
 
   TAOS_CHECK_EXIT(mergeAlignExtWinBuildWinRowIdx(pOperator, pBlock, pResultBlock));
 
@@ -2615,11 +2777,13 @@ static void mergeAlignExtWinDo(SOperatorInfo* pOperator) {
         }
 
         pMAExtW->curTs = INT64_MIN;
+        pMAExtW->curTsEnd = INT64_MIN;
       }
 
       if (triggerGroupChanged || pRes->info.rows > 0) {
         pMAExtW->pNewGroup = pBlock;
         pMAExtW->curTs = INT64_MIN;
+        pMAExtW->curTsEnd = INT64_MIN;
         pExtW->mergeGroupComplete = triggerGroupChanged;
         break;
       }
@@ -2717,6 +2881,7 @@ static int32_t mergeAlignExtWinNext(SOperatorInfo* pOperator, SSDataBlock** ppRe
       TAOS_CHECK_EXIT(extWinCreateEmptyInputBlock(pOperator, &pExtW->pEmptyInputBlock));
     }
     pMAExtW->curTs = INT64_MIN;
+    pMAExtW->curTsEnd = INT64_MIN;
     pMAExtW->curWinIdx = -1;
     pMAExtW->lastFinalizedWinIdx = -1;
     if (pMAExtW->pResultRow != NULL) {
@@ -2922,6 +3087,7 @@ static int32_t resetMergeAlignedExtWinOperator(SOperatorInfo* pOperator) {
   pMAExtW->pResultRow = NULL;
   pMAExtW->pNewGroup = NULL;
   pMAExtW->curTs = INT64_MIN;
+  pMAExtW->curTsEnd = INT64_MIN;
   pMAExtW->curWinIdx = -1;
   pMAExtW->lastFinalizedWinIdx = -1;
   pExtW->outWinIdx = 0;
@@ -2947,6 +3113,7 @@ static int32_t resetMergeAlignedExtWinOperator(SOperatorInfo* pOperator) {
     TAOS_CHECK_EXIT(resetExprSupp(&pExtW->scalarSupp, pTaskInfo, pPhynode->window.pProjs, NULL,
                                   &pTaskInfo->storageAPI.functionStore));
   }
+  TAOS_CHECK_EXIT(extWinRefreshScalarWindowCalc(pExtW));
 
   colDataDestroy(&pExtW->twAggSup.timeWindowData);
   TAOS_CHECK_EXIT(initExecTimeWindowInfo(&pExtW->twAggSup.timeWindowData, &pTaskInfo->window));
@@ -3092,10 +3259,13 @@ int32_t createMergeAlignedExternalWindowOperator(SOperatorInfo* pDownstream, SPh
   pSup->hasWindowOrGroup = true;
   pSup->hasWindow = true;
   pMAExtW->curTs = INT64_MIN;
+  pMAExtW->curTsEnd = INT64_MIN;
   pMAExtW->curWinIdx = -1;
   pMAExtW->lastFinalizedWinIdx = -1;
 
   pExtW->primaryTsIndex = ((SColumnNode*)pPhynode->window.pTspk)->slotId;
+  pExtW->primaryTsEndIndex =
+      pPhynode->window.pTsEnd != NULL ? ((SColumnNode*)pPhynode->window.pTsEnd)->slotId : -1;
   pExtW->mode = pPhynode->window.pFuncs ? EEXT_MODE_AGG : EEXT_MODE_SCALAR;
   pPhynode->window.node.inputTsOrder = TSDB_ORDER_ASC;
   pPhynode->window.node.outputTsOrder = pPhynode->window.node.inputTsOrder;
@@ -3135,6 +3305,8 @@ int32_t createMergeAlignedExternalWindowOperator(SOperatorInfo* pDownstream, SPh
     code = extWinInitExprSupp(&pExtW->scalarSupp, pPhynode->window.pProjs, pTaskInfo);
     QUERY_CHECK_CODE(code, lino, _error);
   }
+  code = extWinRefreshScalarWindowCalc(pExtW);
+  QUERY_CHECK_CODE(code, lino, _error);
 
   code = filterInitFromNode((SNode*)pNode->pConditions, &pOperator->exprSupp.pFilterInfo, 0,
                             pTaskInfo->pStreamRuntimeInfo);
@@ -3345,6 +3517,7 @@ static int32_t resetExternalWindowExprSupp(SExternalWindowOperator* pExtW, SExec
     taosMemoryFreeClear(pExtW->pProjWriteSlots);
     pExtW->numOfProjWriteSlots = 0;
   }
+  code = extWinRefreshScalarWindowCalc(pExtW);
   QUERY_CHECK_CODE(code, lino, _error);
   pExtW->lastGrpIdx = INT32_MAX;
   extWinResetResultRows(pExtW);
@@ -4390,12 +4563,16 @@ static int32_t extWinAppendAggFilledRow(SOperatorInfo* pOperator, SExternalWindo
       SColumnInfoData* pColInfo = taosArrayGet(pBlock->pDataBlock, slotId);
       if (pColInfo == NULL) continue;
 
-      if (pCtx[j].isPseudoFunc) {
-        int32_t funcType = pCtx[j].pExpr->pExpr->_function.functionType;
+      int32_t funcType = extWinExprFuncType(&pCtx[j]);
+      if (funcType == FUNCTION_TYPE_WSTART || funcType == FUNCTION_TYPE_TWSTART ||
+          funcType == FUNCTION_TYPE_WEND || funcType == FUNCTION_TYPE_TWEND ||
+          funcType == FUNCTION_TYPE_WDURATION || funcType == FUNCTION_TYPE_TWDURATION ||
+          (funcType == FUNCTION_TYPE_EXTERNAL_WINDOW_COLUMN && pTaskInfo->pStreamRuntimeInfo != NULL)) {
         if (funcType == FUNCTION_TYPE_WSTART || funcType == FUNCTION_TYPE_TWSTART) {
           TAOS_CHECK_EXIT(colDataSetVal(pColInfo, pBlock->info.rows, (const char*)&pWin->tw.skey, false));
         } else if (funcType == FUNCTION_TYPE_WEND || funcType == FUNCTION_TYPE_TWEND) {
-          TAOS_CHECK_EXIT(colDataSetVal(pColInfo, pBlock->info.rows, (const char*)&pWin->tw.ekey, false));
+          int64_t wend = extWinFillRawTwEnd(pOperator, pWin, funcType);
+          TAOS_CHECK_EXIT(colDataSetVal(pColInfo, pBlock->info.rows, (const char*)&wend, false));
         } else if (funcType == FUNCTION_TYPE_WDURATION || funcType == FUNCTION_TYPE_TWDURATION) {
           int64_t dur = pWin->tw.ekey - pWin->tw.skey;
           TAOS_CHECK_EXIT(colDataSetVal(pColInfo, pBlock->info.rows, (const char*)&dur, false));
@@ -4510,14 +4687,19 @@ static int32_t extWinAppendAggFilledRow(SOperatorInfo* pOperator, SExternalWindo
 
   // Window metadata belongs to the filled window, not to the adjacent source.
   for (int32_t j = 0; j < numOfExprs; ++j) {
-    if (!pCtx[j].isPseudoFunc) continue;
-    int32_t funcType = pCtx[j].pExpr->pExpr->_function.functionType;
+    int32_t funcType = extWinExprFuncType(&pCtx[j]);
+    if (funcType != FUNCTION_TYPE_WSTART && funcType != FUNCTION_TYPE_TWSTART &&
+        funcType != FUNCTION_TYPE_WEND && funcType != FUNCTION_TYPE_TWEND &&
+        funcType != FUNCTION_TYPE_WDURATION && funcType != FUNCTION_TYPE_TWDURATION &&
+        funcType != FUNCTION_TYPE_EXTERNAL_WINDOW_COLUMN) {
+      continue;
+    }
     int64_t value = 0;
     bool patch = true;
     if (funcType == FUNCTION_TYPE_WSTART || funcType == FUNCTION_TYPE_TWSTART) {
       value = pWin->tw.skey;
     } else if (funcType == FUNCTION_TYPE_WEND || funcType == FUNCTION_TYPE_TWEND) {
-      value = pWin->tw.ekey;
+      value = extWinFillRawTwEnd(pOperator, pWin, funcType);
     } else if (funcType == FUNCTION_TYPE_WDURATION || funcType == FUNCTION_TYPE_TWDURATION) {
       value = pWin->tw.ekey - pWin->tw.skey;
     } else if (funcType == FUNCTION_TYPE_EXTERNAL_WINDOW_COLUMN && pTaskInfo->pStreamRuntimeInfo != NULL) {
@@ -4851,11 +5033,87 @@ static int32_t extWinFindPredecessorRow(const TSKEY* tsCols, int32_t rows, TSKEY
   return result;
 }
 
+static int32_t extWinSaveBitDurationRawBlock(SExternalWindowOperator* pExtW, SSDataBlock* pInputBlock) {
+  if (pExtW == NULL || pInputBlock == NULL) {
+    return TSDB_CODE_SUCCESS;
+  }
+  if (pExtW->pBitDurationRawBlock == NULL) {
+    int32_t code = createOneDataBlock(pInputBlock, false, &pExtW->pBitDurationRawBlock);
+    if (code != TSDB_CODE_SUCCESS) {
+      return code;
+    }
+  } else {
+    blockDataCleanup(pExtW->pBitDurationRawBlock);
+  }
+  SSDataBlock* pRaw = pExtW->pBitDurationRawBlock;
+  int32_t      rows = (int32_t)pInputBlock->info.rows;
+  if (rows > 0) {
+    int32_t code = blockDataEnsureCapacity(pRaw, rows);
+    if (code != TSDB_CODE_SUCCESS) {
+      return code;
+    }
+    code = blockDataMergeNRows(pRaw, pInputBlock, 0, rows);
+    if (code != TSDB_CODE_SUCCESS) {
+      return code;
+    }
+  }
+  pRaw->info.rows = rows;
+  pRaw->info.id = pInputBlock->info.id;
+  pRaw->info.window = pInputBlock->info.window;
+  pRaw->info.scanFlag = pInputBlock->info.scanFlag;
+  pRaw->info.version = pInputBlock->info.version;
+  pRaw->info.dataLoad = pInputBlock->info.dataLoad;
+  pRaw->info.blankFill = pInputBlock->info.blankFill;
+  pRaw->info.smaSourceRows = pInputBlock->info.smaSourceRows;
+  tstrncpy(pRaw->info.parTbName, pInputBlock->info.parTbName, TSDB_TABLE_NAME_LEN);
+  pExtW->bitDurationProjectedWinIdx = -1;
+  return TSDB_CODE_SUCCESS;
+}
+
+// Recompute window-dependent scalar precalc columns on the raw input block for
+// one window. Dynamic bit_duration inputs depend on the consuming window's
+// parameters, so an empty window must recompute its predecessor state with its
+// own _twstart/_twend instead of reusing the previous window's evaluation.
+static int32_t extWinRefreshDynamicBitDurationForWindow(SOperatorInfo* pOperator, SExternalWindowOperator* pExtW,
+                                                        int32_t winIdx) {
+  SSDataBlock* pRaw = pExtW->pBitDurationRawBlock;
+  if (pRaw == NULL) {
+    return TSDB_CODE_SUCCESS;
+  }
+  int32_t code = extWinProjectScalarExprs(pOperator, pExtW, pRaw, pRaw, pExtW->scalarStaticExprIdx);
+  if (code != TSDB_CODE_SUCCESS) {
+    return code;
+  }
+  TSKEY* tsCols = extWinExtractTsCol(pRaw, pExtW->primaryTsIndex, pOperator->pTaskInfo);
+  if (tsCols == NULL) {
+    return TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+  }
+  code = extWinPrepareBitDurationInterpCaches(pOperator, pRaw, tsCols);
+  if (code != TSDB_CODE_SUCCESS) {
+    return code;
+  }
+  pExtW->bitDurationProjectedWinIdx = winIdx;
+  return TSDB_CODE_SUCCESS;
+}
+
 static int32_t extWinSeedBitDurationStart(SOperatorInfo* pOperator, const SExtWinTimeWindow* pWin,
                                           SSDataBlock* pBlock) {
   SExternalWindowOperator* pExtW = pOperator->info;
   SExtWinCalcGrpCtx* pCCtx = pExtW->pTGrpCtx == NULL ? NULL : pExtW->pTGrpCtx->pCCtx;
   SExprSupp* pSupp = &pOperator->exprSupp;
+  if (pExtW->pBitDurationRawBlock != NULL && extWinHasBitDurationExpr(pSupp) &&
+      extWinBitDurationUsesWindowScalar(pOperator, pExtW)) {
+    int32_t curWinIdx = extWinGetCurWinIdx(pOperator);
+    if (pExtW->bitDurationProjectedWinIdx != curWinIdx) {
+      int32_t refreshCode = extWinRefreshDynamicBitDurationForWindow(pOperator, pExtW, curWinIdx);
+      if (refreshCode != TSDB_CODE_SUCCESS) {
+        return refreshCode;
+      }
+      pBlock = pExtW->pBitDurationRawBlock;
+    } else if (pBlock == NULL) {
+      pBlock = pExtW->pBitDurationRawBlock;
+    }
+  }
   for (int32_t i = 0; i < pSupp->numOfExprs; ++i) {
     if (fmIsBitDurationFunc(pSupp->pCtx[i].functionId)) {
       pSupp->pCtx[i].start.key = INT64_MIN;
@@ -4949,7 +5207,10 @@ static int32_t extWinCaptureEmptyBitDurationSeeds(SOperatorInfo* pOperator, int3
         return terrno;
       }
     }
+    int32_t savedWinIdx = extWinGetCurWinIdx(pOperator);
+    extWinSetCurWinIdx(pOperator, winIdx);
     int32_t code = extWinSeedBitDurationStart(pOperator, pWin, pBlock);
+    extWinSetCurWinIdx(pOperator, savedWinIdx);
     if (code != TSDB_CODE_SUCCESS) {
       return code;
     }
@@ -6305,6 +6566,186 @@ static int32_t extWinAggSettleThrough(SOperatorInfo* pOperator, int32_t endWinId
   return code;
 }
 
+typedef struct SExtWinScalarPlaceholderCtx {
+  bool found;
+} SExtWinScalarPlaceholderCtx;
+
+static EDealRes extWinScalarCheckWindowPlaceholder(SNode* pNode, void* pContext) {
+  SExtWinScalarPlaceholderCtx* pCtx = (SExtWinScalarPlaceholderCtx*)pContext;
+  if (pNode == NULL || nodeType(pNode) != QUERY_NODE_FUNCTION) {
+    return DEAL_RES_CONTINUE;
+  }
+  const SFunctionNode* pFunc = (const SFunctionNode*)pNode;
+  // Stream placeholders (_twstart/_twend/...) read the current window through
+  // pInfo->curIdx; _isfilled/_iswindowfilled depend on the window fill state.
+  // _wstart/_wend/_wduration are intentionally excluded: their projection
+  // values come from scalar ctx winStartTs/winEndTs (not curIdx), and in
+  // non-stream queries extWinSetCurWinIdx is a no-op, so recomputing per
+  // window would only add overhead.
+  if (fmIsPlaceHolderFunc(pFunc->funcId) || pFunc->funcType == FUNCTION_TYPE_ISFILLED ||
+      pFunc->funcType == FUNCTION_TYPE_IS_WINDOW_FILLED) {
+    pCtx->found = true;
+    return DEAL_RES_END;
+  }
+  return DEAL_RES_CONTINUE;
+}
+
+static bool extWinScalarExprNeedsWindowCalc(const SExprInfo* pExpr) {
+  if (pExpr == NULL || pExpr->pExpr == NULL) {
+    return false;
+  }
+  SNode* pRoot = NULL;
+  if (pExpr->pExpr->nodeType == QUERY_NODE_FUNCTION) {
+    pRoot = (SNode*)pExpr->pExpr->_function.pFunctNode;
+  } else if (pExpr->pExpr->nodeType == QUERY_NODE_OPERATOR) {
+    pRoot = pExpr->pExpr->_optrRoot.pRootNode;
+  }
+  if (pRoot == NULL) {
+    return false;
+  }
+  SExtWinScalarPlaceholderCtx ctx = {.found = false};
+  nodesWalkExpr(pRoot, extWinScalarCheckWindowPlaceholder, &ctx);
+  return ctx.found;
+}
+
+static int32_t extWinRefreshScalarWindowCalc(SExternalWindowOperator* pExtW) {
+  taosArrayDestroy(pExtW->scalarWindowExprIdx);
+  pExtW->scalarWindowExprIdx = NULL;
+  taosArrayDestroy(pExtW->scalarStaticExprIdx);
+  pExtW->scalarStaticExprIdx = NULL;
+  pExtW->scalarNeedsWindowCalc = false;
+
+  const SExprSupp* pScalarSup = &pExtW->scalarSupp;
+  if (pScalarSup->pExprInfo == NULL || pScalarSup->numOfExprs <= 0) {
+    return TSDB_CODE_SUCCESS;
+  }
+  SArray* pWindowExprs = taosArrayInit(pScalarSup->numOfExprs, sizeof(int32_t));
+  SArray* pStaticExprs = taosArrayInit(pScalarSup->numOfExprs, sizeof(int32_t));
+  if (pWindowExprs == NULL || pStaticExprs == NULL) {
+    taosArrayDestroy(pWindowExprs);
+    taosArrayDestroy(pStaticExprs);
+    return terrno;
+  }
+  int32_t code = TSDB_CODE_SUCCESS;
+  for (int32_t i = 0; i < pScalarSup->numOfExprs; ++i) {
+    SArray* pTarget = extWinScalarExprNeedsWindowCalc(&pScalarSup->pExprInfo[i]) ? pWindowExprs : pStaticExprs;
+    if (taosArrayPush(pTarget, &i) == NULL) {
+      code = terrno;
+      break;
+    }
+  }
+  if (code != TSDB_CODE_SUCCESS) {
+    taosArrayDestroy(pWindowExprs);
+    taosArrayDestroy(pStaticExprs);
+    return code;
+  }
+  pExtW->scalarWindowExprIdx = pWindowExprs;
+  pExtW->scalarStaticExprIdx = pStaticExprs;
+  pExtW->scalarNeedsWindowCalc = taosArrayGetSize(pWindowExprs) > 0;
+  return TSDB_CODE_SUCCESS;
+}
+
+static int32_t extWinProjectScalarExprs(SOperatorInfo* pOperator, SExternalWindowOperator* pExtW,
+                                        SSDataBlock* pResultBlock, SSDataBlock* pSrcBlock,
+                                        const SArray* pSkipExprIdx) {
+  SExprSupp* pScalarSup = &pExtW->scalarSupp;
+  if (pScalarSup->pExprInfo == NULL) {
+    return TSDB_CODE_SUCCESS;
+  }
+  return projectApplyFunctionsWithSelect(pScalarSup->pExprInfo, pResultBlock, pSrcBlock, pScalarSup->pCtx,
+                                         pScalarSup->numOfExprs, pExtW->pPseudoColInfo,
+                                         GET_STM_RTINFO(pOperator->pTaskInfo), false, true,
+                                         pOperator->pTaskInfo, pSkipExprIdx);
+}
+
+// True when a block column is produced by a window-dependent precalc expression.
+static bool extWinScalarSlotIsWindowDynamic(const SExternalWindowOperator* pExtW, int32_t slotId) {
+  if (pExtW == NULL || pExtW->scalarWindowExprIdx == NULL || pExtW->scalarSupp.pExprInfo == NULL || slotId < 0) {
+    return false;
+  }
+  int32_t count = (int32_t)taosArrayGetSize(pExtW->scalarWindowExprIdx);
+  for (int32_t i = 0; i < count; ++i) {
+    int32_t exprIdx = *(int32_t*)taosArrayGet(pExtW->scalarWindowExprIdx, i);
+    if (pExtW->scalarSupp.pExprInfo[exprIdx].base.resSchema.slotId == slotId) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// True when a bit_duration expression consumes a window-dependent precalc column,
+// so its interpolation cache must be rebuilt for every window.
+static bool extWinBitDurationUsesWindowScalar(SOperatorInfo* pOperator, const SExternalWindowOperator* pExtW) {
+  if (pExtW->scalarWindowExprIdx == NULL || pExtW->scalarSupp.pExprInfo == NULL ||
+      pOperator->exprSupp.pCtx == NULL) {
+    return false;
+  }
+  for (int32_t i = 0; i < pOperator->exprSupp.numOfExprs; ++i) {
+    SqlFunctionCtx* pCtx = &pOperator->exprSupp.pCtx[i];
+    if (pCtx == NULL || !fmIsBitDurationFunc(pCtx->functionId) || !fmBitDurationNeedsPrevRow(pCtx) ||
+        pCtx->numOfParams < 1 || pCtx->param == NULL || pCtx->param[0].pCol == NULL) {
+      continue;
+    }
+    if (extWinScalarSlotIsWindowDynamic(pExtW, pCtx->param[0].pCol->slotId)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Build a temporary block for rows [startRow, startRow + numRows) and
+// re-evaluate only the window-dependent precalc expressions on it. Static
+// precalc columns are copied from pInputBlock unchanged; the window-dependent
+// columns of the source block are not copied because they may still be
+// uninitialised (an empty var-length slot cannot be merged row-wise).
+static int32_t extWinProjectScalarWindowSlice(SOperatorInfo* pOperator, SExternalWindowOperator* pExtW,
+                                              SSDataBlock* pInputBlock, int32_t startRow, int32_t numRows,
+                                              SSDataBlock** ppSliceBlock) {
+  int32_t code = TSDB_CODE_SUCCESS;
+  int32_t lino = 0;
+  if (ppSliceBlock == NULL || startRow < 0 || numRows <= 0 || startRow + numRows > pInputBlock->info.rows) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  if (pExtW->pTmpBlock == NULL) {
+    TAOS_CHECK_EXIT(createOneDataBlock(pInputBlock, false, &pExtW->pTmpBlock));
+  } else {
+    blockDataCleanup(pExtW->pTmpBlock);
+  }
+  TAOS_CHECK_EXIT(blockDataEnsureCapacity(pExtW->pTmpBlock, numRows));
+  int32_t numOfCols = (int32_t)taosArrayGetSize(pInputBlock->pDataBlock);
+  for (int32_t col = 0; col < numOfCols; ++col) {
+    SColumnInfoData* pSrcCol = taosArrayGet(pInputBlock->pDataBlock, col);
+    SColumnInfoData* pDstCol = taosArrayGet(pExtW->pTmpBlock->pDataBlock, col);
+    if (pSrcCol == NULL || pDstCol == NULL) {
+      code = terrno != 0 ? terrno : TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+      QUERY_CHECK_CODE(code, lino, _exit);
+    }
+    if (extWinScalarSlotIsWindowDynamic(pExtW, pSrcCol->info.slotId)) {
+      continue;
+    }
+    TAOS_CHECK_EXIT(colDataAssignNRows(pDstCol, 0, pSrcCol, startRow, numRows));
+  }
+  pExtW->pTmpBlock->info.rows = numRows;
+  pExtW->pTmpBlock->info.id = pInputBlock->info.id;
+  pExtW->pTmpBlock->info.window = pInputBlock->info.window;
+  pExtW->pTmpBlock->info.scanFlag = pInputBlock->info.scanFlag;
+  pExtW->pTmpBlock->info.version = pInputBlock->info.version;
+  pExtW->pTmpBlock->info.dataLoad = pInputBlock->info.dataLoad;
+  pExtW->pTmpBlock->info.blankFill = pInputBlock->info.blankFill;
+  pExtW->pTmpBlock->info.smaSourceRows = pInputBlock->info.smaSourceRows;
+  tstrncpy(pExtW->pTmpBlock->info.parTbName, pInputBlock->info.parTbName, TSDB_TABLE_NAME_LEN);
+  code = extWinProjectScalarExprs(pOperator, pExtW, pExtW->pTmpBlock, pExtW->pTmpBlock,
+                                  pExtW->scalarStaticExprIdx);
+  QUERY_CHECK_CODE(code, lino, _exit);
+  *ppSliceBlock = pExtW->pTmpBlock;
+  return code;
+_exit:
+  if (code != TSDB_CODE_SUCCESS) {
+    qError("%s failed at line %d since %s", __func__, lino, tstrerror(code));
+  }
+  return code;
+}
+
 static int32_t extWinAggHandleEmptyWins(SOperatorInfo* pOperator, SSDataBlock* pBlock, bool allRemains,
                                         SExtWinTimeWindow* pWin) {
   (void)pWin;
@@ -6330,6 +6771,10 @@ static int32_t extWinAggOpen(SOperatorInfo* pOperator, SSDataBlock* pInputBlock)
   SExtWinTimeWindow*       pWin = NULL;
   bool                     scalarCalc = false;
   bool                     cachePrepared = false;
+  bool                     windowScalar = pExtW->scalarNeedsWindowCalc && pExtW->scalarSupp.pExprInfo != NULL;
+  bool                     bitDurationDynamic =
+      windowScalar && extWinHasBitDurationExpr(&pOperator->exprSupp) &&
+      extWinBitDurationUsesWindowScalar(pOperator, pExtW);
 
   if (extWinHasBitDurationExpr(&pOperator->exprSupp)) {
     SExtWinCalcGrpCtx* pCCtx = pExtW->pTGrpCtx == NULL ? NULL : pExtW->pTGrpCtx->pCCtx;
@@ -6340,10 +6785,15 @@ static int32_t extWinAggOpen(SOperatorInfo* pOperator, SSDataBlock* pInputBlock)
       pCCtx->emptySeedsCapturedAtEnd = true;
     }
     if (pExtW->scalarSupp.pExprInfo) {
-      SExprSupp* pScalarSup = &pExtW->scalarSupp;
-      TAOS_CHECK_EXIT(projectApplyFunctions(pScalarSup->pExprInfo, pInputBlock, pInputBlock, pScalarSup->pCtx,
-                                            pScalarSup->numOfExprs, pExtW->pPseudoColInfo,
-                                            GET_STM_RTINFO(pOperator->pTaskInfo), pOperator->pTaskInfo));
+      // Window-dependent precalc columns are normally evaluated per window in the
+      // loop below. Predecessor-only blocks skip that loop, and a dynamic
+      // bit_duration input must be evaluated before its cache is built here (the
+      // block's curIdx is already the first window it feeds).
+      const SArray* pSkipExprIdx = (windowScalar && !bitDurationDynamic &&
+                                    pInputBlock->info.scanPhase != SCAN_PHASE_PREV)
+                                       ? pExtW->scalarWindowExprIdx
+                                       : NULL;
+      TAOS_CHECK_EXIT(extWinProjectScalarExprs(pOperator, pExtW, pInputBlock, pInputBlock, pSkipExprIdx));
     }
     // In-place scalar projection may reallocate column buffers, so refresh the timestamp pointer.
     tsCol = extWinExtractTsCol(pInputBlock, pExtW->primaryTsIndex, pOperator->pTaskInfo);
@@ -6352,6 +6802,12 @@ static int32_t extWinAggOpen(SOperatorInfo* pOperator, SSDataBlock* pInputBlock)
                                      pInputBlock->info.scanFlag, true));
     TAOS_CHECK_EXIT(extWinPrepareBitDurationInterpCaches(pOperator, pInputBlock, tsCol));
     cachePrepared = true;
+  }
+  if (bitDurationDynamic) {
+    code = extWinSaveBitDurationRawBlock(pExtW, pInputBlock);
+    if (code != TSDB_CODE_SUCCESS) {
+      goto _exit;
+    }
   }
 
   while (true) {
@@ -6378,9 +6834,17 @@ static int32_t extWinAggOpen(SOperatorInfo* pOperator, SSDataBlock* pInputBlock)
 
     if (!scalarCalc) {
       if (pExtW->scalarSupp.pExprInfo) {
-        SExprSupp* pScalarSup = &pExtW->scalarSupp;
-        TAOS_CHECK_EXIT(projectApplyFunctions(pScalarSup->pExprInfo, pInputBlock, pInputBlock, pScalarSup->pCtx, pScalarSup->numOfExprs,
-                                     pExtW->pPseudoColInfo, GET_STM_RTINFO(pOperator->pTaskInfo), pOperator->pTaskInfo));
+        if (windowScalar) {
+          // Evaluate static precalc expressions once per block; they do not
+          // depend on the current window parameter.
+          TAOS_CHECK_EXIT(extWinProjectScalarExprs(pOperator, pExtW, pInputBlock, pInputBlock,
+                                                   pExtW->scalarWindowExprIdx));
+        } else {
+          SExprSupp* pScalarSup = &pExtW->scalarSupp;
+          TAOS_CHECK_EXIT(projectApplyFunctions(pScalarSup->pExprInfo, pInputBlock, pInputBlock, pScalarSup->pCtx,
+                                                pScalarSup->numOfExprs, pExtW->pPseudoColInfo,
+                                                GET_STM_RTINFO(pOperator->pTaskInfo), pOperator->pTaskInfo));
+        }
       }
 
       if (extWinUsesUnorderedBatchInput(pExtW)) {
@@ -6390,12 +6854,53 @@ static int32_t extWinAggOpen(SOperatorInfo* pOperator, SSDataBlock* pInputBlock)
       scalarCalc = true;
     }
 
+    SSDataBlock* pAggBlock = pInputBlock;
+    SSDataBlock* pSeedBlock = pInputBlock;
+    int32_t      aggStartPos = startPos;
+    if (windowScalar) {
+      // Precalc expressions that read window placeholders must be evaluated
+      // per window: the block can feed several trigger windows of one request,
+      // and each window carries its own parameter values at the current curIdx.
+      if (!cachePrepared) {
+        TAOS_CHECK_EXIT(extWinProjectScalarWindowSlice(pOperator, pExtW, pInputBlock, startPos, winRows,
+                                                       &pAggBlock));
+        TAOS_CHECK_EXIT(setInputDataBlock(&pOperator->exprSupp, pAggBlock, pExtW->binfo.inputTsOrder,
+                                          pAggBlock->info.scanFlag, true));
+        aggStartPos = 0;
+        pSeedBlock = pAggBlock;
+      } else if (bitDurationDynamic) {
+        // Bit-duration caches are prepared against the whole input block, so
+        // keep that block layout and recompute only the dynamic columns in
+        // place. Rebind after projection in case a var-length column buffer
+        // was reallocated and cached column pointers became stale.
+        TAOS_CHECK_EXIT(extWinProjectScalarExprs(pOperator, pExtW, pInputBlock, pInputBlock,
+                                                 pExtW->scalarStaticExprIdx));
+        TAOS_CHECK_EXIT(setInputDataBlock(&pOperator->exprSupp, pInputBlock, pExtW->binfo.inputTsOrder,
+                                          pInputBlock->info.scanFlag, true));
+        tsCol = extWinExtractTsCol(pInputBlock, pExtW->primaryTsIndex, pOperator->pTaskInfo);
+        // The caches were built before this window's dynamic columns were evaluated;
+        // rebuild them from the recomputed values so bit_duration sees them.
+        TAOS_CHECK_EXIT(extWinPrepareBitDurationInterpCaches(pOperator, pInputBlock, tsCol));
+        pExtW->bitDurationProjectedWinIdx = extWinGetCurWinIdx(pOperator);
+      } else {
+        // Bit-duration inputs are static, so the caches prepared for the whole
+        // block stay valid; evaluate only this window's rows for the dynamic
+        // precalc columns to keep per-window work linear in the window size.
+        TAOS_CHECK_EXIT(extWinProjectScalarWindowSlice(pOperator, pExtW, pInputBlock, startPos, winRows,
+                                                       &pAggBlock));
+        TAOS_CHECK_EXIT(setInputDataBlock(&pOperator->exprSupp, pAggBlock, pExtW->binfo.inputTsOrder,
+                                          pAggBlock->info.scanFlag, true));
+        aggStartPos = 0;
+        pSeedBlock = pInputBlock;
+      }
+    }
+
     TAOS_CHECK_EXIT(
         extWinAggSetWinOutputBuf(pOperator, pWin, &pOperator->exprSupp, &pExtW->aggSup, pOperator->pTaskInfo));
-    TAOS_CHECK_EXIT(extWinSeedBitDurationStart(pOperator, pWin, pInputBlock));
+    TAOS_CHECK_EXIT(extWinSeedBitDurationStart(pOperator, pWin, pSeedBlock));
 
     updateTimeWindowInfo(&pExtW->twAggSup.timeWindowData, &pWin->tw, 1);
-    TAOS_CHECK_EXIT(extWinAggDo(pOperator, startPos, winRows, pInputBlock));
+    TAOS_CHECK_EXIT(extWinAggDo(pOperator, aggStartPos, winRows, pAggBlock));
 
     SResultRow* pCurRow = extWinGetResultRowByIdx(pExtW, pWin->resWinIdx, pExtW->aggSup.resultRowSize);
     if (pCurRow) {
@@ -9909,6 +10414,8 @@ int32_t createExternalWindowOperator(SOperatorInfo* pDownstream, SPhysiNode* pNo
   initBasicInfo(&pExtW->binfo, pResBlock);
 
   pExtW->primaryTsIndex = ((SColumnNode*)pPhynode->window.pTspk)->slotId;
+  // Only the merge-aligned split node carries the _twend child column (pTsEnd).
+  pExtW->primaryTsEndIndex = -1;
   pExtW->mode = pPhynode->window.indefRowsFunc ? EEXT_MODE_INDEFR_FUNC : (pPhynode->window.pFuncs ? EEXT_MODE_AGG : EEXT_MODE_SCALAR);
   pExtW->fillMode = extWinResolveFillMode(pPhynode->extFill.mode, pTaskInfo);
   pExtW->pFillExprs = pPhynode->extFill.pFillExprs;
@@ -10134,6 +10641,8 @@ int32_t createExternalWindowOperator(SOperatorInfo* pDownstream, SPhysiNode* pNo
   }
 
   setOperatorResetStateFn(pOperator, resetExternalWindowOperator);
+  code = extWinRefreshScalarWindowCalc(pExtW);
+  QUERY_CHECK_CODE(code, lino, _error);
   code = appendDownstream(pOperator, &pDownstream, 1);
   if (code != 0) {
     goto _error;

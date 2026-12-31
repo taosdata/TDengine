@@ -1114,6 +1114,10 @@ struct SSTriggerRealtimeContext {
   void                        *pNestedCalcMaterialization;  // SRealtimeNestedCalcMaterialization
   // these fields are shared by all groups and do not need to reset for each group
   STimeWindow           periodWindow;  // for period trigger
+  bool                  periodWindowClamped;  // restored periodWindow already passed lookback/catch-up clamping
+  bool                  periodNoWalDispatchPending;  // no-WAL PERIOD tick awaits calc/notify completion
+  bool                  periodNoWalFailed;  // no-WAL PERIOD dispatch failed; keep the tick unconfirmed
+  SArray               *pPeriodRestoredGroups;  // SArray<{gid, vgId}> restored PERIOD groups
   SSTriggerCalcRequest *pCalcReq;
   SColumnInfoData       stateCol;       // for state window trigger with expr
   SColumnInfoData       eventStartCol;  // for event window trigger
@@ -1809,6 +1813,13 @@ void stTriggerTestShrinkWalVersions(SSTriggerRealtimeContext *ctx,
 void stTriggerTestSetShadowCalloc(void *(*allocate)(int64_t, int64_t));
 void stTriggerTestPeriodPendingStats(SSTriggerRealtimeContext *pContext, int32_t *pCycles, int64_t *pGroups);
 int32_t stTriggerTestPeriodSeedGroups(SSTriggerRealtimeContext *pContext);
+bool stTriggerTestRecoveredPrevWindow(const SStreamTriggerTask *pTask, int64_t gid, bool *pHasClosedWindow,
+                                      STimeWindow *pPrevWindow);
+bool stTriggerTestPeriodDispatchSettled(const SStreamTriggerTask *pTask, const SSTriggerRealtimeContext *pContext);
+int32_t stTriggerTestRestoreGroupPredecessor(SSTriggerRealtimeContext *pContext, int64_t gid);
+STimeWindow stTriggerTestClampRestoreWindow(SStreamTriggerTask *pTask, STimeWindow window, int64_t now,
+                                            bool *pCatchup);
+bool stTriggerTestPeriodCheckpointWindow(SStreamTriggerTask *pTask, STimeWindow *pWin);
 void stTriggerTestTrimRealtimeContextBuffers(SSTriggerRealtimeContext *pContext);
 void stTriggerTestClearRealtimeContextBuffers(SSTriggerRealtimeContext *pContext);
 const SArray *stTriggerTestStateOrigins(const SSTriggerStateTrueForRuntime *pRuntime);

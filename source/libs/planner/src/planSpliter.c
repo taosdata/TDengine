@@ -1003,6 +1003,55 @@ static int32_t stbSplAppendWStart(SNodeList** pFuncs, int32_t* pIndex, uint8_t p
   return code;
 }
 
+// Appends the stream trigger window end placeholder (_twend) to the partial
+// window output so shard results with the same _twstart can still be told
+// apart by their window end during the merge.
+static int32_t stbSplAppendTwEnd(SNodeList** pFuncs, int32_t* pIndex, uint8_t precision) {
+  int32_t index = 0;
+  SNode*  pFunc = NULL;
+  FOREACH(pFunc, *pFuncs) {
+    if (nodeType(pFunc) == QUERY_NODE_FUNCTION && FUNCTION_TYPE_TWEND == ((SFunctionNode*)pFunc)->funcType &&
+        LIST_LENGTH(((SFunctionNode*)pFunc)->pParameterList) == 1) {
+      *pIndex = index;
+      return TSDB_CODE_SUCCESS;
+    }
+    ++index;
+  }
+
+  SFunctionNode* pTwEnd = NULL;
+  SNode*         extraValue = NULL;
+  bool           needFreeExtra = false;
+  int32_t        code = TSDB_CODE_SUCCESS;
+  PLAN_ERR_JRET(nodesMakeNode(QUERY_NODE_FUNCTION, (SNode**)&pTwEnd));
+  tstrncpy(pTwEnd->functionName, "_twend", TSDB_FUNC_NAME_LEN);
+  int64_t pointer = (int64_t)pTwEnd;
+  char    name[TSDB_COL_NAME_LEN + TSDB_POINTER_PRINT_BYTES + TSDB_NAME_DELIMITER_LEN + 1] = {0};
+  int32_t len = snprintf(name, sizeof(name) - 1, "%s.%" PRId64, pTwEnd->functionName, pointer);
+  (void)taosHashBinary(name, len, sizeof(name));
+  tstrncpy(pTwEnd->node.aliasName, name, TSDB_COL_NAME_LEN);
+  pTwEnd->node.resType.precision = precision;
+
+  PLAN_ERR_JRET(fmGetFuncInfo(pTwEnd, NULL, 0));
+  PLAN_ERR_JRET(nodesMakeValueNodeFromTimestamp(0, &extraValue));
+  needFreeExtra = true;
+  ((SValueNode*)extraValue)->node.resType.precision = pTwEnd->node.resType.precision;
+  ((SValueNode*)extraValue)->notReserved = true;
+  PLAN_ERR_JRET(nodesListMakePushFront(&pTwEnd->pParameterList, extraValue));
+  needFreeExtra = false;
+  code = nodesListStrictAppend(*pFuncs, (SNode*)pTwEnd);
+  if (TSDB_CODE_SUCCESS != code) {
+    // nodesListStrictAppend releases the node on failure.
+    pTwEnd = NULL;
+    goto _return;
+  }
+  *pIndex = index;
+  return code;
+_return:
+  nodesDestroyNode((SNode*)pTwEnd);
+  if (needFreeExtra) nodesDestroyNode(extraValue);
+  return code;
+}
+
 static int32_t stbSplAppendWEnd(SWindowLogicNode* pWin, int32_t* pIndex) {
   int32_t index = 0;
   SNode*  pFunc = NULL;
@@ -1041,10 +1090,12 @@ static int32_t stbSplAppendPlaceHolder(SNodeList* pFuncs, int32_t* pIndex, uint8
   int32_t index = 0;
   SNode*  pFunc = NULL;
   FOREACH(pFunc, pFuncs) {
-    if (FUNCTION_TYPE_TWSTART == ((SFunctionNode*)pFunc)->funcType ||
-        FUNCTION_TYPE_TPREV_TS == ((SFunctionNode*)pFunc)->funcType ||
-        FUNCTION_TYPE_TPREV_LOCALTIME == ((SFunctionNode*)pFunc)->funcType ||
-        FUNCTION_TYPE_TIDLESTART == ((SFunctionNode*)pFunc)->funcType) {
+    if (nodeType(pFunc) == QUERY_NODE_FUNCTION &&
+        (FUNCTION_TYPE_TWSTART == ((SFunctionNode*)pFunc)->funcType ||
+         FUNCTION_TYPE_TPREV_TS == ((SFunctionNode*)pFunc)->funcType ||
+         FUNCTION_TYPE_TPREV_LOCALTIME == ((SFunctionNode*)pFunc)->funcType ||
+         FUNCTION_TYPE_TIDLESTART == ((SFunctionNode*)pFunc)->funcType) &&
+        LIST_LENGTH(((SFunctionNode*)pFunc)->pParameterList) == 1) {
       *pIndex = index;
       return TSDB_CODE_SUCCESS;
     }
@@ -1158,17 +1209,24 @@ int32_t splCreatePartWindowNode(SPlanContext* pPlanCxt, SWindowLogicNode* pMerge
 
   int32_t index = -1;
   int32_t indexExt = -1;
+  int32_t indexExtEnd = -1;
   const SColumnNode* pMergeTspk = (const SColumnNode*)pMergeWindow->pTspk;
   PLAN_ERR_JRET(stbSplRewriteFuns(pFunc, &pPartWin->pFuncs, NULL, &pMergeWindow->pFuncs));
   if (inStreamCalcClause(pPlanCxt)) {
     /**
       For stream calc query, we need the _twstart or _tprev_ts placeholder
-      in the part window to merge part results together.
+      in the part window to merge part results together. External windows can
+      have several trigger windows sharing the same _twstart (only their end
+      differs), so the external window partial output also carries _twend to
+      identify the window on the merge side.
     */
     const SPlanStreamContext* stream = &pPlanCxt->streamCxt;
     PLAN_ERR_JRET(stbSplAppendPlaceHolder(pPartWin->pFuncs, &indexExt,
                                           stream->triggerPrecision,
                                           stream->triggerWinType));
+    if (pMergeWindow->winType == WINDOW_TYPE_EXTERNAL) {
+      PLAN_ERR_JRET(stbSplAppendTwEnd(&pPartWin->pFuncs, &indexExtEnd, stream->triggerPrecision));
+    }
   }
   if (pMergeWindow->winType == WINDOW_TYPE_EXTERNAL && !inStreamCalcClause(pPlanCxt)) {
     /**
@@ -1205,6 +1263,10 @@ int32_t splCreatePartWindowNode(SPlanContext* pPlanCxt, SWindowLogicNode* pMerge
       PLAN_ERR_JRET(stbSplCreateMergeKeysByExpr(nodesListGetNode(pPartWin->node.pTargets, indexExt),
                                                 pMergeWindow->node.outputTsOrder, pMergeKeys));
     }
+    if (indexExtEnd >= 0) {
+      PLAN_ERR_JRET(stbSplCreateMergeKeysByExpr(nodesListGetNode(pPartWin->node.pTargets, indexExtEnd),
+                                                pMergeWindow->node.outputTsOrder, pMergeKeys));
+    }
     if (index >= 0) {
       PLAN_ERR_JRET(stbSplCreateMergeKeysByExpr(nodesListGetNode(pPartWin->node.pTargets, index),
                                                 pMergeWindow->node.outputTsOrder, pMergeKeys));
@@ -1214,6 +1276,13 @@ int32_t splCreatePartWindowNode(SPlanContext* pPlanCxt, SWindowLogicNode* pMerge
   int32_t indexPkts = index >= 0 ? index: indexExt;
   PLAN_ERR_JRET(nodesCloneNode(nodesListGetNode(pPartWin->node.pTargets, indexPkts),
                                &pMergeWindow->pTspk));
+  if (indexExtEnd >= 0) {
+    // Reuse pTsEnd to hand the _twend child column slot to the merge window operator.
+    nodesDestroyNode(pMergeWindow->pTsEnd);
+    pMergeWindow->pTsEnd = NULL;
+    PLAN_ERR_JRET(nodesCloneNode(nodesListGetNode(pPartWin->node.pTargets, indexExtEnd),
+                                 &pMergeWindow->pTsEnd));
+  }
 
   nodesDestroyList(pFunc);
   *pPartWindow = (SLogicNode*)pPartWin;

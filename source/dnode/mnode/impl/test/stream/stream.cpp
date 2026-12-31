@@ -18990,18 +18990,20 @@ TEST(StreamReloadCheckpointTest, UsesRecoverableCheckpointFromMainOrReplica) {
   stream.reloadCheckpointVersion = 4;
 
   auto setCheckpoint = [&](bool hasWalPosition, int32_t format = 1, bool hasUid = false, bool hasBinding = false,
-                           int32_t readers = 1, int8_t historyFinished = 1) {
+                           int32_t readers = 1, int8_t historyFinished = 1, uint8_t tailFlags = 0) {
     SEncoder e{};
     tEncoderInit(&e, probe.data, sizeof(probe.data));
     ASSERT_EQ(0, tStartEncode(&e));
     ASSERT_EQ(0, tEncodeI32(&e, 4));  // checkpoint version
     ASSERT_EQ(0, tEncodeI64(&e, create.streamId));
     ASSERT_EQ(0, tEncodeI32(&e, format));
+    if (format >= STREAM_TRIGGER_CHECKPOINT_ADD_STATE_REPLAY_VERSION) ASSERT_EQ(0, tEncodeU8(&e, tailFlags));
     ASSERT_EQ(0, tEncodeI32(&e, hasWalPosition ? 1 : 0));
     if (hasWalPosition) {
       ASSERT_EQ(0, tEncodeI32(&e, 17));
       ASSERT_EQ(0, tEncodeI64(&e, 128));
       if (format >= STREAM_TRIGGER_CHECKPOINT_ADD_LAST_SCAN_VERSION) ASSERT_EQ(0, tEncodeI64(&e, 128));
+      if (format == STREAM_TRIGGER_CHECKPOINT_STATE_SNAPSHOT_VERSION) ASSERT_EQ(0, tEncodeI64(&e, 128));
     }
     ASSERT_EQ(0, tEncodeI32(&e, 0));  // group count
     ASSERT_EQ(0, tEncodeI8(&e, historyFinished));
@@ -19188,6 +19190,33 @@ TEST(StreamReloadCheckpointTest, UsesRecoverableCheckpointFromMainOrReplica) {
       EXPECT_EQ(0, mndStreamCheckReloadCheckpoint(&mnode, &stream, nullptr));
     }
   }
+
+  // v21 PERIOD checkpoints carry the period resume tail bit; mnd must accept it.
+  create.triggerType = WINDOW_TYPE_PERIOD;
+  create.fillHistory = 0;
+  create.fillHistoryFirst = 0;
+  stream.planRevision = 1;
+  setCheckpoint(true, STREAM_TRIGGER_CHECKPOINT_PERIOD_RESUME_VERSION, false, false, 1, 0,
+                STREAM_TRIGGER_CHECKPOINT_PERIOD_TAIL_BIT);
+  EXPECT_EQ(0, mndStreamCheckReloadCheckpoint(&mnode, &stream, nullptr));
+  stream.planRevision = 0;
+  setCheckpoint(true, STREAM_TRIGGER_CHECKPOINT_PERIOD_RESUME_VERSION, false, false, 1, 0, 0);
+  EXPECT_EQ(0, mndStreamCheckReloadCheckpoint(&mnode, &stream, nullptr));
+  setCheckpoint(true, STREAM_TRIGGER_CHECKPOINT_PERIOD_RESUME_VERSION, false, false, 1, 0, 32);
+  EXPECT_EQ(TSDB_CODE_INVALID_MSG, mndStreamCheckReloadCheckpoint(&mnode, &stream, nullptr));
+  create.triggerType = WINDOW_TYPE_EVENT;
+  setCheckpoint(true, STREAM_TRIGGER_CHECKPOINT_PERIOD_RESUME_VERSION, false, false, 1, 0,
+                STREAM_TRIGGER_CHECKPOINT_PERIOD_TAIL_BIT);
+  EXPECT_EQ(TSDB_CODE_INVALID_MSG, mndStreamCheckReloadCheckpoint(&mnode, &stream, nullptr));
+  // The PERIOD tail bit is only valid on the v21 PERIOD checkpoint format.
+  create.triggerType = WINDOW_TYPE_PERIOD;
+  create.fillHistory = 0;
+  create.fillHistoryFirst = 0;
+  stream.planRevision = 0;
+  setCheckpoint(true, STREAM_TRIGGER_CHECKPOINT_STATE_SNAPSHOT_VERSION, false, false, 1, 0,
+                STREAM_TRIGGER_CHECKPOINT_PERIOD_TAIL_BIT);
+  EXPECT_EQ(TSDB_CODE_INVALID_MSG, mndStreamCheckReloadCheckpoint(&mnode, &stream, nullptr));
+  create.triggerType = WINDOW_TYPE_EVENT;
 
   setCheckpoint(false, 5, false, true);
   --probe.size;  // The full frame is present, but the last binding's cutoff is truncated.

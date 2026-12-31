@@ -5372,11 +5372,21 @@ class RealtimePipelineHarness {
     if (index < 0) return false;
     const PipelinePendingSend& send = pendingSends_[index];
     SSTriggerPullRequestUnion  request = {};
-    if (tDeserializeSTriggerPullRequest(static_cast<char*>(send.pRequestCont) + sizeof(SMsgHead),
+    if (tDeserializeSTriggerPullRequest(static_cast<uint8_t*>(send.pRequestCont) + sizeof(SMsgHead),
                                         send.requestLen - sizeof(SMsgHead), &request))
       return false;
     *bound = request.timeAlignRoundReq;
     return true;
+  }
+
+  int64_t pendingWalMetaLastVer(int64_t readerTaskId = kReaderTaskId) {
+    int32_t index = findPull(STRIGGER_PULL_WAL_META_NEW, readerTaskId);
+    if (index < 0) return INT64_MIN;
+    auto* pSendInfo = static_cast<SMsgSendInfo*>(pendingSends_[index].pSendInfo);
+    auto* pAhandle = pSendInfo == nullptr ? nullptr : static_cast<SSTriggerAHandle*>(pSendInfo->param);
+    auto* pReq =
+        pAhandle == nullptr ? nullptr : static_cast<SSTriggerWalMetaNewRequest*>(pAhandle->param);
+    return pReq == nullptr ? INT64_MIN : pReq->lastVer;
   }
 
   bool copyPendingPullHandle(ESTriggerPullType type, SSTriggerAHandle* handle) {
@@ -5812,6 +5822,7 @@ class RealtimePipelineHarness {
   }
 
   void setCheckpointBytes(std::vector<uint8_t> bytes) { checkpointBytes_ = std::move(bytes); }
+  const std::vector<uint8_t>& checkpointBytes() const { return checkpointBytes_; }
   void useDiskCheckpoints() { sendStub_.reset(streamWriteCheckPoint); }
 
   void setCheckpointReportedLen(int64_t len) { checkpointReportedLen_ = len; }
@@ -59828,6 +59839,61 @@ TEST(StreamTriggerPendingCalcDedupTest, GroupBatchDropsRepeatedCountWindowOfVirt
 /* The same multi-group batch dispatch of a plain (non-virtual) table: two rows of different child
  * tables can share one timestamp and close two distinct COUNT windows, so the repeated-range
  * deduplication must stay disabled and both pending windows must be appended. */
+TEST(StreamTriggerPendingCalcDedupTest, GroupBatchSplitsNonMonotonicSameStartWindowEnds) {
+  SObjPool pool = {};
+  ASSERT_EQ(taosObjPoolInit(&pool, 8, sizeof(SSTriggerCalcParam)), TSDB_CODE_SUCCESS);
+  SObjList pending = {};
+  ASSERT_EQ(taosObjListInit(&pending, &pool), TSDB_CODE_SUCCESS);
+
+  const int64_t winStart = 1767225600000;
+  const int64_t winEndLater = winStart + 1000;
+  SSTriggerCalcParam param = {};
+  param.wstart = winStart;
+  param.wend = winStart;
+  ASSERT_EQ(taosObjListAppend(&pending, &param), TSDB_CODE_SUCCESS);
+  param.wstart = winStart;
+  param.wend = winEndLater;
+  ASSERT_EQ(taosObjListAppend(&pending, &param), TSDB_CODE_SUCCESS);
+  param.wstart = winStart;
+  param.wend = winStart;
+  ASSERT_EQ(taosObjListAppend(&pending, &param), TSDB_CODE_SUCCESS);
+
+  SArray* pParams = taosArrayInit(4, sizeof(SSTriggerCalcParam));
+  ASSERT_NE(pParams, nullptr);
+  int32_t moved = 0;
+  int32_t dupSkipped = 0;
+  ASSERT_EQ(stTestRealtimeGroupMovePendingCalc(pParams, &pending, 10, INT64_MAX, STREAM_TRIGGER_COUNT,
+                                               STRIGGER_EVENT_WINDOW_CLOSE, false, -1, 0, &moved, &dupSkipped),
+            TSDB_CODE_SUCCESS);
+  // The decreasing end (T after U) stays pending for the next request so each
+  // batch keeps merge keys ordered.
+  EXPECT_EQ(moved, 2);
+  EXPECT_EQ(dupSkipped, 0);
+  EXPECT_EQ(pending.neles, 1);
+  ASSERT_EQ(taosArrayGetSize(pParams), 2U);
+  const auto* pLast = static_cast<const SSTriggerCalcParam*>(taosArrayGet(pParams, 1));
+  EXPECT_EQ(pLast->wstart, winStart);
+  EXPECT_EQ(pLast->wend, winEndLater);
+
+  SArray* pNext = taosArrayInit(4, sizeof(SSTriggerCalcParam));
+  ASSERT_NE(pNext, nullptr);
+  moved = 0;
+  dupSkipped = 0;
+  ASSERT_EQ(stTestRealtimeGroupMovePendingCalc(pNext, &pending, 10, INT64_MAX, STREAM_TRIGGER_COUNT,
+                                               STRIGGER_EVENT_WINDOW_CLOSE, false, -1, 0, &moved, &dupSkipped),
+            TSDB_CODE_SUCCESS);
+  EXPECT_EQ(moved, 1);
+  EXPECT_EQ(pending.neles, 0);
+  ASSERT_EQ(taosArrayGetSize(pNext), 1U);
+  const auto* pOnly = static_cast<const SSTriggerCalcParam*>(taosArrayGet(pNext, 0));
+  EXPECT_EQ(pOnly->wstart, winStart);
+  EXPECT_EQ(pOnly->wend, winStart);
+
+  taosArrayDestroy(pParams);
+  taosArrayDestroy(pNext);
+  taosObjPoolDestroy(&pool);
+}
+
 TEST(StreamTriggerPendingCalcDedupTest, GroupBatchKeepsEveryCountWindowOfPlainTable) {
   SObjPool pool = {};
   ASSERT_EQ(taosObjPoolInit(&pool, 8, sizeof(SSTriggerCalcParam)), TSDB_CODE_SUCCESS);
@@ -60504,6 +60570,838 @@ class StreamPeriodPipelineTest : public ::testing::Test {
   Stub                    clock_;
   RealtimePipelineHarness harness_;
 };
+
+class StreamPeriodRestartTest : public ::testing::Test {
+ protected:
+  static constexpr int64_t kPeriodSec = 300;
+
+  void SetUp() override {
+    gRealtimePipelineClockNs = 100 * NANOSECOND_PER_MSEC;
+    clock_.set(taosClockGetTime, captureRealtimePipelineClock);
+    clock_.set(streamAcquireTaskForReload, captureRealtimePipelineTimerAcquire);
+    clock_.set(streamReleaseTask, captureRealtimePipelineTimerRelease);
+    clock_.set(streamTmrStart, ignoreRealtimePipelineTimerStart);
+  }
+
+  void ConfigurePeriod(RealtimePipelineHarness& h, bool ignoreNoData) {
+    auto* task = h.task();
+    task->triggerType = STREAM_TRIGGER_PERIOD;
+    task->ignoreNoDataTrigger = ignoreNoData;
+    task->multiGroupBatch = false;
+    task->interval = {};
+    task->interval.timezone = task->timezone;
+    task->interval.firstDayOfWeek = 1;
+    task->interval.sliding = kPeriodSec * NANOSECOND_PER_SEC;
+    task->interval.intervalUnit = 's';
+    task->interval.slidingUnit = 's';
+    task->interval.precision = TSDB_TIME_PRECISION_NANO;
+    h.retainCalcAttempts();
+  }
+
+  bool Init(RealtimePipelineHarness& h, bool ignoreNoData) {
+    if (!h.init(RealtimePipelinePlan::LegacySession, ignoreNoData, STRIGGER_EVENT_WINDOW_CLOSE,
+                STRIGGER_EVENT_WINDOW_NONE, 0, 1, true, 0, false, 1))
+      return false;
+    ConfigurePeriod(h, ignoreNoData);
+    if (!h.start()) return false;
+    return h.feedLastTsForReader(RealtimePipelineHarness::kReaderTaskId, 1000, 42);
+  }
+
+  bool Restore(RealtimePipelineHarness& h, bool ignoreNoData, const std::vector<uint8_t>& bytes) {
+    if (!h.init(RealtimePipelinePlan::LegacySession, ignoreNoData, STRIGGER_EVENT_WINDOW_CLOSE,
+                STRIGGER_EVENT_WINDOW_NONE, 0, 1, true, 0, false, 1))
+      return false;
+    ConfigurePeriod(h, ignoreNoData);
+    h.setCheckpointBytes(bytes);
+    return h.start();
+  }
+
+  bool AdvanceTo(RealtimePipelineHarness& h, int64_t sec) {
+    gRealtimePipelineClockNs = sec * NANOSECOND_PER_SEC;
+    invokeRealtimePipelineWaitTimer(gRealtimePipelineWaitTimerCallback);
+    bool processed = true;
+    for (int32_t turn = 0; processed && turn < 20; ++turn) {
+      if (!h.processNextControl(&processed)) return false;
+    }
+    return true;
+  }
+
+  void CheckAttempt(RealtimePipelineHarness& h, int32_t idx, int64_t triggerSec, int64_t prevSec) {
+    auto* attempt = h.calcAttempt(idx);
+    ASSERT_NE(attempt, nullptr);
+    ASSERT_NE(attempt->decoded.params, nullptr);
+    ASSERT_EQ(1, taosArrayGetSize(attempt->decoded.params));
+    auto* param = static_cast<const SSTriggerCalcParam*>(taosArrayGet(attempt->decoded.params, 0));
+    ASSERT_NE(param, nullptr);
+    EXPECT_EQ(triggerSec * NANOSECOND_PER_SEC, param->triggerTime);
+    EXPECT_EQ(prevSec * NANOSECOND_PER_SEC, param->prevLocalTime);
+  }
+
+  void EmitFirstTickAndStop(RealtimePipelineHarness& h, bool withInput, std::vector<uint8_t>* pCheckpoint) {
+    ASSERT_TRUE(AdvanceTo(h, 1));
+    if (withInput)
+      ASSERT_TRUE(h.feedPeriodInput({{42, 1001, {1001}, {10}, 2}}, 3));
+    else
+      ASSERT_TRUE(h.feedPeriodInput({}, 3));
+    ASSERT_TRUE(AdvanceTo(h, 2));
+    ASSERT_TRUE(h.feedPeriodInput({}, 3));
+    ASSERT_EQ(0, h.calcAttemptCount());
+    ASSERT_TRUE(AdvanceTo(h, kPeriodSec));
+    ASSERT_TRUE(h.feedPeriodInput({}, 3));
+    ASSERT_EQ(1, h.calcAttemptCount());
+    CheckAttempt(h, 0, kPeriodSec, 0);
+    ASSERT_EQ(0, h.dispatchCalcAttempt(0, TSDB_CODE_SUCCESS));
+    ASSERT_TRUE(AdvanceTo(h, kPeriodSec + 1));
+    h.task()->task.undeployMsg.doCheckpoint = 1;
+    h.task()->task.undeployMsg.doCleanup = 0;
+    ASSERT_EQ(0, h.hardUndeploy());
+    *pCheckpoint = h.checkpointBytes();
+    ASSERT_FALSE(pCheckpoint->empty());
+  }
+
+  Stub clock_;
+};
+
+TEST_F(StreamPeriodRestartTest, BackfillsOneMissedTickInOrder) {
+  std::vector<uint8_t> saved;
+  {
+    RealtimePipelineHarness h1;
+    ASSERT_TRUE(Init(h1, false));
+    EmitFirstTickAndStop(h1, true, &saved);
+  }
+  gRealtimePipelineClockNs = 750 * NANOSECOND_PER_SEC;
+  RealtimePipelineHarness h2;
+  ASSERT_TRUE(Restore(h2, false, saved));
+  EXPECT_EQ(3, h2.pendingWalMetaLastVer());
+  ASSERT_TRUE(h2.feedPeriodInput({}, 4));
+  ASSERT_EQ(1, h2.calcAttemptCount());
+  CheckAttempt(h2, 0, 600, 300);
+  ASSERT_EQ(0, h2.dispatchCalcAttempt(0, TSDB_CODE_SUCCESS));
+  ASSERT_TRUE(AdvanceTo(h2, 751));
+  ASSERT_TRUE(h2.feedPeriodInput({}, 5));
+  ASSERT_TRUE(AdvanceTo(h2, 900));
+  ASSERT_TRUE(h2.feedPeriodInput({}, 5));
+  ASSERT_EQ(2, h2.calcAttemptCount());
+  CheckAttempt(h2, 1, 900, 600);
+}
+
+TEST_F(StreamPeriodRestartTest, BackfillsTwoMissedTicksSeparately) {
+  std::vector<uint8_t> saved;
+  {
+    RealtimePipelineHarness h1;
+    ASSERT_TRUE(Init(h1, false));
+    EmitFirstTickAndStop(h1, true, &saved);
+  }
+  gRealtimePipelineClockNs = 1050 * NANOSECOND_PER_SEC;
+  RealtimePipelineHarness h2;
+  ASSERT_TRUE(Restore(h2, false, saved));
+  ASSERT_TRUE(h2.feedPeriodInput({{42, 1001, {1001}, {10}, 4}}, 4));
+  ASSERT_EQ(1, h2.calcAttemptCount());
+  CheckAttempt(h2, 0, 600, 300);
+  ASSERT_TRUE(h2.feedPeriodInput({{42, 1001, {1001}, {10}, 5}}, 5));
+  ASSERT_EQ(1, h2.calcAttemptCount());
+  ASSERT_EQ(0, h2.dispatchCalcAttempt(0, TSDB_CODE_SUCCESS));
+  ASSERT_TRUE(AdvanceTo(h2, 1051));
+  ASSERT_EQ(2, h2.calcAttemptCount());
+  CheckAttempt(h2, 1, 900, 600);
+  ASSERT_EQ(0, h2.dispatchCalcAttempt(1, TSDB_CODE_SUCCESS));
+  ASSERT_TRUE(AdvanceTo(h2, 1052));
+  ASSERT_TRUE(h2.feedPeriodInput({}, 6));
+  ASSERT_TRUE(AdvanceTo(h2, 1200));
+  ASSERT_TRUE(h2.feedPeriodInput({}, 6));
+  ASSERT_EQ(3, h2.calcAttemptCount());
+  CheckAttempt(h2, 2, 1200, 900);
+}
+
+TEST_F(StreamPeriodRestartTest, ResumeBeforeNextTickDoesNotDuplicateHistory) {
+  std::vector<uint8_t> saved;
+  {
+    RealtimePipelineHarness h1;
+    ASSERT_TRUE(Init(h1, false));
+    EmitFirstTickAndStop(h1, true, &saved);
+  }
+  gRealtimePipelineClockNs = 450 * NANOSECOND_PER_SEC;
+  RealtimePipelineHarness h2;
+  ASSERT_TRUE(Restore(h2, false, saved));
+  ASSERT_EQ(0, h2.calcAttemptCount());
+  ASSERT_TRUE(h2.feedPeriodInput({}, 4));
+  ASSERT_EQ(0, h2.calcAttemptCount());
+  ASSERT_TRUE(AdvanceTo(h2, 600));
+  ASSERT_TRUE(h2.feedPeriodInput({}, 4));
+  ASSERT_EQ(1, h2.calcAttemptCount());
+  CheckAttempt(h2, 0, 600, 300);
+}
+
+TEST_F(StreamPeriodRestartTest, IgnoreNoDataKeepsEmptyMissedTickSilent) {
+  std::vector<uint8_t> saved;
+  {
+    RealtimePipelineHarness h1;
+    ASSERT_TRUE(Init(h1, true));
+    EmitFirstTickAndStop(h1, true, &saved);
+  }
+  gRealtimePipelineClockNs = 750 * NANOSECOND_PER_SEC;
+  RealtimePipelineHarness h2;
+  ASSERT_TRUE(Restore(h2, true, saved));
+  ASSERT_TRUE(h2.feedPeriodInput({}, 4));
+  ASSERT_EQ(0, h2.calcAttemptCount());
+  ASSERT_TRUE(AdvanceTo(h2, 751));
+  ASSERT_TRUE(h2.feedPeriodInput({}, 5));
+  ASSERT_TRUE(AdvanceTo(h2, 900));
+  ASSERT_TRUE(h2.feedPeriodInput({{42, 1001, {1001}, {10}, 6}}, 6));
+  ASSERT_EQ(1, h2.calcAttemptCount());
+  CheckAttempt(h2, 0, 900, 600);
+}
+
+TEST_F(StreamPeriodRestartTest, IgnoreNoDataEmitsMissedTickWithInput) {
+  std::vector<uint8_t> saved;
+  {
+    RealtimePipelineHarness h1;
+    ASSERT_TRUE(Init(h1, true));
+    EmitFirstTickAndStop(h1, true, &saved);
+  }
+  gRealtimePipelineClockNs = 750 * NANOSECOND_PER_SEC;
+  RealtimePipelineHarness h2;
+  ASSERT_TRUE(Restore(h2, true, saved));
+  ASSERT_TRUE(h2.feedPeriodInput({{42, 1001, {1001}, {10}, 4}}, 4));
+  ASSERT_EQ(1, h2.calcAttemptCount());
+  CheckAttempt(h2, 0, 600, 300);
+}
+
+TEST_F(StreamPeriodRestartTest, PeriodCheckpointRoundTripsExternalPredecessor) {
+  std::vector<uint8_t> saved;
+  {
+    RealtimePipelineHarness h1;
+    ASSERT_TRUE(Init(h1, false));
+    ASSERT_TRUE(AdvanceTo(h1, 1));
+    ASSERT_TRUE(h1.feedPeriodInput({{42, 1001, {1001}, {10}, 2}}, 3));
+    ASSERT_TRUE(AdvanceTo(h1, 2));
+    ASSERT_TRUE(h1.feedPeriodInput({}, 3));
+    ASSERT_TRUE(AdvanceTo(h1, kPeriodSec));
+    ASSERT_TRUE(h1.feedPeriodInput({}, 3));
+    ASSERT_EQ(1, h1.calcAttemptCount());
+    auto* pGroup = h1.group(42);
+    ASSERT_NE(pGroup, nullptr);
+    pGroup->extReaderTaskId = 77;
+    pGroup->hasClosedWindow = true;
+    pGroup->prevWindow.skey = 1;
+    pGroup->prevWindow.ekey = kPeriodSec * NANOSECOND_PER_SEC;
+    ASSERT_EQ(0, h1.dispatchCalcAttempt(0, TSDB_CODE_SUCCESS));
+    ASSERT_TRUE(AdvanceTo(h1, kPeriodSec + 1));
+    h1.task()->task.undeployMsg.doCheckpoint = 1;
+    h1.task()->task.undeployMsg.doCleanup = 0;
+    ASSERT_EQ(0, h1.hardUndeploy());
+    saved = h1.checkpointBytes();
+    ASSERT_FALSE(saved.empty());
+  }
+  gRealtimePipelineClockNs = 750 * NANOSECOND_PER_SEC;
+  RealtimePipelineHarness h2;
+  ASSERT_TRUE(Restore(h2, false, saved));
+  bool       recoveredClosed = false;
+  STimeWindow recoveredPrev = {INT64_MIN, INT64_MIN};
+  ASSERT_TRUE(stTriggerTestRecoveredPrevWindow(h2.task(), 42, &recoveredClosed, &recoveredPrev));
+  EXPECT_TRUE(recoveredClosed);
+  EXPECT_EQ(1, recoveredPrev.skey);
+  EXPECT_EQ(kPeriodSec * NANOSECOND_PER_SEC, recoveredPrev.ekey);
+  SSTriggerRealtimeGroup* pRestoredGroup = nullptr;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, stTriggerTestGetOrCreateGroup(h2.context(), 42, RealtimePipelineHarness::kVgId,
+                                                             &pRestoredGroup));
+  ASSERT_NE(nullptr, pRestoredGroup);
+  ASSERT_EQ(TSDB_CODE_SUCCESS, stTriggerTestRestoreGroupPredecessor(h2.context(), 42));
+  EXPECT_TRUE(pRestoredGroup->hasClosedWindow);
+  EXPECT_EQ(1, pRestoredGroup->prevWindow.skey);
+  EXPECT_EQ(kPeriodSec * NANOSECOND_PER_SEC, pRestoredGroup->prevWindow.ekey);
+  ASSERT_TRUE(h2.feedPeriodInput({}, 4));
+  ASSERT_EQ(1, h2.calcAttemptCount());
+  CheckAttempt(h2, 0, 600, 300);
+}
+
+TEST_F(StreamPeriodRestartTest, CatchUpIsCappedAtMaxTicks) {
+  std::vector<uint8_t> saved;
+  {
+    RealtimePipelineHarness h1;
+    ASSERT_TRUE(Init(h1, false));
+    EmitFirstTickAndStop(h1, true, &saved);
+  }
+  constexpr int64_t kMaxCatchupTicks = 128;
+  gRealtimePipelineClockNs = (300 + 300 * (kMaxCatchupTicks + 2)) * NANOSECOND_PER_SEC;
+  RealtimePipelineHarness h2;
+  ASSERT_TRUE(Restore(h2, false, saved));
+  EXPECT_EQ(900 * NANOSECOND_PER_SEC, h2.context()->periodWindow.ekey);
+  ASSERT_TRUE(h2.feedPeriodInput({}, 4));  // drains the skipped overdue ticks
+  ASSERT_EQ(0, h2.calcAttemptCount());
+  ASSERT_TRUE(h2.feedPeriodInput({}, 5));
+  ASSERT_EQ(1, h2.calcAttemptCount());
+  CheckAttempt(h2, 0, 900, 600);
+}
+
+TEST_F(StreamPeriodRestartTest, LookbackDropsTickWhoseDataWindowStartsBeforeCutoff) {
+  std::vector<uint8_t> saved;
+  {
+    RealtimePipelineHarness h1;
+    ASSERT_TRUE(Init(h1, false));
+    EmitFirstTickAndStop(h1, true, &saved);
+  }
+  gRealtimePipelineClockNs = 1000 * NANOSECOND_PER_SEC;
+  ScopedStreamRestartReplaySeconds replayLookback(600);
+  RealtimePipelineHarness h2;
+  ASSERT_TRUE(Restore(h2, false, saved));
+  ASSERT_TRUE(h2.feedPeriodInput({}, 4));  // drains the skipped overdue ticks
+  ASSERT_EQ(0, h2.calcAttemptCount());
+  ASSERT_TRUE(h2.feedPeriodInput({}, 5));
+  ASSERT_EQ(1, h2.calcAttemptCount());
+  CheckAttempt(h2, 0, 900, 600);
+}
+
+TEST_F(StreamPeriodRestartTest, OverduePendingTickIsNotMergedWithLiveTick) {
+  std::vector<uint8_t> saved;
+  {
+    RealtimePipelineHarness h1;
+    ASSERT_TRUE(Init(h1, false));
+    EmitFirstTickAndStop(h1, true, &saved);
+  }
+  gRealtimePipelineClockNs = 1050 * NANOSECOND_PER_SEC;
+  RealtimePipelineHarness h2;
+  ASSERT_TRUE(Restore(h2, false, saved));
+  ASSERT_TRUE(h2.feedPeriodInput({}, 4));
+  ASSERT_EQ(1, h2.calcAttemptCount());
+  CheckAttempt(h2, 0, 600, 300);
+  ASSERT_TRUE(h2.feedPeriodInput({}, 5));
+  ASSERT_EQ(1, h2.calcAttemptCount());
+  ASSERT_EQ(0, h2.dispatchCalcAttempt(0, TSDB_CODE_SUCCESS));
+  ASSERT_TRUE(AdvanceTo(h2, 1051));
+  ASSERT_EQ(2, h2.calcAttemptCount());
+  CheckAttempt(h2, 1, 900, 600);
+  ASSERT_TRUE(AdvanceTo(h2, 1052));
+  ASSERT_TRUE(h2.feedPeriodInput({}, 6));
+  ASSERT_TRUE(AdvanceTo(h2, 1201));
+  ASSERT_TRUE(h2.feedPeriodInput({}, 6));
+  int32_t cycles = 0;
+  int64_t groups = 0;
+  stTriggerTestPeriodPendingStats(h2.context(), &cycles, &groups);
+  EXPECT_EQ(0, cycles);
+  ASSERT_EQ(2, h2.calcAttemptCount());
+  ASSERT_EQ(0, h2.dispatchCalcAttempt(1, TSDB_CODE_SUCCESS));
+  ASSERT_TRUE(AdvanceTo(h2, 1202));
+  ASSERT_EQ(3, h2.calcAttemptCount());
+  CheckAttempt(h2, 2, 1200, 900);
+}
+
+TEST_F(StreamPeriodRestartTest, SkippedTickRecordsAreNotCountedInFirstKeptTick) {
+  std::vector<uint8_t> saved;
+  {
+    RealtimePipelineHarness h1;
+    ASSERT_TRUE(Init(h1, true));
+    EmitFirstTickAndStop(h1, true, &saved);
+  }
+  gRealtimePipelineClockNs = 1000 * NANOSECOND_PER_SEC;
+  ScopedStreamRestartReplaySeconds replayLookback(600);
+  RealtimePipelineHarness h2;
+  ASSERT_TRUE(Restore(h2, true, saved));
+  // The only record after the checkpoint was written inside the skipped tick
+  // [300, 600]; the drain consumes and discards it.
+  ASSERT_TRUE(h2.feedPeriodInput({{42, 1001, {1001}, {10}, 4}}, 4));
+  ASSERT_EQ(0, h2.calcAttemptCount());
+  ASSERT_TRUE(h2.feedPeriodInput({}, 5));
+  // The first kept tick (900) has no input of its own, so IGNORE_NODATA_TRIGGER keeps it silent.
+  ASSERT_EQ(0, h2.calcAttemptCount());
+  ASSERT_TRUE(AdvanceTo(h2, 1200));
+  ASSERT_TRUE(h2.feedPeriodInput({}, 5));
+  ASSERT_EQ(0, h2.calcAttemptCount());
+}
+
+TEST_F(StreamPeriodRestartTest, DrainedCursorSurvivesSecondStopBeforeKeptTick) {
+  std::vector<uint8_t> saved;
+  {
+    RealtimePipelineHarness h1;
+    ASSERT_TRUE(Init(h1, true));
+    EmitFirstTickAndStop(h1, true, &saved);
+  }
+  gRealtimePipelineClockNs = 750 * NANOSECOND_PER_SEC;
+  ScopedStreamRestartReplaySeconds replayLookback(200);
+  std::vector<uint8_t> drained;
+  {
+    RealtimePipelineHarness h2;
+    ASSERT_TRUE(Restore(h2, true, saved));
+    // The skipped tick [300,600] is drained; its record must be discarded.
+    ASSERT_TRUE(h2.feedPeriodInput({{42, 1001, {1001}, {10}, 4}}, 4));
+    ASSERT_EQ(0, h2.calcAttemptCount());
+    EXPECT_EQ(900 * NANOSECOND_PER_SEC, h2.context()->periodWindow.ekey);
+    // Stop again before the kept tick (900) is due.
+    h2.task()->task.undeployMsg.doCheckpoint = 1;
+    h2.task()->task.undeployMsg.doCleanup = 0;
+    ASSERT_EQ(0, h2.hardUndeploy());
+    drained = h2.checkpointBytes();
+    ASSERT_FALSE(drained.empty());
+  }
+  gRealtimePipelineClockNs = 800 * NANOSECOND_PER_SEC;
+  RealtimePipelineHarness h3;
+  ASSERT_TRUE(Restore(h3, true, drained));
+  EXPECT_EQ(900 * NANOSECOND_PER_SEC, h3.context()->periodWindow.ekey);
+  ASSERT_TRUE(h3.feedPeriodInput({}, 5));
+  ASSERT_EQ(0, h3.calcAttemptCount());
+  ASSERT_TRUE(AdvanceTo(h3, 1200));
+  ASSERT_TRUE(h3.feedPeriodInput({}, 5));
+  // The record written during the discarded tick must not trigger the kept tick.
+  EXPECT_EQ(0, h3.calcAttemptCount());
+}
+
+TEST_F(StreamPeriodRestartTest, StopRightAfterConfirmedCalcDoesNotRetriggerTick) {
+  std::vector<uint8_t> saved;
+  {
+    RealtimePipelineHarness h1;
+    ASSERT_TRUE(Init(h1, false));
+    ASSERT_TRUE(AdvanceTo(h1, 1));
+    ASSERT_TRUE(h1.feedPeriodInput({{42, 1001, {1001}, {10}, 2}}, 3));
+    ASSERT_TRUE(AdvanceTo(h1, 2));
+    ASSERT_TRUE(h1.feedPeriodInput({}, 3));
+    ASSERT_TRUE(AdvanceTo(h1, kPeriodSec));
+    ASSERT_TRUE(h1.feedPeriodInput({}, 3));
+    ASSERT_EQ(1, h1.calcAttemptCount());
+    ASSERT_EQ(0, h1.dispatchCalcAttempt(0, TSDB_CODE_SUCCESS));
+    EXPECT_TRUE(stTriggerTestPeriodDispatchSettled(h1.task(), h1.context()));
+    // Stop before the next poll moves the finished tick out of the dispatch slot.
+    h1.task()->task.undeployMsg.doCheckpoint = 1;
+    h1.task()->task.undeployMsg.doCleanup = 0;
+    ASSERT_EQ(0, h1.hardUndeploy());
+    saved = h1.checkpointBytes();
+    ASSERT_FALSE(saved.empty());
+  }
+  gRealtimePipelineClockNs = 450 * NANOSECOND_PER_SEC;
+  RealtimePipelineHarness h2;
+  ASSERT_TRUE(Restore(h2, false, saved));
+  EXPECT_EQ(0, h2.calcAttemptCount());
+  ASSERT_TRUE(h2.feedPeriodInput({}, 4));
+  // The confirmed tick 300 must not be dispatched again.
+  EXPECT_EQ(0, h2.calcAttemptCount());
+  ASSERT_TRUE(AdvanceTo(h2, 600));
+  ASSERT_TRUE(h2.feedPeriodInput({}, 4));
+  ASSERT_EQ(1, h2.calcAttemptCount());
+  CheckAttempt(h2, 0, 600, 300);
+}
+
+TEST_F(StreamPeriodRestartTest, RunningPeriodWritesCheckpointWithoutStop) {
+  std::vector<uint8_t> saved;
+  {
+    RealtimePipelineHarness h1;
+    ASSERT_TRUE(Init(h1, false));
+    EmitFirstTickAndStop(h1, true, &saved);
+  }
+  gRealtimePipelineClockNs = 750 * NANOSECOND_PER_SEC;
+  std::vector<uint8_t> running;
+  {
+    RealtimePipelineHarness h2;
+    ASSERT_TRUE(Restore(h2, false, saved));
+    ASSERT_TRUE(h2.feedPeriodInput({}, 4));
+    ASSERT_EQ(1, h2.calcAttemptCount());
+    CheckAttempt(h2, 0, 600, 300);
+    ASSERT_EQ(0, h2.dispatchCalcAttempt(0, TSDB_CODE_SUCCESS));
+    // Confirm the restored tick without stopping the stream; the forced
+    // checkpoint must still be written while the stream keeps running.
+    ASSERT_TRUE(AdvanceTo(h2, 751));
+    running = h2.checkpointBytes();
+    EXPECT_NE(saved, running);
+  }
+  gRealtimePipelineClockNs = 850 * NANOSECOND_PER_SEC;
+  RealtimePipelineHarness h3;
+  ASSERT_TRUE(Restore(h3, false, running));
+  ASSERT_EQ(0, h3.calcAttemptCount());
+  ASSERT_TRUE(h3.feedPeriodInput({}, 5));
+  EXPECT_EQ(0, h3.calcAttemptCount());
+  ASSERT_TRUE(AdvanceTo(h3, 900));
+  ASSERT_TRUE(h3.feedPeriodInput({}, 5));
+  ASSERT_EQ(1, h3.calcAttemptCount());
+  CheckAttempt(h3, 0, 900, 600);
+}
+
+TEST_F(StreamTriggerTaskTest, PeriodClampAcceptsLegacyUntruncatedWindowEnd) {
+  SStreamTriggerTask* pTask = createMockTriggerTask('a', 330LL * 60LL * 1000LL, 0, TSDB_TIME_PRECISION_MILLI);
+  ASSERT_NE(nullptr, pTask);
+  pTask->triggerType = STREAM_TRIGGER_PERIOD;
+  constexpr int64_t kDayMs = 24LL * 60LL * 60LL * 1000LL;
+  const int64_t     dayStart = makeTimestamp(2026, 1, 1, 0, 0, 0);
+  // Pre-fix v21 checkpoint shape: window starting after 22:00 with untruncated 03:30 end.
+  STimeWindow legacy;
+  legacy.skey = dayStart + 22LL * 60LL * 60LL * 1000LL + 1;
+  legacy.ekey = dayStart + kDayMs + 210LL * 60LL * 1000LL;
+  bool    catchup = false;
+  int64_t now = dayStart + kDayMs + 30LL * 60LL * 1000LL;  // 00:30 next day
+  STimeWindow restored = stTriggerTestClampRestoreWindow(pTask, legacy, now, &catchup);
+  EXPECT_EQ(legacy.skey, restored.skey);
+  EXPECT_EQ(dayStart + kDayMs, restored.ekey);
+  EXPECT_TRUE(catchup);
+  freeMockTriggerTask(pTask);
+}
+
+TEST_F(StreamTriggerTaskTest, PeriodSlidingWindowRoundTripsAcrossMidnight) {
+  // PERIOD(330m): daily anchoring yields 22:00 -> 00:00 (truncated) -> 05:30.
+  SStreamTriggerTask* pTask = createMockTriggerTask('a', 330LL * 60LL * 1000LL, 0, TSDB_TIME_PRECISION_MILLI);
+  ASSERT_NE(nullptr, pTask);
+  pTask->triggerType = STREAM_TRIGGER_PERIOD;
+  constexpr int64_t kDayMs = 24LL * 60LL * 60LL * 1000LL;
+  const int64_t     dayStart = makeTimestamp(2026, 1, 1, 0, 0, 0);
+  const int64_t     ts2200 = dayStart + 22LL * 60LL * 60LL * 1000LL;
+
+  STimeWindow w2200 = stTriggerTaskGetTimeWindow(pTask, ts2200 + 1);
+  EXPECT_EQ(ts2200 + 1, w2200.skey);
+  EXPECT_EQ(dayStart + kDayMs, w2200.ekey);  // truncated to midnight
+  EXPECT_EQ(w2200.skey, stTriggerTaskGetTimeWindow(pTask, w2200.skey).skey);
+  EXPECT_EQ(w2200.ekey, stTriggerTaskGetTimeWindow(pTask, w2200.skey).ekey);
+
+  STimeWindow wMidnight = w2200;
+  stTriggerTaskNextTimeWindow(pTask, &wMidnight);
+  EXPECT_EQ(dayStart + kDayMs + 1, wMidnight.skey);
+  EXPECT_EQ(dayStart + kDayMs + 330LL * 60LL * 1000LL, wMidnight.ekey);
+  STimeWindow wMidnightRoundTrip = stTriggerTaskGetTimeWindow(pTask, wMidnight.skey);
+  EXPECT_EQ(wMidnight.skey, wMidnightRoundTrip.skey);
+  EXPECT_EQ(wMidnight.ekey, wMidnightRoundTrip.ekey);
+
+  STimeWindow w0530 = wMidnight;
+  stTriggerTaskNextTimeWindow(pTask, &w0530);
+  EXPECT_EQ(dayStart + kDayMs + 330LL * 60LL * 1000LL + 1, w0530.skey);
+  EXPECT_EQ(dayStart + kDayMs + 660LL * 60LL * 1000LL, w0530.ekey);
+  STimeWindow w0530RoundTrip = stTriggerTaskGetTimeWindow(pTask, w0530.skey);
+  EXPECT_EQ(w0530.skey, w0530RoundTrip.skey);
+  EXPECT_EQ(w0530.ekey, w0530RoundTrip.ekey);
+
+  // Prev must invert the daily re-anchoring, including the midnight-truncated window.
+  STimeWindow prev = w0530;
+  stTriggerTaskPrevTimeWindow(pTask, &prev);
+  EXPECT_EQ(wMidnight.skey, prev.skey);
+  EXPECT_EQ(wMidnight.ekey, prev.ekey);
+  prev = wMidnight;
+  stTriggerTaskPrevTimeWindow(pTask, &prev);
+  EXPECT_EQ(w2200.skey, prev.skey);
+  EXPECT_EQ(w2200.ekey, prev.ekey);
+  freeMockTriggerTask(pTask);
+}
+
+TEST_F(StreamPeriodRestartTest, PartitionedPeriodRestoresActiveGroups) {
+  std::vector<uint8_t> saved;
+  {
+    RealtimePipelineHarness h1;
+    ASSERT_TRUE(Init(h1, false));
+    ASSERT_TRUE(AdvanceTo(h1, 1));
+    ASSERT_TRUE(h1.feedPeriodInput({{42, 1001, {1001}, {10}, 2}}, 3));
+    ASSERT_TRUE(AdvanceTo(h1, 2));
+    ASSERT_TRUE(h1.feedPeriodInput({}, 3));
+    ASSERT_TRUE(AdvanceTo(h1, kPeriodSec));
+    ASSERT_TRUE(h1.feedPeriodInput({}, 3));
+    ASSERT_EQ(1, h1.calcAttemptCount());
+    ASSERT_EQ(0, h1.dispatchCalcAttempt(0, TSDB_CODE_SUCCESS));
+    ASSERT_TRUE(AdvanceTo(h1, kPeriodSec + 1));
+    // Treat the stream as tblname-partitioned so the active group set is checkpointed.
+    h1.task()->hasPartitionBy = true;
+    h1.task()->task.undeployMsg.doCheckpoint = 1;
+    h1.task()->task.undeployMsg.doCleanup = 0;
+    ASSERT_EQ(0, h1.hardUndeploy());
+    saved = h1.checkpointBytes();
+    ASSERT_FALSE(saved.empty());
+  }
+  gRealtimePipelineClockNs = 950 * NANOSECOND_PER_SEC;
+  RealtimePipelineHarness h2;
+  ASSERT_TRUE(h2.init(RealtimePipelinePlan::LegacySession, false, STRIGGER_EVENT_WINDOW_CLOSE,
+                      STRIGGER_EVENT_WINDOW_NONE, 0, 1, true, 0, false, 1));
+  ConfigurePeriod(h2, false);
+  h2.task()->hasPartitionBy = true;
+  h2.setCheckpointBytes(saved);
+  ASSERT_TRUE(h2.start());
+  // A group without new writes during the pause is restored so it can still be scheduled.
+  SSTriggerRealtimeGroup* pRestored = h2.group(42);
+  ASSERT_NE(nullptr, pRestored);
+  EXPECT_EQ(42, pRestored->gid);
+  EXPECT_EQ(RealtimePipelineHarness::kVgId, pRestored->vgId);
+  // The restored group without new writes still gets the overdue tick: its
+  // group column is pulled before the calculation is issued.
+  ASSERT_TRUE(h2.feedPeriodInput({}, 4));
+  ASSERT_EQ(1, h2.groupColPullCount(42));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, h2.dispatchGroupColValue(42, 0, "sensor_a"));
+  ASSERT_EQ(1, h2.calcAttemptCount());
+  CheckAttempt(h2, 0, 600, 300);
+}
+
+TEST_F(StreamPeriodRestartTest, ParsesPeriodCheckpointWithoutGroupSection) {
+  std::vector<uint8_t> saved;
+  {
+    RealtimePipelineHarness h1;
+    ASSERT_TRUE(Init(h1, false));
+    EmitFirstTickAndStop(h1, true, &saved);
+  }
+  ASSERT_GE(saved.size(), 2 * sizeof(int32_t));
+  // Intermediate v21 checkpoints ended right after the period window, without
+  // the trailing active-group count. The checkpoint is framed by a leading
+  // payload-length int32, so shorten it together with the payload.
+  saved.resize(saved.size() - sizeof(int32_t));
+  int32_t shortenedLen = static_cast<int32_t>(saved.size()) - static_cast<int32_t>(sizeof(int32_t));
+  memcpy(saved.data(), &shortenedLen, sizeof(shortenedLen));
+  gRealtimePipelineClockNs = 750 * NANOSECOND_PER_SEC;
+  RealtimePipelineHarness h2;
+  ASSERT_TRUE(Restore(h2, false, saved));
+  EXPECT_EQ(600 * NANOSECOND_PER_SEC, h2.context()->periodWindow.ekey);
+  ASSERT_TRUE(h2.feedPeriodInput({}, 4));
+  ASSERT_EQ(1, h2.calcAttemptCount());
+  CheckAttempt(h2, 0, 600, 300);
+}
+
+TEST_F(StreamPeriodRestartTest, RejectsMalformedPeriodWindowTail) {
+  std::vector<uint8_t> saved;
+  {
+    RealtimePipelineHarness h1;
+    ASSERT_TRUE(Init(h1, false));
+    EmitFirstTickAndStop(h1, true, &saved);
+  }
+  // The tail ends with [nextSkey:i64][nextEkey:i64][groupCount:i32].
+  constexpr size_t kWindowTailBytes = 2 * sizeof(int64_t) + sizeof(int32_t);
+  ASSERT_GE(saved.size(), kWindowTailBytes);
+
+  auto restoreWithTail = [&](const std::vector<uint8_t>& bytes) {
+    gRealtimePipelineClockNs = 750 * NANOSECOND_PER_SEC;
+    RealtimePipelineHarness h;
+    bool initialized = h.init(RealtimePipelinePlan::LegacySession, false, STRIGGER_EVENT_WINDOW_CLOSE,
+                              STRIGGER_EVENT_WINDOW_NONE, 0, 1, true, 0, false, 1);
+    if (!initialized) return static_cast<int32_t>(TSDB_CODE_INTERNAL_ERROR);
+    ConfigurePeriod(h, false);
+    h.setCheckpointBytes(bytes);
+    return h.startCode();
+  };
+
+  std::vector<uint8_t> badSkey = saved;
+  int64_t              minSkey = INT64_MIN;
+  memcpy(badSkey.data() + badSkey.size() - kWindowTailBytes, &minSkey, sizeof(int64_t));
+  EXPECT_EQ(TSDB_CODE_INVALID_MSG, restoreWithTail(badSkey));
+
+  std::vector<uint8_t> badRange = saved;
+  int64_t              skey = 200;
+  memcpy(badRange.data() + badRange.size() - kWindowTailBytes, &skey, sizeof(int64_t));
+  int64_t ekey = 100;
+  memcpy(badRange.data() + badRange.size() - kWindowTailBytes + sizeof(int64_t), &ekey, sizeof(int64_t));
+  EXPECT_EQ(TSDB_CODE_INVALID_MSG, restoreWithTail(badRange));
+}
+
+TEST_F(StreamPeriodRestartTest, RejectsMalformedPeriodGroupTail) {
+  std::vector<uint8_t> saved;
+  {
+    RealtimePipelineHarness h1;
+    ASSERT_TRUE(Init(h1, false));
+    ASSERT_TRUE(AdvanceTo(h1, 1));
+    ASSERT_TRUE(h1.feedPeriodInput({{42, 1001, {1001}, {10}, 2}}, 3));
+    ASSERT_TRUE(AdvanceTo(h1, 2));
+    ASSERT_TRUE(h1.feedPeriodInput({}, 3));
+    ASSERT_TRUE(AdvanceTo(h1, kPeriodSec));
+    ASSERT_TRUE(h1.feedPeriodInput({}, 3));
+    ASSERT_EQ(1, h1.calcAttemptCount());
+    ASSERT_EQ(0, h1.dispatchCalcAttempt(0, TSDB_CODE_SUCCESS));
+    ASSERT_TRUE(AdvanceTo(h1, kPeriodSec + 1));
+    h1.task()->hasPartitionBy = true;
+    h1.task()->task.undeployMsg.doCheckpoint = 1;
+    h1.task()->task.undeployMsg.doCleanup = 0;
+    ASSERT_EQ(0, h1.hardUndeploy());
+    saved = h1.checkpointBytes();
+    ASSERT_FALSE(saved.empty());
+  }
+  // The group section tail ends with [gid:i64][vgId:i32].
+  ASSERT_GE(saved.size(), 2 * sizeof(int64_t) + 2 * sizeof(int32_t));
+  auto restoreWithTail = [&](const std::vector<uint8_t>& bytes) {
+    gRealtimePipelineClockNs = 950 * NANOSECOND_PER_SEC;
+    RealtimePipelineHarness h;
+    bool initialized = h.init(RealtimePipelinePlan::LegacySession, false, STRIGGER_EVENT_WINDOW_CLOSE,
+                              STRIGGER_EVENT_WINDOW_NONE, 0, 1, true, 0, false, 1);
+    if (!initialized) return static_cast<int32_t>(TSDB_CODE_INTERNAL_ERROR);
+    ConfigurePeriod(h, false);
+    h.task()->hasPartitionBy = true;
+    h.setCheckpointBytes(bytes);
+    return h.startCode();
+  };
+
+  std::vector<uint8_t> badVgId = saved;
+  int32_t              negativeVg = -1;
+  memcpy(badVgId.data() + badVgId.size() - sizeof(int32_t), &negativeVg, sizeof(int32_t));
+  EXPECT_EQ(TSDB_CODE_INVALID_MSG, restoreWithTail(badVgId));
+
+  std::vector<uint8_t> badGroupCount = saved;
+  int32_t              negativeCount = -1;
+  // [groupCount:i32][gid:i64][vgId:i32] at the end of the group section.
+  memcpy(badGroupCount.data() + badGroupCount.size() - 2 * sizeof(int64_t), &negativeCount, sizeof(int32_t));
+  EXPECT_EQ(TSDB_CODE_INVALID_MSG, restoreWithTail(badGroupCount));
+}
+
+TEST_F(StreamPeriodRestartTest, RollupPeriodRestoresActiveGroups) {
+  std::vector<uint8_t> saved;
+  {
+    RealtimePipelineHarness h1;
+    ASSERT_TRUE(Init(h1, false));
+    ASSERT_TRUE(AdvanceTo(h1, 1));
+    ASSERT_TRUE(h1.feedPeriodInput({{42, 1001, {1001}, {10}, 2}}, 3));
+    ASSERT_TRUE(AdvanceTo(h1, 2));
+    ASSERT_TRUE(h1.feedPeriodInput({}, 3));
+    ASSERT_TRUE(AdvanceTo(h1, kPeriodSec));
+    ASSERT_TRUE(h1.feedPeriodInput({}, 3));
+    ASSERT_EQ(1, h1.calcAttemptCount());
+    ASSERT_EQ(0, h1.dispatchCalcAttempt(0, TSDB_CODE_SUCCESS));
+    ASSERT_TRUE(AdvanceTo(h1, kPeriodSec + 1));
+    // Rollup PERIOD streams persist their active group set as well.
+    h1.task()->isRollup = true;
+    h1.task()->task.undeployMsg.doCheckpoint = 1;
+    h1.task()->task.undeployMsg.doCleanup = 0;
+    ASSERT_EQ(0, h1.hardUndeploy());
+    saved = h1.checkpointBytes();
+    ASSERT_FALSE(saved.empty());
+  }
+  gRealtimePipelineClockNs = 950 * NANOSECOND_PER_SEC;
+  RealtimePipelineHarness h2;
+  ASSERT_TRUE(h2.init(RealtimePipelinePlan::LegacySession, false, STRIGGER_EVENT_WINDOW_CLOSE,
+                      STRIGGER_EVENT_WINDOW_NONE, 0, 1, true, 0, false, 1));
+  ConfigurePeriod(h2, false);
+  h2.task()->isRollup = true;
+  h2.setCheckpointBytes(saved);
+  ASSERT_TRUE(h2.start());
+  SSTriggerRealtimeGroup* pRestored = h2.group(42);
+  ASSERT_NE(nullptr, pRestored);
+  EXPECT_EQ(42, pRestored->gid);
+}
+
+TEST_F(StreamTriggerTaskTest, PeriodCheckpointWindowFallsBackToScheduleWithoutPeriodState) {
+  SStreamTriggerTask* pTask = createMockTriggerTask('a', 300LL * 1000LL, 0, TSDB_TIME_PRECISION_MILLI);
+  ASSERT_NE(nullptr, pTask);
+  pTask->triggerType = STREAM_TRIGGER_PERIOD;
+  SSTriggerRealtimeContext ctx = {};
+  ctx.pTask = pTask;
+  ctx.periodWindow.skey = 1000;
+  ctx.periodWindow.ekey = 2000;
+  pTask->pRealtimeContext = &ctx;
+
+  STimeWindow win = {INT64_MIN, INT64_MIN};
+  EXPECT_TRUE(stTriggerTestPeriodCheckpointWindow(pTask, &win));
+  EXPECT_EQ(1000, win.skey);
+  EXPECT_EQ(2000, win.ekey);
+
+  // An invalid restored schedule is not persisted.
+  ctx.periodWindow.skey = 2000;
+  ctx.periodWindow.ekey = 1000;
+  win = {INT64_MIN, INT64_MIN};
+  EXPECT_FALSE(stTriggerTestPeriodCheckpointWindow(pTask, &win));
+
+  // Non-PERIOD triggers never write the PERIOD schedule tail.
+  pTask->triggerType = STREAM_TRIGGER_SLIDING;
+  ctx.periodWindow.skey = 1000;
+  ctx.periodWindow.ekey = 2000;
+  EXPECT_FALSE(stTriggerTestPeriodCheckpointWindow(pTask, &win));
+
+  pTask->pRealtimeContext = nullptr;
+  freeMockTriggerTask(pTask);
+}
+
+TEST_F(StreamTriggerTaskTest, PeriodClampRejectsInvalidAndFutureRestoredWindows) {
+  SStreamTriggerTask* pTask = createMockTriggerTask('a', 330LL * 60LL * 1000LL, 0, TSDB_TIME_PRECISION_MILLI);
+  ASSERT_NE(nullptr, pTask);
+  pTask->triggerType = STREAM_TRIGGER_PERIOD;
+  constexpr int64_t kDayMs = 24LL * 60LL * 60LL * 1000LL;
+  const int64_t     dayStart = makeTimestamp(2026, 1, 1, 0, 0, 0);
+  const int64_t     now = dayStart + 22LL * 60LL * 60LL * 1000LL + 30LL * 60LL * 1000LL;
+  STimeWindow       current = stTriggerTaskGetTimeWindow(pTask, now);
+
+  STimeWindow misaligned;
+  misaligned.skey = dayStart + 22LL * 60LL * 60LL * 1000LL + 2;
+  misaligned.ekey = misaligned.skey + 1000;
+  bool        catchup = true;
+  STimeWindow restored = stTriggerTestClampRestoreWindow(pTask, misaligned, now, &catchup);
+  EXPECT_EQ(current.skey, restored.skey);
+  EXPECT_EQ(current.ekey, restored.ekey);
+  EXPECT_FALSE(catchup);
+
+  STimeWindow future = stTriggerTaskGetTimeWindow(pTask, now + 2LL * 60LL * 60LL * 1000LL);
+  ASSERT_GT(future.skey, now);
+  catchup = true;
+  restored = stTriggerTestClampRestoreWindow(pTask, future, now, &catchup);
+  EXPECT_EQ(current.skey, restored.skey);
+  EXPECT_EQ(current.ekey, restored.ekey);
+  EXPECT_FALSE(catchup);
+
+  // Legacy untruncated end whose normalized window has not finished yet: keep
+  // the normalized window instead of falling back to the current one.
+  STimeWindow legacy;
+  legacy.skey = dayStart + 22LL * 60LL * 60LL * 1000LL + 1;
+  legacy.ekey = dayStart + kDayMs + 210LL * 60LL * 1000LL;
+  STimeWindow normalized = stTriggerTaskGetTimeWindow(pTask, legacy.skey);
+  ASSERT_EQ(dayStart + kDayMs, normalized.ekey);
+  catchup = true;
+  restored = stTriggerTestClampRestoreWindow(pTask, legacy, now, &catchup);
+  EXPECT_EQ(normalized.skey, restored.skey);
+  EXPECT_EQ(normalized.ekey, restored.ekey);
+  EXPECT_FALSE(catchup);
+  freeMockTriggerTask(pTask);
+}
+
+TEST_F(StreamPeriodRestartTest, FailedCalcDoesNotCompleteRestoredTick) {
+  std::vector<uint8_t> saved;
+  {
+    RealtimePipelineHarness h1;
+    ASSERT_TRUE(Init(h1, false));
+    EmitFirstTickAndStop(h1, true, &saved);
+  }
+  gRealtimePipelineClockNs = 750 * NANOSECOND_PER_SEC;
+  std::vector<uint8_t> afterFail;
+  {
+    RealtimePipelineHarness h2;
+    ASSERT_TRUE(Restore(h2, false, saved));
+    ASSERT_TRUE(h2.feedPeriodInput({}, 4));
+    ASSERT_EQ(1, h2.calcAttemptCount());
+    CheckAttempt(h2, 0, 600, 300);
+    // A final failure response must not mark the tick as completed.
+    EXPECT_EQ(TSDB_CODE_TDB_INVALID_TABLE_SCHEMA_VER,
+              h2.dispatchCalcAttempt(0, TSDB_CODE_TDB_INVALID_TABLE_SCHEMA_VER));
+    h2.task()->task.undeployMsg.doCheckpoint = 1;
+    h2.task()->task.undeployMsg.doCleanup = 0;
+    ASSERT_EQ(0, h2.hardUndeploy());
+    afterFail = h2.checkpointBytes();
+    ASSERT_FALSE(afterFail.empty());
+  }
+  // Restore after failure: the failed tick 600 must be retried, not skipped.
+  gRealtimePipelineClockNs = 760 * NANOSECOND_PER_SEC;
+  RealtimePipelineHarness h3;
+  ASSERT_TRUE(Restore(h3, false, afterFail));
+  ASSERT_TRUE(h3.feedPeriodInput({}, 4));
+  ASSERT_EQ(1, h3.calcAttemptCount());
+  CheckAttempt(h3, 0, 600, 300);
+}
+
+TEST_F(StreamPeriodRestartTest, ParsesLegacyPeriodCheckpointWithoutWindowTail) {
+  std::vector<uint8_t> checkpoint;
+  ASSERT_TRUE(makeRecoveryCheckpoint({{RealtimePipelineHarness::kVgId, 5, 9}}, {}, 0, &checkpoint, 2));
+  gRealtimePipelineClockNs = 750 * NANOSECOND_PER_SEC;
+  RealtimePipelineHarness h;
+  ASSERT_TRUE(Restore(h, false, checkpoint));
+  // A legacy PERIOD checkpoint carries no schedule; it keeps the original
+  // fresh-start behavior and bounds the readers from LAST_TS at startup, but
+  // its sequence is preserved so the first new write supersedes old replicas.
+  EXPECT_EQ(17, atomic_load_32(&h.task()->checkpointVersion));
+  EXPECT_EQ(INT64_MIN, h.context()->periodWindow.skey);
+  EXPECT_FALSE(h.context()->boundDetermined);
+  ASSERT_TRUE(h.feedLastTsForReader(RealtimePipelineHarness::kReaderTaskId, 1000, 42));
+  ASSERT_TRUE(AdvanceTo(h, 750));
+  EXPECT_TRUE(h.context()->boundDetermined);
+  EXPECT_EQ(900 * NANOSECOND_PER_SEC, h.context()->periodWindow.ekey);
+}
+
+TEST_F(StreamPeriodRestartTest, RejectsPeriodTailOnNonPeriodCheckpoint) {
+  std::vector<uint8_t> saved;
+  {
+    RealtimePipelineHarness h1;
+    ASSERT_TRUE(Init(h1, false));
+    EmitFirstTickAndStop(h1, true, &saved);
+  }
+  gRealtimePipelineClockNs = 750 * NANOSECOND_PER_SEC;
+  RealtimePipelineHarness h2;
+  ASSERT_TRUE(h2.init(RealtimePipelinePlan::LegacySession, false, STRIGGER_EVENT_WINDOW_CLOSE,
+                      STRIGGER_EVENT_WINDOW_NONE, 0, 1, true, 0, false, 1));
+  h2.task()->triggerType = STREAM_TRIGGER_SLIDING;
+  h2.task()->interval = {};
+  h2.task()->interval.sliding = kPeriodSec * NANOSECOND_PER_SEC;
+  h2.task()->interval.intervalUnit = 's';
+  h2.task()->interval.slidingUnit = 's';
+  h2.task()->interval.precision = TSDB_TIME_PRECISION_NANO;
+  h2.setCheckpointBytes(saved);
+  EXPECT_NE(TSDB_CODE_SUCCESS, h2.startCode());
+}
 
 TEST_F(StreamPeriodPipelineTest, EightHourPeriodPollsWalBeforeTheFirstTick) {
   ASSERT_TRUE(Init(true));

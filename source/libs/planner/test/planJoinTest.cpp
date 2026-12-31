@@ -5527,3 +5527,226 @@ TEST_F(PlanJoinTest, SingleVgroupStableHashJoinKeepsPerScanTagCond) {
     }
   });
 }
+
+namespace {
+struct StreamExtWinTargetInfo {
+  int32_t     slotId;
+  std::string functionName;
+  int32_t     funcType;
+  int32_t     paramCount;
+};
+
+std::vector<StreamExtWinTargetInfo> collectStreamExtWinTargets(const SExternalWindowPhysiNode& node) {
+  std::vector<StreamExtWinTargetInfo> targets;
+  if (node.window.pFuncs == nullptr) {
+    return targets;
+  }
+  SNode* pTarget = nullptr;
+  FOREACH(pTarget, node.window.pFuncs) {
+    if (nodeType(pTarget) != QUERY_NODE_TARGET) {
+      continue;
+    }
+    const auto* target = reinterpret_cast<const STargetNode*>(pTarget);
+    StreamExtWinTargetInfo info = {target->slotId, "", -1, 0};
+    if (target->pExpr != nullptr && nodeType(target->pExpr) == QUERY_NODE_FUNCTION) {
+      const auto* fn = reinterpret_cast<const SFunctionNode*>(target->pExpr);
+      info.functionName = fn->functionName;
+      info.funcType = static_cast<int32_t>(fn->funcType);
+      info.paramCount = fn->pParameterList != nullptr ? LIST_LENGTH(fn->pParameterList) : 0;
+    }
+    targets.push_back(info);
+  }
+  return targets;
+}
+
+int32_t countStreamExtWinTarget(const std::vector<StreamExtWinTargetInfo>& targets, const char* name) {
+  int32_t count = 0;
+  for (const auto& target : targets) {
+    if (target.functionName == name) {
+      ++count;
+    }
+  }
+  return count;
+}
+
+const StreamExtWinTargetInfo* findStreamExtWinTarget(const std::vector<StreamExtWinTargetInfo>& targets,
+                                                     const char* name) {
+  for (const auto& target : targets) {
+    if (target.functionName == name) {
+      return &target;
+    }
+  }
+  return nullptr;
+}
+
+const SMergePhysiNode* findMergePhysiChild(const SPhysiNode& node) {
+  SNode* pChild = nullptr;
+  FOREACH(pChild, node.pChildren) {
+    if (nodeType(pChild) == QUERY_NODE_PHYSICAL_PLAN_MERGE) {
+      return reinterpret_cast<const SMergePhysiNode*>(pChild);
+    }
+  }
+  return nullptr;
+}
+
+std::vector<int32_t> collectMergeKeySlots(const SMergePhysiNode* mergeNode) {
+  std::vector<int32_t> slots;
+  if (mergeNode == nullptr || mergeNode->pMergeKeys == nullptr) {
+    return slots;
+  }
+  SNode* pKey = nullptr;
+  FOREACH(pKey, mergeNode->pMergeKeys) {
+    if (nodeType(pKey) != QUERY_NODE_ORDER_BY_EXPR) {
+      continue;
+    }
+    const auto* orderBy = reinterpret_cast<const SOrderByExprNode*>(pKey);
+    if (orderBy->pExpr != nullptr && nodeType(orderBy->pExpr) == QUERY_NODE_COLUMN) {
+      slots.push_back(reinterpret_cast<const SColumnNode*>(orderBy->pExpr)->slotId);
+    }
+  }
+  return slots;
+}
+}  // namespace
+
+TEST_F(PlanJoinTest, StreamExternalWindowSplitAppendsTwEndMergeKey) {
+  useDb("root", "stream_streamdb");
+  const string sql =
+      "create stream stream_streamdb.s_same_start "
+      "event_window(start with c1 = 1 end with c1 = 2) "
+      "from stream_triggerdb.stream_t1 "
+      "stream_options(event_type(window_open|window_close)) "
+      "into stream_outdb.stream_out as "
+      "select max(ts) ts, sum(case when ts < _twend then c1 else 0 end) sv, count(*) cnt "
+      "from stream_querydb.st1 where ts > _twend - 2d and ts <= _twend";
+  int32_t partialWindows = 0;
+  int32_t mergeAlignedWindows = 0;
+  runCreateStream(sql, [&](const SQueryPlan& plan, const SArray* readers) {
+    ASSERT_NE(nullptr, readers);
+    EXPECT_EQ(2, static_cast<int32_t>(taosArrayGetSize(readers)));
+    EXPECT_EQ(3, plan.numOfSubplans);
+    visitCalcSubplans(plan, [&](const SSubplan& sub) {
+      visitOperators(sub.pNode, [&](const SPhysiNode& node) {
+        if (nodeType(&node) == QUERY_NODE_PHYSICAL_PLAN_HASH_EXTERNAL) {
+          ++partialWindows;
+          const auto* window = reinterpret_cast<const SExternalWindowPhysiNode*>(&node);
+          auto        targets = collectStreamExtWinTargets(*window);
+          // Neither _twstart nor _twend is projected, so both merge keys are appended.
+          ASSERT_EQ(1, countStreamExtWinTarget(targets, "_twstart"));
+          ASSERT_EQ(1, countStreamExtWinTarget(targets, "_twend"));
+          const auto* twStart = findStreamExtWinTarget(targets, "_twstart");
+          const auto* twEnd = findStreamExtWinTarget(targets, "_twend");
+          EXPECT_EQ(0, twStart->funcType == FUNCTION_TYPE_TWEND ? 1 : 0);
+          EXPECT_EQ(1, twStart->paramCount);
+          EXPECT_EQ(1, twEnd->paramCount);
+          EXPECT_EQ(FUNCTION_TYPE_TWEND, twEnd->funcType);
+          EXPECT_NE(twStart->slotId, twEnd->slotId);
+        } else if (nodeType(&node) == QUERY_NODE_PHYSICAL_PLAN_MERGE_ALIGNED_EXTERNAL) {
+          ++mergeAlignedWindows;
+          const auto* window = reinterpret_cast<const SExternalWindowPhysiNode*>(&node);
+          ASSERT_NE(nullptr, window->window.pTspk);
+          ASSERT_NE(nullptr, window->window.pTsEnd);
+          const int32_t tspkSlot = reinterpret_cast<const SColumnNode*>(window->window.pTspk)->slotId;
+          const int32_t tsEndSlot = reinterpret_cast<const SColumnNode*>(window->window.pTsEnd)->slotId;
+          const auto*   merge = findMergePhysiChild(node);
+          ASSERT_NE(nullptr, merge);
+          auto mergeKeySlots = collectMergeKeySlots(merge);
+          ASSERT_EQ(2u, mergeKeySlots.size());
+          // Merge keys are the appended (_twstart, _twend) pair: _twend distinguishes
+          // same-start windows (for example open|close events at the same T).
+          EXPECT_EQ(tspkSlot, mergeKeySlots[0]);
+          EXPECT_EQ(tsEndSlot, mergeKeySlots[1]);
+          auto mergeTargets = collectStreamExtWinTargets(*window);
+          EXPECT_EQ(0, countStreamExtWinTarget(mergeTargets, "_twend"));
+          EXPECT_EQ(0, countStreamExtWinTarget(mergeTargets, "_twstart"));
+        }
+      });
+    });
+    EXPECT_EQ(2, partialWindows);
+    EXPECT_EQ(1, mergeAlignedWindows);
+  });
+}
+
+TEST_F(PlanJoinTest, StreamExternalWindowSplitReusesProjectedPlaceholders) {
+  useDb("root", "stream_streamdb");
+  const string sql =
+      "create stream stream_streamdb.s_same_start "
+      "event_window(start with c1 = 1 end with c1 = 2) "
+      "from stream_triggerdb.stream_t1 "
+      "stream_options(event_type(window_open|window_close)) "
+      "into stream_outdb.stream_out as "
+      "select _twstart ts, _twend te, sum(c1) sv, count(*) cnt "
+      "from stream_querydb.st1 where ts > _twend - 2d and ts <= _twend";
+  int32_t partialWindows = 0;
+  int32_t mergeAlignedWindows = 0;
+  runCreateStream(sql, [&](const SQueryPlan& plan, const SArray* readers) {
+    ASSERT_NE(nullptr, readers);
+    EXPECT_EQ(2, static_cast<int32_t>(taosArrayGetSize(readers)));
+    EXPECT_EQ(3, plan.numOfSubplans);
+    visitCalcSubplans(plan, [&](const SSubplan& sub) {
+      visitOperators(sub.pNode, [&](const SPhysiNode& node) {
+        if (nodeType(&node) == QUERY_NODE_PHYSICAL_PLAN_HASH_EXTERNAL) {
+          ++partialWindows;
+          const auto* window = reinterpret_cast<const SExternalWindowPhysiNode*>(&node);
+          auto        targets = collectStreamExtWinTargets(*window);
+          // Already-projected placeholders are reused instead of appended twice.
+          ASSERT_EQ(1, countStreamExtWinTarget(targets, "_twstart"));
+          ASSERT_EQ(1, countStreamExtWinTarget(targets, "_twend"));
+          ASSERT_EQ(4u, targets.size());
+          const auto* twStart = findStreamExtWinTarget(targets, "_twstart");
+          const auto* twEnd = findStreamExtWinTarget(targets, "_twend");
+          EXPECT_EQ(1, twStart->paramCount);
+          EXPECT_EQ(1, twEnd->paramCount);
+        } else if (nodeType(&node) == QUERY_NODE_PHYSICAL_PLAN_MERGE_ALIGNED_EXTERNAL) {
+          ++mergeAlignedWindows;
+          const auto* window = reinterpret_cast<const SExternalWindowPhysiNode*>(&node);
+          ASSERT_NE(nullptr, window->window.pTspk);
+          ASSERT_NE(nullptr, window->window.pTsEnd);
+          const int32_t tspkSlot = reinterpret_cast<const SColumnNode*>(window->window.pTspk)->slotId;
+          const int32_t tsEndSlot = reinterpret_cast<const SColumnNode*>(window->window.pTsEnd)->slotId;
+          EXPECT_NE(tspkSlot, tsEndSlot);
+          const auto* merge = findMergePhysiChild(node);
+          ASSERT_NE(nullptr, merge);
+          auto mergeKeySlots = collectMergeKeySlots(merge);
+          ASSERT_EQ(2u, mergeKeySlots.size());
+          EXPECT_EQ(tspkSlot, mergeKeySlots[0]);
+          EXPECT_EQ(tsEndSlot, mergeKeySlots[1]);
+          auto mergeTargets = collectStreamExtWinTargets(*window);
+          EXPECT_EQ(1, countStreamExtWinTarget(mergeTargets, "_twstart"));
+          EXPECT_EQ(1, countStreamExtWinTarget(mergeTargets, "_twend"));
+        }
+      });
+    });
+    EXPECT_EQ(2, partialWindows);
+    EXPECT_EQ(1, mergeAlignedWindows);
+  });
+}
+
+TEST_F(PlanJoinTest, StreamIntervalSplitDoesNotAppendTwEndMergeKey) {
+  useDb("root", "stream_streamdb");
+  const string sql =
+      "create stream stream_streamdb.s_interval interval(1s) sliding(1s) "
+      "from stream_triggerdb.stream_t1 "
+      "into stream_outdb.stream_out as "
+      "select _twstart ts, sum(c1) sv from stream_querydb.st1";
+  int32_t externalWindows = 0;
+  int32_t twEndTargets = 0;
+  int32_t readers = 0;
+  runCreateStream(sql, [&](const SQueryPlan& plan, const SArray* readers_) {
+    ASSERT_NE(nullptr, readers_);
+    readers = static_cast<int32_t>(taosArrayGetSize(readers_));
+    EXPECT_EQ(3, plan.numOfSubplans);
+    visitCalcSubplans(plan, [&](const SSubplan& sub) {
+      visitOperators(sub.pNode, [&](const SPhysiNode& node) {
+        if (nodeType(&node) == QUERY_NODE_PHYSICAL_PLAN_MERGE_ALIGNED_EXTERNAL ||
+            nodeType(&node) == QUERY_NODE_PHYSICAL_PLAN_HASH_EXTERNAL) {
+          ++externalWindows;
+          const auto* window = reinterpret_cast<const SExternalWindowPhysiNode*>(&node);
+          twEndTargets += countStreamExtWinTarget(collectStreamExtWinTargets(*window), "_twend");
+        }
+      });
+    });
+  });
+  EXPECT_EQ(2, readers);
+  EXPECT_EQ(0, externalWindows);
+  EXPECT_EQ(0, twEndTargets);
+}

@@ -418,7 +418,10 @@ static int32_t checkProgress(SDecoder *d, const SStreamObj *stream, int32_t size
   if (format >= STREAM_TRIGGER_CHECKPOINT_ADD_STATE_REPLAY_VERSION) {
     uint8_t flags;
     TAOS_CHECK_RETURN(tDecodeU8(d, &flags));
-    if (flags & ~15 || ((flags & 4) && !(flags & 2))) return TSDB_CODE_INVALID_MSG;
+    if ((flags & ~STREAM_TRIGGER_CHECKPOINT_TAILS_MASK) || ((flags & 4) && !(flags & 2)) ||
+        ((flags & STREAM_TRIGGER_CHECKPOINT_PERIOD_TAIL_BIT) &&
+         !(stream->pCreate->triggerType == WINDOW_TYPE_PERIOD && format == STREAM_TRIGGER_CHECKPOINT_PERIOD_RESUME_VERSION)))
+      return TSDB_CODE_INVALID_MSG;
   }
   TAOS_CHECK_RETURN(tDecodeI32(d, &vgroups));
   if (vgroups < 0 || vgroups > size / 12) return TSDB_CODE_INVALID_MSG;
@@ -437,7 +440,7 @@ static int32_t checkProgress(SDecoder *d, const SStreamObj *stream, int32_t size
     saved = start;
     if (format >= STREAM_TRIGGER_CHECKPOINT_ADD_LAST_SCAN_VERSION) TAOS_CHECK_RETURN(tDecodeI64(d, &saved));
     if (vg <= 0 || start < 0 || start > saved) return TSDB_CODE_MND_STREAM_NOT_AVAILABLE;
-    if (format >= STREAM_TRIGGER_CHECKPOINT_STATE_SNAPSHOT_VERSION) {
+    if (format == STREAM_TRIGGER_CHECKPOINT_STATE_SNAPSHOT_VERSION) {
       TAOS_CHECK_RETURN(tDecodeI64(d, &historyStart));
       if (start != saved || historyStart < 0 || historyStart > start) return TSDB_CODE_INVALID_MSG;
     }
@@ -1859,7 +1862,7 @@ static int32_t reloadOne(SRpcMsg *rpc, SUserObj *user, char *name, const SReload
     goto end;
   }
   if (stream->pCreate->triggerType == WINDOW_TYPE_PERIOD) {
-    snprintf(detail, capacity, "PERIOD triggers do not restore checkpoint progress");
+    snprintf(detail, capacity, "PERIOD streams do not support reloading the execution plan");
     code = TSDB_CODE_MND_STREAM_NOT_AVAILABLE;
     goto end;
   }

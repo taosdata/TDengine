@@ -18,7 +18,7 @@ toc_max_heading_level: 4
 
 1. 确认客户端、全部 mnode、可承载该流的主 snode 和配对 snode 都已升级。执行者需要流所在库的 `CREATE STREAM` 权限，以及原定义要求的源表和目标库权限。
 2. 确认历史计算已经完成，并已保存可用的检查点。检查点记录了流可以从哪里接着处理。进度不明确时，先让原流继续运行并检查[历史进度](06-metrics.md)。
-3. 排除 `PERIOD` 和使用 [NOTIFY_PERSIST](../04-results/06-notification-persistence.md) 的流。定时触发按时钟调度，启动时不恢复检查点。两类流都不支持重载。单条命令报错并保留旧计划，按库命令仍受理批次，这些流会计入失败数。
+3. 排除 `PERIOD` 和使用 [NOTIFY_PERSIST](../04-results/06-notification-persistence.md) 的流。定时触发流的时钟对齐调度和已保存的检查点进度与当前部署的计划绑定，不支持重载执行计划。两类流都不支持重载。单条命令报错并保留旧计划，按库命令仍受理批次，这些流会计入失败数。
 
 <details>
 <summary>外部触发表、输出表或部署位置变过，还要核对什么？</summary>

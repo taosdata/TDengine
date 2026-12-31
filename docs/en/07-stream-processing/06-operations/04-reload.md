@@ -18,7 +18,7 @@ Reload keeps the stream ID, result table, subtable names, watermark and checkpoi
 
 1. Upgrade the client, all mnodes and the primary and paired snodes that can run the trigger. You need `CREATE STREAM` on the stream database and the source and destination privileges required by the original definition.
 2. Confirm that historical processing has finished and a usable checkpoint records where the stream can resume. If progress is uncertain, let the original stream run and check [backfill progress](06-metrics.md).
-3. Exclude `PERIOD` streams and streams using [NOTIFY_PERSIST](../04-results/06-notification-persistence.md). A scheduled trigger uses the clock and skips checkpoint recovery at startup. Neither type supports reload. An individual reload fails and keeps the old plan. A database batch is still accepted and counts these streams as failures.
+3. Exclude `PERIOD` streams and streams using [NOTIFY_PERSIST](../04-results/06-notification-persistence.md). A scheduled trigger keeps its clock-aligned schedule and saved checkpoint progress bound to the deployed plan, so reloading its execution plan is not supported. Neither type supports reload. An individual reload fails and keeps the old plan. A database batch is still accepted and counts these streams as failures.
 
 <details>
 <summary>What if an external source, output table or deployment location changed?</summary>

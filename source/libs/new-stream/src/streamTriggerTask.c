@@ -75,6 +75,7 @@ void stTriggerTestSetClock(const int64_t *wallNs, const int64_t *monoNs) {
 #define STREAM_TRIGGER_CHECK_INTERVAL_US  (STREAM_TRIGGER_CHECK_INTERVAL_MS * 1000LL)
 #define STREAM_CREATE_MAX_ATTEMPTS                        10
 #define STREAM_TRIGGER_IDLE_TIME_NS       1 * NANOSECOND_PER_SEC  // 1s, todo(kjq): increase the wait time to 10s
+#define STREAM_PERIOD_MAX_CATCHUP_TICKS   128
 #define STREAM_TRIGGER_NOTICE_RETRY_NS    (50 * NANOSECOND_PER_MSEC)
 #define STREAM_TRIGGER_ARCHIVE_REPOLL_NS  (50 * NANOSECOND_PER_MSEC)
 #define STREAM_TRIGGER_META_POOL_MIN_CAP 1024
@@ -2468,18 +2469,45 @@ typedef struct SSTriggerPeriodInput {
   SArray                   *pSlices;
 } SSTriggerPeriodInput;
 
+typedef struct {
+  int64_t gid;
+  int32_t vgId;
+} SSTriggerPeriodSavedGroup;
+
 struct SSTriggerPeriodState {
   SSHashObj            *pInputs;
   SSTriggerPeriodCycle *pCollecting;
   SSTriggerPeriodCycle *pPending;
   SSTriggerPeriodCycle *pDispatch;
   SSTriggerPeriodInput *pReceiving;
+  SSHashObj            *pSafeVers;  // vgId -> WAL cursor after the last completed tick
+  STimeWindow           resumeWindow;  // first kept tick after skipping overdue ticks
+  int64_t               backfillLastEkey;  // last restored overdue tick end
   bool                  dispatchDone;
   bool                  idleChecked;
+  bool                  dispatchCompleted;
+  bool                  dispatchFailed;
+  bool                  catchup;  // serializing overdue ticks restored from a checkpoint
+  bool                  discardCatchup;  // collecting cycle only drains skipped-tick WAL records
+  bool                  forceCheckpoint;  // checkpoint after the first tick restored from a checkpoint
 };
 
 static int32_t stRealtimePeriodPoll(SSTriggerRealtimeContext *pContext, int64_t now);
 static bool    stRealtimePeriodHasExtPulls(SSTriggerRealtimeContext *pContext);
+static STimeWindow stRealtimePeriodClampRestoreWindow(SStreamTriggerTask *pTask, STimeWindow window, int64_t now,
+                                                      bool *pCatchup);
+static int64_t stTriggerTaskPeriodCheckpointCursor(SStreamTriggerTask *pTask, int32_t vgId,
+                                                   const SSTriggerWalProgress *pProgress);
+static bool    stTriggerTaskPeriodCheckpointWindow(SStreamTriggerTask *pTask, STimeWindow *pWin);
+static int32_t stTriggerTaskPeriodCheckpointGroups(SStreamTriggerTask *pTask, SSTriggerRealtimeContext *pContext,
+                                                   SSTriggerPeriodState *pState, const STimeWindow *pWin,
+                                                   SArray **ppGroups);
+static int32_t stRealtimeContextRestorePeriodGroups(SSTriggerRealtimeContext *pContext);
+static bool    stRealtimePeriodDispatchSettled(SStreamTriggerTask *pTask, SSTriggerRealtimeContext *pContext);
+static bool    stRealtimePeriodNoWalReady(SStreamTriggerTask *pTask, SSTriggerRealtimeContext *pContext);
+static bool    stRealtimePeriodTryAdvanceNoWal(SStreamTriggerTask *pTask, SSTriggerRealtimeContext *pContext);
+static int32_t stRealtimePeriodSaveSafeVers(SSTriggerPeriodState *pState, SSTriggerPeriodCycle *pCycle);
+static void    stRealtimePeriodMarkDispatchFailed(SStreamTriggerTask *pTask, int64_t sessionId);
 static int32_t stRealtimePeriodBindGroup(SSTriggerRealtimeGroup *pGroup, SSTriggerPeriodCycle *pCycle);
 static int32_t stRealtimePeriodPrepareCalc(SSTriggerRealtimeContext *pContext, SSTriggerRealtimeGroup *pGroup);
 static int32_t stRealtimePeriodSetMerger(SSTriggerRealtimeContext *pContext, SSTriggerRealtimeGroup *pGroup,
@@ -7986,6 +8014,15 @@ STimeWindow stTriggerTaskGetTimeWindow(SStreamTriggerTask *pTask, int64_t ts) {
       } else {
         win.skey = (ts - first - 1) / pInterval->sliding * pInterval->sliding + first + 1;
         win.ekey = win.skey + pInterval->sliding - 1;
+        if (pTask->triggerType == STREAM_TRIGGER_PERIOD) {
+          // PERIOD ticks match stTriggerTaskNextTimeWindow: a sliding window never
+          // crosses the daily anchor, so crossing windows end at the next day
+          // boundary. Other triggers (e.g. sliding presence) keep full windows.
+          int64_t nextAnchor = first > INT64_MAX - day ? INT64_MAX : first + day;
+          if (nextAnchor > win.skey && nextAnchor < win.ekey) {
+            win.ekey = nextAnchor;
+          }
+        }
       }
     }
   }
@@ -8004,7 +8041,14 @@ void stTriggerTaskPrevTimeWindow(SStreamTriggerTask *pTask, STimeWindow *pWindow
     int64_t day = convertTimePrecision(24 * 60 * 60 * 1000, TSDB_TIME_PRECISION_MILLI, pInterval->precision);
     // Window semantics: [boundary + 1, nextBoundary]
     // Prev window: [prevBoundary + 1, boundary]
-    if (unit == 'w' || unit == 'n' || unit == 'y') {
+    if (pTask->triggerType == STREAM_TRIGGER_PERIOD && pWindow->skey != INT64_MIN) {
+      // PERIOD windows re-anchor at the daily boundary and may end there
+      // (see stTriggerTaskGetTimeWindow / stTriggerTaskNextTimeWindow), so look
+      // up the window containing the boundary before this start instead of
+      // blindly subtracting sliding (which maps a midnight-truncated window to
+      // a wrong predecessor and skews the catch-up cap).
+      *pWindow = stTriggerTaskGetTimeWindow(pTask, pWindow->skey - 1);
+    } else if (unit == 'w' || unit == 'n' || unit == 'y') {
       // For week: pInterval->sliding is time value
       // For month/year: pInterval->sliding is period count
       int64_t periodCount = (unit == 'w') ? 1 : pInterval->sliding;
@@ -8110,6 +8154,20 @@ void stTriggerTaskNextTimeWindow(SStreamTriggerTask *pTask, STimeWindow *pWindow
       }
     }
   }
+}
+
+static bool stTriggerTaskIsPeriodTrigger(const SStreamTriggerTask *pTask) {
+  return pTask != NULL && pTask->triggerType == STREAM_TRIGGER_PERIOD && pTask->interval.sliding > 0;
+}
+
+// Formats v19 and v20 carry the STATE replay sub-block; the PERIOD v21 tail does not.
+static bool stTriggerTaskCheckpointHasStateReplay(int32_t formatVer) {
+  return formatVer == STREAM_TRIGGER_CHECKPOINT_ADD_STATE_REPLAY_VERSION ||
+         formatVer == STREAM_TRIGGER_CHECKPOINT_STATE_SNAPSHOT_VERSION;
+}
+
+static bool stTriggerTaskCheckpointHasStateSnapshot(int32_t formatVer) {
+  return formatVer == STREAM_TRIGGER_CHECKPOINT_STATE_SNAPSHOT_VERSION;
 }
 
 #define STREAM_TRIGGER_CHECKPOINT_INIT_VERSION             1
@@ -11091,7 +11149,10 @@ static int32_t stTriggerTaskDoGenCheckpointLocked(SStreamTriggerTask *pTask, uin
   SSHashObj *pExtProgress = pTask->pRealtimeContext->pReaderExtProgress;
   bool       hasWalProgress = (pWalProgress != NULL && tSimpleHashGetSize(pWalProgress) > 0);
   bool       hasExtProgress = (pExtProgress != NULL && tSimpleHashGetSize(pExtProgress) > 0);
-  if (!hasWalProgress && !hasExtProgress) {
+  bool       periodTrigger = stTriggerTaskIsPeriodTrigger(pTask);
+  STimeWindow periodNextWindow = {.skey = INT64_MIN, .ekey = INT64_MIN};
+  bool    periodHasWindow = periodTrigger && stTriggerTaskPeriodCheckpointWindow(pTask, &periodNextWindow);
+  if (!hasWalProgress && !hasExtProgress && !periodHasWindow) {
     int64_t nReaders = taosArrayGetSize(pTask->readerList);
     ST_TASK_ILOG("[checkpoint] skip checkpoint due to empty reader list, size: %" PRId64, nReaders);
     goto _end;
@@ -11114,20 +11175,24 @@ static int32_t stTriggerTaskDoGenCheckpointLocked(SStreamTriggerTask *pTask, uin
                           !pTask->stateTrueForHistoryCheckpoint && !hasExtProgress && !legacyState &&
                            !BIT_FLAG_TEST_MASK(pTask->addOptions, STREAM_OPTION_NESTED_WINDOW_PLAN);
   bool    cursorSnapshot = !stateSnapshot && stTriggerTaskCanResumeFromSavedCursor(pTask);
-  code = tEncodeI32(&encoder, stateSnapshot   ? STREAM_TRIGGER_CHECKPOINT_STATE_SNAPSHOT_VERSION
+  code = tEncodeI32(&encoder, periodTrigger ? STREAM_TRIGGER_CHECKPOINT_PERIOD_RESUME_VERSION
+                              : stateSnapshot   ? STREAM_TRIGGER_CHECKPOINT_STATE_SNAPSHOT_VERSION
                               : stateReplay   ? STREAM_TRIGGER_CHECKPOINT_ADD_STATE_REPLAY_VERSION
                               : firstClose    ? STREAM_TRIGGER_CHECKPOINT_FIRST_CLOSE_VERSION
                               : ordinaryCount ? STREAM_TRIGGER_CHECKPOINT_ORDINARY_STATE_VERSION
                               : alignedCount  ? STREAM_TRIGGER_CHECKPOINT_ALIGNED_REPAIR_VERSION
                                               : STREAM_TRIGGER_CHECKPOINT_ADD_EXT_BINDING_REGISTRY_VERSION);
   QUERY_CHECK_CODE(code, lino, _end);
-  if (stateReplay) {
+  if (stateReplay || periodTrigger) {
     // State replay retains the optional tails introduced by versions 16 through 18.
     uint8_t tails = (firstClose ? 1 : 0) | ((alignedCount || ordinaryCount) ? 2 : 0) | (ordinaryCount ? 4 : 0) |
-                    (stateReplay && firstClose ? 8 : 0);
+                    (stateReplay && firstClose ? 8 : 0) |
+                    (periodHasWindow ? STREAM_TRIGGER_CHECKPOINT_PERIOD_TAIL_BIT : 0);
     code = tEncodeU8(&encoder, tails);
     QUERY_CHECK_CODE(code, lino, _end);
   }
+
+  // v21 PERIOD checkpoints share the v19 section layout plus the trailing period window.
 
   int32_t nWalProgresses = 0;
   int32_t iter = 0;
@@ -11151,7 +11216,9 @@ static int32_t stTriggerTaskDoGenCheckpointLocked(SStreamTriggerTask *pTask, uin
       pProgress = tSimpleHashIterate(pWalProgress, pProgress, &iter);
       continue;
     }
-    if (pProgress->startVer == 0 && !(pProgress->zeroStartConfirmed && stTriggerTaskCanDrainWalCheckpoint(pTask))) {
+    if (pProgress->startVer == 0 &&
+        !(pProgress->zeroStartConfirmed &&
+          (stTriggerTaskCanDrainWalCheckpoint(pTask) || periodTrigger))) {
       ST_TASK_ILOG("[checkpoint] skip checkpoint since VNode %d start version has not been determined", vgId);
       goto _end;
     }
@@ -11160,6 +11227,14 @@ static int32_t stTriggerTaskDoGenCheckpointLocked(SStreamTriggerTask *pTask, uin
     // the stream may be recovering; doneVer already accounts for any in-progress streak rewind
     int64_t doneVer = TMAX(pProgress->savedVer, pProgress->doneVer);
     int64_t resumeVer = (stateSnapshot || cursorSnapshot) ? doneVer : pProgress->startVer;
+    if (periodTrigger) {
+      // A PERIOD checkpoint resumes from the cursor reached by the last completed tick.
+      // WAL records prefetched by an unfinished collecting cycle are scanned again so
+      // every resumed or backfilled tick sees the same records as an uninterrupted stream.
+      int64_t periodVer = stTriggerTaskPeriodCheckpointCursor(pTask, vgId, pProgress);
+      resumeVer = periodVer;
+      doneVer = periodVer;
+    }
     if (cursorSnapshot) {
       ST_TASK_DLOG("[checkpoint] resume ordinary grid reader from saved cursor, vgId:%d, cursor:%" PRId64, vgId,
                    resumeVer);
@@ -11477,6 +11552,34 @@ static int32_t stTriggerTaskDoGenCheckpointLocked(SStreamTriggerTask *pTask, uin
     QUERY_CHECK_CODE(code, lino, _end);
   }
 
+  if (periodHasWindow) {
+    code = tEncodeI64(&encoder, periodNextWindow.skey);
+    QUERY_CHECK_CODE(code, lino, _end);
+    code = tEncodeI64(&encoder, periodNextWindow.ekey);
+    QUERY_CHECK_CODE(code, lino, _end);
+    // Active groups of the first uncompleted PERIOD cycle: groups prefetched
+    // for a later cycle must not be restored into the older tick. Other PERIOD
+    // streams rebuild their groups from the reader bindings.
+    SSTriggerRealtimeContext *pContext = pTask->pRealtimeContext;
+    SArray *pPeriodGroups = NULL;
+    code = stTriggerTaskPeriodCheckpointGroups(pTask, pContext, pContext != NULL ? pContext->pPeriod : NULL,
+                                               &periodNextWindow, &pPeriodGroups);
+    QUERY_CHECK_CODE(code, lino, _end);
+    int32_t nPeriodGroups = pPeriodGroups != NULL ? (int32_t)taosArrayGetSize(pPeriodGroups) : 0;
+    code = tEncodeI32(&encoder, nPeriodGroups);
+    QUERY_CHECK_CODE(code, lino, _end);
+    for (int32_t i = 0; i < nPeriodGroups; ++i) {
+      SSTriggerPeriodSavedGroup *pGroup = taosArrayGet(pPeriodGroups, i);
+      if (pGroup == NULL) continue;
+      code = tEncodeI64(&encoder, pGroup->gid);
+      if (code != TSDB_CODE_SUCCESS) break;
+      code = tEncodeI32(&encoder, pGroup->vgId);
+      if (code != TSDB_CODE_SUCCESS) break;
+    }
+    taosArrayDestroy(pPeriodGroups);
+    QUERY_CHECK_CODE(code, lino, _end);
+  }
+
   tEndEncode(&encoder);
 
   *pLen = encoder.pos;
@@ -11682,6 +11785,12 @@ static SSTriggerCheckpointResult stTriggerTaskGenCheckpoint(SStreamTriggerTask *
 static void stTriggerTaskGeneratePeriodicCheckpoint(SStreamTriggerTask *pTask, SSTriggerRealtimeContext *pContext,
                                                     int64_t now) {
   if (!pTask->pendingPeriodicCheckpoint && pContext->lastCheckpointTime + STRIGGER_CHECKPOINT_INTERVAL_NS > now) {
+    return;
+  }
+  if (pTask->triggerType == STREAM_TRIGGER_PERIOD && pContext->pPeriod != NULL &&
+      (pContext->pPeriod->discardCatchup ||
+       (pContext->pPeriod->pDispatch != NULL && !pContext->pPeriod->dispatchCompleted))) {
+    pTask->pendingPeriodicCheckpoint = true;
     return;
   }
 
@@ -11901,6 +12010,7 @@ int32_t stTriggerTaskParseCheckpoint(SStreamTriggerTask *pTask, uint8_t *buf, in
   SArray                  *pDecodedTreePrevWindows = NULL;
   SArray                  *pDecodedStateClocks = NULL;
   SArray                  *pDecodedPrevWindowSnapshots = NULL;
+  SArray                  *pDecodedPeriodGroups = NULL;
   SSHashObj               *pDecodedOrdinary = NULL;
   SSHashObj               *pDecodedFirstClose = NULL;
   SSHashObj               *pDecodedAligned = NULL;
@@ -11917,6 +12027,8 @@ int32_t stTriggerTaskParseCheckpoint(SStreamTriggerTask *pTask, uint8_t *buf, in
   bool                     hasFastRestartSkippedHistory = false;
   bool                     restartReplayRangeShortened = false;
   bool                     hasRestartReplayLookupPending = false;
+  bool                     hasDecodedPeriodWindow = false;
+  STimeWindow              decodedPeriodWindow = {.skey = INT64_MIN, .ekey = INT64_MIN};
   bool                     previousRestartReplayDecisionPending =
       pTask->pRealtimeContext != NULL && pTask->pRealtimeContext->restartReplayDecisionPending;
 
@@ -11965,9 +12077,26 @@ int32_t stTriggerTaskParseCheckpoint(SStreamTriggerTask *pTask, uint8_t *buf, in
   if (formatVer >= STREAM_TRIGGER_CHECKPOINT_ADD_STATE_REPLAY_VERSION) {
     code = tDecodeU8(&decoder, &checkpointTails);
     QUERY_CHECK_CODE(code, lino, _end);
-    QUERY_CHECK_CONDITION((checkpointTails & ~15) == 0 &&
-                              (!(checkpointTails & 4) || (checkpointTails & 2)),
+    QUERY_CHECK_CONDITION((checkpointTails & ~STREAM_TRIGGER_CHECKPOINT_TAILS_MASK) == 0 &&
+                              (!(checkpointTails & 4) || (checkpointTails & 2)) &&
+                              (!(checkpointTails & STREAM_TRIGGER_CHECKPOINT_PERIOD_TAIL_BIT) ||
+                               (stTriggerTaskIsPeriodTrigger(pTask) &&
+                                formatVer == STREAM_TRIGGER_CHECKPOINT_PERIOD_RESUME_VERSION)),
                           code, lino, _end, TSDB_CODE_INVALID_MSG);
+  }
+  bool periodCheckpointWithoutTail =
+      stTriggerTaskIsPeriodTrigger(pTask) && !(checkpointTails & STREAM_TRIGGER_CHECKPOINT_PERIOD_TAIL_BIT);
+  if (periodCheckpointWithoutTail &&
+      formatVer < STREAM_TRIGGER_CHECKPOINT_PERIOD_RESUME_VERSION) {
+    // LEGACY PERIOD checkpoints never recorded the tick schedule. Keep the
+    // original fresh-start behavior, but retain the checkpoint sequence so the
+    // next write supersedes legacy replicas instead of regressing to 1.
+    ST_TASK_ILOG("ignore PERIOD checkpoint without schedule tail, formatVer:%d", formatVer);
+    if (ver > 0) {
+      atomic_store_32(&pTask->checkpointVersion, ver);
+      if (pTask->reloadCheckpointVersion > 0) pTask->parsedReloadVersion = ver;
+    }
+    goto _end;
   }
 
   int32_t nVnodes = 0;
@@ -11989,7 +12118,7 @@ int32_t stTriggerTaskParseCheckpoint(SStreamTriggerTask *pTask, uint8_t *buf, in
     } else {
       entry.savedVer = entry.startVer;
     }
-    if (formatVer >= STREAM_TRIGGER_CHECKPOINT_STATE_SNAPSHOT_VERSION) {
+    if (stTriggerTaskCheckpointHasStateSnapshot(formatVer)) {
       code = tDecodeI64(&decoder, &entry.stateHistoryStartVer);
       QUERY_CHECK_CODE(code, lino, _end);
       QUERY_CHECK_CONDITION(entry.startVer == entry.savedVer && entry.stateHistoryStartVer >= 0 &&
@@ -12024,7 +12153,7 @@ int32_t stTriggerTaskParseCheckpoint(SStreamTriggerTask *pTask, uint8_t *buf, in
   }
   if (pTask->reloadCheckpointVersion > 0 && pTask->fillHistory) {
     QUERY_CHECK_CONDITION(historyFinished == 1 &&
-                              (formatVer >= STREAM_TRIGGER_CHECKPOINT_STATE_SNAPSHOT_VERSION ||
+                              (stTriggerTaskCheckpointHasStateSnapshot(formatVer) ||
                                !stStateTrueForRequiresWalReplay(pTask)),
                           code, lino, _end, TSDB_CODE_MND_STREAM_NOT_AVAILABLE);
   }
@@ -12395,7 +12524,7 @@ int32_t stTriggerTaskParseCheckpoint(SStreamTriggerTask *pTask, uint8_t *buf, in
       QUERY_CHECK_CODE(code, lino, _end);
       code = tDecodeI64(&decoder, &state.prevParentWindow.ekey);
       QUERY_CHECK_CODE(code, lino, _end);
-      if (formatVer >= STREAM_TRIGGER_CHECKPOINT_ADD_STATE_REPLAY_VERSION) {
+      if (stTriggerTaskCheckpointHasStateReplay(formatVer)) {
         SSTriggerStateReplay *pReplay = &state.stateReplay;
         code = tDecodeU64(&decoder, &pReplay->rows);
         QUERY_CHECK_CODE(code, lino, _end);
@@ -12523,7 +12652,7 @@ int32_t stTriggerTaskParseCheckpoint(SStreamTriggerTask *pTask, uint8_t *buf, in
         state.pPrevWindowSnapshots = pDecodedPrevWindowSnapshots;
         pDecodedPrevWindowSnapshots = NULL;
       }
-      if (formatVer >= STREAM_TRIGGER_CHECKPOINT_STATE_SNAPSHOT_VERSION) {
+      if (stTriggerTaskCheckpointHasStateSnapshot(formatVer)) {
         code = stDecodeStateRuntime(&decoder, len, &state);
         QUERY_CHECK_CODE(code, lino, _end);
         QUERY_CHECK_CONDITION(state.stateReplay.rows == 0 || state.pStateRuntime != NULL,
@@ -12607,7 +12736,57 @@ int32_t stTriggerTaskParseCheckpoint(SStreamTriggerTask *pTask, uint8_t *buf, in
     }
   }
 
+  if (checkpointTails & STREAM_TRIGGER_CHECKPOINT_PERIOD_TAIL_BIT) {
+    code = tDecodeI64(&decoder, &decodedPeriodWindow.skey);
+    QUERY_CHECK_CODE(code, lino, _end);
+    code = tDecodeI64(&decoder, &decodedPeriodWindow.ekey);
+    QUERY_CHECK_CODE(code, lino, _end);
+    QUERY_CHECK_CONDITION(decodedPeriodWindow.skey != INT64_MIN &&
+                              decodedPeriodWindow.skey <= decodedPeriodWindow.ekey,
+                          code, lino, _end, TSDB_CODE_INVALID_MSG);
+    hasDecodedPeriodWindow = true;
+    int32_t nPeriodGroups = 0;
+    if (!tDecodeIsEnd(&decoder)) {
+      // Intermediate v21 checkpoints written before the group section existed end
+      // right after the window; treat the missing section as no saved groups.
+      code = tDecodeI32(&decoder, &nPeriodGroups);
+      QUERY_CHECK_CODE(code, lino, _end);
+      QUERY_CHECK_CONDITION(nPeriodGroups >= 0 && nPeriodGroups <= len / (sizeof(int64_t) + sizeof(int32_t)), code,
+                            lino, _end, TSDB_CODE_INVALID_MSG);
+    }
+    if (nPeriodGroups > 0) {
+      pDecodedPeriodGroups = taosArrayInit(nPeriodGroups, sizeof(SSTriggerPeriodSavedGroup));
+      QUERY_CHECK_NULL(pDecodedPeriodGroups, code, lino, _end, terrno);
+      for (int32_t i = 0; i < nPeriodGroups; ++i) {
+        SSTriggerPeriodSavedGroup group = {0};
+        code = tDecodeI64(&decoder, &group.gid);
+        QUERY_CHECK_CODE(code, lino, _end);
+        code = tDecodeI32(&decoder, &group.vgId);
+        QUERY_CHECK_CODE(code, lino, _end);
+        QUERY_CHECK_CONDITION(group.vgId >= 0, code, lino, _end, TSDB_CODE_INVALID_MSG);
+        QUERY_CHECK_NULL(taosArrayPush(pDecodedPeriodGroups, &group), code, lino, _end, terrno);
+      }
+    }
+  }
+
   hasExtCheckpointProgress = hasExtCheckpointProgress || nRestoredExtUids > 0;
+  if (periodCheckpointWithoutTail && !hasExtCheckpointProgress) {
+    // v21 checkpoint without the schedule tail and without external progress:
+    // treat as legacy fresh-start and preserve its sequence.
+    ST_TASK_ILOG("ignore PERIOD checkpoint without schedule tail, formatVer:%d", formatVer);
+    if (ver > 0) {
+      atomic_store_32(&pTask->checkpointVersion, ver);
+      if (pTask->reloadCheckpointVersion > 0) pTask->parsedReloadVersion = ver;
+    }
+    goto _end;
+  }
+  if (periodCheckpointWithoutTail && hasExtCheckpointProgress) {
+    // Current-format checkpoint written before the period schedule was
+    // initialized: keep the valid external progress and bound instead of
+    // discarding it and re-bounding from LAST_TS_EXT (which would skip rows
+    // written while the stream was stopped).
+    ST_TASK_ILOG("restore v21 PERIOD checkpoint without schedule tail, keep external progress, formatVer:%d", formatVer);
+  }
   QUERY_CHECK_CONDITION(tDecodeIsEnd(&decoder), code, lino, _end, TSDB_CODE_INVALID_MSG);
   tEndDecode(&decoder);
   QUERY_CHECK_CONDITION(decoder.pos == len, code, lino, _end, TSDB_CODE_INTERNAL_ERROR);
@@ -12754,7 +12933,7 @@ int32_t stTriggerTaskParseCheckpoint(SStreamTriggerTask *pTask, uint8_t *buf, in
         tSimpleHashIterate(pTask->pRealtimeContext->pGroups, ppRestoredGroup, &restoredGroupIter);
   }
 
-  if (formatVer >= STREAM_TRIGGER_CHECKPOINT_STATE_SNAPSHOT_VERSION) {
+  if (stTriggerTaskCheckpointHasStateSnapshot(formatVer)) {
     int32_t snapshotIter = 0;
     SSTriggerCheckpointPrevWindow *snapshot = NULL;
     SArray *groups = taosArrayInit(8, sizeof(int64_t));
@@ -12778,11 +12957,11 @@ int32_t stTriggerTaskParseCheckpoint(SStreamTriggerTask *pTask, uint8_t *buf, in
   }
 
   pTask->stateTrueForHistoryReplay = !restartReplayRangeShortened &&
-                                    formatVer < STREAM_TRIGGER_CHECKPOINT_STATE_SNAPSHOT_VERSION &&
+                                    !stTriggerTaskCheckpointHasStateSnapshot(formatVer) &&
                                     stStateTrueForRequiresWalReplay(pTask) && pTask->fillHistory && historyFinished == 1;
   pTask->pRealtimeContext->stateTrueForHistoryApplied =
       pTask->fillHistory && historyFinished == 1 &&
-      (formatVer >= STREAM_TRIGGER_CHECKPOINT_STATE_SNAPSHOT_VERSION || restartReplayRangeShortened);
+      (stTriggerTaskCheckpointHasStateSnapshot(formatVer) || restartReplayRangeShortened);
   atomic_store_8(&pTask->historyFinished, pTask->stateTrueForHistoryReplay ? 0 : historyFinished);
   if (pTask->fillHistory && historyFinished == 1 && !pTask->stateTrueForHistoryReplay) {
     code = stTriggerTaskInitHistoryProgress(pTask, stTriggerTaskGetHistoryCutoff(pTask));
@@ -12791,9 +12970,14 @@ int32_t stTriggerTaskParseCheckpoint(SStreamTriggerTask *pTask, uint8_t *buf, in
   atomic_store_32(&pTask->checkpointVersion, ver);
   if (pTask->reloadCheckpointVersion > 0) pTask->parsedReloadVersion = ver;
   // A standby must not fetch live data when the effective replay range is empty.
+  // A PERIOD checkpoint resumes at the completed tick cursor, so an empty replay
+  // range means the restored window can be collected and dispatched immediately.
+  bool periodResumedIdle = stTriggerTaskIsPeriodTrigger(pTask) && !needsRecovery &&
+                           !restartReplayRangeShortened && !hasRestartReplayLookupPending;
   pTask->pRealtimeContext->recovering =
-      (nested || restartReplayRangeShortened || hasRestartReplayLookupPending ||
-       atomic_load_8(&pTask->reloadStandby)) ? needsRecovery : (nBoundedVnodes > 0);
+      periodResumedIdle ? false
+                        : ((nested || restartReplayRangeShortened || hasRestartReplayLookupPending ||
+                            atomic_load_8(&pTask->reloadStandby)) ? needsRecovery : (nBoundedVnodes > 0));
   pTask->pRealtimeContext->boundDetermined = (nBoundedVnodes > 0 || hasExtCheckpointProgress);
   pTask->pRealtimeContext->extCheckpointRecovered = hasExtCheckpointProgress;
   pTask->pRealtimeContext->stateTrueForInitialCheckpoint = true;
@@ -12807,6 +12991,12 @@ int32_t stTriggerTaskParseCheckpoint(SStreamTriggerTask *pTask, uint8_t *buf, in
   pTask->nestedRecoveryError = TSDB_CODE_SUCCESS;
   pTask->pNestedRecovery = pRecovery;
   pRecovery = NULL;
+  if (hasDecodedPeriodWindow) {
+    pTask->pRealtimeContext->periodWindow = decodedPeriodWindow;
+    taosArrayDestroy(pTask->pRealtimeContext->pPeriodRestoredGroups);
+    pTask->pRealtimeContext->pPeriodRestoredGroups = pDecodedPeriodGroups;
+    pDecodedPeriodGroups = NULL;
+  }
   TSWAP(pTask->pFirstCloseRepairs, pDecodedFirstClose);
   TSWAP(pTask->pRealtimeContext->pRecoveredOrdinary, pDecodedOrdinary);
   TSWAP(pTask->pRealtimeContext->pRecoveredAlignedRepairs, pDecodedAligned);
@@ -12820,6 +13010,7 @@ _end:
   taosArrayDestroy(pDecodedTreePrevWindows);
   taosArrayDestroy(pDecodedStateClocks);
   taosArrayDestroy(pDecodedPrevWindowSnapshots);
+  taosArrayDestroy(pDecodedPeriodGroups);
   tSimpleHashCleanup(pDecodedFirstClose);
   tSimpleHashCleanup(pDecodedOrdinary);
   tSimpleHashCleanup(pDecodedAligned);
@@ -21086,6 +21277,11 @@ static int32_t stRealtimeContextProcExtPullRsp(SSTriggerRealtimeContext *pContex
       goto _end;
     }
     pContext->boundDetermined = true;
+    if (pTask->triggerType == STREAM_TRIGGER_PERIOD && pContext->periodWindow.skey == INT64_MIN &&
+        !stRealtimeContextHasWalProgress(pContext)) {
+      pContext->periodWindow = stTriggerTaskGetTimeWindow(pTask, nowNs);
+      pContext->periodWindowClamped = true;
+    }
     ESTriggerPullType metaType =
         (pContext->walMode == STRIGGER_WAL_META_WITH_DATA) ? STRIGGER_PULL_META_DATA_EXT : STRIGGER_PULL_META_EXT;
     code = stRealtimeContextSendExtPullReq(pContext, pProgress, metaType, 0);
@@ -24876,6 +25072,7 @@ int32_t stTriggerTaskProcessRsp(SStreamTask *pStreamTask, SRpcMsg *pRsp, int64_t
     if (responseCode == TSDB_CODE_STREAM_EXEC_CANCELLED && pReq->resultAdmission.roundId &&
         atomic_load_32((int32_t *)&pStreamTask->status) == STREAM_STATUS_FAILED &&
         atomic_load_32(&pStreamTask->errorCode) == TSDB_CODE_STREAM_TRIGGER_TABLE_DROPPED) {
+      stRealtimePeriodMarkDispatchFailed(pTask, pReq->sessionId);
       TAOS_UNUSED(stTriggerTaskReleaseRequest(pTask, &pReq, false));
       goto _end;
     }
@@ -24935,6 +25132,7 @@ int32_t stTriggerTaskProcessRsp(SStreamTask *pStreamTask, SRpcMsg *pRsp, int64_t
     bool current = manual && stTriggerTaskIsCurrentManualResponse(pTask, pAhandle);
     if (responseCode == TSDB_CODE_STREAM_VTB_PRECISION_MISMATCH &&
         (!manual || current)) {
+      stRealtimePeriodMarkDispatchFailed(pTask, pReq->sessionId);
       int32_t rc = stTriggerTaskReleaseRequest(pTask, &pReq, false);
       if (rc != TSDB_CODE_SUCCESS) {
         ST_TASK_ELOG("failed to release calc request: %s", tstrerror(rc));
@@ -24984,6 +25182,7 @@ int32_t stTriggerTaskProcessRsp(SStreamTask *pStreamTask, SRpcMsg *pRsp, int64_t
             !periodSnapshotRetry) {
           *pErrTaskId = pReq->runnerTaskId;
           int32_t responseCode = pRsp->code;
+          stRealtimePeriodMarkDispatchFailed(pTask, pReq->sessionId);
           code = stTriggerTaskReleaseRequest(pTask, &pReq, false);
           QUERY_CHECK_CODE(code, lino, _end);
           code = responseCode;
@@ -25000,6 +25199,7 @@ int32_t stTriggerTaskProcessRsp(SStreamTask *pStreamTask, SRpcMsg *pRsp, int64_t
       default: {
         *pErrTaskId = pReq->runnerTaskId;
         int32_t responseCode = pRsp->code;
+        stRealtimePeriodMarkDispatchFailed(pTask, pReq->sessionId);
         code = stTriggerTaskReleaseRequest(pTask, &pReq, false);
         QUERY_CHECK_CODE(code, lino, _end);
         code = responseCode;
@@ -28464,9 +28664,6 @@ static int32_t stRealtimeContextInit(SSTriggerRealtimeContext *pContext, SStream
     QUERY_CHECK_CODE(code, lino, _end);
   }
 
-  if (pTask->triggerType == STREAM_TRIGGER_PERIOD) {
-    pContext->haveReadCheckpoint = true;
-  }
   pContext->lastCheckpointTime = taosGetTimestampNs();
 
 _end:
@@ -28631,6 +28828,8 @@ static void stRealtimeContextDestroy(void *ptr) {
   pContext->pRecoveredAlignedRepairs = NULL;
   tSimpleHashCleanup(pContext->pRecoveredPrevWindows);
   pContext->pRecoveredPrevWindows = NULL;
+  taosArrayDestroy(pContext->pPeriodRestoredGroups);
+  pContext->pPeriodRestoredGroups = NULL;
 
   // Nested groups may hold data-block borrows owned by reader progress.
   if (pContext->pReaderWalProgress != NULL) {
@@ -32143,6 +32342,22 @@ static int32_t stRealtimeGroupMovePendingCalc(SSTriggerRealtimeGroup *pGroup, SO
       taosObjListPopHead(pPending);
       ++*pDupSkipped;
       continue;
+    }
+    if (taosArrayGetSize(pGroupCalc->pParams) > 0) {
+      const SSTriggerCalcParam *pLast = taosArrayGetLast(pGroupCalc->pParams);
+      if (pLast != NULL) {
+        SSTriggerCalcParam lastRaw = *pLast;
+        stRealtimeCalcParamUndoAmend(pTask, &lastRaw);
+        // Distributed external-window merges require the merge keys
+        // (_twstart, _twend) to be ordered within one request. A trigger batch
+        // such as OPEN(T,U) + CLOSE(T) can be non-monotonic; leave the tail in
+        // the pending list so it is sent as a separate request instead of
+        // breaking the merge operator's forward-only window scan.
+        if (pSource->wstart < lastRaw.wstart ||
+            (pSource->wstart == lastRaw.wstart && pSource->wend < lastRaw.wend)) {
+          break;
+        }
+      }
     }
     SSTriggerCalcParam *pTarget = taosArrayPush(pGroupCalc->pParams, pSource);
     if (pTarget == NULL) {
@@ -35845,6 +36060,16 @@ static int32_t stRealtimeContextCheckAt(SSTriggerRealtimeContext *pContext, int6
     goto _end;
   }
 
+  if (pTask->triggerType == STREAM_TRIGGER_PERIOD) {
+    code = stRealtimeContextRestorePeriodGroups(pContext);
+    QUERY_CHECK_CODE(code, lino, _end);
+    if (pContext->periodWindow.skey == INT64_MIN && pContext->boundDetermined &&
+        !stRealtimeContextHasWalProgress(pContext)) {
+      pContext->periodWindow = stTriggerTaskGetTimeWindow(pTask, now);
+      pContext->periodWindowClamped = true;
+    }
+  }
+
   TAOS_CHECK_RETURN(pContext->walStallError);
   if (pContext->pWalCheckpointWaits) stRealtimeContextFinishWalCheckpoint(pContext, now);
   if (pContext->timeAlignRestart) return 0;
@@ -36294,8 +36519,32 @@ static int32_t stRealtimeContextCheckAt(SSTriggerRealtimeContext *pContext, int6
     // check if to start for period trigger
     if (pContext->periodWindow.skey == INT64_MIN) {
       pContext->periodWindow = stTriggerTaskGetTimeWindow(pTask, now);
+      pContext->periodWindowClamped = true;
+    } else if (!pContext->periodWindowClamped) {
+      // Wall-clock-only and external-only PERIOD triggers have no period state;
+      // apply the same lookback and catch-up bound to their restored schedule.
+      bool catchup = false;
+      pContext->periodWindow = stRealtimePeriodClampRestoreWindow(pTask, pContext->periodWindow, now, &catchup);
+      pContext->periodWindowClamped = true;
+    }
+    if (pContext->periodNoWalDispatchPending) {
+      if (stRealtimePeriodTryAdvanceNoWal(pTask, pContext)) {
+        if (!periodicCheckpointChecked) {
+          periodicCheckpointChecked = true;
+          stTriggerTaskGeneratePeriodicCheckpoint(pTask, pContext, now);
+        }
+      } else {
+        pContext->status = STRIGGER_CONTEXT_IDLE;
+        if (!pContext->periodNoWalFailed) {
+          code = stTriggerTaskAddWaitSession(pTask, pContext->sessionId, now + STREAM_TRIGGER_IDLE_TIME_NS);
+          QUERY_CHECK_CODE(code, lino, _end);
+        }
+        goto _end;
+      }
     }
     if (now >= pContext->periodWindow.ekey) {
+      pContext->periodNoWalDispatchPending = true;
+      pContext->periodNoWalFailed = false;
       pContext->status = STRIGGER_CONTEXT_FETCH_META;
       if (hasExtProgress && !hasWalProgress) {
         /* EXT-only stream: always dispatch via stRealtimeContextCheckExt, which sends
@@ -37126,7 +37375,10 @@ _calc_done:
 
   if (pContext->drainingWalCheckpoint) {
     pContext->status = STRIGGER_CONTEXT_FETCH_META;
-  } else if (!periodicCheckpointChecked) {
+  } else if (!periodicCheckpointChecked &&
+             !(pTask->triggerType == STREAM_TRIGGER_PERIOD && pContext->pPeriod == NULL)) {
+    // PERIOD triggers without a WAL reader state advance their schedule below
+    // and checkpoint the next tick after the advance.
     stTriggerTaskGeneratePeriodicCheckpoint(pTask, pContext, now);
   }
 
@@ -37152,10 +37404,27 @@ _calc_done:
                                                 STREAM_TRIGGER_WAIT_PERIOD_POLL);
     QUERY_CHECK_CODE(code, lino, _end);
   } else if (pTask->triggerType == STREAM_TRIGGER_PERIOD) {
-    stTriggerTaskNextTimeWindow(pTask, &pContext->periodWindow);
-    pContext->status = STRIGGER_CONTEXT_IDLE;
-    code = stTriggerTaskAddWaitSession(pTask, pContext->sessionId, pContext->periodWindow.ekey);
-    QUERY_CHECK_CODE(code, lino, _end);
+    if (pContext->periodNoWalDispatchPending) {
+      if (stRealtimePeriodTryAdvanceNoWal(pTask, pContext)) {
+        if (!periodicCheckpointChecked) {
+          periodicCheckpointChecked = true;
+          stTriggerTaskGeneratePeriodicCheckpoint(pTask, pContext, now);
+        }
+        pContext->status = STRIGGER_CONTEXT_IDLE;
+        code = stTriggerTaskAddWaitSession(pTask, pContext->sessionId, pContext->periodWindow.ekey);
+        QUERY_CHECK_CODE(code, lino, _end);
+      } else {
+        pContext->status = STRIGGER_CONTEXT_IDLE;
+        if (!pContext->periodNoWalFailed) {
+          code = stTriggerTaskAddWaitSession(pTask, pContext->sessionId, now + STREAM_TRIGGER_IDLE_TIME_NS);
+          QUERY_CHECK_CODE(code, lino, _end);
+        }
+      }
+    } else {
+      pContext->status = STRIGGER_CONTEXT_IDLE;
+      code = stTriggerTaskAddWaitSession(pTask, pContext->sessionId, pContext->periodWindow.ekey);
+      QUERY_CHECK_CODE(code, lino, _end);
+    }
   } else {
     if (((pContext->catchUp && !hasReadyDeferredGroup) || stReloadPullsPaused(pContext)) &&
         !stRealtimeContextHasPendingWalPulls(pContext)) {
@@ -40246,6 +40515,8 @@ static int32_t stRealtimeContextProcCalcRsp(SSTriggerRealtimeContext *pContext, 
         completed && stUsesTimeAlignRows(pTask) && !stRealtimeContextHasPendingWalPulls(pContext) &&
         pContext->status == STRIGGER_CONTEXT_FETCH_META;
     bool wakeDrain = completed && pContext->drainingWalCheckpoint && pContext->status == STRIGGER_CONTEXT_FETCH_META;
+    bool wakePeriodNoWal = completed && pTask->triggerType == STREAM_TRIGGER_PERIOD &&
+                           pContext->pPeriod == NULL && pContext->periodNoWalDispatchPending;
     if (wakeDrain && pContext->pWalCheckpointWaits && stRealtimeContextWalCalcIsWaiting(pContext)) {
       HeapNode *min = pContext->pMaxDelayHeap->min;
       wakeDrain = min && container_of(min, SSTriggerRealtimeGroup, heapNode)->nextExecTime <= taosGetTimestampNs();
@@ -40260,7 +40531,7 @@ static int32_t stRealtimeContextProcCalcRsp(SSTriggerRealtimeContext *pContext, 
     bool wakeBlockedCalc =
         completed && pContext->calcDispatchBlocked && !stRealtimeContextHasPendingWalPagePulls(pContext);
     if (wakeBlockedCalc) pContext->calcDispatchBlocked = false;
-    if (pContext->status == STRIGGER_CONTEXT_ACQUIRE_REQUEST || wakeDrain || wakeTimeAlign) {
+    if (pContext->status == STRIGGER_CONTEXT_ACQUIRE_REQUEST || wakeDrain || wakeTimeAlign || wakePeriodNoWal) {
       // A released slot can unblock dispatch or finish the stalled WAL checkpoint.
       code = stTriggerTaskAttributeChildFailure(stRealtimeContextCheck(pContext), &failureRecordedByChild);
       QUERY_CHECK_CODE(code, lino, _end);
@@ -40315,10 +40586,12 @@ static int32_t stRealtimeContextProcCalcRsp(SSTriggerRealtimeContext *pContext, 
   } else if (pRsp->code == TSDB_CODE_STREAM_VTABLE_NEED_REDEPLOY) {
     code = stTriggerTaskScheduleCalcRetry(pTask, pContext->sessionId, pReq, false);
     if (code != TSDB_CODE_SUCCESS) {
+      stRealtimePeriodMarkDispatchFailed(pTask, pReq->sessionId);
       int32_t releaseCode = stTriggerTaskReleaseRequest(pTask, &pReq, false);
       if (releaseCode != TSDB_CODE_SUCCESS) code = releaseCode;
     }
   } else {
+    stRealtimePeriodMarkDispatchFailed(pTask, pReq->sessionId);
     int32_t releaseCode = stTriggerTaskReleaseRequest(pTask, &pReq, false);
     if (releaseCode != TSDB_CODE_SUCCESS) {
       code = releaseCode;
@@ -56490,12 +56763,251 @@ static SSTriggerPeriodInput *stRealtimePeriodFindInput(SSTriggerRealtimeContext 
   return NULL;
 }
 
+// A dispatched PERIOD tick is settled once its calculation finished and no
+// request of the session is in flight, even if the next poll has not moved the
+// cycle out of the dispatch slot yet (e.g. STOP right after the last calc reply).
+static bool stRealtimePeriodDispatchSettled(SStreamTriggerTask *pTask, SSTriggerRealtimeContext *pContext) {
+  SSTriggerPeriodState *pState = pContext != NULL ? pContext->pPeriod : NULL;
+  if (pTask == NULL || pState == NULL || pState->pDispatch == NULL || pState->dispatchCompleted) return false;
+  // The group loop must have finished issuing its work (_calc_done sets
+  // dispatchDone); waiting for a notify name or a group column value leaves it
+  // false even after idleChecked was set. Any final calc failure also keeps the
+  // dispatched tick unconfirmed.
+  if (!pState->idleChecked || !pState->dispatchDone || pState->dispatchFailed ||
+      stRealtimePeriodHasExtPulls(pContext)) {
+    return false;
+  }
+  if (pContext->pCalcReq != NULL) return false;
+  if (pContext->nestedWindowPlan ? pContext->nestedPendingParamCount != 0 : pContext->calcParamPool.size != 0) {
+    return false;
+  }
+  int64_t running = 0;
+  if (stTriggerTaskGetRunningReq(pTask, pContext->sessionId, &running) != TSDB_CODE_SUCCESS) return false;
+  return running == 0;
+}
+
+static bool stRealtimePeriodNoWalReady(SStreamTriggerTask *pTask, SSTriggerRealtimeContext *pContext) {
+  if (pTask == NULL || pContext == NULL || pContext->periodNoWalFailed) return false;
+  if (pContext->pCalcReq != NULL || pContext->notifyGroupColValuePending) return false;
+  if (pContext->nestedWindowPlan ? pContext->nestedPendingParamCount != 0 : pContext->calcParamPool.size != 0) {
+    return false;
+  }
+  int64_t running = 0;
+  if (stTriggerTaskGetRunningReq(pTask, pContext->sessionId, &running) != TSDB_CODE_SUCCESS) return false;
+  return running == 0;
+}
+
+static bool stRealtimePeriodTryAdvanceNoWal(SStreamTriggerTask *pTask, SSTriggerRealtimeContext *pContext) {
+  if (pTask == NULL || pContext == NULL || pTask->triggerType != STREAM_TRIGGER_PERIOD ||
+      pContext->pPeriod != NULL || !pContext->periodNoWalDispatchPending || pContext->periodNoWalFailed ||
+      !stRealtimePeriodNoWalReady(pTask, pContext)) {
+    return false;
+  }
+  pContext->periodNoWalDispatchPending = false;
+  stTriggerTaskNextTimeWindow(pTask, &pContext->periodWindow);
+  pTask->pendingPeriodicCheckpoint = true;
+  return true;
+}
+
+static int32_t stRealtimePeriodSaveSafeVers(SSTriggerPeriodState *pState, SSTriggerPeriodCycle *pCycle) {
+  if (pState == NULL || pCycle == NULL || pCycle->pReaders == NULL) return TSDB_CODE_SUCCESS;
+  if (pState->pSafeVers == NULL) {
+    pState->pSafeVers = tSimpleHashInit(8, taosGetDefaultHashFunction(TSDB_DATA_TYPE_INT));
+    if (pState->pSafeVers == NULL) return terrno;
+  } else {
+    tSimpleHashClear(pState->pSafeVers);
+  }
+  int32_t                iter = 0;
+  SSTriggerPeriodReader *pReader = tSimpleHashIterate(pCycle->pReaders, NULL, &iter);
+  while (pReader != NULL) {
+    int32_t nodeId = *(int32_t *)tSimpleHashGetKey(pReader, NULL);
+    int64_t ver = pReader->nextVer;
+    int32_t code = tSimpleHashPut(pState->pSafeVers, &nodeId, sizeof(nodeId), &ver, sizeof(ver));
+    if (code != TSDB_CODE_SUCCESS) return code;
+    pReader = tSimpleHashIterate(pCycle->pReaders, pReader, &iter);
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+static void stRealtimePeriodMarkDispatchFailed(SStreamTriggerTask *pTask, int64_t sessionId) {
+  if (pTask == NULL || pTask->pRealtimeContext == NULL || pTask->triggerType != STREAM_TRIGGER_PERIOD) return;
+  SSTriggerRealtimeContext *pContext = pTask->pRealtimeContext;
+  if (sessionId != pContext->sessionId) return;
+  if (pContext->pPeriod != NULL) {
+    if (pContext->pPeriod->pDispatch != NULL) pContext->pPeriod->dispatchFailed = true;
+  } else {
+    pContext->periodNoWalFailed = true;
+  }
+}
+
+static void stRealtimeContextBindRestoredExtReader(SSTriggerRealtimeContext *pContext,
+                                                   SSTriggerRealtimeGroup *pGroup, int32_t savedVgId) {
+  if (pContext == NULL || pGroup == NULL || pGroup->extReaderTaskId != 0 ||
+      stRealtimeContextHasWalProgress(pContext) || pContext->pReaderExtProgress == NULL) {
+    return;
+  }
+  int32_t                iter = 0;
+  SSTriggerExtProgress  *pFallback = NULL;
+  SSTriggerExtProgress **ppProgress = tSimpleHashIterate(pContext->pReaderExtProgress, NULL, &iter);
+  while (ppProgress != NULL) {
+    SSTriggerExtProgress *pProgress = *ppProgress;
+    if (pProgress != NULL && pProgress->pTaskAddr != NULL) {
+      if (pFallback == NULL) pFallback = pProgress;
+      if (savedVgId > 0 && pProgress->pTaskAddr->nodeId == savedVgId) {
+        pGroup->extReaderTaskId = pProgress->pTaskAddr->taskId;
+        return;
+      }
+    }
+    ppProgress = tSimpleHashIterate(pContext->pReaderExtProgress, ppProgress, &iter);
+  }
+  if (pFallback != NULL && pFallback->pTaskAddr != NULL) {
+    pGroup->extReaderTaskId = pFallback->pTaskAddr->taskId;
+  }
+}
+
+static int32_t stRealtimeContextRestorePeriodGroups(SSTriggerRealtimeContext *pContext) {
+  if (pContext == NULL || pContext->pPeriodRestoredGroups == NULL) return TSDB_CODE_SUCCESS;
+  SArray *pRestoredGroups = pContext->pPeriodRestoredGroups;
+  pContext->pPeriodRestoredGroups = NULL;
+  int32_t code = TSDB_CODE_SUCCESS;
+  for (int32_t i = 0; i < taosArrayGetSize(pRestoredGroups); ++i) {
+    SSTriggerPeriodSavedGroup *pSaved = taosArrayGet(pRestoredGroups, i);
+    if (pSaved == NULL) continue;
+    SSTriggerRealtimeGroup *pGroup = NULL;
+    code = stRealtimeContextGetOrCreateGroup(pContext, pSaved->gid, pSaved->vgId, &pGroup);
+    if (code != TSDB_CODE_SUCCESS) break;
+    stRealtimeContextBindRestoredExtReader(pContext, pGroup, pSaved->vgId);
+  }
+  taosArrayDestroy(pRestoredGroups);
+  return code;
+}
+
+static int32_t stTriggerTaskPeriodCheckpointGroups(SStreamTriggerTask *pTask, SSTriggerRealtimeContext *pContext,
+                                                   SSTriggerPeriodState *pState, const STimeWindow *pWin,
+                                                   SArray **ppGroups) {
+  *ppGroups = NULL;
+  if (pTask == NULL || pContext == NULL || pWin == NULL) return TSDB_CODE_SUCCESS;
+  if (pTask->ignoreNoDataTrigger || pTask->isVirtualTable || !(pTask->hasPartitionBy || pTask->isRollup)) {
+    return TSDB_CODE_SUCCESS;
+  }
+  SSTriggerPeriodCycle *pCycle = NULL;
+  if (pState != NULL) {
+    SSTriggerPeriodCycle *candidates[3] = {pState->pDispatch, pState->pPending, pState->pCollecting};
+    for (int32_t i = 0; i < 3; ++i) {
+      SSTriggerPeriodCycle *pCandidate = candidates[i];
+      if (pCandidate != NULL && pCandidate->window.skey == pWin->skey && pCandidate->window.ekey == pWin->ekey &&
+          pCandidate->pGroups != NULL && tSimpleHashGetSize(pCandidate->pGroups) > 0) {
+        pCycle = pCandidate;
+        break;
+      }
+    }
+  }
+  SArray *pGroups = taosArrayInit(8, sizeof(SSTriggerPeriodSavedGroup));
+  if (pGroups == NULL) return terrno;
+  if (pCycle != NULL) {
+    int32_t                  iter = 0;
+    SSTriggerPeriodGroup    *pGroup = tSimpleHashIterate(pCycle->pGroups, NULL, &iter);
+    while (pGroup != NULL) {
+      int64_t *pGid = tSimpleHashGetKey(pGroup, NULL);
+      if (pGid != NULL) {
+        SSTriggerPeriodSavedGroup saved = {.gid = *pGid, .vgId = pGroup->vgId};
+        if (taosArrayPush(pGroups, &saved) == NULL) {
+          taosArrayDestroy(pGroups);
+          return terrno;
+        }
+      }
+      pGroup = tSimpleHashIterate(pCycle->pGroups, pGroup, &iter);
+    }
+  } else if (pContext->pGroups != NULL) {
+    int32_t                   iter = 0;
+    SSTriggerRealtimeGroup  **ppGroup = tSimpleHashIterate(pContext->pGroups, NULL, &iter);
+    while (ppGroup != NULL) {
+      SSTriggerRealtimeGroup *pGroup = *ppGroup;
+      if (pGroup != NULL) {
+        SSTriggerPeriodSavedGroup saved = {.gid = pGroup->gid, .vgId = pGroup->vgId};
+        if (taosArrayPush(pGroups, &saved) == NULL) {
+          taosArrayDestroy(pGroups);
+          return terrno;
+        }
+      }
+      ppGroup = tSimpleHashIterate(pContext->pGroups, ppGroup, &iter);
+    }
+  }
+  *ppGroups = pGroups;
+  return TSDB_CODE_SUCCESS;
+}
+
+static int64_t stTriggerTaskPeriodCheckpointCursor(SStreamTriggerTask *pTask, int32_t vgId,
+                                                   const SSTriggerWalProgress *pProgress) {
+  SSTriggerRealtimeContext *pContext = pTask->pRealtimeContext;
+  SSTriggerPeriodState     *pState = pContext != NULL ? pContext->pPeriod : NULL;
+  if (pState != NULL && stRealtimePeriodDispatchSettled(pTask, pContext)) {
+    // The last dispatched tick is complete although its dispatch slot has not
+    // been confirmed yet; its readers already hold the safe cursor.
+    SSTriggerPeriodReader *pReader = tSimpleHashGet(pState->pDispatch->pReaders, &vgId, sizeof(vgId));
+    if (pReader != NULL) return pReader->nextVer;
+  }
+  if (pState != NULL && pState->pSafeVers != NULL) {
+    const int64_t *pVer = tSimpleHashGet(pState->pSafeVers, &vgId, sizeof(vgId));
+    if (pVer != NULL) return *pVer;
+  }
+  return pProgress->startVer;
+}
+
+static bool stTriggerTaskPeriodCheckpointWindow(SStreamTriggerTask *pTask, STimeWindow *pWin) {
+  pWin->skey = INT64_MIN;
+  pWin->ekey = INT64_MIN;
+  SSTriggerRealtimeContext *pContext = pTask->pRealtimeContext;
+  SSTriggerPeriodState     *pState = pContext != NULL ? pContext->pPeriod : NULL;
+  if (pState != NULL) {
+    if (pState->pDispatch != NULL) {
+      if (pState->dispatchCompleted || stRealtimePeriodDispatchSettled(pTask, pContext)) {
+        // The dispatched tick already finished; persist the next uncompleted
+        // tick so a restart does not dispatch it again.
+        STimeWindow dispatched = pState->pDispatch->window;
+        if (dispatched.ekey >= INT64_MAX - 1) {
+          *pWin = dispatched;
+        } else {
+          STimeWindow next = stTriggerTaskGetTimeWindow(pTask, dispatched.ekey + 1);
+          if (next.skey != dispatched.ekey + 1) {
+            next = dispatched;
+            stTriggerTaskNextTimeWindow(pTask, &next);
+          }
+          *pWin = next;
+        }
+        return true;
+      }
+      *pWin = stTriggerTaskGetTimeWindow(pTask, pState->pDispatch->window.skey);
+      return true;
+    }
+    if (pState->pPending != NULL) {
+      *pWin = stTriggerTaskGetTimeWindow(pTask, pState->pPending->window.skey);
+      return true;
+    }
+    if (pState->pCollecting != NULL) {
+      *pWin = stTriggerTaskGetTimeWindow(pTask, pState->pCollecting->window.skey);
+      return true;
+    }
+  }
+  // Streams without a PERIOD state (wall-clock-only or external-only triggers)
+  // keep their schedule directly in periodWindow; persist it so ticks missed
+  // while stopped are restored as well.
+  if (pContext != NULL && pTask->triggerType == STREAM_TRIGGER_PERIOD &&
+      pContext->periodWindow.skey != INT64_MIN && pContext->periodWindow.skey <= pContext->periodWindow.ekey) {
+    *pWin = pContext->periodWindow;
+    return true;
+  }
+  return false;
+}
+
 static void stRealtimePeriodDestroyState(SSTriggerPeriodState **ppState) {
   SSTriggerPeriodState *pState = *ppState;
   if (pState == NULL) return;
   stRealtimePeriodDestroy(&pState->pCollecting);
   stRealtimePeriodDestroy(&pState->pDispatch);
   stRealtimePeriodDestroy(&pState->pPending);
+  tSimpleHashCleanup(pState->pSafeVers);
+  pState->pSafeVers = NULL;
   int32_t               iter = 0;
   SSTriggerPeriodInput *pInput = tSimpleHashIterate(pState->pInputs, NULL, &iter);
   while (pInput != NULL) {
@@ -56527,7 +57039,92 @@ static int32_t stRealtimePeriodStartCycle(SSTriggerRealtimeContext *pContext, ST
     pInput->nextPoll = 0;
     pInput = tSimpleHashIterate(pState->pInputs, pInput, &iter);
   }
+  if (pState->pCollecting != NULL && pState->pCollecting->pGroups != NULL &&
+      !pTask->ignoreNoDataTrigger && !pTask->isVirtualTable &&
+      (pTask->hasPartitionBy || pTask->isRollup) && pContext->pGroups != NULL) {
+    int32_t                  giter = 0;
+    SSTriggerRealtimeGroup **ppGroup = tSimpleHashIterate(pContext->pGroups, NULL, &giter);
+    while (ppGroup != NULL) {
+      SSTriggerRealtimeGroup *pGroup = *ppGroup;
+      if (pGroup != NULL &&
+          tSimpleHashGet(pState->pCollecting->pGroups, &pGroup->gid, sizeof(int64_t)) == NULL) {
+        SSTriggerPeriodGroup savedGroup = {.vgId = pGroup->vgId, .hasInput = false};
+        code = tSimpleHashPut(pState->pCollecting->pGroups, &pGroup->gid, sizeof(int64_t), &savedGroup,
+                              sizeof(savedGroup));
+        if (code != TSDB_CODE_SUCCESS) return code;
+      }
+      ppGroup = tSimpleHashIterate(pContext->pGroups, ppGroup, &giter);
+    }
+  }
   return TSDB_CODE_SUCCESS;
+}
+
+static STimeWindow stRealtimePeriodClampRestoreWindow(SStreamTriggerTask *pTask, STimeWindow window, int64_t now,
+                                                      bool *pCatchup) {
+  *pCatchup = false;
+  STimeWindow normalized = stTriggerTaskGetTimeWindow(pTask, window.skey);
+  if (normalized.skey != window.skey || window.skey > now) {
+    ST_TASK_WLOG("PERIOD rejected invalid restored window, restored:[%" PRId64 ",%" PRId64
+                 "], normalized:[%" PRId64 ",%" PRId64 "], now:%" PRId64,
+                 window.skey, window.ekey, normalized.skey, normalized.ekey, now);
+    return stTriggerTaskGetTimeWindow(pTask, now);
+  }
+  if (normalized.ekey != window.ekey) {
+    // Checkpoints written before the day-anchor truncation carry the untruncated
+    // end for a window crossing the daily boundary; keep the tick and use the
+    // normalized boundaries for the same start.
+    ST_TASK_ILOG("PERIOD normalized restored window, restored:[%" PRId64 ",%" PRId64 "], normalized:[%" PRId64
+                 ",%" PRId64 "], now:%" PRId64,
+                 window.skey, window.ekey, normalized.skey, normalized.ekey, now);
+  }
+  if (normalized.ekey >= now) return normalized;
+  STimeWindow current = stTriggerTaskGetTimeWindow(pTask, now);
+  STimeWindow chosen = normalized;
+  if (!pTask->restartReplaySecondsValid) {
+    pTask->restartReplaySeconds = atomic_load_32(&tsStreamRestartReplaySeconds);
+    pTask->restartReplaySecondsValid = true;
+  }
+  if (pTask->restartReplaySeconds >= 0) {
+    int64_t sec = pTask->restartReplaySeconds;
+    int64_t lookbackNs =
+        sec > INT64_MAX / NANOSECOND_PER_SEC ? INT64_MAX : sec * NANOSECOND_PER_SEC;
+    int64_t cutoff = now > INT64_MIN + lookbackNs ? now - lookbackNs : INT64_MIN;
+    STimeWindow before = chosen;
+    if (chosen.ekey < cutoff) {
+      STimeWindow cand = stTriggerTaskGetTimeWindow(pTask, cutoff);
+      if (cand.ekey < cutoff) stTriggerTaskNextTimeWindow(pTask, &cand);
+      chosen = cand;
+    }
+    // The tick data window starts at skey - 1. Drop a tick whose data window
+    // starts before the replay lookback instead of reading older WAL or data.
+    for (int32_t i = 0; i <= STREAM_PERIOD_MAX_CATCHUP_TICKS && chosen.ekey < now; ++i) {
+      int64_t dataStart = chosen.skey != INT64_MIN ? chosen.skey - 1 : INT64_MIN;
+      if (dataStart >= cutoff) break;
+      stTriggerTaskNextTimeWindow(pTask, &chosen);
+    }
+    if (chosen.skey != before.skey || chosen.ekey != before.ekey) {
+      ST_TASK_ILOG("PERIOD catch-up skipped ticks before replay lookback, lookbackSeconds:%d, restored:[%" PRId64
+                   ",%" PRId64 "], first kept:[%" PRId64 ",%" PRId64 "], now:%" PRId64,
+                   pTask->restartReplaySeconds, before.skey, before.ekey, chosen.skey, chosen.ekey, now);
+    }
+  }
+  if (chosen.ekey < now) {
+    STimeWindow cap = current;
+    for (int32_t i = 0; i < STREAM_PERIOD_MAX_CATCHUP_TICKS; ++i) {
+      stTriggerTaskPrevTimeWindow(pTask, &cap);
+    }
+    if (chosen.ekey < cap.ekey) {
+      ST_TASK_ILOG("PERIOD catch-up capped skipped ticks, maxTicks:%d, first skipped end:%" PRId64
+                   ", first kept:[%" PRId64 ",%" PRId64 "], now:%" PRId64,
+                   STREAM_PERIOD_MAX_CATCHUP_TICKS, chosen.ekey, cap.skey, cap.ekey, now);
+      chosen = cap;
+    }
+  }
+  if (chosen.ekey >= now) {
+    return current;
+  }
+  *pCatchup = true;
+  return chosen;
 }
 
 static int32_t stRealtimePeriodInitState(SSTriggerRealtimeContext *pContext, int64_t now) {
@@ -56537,8 +57134,47 @@ static int32_t stRealtimePeriodInitState(SSTriggerRealtimeContext *pContext, int
   pContext->pPeriod = pState;
   pState->pInputs = tSimpleHashInit(8, taosGetDefaultHashFunction(TSDB_DATA_TYPE_INT));
   if (pState->pInputs == NULL) return terrno;
+  pState->backfillLastEkey = INT64_MIN;
   STimeWindow window = pContext->periodWindow;
-  if (window.skey == INT64_MIN) window = stTriggerTaskGetTimeWindow(pTask, now);
+  if (window.skey == INT64_MIN) {
+    window = stTriggerTaskGetTimeWindow(pTask, now);
+  } else {
+    STimeWindow restored = window;
+    bool        catchup = false;
+    window = stRealtimePeriodClampRestoreWindow(pTask, window, now, &catchup);
+    pState->catchup = catchup;
+    pState->forceCheckpoint = true;
+    if (catchup) {
+      STimeWindow current = stTriggerTaskGetTimeWindow(pTask, now);
+      STimeWindow lastMissed = current;
+      stTriggerTaskPrevTimeWindow(pTask, &lastMissed);
+      pState->backfillLastEkey = lastMissed.ekey;
+      ST_TASK_ILOG("PERIOD catch-up enabled, restored:[%" PRId64 ",%" PRId64 "], collecting:[%" PRId64 ",%" PRId64
+                   "], lastMissedEkey:%" PRId64 ", now:%" PRId64 ", maxTicks:%d",
+                   restored.skey, restored.ekey, window.skey, window.ekey, pState->backfillLastEkey, now,
+                   STREAM_PERIOD_MAX_CATCHUP_TICKS);
+    }
+    if (window.skey > restored.skey) {
+      // Overdue ticks were skipped (replay lookback or catch-up cap). WAL records
+      // written during the skipped ticks must not be attributed to the first kept
+      // tick: drain the readers up to the kept tick's data window start first and
+      // discard the drained records. Only a forward move skips ticks; a rejected
+      // restore that fell back to the current window needs no drain.
+      pState->resumeWindow = window;
+      pState->discardCatchup = true;
+      window = (STimeWindow){.skey = restored.skey, .ekey = window.skey - 1};
+      ST_TASK_ILOG("PERIOD catch-up drains skipped ticks, restored:[%" PRId64 ",%" PRId64 "], drain:[%" PRId64
+                   ",%" PRId64 "], resume:[%" PRId64 ",%" PRId64 "]",
+                   restored.skey, restored.ekey, window.skey, window.ekey, pState->resumeWindow.skey,
+                   pState->resumeWindow.ekey);
+    }
+  }
+  pContext->periodWindow = pState->discardCatchup ? pState->resumeWindow : window;
+  pContext->periodWindowClamped = true;
+  // Restore active groups of a partitioned PERIOD stream so a group without new
+  // writes during the pause still receives its missed ticks.
+  int32_t code = stRealtimeContextRestorePeriodGroups(pContext);
+  if (code != TSDB_CODE_SUCCESS) return code;
   return stRealtimePeriodStartCycle(pContext, window);
 }
 
@@ -56789,6 +57425,32 @@ static int32_t stRealtimePeriodFreeze(SSTriggerRealtimeContext *pContext) {
   bool                  sealed = false;
   int32_t               code = stRealtimePeriodSeal(pCycle, &sealed);
   if (code != TSDB_CODE_SUCCESS || !sealed) return code;
+  if (pState->discardCatchup) {
+    // Commit the drained reader cursors with the first kept window so a stop
+    // before that window is dispatched cannot replay the discarded records.
+    code = stRealtimePeriodSaveSafeVers(pState, pCycle);
+    if (code != TSDB_CODE_SUCCESS) return code;
+    // Skipped overdue ticks drained: drop their records and start the first kept tick.
+    pState->discardCatchup = false;
+    ST_TASK_ILOG("PERIOD catch-up drain completed, resume window:[%" PRId64 ",%" PRId64 "]",
+                 pState->resumeWindow.skey, pState->resumeWindow.ekey);
+    stRealtimePeriodDestroy(&pState->pCollecting);
+    pContext->periodWindow = pState->resumeWindow;
+    return stRealtimePeriodStartCycle(pContext, pState->resumeWindow);
+  }
+  int64_t now = taosGetTimestampNs();
+  bool    pendingBackfill = pState->pPending != NULL && pState->pPending->window.ekey <= pState->backfillLastEkey &&
+                            pState->pPending->window.ekey < now;
+  bool    dispatchBackfill = pState->pDispatch != NULL && !pState->dispatchCompleted &&
+                             pState->pDispatch->window.ekey <= pState->backfillLastEkey &&
+                             pState->pDispatch->window.ekey < now;
+  if (pendingBackfill || dispatchBackfill) {
+    // Keep restored overdue ticks separate so each one is dispatched with its
+    // original trigger time instead of coalescing into the next pending cycle.
+    ST_TASK_DLOG("PERIOD catch-up holds sealed tick, window:[%" PRId64 ",%" PRId64 "], pendingBackfill:%d, dispatchBackfill:%d",
+                 pCycle->window.skey, pCycle->window.ekey, pendingBackfill, dispatchBackfill);
+    return TSDB_CODE_SUCCESS;
+  }
   if (!pTask->ignoreNoDataTrigger) {
     code = stRealtimePeriodSeedGroups(pContext);
     if (code != TSDB_CODE_SUCCESS) return code;
@@ -56814,6 +57476,7 @@ static int32_t stRealtimePeriodFreeze(SSTriggerRealtimeContext *pContext) {
     stRealtimePeriodDestroy(&pState->pCollecting);
   }
   stTriggerTaskNextTimeWindow(pTask, &next);
+  if (pState->catchup && next.ekey > now) pState->catchup = false;
   code = stRealtimePeriodStartCycle(pContext, next);
   if (code == TSDB_CODE_SUCCESS) pState->pCollecting->bindingGeneration = generation;
   return code;
@@ -56832,6 +57495,40 @@ void stTriggerTestPeriodPendingStats(SSTriggerRealtimeContext *pContext, int32_t
 
 int32_t stTriggerTestPeriodSeedGroups(SSTriggerRealtimeContext *pContext) {
   return stRealtimePeriodSeedGroups(pContext);
+}
+
+bool stTriggerTestRecoveredPrevWindow(const SStreamTriggerTask *pTask, int64_t gid, bool *pHasClosedWindow,
+                                      STimeWindow *pPrevWindow) {
+  if (pTask == NULL || pTask->pRealtimeContext == NULL ||
+      pTask->pRealtimeContext->pRecoveredPrevWindows == NULL) {
+    return false;
+  }
+  const SSTriggerCheckpointPrevWindow *pState =
+      tSimpleHashGet(pTask->pRealtimeContext->pRecoveredPrevWindows, &gid, sizeof(gid));
+  if (pState == NULL) return false;
+  if (pHasClosedWindow != NULL) *pHasClosedWindow = pState->hasClosedWindow;
+  if (pPrevWindow != NULL) *pPrevWindow = pState->prevWindow;
+  return true;
+}
+
+bool stTriggerTestPeriodDispatchSettled(const SStreamTriggerTask *pTask, const SSTriggerRealtimeContext *pContext) {
+  return stRealtimePeriodDispatchSettled((SStreamTriggerTask *)pTask, (SSTriggerRealtimeContext *)pContext);
+}
+
+int32_t stTriggerTestRestoreGroupPredecessor(SSTriggerRealtimeContext *pContext, int64_t gid) {
+  if (pContext == NULL || pContext->pGroups == NULL) return TSDB_CODE_INVALID_PARA;
+  SSTriggerRealtimeGroup **ppGroup = tSimpleHashGet(pContext->pGroups, &gid, sizeof(gid));
+  if (ppGroup == NULL || *ppGroup == NULL) return TSDB_CODE_NOT_FOUND;
+  return stRealtimeGroupRestoreCheckpointPredecessor(*ppGroup);
+}
+
+STimeWindow stTriggerTestClampRestoreWindow(SStreamTriggerTask *pTask, STimeWindow window, int64_t now,
+                                            bool *pCatchup) {
+  return stRealtimePeriodClampRestoreWindow(pTask, window, now, pCatchup);
+}
+
+bool stTriggerTestPeriodCheckpointWindow(SStreamTriggerTask *pTask, STimeWindow *pWin) {
+  return stTriggerTaskPeriodCheckpointWindow(pTask, pWin);
 }
 #endif
 
@@ -56957,6 +57654,28 @@ static bool stRealtimePeriodCanDispatch(SSTriggerRealtimeContext *pContext) {
   return ready;
 }
 
+static int32_t stRealtimePeriodMarkDispatchComplete(SSTriggerRealtimeContext *pContext,
+                                                    SSTriggerPeriodCycle *pCycle, int64_t now) {
+  SStreamTriggerTask   *pTask = pContext->pTask;
+  SSTriggerPeriodState *pState = pContext->pPeriod;
+  if (pState->dispatchCompleted) return TSDB_CODE_SUCCESS;
+  int32_t code = stRealtimePeriodSaveSafeVers(pState, pCycle);
+  if (code != TSDB_CODE_SUCCESS) return code;
+  pState->dispatchCompleted = true;
+  ST_TASK_DLOG("PERIOD tick completed, window:[%" PRId64 ",%" PRId64 "]", pCycle->window.skey, pCycle->window.ekey);
+  // Persist the completed tick's window and WAL cursor before the next tick so
+  // a crash cannot replay an already emitted PERIOD tick. Rate-limit the per-tick
+  // checkpoint to at least the tick interval (with a small floor) so short periods
+  // do not rewrite the full checkpoint on every tick.
+  int64_t interval = pTask->interval.sliding > 0 ? pTask->interval.sliding : 0;
+  int64_t minGap = TMAX(interval, 10 * NANOSECOND_PER_SEC);
+  if (pState->forceCheckpoint || pContext->lastCheckpointTime + minGap <= now) {
+    pState->forceCheckpoint = false;
+    pTask->pendingPeriodicCheckpoint = true;
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
 static int32_t stRealtimePeriodDispatch(SSTriggerRealtimeContext *pContext, int64_t now, bool *pReady) {
   SStreamTriggerTask   *pTask = pContext->pTask;
   SSTriggerPeriodState *pState = pContext->pPeriod;
@@ -56965,12 +57684,20 @@ static int32_t stRealtimePeriodDispatch(SSTriggerRealtimeContext *pContext, int6
   int32_t code = stTriggerTaskGetRunningReq(pTask, pContext->sessionId, &running);
   if (code != TSDB_CODE_SUCCESS) return code;
   if (pState->pDispatch != NULL) {
+    if (pState->dispatchFailed) {
+      // A failed tick remains unconfirmed; teardown persists the dispatched
+      // window and the previous safe cursor instead of advancing past it.
+      pContext->status = STRIGGER_CONTEXT_IDLE;
+      return TSDB_CODE_SUCCESS;
+    }
     if (!pState->dispatchDone) {
       pContext->status = STRIGGER_CONTEXT_FETCH_META;
       *pReady = true;
       return TSDB_CODE_SUCCESS;
     }
     if (running != 0 || pContext->pCalcReq != NULL) return TSDB_CODE_SUCCESS;
+    code = stRealtimePeriodMarkDispatchComplete(pContext, pState->pDispatch, now);
+    if (code != TSDB_CODE_SUCCESS) return code;
     if (pContext->pCalcDataCache != NULL) {
       int32_t iter = 0;
       void   *pGroup = tSimpleHashIterate(pState->pDispatch->pGroups, NULL, &iter);
@@ -56982,6 +57709,14 @@ static int32_t stRealtimePeriodDispatch(SSTriggerRealtimeContext *pContext, int6
       }
     }
     stRealtimePeriodDestroy(&pState->pDispatch);
+    // The dispatched tick is confirmed complete: write any due checkpoint now,
+    // before a next cycle takes the dispatch slot and resets dispatchCompleted
+    // (which would otherwise defer every periodic checkpoint indefinitely).
+    stTriggerTaskGeneratePeriodicCheckpoint(pTask, pContext, now);
+    if (pState->pPending == NULL && pState->pCollecting != NULL && pState->pCollecting->sealed) {
+      code = stRealtimePeriodFreeze(pContext);
+      if (code != TSDB_CODE_SUCCESS) return code;
+    }
   }
   if (pState->pPending != NULL && stRealtimePeriodCanDispatch(pContext)) {
     SStreamNotifyPersistRound *pNotifyRound = NULL;
@@ -56989,6 +57724,8 @@ static int32_t stRealtimePeriodDispatch(SSTriggerRealtimeContext *pContext, int6
     pState->pPending = NULL;
     pState->pDispatch = pCycle;
     pState->dispatchDone = false;
+    pState->dispatchCompleted = false;
+    pState->dispatchFailed = false;
     pState->idleChecked = false;
     pContext->periodWindow = pCycle->window;
     pContext->status = STRIGGER_CONTEXT_FETCH_META;

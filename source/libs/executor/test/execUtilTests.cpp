@@ -15132,6 +15132,8 @@ struct ExternalWindowInputBlockSpec {
   std::vector<bool>        valueNulls;
   std::vector<std::string> binaryValues;
   std::vector<std::string> ncharValues;
+  std::vector<int64_t>     tsEndValues;
+  bool                     reservePrecalcTimestamp = false;
   SBlockID                 id = {0};
   STimeWindow              window = {0};
   int64_t                  version = 0;
@@ -15266,16 +15268,21 @@ int32_t makeExternalWindowInputBlock(const ExternalWindowInputBlockSpec &spec, i
   SColumnInfoData  valueCol = {0};
   SColumnInfoData  binaryCol = {0};
   SColumnInfoData  ncharCol = {0};
+  SColumnInfoData  tsEndCol = {0};
+  SColumnInfoData  precalcCol = {0};
   SColumnInfoData *pTsCol = nullptr;
   SColumnInfoData *pValueCol = nullptr;
   SColumnInfoData *pBinaryCol = nullptr;
   SColumnInfoData *pNcharCol = nullptr;
+  SColumnInfoData *pTsEndCol = nullptr;
+  int32_t          tsEndColIdx = -1;
   const int32_t    rows = static_cast<int32_t>(spec.values.size());
 
   if (spec.timestamps.size() != spec.values.size() ||
       (!spec.valueNulls.empty() && spec.valueNulls.size() != spec.values.size()) ||
       (!spec.binaryValues.empty() && spec.binaryValues.size() != spec.values.size()) ||
       (!spec.ncharValues.empty() && spec.ncharValues.size() != spec.values.size()) ||
+      (!spec.tsEndValues.empty() && spec.tsEndValues.size() != spec.values.size()) ||
       (binaryBytes > 0 && spec.binaryValues.size() != spec.values.size()) ||
       (ncharBytes > 0 && spec.ncharValues.size() != spec.values.size())) {
     return TSDB_CODE_INVALID_PARA;
@@ -15314,6 +15321,24 @@ int32_t makeExternalWindowInputBlock(const ExternalWindowInputBlockSpec &spec, i
     }
   }
 
+  if (!spec.tsEndValues.empty()) {
+    tsEndColIdx = static_cast<int32_t>(taosArrayGetSize(pBlock->pDataBlock));
+    tsEndCol = createColumnInfoData(TSDB_DATA_TYPE_TIMESTAMP, sizeof(int64_t), static_cast<int16_t>(tsEndColIdx + 1));
+    code = blockDataAppendColInfo(pBlock, &tsEndCol);
+    if (code != TSDB_CODE_SUCCESS) {
+      goto _error;
+    }
+  }
+
+  if (spec.reservePrecalcTimestamp) {
+    int32_t precalcColIdx = static_cast<int32_t>(taosArrayGetSize(pBlock->pDataBlock));
+    precalcCol = createColumnInfoData(TSDB_DATA_TYPE_TIMESTAMP, sizeof(int64_t), static_cast<int16_t>(precalcColIdx + 1));
+    code = blockDataAppendColInfo(pBlock, &precalcCol);
+    if (code != TSDB_CODE_SUCCESS) {
+      goto _error;
+    }
+  }
+
   code = blockDataEnsureCapacity(pBlock, rows);
   if (code != TSDB_CODE_SUCCESS) {
     goto _error;
@@ -15324,8 +15349,9 @@ int32_t makeExternalWindowInputBlock(const ExternalWindowInputBlockSpec &spec, i
   pBinaryCol = binaryBytes > 0 ? static_cast<SColumnInfoData *>(taosArrayGet(pBlock->pDataBlock, 2)) : nullptr;
   pNcharCol = ncharBytes > 0 ? static_cast<SColumnInfoData *>(taosArrayGet(pBlock->pDataBlock, binaryBytes > 0 ? 3 : 2))
                              : nullptr;
+  pTsEndCol = tsEndColIdx >= 0 ? static_cast<SColumnInfoData *>(taosArrayGet(pBlock->pDataBlock, tsEndColIdx)) : nullptr;
   if (pTsCol == nullptr || pValueCol == nullptr || (binaryBytes > 0 && pBinaryCol == nullptr) ||
-      (ncharBytes > 0 && pNcharCol == nullptr)) {
+      (ncharBytes > 0 && pNcharCol == nullptr) || (tsEndColIdx >= 0 && pTsEndCol == nullptr)) {
     code = TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
     goto _error;
   }
@@ -15366,6 +15392,13 @@ int32_t makeExternalWindowInputBlock(const ExternalWindowInputBlockSpec &spec, i
       varDataLen(encoded.data()) = static_cast<VarDataLenT>(valueBytes.size());
       memcpy(varDataVal(encoded.data()), valueBytes.data(), valueBytes.size());
       code = colDataSetVal(pNcharCol, row, encoded.data(), false);
+      if (code != TSDB_CODE_SUCCESS) {
+        goto _error;
+      }
+    }
+    if (pTsEndCol != nullptr) {
+      int64_t tsEnd = spec.tsEndValues[row];
+      code = colDataSetVal(pTsEndCol, row, reinterpret_cast<const char *>(&tsEnd), false);
       if (code != TSDB_CODE_SUCCESS) {
         goto _error;
       }
@@ -16555,6 +16588,97 @@ int32_t externalWindowTwoLeafParentReset(SOperatorInfo *pOperator) {
 
 void destroyExternalWindowTwoLeafParent(void *pInfo) { taosMemoryFree(pInfo); }
 
+int32_t setExternalWindowTsEndColumn(SExternalWindowPhysiNode *pNode, int32_t slotId) {
+  SColumnNode *pColumn = nullptr;
+  int32_t      code = nodesMakeNode(QUERY_NODE_COLUMN, reinterpret_cast<SNode **>(&pColumn));
+  if (code != TSDB_CODE_SUCCESS) {
+    return code;
+  }
+  pColumn->node.resType.type = TSDB_DATA_TYPE_TIMESTAMP;
+  pColumn->node.resType.bytes = sizeof(int64_t);
+  pColumn->dataBlockId = kExtWinFactoryInputBlockId;
+  pColumn->slotId = slotId;
+  pColumn->colId = slotId + 1;
+  pColumn->colType = COLUMN_TYPE_COLUMN;
+  pNode->window.pTsEnd = reinterpret_cast<SNode *>(pColumn);
+  return TSDB_CODE_SUCCESS;
+}
+
+// Adds a precalc expression target that reads the current trigger window start
+// so the operator must evaluate it per window (like an aggregate parameter such
+// as CASE WHEN _c0 < _twstart THEN v END).
+int32_t appendExternalWindowTwStartPrecalc(SExternalWindowPhysiNode *pNode, int32_t slotId) {
+  SFunctionNode *pFunction = nullptr;
+  SValueNode    *pZero = nullptr;
+  SOperatorNode *pOp = nullptr;
+  STargetNode   *pTarget = nullptr;
+  int32_t        code = makeExternalWindowPseudoFunction("_twstart", -1, &pFunction);
+  if (code != TSDB_CODE_SUCCESS) {
+    return code;
+  }
+  code = nodesMakeNode(QUERY_NODE_VALUE, reinterpret_cast<SNode **>(&pZero));
+  if (code != TSDB_CODE_SUCCESS) {
+    nodesDestroyNode(reinterpret_cast<SNode *>(pFunction));
+    return code;
+  }
+  int64_t zero = 0;
+  pZero->node.resType.type = TSDB_DATA_TYPE_BIGINT;
+  pZero->node.resType.bytes = sizeof(int64_t);
+  code = nodesSetValueNodeValue(pZero, &zero);
+  if (code != TSDB_CODE_SUCCESS) {
+    nodesDestroyNode(reinterpret_cast<SNode *>(pZero));
+    nodesDestroyNode(reinterpret_cast<SNode *>(pFunction));
+    return code;
+  }
+  pZero->translate = true;
+  code = nodesMakeNode(QUERY_NODE_OPERATOR, reinterpret_cast<SNode **>(&pOp));
+  if (code != TSDB_CODE_SUCCESS) {
+    nodesDestroyNode(reinterpret_cast<SNode *>(pZero));
+    nodesDestroyNode(reinterpret_cast<SNode *>(pFunction));
+    return code;
+  }
+  pOp->node.resType.type = TSDB_DATA_TYPE_TIMESTAMP;
+  pOp->node.resType.bytes = sizeof(int64_t);
+  pOp->opType = OP_TYPE_ADD;
+  pOp->pLeft = reinterpret_cast<SNode *>(pFunction);
+  pFunction = nullptr;
+  pOp->pRight = reinterpret_cast<SNode *>(pZero);
+  pZero = nullptr;
+  code = nodesMakeNode(QUERY_NODE_TARGET, reinterpret_cast<SNode **>(&pTarget));
+  if (code != TSDB_CODE_SUCCESS) {
+    nodesDestroyNode(reinterpret_cast<SNode *>(pOp));
+    return code;
+  }
+  pTarget->dataBlockId = kExtWinFactoryInputBlockId;
+  pTarget->slotId = slotId;
+  pTarget->pExpr = reinterpret_cast<SNode *>(pOp);
+  pOp = nullptr;
+  code = nodesListMakeStrictAppend(&pNode->window.pExprs, reinterpret_cast<SNode *>(pTarget));
+  if (code != TSDB_CODE_SUCCESS) {
+    return code;
+  }
+  return TSDB_CODE_SUCCESS;
+}
+
+int32_t appendExternalWindowTwEndFuncTarget(SExternalWindowPhysiNode *pNode, int32_t outputSlot) {
+  SFunctionNode *pFunction = nullptr;
+  STargetNode   *pTarget = nullptr;
+  int32_t        code = makeExternalWindowPseudoFunction("_twend", -1, &pFunction);
+  if (code != TSDB_CODE_SUCCESS) {
+    return code;
+  }
+  code = nodesMakeNode(QUERY_NODE_TARGET, reinterpret_cast<SNode **>(&pTarget));
+  if (code != TSDB_CODE_SUCCESS) {
+    nodesDestroyNode(reinterpret_cast<SNode *>(pFunction));
+    return code;
+  }
+  pTarget->dataBlockId = kExtWinFactoryOutputBlockId;
+  pTarget->slotId = outputSlot;
+  pTarget->pExpr = reinterpret_cast<SNode *>(pFunction);
+  pFunction = nullptr;
+  return nodesListMakeStrictAppend(&pNode->window.pFuncs, reinterpret_cast<SNode *>(pTarget));
+}
+
 struct ExternalWindowFactoryOwner {
   ScopedTestTempDir directory;
   SExecTaskInfo            *pTaskInfo = nullptr;
@@ -16627,7 +16751,8 @@ struct ExternalWindowFactoryOwner {
                bool projectAggAddOne = false, bool configureValueFill = false, int64_t fillValue = 0,
                bool projectBinaryValue = false, const char *binaryProjectValue = nullptr,
                const char *binaryFillValue = nullptr, bool projectAggAddRand = false, int32_t randSeed = 1,
-               bool projectIdentityColumn = false, bool projectWeekMode = false) {
+               bool projectIdentityColumn = false, bool projectWeekMode = false,
+               int32_t tsEndSlot = -1, int32_t precalcTwStartSlot = -1, bool projectTwEndFunc = false) {
     int32_t code = fmFuncMgtInit();
     if (code != TSDB_CODE_SUCCESS) {
       return code;
@@ -16887,6 +17012,37 @@ struct ExternalWindowFactoryOwner {
     }
     if (positiveOutputFilter) {
       code = addExternalWindowPositiveOutputFilter(pNode);
+      if (code != TSDB_CODE_SUCCESS) {
+        return code;
+      }
+    }
+    if (tsEndSlot >= 0) {
+      code = setExternalWindowTsEndColumn(pNode, tsEndSlot);
+      if (code != TSDB_CODE_SUCCESS) {
+        return code;
+      }
+    }
+    if (precalcTwStartSlot >= 0) {
+      code = appendExternalWindowTwStartPrecalc(pNode, precalcTwStartSlot);
+      if (code != TSDB_CODE_SUCCESS) {
+        return code;
+      }
+      code = appendExternalWindowAggColumnProjection(pNode, "max", precalcTwStartSlot, TSDB_DATA_TYPE_TIMESTAMP,
+                                                     sizeof(int64_t), nextOutputSlot);
+      if (code != TSDB_CODE_SUCCESS) {
+        return code;
+      }
+      code = appendExternalWindowOutputSlot(pNode, nextOutputSlot++, TSDB_DATA_TYPE_TIMESTAMP, sizeof(int64_t));
+      if (code != TSDB_CODE_SUCCESS) {
+        return code;
+      }
+    }
+    if (projectTwEndFunc) {
+      code = appendExternalWindowTwEndFuncTarget(pNode, nextOutputSlot);
+      if (code != TSDB_CODE_SUCCESS) {
+        return code;
+      }
+      code = appendExternalWindowOutputSlot(pNode, nextOutputSlot++, TSDB_DATA_TYPE_TIMESTAMP, sizeof(int64_t));
       if (code != TSDB_CODE_SUCCESS) {
         return code;
       }
@@ -23989,6 +24145,228 @@ TEST(execUtilTest, externalWindowMergeAlignedBatchDrainsWithoutStreamRuntime) {
   pBlock = nullptr;
   ASSERT_EQ(owner.pTaskInfo->pRoot->fpSet.getNextFn(owner.pTaskInfo->pRoot, &pBlock), TSDB_CODE_SUCCESS);
   EXPECT_EQ(pBlock, nullptr);
+}
+
+TEST(execUtilTest, externalWindowMergeAlignedTsEndDistinguishesSameStartWindows) {
+  const std::vector<SSTriggerCalcParam> windowParams = {makeExternalWindowParam(1000, 1000, 0, 0),
+                                                        makeExternalWindowParam(1000, 2000, 0, 0)};
+  ExternalWindowInputBlockSpec block;
+  block.timestamps = {1000, 1000};
+  block.values = {10, 20};
+  block.tsEndValues = {1000, 2000};
+  const std::vector<ExternalWindowInputBlockSpec> blocks = {block};
+
+  ExternalWindowFactoryOwner owner;
+  ASSERT_EQ(owner.init({}, QUERY_NODE_PHYSICAL_PLAN_MERGE_ALIGNED_EXTERNAL, "count", false, false, 2, false, false,
+                       false, {}, false, {}, false, false, FILL_MODE_NONE, {}, OPTR_EXEC_MODEL_STREAM, false, {}, {},
+                       EXT_WIN_INPUT_WINDOW_BOUND, 0, false, false, {}, windowParams, false, 0, false, blocks, true,
+                       true, false, false, {}, false, false, 0, false, nullptr, nullptr, false, 1, false, false, 2),
+            TSDB_CODE_SUCCESS);
+  ASSERT_NE(owner.pTaskInfo->pRoot, nullptr);
+  std::vector<int64_t> counts;
+  ASSERT_EQ(drainExternalWindow(&owner, &counts), TSDB_CODE_SUCCESS);
+  // Same _twstart but different _twend: each row belongs to its own window.
+  EXPECT_EQ(counts, (std::vector<int64_t>{1, 1}));
+
+  ExternalWindowFactoryOwner legacy;
+  ASSERT_EQ(legacy.init({}, QUERY_NODE_PHYSICAL_PLAN_MERGE_ALIGNED_EXTERNAL, "count", false, false, 2, false, false,
+                        false, {}, false, {}, false, false, FILL_MODE_NONE, {}, OPTR_EXEC_MODEL_STREAM, false, {}, {},
+                        EXT_WIN_INPUT_WINDOW_BOUND, 0, false, false, {}, windowParams, false, 0, false, blocks, true,
+                        true, false, false, {}, false, false, 0, false, nullptr, nullptr, false, 1, false, false),
+             TSDB_CODE_SUCCESS);
+  ASSERT_NE(legacy.pTaskInfo->pRoot, nullptr);
+  std::vector<int64_t> legacyCounts;
+  ASSERT_EQ(drainExternalWindow(&legacy, &legacyCounts), TSDB_CODE_SUCCESS);
+  // Without the _twend child column the legacy plan collapses same-start windows.
+  EXPECT_EQ(legacyCounts, (std::vector<int64_t>{2}));
+}
+
+TEST(execUtilTest, externalWindowScalarPrecalcTwStartReevaluatedPerWindow) {
+  const std::vector<SSTriggerCalcParam> windowParams = {makeExternalWindowParam(1000, 1000, 0, 0),
+                                                        makeExternalWindowParam(1002, 1002, 0, 0)};
+  ExternalWindowInputBlockSpec block;
+  block.timestamps = {1000, 1002};
+  block.values = {10, 20};
+  block.reservePrecalcTimestamp = true;
+  const std::vector<ExternalWindowInputBlockSpec> blocks = {block};
+
+  ExternalWindowFactoryOwner owner;
+  ASSERT_EQ(owner.init({}, QUERY_NODE_PHYSICAL_PLAN_HASH_EXTERNAL, "count", false, false, 2, false, false, false, {},
+                       false, {}, false, false, FILL_MODE_NONE, {}, OPTR_EXEC_MODEL_STREAM, false, {}, {},
+                       EXT_WIN_INPUT_WINDOW_BOUND, 0, false, false, {}, windowParams, false, 0, false, blocks, true,
+                       true, false, false, {}, false, false, 0, false, nullptr, nullptr, false, 1, false, false, -1,
+                       2),
+            TSDB_CODE_SUCCESS);
+  ASSERT_NE(owner.pTaskInfo->pRoot, nullptr);
+
+  std::vector<int64_t> counts;
+  std::vector<int64_t> maxTwStart;
+  bool                 finished = false;
+  for (int32_t attempt = 0; attempt < 16 && !finished; ++attempt) {
+    SSDataBlock *pBlock = nullptr;
+    ASSERT_EQ(streamExecuteTask(owner.pTaskInfo, &pBlock, &finished), TSDB_CODE_SUCCESS);
+    if (pBlock == nullptr) {
+      continue;
+    }
+    auto *pCountCol = static_cast<SColumnInfoData *>(taosArrayGet(pBlock->pDataBlock, 0));
+    auto *pStartCol = static_cast<SColumnInfoData *>(taosArrayGet(pBlock->pDataBlock, 1));
+    ASSERT_NE(pCountCol, nullptr);
+    ASSERT_NE(pStartCol, nullptr);
+    for (int32_t row = 0; row < pBlock->info.rows; ++row) {
+      ASSERT_FALSE(colDataIsNull_s(pCountCol, row));
+      ASSERT_FALSE(colDataIsNull_s(pStartCol, row));
+      counts.push_back(*reinterpret_cast<int64_t *>(colDataGetData(pCountCol, row)));
+      maxTwStart.push_back(*reinterpret_cast<int64_t *>(colDataGetData(pStartCol, row)));
+    }
+  }
+  ASSERT_TRUE(finished);
+  EXPECT_EQ(counts, (std::vector<int64_t>{1, 1}));
+  // The _twstart precalc must be evaluated with each window's own parameter
+  // instead of reusing the first window of the batch.
+  EXPECT_EQ(maxTwStart, (std::vector<int64_t>{1000, 1002}));
+}
+
+TEST(execUtilTest, externalWindowMergeAlignedScalarReevaluatesWindowPlaceholdersPerWindow) {
+  ExternalWindowFactoryOwner owner;
+  ASSERT_EQ(owner.init({2}, QUERY_NODE_PHYSICAL_PLAN_MERGE_ALIGNED_EXTERNAL, nullptr, true, false, 2, true, false,
+                       false, {}, false, {}, false, false, FILL_MODE_NONE, {}, OPTR_EXEC_MODEL_STREAM, false, {},
+                       {}, EXT_WIN_INPUT_WINDOW_BOUND, 0, false, true),
+            TSDB_CODE_SUCCESS);
+  ASSERT_NE(owner.pTaskInfo->pRoot, nullptr);
+
+  std::vector<int64_t> winStarts;
+  std::vector<int64_t> winEnds;
+  bool                 finished = false;
+  for (int32_t attempt = 0; attempt < 16 && !finished; ++attempt) {
+    SSDataBlock *pBlock = nullptr;
+    ASSERT_EQ(streamExecuteTask(owner.pTaskInfo, &pBlock, &finished), TSDB_CODE_SUCCESS);
+    if (pBlock == nullptr) {
+      continue;
+    }
+    auto *pStartCol = static_cast<SColumnInfoData *>(taosArrayGet(pBlock->pDataBlock, 1));
+    auto *pEndCol = static_cast<SColumnInfoData *>(taosArrayGet(pBlock->pDataBlock, 2));
+    ASSERT_NE(pStartCol, nullptr);
+    ASSERT_NE(pEndCol, nullptr);
+    for (int32_t row = 0; row < pBlock->info.rows; ++row) {
+      ASSERT_FALSE(colDataIsNull_s(pStartCol, row));
+      ASSERT_FALSE(colDataIsNull_s(pEndCol, row));
+      winStarts.push_back(*reinterpret_cast<int64_t *>(colDataGetData(pStartCol, row)));
+      winEnds.push_back(*reinterpret_cast<int64_t *>(colDataGetData(pEndCol, row)));
+    }
+  }
+  ASSERT_TRUE(finished);
+  EXPECT_EQ(winStarts, (std::vector<int64_t>{1000, 1001}));
+  EXPECT_EQ(winEnds, (std::vector<int64_t>{1000, 1001}));
+}
+
+TEST(execUtilTest, externalWindowStreamFillTwEndKeepsRawTriggerEnd) {
+  ExternalWindowInputBlockSpec input;
+  input.timestamps = {kExtWinFactoryInputTs, kExtWinFactoryInputTs + 5};
+  input.values = {10, 20};
+  ExternalWindowFactoryOwner owner;
+  ASSERT_EQ(owner.init({}, QUERY_NODE_PHYSICAL_PLAN_HASH_EXTERNAL, "sum", false, false, 6, false, false, false, {},
+                       false, {}, false, false, FILL_MODE_PREV, {}, OPTR_EXEC_MODEL_STREAM, false, {}, {},
+                       EXT_WIN_INPUT_WINDOW_BOUND, 0, false, false, {}, {}, false, 0, false, {input}, true, true, false,
+                       false, {}, false, false, 0, false, nullptr, nullptr, false, 1, false, false, -1, -1, true),
+            TSDB_CODE_SUCCESS);
+  ASSERT_NE(owner.pTaskInfo->pRoot, nullptr);
+
+  std::vector<int64_t> sums;
+  std::vector<int64_t> twends;
+  bool                 finished = false;
+  for (int32_t attempt = 0; attempt < 16 && !finished; ++attempt) {
+    SSDataBlock *pBlock = nullptr;
+    ASSERT_EQ(streamExecuteTask(owner.pTaskInfo, &pBlock, &finished), TSDB_CODE_SUCCESS);
+    if (pBlock == nullptr || qIsMultiGroupEogBlock(pBlock)) {
+      continue;
+    }
+    auto *pSumCol = static_cast<SColumnInfoData *>(taosArrayGet(pBlock->pDataBlock, 0));
+    auto *pEndCol = static_cast<SColumnInfoData *>(taosArrayGet(pBlock->pDataBlock, 1));
+    ASSERT_NE(pSumCol, nullptr);
+    ASSERT_NE(pEndCol, nullptr);
+    for (int32_t row = 0; row < pBlock->info.rows; ++row) {
+      ASSERT_FALSE(colDataIsNull_s(pSumCol, row));
+      ASSERT_FALSE(colDataIsNull_s(pEndCol, row));
+      sums.push_back(*reinterpret_cast<int64_t *>(colDataGetData(pSumCol, row)));
+      twends.push_back(*reinterpret_cast<int64_t *>(colDataGetData(pEndCol, row)));
+    }
+  }
+  ASSERT_TRUE(finished);
+  // Filled rows must report the raw trigger window end (pParams->wend), not the
+  // normalized window ekey used by the non-filled projection path.
+  EXPECT_EQ(sums, (std::vector<int64_t>{10, 10, 10, 10, 10, 20}));
+  EXPECT_EQ(twends, (std::vector<int64_t>{1000, 1001, 1002, 1003, 1004, 1005}));
+}
+
+TEST(execUtilTest, externalWindowMergeAlignedPeriodUnboundedEndDoesNotOverflow) {
+  const std::vector<SSTriggerCalcParam> windowParams = {makeExternalWindowParam(1000, INT64_MAX, 0, 0)};
+  ExternalWindowInputBlockSpec block;
+  block.timestamps = {1000};
+  block.values = {10};
+  block.tsEndValues = {INT64_MAX};
+  const std::vector<ExternalWindowInputBlockSpec> blocks = {block};
+
+  ExternalWindowFactoryOwner owner;
+  ASSERT_EQ(owner.init({}, QUERY_NODE_PHYSICAL_PLAN_MERGE_ALIGNED_EXTERNAL, "count", false, false, 1, false, false,
+                       false, {}, false, {}, false, false, FILL_MODE_NONE, {}, OPTR_EXEC_MODEL_STREAM, false, {}, {},
+                       EXT_WIN_INPUT_WINDOW_BOUND, 0, false, false, {}, windowParams, false, 0, false, blocks, true,
+                       true, false, false, {}, false, false, 0, false, nullptr, nullptr, false, 1, false, false, 2),
+            TSDB_CODE_SUCCESS);
+  ASSERT_NE(owner.pTaskInfo->pRoot, nullptr);
+  std::vector<int64_t> counts;
+  ASSERT_EQ(drainExternalWindow(&owner, &counts), TSDB_CODE_SUCCESS);
+  EXPECT_EQ(counts, (std::vector<int64_t>{1}));
+}
+
+TEST(execUtilTest, externalWindowMergeAlignedSameStartOpenCloseAcrossBlocks) {
+  const std::vector<SSTriggerCalcParam> windowParams = {makeExternalWindowParam(1000, 1000, 0, 0),
+                                                        makeExternalWindowParam(1000, 2000, 0, 0)};
+  ExternalWindowInputBlockSpec openBlock;
+  openBlock.timestamps = {1000};
+  openBlock.values = {10};
+  openBlock.tsEndValues = {1000};
+  ExternalWindowInputBlockSpec closeBlock;
+  closeBlock.timestamps = {1000};
+  closeBlock.values = {20};
+  closeBlock.tsEndValues = {2000};
+  const std::vector<ExternalWindowInputBlockSpec> blocks = {openBlock, closeBlock};
+
+  ExternalWindowFactoryOwner owner;
+  ASSERT_EQ(owner.init({}, QUERY_NODE_PHYSICAL_PLAN_MERGE_ALIGNED_EXTERNAL, "count", false, false, 2, false, false,
+                       false, {}, false, {}, false, false, FILL_MODE_NONE, {}, OPTR_EXEC_MODEL_STREAM, false, {}, {},
+                       EXT_WIN_INPUT_WINDOW_BOUND, 0, false, false, {}, windowParams, false, 0, false, blocks, true,
+                       true, false, false, {}, false, false, 0, false, nullptr, nullptr, false, 1, false, false, 2),
+            TSDB_CODE_SUCCESS);
+  ASSERT_NE(owner.pTaskInfo->pRoot, nullptr);
+
+  std::vector<int64_t> counts;
+  std::vector<int32_t> winIdxs;
+  bool                 finished = false;
+  for (int32_t attempt = 0; attempt < 16 && !finished; ++attempt) {
+    SSDataBlock *pBlock = nullptr;
+    ASSERT_EQ(streamExecuteTask(owner.pTaskInfo, &pBlock, &finished), TSDB_CODE_SUCCESS);
+    if (pBlock == nullptr || qIsMultiGroupEogBlock(pBlock)) {
+      continue;
+    }
+    auto *pCol = static_cast<SColumnInfoData *>(taosArrayGet(pBlock->pDataBlock, 0));
+    ASSERT_NE(pCol, nullptr);
+    for (int32_t row = 0; row < pBlock->info.rows; ++row) {
+      ASSERT_FALSE(colDataIsNull_s(pCol, row));
+      counts.push_back(*reinterpret_cast<int64_t *>(colDataGetData(pCol, row)));
+    }
+    SArray *pIdx = owner.pTaskInfo->pStreamRuntimeInfo->funcInfo.pStreamBlkWinIdx;
+    if (pIdx != nullptr) {
+      for (int32_t i = 0; i < taosArrayGetSize(pIdx); ++i) {
+        int64_t encoded = *static_cast<int64_t *>(taosArrayGet(pIdx, i));
+        winIdxs.push_back(reinterpret_cast<int32_t *>(&encoded)[0]);
+      }
+    }
+  }
+  ASSERT_TRUE(finished);
+  EXPECT_EQ(counts, (std::vector<int64_t>{1, 1}));
+  // The OPEN result must be finalized under its own window index even when the
+  // next block starts with the same-start CLOSE window.
+  EXPECT_EQ(winIdxs, (std::vector<int32_t>{0, 1}));
 }
 
 TEST(execUtilTest, externalWindowMergeAlignedFactoryDrainsAndResets) {
