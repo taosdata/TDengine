@@ -18,6 +18,8 @@ Placeholders make information about a trigger available to the calculation. When
 
 For example, at node `A.Shop1` in a [rollup](../01-sources/02-grouping.md), `%%1` is the full path `A.Shop1` and `%%rollup_tag` is `Shop1`. `%%trows` includes the trigger rows from subtables associated with this node and its descendants.
 
+In a stream calculation query, use `=` or `<=>` to compare a tag column with a grouping placeholder `%%n`. For example, when grouping by the `groupId` tag, both `WHERE groupId = %%1` and `WHERE groupId <=> %%1` match subtables whose `groupId` is `NULL` when `%%1` is also `NULL`. If only one side is `NULL`, there is no match. When both values are non-`NULL`, both forms use the usual equality rules. In a regular query, use `IS NULL` to filter for null values.
+
 ## Window bounds and counts {#window}
 
 Event times such as `_twstart`, `_twend` and `_tcurrent_ts`, and the duration `_twduration`, use the precision of the trigger database. For a virtual table, use the virtual table’s own database. Reading other databases in the calculation leaves these units unchanged. A four-second window has duration `4000` in milliseconds and `4000000` in microseconds. Check the [primary timestamp precision](03-output-tables.md#timestamp-precision) before writing results. See [system time placeholders](#clock) for their units.

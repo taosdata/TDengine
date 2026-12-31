@@ -826,7 +826,8 @@ static int32_t encodeTagDataEntryKey(const STagDataEntry* entry, char** ppStart)
   // Integer values have been checked for representability in the TAG type.
   int32_t bytes = entry->bytes;
 
-  (void)memcpy(pStart, &entry->colId, sizeof(col_id_t));
+  col_id_t keyColId = pValueNode->isNull ? -entry->colId : entry->colId;
+  (void)memcpy(pStart, &keyColId, sizeof(keyColId));
   pStart += sizeof(col_id_t);
 
   if (!pValueNode->isNull) {
@@ -948,9 +949,11 @@ static int32_t genStableTagFilterDigest(const SNode* pTagCond, T_MD5_CTX* pConte
   for (int32_t i = 0; i < taosArrayGetSize(pIdWithVal); ++i) {
     STagDataEntry* pEntry = taosArrayGet(pIdWithVal, i);
     SValueNode*    pValue = (SValueNode*)pEntry->pValueNode;
-    len +=
-        sizeof(col_id_t) +
-        (IS_VAR_DATA_TYPE(pValue->node.resType.type) ? sizeof(uint32_t) + varDataLen(pValue->datum.p) : pEntry->bytes);
+    len += sizeof(col_id_t);
+    if (!pValue->isNull) {
+      len += IS_VAR_DATA_TYPE(pValue->node.resType.type) ? sizeof(uint32_t) + varDataLen(pValue->datum.p)
+                                                        : pEntry->bytes;
+    }
   }
   code = buildTagDataEntryKey(pIdWithVal, &payload, len);
   QUERY_CHECK_CODE(code, lino, _end);
@@ -3100,12 +3103,20 @@ end:
 }
 
 typedef struct {
-  int32_t code;
+  int32_t                 code;
   SStreamRuntimeFuncInfo* pStreamRuntimeInfo;
+  bool                    useNullSafeTagEquality;
 } PlaceHolderContext;
 
 static EDealRes replacePlaceHolderColumn(SNode** pNode, void* pContext) {
   PlaceHolderContext* pData = (PlaceHolderContext*)pContext;
+  if (pData->useNullSafeTagEquality && nodeType(*pNode) == QUERY_NODE_OPERATOR) {
+    SOperatorNode* pOp = (SOperatorNode*)*pNode;
+    if (pOp->opType == OP_TYPE_EQUAL && fmIsStreamTagPartitionEquality(pOp)) {
+      pOp->opType = OP_TYPE_NULL_SAFE_EQUAL;
+      qTrace("rewrite stream TAG partition equality as NULL-safe comparison");
+    }
+  }
   if (QUERY_NODE_FUNCTION != nodeType((*pNode))) {
     return DEAL_RES_CONTINUE;
   }
@@ -3215,6 +3226,11 @@ static bool tagFilterValueFits(SDataType type, const SValueNode* pValue) {
           (pValue->datum.p != NULL && varDataLen(pValue->datum.p) <= type.bytes - VARSTR_HEADER_SIZE));
 }
 
+static bool tagFilterNullKeySupported(int8_t type) {
+  return IS_INTEGER_TYPE(type) || type == TSDB_DATA_TYPE_BOOL || type == TSDB_DATA_TYPE_TIMESTAMP ||
+         type == TSDB_DATA_TYPE_VARCHAR || type == TSDB_DATA_TYPE_VARBINARY || type == TSDB_DATA_TYPE_NCHAR;
+}
+
 static EDealRes canOptimizeTagCondFilter(SNode* pTagCond, void* pContext) {
   if (NULL == pTagCond) {
     *(bool*)pContext = false;
@@ -3225,7 +3241,8 @@ static EDealRes canOptimizeTagCondFilter(SNode* pTagCond, void* pContext) {
     return DEAL_RES_CONTINUE;
   }
   if (nodeType(pTagCond) == QUERY_NODE_OPERATOR &&
-    ((SOperatorNode*)pTagCond)->opType == OP_TYPE_EQUAL) {
+      (((SOperatorNode*)pTagCond)->opType == OP_TYPE_EQUAL ||
+       ((SOperatorNode*)pTagCond)->opType == OP_TYPE_NULL_SAFE_EQUAL)) {
     SOperatorNode* pOp = (SOperatorNode*)pTagCond;
     SNode*         pColumn = nodeType(pOp->pLeft) == QUERY_NODE_COLUMN ? pOp->pLeft : pOp->pRight;
     SNode*         pOther = pColumn == pOp->pLeft ? pOp->pRight : pOp->pLeft;
@@ -3234,11 +3251,14 @@ static EDealRes canOptimizeTagCondFilter(SNode* pTagCond, void* pContext) {
       return DEAL_RES_CONTINUE;  // Recheck after replacing the placeholder with its value.
     }
     if (nodeType(pColumn) == QUERY_NODE_COLUMN && nodeType(pOther) == QUERY_NODE_VALUE) {
-      SDataType   type = ((SColumnNode*)pColumn)->node.resType;
-      SValueNode* pValue = (SValueNode*)pOther;
+      const SColumnNode* pTag = (const SColumnNode*)pColumn;
+      const SValueNode* pValue = (const SValueNode*)pOther;
+      SDataType         type = pTag->node.resType;
       // Complete-map misses are only meaningful for the metadata key representation.
       // Encoding conversions and tolerance-based floating equality need ordinary filtering.
-      if (tagFilterValueFits(type, pValue)) {
+      if (tagFilterValueFits(type, pValue) ||
+          (pOp->opType == OP_TYPE_NULL_SAFE_EQUAL && pValue->isNull && pTag->colType == COLUMN_TYPE_TAG &&
+           pTag->colId > 0 && tagFilterNullKeySupported(type.type))) {
         return DEAL_RES_CONTINUE;
       }
     }
@@ -3262,6 +3282,7 @@ typedef struct {
   SDataType     type;
   SNode*        pSource;
   SValueNode*   pInitialValue;
+  bool          nullSafe;
 } SStreamTagLookupEntry;
 
 struct SStreamTagLookupPlan {
@@ -3325,7 +3346,8 @@ static int32_t streamTagLookupAddEntry(SStreamTagLookupPlan* pPlan, const SNode*
   const SNode*       pSource = NULL;
   (void)streamTagLookupEquality(pNode, &pColumn, &pSource);
   SStreamTagLookupEntry entry = {.data = {.colId = pColumn->colId, .bytes = pColumn->node.resType.bytes},
-                                 .type = pColumn->node.resType};
+                                 .type = pColumn->node.resType,
+                                 .nullSafe = fmIsStreamTagPartitionEquality((const SOperatorNode*)pNode)};
   int32_t               code = nodesCloneNode(pSource, &entry.pSource);
   if (code != TSDB_CODE_SUCCESS) goto _exit;
   if (nodeType(entry.pSource) == QUERY_NODE_FUNCTION) {
@@ -3438,7 +3460,12 @@ int32_t streamTagLookupBind(SStreamTagLookupPlan* pPlan, SStreamRuntimeFuncInfo*
   // rewrite does, so a NULL in one entry cannot hide another entry's bind error.
   for (int32_t i = 0; i < taosArrayGetSize(pPlan->pEntries); ++i) {
     SStreamTagLookupEntry* pEntry = taosArrayGet(pPlan->pEntries, i);
-    if (!tagFilterValueFits(pEntry->type, (SValueNode*)pEntry->data.pValueNode)) return TSDB_CODE_SUCCESS;
+    const SValueNode* pValue = (const SValueNode*)pEntry->data.pValueNode;
+    if (pEntry->nullSafe && pValue->isNull && pEntry->data.colId > 0) {
+      qTrace("bind NULL stream TAG partition cache key, colId:%d", pEntry->data.colId);
+    } else if (!tagFilterValueFits(pEntry->type, pValue)) {
+      return TSDB_CODE_SUCCESS;
+    }
     int32_t code = encodeTagDataEntryKey(&pEntry->data, &pStart);
     if (code != TSDB_CODE_SUCCESS) return code;
   }
@@ -3533,6 +3560,7 @@ static int32_t getTableListImpl(void* pVnode, SScanPhysiNode* pScanNode, SNode* 
     bool      hasTagCond = (pTagCond != NULL);
     bool      canCacheTagEqCondFilter = false;
     bool      needStableTagCacheWarmup = false;
+    int64_t   stableCacheMissGeneration = 0;
     T_MD5_CTX context = {0};
 
     // A TAG of a virtual super table may be a ref (`TAGS (... from db.tb.tag)`) whose value
@@ -3648,7 +3676,8 @@ static int32_t getTableListImpl(void* pVnode, SScanPhysiNode* pScanNode, SNode* 
         QUERY_CHECK_CODE(code, lino, end);
 
         PlaceHolderContext ctx = {.code = TSDB_CODE_SUCCESS,
-                                  .pStreamRuntimeInfo = (SStreamRuntimeFuncInfo*)pStreamInfo};
+                                  .pStreamRuntimeInfo = (SStreamRuntimeFuncInfo*)pStreamInfo,
+                                  .useNullSafeTagEquality = true};
         nodesRewriteExpr(&tmp, replacePlaceHolderColumn, (void*)&ctx);
         if (TSDB_CODE_SUCCESS != ctx.code) {
           nodesDestroyNode(tmp);
@@ -3677,7 +3706,7 @@ static int32_t getTableListImpl(void* pVnode, SScanPhysiNode* pScanNode, SNode* 
       }
       code = pStorageAPI->metaFn.getStableCachedTableList(pVnode, pScanNode->suid, pTagCondKey, tagCondKeyLen,
                                                           context.digest, tListLen(context.digest), pUidList, &acquired,
-                                                          &needStableTagCacheWarmup);
+                                                          &needStableTagCacheWarmup, &stableCacheMissGeneration);
       QUERY_CHECK_CODE(code, lino, end);
 
       if (!acquired && needStableTagCacheWarmup && pStorageAPI->metaFn.warmupStableCachedTableList != NULL) {
@@ -3694,7 +3723,9 @@ static int32_t getTableListImpl(void* pVnode, SScanPhysiNode* pScanNode, SNode* 
         code = nodesCloneNode((SNode*)pTagCond, &tmp);
         QUERY_CHECK_CODE(code, lino, end);
 
-        PlaceHolderContext ctx = {.code = TSDB_CODE_SUCCESS, .pStreamRuntimeInfo = (SStreamRuntimeFuncInfo*)pStreamInfo};
+        PlaceHolderContext ctx = {.code = TSDB_CODE_SUCCESS,
+                                  .pStreamRuntimeInfo = (SStreamRuntimeFuncInfo*)pStreamInfo,
+                                  .useNullSafeTagEquality = true};
         nodesRewriteExpr(&tmp, replacePlaceHolderColumn, (void*)&ctx);
         if (TSDB_CODE_SUCCESS != ctx.code) {
           nodesDestroyNode(tmp);
@@ -3829,14 +3860,15 @@ static int32_t getTableListImpl(void* pVnode, SScanPhysiNode* pScanNode, SNode* 
         pTagColIds = taosArrayDup(key.pTagColIds, NULL);
         QUERY_CHECK_NULL(pTagColIds, code, lino, end, terrno);
       }
-      code =
-          pStorageAPI->metaFn.putStableCachedTableList(pVnode, pScanNode->suid, pTagCondKey, tagCondKeyLen,
-                                                       context.digest, tListLen(context.digest), pUidList, &pTagColIds);
+      bool cacheable = false;
+      code = pStorageAPI->metaFn.putStableCachedTableList(
+          pVnode, pScanNode->suid, pTagCondKey, tagCondKeyLen, context.digest, tListLen(context.digest), pUidList,
+          &pTagColIds, stableCacheMissGeneration, &cacheable);
       QUERY_CHECK_CODE(code, lino, end);
 
       if (digest != NULL) {
-        digest[0] = 1;
-        memcpy(digest + 1, context.digest, tListLen(context.digest));
+        digest[0] = cacheable ? 1 : TB_GROUP_DIGEST_NO_CACHE;
+        if (cacheable) memcpy(digest + 1, context.digest, tListLen(context.digest));
       }
     } else if (!bypassTagFilterCache && tsTagFilterCache) {
       qInfo("%s, suid:%" PRIu64 ", add uid list to normal tag filter cache, "
@@ -7651,6 +7683,32 @@ end:
   return code;
 }
 
+typedef struct {
+  const SArray* pValues;
+  bool          found;
+} SNullTagPartitionBinding;
+
+static EDealRes findNullTagPartitionBinding(SNode* pNode, void* pContext) {
+  if (nodeType(pNode) != QUERY_NODE_OPERATOR || !fmIsStreamTagPartitionEquality((const SOperatorNode*)pNode)) {
+    return DEAL_RES_CONTINUE;
+  }
+
+  const SOperatorNode* pOp = (const SOperatorNode*)pNode;
+  const SFunctionNode* pPlaceholder =
+      (const SFunctionNode*)(nodeType(pOp->pLeft) == QUERY_NODE_FUNCTION ? pOp->pLeft : pOp->pRight);
+  const SValueNode* pIndex = (const SValueNode*)nodesListGetNode(pPlaceholder->pParameterList, 1);
+  if (pIndex == NULL || nodeType(pIndex) != QUERY_NODE_VALUE) return DEAL_RES_CONTINUE;
+
+  SNullTagPartitionBinding* pBinding = pContext;
+  int64_t                   index = pIndex->datum.i;
+  if (index <= 0 || index > (int64_t)taosArrayGetSize(pBinding->pValues)) return DEAL_RES_CONTINUE;
+  const SStreamGroupValue* pValue = taosArrayGet(pBinding->pValues, index - 1);
+  if (pValue == NULL || !pValue->isNull) return DEAL_RES_CONTINUE;
+
+  pBinding->found = true;
+  return DEAL_RES_END;
+}
+
 static int32_t createNonStreamScanTableListInfo(SScanPhysiNode* pScanNode, SNodeList* pGroupTags, bool groupSort,
                                                 SReadHandle* pHandle, STableListInfo* pTableListInfo, SNode* pTagCond,
                                                 SNode* pTagIndexCond, SExecTaskInfo* pTaskInfo, SHashObj* groupIdMap,
@@ -7686,6 +7744,17 @@ static int32_t createNonStreamScanTableListInfo(SScanPhysiNode* pScanNode, SNode
   if (numOfTables == 0) {
     qDebug("no table qualified for query, %s", idStr);
     return TSDB_CODE_SUCCESS;
+  }
+
+  const SStreamRuntimeFuncInfo* pRuntime = GET_STM_RTINFO(pTaskInfo);
+  if (tsTagFilterCache && pGroupTags != NULL && groupIdMap == NULL && digest[0] != TB_GROUP_DIGEST_NO_CACHE &&
+      pRuntime != NULL && pRuntime->pStreamPartColVals != NULL && pTagCond != NULL) {
+    SNullTagPartitionBinding binding = {.pValues = pRuntime->pStreamPartColVals};
+    nodesWalkExpr(pTagCond, findNullTagPartitionBinding, &binding);
+    if (binding.found) {
+      digest[0] = TB_GROUP_DIGEST_NO_CACHE;
+      qDebug("%s bypass table-group cache for NULL stream TAG partition, suid:%" PRIu64, idStr, pScanNode->suid);
+    }
   }
 
   code = buildGroupIdMapForAllTables(pTableListInfo, pHandle, pScanNode, pGroupTags, groupSort, digest,

@@ -44,6 +44,7 @@ typedef struct STagFilterResEntry {
 typedef struct STagCondFilterEntry {
   SArray*   pColIds;   // SArray<col_id_t>
   SHashObj* set;       // SHashObj<digest, SArray<uid>>
+  int64_t   warmingGeneration;
   uint32_t  hitTimes;  // queried times for current tag filter condition
   bool      prewarmed;
   bool      warming;
@@ -729,7 +730,7 @@ static int32_t addCachedUidListToArray(SArray* pList, SHashObj* pSet, const uint
 
 int32_t metaStableTagFilterCacheGet(void* pVnode, tb_uid_t suid, const uint8_t* pTagCondKey, int32_t tagCondKeyLen,
                                     const uint8_t* pKey, int32_t keyLen, SArray* pList1, bool* acquireRes,
-                                    bool* needWarmup) {
+                                    bool* needWarmup, int64_t* pMissGeneration) {
   int32_t code = TSDB_CODE_SUCCESS;
   int32_t lino = 0;
   bool    locked = false;
@@ -767,6 +768,11 @@ int32_t metaStableTagFilterCacheGet(void* pVnode, tb_uid_t suid, const uint8_t* 
     goto _end;
   }
 
+  if (metaHasPendingTxnEntries(pMeta)) {
+    metaDebug("vgId:%d, suid:%" PRIu64 " bypass stable tag filter cache during pending transaction", vgId, suid);
+    goto _end;
+  }
+
   code = addCachedUidListToArray(pList1, (*pFilterEntry)->set, pKey, keyLen, (*pFilterEntry)->prewarmed, acquireRes);
   TSDB_CHECK_CODE(code, lino, _end);
 
@@ -793,6 +799,9 @@ int32_t metaStableTagFilterCacheGet(void* pVnode, tb_uid_t suid, const uint8_t* 
   }
 
 _end:
+  if (code == TSDB_CODE_SUCCESS && !*acquireRes && pMissGeneration != NULL) {
+    *pMissGeneration = atomic_load_64(&pMeta->tableEntryGen);
+  }
   if (TSDB_CODE_SUCCESS != code) {
     metaError("vgId:%d, %s failed at %s:%d since %s",
       vgId, __func__, __FILE__, lino, tstrerror(code));
@@ -1058,11 +1067,11 @@ static int32_t calcDigestUidMapPayloadLen(SHashObj* pDigestUidMap, int64_t* pPay
   return code;
 }
 
-static int32_t buildTagDataEntryKey(const SArray* pColIds, const STag* pTag, const SSchemaWrapper* pTagScheam,
-                                    T_MD5_CTX* pContext, bool* pHasNull);
+static int32_t buildTagDataEntryKey(const SArray* pColIds, const STag* pTag, const SSchemaWrapper* pTagSchema,
+                                   T_MD5_CTX* pContext);
 
 static int32_t rebuildTagDigestUidMap(void* pVnode, uint64_t suid, const SArray* pTagColIds,
-                                      SHashObj** ppDigestUidMap) {
+                                      int64_t generation, SHashObj** ppDigestUidMap) {
   int32_t      code = TSDB_CODE_SUCCESS;
   int32_t      lino = 0;
   SMetaReader  mr = {0};
@@ -1095,18 +1104,16 @@ static int32_t rebuildTagDigestUidMap(void* pVnode, uint64_t suid, const SArray*
     ++batchTables;
 
     T_MD5_CTX context = {0};
-    bool      hasNull = false;
-    code = buildTagDataEntryKey(pTagColIds, (STag*)pCur->pVal, &mr.me.stbEntry.schemaTag, &context, &hasNull);
+    code = buildTagDataEntryKey(pTagColIds, (STag*)pCur->pVal, &mr.me.stbEntry.schemaTag, &context);
     TSDB_CHECK_CODE(code, lino, _end);
 
-    // The resulting map may mix batches. This stale snapshot is accepted in exchange for bounded lock hold time.
     if (batchTables >= STABLE_TAG_FILTER_WARMUP_BATCH_TABLES) {
       metaPauseCtbCursor(pCur);
       metaULock(pMeta);
       metaRLock(pMeta);
-      if (metaHasPendingTxnEntries(pMeta)) {
+      if (generation != atomic_load_64(&pMeta->tableEntryGen) || metaHasPendingTxnEntries(pMeta)) {
         metaDebug("vgId:%d, suid:%" PRIu64
-                  " abort stable tag filter cache warmup because pending transaction appeared",
+                  " discard stable tag filter cache warmup after metadata changed",
                   TD_VID(pMeta->pVnode), suid);
         goto _end;
       }
@@ -1115,10 +1122,6 @@ static int32_t rebuildTagDigestUidMap(void* pVnode, uint64_t suid, const SArray*
       batchTables = 0;
       metaDebug("vgId:%d, suid:%" PRIu64 " stable tag filter cache warmup yielded meta read lock",
                 TD_VID(pMeta->pVnode), suid);
-    }
-
-    if (hasNull) {
-      continue;
     }
 
     SArray** ppUidArray = (SArray**)taosHashGet(pDigestUidMap, context.digest, tListLen(context.digest));
@@ -1157,6 +1160,7 @@ int32_t metaWarmupStableTagFilterCache(void* pVnode, uint64_t suid, const void* 
   bool    locked = false;
   bool    warmingSet = false;
   bool    shouldBuild = false;
+  int64_t generation = 0;
   SMeta*  pMeta = ((SVnode*)pVnode)->pMeta;
   int32_t vgId = TD_VID(pMeta->pVnode);
 
@@ -1194,6 +1198,8 @@ int32_t metaWarmupStableTagFilterCache(void* pVnode, uint64_t suid, const void* 
     code = addCachedUidListToArray(pList, (*pFilterEntry)->set, pKey, keyLen, true, acquireRes);
     TSDB_CHECK_CODE(code, lino, _end_unlock);
   } else if (!(*pFilterEntry)->warming && !(*pFilterEntry)->skipWarmup) {
+    generation = atomic_load_64(&pMeta->tableEntryGen);
+    (*pFilterEntry)->warmingGeneration = generation;
     (*pFilterEntry)->warming = true;
     warmingSet = true;
     shouldBuild = true;
@@ -1214,7 +1220,7 @@ _end_unlock:
     goto _end;
   }
 
-  code = rebuildTagDigestUidMap(pVnode, suid, pTagColIds, &pDigestUidMap);
+  code = rebuildTagDigestUidMap(pVnode, suid, pTagColIds, generation, &pDigestUidMap);
   TSDB_CHECK_CODE(code, lino, _end);
   if (pDigestUidMap == NULL) {
     goto _end;
@@ -1282,7 +1288,7 @@ _end:
       if (pTagConds != NULL) {
         STagCondFilterEntry** pFilterEntry =
             (STagCondFilterEntry**)taosHashGet((*pTagConds)->set, pTagCondKey, tagCondKeyLen);
-        if (pFilterEntry != NULL) {
+        if (pFilterEntry != NULL && (*pFilterEntry)->warmingGeneration == generation) {
           (*pFilterEntry)->warming = false;
         }
       }
@@ -1298,13 +1304,22 @@ _end:
 }
 
 int32_t metaStableTagFilterCachePut(void* pVnode, uint64_t suid, const void* pTagCondKey, int32_t tagCondKeyLen,
-                                    const void* pKey, int32_t keyLen, SArray* pUidList, SArray** pTagColIds) {
+                                    const void* pKey, int32_t keyLen, SArray* pUidList, SArray** pTagColIds,
+                                    int64_t missGeneration, bool* pCacheable) {
   int32_t code = TSDB_CODE_SUCCESS;
   int32_t lino = 0;
   bool    locked = false;
   bool    inserted = false;
   SMeta*  pMeta = ((SVnode*)pVnode)->pMeta;
   int32_t vgId = TD_VID(pMeta->pVnode);
+
+  *pCacheable = false;
+  metaRLock(pMeta);
+  if (missGeneration != atomic_load_64(&pMeta->tableEntryGen) || metaHasPendingTxnEntries(pMeta)) {
+    metaDebug("vgId:%d, suid:%" PRIu64 " discard stable tag filter cache fill after metadata changed", vgId, suid);
+    metaULock(pMeta);
+    return TSDB_CODE_SUCCESS;
+  }
 
   SHashObj*       pTableEntry = pMeta->pCache->sStableTagFilterResCache.pTableEntry;
   TdThreadRwlock* pRwlock = &pMeta->pCache->sStableTagFilterResCache.rwlock;
@@ -1378,6 +1393,8 @@ _end:
     }
   }
 
+  *pCacheable = code == TSDB_CODE_SUCCESS;
+  metaULock(pMeta);
   return code;
 }
 
@@ -1431,33 +1448,26 @@ static int32_t getTagColSize(
   return 0;
 }
 
-static int32_t buildTagDataEntryKey(const SArray* pColIds, const STag* pTag, const SSchemaWrapper* pTagScheam,
-                                    T_MD5_CTX* pContext, bool* pHasNull) {
+static int32_t buildTagDataEntryKey(const SArray* pColIds, const STag* pTag, const SSchemaWrapper* pTagSchema,
+                                   T_MD5_CTX* pContext) {
   int32_t code = TSDB_CODE_SUCCESS;
   int32_t lino = 0;
   int32_t keyLen = 0;
   char* pKey = NULL;
-  *pHasNull = false;
   // get length first
   for (int32_t i = 0; i < taosArrayGetSize(pColIds); i++) {
     STagVal pTagValue = {.cid = *(col_id_t*)taosArrayGet(pColIds, i)};
-    int32_t colSize = getTagColSize(pTagScheam->pSchema, pTagScheam->nCols, pTagValue.cid);
+    int32_t colSize = getTagColSize(pTagSchema->pSchema, pTagSchema->nCols, pTagValue.cid);
     code = colSize > 0 ? TSDB_CODE_SUCCESS : TSDB_CODE_NOT_FOUND;
     QUERY_CHECK_CODE(code, lino, _end);
-    if (tTagGet(pTag, &pTagValue)) {
-      keyLen += sizeof(col_id_t);
+    keyLen += sizeof(col_id_t);
+    if (tTagGet(pTag, &pTagValue) && pTagValue.type != TSDB_DATA_TYPE_NULL) {
       if (IS_VAR_DATA_TYPE(pTagValue.type)) {
         keyLen += sizeof(pTagValue.nData) + pTagValue.nData;
       } else {
         keyLen += tDataTypes[pTagValue.type].bytes;
       }
-    } else {
-      // NULL TAGs cannot match this family's equality predicates.
-      *pHasNull = true;
     }
-  }
-  if (*pHasNull) {
-    goto _end;
   }
 
   pKey = taosMemoryCalloc(1, keyLen);
@@ -1470,25 +1480,21 @@ static int32_t buildTagDataEntryKey(const SArray* pColIds, const STag* pTag, con
   char* pStart = pKey;
   for (int32_t i = 0; i < taosArrayGetSize(pColIds); i++) {
     STagVal pTagValue = {.cid = *(col_id_t*)taosArrayGet(pColIds, i)};
-    if (tTagGet(pTag, &pTagValue)) {
-      // copy cid
-      memcpy(pStart, &pTagValue.cid, sizeof(col_id_t));
-      pStart += sizeof(col_id_t);
-      // copy value
-      if (IS_VAR_DATA_TYPE(pTagValue.type) && pTagValue.pData != NULL) {
+    bool      isNull = !tTagGet(pTag, &pTagValue) || pTagValue.type == TSDB_DATA_TYPE_NULL;
+    col_id_t  keyColId = isNull ? -pTagValue.cid : pTagValue.cid;
+    memcpy(pStart, &keyColId, sizeof(keyColId));
+    pStart += sizeof(keyColId);
+    if (!isNull) {
+      if (IS_VAR_DATA_TYPE(pTagValue.type)) {
         // Match query keys: actual lengths delimit values independently of TAG schema widths.
         memcpy(pStart, &pTagValue.nData, sizeof(pTagValue.nData));
         pStart += sizeof(pTagValue.nData);
-        memcpy(pStart, pTagValue.pData, pTagValue.nData);
+        if (pTagValue.nData > 0) memcpy(pStart, pTagValue.pData, pTagValue.nData);
         pStart += pTagValue.nData;
       } else {
         memcpy(pStart, &pTagValue.i64, tDataTypes[pTagValue.type].bytes);
         pStart += tDataTypes[pTagValue.type].bytes;
       }
-    } else {
-      // tag value not found
-      code = TSDB_CODE_NOT_FOUND;
-      QUERY_CHECK_CODE(code, lino, _end);
     }
   }
 
@@ -1502,125 +1508,125 @@ _end:
   return code;
 }
 
-// remove the dropped table uid from all cache entries
-// pDroppedTable is the dropped child table meta entry
-int32_t metaStableTagFilterCacheUpdateUid(SMeta* pMeta,
-  const SMetaEntry* pChildTable, const SMetaEntry* pSuperTable,
-  ETagFilterCacheAction action) {
-  if (pMeta == NULL || pChildTable == NULL || pSuperTable == NULL) {
-    return TSDB_CODE_INVALID_PARA;
-  }
+static int32_t updateStableTagFilterCacheUidLocked(SMeta* pMeta, STagConds* pTagConds,
+                                                   const SMetaEntry* pChildTable, const SMetaEntry* pSuperTable,
+                                                   ETagFilterCacheAction action) {
   int32_t   lino = 0;
   int32_t   code = TSDB_CODE_SUCCESS;
-  bool                  locked = false;
   tb_uid_t              suid = pChildTable->ctbEntry.suid;
-  STagConds**           pTagConds = NULL;
   STagCondFilterEntry** ppFilterEntry = NULL;
-  SHashObj* pTableEntry = pMeta->pCache->sStableTagFilterResCache.pTableEntry;
-  TdThreadRwlock* pRwlock = &pMeta->pCache->sStableTagFilterResCache.rwlock;
+  while ((ppFilterEntry = taosHashIterate(pTagConds->set, ppFilterEntry)) != NULL) {
+    STagCondFilterEntry* pFilterEntry = *ppFilterEntry;
+    T_MD5_CTX context = {0};
+    code = buildTagDataEntryKey(pFilterEntry->pColIds, (STag*)pChildTable->ctbEntry.pTags,
+                                &pSuperTable->stbEntry.schemaTag, &context);
+    TSDB_CHECK_CODE(code, lino, _end);
 
-  code = taosThreadRwlockWrlock(pRwlock);
-  TSDB_CHECK_CODE(code, lino, _end);
-  locked = true;
+    SArray** pArray = taosHashGet(pFilterEntry->set, context.digest, tListLen(context.digest));
+    if (action == STABLE_TAG_FILTER_CACHE_DROP_TABLE) {
+      if (pArray == NULL) continue;
+      for (int32_t i = 0; i < taosArrayGetSize(*pArray); i++) {
+        uint64_t uid = *(uint64_t*)taosArrayGet(*pArray, i);
+        if (uid == pChildTable->uid) {
+          taosArrayRemove(*pArray, i);
+          break;
+        }
+      }
+    } else if (pArray != NULL) {
+      TSDB_CHECK_NULL(taosArrayPush(*pArray, &pChildTable->uid), code, lino, _end, terrno);
+    } else if (pFilterEntry->prewarmed) {
+      SArray* pUidArray = taosArrayInit(4, sizeof(uint64_t));
+      TSDB_CHECK_NULL(pUidArray, code, lino, _end, terrno);
 
-  pTagConds = (STagConds**)taosHashGet(pTableEntry, &suid, sizeof(tb_uid_t));
-  if (pTagConds != NULL) {
-    while ((ppFilterEntry = taosHashIterate((*pTagConds)->set, ppFilterEntry))) {
-      STagCondFilterEntry* pFilterEntry = *ppFilterEntry;
-      // rebuild the tagCondKey and check existence
-      SArray* pColIds = pFilterEntry->pColIds;
-      // rebuild the tagCondFilterKey
-      int32_t keyLen = 0;
-      char*   pKey = NULL;
-      T_MD5_CTX context = {0};
-      bool      hasNull = false;
-      code = buildTagDataEntryKey(pColIds, (STag*)pChildTable->ctbEntry.pTags, &pSuperTable->stbEntry.schemaTag,
-                                  &context, &hasNull);
-      if (code != TSDB_CODE_SUCCESS) {
-        metaError("vgId:%d, suid:%" PRIu64 " failed to build tag condition"
-          " key for dropped table uid:%" PRIu64 " since %s",
-          TD_VID(pMeta->pVnode), suid, pChildTable->uid, tstrerror(code));
+      if (taosArrayPush(pUidArray, &pChildTable->uid) == NULL) {
+        code = terrno;
+        lino = __LINE__;
+        taosArrayDestroy(pUidArray);
         goto _end;
       }
-      if (hasNull) {
-        continue;
-      }
 
-      SArray** pArray = (SArray**)taosHashGet(
-        pFilterEntry->set, context.digest, tListLen(context.digest));
-      if (pArray != NULL) {
-        // check and remove the dropped table uid from the array
-        // TODO(Tony Zhang): optimize this scan
-        if (action == STABLE_TAG_FILTER_CACHE_DROP_TABLE) {
-          for (int32_t i = 0; i < taosArrayGetSize(*pArray); i++) {
-            uint64_t uid = *(uint64_t*)taosArrayGet(*pArray, i);
-            if (uid == pChildTable->uid) {
-              taosArrayRemove(*pArray, i);
-              metaDebug("vgId:%d, suid:%" PRIu64
-                " removed dropped table uid:%" PRIu64
-                " from stable tag filter cache",
-                TD_VID(pMeta->pVnode), suid, pChildTable->uid);
-              break;
-            } 
-          }
-        } else {
-          // STABLE_TAG_FILTER_CACHE_ADD_TABLE
-          TSDB_CHECK_NULL(taosArrayPush(*pArray, &pChildTable->uid), code, lino, _end, terrno);
-        }
-      } else if (action == STABLE_TAG_FILTER_CACHE_ADD_TABLE &&
-                 pFilterEntry->prewarmed) {
-        SArray* pUidArray = taosArrayInit(4, sizeof(uint64_t));
-        TSDB_CHECK_NULL(pUidArray, code, lino, _end, terrno);
+      code = taosHashPut(pFilterEntry->set, context.digest, tListLen(context.digest), &pUidArray, POINTER_BYTES);
+      if (code != TSDB_CODE_SUCCESS) taosArrayDestroy(pUidArray);
+      TSDB_CHECK_CODE(code, lino, _end);
 
-        if (taosArrayPush(pUidArray, &pChildTable->uid) == NULL) {
-          code = terrno;
-          lino = __LINE__;
-          taosArrayDestroy(pUidArray);
-          goto _end;
-        }
-
-        code = taosHashPut(pFilterEntry->set, context.digest,
-                           tListLen(context.digest), &pUidArray,
-                           POINTER_BYTES);
-        if (code != TSDB_CODE_SUCCESS) {
-          taosArrayDestroy(pUidArray);
-        }
-        TSDB_CHECK_CODE(code, lino, _end);
-
-        (*pTagConds)->numTagDataEntries += 1;
-        pMeta->pCache->sStableTagFilterResCache.numTagDataEntries += 1;
-      }
+      pTagConds->numTagDataEntries += 1;
+      pMeta->pCache->sStableTagFilterResCache.numTagDataEntries += 1;
     }
   }
 
 _end:
   if (TSDB_CODE_SUCCESS != code) {
-    // A failed maintenance operation makes both cached UID lists and empty hits unreliable.
-    if (pTagConds != NULL) {
-      taosHashCancelIterate((*pTagConds)->set, ppFilterEntry);
-      pMeta->pCache->sStableTagFilterResCache.numTagDataEntries -= (*pTagConds)->numTagDataEntries;
-      int32_t removeCode = taosHashRemove(pTableEntry, &suid, sizeof(tb_uid_t));
-      if (removeCode != TSDB_CODE_SUCCESS) {
-        metaError("vgId:%d, suid:%" PRIu64 " failed to invalidate stable tag filter cache since %s",
-                  TD_VID(pMeta->pVnode), suid, tstrerror(removeCode));
-      }
-    }
-    metaError("vgId:%d, %s failed at %s:%d since %s",
-      TD_VID(pMeta->pVnode), __func__, __FILE__, lino, tstrerror(code));
-  } else {
-    metaDebug(
-      "vgId:%d, suid:%" PRIu64 " update table uid:%" PRIu64
-      " in stable tag filter cache, action:%d",
-      TD_VID(pMeta->pVnode),
-      pChildTable->ctbEntry.suid, pChildTable->uid, action);
-  }
-  if (locked) {
-    int32_t unlockCode = taosThreadRwlockUnlock(pRwlock);
-    if (TSDB_CODE_SUCCESS != unlockCode && TSDB_CODE_SUCCESS == code) {
-      code = unlockCode;
-    }
+    taosHashCancelIterate(pTagConds->set, ppFilterEntry);
+    metaError("vgId:%d, suid:%" PRIu64 " failed to update uid:%" PRIu64
+              " in stable tag filter cache, action:%d, line:%d, reason:%s",
+              TD_VID(pMeta->pVnode), suid, pChildTable->uid, action, lino, tstrerror(code));
   }
   return code;
+}
+
+static int32_t updateStableTagFilterCacheUid(SMeta* pMeta, const SMetaEntry* pOldChild, const SMetaEntry* pNewChild,
+                                             const SMetaEntry* pSuperTable) {
+  const SMetaEntry* pChild = pNewChild != NULL ? pNewChild : pOldChild;
+  if (pMeta == NULL || pChild == NULL || pSuperTable == NULL) return TSDB_CODE_INVALID_PARA;
+
+  tb_uid_t suid = pChild->ctbEntry.suid;
+  SHashObj* pTableEntry = pMeta->pCache->sStableTagFilterResCache.pTableEntry;
+  TdThreadRwlock* pRwlock = &pMeta->pCache->sStableTagFilterResCache.rwlock;
+  int32_t code = taosThreadRwlockWrlock(pRwlock);
+  if (code != TSDB_CODE_SUCCESS) {
+    metaError("vgId:%d, suid:%" PRIu64 " failed to lock stable tag filter cache since %s",
+              TD_VID(pMeta->pVnode), suid, tstrerror(code));
+    return code;
+  }
+
+  STagConds** pTagConds = taosHashGet(pTableEntry, &suid, sizeof(suid));
+  if (pTagConds != NULL) {
+    if (pOldChild != NULL) {
+      code = updateStableTagFilterCacheUidLocked(pMeta, *pTagConds, pOldChild, pSuperTable,
+                                                 STABLE_TAG_FILTER_CACHE_DROP_TABLE);
+    }
+    if (code == TSDB_CODE_SUCCESS && pNewChild != NULL) {
+      code = updateStableTagFilterCacheUidLocked(pMeta, *pTagConds, pNewChild, pSuperTable,
+                                                 STABLE_TAG_FILTER_CACHE_ADD_TABLE);
+    }
+  }
+
+  if (code != TSDB_CODE_SUCCESS) {
+    // A failed maintenance operation makes both cached UID lists and empty hits unreliable.
+    int64_t numEntries = (*pTagConds)->numTagDataEntries;
+    int32_t removeCode = taosHashRemove(pTableEntry, &suid, sizeof(suid));
+    if (removeCode != TSDB_CODE_SUCCESS) {
+      metaError("vgId:%d, suid:%" PRIu64 " failed to invalidate stable tag filter cache since %s",
+                TD_VID(pMeta->pVnode), suid, tstrerror(removeCode));
+    } else {
+      pMeta->pCache->sStableTagFilterResCache.numTagDataEntries -= numEntries;
+      if (pOldChild != NULL && pNewChild != NULL) {
+        metaDebug("vgId:%d, suid:%" PRIu64 " invalidated stable tag filter cache after uid:%" PRIu64
+                  " replacement failed, reason:%s",
+                  TD_VID(pMeta->pVnode), suid, pChild->uid, tstrerror(code));
+        code = TSDB_CODE_SUCCESS;
+      }
+    }
+  } else {
+    metaDebug("vgId:%d, suid:%" PRIu64 " updated table uid:%" PRIu64
+              " in stable tag filter cache, remove old:%d, add new:%d",
+              TD_VID(pMeta->pVnode), suid, pChild->uid, pOldChild != NULL, pNewChild != NULL);
+  }
+  int32_t unlockCode = taosThreadRwlockUnlock(pRwlock);
+  return code == TSDB_CODE_SUCCESS ? unlockCode : code;
+}
+
+int32_t metaStableTagFilterCacheUpdateUid(SMeta* pMeta, const SMetaEntry* pChildTable, const SMetaEntry* pSuperTable,
+                                          ETagFilterCacheAction action) {
+  if (action == STABLE_TAG_FILTER_CACHE_DROP_TABLE) {
+    return updateStableTagFilterCacheUid(pMeta, pChildTable, NULL, pSuperTable);
+  }
+  return updateStableTagFilterCacheUid(pMeta, NULL, pChildTable, pSuperTable);
+}
+
+int32_t metaStableTagFilterCacheReplaceUid(SMeta* pMeta, const SMetaEntry* pOldChild, const SMetaEntry* pNewChild,
+                                           const SMetaEntry* pSuperTable) {
+  return updateStableTagFilterCacheUid(pMeta, pOldChild, pNewChild, pSuperTable);
 }
 
 int32_t metaStableTagFilterCacheDropTag(

@@ -175,12 +175,13 @@ int32_t  metaUidFilterCachePut(void *pVnode, uint64_t suid, const void *pKey, in
                                int32_t payloadLen, double selectivityRatio);
 int32_t  metaStableTagFilterCacheGet(void *pVnode, tb_uid_t suid, const uint8_t *pTagCondKey, int32_t tagCondKeyLen,
                                      const uint8_t *pKey, int32_t keyLen, SArray *pList, bool *acquired,
-                                     bool *needWarmup);
+                                     bool *needWarmup, int64_t *pMissGeneration);
 int32_t  metaWarmupStableTagFilterCache(void *pVnode, uint64_t suid, const void *pTagCondKey, int32_t tagCondKeyLen,
                                         const uint8_t *pKey, int32_t keyLen, const SArray *pTagColIds, SArray *pList,
                                         bool *acquired);
 int32_t  metaStableTagFilterCachePut(void *pVnode, uint64_t suid, const void *pTagCondKey, int32_t tagCondKeyLen,
-                                     const void *pKey, int32_t keyLen, SArray *pUidList, SArray **pTagColIds);
+                                     const void *pKey, int32_t keyLen, SArray *pUidList, SArray **pTagColIds,
+                                     int64_t missGeneration, bool *pCacheable);
 int32_t  metaStableTagFilterCacheDropSTable(SMeta *pMeta, tb_uid_t suid);
 typedef enum {
   STABLE_TAG_FILTER_CACHE_DROP_TABLE = 1,
@@ -189,6 +190,8 @@ typedef enum {
 int32_t metaStableTagFilterCacheUpdateUid(
   SMeta* pMeta, const SMetaEntry* pDroppedTable,
   const SMetaEntry* pSuperTable, ETagFilterCacheAction action);
+int32_t metaStableTagFilterCacheReplaceUid(SMeta* pMeta, const SMetaEntry* pOldChild,
+                                          const SMetaEntry* pNewChild, const SMetaEntry* pSuperTable);
 int32_t metaStableTagFilterCacheDropTag(
   SMeta* pMeta, tb_uid_t suid, col_id_t tagColId);
 tb_uid_t metaGetTableEntryUidByName(SMeta *pMeta, const char *name);

@@ -2984,14 +2984,7 @@ static int32_t metaHandleVirtualChildTableUpdateImpl(SMeta *pMeta, const SMetaHa
     metaErr(TD_VID(pMeta->pVnode), code);
   }
 
-  // update stable tag filter cache: drop old then add new
-  code = metaStableTagFilterCacheUpdateUid(
-    pMeta, pOldEntry, pSuperEntry, STABLE_TAG_FILTER_CACHE_DROP_TABLE);
-  if (TSDB_CODE_SUCCESS != code) {
-    metaErr(TD_VID(pMeta->pVnode), code);
-  }
-  code = metaStableTagFilterCacheUpdateUid(
-    pMeta, pEntry, pSuperEntry, STABLE_TAG_FILTER_CACHE_ADD_TABLE);
+  code = metaStableTagFilterCacheReplaceUid(pMeta, pOldEntry, pEntry, pSuperEntry);
   if (TSDB_CODE_SUCCESS != code) {
     metaErr(TD_VID(pMeta->pVnode), code);
   }
@@ -3034,14 +3027,7 @@ static int32_t metaHandleChildTableUpdateImpl(SMeta *pMeta, const SMetaHandlePar
     metaErr(TD_VID(pMeta->pVnode), code);
   }
 
-  // update stable tag filter cache: drop old then add new
-  code = metaStableTagFilterCacheUpdateUid(
-    pMeta, pOldEntry, pSuperEntry, STABLE_TAG_FILTER_CACHE_DROP_TABLE);
-  if (TSDB_CODE_SUCCESS != code) {
-    metaErr(TD_VID(pMeta->pVnode), code);
-  }
-  code = metaStableTagFilterCacheUpdateUid(
-    pMeta, pEntry, pSuperEntry, STABLE_TAG_FILTER_CACHE_ADD_TABLE);
+  code = metaStableTagFilterCacheReplaceUid(pMeta, pOldEntry, pEntry, pSuperEntry);
   if (TSDB_CODE_SUCCESS != code) {
     metaErr(TD_VID(pMeta->pVnode), code);
   }

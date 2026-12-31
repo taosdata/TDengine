@@ -1385,6 +1385,15 @@ bool fmIsStreamPesudoColVal(int32_t funcId) {
          funcMgtBuiltins[funcId].type == FUNCTION_TYPE_PLACEHOLDER_ROLLUP_TAG;
 }
 
+bool fmIsStreamTagPartitionEquality(const SOperatorNode* pOp) {
+  if (pOp->opType != OP_TYPE_EQUAL && pOp->opType != OP_TYPE_NULL_SAFE_EQUAL) return false;
+  const SNode* pColumn = nodeType(pOp->pLeft) == QUERY_NODE_COLUMN ? pOp->pLeft : pOp->pRight;
+  const SNode* pOther = pColumn == pOp->pLeft ? pOp->pRight : pOp->pLeft;
+  return nodeType(pColumn) == QUERY_NODE_COLUMN && ((const SColumnNode*)pColumn)->colType == COLUMN_TYPE_TAG &&
+         nodeType(pOther) == QUERY_NODE_FUNCTION &&
+         ((const SFunctionNode*)pOther)->funcType == FUNCTION_TYPE_PLACEHOLDER_COLUMN;
+}
+
 int32_t fmGetStreamPesudoFuncEnv(int32_t funcId, SNodeList* pParamNodes, SFuncExecEnv *pEnv) {
   if (NULL == pParamNodes || pParamNodes->length < 1) {
     uError("invalid stream pesudo func param list %p", pParamNodes);

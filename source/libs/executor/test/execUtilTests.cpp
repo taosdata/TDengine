@@ -7844,7 +7844,7 @@ struct StableTagFilterWarmupMock {
 
 int32_t mockGetStableCachedTableList(void *pVnode, tb_uid_t suid, const uint8_t *pTagCondKey, int32_t tagCondKeyLen,
                                      const uint8_t *pKey, int32_t keyLen, SArray *pList, bool *acquired,
-                                     bool *needWarmup) {
+                                     bool *needWarmup, int64_t *missGeneration) {
   (void)suid;
   (void)pTagCondKey;
   (void)tagCondKeyLen;
@@ -7857,6 +7857,7 @@ int32_t mockGetStableCachedTableList(void *pVnode, tb_uid_t suid, const uint8_t 
   pMock->getCacheCalls += 1;
   if (pMock->lookupCode != 0) return pMock->lookupCode;
   *acquired = false;
+  *missGeneration = 123;
   if (needWarmup != nullptr) {
     *needWarmup = !pMock->warmed;
   }
@@ -7912,8 +7913,11 @@ int32_t mockGetTableTags(void *pVnode, uint64_t suid, SArray *uidList, int64_t t
 }
 
 int32_t mockPutStableCachedTableList(void *pVnode, uint64_t suid, const void *pTagCondKey, int32_t tagCondKeyLen,
-                                     const void *pKey, int32_t keyLen, SArray *pUidList, SArray **pTagColIds) {
+                                     const void *pKey, int32_t keyLen, SArray *pUidList, SArray **pTagColIds,
+                                     int64_t missGeneration, bool *cacheable) {
   auto *mock = static_cast<StableTagFilterWarmupMock *>(pVnode);
+  EXPECT_EQ(123, missGeneration);
+  *cacheable = mock->putCode == TSDB_CODE_SUCCESS;
   ++mock->putCalls;
   mock->lastPutColumns = *pTagColIds;
   if (mock->consumePutColumns) {
@@ -12127,7 +12131,7 @@ TEST(execUtilTest, stableTagFilterCacheKeepsAdjacentFloatingPointMatches) {
     SStorageAPI api = {};
     // A fully populated byte-keyed map has no entry for the adjacent query value.
     api.metaFn.getStableCachedTableList = [](void *, tb_uid_t, const uint8_t *, int32_t, const uint8_t *, int32_t,
-                                             SArray *, bool *acquired, bool *needWarmup) -> int32_t {
+                                             SArray *, bool *acquired, bool *needWarmup, int64_t *) -> int32_t {
       *acquired = true;
       *needWarmup = false;
       return TSDB_CODE_SUCCESS;
@@ -13344,20 +13348,140 @@ TEST_F(DimensionScanPreparationTest, RechecksNullAndCacheDisableWithoutFreezingE
   const std::string text = "P001";
   textGroup(text);
   ASSERT_EQ(0, reset());
+  const std::string nonNullKey(reinterpret_cast<const char *>(metadata.lastKey), sizeof(metadata.lastKey));
   group()->isNull = true;
+  metadata.uids = {7006};
   EXPECT_EQ(0, reset());
-  EXPECT_EQ(1, metadata.getCacheCalls);
-  EXPECT_EQ(0, taosArrayGetSize(scanInfo.base.pTableListInfo->pTableList));
+  EXPECT_EQ(2, metadata.getCacheCalls);
+  EXPECT_NE(nonNullKey, std::string(reinterpret_cast<const char *>(metadata.lastKey), sizeof(metadata.lastKey)));
+  ASSERT_EQ(1, taosArrayGetSize(scanInfo.base.pTableListInfo->pTableList));
+  EXPECT_EQ(7006, static_cast<STableKeyInfo *>(taosArrayGet(scanInfo.base.pTableListInfo->pTableList, 0))->uid);
   textGroup(text);
   tsStableTagFilterCache = 0;
   EXPECT_EQ(0, reset());
-  EXPECT_EQ(1, metadata.getCacheCalls);
+  EXPECT_EQ(2, metadata.getCacheCalls);
   EXPECT_EQ(0, taosArrayGetSize(scanInfo.base.pTableListInfo->pTableList));
   tsStableTagFilterCache = 1;
   metadata.uids = {7007};
   EXPECT_EQ(0, reset());
-  EXPECT_EQ(2, metadata.getCacheCalls);
+  EXPECT_EQ(3, metadata.getCacheCalls);
   EXPECT_EQ(7007, static_cast<STableKeyInfo *>(taosArrayGet(scanInfo.base.pTableListInfo->pTableList, 0))->uid);
+}
+
+class DimensionScanNullPartitionTest : public DimensionScanPreparationTest,
+                                       public testing::WithParamInterface<EOperatorType> {};
+
+TEST_P(DimensionScanNullPartitionTest, DoesNotReuseStaleGroupedTableList) {
+  reinterpret_cast<SOperatorNode *>(condition)->opType = GetParam();
+  struct GroupCacheMock : StableTagFilterWarmupMock {
+    SArray *grouped = nullptr;
+    int32_t reads = 0;
+    int32_t writes = 0;
+    ~GroupCacheMock() { taosArrayDestroy(grouped); }
+  } cache;
+  scanInfo.base.readHandle.vnode = &cache;
+  cache.warmed = true;
+  group()->isNull = true;
+  tsTagFilterCache = 1;
+  SNodeList *groupTags = nullptr;
+  ASSERT_EQ(0, nodesListMakeStrictAppend(&groupTags, makeTagColumn(4, TSDB_DATA_TYPE_INT, sizeof(int32_t))));
+  std::unique_ptr<SNodeList, decltype(&nodesDestroyList)> groupTagsOwner(groupTags, nodesDestroyList);
+  scanNode.pGroupTags = groupTags;
+  auto &meta = task.storageAPI.metaFn;
+  meta.getTableTagsByUidVersion = mockGetTableTagsByUidVersion;
+  meta.metaGetCachedTbGroup = [](void *vnode, tb_uid_t, const uint8_t *, int32_t, SArray **out) -> int32_t {
+    auto *cache = static_cast<GroupCacheMock *>(vnode);
+    ++cache->reads;
+    *out = cache->grouped == nullptr ? nullptr : taosArrayDup(cache->grouped, nullptr);
+    return TSDB_CODE_SUCCESS;
+  };
+  meta.metaPutTbGroupToCache = [](void *vnode, uint64_t, const void *, int32_t, void *payload, int32_t) -> int32_t {
+    auto *cache = static_cast<GroupCacheMock *>(vnode);
+    ++cache->writes;
+    taosArrayDestroy(cache->grouped);
+    cache->grouped = static_cast<SArray *>(payload);
+    return TSDB_CODE_SUCCESS;
+  };
+
+  ASSERT_EQ(0, reset());
+  ASSERT_EQ(1, taosArrayGetSize(scanInfo.base.pTableListInfo->pTableList));
+  cache.uids.push_back(1002);
+  ASSERT_EQ(0, reset());
+  EXPECT_EQ(2, cache.getCacheCalls);
+  EXPECT_EQ(0, cache.reads);
+  EXPECT_EQ(0, cache.writes);
+  ASSERT_EQ(2, taosArrayGetSize(scanInfo.base.pTableListInfo->pTableList));
+  const uint64_t newUid = 1002;
+  EXPECT_NE(nullptr, taosHashGet(scanInfo.base.pTableListInfo->map, &newUid, sizeof(newUid)));
+
+  const std::string boundValue = "P001";
+  textGroup(boundValue);
+  ASSERT_EQ(0, reset());
+  EXPECT_EQ(3, cache.getCacheCalls);
+  EXPECT_EQ(1, cache.reads);
+  EXPECT_EQ(1, cache.writes);
+}
+
+INSTANTIATE_TEST_SUITE_P(Comparisons, DimensionScanNullPartitionTest,
+                         testing::Values(OP_TYPE_EQUAL, OP_TYPE_NULL_SAFE_EQUAL));
+
+TEST_F(DimensionScanPreparationTest, VcColsCachesNonNullPartitionTagSelection) {
+  const std::string boundValue = "P001";
+  textGroup(boundValue);
+  scanNode.scan.virtualStableScan = true;
+  toName(0, "db", TSDB_INS_TABLE_VC_COLS, &scanNode.scan.tableName);
+
+  struct LiteralCache {
+    int reads = 0;
+    int writes = 0;
+    int scans = 0;
+    std::string key;
+  } cache;
+  auto &meta = task.storageAPI.metaFn;
+  meta.isVirtualSuperTable = [](void *, tb_uid_t, int64_t) { return true; };
+  meta.getStreamLiteralTagGeneration = [](void *, int64_t, col_id_t, int64_t generation[2]) {
+    generation[0] = 1;
+    generation[1] = 2;
+    return true;
+  };
+  meta.getCachedTableList = [](void *vnode, tb_uid_t, const uint8_t *key, int32_t keyLen, SArray *,
+                               bool *acquired) -> int32_t {
+    auto *cache = static_cast<LiteralCache *>(vnode);
+    ++cache->reads;
+    *acquired = cache->key == std::string(reinterpret_cast<const char *>(key), keyLen);
+    return TSDB_CODE_SUCCESS;
+  };
+  meta.putCachedTableList = [](void *vnode, uint64_t, const void *key, int32_t keyLen, void *payload, int32_t bytes,
+                               double) -> int32_t {
+    auto *cache = static_cast<LiteralCache *>(vnode);
+    ++cache->writes;
+    cache->key.assign(static_cast<const char *>(key), keyLen);
+    EXPECT_EQ(sizeof(int32_t), bytes);
+    EXPECT_EQ(0, *static_cast<int32_t *>(payload));
+    taosMemoryFree(payload);
+    return TSDB_CODE_SUCCESS;
+  };
+  meta.getTableTags = [](void *vnode, uint64_t, SArray *, int64_t) -> int32_t {
+    ++static_cast<LiteralCache *>(vnode)->scans;
+    return TSDB_CODE_SUCCESS;
+  };
+
+  const auto oldEnabled = tsStreamVcColsCache;
+  const auto oldSize = tsStreamVcColsCacheSize;
+  tsStreamVcColsCache = 1;
+  tsStreamVcColsCacheSize = 64;
+  SReadHandle handle = {};
+  handle.vnode = &cache;
+  auto *tables = scanInfo.base.pTableListInfo;
+  for (int pass = 0; pass < 2; ++pass) {
+    EXPECT_EQ(0, createScanTableListInfo(&scanNode.scan, nullptr, false, &handle, tables, condition, nullptr,
+                                        &task, nullptr));
+  }
+  tsStreamVcColsCache = oldEnabled;
+  tsStreamVcColsCacheSize = oldSize;
+  EXPECT_EQ(2, cache.reads);
+  EXPECT_EQ(1, cache.writes);
+  EXPECT_EQ(1, cache.scans);
 }
 
 TEST_F(DimensionScanPreparationTest, PropagatesInitializationLookupAndMissingErrorsWithReleasedOwner) {
@@ -13736,11 +13860,23 @@ TEST_F(StreamTagLookupPlanTest, RechecksNullWidthAndType) {
   const std::string text = "P001";
   textGroup(text);
   group()->isNull = true;
-  compareLegacy(false);
+  compareLegacy();
+  SStreamTagLookupKey nullKey = {};
+  bool supported = false;
+  ASSERT_EQ(0, streamTagLookupBind(plan, &runtime, &nullKey, &supported));
+  ASSERT_TRUE(supported);
+  const std::string empty;
+  textGroup(empty);
+  compareLegacy();
+  SStreamTagLookupKey emptyKey = {};
+  ASSERT_EQ(0, streamTagLookupBind(plan, &runtime, &emptyKey, &supported));
+  ASSERT_TRUE(supported);
+  EXPECT_NE(0, memcmp(nullKey.digest, emptyKey.digest, sizeof(nullKey.digest)));
+  textGroup(text);
   group()->isNull = false;
   compareLegacy();
   group()->isNull = true;
-  compareLegacy(false);
+  compareLegacy();
   const std::string wide = "P0001";
   textGroup(wide);
   compareLegacy(false);
@@ -13748,7 +13884,7 @@ TEST_F(StreamTagLookupPlanTest, RechecksNullWidthAndType) {
   compareLegacy();
   group()->data.type = TSDB_DATA_TYPE_INT;
   SStreamTagLookupKey key = {};
-  bool                supported = true;
+  supported = true;
   EXPECT_EQ(TSDB_CODE_INTERNAL_ERROR, streamTagLookupBind(plan, &runtime, &key, &supported));
   EXPECT_FALSE(supported);
   textGroup(text);

@@ -695,6 +695,7 @@ int32_t fmGetStreamPesudoFuncEnv(int32_t funcId, SNodeList* pParamNodes, SFuncEx
 
 const void* fmGetStreamPesudoFuncVal(int32_t funcId, const SStreamRuntimeFuncInfo* pStreamRuntimeFuncInfo);
 bool        fmIsStreamPesudoColVal(int32_t funcId);
+bool        fmIsStreamTagPartitionEquality(const SOperatorNode* pOp);
 
 void fmGetStreamPesudoFuncValTbname(int32_t funcId, const SStreamRuntimeFuncInfo* pStreamRuntimeFuncInfo, void** data,
                                     int32_t* dataLen);
