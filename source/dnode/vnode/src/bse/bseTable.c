@@ -1240,14 +1240,14 @@ int32_t tableLoadBlock(TdFilePtr pFile, SBlkHandle *pHandle, SBlockWrapper *pBlk
   int32_t code = 0;
   int32_t lino = 0;
 
+  SBlockWrapper pHelp = {0};
+  uint8_t      *decryptBuf = NULL;
+
   code = blockWrapperResize(pBlkW, pHandle->size + 16);
   TSDB_CHECK_CODE(code, lino, _error);
 
   SBlock  *pBlk = pBlkW->data;
   uint8_t *pRead = (uint8_t *)pBlk;
-
-  SBlockWrapper pHelp = {0};
-  uint8_t      *decryptBuf = NULL;
 
   int64_t n = taosLSeekFile(pFile, pHandle->offset, SEEK_SET);
   if (n < 0) {
