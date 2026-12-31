@@ -43,6 +43,7 @@
 #include "version.h"
 
 #define CLIENT_CLEANUP_WAIT_TIMEOUT_MS 10000
+#define CLIENT_CLEANUP_WAIT_POLL_MS    50
 
 #ifdef TAOSD_INTEGRATED
 #include "dnode/mnode/mnode.h"
@@ -62,6 +63,21 @@ static int32_t waitRefSetToBaseCount(int32_t rsetId, const char *name, int64_t s
     return TSDB_CODE_SUCCESS;
   }
 
+  /* Exit-time wait for a ref pool to reach its base count. taos_cleanup()
+   * stops new async work first, so in-flight refs normally finish within
+   * milliseconds; a pool that never reaches the base means the app leaked
+   * requests/connections, and the wait must not spin the CPU for the whole
+   * budget: a 1 ms sleep here burned one full core for the 10 s timeout.
+   *
+   * Polling is deliberate. An event-driven wakeup would need tref to signal
+   * on every base-count transition -- a new synchronization point on the
+   * request/connection destroy path that runs constantly during normal use
+   * -- or would have to fire from the rset fp (doDestroyRequest), which runs
+   * BEFORE taosDecRsetCount drops the aggregate count, so the final
+   * transition could still be missed and a timed backstop would be needed
+   * anyway. This wait executes once per process exit; paying at most one
+   * poll interval (50 ms) of drain-detection latency is free, while the
+   * coarser sleep caps the timeout stall at ~200 wakeups total. */
   while (true) {
     int32_t count = 0;
     int32_t code = taosGetRefSetCount(rsetId, &count);
@@ -74,12 +90,19 @@ static int32_t waitRefSetToBaseCount(int32_t rsetId, const char *name, int64_t s
       return TSDB_CODE_SUCCESS;
     }
 
-    if (timeoutMs >= 0 && taosGetTimestampMs() - startMs >= timeoutMs) {
-      tscWarn("timeout waiting for %s ref pool:%d to drain, count:%d", name, rsetId, count);
-      return TSDB_CODE_TIMEOUT_ERROR;
+    int32_t stepMs = CLIENT_CLEANUP_WAIT_POLL_MS;
+    if (timeoutMs >= 0) {
+      int64_t remainMs = timeoutMs - (taosGetTimestampMs() - startMs);
+      if (remainMs <= 0) {
+        tscWarn("timeout waiting for %s ref pool:%d to drain, count:%d", name, rsetId, count);
+        return TSDB_CODE_TIMEOUT_ERROR;
+      }
+      if (remainMs < stepMs) {
+        stepMs = (int32_t)remainMs;
+      }
     }
 
-    taosMsleep(1);
+    taosMsleep(stepMs);
   }
 }
 
