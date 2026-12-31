@@ -2615,7 +2615,7 @@ TEST(StreamReaderBindingTest, FromTriggerFetchKeepsFullBatchForNodeValidation) {
 }
 
 TEST(StreamReaderBindingTest, DecodedRegularNodeValidatesAtAdmissionLimit) {
-  constexpr int32_t      kParamCount = STREAM_CALC_REQ_MAX_WIN_NUM;
+  constexpr int32_t      kParamCount = STREAM_MULTI_GROUP_CALC_REQ_MAX_WIN_NUM;
   SStreamRuntimeFuncInfo runtime = {};
   runtime.isMultiGroupCalc = true;
   runtime.curGrpRead = taosArrayInit_s(sizeof(SSTriggerGroupReadInfo), 1);

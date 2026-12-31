@@ -3493,33 +3493,15 @@ void clearVtbScanDataInfo(void* pItem) {
   }
 }
 
-static int32_t projectNodeGroupReadView(SStreamRuntimeFuncInfo* pStream, int32_t actualNodeId) {
+static void projectNodeGroupReadView(SStreamRuntimeFuncInfo* pStream, int32_t actualNodeId) {
   tClearStreamCurrentGroupRead(pStream);
   pStream->curNodeId = actualNodeId;
   SArray** ppNodeReads = tSimpleHashGet(pStream->pGroupReadInfos, &actualNodeId, sizeof(actualNodeId));
-  if (ppNodeReads == NULL || *ppNodeReads == NULL) return TSDB_CODE_SUCCESS;
+  if (ppNodeReads == NULL || taosArrayGetSize(*ppNodeReads) == 0) return;
 
-  SArray* pView = taosArrayInit(1, sizeof(SSTriggerGroupReadInfo));
-  if (pView == NULL) return terrno;
-  for (int32_t i = 0; i < taosArrayGetSize(*ppNodeReads); ++i) {
-    const SSTriggerGroupReadInfo* pRead = taosArrayGet(*ppNodeReads, i);
-    if (pRead == NULL) {
-      taosArrayDestroy(pView);
-      return TSDB_CODE_INVALID_PARA;
-    }
-    if (taosArrayPush(pView, pRead) == NULL) {
-      taosArrayDestroy(pView);
-      return terrno;
-    }
-  }
-  if (taosArrayGetSize(pView) == 0) {
-    taosArrayDestroy(pView);
-    return TSDB_CODE_SUCCESS;
-  }
-
-  pStream->curGrpRead = pView;
-  pStream->curGrpReadOwnership = STREAM_GRP_READ_OWNED_SHALLOW_VIEW;
-  return TSDB_CODE_SUCCESS;
+  pStream->curGrpRead = *ppNodeReads;
+  pStream->curGrpReadOwnership = STREAM_GRP_READ_BORROWED;
+  qTrace("borrow node group reads, nodeId:%d, groups:%zu", actualNodeId, pStream->curGrpRead->size);
 }
 
 static void setStreamFetchResetMode(SResFetchReq* pReq, bool* pFetchSent, const SStreamRuntimeInfo* pRuntime) {
@@ -3867,8 +3849,7 @@ int32_t doSendFetchDataRequest(SExchangeInfo* pExchangeInfo, SExecTaskInfo* pTas
   if (!pExchangeInfo->readerDimensionBatch && pStream != NULL && pStream->isMultiGroupCalc &&
       pStream->pGroupReadInfos != NULL && pSource->fetchMsgType == TDMT_STREAM_FETCH &&
       pDataInfo->readerFetchId == 0) {
-    code = projectNodeGroupReadView(pStream, pSource->addr.nodeId);
-    QUERY_CHECK_CODE(code, lino, _end);
+    projectNodeGroupReadView(pStream, pSource->addr.nodeId);
     if (pStream->curGrpRead == NULL) {
       pDataInfo->status = EX_SOURCE_DATA_EXHAUSTED;
       return TSDB_CODE_SUCCESS;

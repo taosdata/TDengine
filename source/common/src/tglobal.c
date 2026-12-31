@@ -23,6 +23,7 @@
 #endif
 #include "os.h"
 #include "osString.h"
+#include "streamMsg.h"
 #include "tconfig.h"
 #include "tencrypt.h"
 #include "tglobal.h"
@@ -594,6 +595,7 @@ char    tsUdfdLdLibPath[512] = "";
 bool    tsDisableStream = false;
 int32_t tsStreamBufferSize = 0;       // MB
 int32_t tsStreamTriggerMaxPendingParams = 1 * 1024 * 1024;
+int32_t tsStreamMultiGroupCalcMaxWindows = STREAM_CALC_REQ_MAX_WIN_NUM;
 int32_t tsStreamTimeAlignCalcMaxWindows = 512;
 bool    tsStreamTimeAlignBatchExec = true;
 int32_t tsStreamTriggerMaxMetas = 32768;              // per realtime context; 0 = unlimited
@@ -1391,6 +1393,9 @@ static int32_t taosAddServerCfg(SConfig *pCfg) {
   TAOS_CHECK_RETURN(cfgAddInt32(pCfg, "streamBufferSize", tsStreamBufferSize, 128, INT32_MAX, CFG_SCOPE_SERVER, CFG_DYN_SERVER, CFG_CATEGORY_LOCAL,CFG_PRIV_SYSTEM));
   TAOS_CHECK_RETURN(cfgAddInt32(pCfg, "streamTriggerMaxPendingParams", tsStreamTriggerMaxPendingParams, 1, INT32_MAX,
                                CFG_SCOPE_SERVER, CFG_DYN_SERVER, CFG_CATEGORY_LOCAL, CFG_PRIV_SYSTEM));
+  TAOS_CHECK_RETURN(cfgAddInt32(pCfg, "streamMultiGroupCalcMaxWindows", tsStreamMultiGroupCalcMaxWindows, 1,
+                               STREAM_MULTI_GROUP_CALC_REQ_MAX_WIN_NUM, CFG_SCOPE_SERVER, CFG_DYN_SERVER,
+                               CFG_CATEGORY_LOCAL, CFG_PRIV_SYSTEM));
   TAOS_CHECK_RETURN(cfgAddInt32(pCfg, "streamTimeAlignCalcMaxWindows", tsStreamTimeAlignCalcMaxWindows, 1,
                                INT32_MAX, CFG_SCOPE_SERVER, CFG_DYN_SERVER, CFG_CATEGORY_LOCAL, CFG_PRIV_SYSTEM));
   TAOS_CHECK_RETURN(cfgAddBool(pCfg, "streamTimeAlignBatchExec", tsStreamTimeAlignBatchExec, CFG_SCOPE_SERVER,
@@ -2768,6 +2773,10 @@ static int32_t taosSetServerCfg(SConfig *pCfg) {
   uDebug("stream trigger pending parameter high watermark configured, streamTriggerMaxPendingParams:%d",
          tsStreamTriggerMaxPendingParams);
 
+  TAOS_CHECK_GET_CFG_ITEM(pCfg, pItem, "streamMultiGroupCalcMaxWindows");
+  atomic_store_32(&tsStreamMultiGroupCalcMaxWindows, pItem->i32);
+  uDebug("streamMultiGroupCalcMaxWindows configured to %d", pItem->i32);
+
   TAOS_CHECK_GET_CFG_ITEM(pCfg, pItem, "streamTimeAlignCalcMaxWindows");
   atomic_store_32(&tsStreamTimeAlignCalcMaxWindows, pItem->i32);
 
@@ -3799,6 +3808,12 @@ static int32_t taosCfgDynamicOptionsForServer(SConfig *pCfg, const char *name) {
   if (strcasecmp(name, "streamRestartReplaySeconds") == 0) {
     int32_t oldValue = atomic_load_32(&tsStreamRestartReplaySeconds);
     atomic_store_32(&tsStreamRestartReplaySeconds, pItem->i32);
+    uInfo("%s set from %d to %d", name, oldValue, pItem->i32);
+    goto _exit;
+  }
+
+  if (strcasecmp(name, "streamMultiGroupCalcMaxWindows") == 0) {
+    int32_t oldValue = atomic_exchange_32(&tsStreamMultiGroupCalcMaxWindows, pItem->i32);
     uInfo("%s set from %d to %d", name, oldValue, pItem->i32);
     goto _exit;
   }

@@ -439,6 +439,7 @@ extern bool    tsUpdateCacheBatch;
 extern bool    tsDisableStream;
 extern int32_t tsStreamBufferSize;
 extern int32_t tsStreamTriggerMaxPendingParams;
+extern int32_t tsStreamMultiGroupCalcMaxWindows;
 // Maximum windows carried by one TIME_ALIGN calculation request. The protocol limit remains
 // STREAM_CALC_REQ_MAX_WIN_NUM; TIME_ALIGN uses this smaller bound to keep one request from
 // occupying an SNode result-writer slot for an unbounded number of windows.

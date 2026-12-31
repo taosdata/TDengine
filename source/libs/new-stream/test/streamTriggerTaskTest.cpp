@@ -63128,6 +63128,47 @@ TEST(StreamCalcRequestCountTest, TimeAlignCalcBatchLimitIsScopedToTimeAlignRows)
   EXPECT_EQ(STREAM_CALC_REQ_MAX_WIN_NUM, stTestTriggerTaskCalcBatchLimit(&task));
 }
 
+TEST(StreamCalcRequestCountTest, OrdinaryMultiGroupIntervalBatchUsesDefaultWindowLimit) {
+  ScopedTimeAlignCalcMaxWindows configured(3);
+  SStreamTriggerTask task = {};
+  task.triggerType = STREAM_TRIGGER_SLIDING;
+  task.interval.interval = 60000;
+  EXPECT_EQ(STREAM_CALC_REQ_MAX_WIN_NUM, stTestTriggerTaskCalcBatchLimit(&task));
+
+  task.multiGroupBatch = true;
+  EXPECT_EQ(STREAM_CALC_REQ_MAX_WIN_NUM, stTestTriggerTaskCalcBatchLimit(&task));
+
+  task.addOptions = STREAM_OPTION_TIME_ALIGN;
+  EXPECT_EQ(3, stTestTriggerTaskCalcBatchLimit(&task));
+}
+
+TEST(StreamCalcRequestCountTest, OrdinaryMultiGroupBatchUsesUpdatedLimitForNewRequests) {
+  struct LimitGuard {
+    int32_t saved = atomic_load_32(&tsStreamMultiGroupCalcMaxWindows);
+    ~LimitGuard() { atomic_store_32(&tsStreamMultiGroupCalcMaxWindows, saved); }
+  } limitGuard;
+  SStreamTriggerTask task = {};
+  task.triggerType = STREAM_TRIGGER_SLIDING;
+  task.interval.interval = 60000;
+  task.multiGroupBatch = true;
+
+  atomic_store_32(&tsStreamMultiGroupCalcMaxWindows, 2048);
+  SSTriggerCalcRequest current = {};
+  current.calcBatchLimit = stTestTriggerTaskCalcBatchLimit(&task);
+  EXPECT_EQ(2048, current.calcBatchLimit);
+
+  atomic_store_32(&tsStreamMultiGroupCalcMaxWindows, 1024);
+  EXPECT_EQ(1024, stTestTriggerTaskCalcRequestBatchLimit(&task, nullptr));
+  EXPECT_EQ(2048, stTestTriggerTaskCalcRequestBatchLimit(&task, &current));
+
+  atomic_store_32(&tsStreamMultiGroupCalcMaxWindows, STREAM_MULTI_GROUP_CALC_REQ_MAX_WIN_NUM);
+  current.calcBatchLimit = stTestTriggerTaskCalcBatchLimit(&task);
+  EXPECT_EQ(100000, stTestTriggerTaskCalcRequestBatchLimit(&task, &current));
+
+  task.addOptions = STREAM_OPTION_NESTED_WINDOW_PLAN;
+  EXPECT_EQ(STREAM_CALC_REQ_MAX_WIN_NUM, stTestTriggerTaskCalcBatchLimit(&task));
+}
+
 TEST(StreamCalcRequestCountTest, BatchLimitDoesNotMakeFutureTimeAlignWorkDue) {
   ScopedTimeAlignCalcMaxWindows configured(2);
   ScopedStreamBatchRequestWait   batchWait(10);

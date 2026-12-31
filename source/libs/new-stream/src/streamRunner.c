@@ -2598,7 +2598,7 @@ static int32_t stRunnerInstallCalcRequestRuntime(SStreamRunnerTask* pTask, SStre
 
   SStreamRuntimeFuncInfo* pRuntime = &pRuntimeInfo->funcInfo;
   uint64_t total = stRunnerCountRequestWindows(pReq);
-  if (total == 0 || total > STREAM_CALC_REQ_MAX_WIN_NUM) return TSDB_CODE_INVALID_PARA;
+  if (total == 0 || total > STREAM_MULTI_GROUP_CALC_REQ_MAX_WIN_NUM) return TSDB_CODE_INVALID_PARA;
   int32_t code = TSDB_CODE_SUCCESS;
   if (pReq->pAncestorContext != NULL) {
     code = tPrepareStreamAncestorParamIndex(pReq->pAncestorContext);
@@ -3093,7 +3093,9 @@ static int32_t stRunnerExecuteRequest(SStreamRunnerTask* pTask, SSTriggerCalcReq
   pExec->runtimeInfo.funcInfo.addOptions = pTask->addOptions;
   pExec->runtimeInfo.funcInfo.pDerivativeLogState = pTask->pDerivativeLogState;
 
-  STREAM_CHECK_CONDITION_GOTO(frame->winNum > STREAM_CALC_REQ_MAX_WIN_NUM, TSDB_CODE_STREAM_TASK_IVLD_STATUS);
+  STREAM_CHECK_CONDITION_GOTO(frame->winNum > (pReq->isMultiGroupCalc ? STREAM_MULTI_GROUP_CALC_REQ_MAX_WIN_NUM
+                                                                   : STREAM_CALC_REQ_MAX_WIN_NUM),
+                              TSDB_CODE_STREAM_TASK_IVLD_STATUS);
 
   if (!pExec->pExecutor) {
     STREAM_CHECK_RET_GOTO(stRunnerBuildTask(pTask, pExec));
