@@ -4377,6 +4377,100 @@ TEST(qwParaExecTest, yieldsFetchBoundParaAsBlockedBeforeParaCompletion) {
   qwtTestSinkMaxBlockNum = 0;
 }
 
+TEST(qwParaExecTest, yieldsClassicSerialTaskBeforeCompletion) {
+  SQWorker    mgmt = {0};
+  SQWTaskCtx  ctx = {0};
+  bool        queryStop = false;
+
+  qwtTestSinkBlockNum = 0;
+  qwtTestSinkMaxBlockNum = QW_DEFAULT_SHORT_RUN_TIMES + 1;
+  qwtTestSinkQueryEnd = false;
+  qwtTestParaEndCount = 0;
+  Stub stub;
+  stub.set(setTaskScalarExtraInfo, qwtSetTaskScalarExtraInfo);
+  stub.set(qExecTaskOpt, qwtExecTaskOptOneBlockWithMore);
+  stub.set(dsPutDataBlock, qwtPutDataBlock);
+  stub.set(dsEndPut, qwtEndPut);
+
+  ctx.needFetch = true;
+  ctx.taskHandle = reinterpret_cast<qTaskInfo_t>(static_cast<uintptr_t>(0x501));
+  ctx.sinkHandle = reinterpret_cast<DataSinkHandle>(static_cast<uintptr_t>(0x601));
+
+  ASSERT_EQ(TSDB_CODE_SUCCESS, qwExecTask(&mgmt, 0, 0, 0, 0, 0, 0, &ctx, &queryStop, false));
+  EXPECT_FALSE(queryStop);
+  EXPECT_FALSE(ctx.queryExecDone);
+  EXPECT_FALSE(ctx.queryRsped);
+  EXPECT_EQ(QW_DEFAULT_SHORT_RUN_TIMES, qwtTestSinkBlockNum);
+  EXPECT_EQ(0U, mgmt.stat.msgStat.paraSinkBackpressure);
+  EXPECT_EQ(0, qwtTestParaEndCount);
+
+  qwtTestSinkBlockNum = 0;
+  qwtTestSinkMaxBlockNum = 0;
+}
+
+TEST(qwParaExecTest, blockHandoffTaskKeepsRunningToBackpressure) {
+  SQWorker    mgmt = {0};
+  SQWTaskCtx  ctx = {0};
+  bool        queryStop = false;
+
+  qwtTestSinkBlockNum = 0;
+  qwtTestSinkMaxBlockNum = QW_DEFAULT_SHORT_RUN_TIMES + 1;
+  qwtTestSinkQueryEnd = false;
+  qwtTestParaEndCount = 0;
+  Stub stub;
+  stub.set(setTaskScalarExtraInfo, qwtSetTaskScalarExtraInfo);
+  stub.set(qExecTaskOpt, qwtExecTaskOptOneBlockWithMore);
+  stub.set(dsPutDataBlock, qwtPutDataBlock);
+  stub.set(dsEndPut, qwtEndPut);
+
+  ctx.needFetch = true;
+  ctx.blockTransfer = true;
+  ctx.taskHandle = reinterpret_cast<qTaskInfo_t>(static_cast<uintptr_t>(0x511));
+  ctx.sinkHandle = reinterpret_cast<DataSinkHandle>(static_cast<uintptr_t>(0x611));
+
+  ASSERT_EQ(TSDB_CODE_SUCCESS, qwExecTask(&mgmt, 0, 0, 0, 0, 0, 0, &ctx, &queryStop, false));
+  EXPECT_TRUE(queryStop);
+  EXPECT_FALSE(ctx.queryExecDone);
+  EXPECT_FALSE(ctx.queryRsped);
+  EXPECT_EQ(QW_DEFAULT_SHORT_RUN_TIMES + 1, qwtTestSinkBlockNum);
+  EXPECT_EQ(1U, mgmt.stat.msgStat.paraSinkBackpressure);
+  EXPECT_EQ(0, qwtTestParaEndCount);
+
+  qwtTestSinkBlockNum = 0;
+  qwtTestSinkMaxBlockNum = 0;
+}
+
+TEST(qwParaExecTest, classicSerialTaskDoesNotShortYieldAfterResponse) {
+  SQWorker    mgmt = {0};
+  SQWTaskCtx  ctx = {0};
+  bool        queryStop = false;
+
+  qwtTestSinkBlockNum = 0;
+  qwtTestSinkMaxBlockNum = QW_DEFAULT_SHORT_RUN_TIMES + 1;
+  qwtTestSinkQueryEnd = false;
+  qwtTestParaEndCount = 0;
+  Stub stub;
+  stub.set(setTaskScalarExtraInfo, qwtSetTaskScalarExtraInfo);
+  stub.set(qExecTaskOpt, qwtExecTaskOptOneBlockWithMore);
+  stub.set(dsPutDataBlock, qwtPutDataBlock);
+  stub.set(dsEndPut, qwtEndPut);
+
+  ctx.needFetch = true;
+  ctx.queryRsped = true;
+  ctx.taskHandle = reinterpret_cast<qTaskInfo_t>(static_cast<uintptr_t>(0x521));
+  ctx.sinkHandle = reinterpret_cast<DataSinkHandle>(static_cast<uintptr_t>(0x621));
+
+  ASSERT_EQ(TSDB_CODE_SUCCESS, qwExecTask(&mgmt, 0, 0, 0, 0, 0, 0, &ctx, &queryStop, false));
+  EXPECT_TRUE(queryStop);
+  EXPECT_FALSE(ctx.queryExecDone);
+  EXPECT_EQ(QW_DEFAULT_SHORT_RUN_TIMES + 1, qwtTestSinkBlockNum);
+  EXPECT_EQ(1U, mgmt.stat.msgStat.paraSinkBackpressure);
+  EXPECT_EQ(0, qwtTestParaEndCount);
+
+  qwtTestSinkBlockNum = 0;
+  qwtTestSinkMaxBlockNum = 0;
+}
+
 TEST(qwParaExecTest, signalsLocalFetchWhenParallelParaCompletes) {
   SQWorker    mgmt = {0};
   SQWTaskCtx  ctx = {0};

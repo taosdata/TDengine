@@ -40,6 +40,10 @@ extern "C" {
 #define QW_DEFAULT_HEARTBEAT_MSEC   5000
 #define QW_SCH_TIMEOUT_MSEC         180000
 #define QW_MIN_RES_ROWS             4096
+/* Row budget of one whole-result fetch response on the classic serial path (no parallel contract
+ * and no block handoff). It keeps the pre-parallel value so the node-to-node fetch round trips
+ * keep their historical count; parallel and handed-over fetches use the smaller QW_MIN_RES_ROWS. */
+#define QW_SERIAL_MIN_RES_ROWS      16384
 /* Handed-over blocks travel as tiny per-block frame units; a fetch response packs a batch of
  * them under the same row budget as encoded blocks, capped here so a stream of tiny blocks
  * cannot grow one response without bound. */
