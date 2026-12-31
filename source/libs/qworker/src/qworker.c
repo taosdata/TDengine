@@ -9612,15 +9612,21 @@ int32_t qwExecParaTask(QW_FPARAMS_DEF, SQWTaskCtx *ctx, int32_t paraId, bool *qu
       break;
     }
 
-    if (ctx->paraDesc.enabled && !ctx->paraDesc.shardOrderedOutput && ctx->needFetch &&
-        (!ctx->queryRsped) && execNum >= QW_DEFAULT_SHORT_RUN_TIMES) {
+    if (ctx->needFetch && (!ctx->queryRsped) && execNum >= QW_DEFAULT_SHORT_RUN_TIMES &&
+        (ctx->paraDesc.enabled ? !ctx->paraDesc.shardOrderedOutput : !ctx->blockTransfer)) {
       // A parallel producer has yielded until a fetch drains one of its
       // output shards. Treat the yield as a blocked state so the fetch path
       // can enqueue this para again. Leaving it running makes the current
       // CQUERY stale without any future wakeup.
-      paraBlocked = true;
-      if (queryStop) {
-        *queryStop = true;
+      // A classic serial task keeps the pre-parallel behavior here: returning
+      // after the short run lets the query response go out before the whole
+      // result is computed, so the remaining rounds overlap with the client's
+      // fetch. A block-handoff task keeps running to its own handoff protocol.
+      if (ctx->paraDesc.enabled) {
+        paraBlocked = true;
+        if (queryStop) {
+          *queryStop = true;
+        }
       }
       if (getenv("TSDB_FETCH_LAT") != NULL) {
         qDebug("EXBRK ts=%" PRId64 " tid=%" PRId64 " para=%d reason=short exec=%d", (int64_t)taosGetTimestampUs(),
@@ -10195,8 +10201,13 @@ int32_t qwGetQueryResFromSink(QW_FPARAMS_DEF, SQWTaskCtx *ctx, int32_t outputSha
     {
       /* An ordered result stream is batched by rows, not by round trip: the client splits the
        * answer back into one block per callback. The budget stays small enough that the first
-       * block of a batch is delivered promptly after the message arrives. */
-      int64_t minResRows = ctx->paraDesc.shardOrderedOutput ? 262144 : QW_MIN_RES_ROWS;
+       * block of a batch is delivered promptly after the message arrives.
+       * A classic serial task (no parallel contract, no block handoff) keeps the larger
+       * pre-parallel row budget: its fetches travel between nodes and the larger batch keeps
+       * their round-trip count low. Parallel and handed-over fetches keep the small batch. */
+      bool    serialFetch = !ctx->paraDesc.enabled && !ctx->blockTransfer;
+      int64_t minResRows = ctx->paraDesc.shardOrderedOutput ? 262144
+                                                            : (serialFetch ? QW_SERIAL_MIN_RES_ROWS : QW_MIN_RES_ROWS);
       if (pOutput->numOfRows >= minResRows || pOutput->numOfBlocks >= 64) {
         QW_TASK_DLOG("task fetched blocks %d rows %" PRId64 " reaches the min rows", pOutput->numOfBlocks,
                      pOutput->numOfRows);
