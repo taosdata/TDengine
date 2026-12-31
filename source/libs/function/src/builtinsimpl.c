@@ -974,6 +974,8 @@ int32_t combineFunction(SqlFunctionCtx* pDestCtx, SqlFunctionCtx* pSourceCtx) {
   *((int64_t*)pDBuf) += *((int64_t*)pSBuf);
 
   SET_VAL(pDResInfo, *((int64_t*)pDBuf), 1);
+  pDResInfo->numOfRes = TMAX(pDResInfo->numOfRes, pSResInfo->numOfRes);
+  pDResInfo->isNullRes &= pSResInfo->isNullRes;
   return TSDB_CODE_SUCCESS;
 }
 
@@ -1226,6 +1228,7 @@ int32_t sumCombine(SqlFunctionCtx* pDestCtx, SqlFunctionCtx* pSourceCtx) {
   SResultRowEntryInfo* pSResInfo = GET_RES_INFO(pSourceCtx);
   void*                pSBuf = GET_ROWCELL_INTERBUF(pSResInfo);
   type = (type == TSDB_DATA_TYPE_NULL) ? SUM_RES_GET_TYPE(pSBuf, pDestCtx->inputType) : type;
+  SUM_RES_SET_TYPE(pDBuf, pDestCtx->inputType, type);
 
   if (IS_SIGNED_NUMERIC_TYPE(type) || type == TSDB_DATA_TYPE_BOOL) {
     SUM_RES_INC_ISUM(pDBuf, SUM_RES_GET_ISUM(pSBuf));
@@ -1549,6 +1552,9 @@ int32_t minMaxCombine(SqlFunctionCtx* pDestCtx, SqlFunctionCtx* pSourceCtx, int3
   SMinmaxResInfo*      pSBuf = GET_ROWCELL_INTERBUF(pSResInfo);
   int16_t              type = pDBuf->type == TSDB_DATA_TYPE_NULL ? pSBuf->type : pDBuf->type;
 
+  if (!pSBuf->assign) return TSDB_CODE_SUCCESS;
+  pDBuf->type = type;
+
   switch (type) {
     case TSDB_DATA_TYPE_UBIGINT:
     case TSDB_DATA_TYPE_BIGINT:
@@ -1584,9 +1590,16 @@ int32_t minMaxCombine(SqlFunctionCtx* pDestCtx, SqlFunctionCtx* pSourceCtx, int3
         pDBuf->assign = true;
       }
       break;
-    case TSDB_DATA_TYPE_DOUBLE:
-    case TSDB_DATA_TYPE_FLOAT: {
+    case TSDB_DATA_TYPE_DOUBLE: {
       if (pSBuf->assign && (COMPARE_MINMAX_DATA(double) || !pDBuf->assign)) {
+        pDBuf->v = pSBuf->v;
+        replaceTupleData(&pDBuf->tuplePos, &pSBuf->tuplePos);
+        pDBuf->assign = true;
+      }
+      break;
+    }
+    case TSDB_DATA_TYPE_FLOAT: {
+      if (pSBuf->assign && (COMPARE_MINMAX_DATA(float) || !pDBuf->assign)) {
         pDBuf->v = pSBuf->v;
         replaceTupleData(&pDBuf->tuplePos, &pSBuf->tuplePos);
         pDBuf->assign = true;
@@ -7845,7 +7858,8 @@ _spread_over:
 }
 
 static void spreadTransferInfo(SSpreadInfo* pInput, SSpreadInfo* pOutput) {
-  pOutput->hasResult = pInput->hasResult;
+  if (!pInput->hasResult) return;
+  pOutput->hasResult = true;
   if (pInput->max > pOutput->max) {
     pOutput->max = pInput->max;
   }

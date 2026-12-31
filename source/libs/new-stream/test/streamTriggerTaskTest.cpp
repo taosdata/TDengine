@@ -118,6 +118,7 @@ int32_t stTestCalcRequestParamCount(const SSTriggerCalcRequest* pReq, int32_t* p
 int32_t stTestFinalizeCalcRequest(SSTriggerCalcRequest* pReq);
 int32_t stTestTriggerTaskCalcBatchLimit(const SStreamTriggerTask* pTask);
 int32_t stTestTriggerTaskCalcRequestBatchLimit(const SStreamTriggerTask* pTask, const SSTriggerCalcRequest* pReq);
+void    stTestSizeHistoryRollupSlice(SSTriggerHistoryContext* context, STimeWindow* range);
 int32_t stTestTriggerTaskReserveCalcRequestGroup(SStreamTriggerTask* pTask, SSTriggerCalcRequest* pReq, int64_t gid,
                                                  bool* pReserved);
 int32_t stTestTriggerTaskInitCalcRequestGroup(SSTriggerCalcRequest* pReq, int64_t gid, bool createTable,
@@ -22380,6 +22381,35 @@ TEST(StreamHistoryMetadataValidation, FillHistoryOnlyPagesFullReaders) {
   EXPECT_EQ(1, harness.pullAttemptCount(STRIGGER_PULL_TSDB_META_NEXT, Harness::kHistorySession));
   EXPECT_NE(nullptr, harness.findPullForReader(STRIGGER_PULL_TSDB_META_NEXT, Harness::kHistorySession,
                                               Harness::kOriginalReaderTaskA));
+}
+
+TEST(StreamHistoryMetadataValidation, VirtualRollupRequestsWindowPresenceForTagFilter) {
+  using Harness = NestedHistoryHarness;
+  for (bool usesRowCount : {false, true}) {
+    Harness harness;
+    ASSERT_TRUE(harness.deployVirtual(Harness::kScanStart + Harness::kHistoryStep, false, true, false));
+    ASSERT_EQ(TSDB_CODE_SUCCESS, harness.driveVirtualDiscovery());
+    auto* task = harness.task();
+    task->addOptions &= ~STREAM_OPTION_NESTED_WINDOW_PLAN;
+    task->triggerType = STREAM_TRIGGER_SLIDING;
+    task->interval.interval = 20;
+    task->interval.sliding = 10;
+    task->interval.intervalUnit = 'a';
+    task->interval.slidingUnit = 'a';
+    task->isRollup = true;
+    task->ignoreNoDataTrigger = true;
+    task->hasTriggerFilter = true;
+    if (usesRowCount) task->placeHolderBitmap |= PLACE_HOLDER_WROWNUM;
+    ASSERT_EQ(TSDB_CODE_SUCCESS, harness.startHistoryRequest());
+    ASSERT_EQ(TSDB_CODE_SUCCESS, harness.respondAllVirtualFirstTs());
+    const auto* context = harness.historyContext();
+    ASSERT_NE(nullptr, context);
+    const int32_t vnode = Harness::kOriginalNodeA;
+    const auto* progress = static_cast<SSTriggerTsdbProgress*>(
+        tSimpleHashGet(context->pReaderTsdbProgress, &vnode, sizeof(vnode)));
+    ASSERT_NE(nullptr, progress);
+    EXPECT_EQ(!usesRowCount, progress->pullReq.tsdbMetaReq.withWindowPresence);
+  }
 }
 
 TEST(StreamHistoryMetadataValidation, IndexedFillHistoryContinuesFullReaderBeforeOtherReplies) {
@@ -52861,6 +52891,26 @@ static void startSharedHistoryFirstTs(NestedHistoryHarness& harness, int64_t job
   ASSERT_EQ(2, tSimpleHashGetSize(history->pManualRecalcGroups));
 }
 
+TEST(StreamHistoryMetadataValidation, ManualVirtualRollupReadsRowsOnlyWhenNeeded) {
+  using H = NestedHistoryHarness;
+  for (bool usesRowCount : {false, true}) {
+    H harness;
+    ASSERT_NO_FATAL_FAILURE(startSharedHistoryFirstTs(harness, 861));
+    auto* task = harness.task();
+    task->isRollup = true;
+    task->ignoreNoDataTrigger = false;
+    task->hasTriggerFilter = true;
+    if (usesRowCount) task->placeHolderBitmap |= PLACE_HOLDER_WROWNUM;
+    ASSERT_EQ(0, harness.respondAllVirtualFirstTs());
+    for (int64_t reader : {H::kPartitionReaderTaskA, H::kPartitionReaderTaskB, H::kOriginalReaderTaskB}) {
+      ASSERT_EQ(0, harness.respondVirtualMetaForReader(reader, {}));
+    }
+    ASSERT_EQ(0, harness.respondVirtualMetaForReader(H::kOriginalReaderTaskA,
+                                                    {{1000, 1002, H::kPhysicalUidA, 3}}));
+    EXPECT_EQ(usesRowCount, harness.findVirtualDataPull(H::kPhysicalUidA) != nullptr);
+  }
+}
+
 static void startSharedHistoryMetadataScan(NestedHistoryHarness& harness, int64_t job) {
   using H = NestedHistoryHarness;
   ASSERT_NO_FATAL_FAILURE(startSharedHistoryFirstTs(harness, job));
@@ -53012,6 +53062,32 @@ TEST(StreamHistoryMetadataValidation, SharedHistoryOutOfRangeMetadataClosesOpenW
     ASSERT_EQ(0, harness.respondVirtualMetaForReader(reader, {}));
   }
   EXPECT_EQ(0, TRINGBUF_SIZE(&group->winBuf));
+  EXPECT_EQ(1009, group->prevWindow.ekey);
+}
+
+TEST(StreamHistoryMetadataValidation, SharedHistoryQueuesStartedNextWindowWithoutMetadata) {
+  using H = NestedHistoryHarness;
+  H harness;
+  ASSERT_NO_FATAL_FAILURE(startSharedHistoryMetadataScan(harness, 88));
+  auto* task = harness.task();
+  auto* history = harness.historyContext();
+  const int64_t gid = H::kGid;
+  auto** request = static_cast<SSTriggerRecalcRequest**>(tSimpleHashGet(history->pManualRecalcGroups, &gid, sizeof(gid)));
+  ASSERT_NE(nullptr, request);
+  (*request)->scanRange.ekey = 1009;
+  auto* group = harness.historyGroup(gid);
+  ASSERT_NE(nullptr, group);
+  SSTriggerWindow closedWindow = {};
+  closedWindow.range = {990, 999};
+  ASSERT_EQ(0, TRINGBUF_APPEND(&group->winBuf, closedWindow));
+  group->winBuf.size = 0;
+  group->winBuf.head = group->winBuf.tail;
+  group->nextWindow = {1000, 1009};
+  task->calcEventType = STRIGGER_EVENT_WINDOW_NONE;
+  for (int64_t reader : {H::kPartitionReaderTaskA, H::kPartitionReaderTaskB, H::kOriginalReaderTaskA,
+                         H::kOriginalReaderTaskB}) {
+    ASSERT_EQ(0, harness.respondVirtualMetaForReader(reader, {}));
+  }
   EXPECT_EQ(1009, group->prevWindow.ekey);
 }
 
@@ -62471,6 +62547,108 @@ TEST_F(StreamNestedHistoryRangeTest, StartupIntervalRowCountUsesMetadataAndQueue
     EXPECT_EQ(0, task->task.errorCode);
   }
 }
+class StreamRollupHistorySliceTest : public testing::TestWithParam<char> {};
+
+TEST_P(StreamRollupHistorySliceTest, FetchesSeveralWholeWindowsWithinScanRange) {
+  constexpr TSKEY day = 86400000;
+  constexpr TSKEY firstWindow = 1785628800000;
+  constexpr int32_t windowLimit = 7;
+  const char unit = GetParam();
+  const TSKEY period = unit == 'w' ? 7 * day : unit == 'h' ? day / 24 : day;
+  timezone_t timezone = tzalloc("UTC");
+  ASSERT_NE(timezone, nullptr);
+  SStreamTriggerTask task{};
+  task.fillHistory = true;
+  task.isRollup = true;
+  task.multiGroupBatch = true;
+  task.triggerType = STREAM_TRIGGER_SLIDING;
+  task.calcEventType = STRIGGER_EVENT_WINDOW_CLOSE;
+  task.historyStep = 10 * day;
+  task.interval.interval = period;
+  task.interval.sliding = period;
+  task.interval.intervalUnit = unit;
+  task.interval.slidingUnit = unit;
+  task.interval.precision = TSDB_TIME_PRECISION_MILLI;
+  task.interval.timezone = timezone;
+  task.interval.firstDayOfWeek = 0;
+
+  SSTriggerHistoryContext context{};
+  context.pTask = &task;
+  context.isHistory = true;
+  context.needTsdbMeta = true;
+  context.scanRange = {firstWindow, firstWindow + 2 * windowLimit * period - 1};
+  context.pGroups = tSimpleHashInit(1101, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT));
+  ASSERT_NE(context.pGroups, nullptr);
+  for (int64_t group = 0; group < 1101; ++group) {
+    EXPECT_EQ(tSimpleHashPut(context.pGroups, &group, sizeof(group), &group, sizeof(group)), TSDB_CODE_SUCCESS);
+  }
+
+  STimeWindow range = {firstWindow, firstWindow + task.historyStep - 1};
+  stTestSizeHistoryRollupSlice(&context, &range);
+  ASSERT_EQ(range.ekey, firstWindow + windowLimit * period - 1);
+
+  const TSKEY nextStart = range.ekey + 1;
+  range = {nextStart, nextStart + task.historyStep - 1};
+  stTestSizeHistoryRollupSlice(&context, &range);
+  EXPECT_EQ(range.ekey, context.scanRange.ekey);
+
+  context.scanRange.ekey = firstWindow + 2 * period + 49;
+  range = {firstWindow, firstWindow + task.historyStep - 1};
+  stTestSizeHistoryRollupSlice(&context, &range);
+  EXPECT_EQ(range.ekey, context.scanRange.ekey);
+  context.scanRange.ekey = firstWindow + 2 * windowLimit * period - 1;
+  context.historyCommonExecution = true;
+  context.historyCommonEnd = firstWindow + 2 * period - 1;
+  range = {firstWindow, firstWindow + task.historyStep - 1};
+  stTestSizeHistoryRollupSlice(&context, &range);
+  EXPECT_EQ(range.ekey, context.historyCommonEnd);
+
+  const TSKEY tailStart = context.historyCommonEnd + 1;
+  range = {tailStart, tailStart + task.historyStep - 1};
+  stTestSizeHistoryRollupSlice(&context, &range);
+  EXPECT_EQ(range.ekey, tailStart + windowLimit * period - 1);
+
+  context.historyCommonExecution = false;
+  task.interval.interval = 2 * period;
+  range = {firstWindow, firstWindow + task.historyStep - 1};
+  const auto firstOverlapping = stTriggerTaskGetTimeWindow(&task, firstWindow);
+  stTestSizeHistoryRollupSlice(&context, &range);
+  EXPECT_EQ(range.ekey, firstOverlapping.ekey + (windowLimit - 1) * period);
+  const TSKEY nextOverlapStart = range.ekey + 1;
+  range = {nextOverlapStart, nextOverlapStart + task.historyStep - 1};
+  stTestSizeHistoryRollupSlice(&context, &range);
+  EXPECT_EQ(range.ekey, TMIN(context.scanRange.ekey, firstOverlapping.ekey + (2 * windowLimit - 1) * period));
+
+  task.interval.interval = period;
+  task.pOrigTableInfos = tSimpleHashInit(2800, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT));
+  ASSERT_NE(task.pOrigTableInfos, nullptr);
+  for (int64_t source = 0; source < 2800; ++source) {
+    ASSERT_EQ(tSimpleHashPut(task.pOrigTableInfos, &source, sizeof(source), &source, sizeof(source)), TSDB_CODE_SUCCESS);
+  }
+  range = {firstWindow, firstWindow + task.historyStep - 1};
+  stTestSizeHistoryRollupSlice(&context, &range);
+  EXPECT_EQ(range.ekey, firstWindow + 2 * period - 1);
+  tSimpleHashCleanup(task.pOrigTableInfos);
+  task.pOrigTableInfos = nullptr;
+
+  task.fillHistory = false;
+  task.isVirtualTable = true;
+  context.isHistory = false;
+  context.pManualRecalcGroups = tSimpleHashInit(1, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT));
+  ASSERT_NE(context.pManualRecalcGroups, nullptr);
+  for (TSKEY interval : {period, 2 * period}) {
+    task.interval.interval = interval;
+    range = {firstWindow, firstWindow + task.historyStep - 1};
+    stTestSizeHistoryRollupSlice(&context, &range);
+    EXPECT_EQ(range.ekey, stTriggerTaskGetTimeWindow(&task, firstWindow).ekey + (windowLimit - 1) * period);
+  }
+  tSimpleHashCleanup(context.pManualRecalcGroups);
+  tSimpleHashCleanup(context.pGroups);
+  tzfree(timezone);
+}
+
+INSTANTIATE_TEST_SUITE_P(IntervalUnits, StreamRollupHistorySliceTest, testing::Values('h', 'd', 'w'));
+
 TEST(StreamCalcRequestCountTest, TimeAlignCalcBatchLimitIsScopedToTimeAlignRows) {
   ScopedTimeAlignCalcMaxWindows configured(3);
   SStreamTriggerTask             task = {};

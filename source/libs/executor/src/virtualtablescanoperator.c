@@ -117,6 +117,8 @@ typedef struct SLoadNextCtx {
   int32_t         sourceTsIndex;  // Original descriptor index before moving the merge key to slot zero.
   bool            isFederated;
   bool            canBorrowBlock;
+  void*           pSourceBatch;
+  int32_t         (*nextSourceBatchBlock)(void*, void*, SSDataBlock**);
 } SLoadNextCtx;
 
 static void    resetTimeAlignState(SVirtualTableScanInfo* pInfo);
@@ -1094,21 +1096,25 @@ static int32_t virtualScanLoadRawNextDataBlockFromParam(void* param, SSDataBlock
   SSDataBlock*            pRes = NULL;
 
   bool isFederated = pCtx->isFederated;
-  if (!isFederated) {
+  if (!isFederated && pCtx->nextSourceBatchBlock == NULL) {
     SExchangeOperatorParam* pParam = (SExchangeOperatorParam*)pOperatorGetParam->value;
     pParam->basic.window = pCtx->window;
   }
-  pOperator->status = OP_NOT_OPENED;
   if (pCtx->pIntermediateBlock) {
     blockDataDestroy(pCtx->pIntermediateBlock);
     pCtx->pIntermediateBlock = NULL;
   }
 
-  pOperatorGetParam->reUse = true;
-  code = pOperator->fpSet.getNextExtFn(pOperator, pOperatorGetParam, &pRes);
+  if (pCtx->nextSourceBatchBlock != NULL) {
+    code = pCtx->nextSourceBatchBlock(pCtx->pSourceBatch, pOperator, &pRes);
+  } else {
+    pOperator->status = OP_NOT_OPENED;
+    pOperatorGetParam->reUse = true;
+    code = pOperator->fpSet.getNextExtFn(pOperator, pOperatorGetParam, &pRes);
+  }
   QUERY_CHECK_CODE(code, lino, _return);
 
-  if (!isFederated) {
+  if (!isFederated && pCtx->nextSourceBatchBlock == NULL) {
     SExchangeOperatorParam* pParam = (SExchangeOperatorParam*)pOperatorGetParam->value;
     pParam->basic.isNewParam = false;
   }
@@ -1801,6 +1807,8 @@ int32_t createSortHandleFromParam(SOperatorInfo* pOperator) {
     pCtx->blockId = blockIdCounter++;
     pCtx->pOperator = pOperator->pDownstream[scanOpIndex];
     pCtx->pOperatorGetParam = pOpParam;
+    pCtx->pSourceBatch = pParam->pSourceBatch;
+    pCtx->nextSourceBatchBlock = pParam->nextSourceBatchBlock;
     pCtx->window = pParam->window;
     pCtx->tsSlotId = pVirtualScanInfo->tsSlotId;
     pCtx->pIntermediateBlock = NULL;

@@ -24,6 +24,11 @@
 
 #define BLOCK_COMMIT_FACTOR 3
 
+typedef struct SReadFileSetSnapshot {
+  TFileSetArray *pFiles;
+  int32_t        refs;
+} SReadFileSetSnapshot;
+
 bool    tsdbShouldForceRepair(STFileSystem *fs);
 int32_t tsdbForceRepair(STFileSystem *fs);
 
@@ -301,6 +306,7 @@ static int32_t commit_edit(STFileSystem *fs) {
   TSDB_CHECK_CODE(taosRenameFile(current_t, current), lino, _exit);
 
   ++fs->tsdb->scanSnapshotGeneration;
+  tsdbFSInvalidateReadFileSetSnapshot(fs);
   code = apply_commit(fs);
   TSDB_CHECK_CODE(code, lino, _exit);
 
@@ -852,6 +858,7 @@ void tsdbCloseFS(STFileSystem **fs) {
     tsdbError("vgId:%d %s failed at line %d since %s", TD_VID((*fs)->tsdb->pVnode), __func__, __LINE__,
               tstrerror(code));
   }
+  tsdbFSInvalidateReadFileSetSnapshot(fs[0]);
   close_file_system(fs[0]);
   destroy_fs(fs);
   return;
@@ -1100,6 +1107,54 @@ void tsdbFSDestroyRefSnapshot(TFileSetArray **fsetArr) {
     taosMemoryFreeClear(fsetArr[0]);
     fsetArr[0] = NULL;
   }
+}
+
+static void releaseReadFileSetSnapshot(SReadFileSetSnapshot *snapshot) {
+  if (snapshot != NULL && atomic_sub_fetch_32(&snapshot->refs, 1) == 0) {
+    tsdbFSDestroyRefSnapshot(&snapshot->pFiles);
+    taosMemoryFree(snapshot);
+  }
+}
+
+int32_t tsdbFSAcquireReadFileSetSnapshot(STFileSystem *fs, STsdbReadSnap *snapshot, const char *id) {
+  SReadFileSetSnapshot *shared = fs->pReadFileSetSnapshot;
+  if (shared == NULL) {
+    shared = taosMemoryCalloc(1, sizeof(*shared));
+    if (shared == NULL) return terrno;
+
+    int32_t code = tsdbFSCreateRefSnapshotWithoutLock(fs, &shared->pFiles);
+    if (code != TSDB_CODE_SUCCESS) {
+      taosMemoryFree(shared);
+      return code;
+    }
+    atomic_store_32(&shared->refs, 1);
+    fs->pReadFileSetSnapshot = shared;
+    tsdbDebug("created shared reader file snapshot, vgId:%d, generation:%" PRIu64,
+              TD_VID(fs->tsdb->pVnode), snapshot->scanGeneration);
+  } else {
+    tsdbTrace("%s reused reader file snapshot, vgId:%d, generation:%" PRIu64, id,
+              TD_VID(fs->tsdb->pVnode), snapshot->scanGeneration);
+  }
+  (void)atomic_add_fetch_32(&shared->refs, 1);
+  snapshot->pfSetArray = shared->pFiles;
+  snapshot->pSharedFiles = shared;
+  return TSDB_CODE_SUCCESS;
+}
+
+void tsdbFSReleaseReadFileSetSnapshot(STsdbReadSnap *snapshot) {
+  if (snapshot->pSharedFiles != NULL) {
+    releaseReadFileSetSnapshot(snapshot->pSharedFiles);
+    snapshot->pSharedFiles = NULL;
+    snapshot->pfSetArray = NULL;
+  } else {
+    tsdbFSDestroyRefSnapshot(&snapshot->pfSetArray);
+  }
+}
+
+void tsdbFSInvalidateReadFileSetSnapshot(STFileSystem *fs) {
+  SReadFileSetSnapshot *shared = fs->pReadFileSetSnapshot;
+  fs->pReadFileSetSnapshot = NULL;
+  releaseReadFileSetSnapshot(shared);
 }
 
 static SHashObj *tsdbFSetRangeArrayToHash(TFileSetRangeArray *pRanges) {

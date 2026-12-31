@@ -413,6 +413,7 @@ static int32_t exchangeUpdateCqSourceResponse(SExchangeInfo* pExchangeInfo, int3
 static bool exIsVtbDataSource(EExchangeSourceType type) {
   switch (type) {
     case EX_SRC_TYPE_VSTB_SCAN:
+    case EX_SRC_TYPE_VSTB_SOURCE_BATCH_SCAN:
     case EX_SRC_TYPE_VSTB_WIN_SCAN:
     case EX_SRC_TYPE_VSTB_AGG_SCAN:
     case EX_SRC_TYPE_VSTB_TAG_SCAN:
@@ -758,7 +759,16 @@ static int32_t loadLocalBlockFetchResponse(SSourceDataInfo* pDataInfo, SDataBuf*
   return TSDB_CODE_SUCCESS;
 }
 
-static bool isVstbScan(SSourceDataInfo* pDataInfo) {return pDataInfo->type == EX_SRC_TYPE_VSTB_SCAN; }
+static bool isVstbScan(SSourceDataInfo* pDataInfo) {
+  return pDataInfo->type == EX_SRC_TYPE_VSTB_SCAN || pDataInfo->type == EX_SRC_TYPE_VSTB_SOURCE_BATCH_SCAN;
+}
+
+static bool isVstbSourceBatch(const SExchangeInfo* exchange) {
+  const SSourceDataInfo* source = taosArrayGetSize(exchange->pSourceDataInfo) == 1
+                                     ? taosArrayGet(exchange->pSourceDataInfo, 0)
+                                     : NULL;
+  return source != NULL && source->type == EX_SRC_TYPE_VSTB_SOURCE_BATCH_SCAN;
+}
 static bool isVstbWinScan(SSourceDataInfo* pDataInfo) { return pDataInfo->type == EX_SRC_TYPE_VSTB_WIN_SCAN; }
 static bool isVstbAggScan(SSourceDataInfo* pDataInfo) { return pDataInfo->type == EX_SRC_TYPE_VSTB_AGG_SCAN; }
 static bool isVstbTagScan(SSourceDataInfo* pDataInfo) { return pDataInfo->type == EX_SRC_TYPE_VSTB_TAG_SCAN; }
@@ -1831,7 +1841,8 @@ static SSDataBlock* doLoadRemoteDataImpl(SOperatorInfo* pOperator) {
         pTaskInfo->code = code;
         T_LONG_JMP(pTaskInfo->env, code);
       }
-    } else if (pExchangeInfo->seqLoadData && (IS_NON_STREAM_MODE(pTaskInfo) || IS_STREAM_SINGLE_GRP(pTaskInfo))) {
+    } else if (isVstbSourceBatch(pExchangeInfo) ||
+               (pExchangeInfo->seqLoadData && (IS_NON_STREAM_MODE(pTaskInfo) || IS_STREAM_SINGLE_GRP(pTaskInfo)))) {
       code = seqLoadRemoteData(pOperator);
       if (code != TSDB_CODE_SUCCESS) {
         qError("%s failed at line %d since %s", __func__, __LINE__, tstrerror(code));
@@ -3160,11 +3171,13 @@ int32_t buildTableScanOperatorParamBatchInfo(SOperatorParam** ppRes, uint64_t gr
   int32_t                  code = TSDB_CODE_SUCCESS;
   int32_t                  lino = 0;
   STableScanOperatorParam* pScan = NULL;
+  SOrgTbInfo               batchInfo = {0};
+  STagVal                  dstTag = {0};
 
   *ppRes = taosMemoryCalloc(1, sizeof(SOperatorParam));
   QUERY_CHECK_NULL(*ppRes, code, lino, _return, terrno);
 
-  pScan = taosMemoryMalloc(sizeof(STableScanOperatorParam));
+  pScan = taosMemoryCalloc(1, sizeof(STableScanOperatorParam));
   QUERY_CHECK_NULL(pScan, code, lino, _return, terrno);
 
   pScan->paramType = DYN_TYPE_SCAN_PARAM;
@@ -3182,7 +3195,7 @@ int32_t buildTableScanOperatorParamBatchInfo(SOperatorParam** ppRes, uint64_t gr
     QUERY_CHECK_NULL(pScan->pBatchTbInfo, code, lino, _return, terrno);
     for (int32_t i = 0; i < taosArrayGetSize(pBatchMap); i++) {
       SOrgTbInfo *pSrcInfo = taosArrayGet(pBatchMap, i);
-      SOrgTbInfo batchInfo = {0};
+      batchInfo = (SOrgTbInfo){0};
       batchInfo.vgId = pSrcInfo->vgId;
       tstrncpy(batchInfo.tbName, pSrcInfo->tbName, TSDB_TABLE_FNAME_LEN);
       batchInfo.srcPrecision = pSrcInfo->srcPrecision;
@@ -3190,7 +3203,13 @@ int32_t buildTableScanOperatorParamBatchInfo(SOperatorParam** ppRes, uint64_t gr
       batchInfo.colMap = taosArrayDup(pSrcInfo->colMap, NULL);
       QUERY_CHECK_NULL(batchInfo.colMap, code, lino, _return, terrno);
       SOrgTbInfo *pDstInfo = taosArrayPush(pScan->pBatchTbInfo, &batchInfo);
-      QUERY_CHECK_NULL(pDstInfo, code, lino, _return, terrno);
+      if (pDstInfo == NULL) {
+        taosArrayDestroy(batchInfo.colMap);
+        batchInfo = (SOrgTbInfo){0};
+        code = terrno;
+        goto _return;
+      }
+      batchInfo = (SOrgTbInfo){0};
     }
   } else {
     pScan->pBatchTbInfo = NULL;
@@ -3202,7 +3221,7 @@ int32_t buildTableScanOperatorParamBatchInfo(SOperatorParam** ppRes, uint64_t gr
 
     for (int32_t i = 0; i < taosArrayGetSize(pTagList); ++i) {
       STagVal *pSrcTag = (STagVal*)taosArrayGet(pTagList, i);
-      STagVal  dstTag = {0};
+      dstTag = (STagVal){0};
       dstTag.type = pSrcTag->type;
       dstTag.cid = pSrcTag->cid;
       if (IS_VAR_DATA_TYPE(pSrcTag->type)) {
@@ -3216,7 +3235,13 @@ int32_t buildTableScanOperatorParamBatchInfo(SOperatorParam** ppRes, uint64_t gr
         dstTag.i64 = pSrcTag->i64;
       }
 
-      QUERY_CHECK_NULL(taosArrayPush(pScan->pTagList, &dstTag), code, lino, _return, terrno);
+      if (taosArrayPush(pScan->pTagList, &dstTag) == NULL) {
+        taosMemoryFreeClear(dstTag.pData);
+        dstTag = (STagVal){0};
+        code = terrno;
+        goto _return;
+      }
+      dstTag = (STagVal){0};
     }
   } else {
     pScan->pTagList = NULL;
@@ -3243,8 +3268,17 @@ _return:
   if (pScan) {
     taosArrayDestroy(pScan->pUidList);
     if (pScan->pBatchTbInfo) {
-      taosArrayDestroy(pScan->pBatchTbInfo);
+      taosArrayDestroyEx(pScan->pBatchTbInfo, destroySOrgTbInfo);
+      pScan->pBatchTbInfo = NULL;
     }
+    if (pScan->pTagList) {
+      taosArrayDestroyEx(pScan->pTagList, destroyTagVal);
+      pScan->pTagList = NULL;
+    }
+    if (batchInfo.colMap != NULL) {
+      taosArrayDestroy(batchInfo.colMap);
+    }
+    taosMemoryFreeClear(dstTag.pData);
     taosMemoryFree(pScan);
   }
   return code;
@@ -4033,6 +4067,17 @@ int32_t doSendFetchDataRequest(SExchangeInfo* pExchangeInfo, SExecTaskInfo* pTas
     req.phase2Rescan = pExchangeInfo->phase2Rescan;
 
     switch (pDataInfo->type) {
+      case EX_SRC_TYPE_VSTB_SOURCE_BATCH_SCAN: {
+        if (pDataInfo->batchOrgTbInfo != NULL) {
+          code = buildTableScanOperatorParamBatchInfo(&req.pOpParam, 0, pDataInfo->pSrcUidList, pDataInfo->srcOpType,
+                                                       pDataInfo->batchOrgTbInfo, NULL, false, &pDataInfo->window,
+                                                       pDataInfo->isNewParam);
+          QUERY_CHECK_CODE(code, lino, _end);
+          ((STableScanOperatorParam*)req.pOpParam->value)->dynType = DYN_TYPE_VSTB_SOURCE_BATCH_SCAN;
+          clearVtbScanDataInfo(pDataInfo);
+        }
+        break;
+      }
       case EX_SRC_TYPE_VSTB_SCAN: {
         code = buildTableScanOperatorParamEx(&req.pOpParam, pDataInfo->pSrcUidList, pDataInfo->srcOpType,
                                              pDataInfo->orgTbInfo, pDataInfo->tableSeq, &pDataInfo->window,
@@ -4957,7 +5002,7 @@ int32_t doExtractResultBlocks(SExchangeInfo* pExchangeInfo, SSourceDataInfo* pDa
 
   int32_t index = 0;
 
-  if (pDataInfo->type == EX_SRC_TYPE_VSTB_SCAN || pDataInfo->type == EX_SRC_TYPE_VSTB_TAG_SCAN) {
+  if (isVstbScan(pDataInfo) || isVstbTagScan(pDataInfo)) {
     // These responses carry dynamic schemas, so consumed blocks cannot use the fixed-schema recycle path.
     // The next fetch ends their consumer lifetime; unread blocks remain in pResultBlockList.
     destroyRecycledVtableBlocks(pExchangeInfo);
@@ -4971,7 +5016,7 @@ int32_t doExtractResultBlocks(SExchangeInfo* pExchangeInfo, SSourceDataInfo* pDa
       goto _end;
     }
 
-    if (pDataInfo->type == EX_SRC_TYPE_VSTB_SCAN || pDataInfo->type == EX_SRC_TYPE_VSTB_TAG_SCAN) {
+    if (isVstbScan(pDataInfo) || isVstbTagScan(pDataInfo)) {
       pb = taosMemoryCalloc(1, sizeof(SSDataBlock));
       QUERY_CHECK_NULL(pb, code, lino, _end, terrno);
     } else if ((pb = popExchangeOwnedRecycledBlock(pExchangeInfo)) != NULL) {
@@ -5007,7 +5052,7 @@ int32_t doExtractResultBlocks(SExchangeInfo* pExchangeInfo, SSourceDataInfo* pDa
       pStart = pDataInfo->decompBuf;
     }
 
-    bool isVstb = (pDataInfo->type == EX_SRC_TYPE_VSTB_SCAN || pDataInfo->type == EX_SRC_TYPE_VSTB_TAG_SCAN);
+    bool isVstb = isVstbScan(pDataInfo) || isVstbTagScan(pDataInfo);
     code = extractDataBlockFromFetchRsp(pb, pStart, (size_t)rawLen, NULL, &pStart, isVstb);
     if (code != 0) {
       clearSourceResponse(pDataInfo);
@@ -6036,7 +6081,8 @@ int32_t seqLoadRemoteData(SOperatorInfo* pOperator) {
 
   int32_t code = 0;
   int32_t lino = 0;
-  size_t  totalSources = taosArrayGetSize(pExchangeInfo->pSources);
+  const bool sourceBatch = isVstbSourceBatch(pExchangeInfo);
+  size_t totalSources = sourceBatch ? 1 : taosArrayGetSize(pExchangeInfo->pSources);
   int64_t startTs = taosGetTimestampUs();
 
   int32_t vgId = 0;
@@ -6057,7 +6103,9 @@ int32_t seqLoadRemoteData(SOperatorInfo* pOperator) {
       return TSDB_CODE_SUCCESS;
     }
 
-    SDownstreamSourceNode* pSource = taosArrayGet(pExchangeInfo->pSources, pExchangeInfo->current);
+    const SSourceDataInfo* batchInfo = sourceBatch ? taosArrayGet(pExchangeInfo->pSourceDataInfo, 0) : NULL;
+    int32_t sourceIndex = batchInfo != NULL ? batchInfo->index : pExchangeInfo->current;
+    SDownstreamSourceNode* pSource = taosArrayGet(pExchangeInfo->pSources, sourceIndex);
     if (!pSource) {
       qError("%s failed at line %d since %s", __func__, __LINE__, tstrerror(code));
       pTaskInfo->code = terrno;
@@ -6188,7 +6236,7 @@ int32_t seqLoadRemoteData(SOperatorInfo* pOperator) {
     pDataInfo->totalRows += pRetrieveRsp->numOfRows;
 
     clearSourceResponse(pDataInfo);
-    if (pExchangeInfo->dynamicOp && pExchangeInfo->seqLoadData) {
+    if (!sourceBatch && pExchangeInfo->dynamicOp && pExchangeInfo->seqLoadData) {
       taosArrayClearEx(pExchangeInfo->pSourceDataInfo, clearVtbScanDataInfo);
 
       void*   data = NULL;
@@ -6297,7 +6345,6 @@ int32_t loadBatchColMapFromBasicParam(SSourceDataInfo* pDataInfo, SExchangeOpera
   int32_t     code = TSDB_CODE_SUCCESS;
   int32_t     lino = 0;
   SOrgTbInfo  dstOrgTbInfo = {0};
-  bool        needFree = false;
 
   if (pBasicParam->paramType != DYN_TYPE_EXCHANGE_PARAM) {
     qError("%s failed since invalid exchange operator param type %d",
@@ -6322,9 +6369,13 @@ int32_t loadBatchColMapFromBasicParam(SSourceDataInfo* pDataInfo, SExchangeOpera
       dstOrgTbInfo.colMap = taosArrayDup(pSrcOrgTbInfo->colMap, NULL);
       QUERY_CHECK_NULL(dstOrgTbInfo.colMap, code, lino, _return, terrno);
 
-      needFree = true;
-      QUERY_CHECK_NULL(taosArrayPush(pDataInfo->batchOrgTbInfo, &dstOrgTbInfo), code, lino, _return, terrno);
-      needFree = false;
+      if (taosArrayPush(pDataInfo->batchOrgTbInfo, &dstOrgTbInfo) == NULL) {
+        taosArrayDestroy(dstOrgTbInfo.colMap);
+        dstOrgTbInfo = (SOrgTbInfo){0};
+        code = terrno;
+        goto _return;
+      }
+      dstOrgTbInfo = (SOrgTbInfo){0};
     }
   } else {
     pBasicParam->batchOrgTbInfo = NULL;
@@ -6332,8 +6383,13 @@ int32_t loadBatchColMapFromBasicParam(SSourceDataInfo* pDataInfo, SExchangeOpera
 
   return code;
 _return:
-  if (needFree) {
+  if (dstOrgTbInfo.colMap != NULL) {
     taosArrayDestroy(dstOrgTbInfo.colMap);
+    dstOrgTbInfo.colMap = NULL;
+  }
+  if (pDataInfo->batchOrgTbInfo != NULL) {
+    taosArrayDestroyEx(pDataInfo->batchOrgTbInfo, destroySOrgTbInfo);
+    pDataInfo->batchOrgTbInfo = NULL;
   }
   qError("%s failed at line %d since %s", __func__, lino, tstrerror(code));
   return code;
@@ -6502,6 +6558,23 @@ int32_t addSingleExchangeSource(SOperatorInfo* pOperator,
 
       taosArrayClearEx(pExchangeInfo->pSourceDataInfo, clearVtbScanDataInfo);
       QUERY_CHECK_NULL(taosArrayPush(pExchangeInfo->pSourceDataInfo, &dataInfo), code, lino, _return, terrno);
+      break;
+    }
+    case EX_SRC_TYPE_VSTB_SOURCE_BATCH_SCAN: {
+      SSourceDataInfo dataInfo = {.status = EX_SOURCE_DATA_NOT_READY,
+                                  .taskId = pExchangeInfo->pTaskId,
+                                  .index = pIdx->srcIdx,
+                                  .window = pBasicParam->window,
+                                  .isNewParam = pBasicParam->isNewParam,
+                                  .type = pBasicParam->type,
+                                  .srcOpType = pBasicParam->srcOpType};
+      code = loadBatchColMapFromBasicParam(&dataInfo, pBasicParam);
+      QUERY_CHECK_CODE(code, lino, _return);
+      taosArrayClearEx(pExchangeInfo->pSourceDataInfo, clearVtbScanDataInfo);
+      if (taosArrayPush(pExchangeInfo->pSourceDataInfo, &dataInfo) == NULL) {
+        clearVtbScanDataInfo(&dataInfo);
+        QUERY_CHECK_CODE(code = terrno, lino, _return);
+      }
       break;
     }
     case EX_SRC_TYPE_VSTB_SCAN: {
@@ -6718,7 +6791,7 @@ int32_t prepareLoadRemoteData(SOperatorInfo* pOperator) {
 
   int64_t st = taosGetTimestampUs();
 
-  if (pExchangeInfo->streamFetchEligible && GET_STM_RTINFO(pOperator->pTaskInfo) &&
+  if (!isVstbSourceBatch(pExchangeInfo) && pExchangeInfo->streamFetchEligible && GET_STM_RTINFO(pOperator->pTaskInfo) &&
       IS_STREAM_SINGLE_GRP(pOperator->pTaskInfo) && !pExchangeInfo->readerGroupRequested) {
     pExchangeInfo->streamFetchActive = true;
     qDebug("%s stream subquery exchange dispatch, sources:%zu", GET_TASKID(pOperator->pTaskInfo),

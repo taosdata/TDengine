@@ -409,8 +409,11 @@ struct STsdbReader {
   void**              ppHistoryBlock;
   struct LRUHandle*   pSharedFileBlock;
   struct SLogicalScanCache* pLogicalScan;
+  struct LRUHandle*   pLogicalScanReplay;
+  int32_t             logicalScanReplayIndex;
   bool                logicalScanStarted;
   bool                logicalScanFinished;
+  bool                logicalScanFilePending;
   SBlockInfoBuf       blockInfoBuf;
   EContentData        step;
   bool                currentStepDone;

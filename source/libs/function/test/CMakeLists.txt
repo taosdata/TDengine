@@ -73,6 +73,17 @@ if(NOT TD_DARWIN)
         NAME spillDistinctSetTest
         COMMAND spillDistinctSetTest
     )
+
+    add_executable(aggregateCombineTest aggregateCombineTest.cpp)
+    DEP_ext_gtest(aggregateCombineTest)
+    target_link_libraries(
+        aggregateCombineTest
+        PRIVATE os util common nodes function
+    )
+    add_test(
+        NAME aggregateCombineTest
+        COMMAND aggregateCombineTest
+    )
 endif()
 endif(${BUILD_TEST})
 

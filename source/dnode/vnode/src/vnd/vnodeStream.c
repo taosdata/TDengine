@@ -6389,21 +6389,58 @@ static int32_t nextTsdbMetaBlock(SVnode* pVnode, SStreamReaderTaskInner* task, b
   }
 }
 
+static int32_t metaTimestampSlot(const SSDataBlock* pBlock) {
+  if (pBlock == NULL || pBlock->pDataBlock == NULL) return -1;
+  for (int32_t i = 0; i < taosArrayGetSize(pBlock->pDataBlock); ++i) {
+    const SColumnInfoData* pCol = taosArrayGet(pBlock->pDataBlock, i);
+    if (pCol != NULL && pCol->info.colId == PRIMARYKEY_TIMESTAMP_COL_ID &&
+        pCol->info.type == TSDB_DATA_TYPE_TIMESTAMP) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+static int32_t filterTsdbMetaSourceBlock(SStreamReaderTaskInner* cursor, SStreamTriggerReaderInfo* reader,
+                                         SHashObj** ppHistoryTags, bool* pEmpty) {
+  *pEmpty = false;
+  SSDataBlock* src = NULL;
+  TAOS_CHECK_RETURN(getTableData(cursor, &src));
+  if (src == NULL) return TSDB_CODE_INTERNAL_ERROR;
+  if (src->info.rows > 0) {
+    // Historical vtable rollup requests use historyTagVersion 0 on both metadata and trigger data paths.
+    TAOS_CHECK_RETURN(processHistoryTriggerTag(reader, 0, src, ppHistoryTags));
+  }
+  TAOS_CHECK_RETURN(filterReaderBlock(reader, src, NULL));
+  if (src->info.rows == 0) {
+    *pEmpty = true;
+    return TSDB_CODE_SUCCESS;
+  }
+  int32_t tsSlot = metaTimestampSlot(src);
+  if (tsSlot < 0) return TSDB_CODE_INVALID_MSG;
+  return blockDataUpdateTsWindow(src, tsSlot);
+}
+
 static int32_t appendTsdbWindowPresence(SStreamReaderTaskInner* cursor, SStreamTriggerReaderInfo* reader,
-                                        uint64_t gid, int32_t vgId, STimeAlignClock clock, int32_t pageRows) {
+                                        uint64_t gid, int32_t vgId, STimeAlignClock clock, int32_t pageRows,
+                                        bool sourceDataLoaded) {
   SSDataBlock* dst = cursor->pResBlockDst;
   SSDataBlock* src = cursor->pResBlock;
   SColumnInfoData* presence = taosArrayGetLast(dst->pDataBlock);
   if (cursor->nextMetaRow == 0 && (src->info.rows <= 2 || src->info.window.skey == src->info.window.ekey)) {
-    cursor->storageApi->tsdReader.tsdReaderReleaseDataBlock(cursor->pReader);
+    if (!sourceDataLoaded) {
+      cursor->storageApi->tsdReader.tsdReaderReleaseDataBlock(cursor->pReader);
+    }
     TAOS_CHECK_RETURN(appendTsdbMetaRow(reader, dst, src, gid, 0, vgId));
     return colDataSetVal(presence, dst->info.rows - 1, NULL, true);
   }
 
-  if (cursor->nextMetaRow == 0) {
+  if (cursor->nextMetaRow == 0 && !sourceDataLoaded) {
     TAOS_CHECK_RETURN(getTableData(cursor, &src));
   }
-  const SColumnInfoData* timestamp = taosArrayGet(src->pDataBlock, 0);
+  int32_t tsSlot = metaTimestampSlot(src);
+  TAOS_CHECK_RETURN(tsSlot < 0 ? TSDB_CODE_INVALID_MSG : TSDB_CODE_SUCCESS);
+  const SColumnInfoData* timestamp = taosArrayGet(src->pDataBlock, tsSlot);
   const TSKEY* times = (const TSKEY*)timestamp->pData;
   SSDataBlock meta = {.info = src->info};
   for (int64_t start = cursor->nextMetaRow; start < src->info.rows;) {
@@ -6460,7 +6497,14 @@ static int32_t vnodeProcessStreamTsdbMetaReq(SVnode* pVnode, SRpcMsg* pMsg, SSTr
   bool                    withPresence = req->tsdbMetaReq.withWindowPresence && !snapshotRollupMeta;
   bool                    batchPresence = withPresence && req->tsdbMetaReq.batchPresencePages;
   int32_t                 pageRows = withPresence ? STREAM_HISTORY_PRESENCE_PAGE_ROWS : STREAM_RETURN_ROWS_NUM;
+  // Reader-side pre-filter shortcuts only apply to historical vtable rollups; their metadata and window
+  // presence must observe the same filter so skipped trigger rows do not leave stale source ranges.
+  bool                    filterMeta = sStreamReaderInfo->isVtableStream && sStreamReaderInfo->isRollupReader &&
+                      sStreamReaderInfo->pFilterInfo != NULL && sStreamReaderInfo->triggerCols != NULL &&
+                      sStreamReaderInfo->triggerResBlock != NULL;
+  SHashObj*               pHistoryTags = NULL;
   if (batchPresence) pageRows = STREAM_HISTORY_PRESENCE_BATCH_ROWS;
+  ST_TASK_DLOG("history metadata scan, reader:%d, filter:%d, presence:%d", TD_VID(pVnode), filterMeta, withPresence);
 
   if (req->base.type == STRIGGER_PULL_TSDB_META) {
     if (req->tsdbMetaReq.uids != NULL) {
@@ -6498,11 +6542,14 @@ static int32_t vnodeProcessStreamTsdbMetaReq(SVnode* pVnode, SRpcMsg* pMsg, SSTr
     STimeWindow window = {req->tsdbMetaReq.startTime, req->tsdbMetaReq.endTime};
     STimeWindow physical = physicalTimeAlignWindow(window, clock);
     if (physical.skey > physical.ekey) goto end;
+    void*       metaSchemas = filterMeta ? (void*)sStreamReaderInfo->triggerCols : (void*)sStreamReaderInfo->tsSchemas;
+    SSDataBlock* metaSourceBlock = filterMeta ? sStreamReaderInfo->triggerResBlock : NULL;
     BUILD_OPTION(options, suid, req->tsdbMetaReq.ver, req->tsdbMetaReq.order,
-                 physical.skey, physical.ekey, sStreamReaderInfo->tsSchemas,
-                 true, NULL);
+                 physical.skey, physical.ekey, metaSchemas,
+                 !filterMeta, NULL);
     STREAM_CHECK_RET_GOTO(
-        createStreamTask(pVnode, &options, &pTaskInner, NULL, pCreateList, createNum, &sStreamReaderInfo->storageApi));
+        createStreamTask(pVnode, &options, &pTaskInner, metaSourceBlock, pCreateList, createNum,
+                         &sStreamReaderInfo->storageApi));
     if (sStreamReaderInfo->isVtableStream) {
       pTaskInner->pMetaTables = pList;
       pTaskInner->numMetaTables = pNum;
@@ -6532,9 +6579,18 @@ static int32_t vnodeProcessStreamTsdbMetaReq(SVnode* pVnode, SRpcMsg* pMsg, SSTr
   blockDataCleanup(pTaskInner->pResBlockDst);
   STREAM_CHECK_RET_GOTO(blockDataEnsureCapacity(pTaskInner->pResBlockDst, pageRows));
   bool hasNext = true;
+  bool metaSourceLoaded = false;
   while (true) {
     if (pTaskInner->nextMetaRow == 0) {
       STREAM_CHECK_RET_GOTO(nextTsdbMetaBlock(pVnode, pTaskInner, &hasNext));
+      metaSourceLoaded = false;
+      if (hasNext && filterMeta) {
+        bool empty = false;
+        STREAM_CHECK_RET_GOTO(
+            filterTsdbMetaSourceBlock(pTaskInner, sStreamReaderInfo, &pHistoryTags, &empty));
+        if (empty) continue;
+        metaSourceLoaded = true;
+      }
     }
     if (!hasNext) {
       break;
@@ -6542,8 +6598,9 @@ static int32_t vnodeProcessStreamTsdbMetaReq(SVnode* pVnode, SRpcMsg* pMsg, SSTr
     if (withPresence) {
       uint64_t gid = qStreamGetGroupIdFromSet(sStreamReaderInfo, pTaskInner->pResBlock->info.id.uid);
       STREAM_CHECK_RET_GOTO(
-          appendTsdbWindowPresence(pTaskInner, sStreamReaderInfo, gid, TD_VID(pVnode), clock, pageRows));
-    } else {
+          appendTsdbWindowPresence(pTaskInner, sStreamReaderInfo, gid, TD_VID(pVnode), clock, pageRows,
+                                   metaSourceLoaded));
+    } else if (!metaSourceLoaded) {
       pTaskInner->storageApi->tsdReader.tsdReaderReleaseDataBlock(pTaskInner->pReader);
     }
     if (snapshotRollupMeta) {
@@ -6620,6 +6677,7 @@ end:
   sendTriggerPullRsp(pMsg, sStreamReaderInfo, buf, size, code, pRspStats);
   tSimpleHashCleanup(pRollupMetaByUid);
   tSimpleHashCleanup(pRollupMetaCount);
+  taosHashCleanup(pHistoryTags);
   taosMemoryFree(pReadList);
   taosMemoryFree(pList);
   return code;
@@ -8358,6 +8416,12 @@ static int32_t vnodeProcessStreamWalMetaNewReq(SVnode* pVnode, SRpcMsg* pMsg, SS
     // REF_COL_NOT_EXIST, REF_TOO_DEEP, RPC failure, etc.) is propagated to
     // the trigger via rsp.code so it can fail-fast and request a redeploy.
     if (hookRc != 0) { code = hookRc; goto end; }
+    // Do not advance the WAL cursor past records that may use the new vtable
+    // layout: return the patch row first and let the next pull scan after the
+    // trigger has patched its binding.
+    if (resultRsp.tableBlock != NULL && blockDataGetNumOfRows(resultRsp.tableBlock) > 0) {
+      skipWalScan = true;
+    }
   }
   bool keepRestartReplayEnd =
       !restartReplayLookup ||
@@ -8538,6 +8602,12 @@ static int32_t vnodeProcessStreamWalMetaDataNewReq(SVnode* pVnode, SRpcMsg* pMsg
     ST_TASK_DLOG("vgId:%d %s hook rc=0x%x ver=%" PRId64, TD_VID(pVnode), __func__, hookRc, resultRsp.ver);
     // H2 v0.5: propagate any hook error so trigger fail-fasts.
     if (hookRc != 0) { code = hookRc; goto end; }
+    // Do not advance the WAL cursor past records that may use the new vtable
+    // layout: return the patch row first and let the next pull scan after the
+    // trigger has patched its binding.
+    if (resultRsp.tableBlock != NULL && blockDataGetNumOfRows(resultRsp.tableBlock) > 0) {
+      skipWalScan = true;
+    }
   }
 
   bool keepRestartReplayEnd =
@@ -9083,7 +9153,8 @@ static int32_t vnodeProcessStreamVTableInfoReq(SVnode* pVnode, SRpcMsg* pMsg, SS
   streamVtResolveShareUidMap(pVnode, sStreamReaderInfo, shareSuid, shareGen, shareFloor, shareGetRegGen, cids, tagCids,
                              uid2Result);
 
-  STREAM_CHECK_RET_GOTO(streamCacheCommitResolved(sStreamReaderInfo, registrationCount, cids, tagCids, &uid2Result));
+  STREAM_CHECK_RET_GOTO(
+      streamCacheCommitResolved(sStreamReaderInfo, registrationCount, cids, tagCids, &uid2Result, shareFloor));
 
   // A virtual table that maps no source column at all has nothing to be configured by the set table request.
   // Its reader is ready to serve the following pull requests as soon as the (empty) table list is resolved,

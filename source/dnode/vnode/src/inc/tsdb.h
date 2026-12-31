@@ -889,6 +889,7 @@ struct STsdbReadSnap {
   SMemTable     *pIMem;
   SQueryNode    *pINode;
   TFileSetArray *pfSetArray;
+  struct SReadFileSetSnapshot *pSharedFiles;
 };
 
 struct SDataFWriter {

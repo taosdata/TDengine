@@ -465,6 +465,9 @@ typedef struct SStoreMeta {
   // transaction so children created in the same transaction stay visible.
   int32_t (*resolveVTableTagChain)(void* pVnode, int64_t suid, SArray* pUidTagList, const SArray* pTagCids,
                                    int64_t txnId);
+  int32_t (*resolveStreamVTableFilterTags)(void* pVnode, int64_t suid, SArray* pUidTagList, const SArray* pTagCids,
+                                          const int64_t allChildrenGeneration[2]);
+  bool (*getStreamLiteralTagGeneration)(void* pVnode, int64_t suid, col_id_t cid, int64_t generation[2]);
   // true when suid is a virtual super table. Its children TAG values can come from ref
   // chains resolved outside this vg, and a source TAG update only invalidates the caches
   // of the source stable, so tag conditions on such a stable must not be served from the

@@ -35525,6 +35525,7 @@ static int32_t createStreamReqBuildCalc(STranslateContext* pCxt, SCreateStreamSt
           streamQueryHasExprSubqueryRef(pStmt->pQuery) || streamQueryHasTimeAlign(pStmt->pQuery),
       .streamCxt.pTriggerTable = getStreamTriggerBaseNode(((SStreamTriggerNode*)pStmt->pTrigger)->pTrigerTable),
       .streamCxt.pTriggerPartitionList = pTriggerPartition,
+      .streamCxt.pTriggerRollupTagList = ((SStreamTriggerNode*)pStmt->pTrigger)->pRollupTagList,
       .streamCxt.triggerWinType = nodeType(pTriggerWindow),
       .streamCxt.triggerPrecision = pReq->triggerPrec,
       .streamCxt.isNestedWindow = isNestedWindow,

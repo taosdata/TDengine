@@ -466,6 +466,9 @@ int32_t tsdbSecureEraseFileRange(STsdb *pTsdb, tb_uid_t suid, tb_uid_t uid,
   int32_t        vid     = TD_VID(pTsdb->pVnode);
   TFileSetArray *fsetArr = NULL;
 
+  TAOS_CHECK_GOTO(taosThreadMutexLock(&pTsdb->mutex), &lino, _exit);
+  tsdbFSInvalidateReadFileSetSnapshot(pTsdb->pFS);
+  TAOS_CHECK_GOTO(taosThreadMutexUnlock(&pTsdb->mutex), &lino, _exit);
   /* Take a reference snapshot so file sets aren't freed under us */
   TAOS_CHECK_GOTO(tsdbFSCreateRefSnapshot(pTsdb->pFS, &fsetArr), &lino, _exit);
 

@@ -100,6 +100,11 @@ typedef struct SStreamVTableInfoCache {
   // reader never allocates or writes this hash.
   SHashObj   *tblRefCache;    // key: "dbName\0tableName\0colName", value: SVTableRefResolveRspItem
   int64_t     lastCheckMs;
+  // Vnode-wide vtable generation observed by the last successful recheck.
+  // A newer generation bypasses the periodic throttle and the uid slice so a
+  // virtual-table DDL is detected before this reader advances past records
+  // that use the new binding.
+  int64_t     genFloorSeen;
   // Sliced recheck cursor: every throttle tick scans at most
   // STREAM_VTB_RECHECK_SLICE_SIZE uids from uidSlice[sliceCursor..]; when the
   // cursor wraps to 0, uidSlice is rebuilt from the registered tables or

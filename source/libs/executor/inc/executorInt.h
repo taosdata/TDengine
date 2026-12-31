@@ -279,6 +279,7 @@ typedef enum EExchangeSourceType {
   EX_SRC_TYPE_VSTB_INTERVAL_SCAN,
   EX_SRC_TYPE_VSTB_PART_INTERVAL_SCAN,
   EX_SRC_TYPE_VSTB_SYS_SCAN,
+  EX_SRC_TYPE_VSTB_SOURCE_BATCH_SCAN,
 } EExchangeSourceType;
 
 typedef enum {
@@ -535,6 +536,7 @@ typedef struct SFederatedScanOperatorInfo {
 } SFederatedScanOperatorInfo;
 
 struct SOperatorInfo;
+int32_t clearStatesForOperator(struct SOperatorInfo* pOper);
 
 int32_t fedScanVstbTsIndex(const SFederatedScanOperatorInfo* pInfo);
 int32_t fedScanValidateReferenceTimestamp(SFederatedScanOperatorInfo* pInfo,
@@ -697,6 +699,9 @@ typedef struct STableScanInfo {
   uint64_t        activeVtableReaderUid;  // source uid whose progress is currently reflected in this operator
   bool            newReader;
   SArray*         pBlockColMap;
+  SHashObj*       pVtableSourceBindings;
+  void*           pVtableBindingVnode;
+  int64_t         vtableBindingGeneration[2];
   SSHashObj*      pVstbSchemaSlots;
   // Cross-precision VTB_AGG source scans merge physical rows that map to the
   // same virtual timestamp before partial aggregation. Keep the final merged
@@ -713,6 +718,7 @@ typedef struct STableScanInfo {
   STimeWindow     cachedTimeWindow;
   SArray*         cachedTagList;
   uint64_t        cachedGroupId;
+  bool            batchReturnsSourceIndex;
   int8_t          currentPhase;  // EScanPhase for MAIN_FIRST groupSort
   bool            groupSort;  // scan table groups sequentially
   bool            groupDone;  // early-stop the current MAIN_FIRST group

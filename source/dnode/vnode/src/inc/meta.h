@@ -164,6 +164,7 @@ struct SMeta {
   // The mutex serializes updates to the registered generations.
   SHashObj*     vtableSuidGen;
   TdThreadMutex vtableGenLock;
+  struct SStreamLiteralTagCache* pStreamLiteralTagCache;
 
   bool    changed;
   TDB*    pEnv;

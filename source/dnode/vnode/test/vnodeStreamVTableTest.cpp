@@ -40,6 +40,7 @@
 #include <vector>
 
 #include "functionMgt.h"
+#include "meta.h"
 #include "query.h"
 #include "scalar.h"
 #include "streamMsg.h"
@@ -1808,6 +1809,62 @@ TEST_F(VnodeStreamMetaSchemaTest, EmptySnapshotFinishesWithoutRows) {
   EXPECT_EQ(0, taosHashGetSize(reader_.streamTaskMap));
 }
 
+TEST_F(VnodeStreamMetaSchemaTest, FilteredRollupMetadataDoesNotReleaseRetrievedBlock) {
+  addTable(101, 1000);
+  addTable(102, 1000);
+  SColumnNode timestamp = {};
+  timestamp.node.type = QUERY_NODE_COLUMN;
+  timestamp.node.resType.type = TSDB_DATA_TYPE_TIMESTAMP;
+  timestamp.node.resType.bytes = sizeof(int64_t);
+  timestamp.colId = PRIMARYKEY_TIMESTAMP_COL_ID;
+  STargetNode target = {};
+  target.pExpr = reinterpret_cast<SNode *>(&timestamp);
+  ASSERT_EQ(0, nodesListMakeAppend(&reader_.triggerCols, reinterpret_cast<SNode *>(&target)));
+  std::unique_ptr<SNodeList, decltype(&nodesClearList)> columns(reader_.triggerCols, nodesClearList);
+  SSDataBlock *templateBlock = nullptr;
+  ASSERT_EQ(0, createDataBlock(&templateBlock));
+  std::unique_ptr<SSDataBlock, decltype(&blockDataDestroy)> block(templateBlock, blockDataDestroy);
+  auto column = createColumnInfoData(TSDB_DATA_TYPE_TIMESTAMP, sizeof(int64_t), PRIMARYKEY_TIMESTAMP_COL_ID);
+  ASSERT_EQ(0, blockDataAppendColInfo(block.get(), &column));
+  reader_.triggerResBlock = block.get();
+  reader_.pFilterInfo = reinterpret_cast<SFilterInfo *>(&reader_);
+  reader_.isRollupReader = true;
+  stub_.set(qStreamFilter, +[](SSDataBlock *data, void *, SColumnInfoData **) -> int32_t {
+    if (data->info.id.uid == 101) data->info.rows = 0;
+    return 0;
+  });
+  reader_.storageApi.tsdReader.tsdReaderRetrieveDataBlock = [](void *handle, SSDataBlock **out) -> int32_t {
+    auto *data = static_cast<Reader *>(handle)->block;
+    int32_t code = blockDataEnsureCapacity(data, 2);
+    if (code != 0) return code;
+    auto *col = static_cast<SColumnInfoData *>(taosArrayGet(data->pDataBlock, 0));
+    int64_t first = 10;
+    int64_t last = 20;
+    code = colDataSetVal(col, 0, reinterpret_cast<const char *>(&first), false);
+    if (code != 0) return code;
+    code = colDataSetVal(col, 1, reinterpret_cast<const char *>(&last), false);
+    if (code != 0) return code;
+    *out = data;
+    return 0;
+  };
+  reader_.storageApi.tsdReader.tsdReaderReleaseDataBlock = [](void *) {
+    ADD_FAILURE() << "Retrieving the block already released the reader";
+  };
+
+  for (bool withPresence : {false, true}) {
+    SCOPED_TRACE(withPresence);
+    uids_.clear();
+    SSTriggerPullRequestUnion request = {};
+    request.base.type = STRIGGER_PULL_TSDB_META;
+    request.base.streamId = task_.task.streamId;
+    request.base.readerTaskId = task_.task.taskId;
+    request.tsdbMetaReq.order = TSDB_ORDER_ASC;
+    request.tsdbMetaReq.withWindowPresence = withPresence;
+    ASSERT_EQ(0, dispatchPull(&vnode_, request));
+    EXPECT_EQ((std::vector<uint64_t>{102}), uids_);
+  }
+}
+
 TEST_F(VnodeStreamMetaSchemaTest, PreviewUidSelectionDoesNotScanOtherGroups) {
   addTable(101, 1000);
   addTable(102, 1000);
@@ -2686,7 +2743,7 @@ TEST_F(VnodeStreamGroupRetirementTest, DropReleasesOnlyLiveExpressionRegistratio
     SArray *tables = taosArrayInit(1, sizeof(STableKeyInfo));
     ASSERT_EQ(0, streamCollectVTableGroups(&reader_, &uids, resolved, tables));
     EXPECT_EQ(0, taosArrayGetSize(tables));
-    ASSERT_EQ(0, streamCacheCommitResolved(&reader_, -1, nullptr, nullptr, &resolved));
+    ASSERT_EQ(0, streamCacheCommitResolved(&reader_, -1, nullptr, nullptr, &resolved, 0));
     EXPECT_EQ(0, tSimpleHashGetSize(cache_.uid2Result));
     taosArrayDestroy(tables);
     tSimpleHashCleanup(resolved);
@@ -2737,9 +2794,11 @@ TEST_F(VnodeStreamGroupRetirementTest, RollupDropAndTargetedAddSurviveInFlightPu
     EXPECT_NE(nullptr, tSimpleHashGet(cache_.uid2Result, &b, sizeof(b)));
   };
   checkCache();
-  ASSERT_EQ(0, streamCacheCommitResolved(&reader_, count, nullptr, &tags, &full));
+  const int64_t previousGeneration = cache_.genFloorSeen;
+  ASSERT_EQ(0, streamCacheCommitResolved(&reader_, count, nullptr, &tags, &full, previousGeneration));
   checkCache();
-  ASSERT_EQ(0, streamCacheCommitResolved(&reader_, -1, nullptr, &tags, &partial));
+  ASSERT_EQ(0, streamCacheCommitResolved(&reader_, -1, nullptr, &tags, &partial, previousGeneration + 1));
+  EXPECT_EQ(previousGeneration, cache_.genFloorSeen);
   checkCache();
   tSimpleHashCleanup(full);
   tSimpleHashCleanup(partial);
@@ -5172,7 +5231,7 @@ TEST(VnodeStreamVTableHelpers, streamCacheCommitResolved_FirstPartialCommitAccep
   ASSERT_NE(nullptr, pRes);
   ASSERT_EQ(0, tSimpleHashPut(resolved, &uid, sizeof(uid), &pRes, POINTER_BYTES));
 
-  EXPECT_EQ(TSDB_CODE_SUCCESS, streamCacheCommitResolved(&reader, -1, nullptr, nullptr, &resolved));
+  EXPECT_EQ(TSDB_CODE_SUCCESS, streamCacheCommitResolved(&reader, -1, nullptr, nullptr, &resolved, 0));
   EXPECT_TRUE(cache.valid);
 
   EXPECT_EQ(1, (int32_t)tSimpleHashGetSize(cache.uid2Result));
@@ -5203,7 +5262,7 @@ TEST(VnodeStreamVTableHelpers, streamCacheCommitResolved_PartialRecommitReplaces
     ASSERT_NE(nullptr, pRes);
     ASSERT_EQ(0, tSimpleHashPut(resolved, &uid, sizeof(uid), &pRes, POINTER_BYTES));
 
-    EXPECT_EQ(TSDB_CODE_SUCCESS, streamCacheCommitResolved(&reader, -1, nullptr, nullptr, &resolved));
+    EXPECT_EQ(TSDB_CODE_SUCCESS, streamCacheCommitResolved(&reader, -1, nullptr, nullptr, &resolved, 0));
     auto **ppCached = static_cast<SVTableResolveResult **>(tSimpleHashGet(cache.uid2Result, &uid, sizeof(uid)));
     ASSERT_NE(nullptr, ppCached);
     EXPECT_EQ(pRes, *ppCached);
@@ -5807,7 +5866,7 @@ class VnodeSparseRefResolveTest : public ::testing::Test {
               streamResolveVTableRefChain(&vnode_, &shared_, nullptr, -1, uids_, cols_, tags_, &results_, 0));
     ASSERT_NE(nullptr, results_);
     reader->vtbCache = &shared_;
-    ASSERT_EQ(TSDB_CODE_SUCCESS, streamCacheCommitResolved(reader, -1, cols_, tags_, &results_));
+    ASSERT_EQ(TSDB_CODE_SUCCESS, streamCacheCommitResolved(reader, -1, cols_, tags_, &results_, 0));
   }
 
   SColResolveItem *cachedPhysicalColumn(int64_t uid, col_id_t cid) {
@@ -6376,7 +6435,7 @@ TEST_F(VnodeSparseRefResolveTest, RollupCachesOnlyMembersAcrossPullsAndRechecks)
     EXPECT_EQ(members, taosArrayGetSize(tables));
     EXPECT_EQ(0, streamCacheCommitResolved(
                      &reader, uids ? -1 : static_cast<int32_t>(taosArrayGetSize(reader.tableList.pTableList)), nullptr,
-                     tags_, &resolved));
+                     tags_, &resolved, 0));
     taosArrayDestroy(tables);
     tSimpleHashCleanup(resolved);
   };
@@ -6713,7 +6772,7 @@ TEST_F(VnodeSparseRefResolveTest, VTableInfoChecksRegisteredPartitionValueOnPart
   if (taosArrayGetSize(tables) == 1) {
     EXPECT_EQ(gid, static_cast<STableKeyInfo *>(taosArrayGet(tables, 0))->groupId);
   }
-  ASSERT_EQ(0, streamCacheCommitResolved(&reader, -1, cols_, tags_, &results_));
+  ASSERT_EQ(0, streamCacheCommitResolved(&reader, -1, cols_, tags_, &results_, 0));
   tSimpleHashCleanup(results_);
   results_ = nullptr;
   ASSERT_EQ(0, qStreamRemoveTableListAtVersion(&reader.tableList, 1, 10));
@@ -6744,7 +6803,9 @@ TEST_F(VnodeSparseRefResolveTest, TimeAlignTimestampUnionRechecksAddedAndReplace
   ASSERT_NE(nullptr, taosArrayPush(uids_, &key.uid));
   ASSERT_EQ(TSDB_CODE_SUCCESS,
             streamResolveVTableRefChain(&vnode_, &shared_, &reader, -1, uids_, nullptr, nullptr, &results_, 0));
-  ASSERT_EQ(TSDB_CODE_SUCCESS, streamCacheCommitResolved(&reader, 1, nullptr, nullptr, &results_));
+  const int64_t generation = 17;
+  ASSERT_EQ(TSDB_CODE_SUCCESS, streamCacheCommitResolved(&reader, 1, nullptr, nullptr, &results_, generation));
+  EXPECT_EQ(generation, shared_.genFloorSeen);
 
   auto recheck = [&](int32_t expectedRows) {
     shared_.lastCheckMs = 0;
@@ -6827,7 +6888,7 @@ TEST_F(VnodeSparseRefResolveTest, PhysicalIdentityChangeRequiresRedeploy) {
 
   SStreamTriggerReaderInfo reader = {};
   reader.vtbCache = &shared_;
-  ASSERT_EQ(TSDB_CODE_SUCCESS, streamCacheCommitResolved(&reader, -1, cols_, tags_, &results_));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, streamCacheCommitResolved(&reader, -1, cols_, tags_, &results_, 0));
 
   SVTableResolveResult **ppRes =
       static_cast<SVTableResolveResult **>(tSimpleHashGet(shared_.uid2Result, &uid, sizeof(uid)));
@@ -6936,7 +6997,7 @@ TEST_F(VnodeSparseRefResolveTest, ExplicitPhysicalColumnUnlinkCommitIsAllowed) {
   ASSERT_EQ(TSDB_CODE_SUCCESS,
             streamResolveVTableRefChain(&vnode_, &shared_, nullptr, -1, uids_, cols_, tags_, &results_, 0));
   ASSERT_NE(nullptr, results_);
-  ASSERT_EQ(TSDB_CODE_SUCCESS, streamCacheCommitResolved(&reader, -1, cols_, tags_, &results_));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, streamCacheCommitResolved(&reader, -1, cols_, tags_, &results_, 0));
   EXPECT_EQ(TSDB_CODE_SUCCESS, shared_.terminalError);
   ASSERT_NE(nullptr, cachedPhysicalColumn(uid, cid));
   EXPECT_FALSE(cachedPhysicalColumn(uid, cid)->hasRef);
@@ -6955,7 +7016,7 @@ TEST_F(VnodeSparseRefResolveTest, VTableInfoCommitPhysicalIdentityChangeRequires
             streamResolveVTableRefChain(&vnode_, &shared_, nullptr, -1, uids_, cols_, tags_, &results_, 0));
   ASSERT_NE(nullptr, results_);
   EXPECT_EQ(TSDB_CODE_STREAM_VTABLE_NEED_REDEPLOY,
-            streamCacheCommitResolved(&reader, 0, cols_, tags_, &results_));
+            streamCacheCommitResolved(&reader, 0, cols_, tags_, &results_, 0));
   EXPECT_EQ(TSDB_CODE_STREAM_VTABLE_NEED_REDEPLOY, shared_.terminalError);
   ASSERT_NE(nullptr, cachedPhysicalColumn(uid, cid));
   EXPECT_EQ(101, cachedPhysicalColumn(uid, cid)->physicalUid);
@@ -6993,7 +7054,7 @@ TEST_F(VnodeSparseRefResolveTest, InFlightRecheckCannotSucceedAfterConcurrentTer
     results_ = nullptr;
     hookResolveCode = streamResolveVTableRefChain(&vnode_, &shared_, nullptr, -1, uids_, cols_, tags_, &results_, 0);
     if (hookResolveCode == TSDB_CODE_SUCCESS) {
-      hookCommitCode = streamCacheCommitResolved(&reader, 0, cols_, tags_, &results_);
+      hookCommitCode = streamCacheCommitResolved(&reader, 0, cols_, tags_, &results_, 0);
     }
     tSimpleHashCleanup(results_);
     results_ = nullptr;
@@ -7040,7 +7101,7 @@ TEST_F(VnodeSparseRefResolveTest, SimultaneousPartitionTagAndPhysicalIdentityCha
             streamResolveVTableRefChain(&vnode_, &shared_, nullptr, -1, uids_, cols_, tags_, &results_, 0));
   ASSERT_NE(nullptr, results_);
   reader.vtbCache = &shared_;
-  ASSERT_EQ(TSDB_CODE_SUCCESS, streamCacheCommitResolved(&reader, -1, cols_, tags_, &results_));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, streamCacheCommitResolved(&reader, -1, cols_, tags_, &results_, 0));
 
   physicalUid_ = 202;
   remoteTagValue_ = 43;
@@ -7096,7 +7157,7 @@ TEST_F(VnodeSparseRefResolveTest, IntermediateVTableMissingDoesNotForceRedeploy)
               streamResolveVTableRefChain(&vnode_, &shared_, nullptr, -1, uids_, cols_, tags_, &results_, 0));
     SStreamTriggerReaderInfo reader{};
     reader.vtbCache = &shared_;
-    ASSERT_EQ(TSDB_CODE_SUCCESS, streamCacheCommitResolved(&reader, -1, cols_, tags_, &results_));
+    ASSERT_EQ(TSDB_CODE_SUCCESS, streamCacheCommitResolved(&reader, -1, cols_, tags_, &results_, 0));
     tSimpleHashCleanup(results_);
     results_ = nullptr;
     ASSERT_NE(nullptr, cachedPhysicalColumn(uid, cid));
@@ -7215,7 +7276,7 @@ TEST_F(VnodeSparseRefResolveTest, TimestampOnlyRecheckIgnoresDeletedOldColumn) {
             streamResolveVTableRefChain(&vnode_, &shared_, nullptr, -1, uids_, cols_, tags_, &results_, 0));
   SStreamTriggerReaderInfo reader{};
   reader.vtbCache = &shared_;
-  ASSERT_EQ(TSDB_CODE_SUCCESS, streamCacheCommitResolved(&reader, -1, cols_, tags_, &results_));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, streamCacheCommitResolved(&reader, -1, cols_, tags_, &results_, 0));
   tSimpleHashCleanup(results_);
   results_ = nullptr;
   ASSERT_NE(nullptr, cachedPhysicalColumn(uid, firstCid));
@@ -7265,7 +7326,7 @@ TEST_F(VnodeSparseRefResolveTest, PartitionTagChangeDoesNotMaskPhysicalChangeInS
 
     ASSERT_EQ(TSDB_CODE_SUCCESS,
               streamResolveVTableRefChain(&vnode_, &shared_, nullptr, -1, uids_, cols_, tags_, &results_, 0));
-    ASSERT_EQ(TSDB_CODE_SUCCESS, streamCacheCommitResolved(&reader, -1, cols_, tags_, &results_));
+    ASSERT_EQ(TSDB_CODE_SUCCESS, streamCacheCommitResolved(&reader, -1, cols_, tags_, &results_, 0));
     tSimpleHashCleanup(results_);
     results_ = nullptr;
     ASSERT_EQ(1u, resolveRequestRecords_.size());
@@ -7317,7 +7378,7 @@ TEST_F(VnodeSparseRefResolveTest, TimeAlignGroupTagChangeDoesNotMaskPhysicalChan
 
   ASSERT_EQ(TSDB_CODE_SUCCESS,
             streamResolveVTableRefChain(&vnode_, &shared_, nullptr, -1, uids_, cols_, tags_, &results_, 0));
-  ASSERT_EQ(TSDB_CODE_SUCCESS, streamCacheCommitResolved(&reader, -1, cols_, tags_, &results_));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, streamCacheCommitResolved(&reader, -1, cols_, tags_, &results_, 0));
   tSimpleHashCleanup(results_);
   results_ = nullptr;
 
@@ -7360,7 +7421,7 @@ TEST_F(VnodeSparseRefResolveTest, TimeAlignVTableInfoPhysicalChangePrecedesGroup
 
   ASSERT_EQ(TSDB_CODE_SUCCESS,
             streamResolveVTableRefChain(&vnode_, &shared_, nullptr, -1, uids_, cols_, tags_, &results_, 0));
-  ASSERT_EQ(TSDB_CODE_SUCCESS, streamCacheCommitResolved(&reader, -1, cols_, tags_, &results_));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, streamCacheCommitResolved(&reader, -1, cols_, tags_, &results_, 0));
   tSimpleHashCleanup(results_);
   results_ = nullptr;
 
@@ -7466,7 +7527,7 @@ TEST_F(VnodeSparseRefResolveTest, TimeAlignMissingTagDoesNotMaskPhysicalColumnIn
       reader.vtbCache = &shared_;
       ASSERT_EQ(TSDB_CODE_SUCCESS,
                 streamResolveVTableRefChain(&vnode_, &shared_, &reader, -1, uids_, cols_, tags_, &results_, 0));
-      ASSERT_EQ(TSDB_CODE_SUCCESS, streamCacheCommitResolved(&reader, -1, cols_, tags_, &results_));
+      ASSERT_EQ(TSDB_CODE_SUCCESS, streamCacheCommitResolved(&reader, -1, cols_, tags_, &results_, 0));
       tSimpleHashCleanup(results_);
       results_ = nullptr;
 
@@ -7525,7 +7586,7 @@ TEST_F(VnodeSparseRefResolveTest, TimeAlignExternalTagDoesNotMaskLaterPhysicalCo
       reader.vtbCache = &shared_;
       ASSERT_EQ(TSDB_CODE_SUCCESS,
                 streamResolveVTableRefChain(&vnode_, &shared_, &reader, -1, uids_, cols_, tags_, &results_, 0));
-      ASSERT_EQ(TSDB_CODE_SUCCESS, streamCacheCommitResolved(&reader, -1, cols_, tags_, &results_));
+      ASSERT_EQ(TSDB_CODE_SUCCESS, streamCacheCommitResolved(&reader, -1, cols_, tags_, &results_, 0));
       tSimpleHashCleanup(results_);
       results_ = nullptr;
 
@@ -7587,7 +7648,7 @@ TEST_F(VnodeSparseRefResolveTest, TimeAlignMissingTagDoesNotHideResolvedPhysical
       reader.vtbCache = &shared_;
       ASSERT_EQ(TSDB_CODE_SUCCESS,
                 streamResolveVTableRefChain(&vnode_, &shared_, nullptr, -1, uids_, cols_, tags_, &results_, 0));
-      ASSERT_EQ(TSDB_CODE_SUCCESS, streamCacheCommitResolved(&reader, -1, cols_, tags_, &results_));
+      ASSERT_EQ(TSDB_CODE_SUCCESS, streamCacheCommitResolved(&reader, -1, cols_, tags_, &results_, 0));
       tSimpleHashCleanup(results_);
       results_ = nullptr;
       ASSERT_NE(nullptr, cachedPhysicalColumn(uidB, 1));
@@ -7649,7 +7710,7 @@ TEST_F(VnodeSparseRefResolveTest, TransientNewRefErrorDoesNotRepublishOldPhysica
   SSHashObj *resolved = nullptr;
   ASSERT_EQ(TSDB_CODE_SUCCESS,
             streamResolveVTableGroupRefs(&vnode_, &reader, -1, uids_, cols_, tags_, &resolved));
-  ASSERT_EQ(TSDB_CODE_SUCCESS, streamCacheCommitResolved(&reader, -1, cols_, tags_, &resolved));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, streamCacheCommitResolved(&reader, -1, cols_, tags_, &resolved, 0));
   tSimpleHashCleanup(resolved);
   ASSERT_NE(nullptr, cachedPhysicalColumn(uid, cid));
   EXPECT_EQ(202, cachedPhysicalColumn(uid, cid)->physicalUid);
@@ -7686,7 +7747,7 @@ TEST_F(VnodeSparseRefResolveTest, TransientNewRefErrorDoesNotRepublishOldPhysica
       }
       taosArrayDestroy(infos);
     }
-    EXPECT_EQ(TSDB_CODE_SUCCESS, streamCacheCommitResolved(&reader, -1, cols_, tags_, &current));
+    EXPECT_EQ(TSDB_CODE_SUCCESS, streamCacheCommitResolved(&reader, -1, cols_, tags_, &current, 0));
     tSimpleHashCleanup(current);
   };
 
@@ -7736,7 +7797,7 @@ TEST_F(VnodeSparseRefResolveTest, TransientNewRefErrorNotifiesTriggerAndRecovers
   SSHashObj *resolved = nullptr;
   ASSERT_EQ(TSDB_CODE_SUCCESS,
             streamResolveVTableGroupRefs(&vnode_, &reader, -1, uids_, cols_, tags_, &resolved));
-  ASSERT_EQ(TSDB_CODE_SUCCESS, streamCacheCommitResolved(&reader, -1, cols_, tags_, &resolved));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, streamCacheCommitResolved(&reader, -1, cols_, tags_, &resolved, 0));
   tSimpleHashCleanup(resolved);
   ASSERT_NE(nullptr, cachedPhysicalColumn(uid, cid));
   EXPECT_FALSE(cachedPhysicalColumn(uid, cid)->preserveOnly);
@@ -7836,7 +7897,7 @@ TEST_F(VnodeSparseRefResolveTest, TransientSameRefErrorKeepsPublishedBinding) {
 
     ASSERT_EQ(TSDB_CODE_SUCCESS,
               streamResolveVTableRefChain(&vnode_, &shared_, nullptr, -1, uids_, cols_, tags_, &results_, 0));
-    ASSERT_EQ(TSDB_CODE_SUCCESS, streamCacheCommitResolved(&reader, -1, cols_, tags_, &results_));
+    ASSERT_EQ(TSDB_CODE_SUCCESS, streamCacheCommitResolved(&reader, -1, cols_, tags_, &results_, 0));
     tSimpleHashCleanup(results_);
     results_ = nullptr;
     ASSERT_NE(nullptr, cachedPhysicalColumn(uid, cid));
@@ -7882,7 +7943,7 @@ TEST_F(VnodeSparseRefResolveTest, TransientSameRefErrorKeepsPublishedBinding) {
         taosMemoryFree(entry->cols.pColRef);
       }
       taosArrayDestroy(infos);
-      ASSERT_EQ(TSDB_CODE_SUCCESS, streamCacheCommitResolved(&reader, -1, cols_, tags_, &resolved));
+      ASSERT_EQ(TSDB_CODE_SUCCESS, streamCacheCommitResolved(&reader, -1, cols_, tags_, &resolved, 0));
       tSimpleHashCleanup(resolved);
     } else {
       int64_t skip = 0;
@@ -7958,7 +8019,7 @@ TEST_F(VnodeSparseRefResolveTest, TimeAlignLaterHopTagFailurePreservesEarlierRes
       reader.vtbCache = &shared_;
       ASSERT_EQ(TSDB_CODE_SUCCESS,
                 streamResolveVTableRefChain(&vnode_, &shared_, nullptr, -1, uids_, cols_, tags_, &results_, 0));
-      ASSERT_EQ(TSDB_CODE_SUCCESS, streamCacheCommitResolved(&reader, -1, cols_, tags_, &results_));
+      ASSERT_EQ(TSDB_CODE_SUCCESS, streamCacheCommitResolved(&reader, -1, cols_, tags_, &results_, 0));
       tSimpleHashCleanup(results_);
       results_ = nullptr;
       ASSERT_NE(nullptr, cachedPhysicalColumn(uidB, 1));
@@ -8033,7 +8094,7 @@ TEST_F(VnodeSparseRefResolveTest, TimeAlignLaterHopBatchTimeoutKeepsOriginalErro
     reader.vtbCache = &shared_;
     ASSERT_EQ(TSDB_CODE_SUCCESS,
               streamResolveVTableRefChain(&vnode_, &shared_, nullptr, -1, uids_, cols_, tags_, &results_, 0));
-    ASSERT_EQ(TSDB_CODE_SUCCESS, streamCacheCommitResolved(&reader, -1, cols_, tags_, &results_));
+    ASSERT_EQ(TSDB_CODE_SUCCESS, streamCacheCommitResolved(&reader, -1, cols_, tags_, &results_, 0));
     tSimpleHashCleanup(results_);
     results_ = nullptr;
     ASSERT_NE(nullptr, cachedPhysicalColumn(uidB, 1));
@@ -8099,7 +8160,7 @@ TEST_F(VnodeSparseRefResolveTest, OrdinaryLaterHopTimeoutLatchesCompletedPhysica
     reader.vtbCache = &shared_;
     ASSERT_EQ(TSDB_CODE_SUCCESS,
               streamResolveVTableRefChain(&vnode_, &shared_, nullptr, -1, uids_, cols_, tags_, &results_, 0));
-    ASSERT_EQ(TSDB_CODE_SUCCESS, streamCacheCommitResolved(&reader, -1, cols_, tags_, &results_));
+    ASSERT_EQ(TSDB_CODE_SUCCESS, streamCacheCommitResolved(&reader, -1, cols_, tags_, &results_, 0));
     tSimpleHashCleanup(results_);
     results_ = nullptr;
     ASSERT_NE(nullptr, cachedPhysicalColumn(uidB, 1));
@@ -8168,7 +8229,7 @@ TEST_F(VnodeSparseRefResolveTest, OrdinaryLaterHopTimeoutIgnoresRetiredCompleted
     reader.vtbCache = &shared_;
     ASSERT_EQ(TSDB_CODE_SUCCESS,
               streamResolveVTableRefChain(&vnode_, &shared_, nullptr, -1, uids_, cols_, tags_, &results_, 0));
-    ASSERT_EQ(TSDB_CODE_SUCCESS, streamCacheCommitResolved(&reader, -1, cols_, tags_, &results_));
+    ASSERT_EQ(TSDB_CODE_SUCCESS, streamCacheCommitResolved(&reader, -1, cols_, tags_, &results_, 0));
     tSimpleHashCleanup(results_);
     results_ = nullptr;
     ASSERT_NE(nullptr, cachedPhysicalColumn(uidB, 1));
@@ -8235,7 +8296,7 @@ TEST_F(VnodeSparseRefResolveTest, TimeAlignSameHopLocalPhysicalUidSurvivesRemote
     reader.vtbCache = &shared_;
     ASSERT_EQ(TSDB_CODE_SUCCESS,
               streamResolveVTableRefChain(&vnode_, &shared_, nullptr, -1, uids_, cols_, tags_, &results_, 0));
-    ASSERT_EQ(TSDB_CODE_SUCCESS, streamCacheCommitResolved(&reader, -1, cols_, tags_, &results_));
+    ASSERT_EQ(TSDB_CODE_SUCCESS, streamCacheCommitResolved(&reader, -1, cols_, tags_, &results_, 0));
     tSimpleHashCleanup(results_);
     results_ = nullptr;
     ASSERT_NE(nullptr, cachedPhysicalColumn(uidB, 1));
@@ -8304,7 +8365,7 @@ TEST_F(VnodeSparseRefResolveTest, RemotePhysicalUidSurvivesSiblingRemoteTimeout)
       reader.vtbCache = &shared_;
       ASSERT_EQ(TSDB_CODE_SUCCESS,
                 streamResolveVTableRefChain(&vnode_, &shared_, nullptr, -1, uids_, cols_, tags_, &results_, 0));
-      ASSERT_EQ(TSDB_CODE_SUCCESS, streamCacheCommitResolved(&reader, -1, cols_, tags_, &results_));
+      ASSERT_EQ(TSDB_CODE_SUCCESS, streamCacheCommitResolved(&reader, -1, cols_, tags_, &results_, 0));
       tSimpleHashCleanup(results_);
       results_ = nullptr;
       ASSERT_NE(nullptr, cachedPhysicalColumn(uidA, 1));
@@ -8394,7 +8455,7 @@ TEST_F(VnodeSparseRefResolveTest, RemotePhysicalUidSurvivesDeferredSiblingCallba
     reader.vtbCache = &shared_;
     ASSERT_EQ(TSDB_CODE_SUCCESS,
               streamResolveVTableRefChain(&vnode_, &shared_, nullptr, -1, uids_, cols_, tags_, &results_, 0));
-    ASSERT_EQ(TSDB_CODE_SUCCESS, streamCacheCommitResolved(&reader, -1, cols_, tags_, &results_));
+    ASSERT_EQ(TSDB_CODE_SUCCESS, streamCacheCommitResolved(&reader, -1, cols_, tags_, &results_, 0));
     tSimpleHashCleanup(results_);
     results_ = nullptr;
     ASSERT_NE(nullptr, cachedPhysicalColumn(uidA, 1));
@@ -8479,7 +8540,7 @@ TEST_F(VnodeSparseRefResolveTest, SameHopCacheHitPhysicalUidSurvivesSiblingTimeo
     reader.vtbCache = &shared_;
     ASSERT_EQ(TSDB_CODE_SUCCESS,
               streamResolveVTableRefChain(&vnode_, &shared_, nullptr, -1, uids_, cols_, tags_, &results_, 0));
-    ASSERT_EQ(TSDB_CODE_SUCCESS, streamCacheCommitResolved(&reader, -1, cols_, tags_, &results_));
+    ASSERT_EQ(TSDB_CODE_SUCCESS, streamCacheCommitResolved(&reader, -1, cols_, tags_, &results_, 0));
     tSimpleHashCleanup(results_);
     results_ = nullptr;
     ASSERT_NE(nullptr, cachedPhysicalColumn(uidB, 1));
@@ -8869,7 +8930,7 @@ TEST_F(VnodeSparseRefResolveTest, TransientPhysicalLookupFailurePreservesBaselin
               streamResolveVTableRefChain(&vnode_, &shared_, nullptr, -1, uids_, cols_, tags_, &results_, 0));
     SStreamTriggerReaderInfo reader{};
     reader.vtbCache = &shared_;
-    ASSERT_EQ(TSDB_CODE_SUCCESS, streamCacheCommitResolved(&reader, -1, cols_, tags_, &results_));
+    ASSERT_EQ(TSDB_CODE_SUCCESS, streamCacheCommitResolved(&reader, -1, cols_, tags_, &results_, 0));
     tSimpleHashCleanup(results_);
     results_ = nullptr;
     ASSERT_NE(nullptr, cachedPhysicalColumn(uid, cidP));
@@ -8884,7 +8945,7 @@ TEST_F(VnodeSparseRefResolveTest, TransientPhysicalLookupFailurePreservesBaselin
                 streamResolveVTableGroupRefs(&vnode_, &reader, -1, uids_, cols_, tags_, &resolved));
       EXPECT_EQ(TSDB_CODE_SUCCESS, shared_.terminalError);
       ASSERT_NE(nullptr, resolved);
-      ASSERT_EQ(TSDB_CODE_SUCCESS, streamCacheCommitResolved(&reader, -1, cols_, tags_, &resolved));
+      ASSERT_EQ(TSDB_CODE_SUCCESS, streamCacheCommitResolved(&reader, -1, cols_, tags_, &resolved, 0));
       tSimpleHashCleanup(resolved);
     } else {
       int64_t skip = 0;
@@ -8972,7 +9033,7 @@ TEST_F(VnodeSparseRefResolveTest, TimeAlignRecheckRejectsNewExternalTerminalBefo
   ASSERT_NE(nullptr, taosArrayPush(cols_, &column_.id));
   ASSERT_EQ(TSDB_CODE_SUCCESS,
             streamResolveVTableRefChain(&vnode_, &shared_, &reader, -1, uids_, cols_, nullptr, &results_, 0));
-  ASSERT_EQ(TSDB_CODE_SUCCESS, streamCacheCommitResolved(&reader, 1, cols_, nullptr, &results_));
+  ASSERT_EQ(TSDB_CODE_SUCCESS, streamCacheCommitResolved(&reader, 1, cols_, nullptr, &results_, 0));
   externalTerminal_ = true;
   shared_.lastCheckMs = 0;
   SSTriggerWalNewRsp rsp{};
@@ -9005,6 +9066,41 @@ TEST_F(VnodeSparseRefResolveTest, TagChainSkipsNormalTable) {
   EXPECT_EQ(TSDB_CODE_SUCCESS, vnodeResolveVTableTagChain(&vnode_, 0, uidTags_, tags_, 0));
   EXPECT_EQ(0, resolveRequests_);
   EXPECT_EQ(0, routeRequests_);
+}
+
+TEST_F(VnodeSparseRefResolveTest, LiteralTagCacheRespectsBothDisableSettings) {
+  prepareTagChain();
+  emptyChunks_ = 1;
+  SMeta meta = {};
+  meta.pVnode = &vnode_;
+  ASSERT_EQ(0, taosThreadRwlockInit(&meta.lock, nullptr));
+  ASSERT_EQ(0, taosThreadMutexInit(&meta.vtableGenLock, nullptr));
+  vnode_.pMeta = &meta;
+  const bool savedEnabled = tsStreamVcColsCache;
+  const int64_t savedSize = tsStreamVcColsCacheSize;
+  const int64_t generation[2] = {0, 0};
+
+  tsStreamVcColsCache = false;
+  tsStreamVcColsCacheSize = 4096;
+  EXPECT_EQ(0, vnodeResolveStreamVTableFilterTags(&vnode_, kStableUid, uidTags_, tags_, generation));
+  EXPECT_EQ(nullptr, meta.pStreamLiteralTagCache);
+
+  tsStreamVcColsCache = true;
+  tsStreamVcColsCacheSize = 4096;
+  EXPECT_EQ(0, vnodeResolveStreamVTableFilterTags(&vnode_, kStableUid, uidTags_, tags_, generation));
+  EXPECT_NE(nullptr, meta.pStreamLiteralTagCache);
+
+  tsStreamVcColsCacheSize = 0;
+  metaMissingUid_ = kStableUid;
+  EXPECT_EQ(TSDB_CODE_TDB_TABLE_NOT_EXIST,
+            vnodeResolveStreamVTableFilterTags(&vnode_, kStableUid, uidTags_, tags_, generation));
+
+  tsStreamVcColsCache = savedEnabled;
+  tsStreamVcColsCacheSize = savedSize;
+  taosMemoryFree(meta.pStreamLiteralTagCache);
+  vnode_.pMeta = nullptr;
+  EXPECT_EQ(0, taosThreadMutexDestroy(&meta.vtableGenLock));
+  EXPECT_EQ(0, taosThreadRwlockDestroy(&meta.lock));
 }
 
 TEST_F(VnodeSparseRefResolveTest, TagChainPropagatesRpcFailure) {
@@ -9306,7 +9402,7 @@ TEST_F(VnodeStreamVtResolveShareTest, MultiReaderSameVstShares513ColPayloadsAndI
     ASSERT_EQ(11, gen);
     SSHashObj *uid2Res = buildSyntheticUid2Result(kUids, kCols, "src_mill");
     streamVtResolveShareUidMap(&vnode_, &r, suid, gen, floor, getReg, nullptr, nullptr, uid2Res);
-    ASSERT_EQ(0, streamCacheCommitResolved(&r, 0, nullptr, nullptr, &uid2Res));
+    ASSERT_EQ(0, streamCacheCommitResolved(&r, 0, nullptr, nullptr, &uid2Res, 0));
     tSimpleHashCleanup(uid2Res);
   };
 
@@ -9390,7 +9486,7 @@ TEST_F(VnodeStreamVtResolveShareTest, DynamicDisableReleasesRegistryKeepsPinnedP
     ASSERT_EQ(11, gen);
     SSHashObj *uid2Res = buildSyntheticUid2Result(2, 16, prefix);
     streamVtResolveShareUidMap(&vnode_, &r, suid, gen, floor, getReg, nullptr, nullptr, uid2Res);
-    ASSERT_EQ(0, streamCacheCommitResolved(&r, 0, nullptr, nullptr, &uid2Res));
+    ASSERT_EQ(0, streamCacheCommitResolved(&r, 0, nullptr, nullptr, &uid2Res, 0));
     tSimpleHashCleanup(uid2Res);
   };
 

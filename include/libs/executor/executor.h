@@ -240,12 +240,19 @@ typedef struct SStreamTimeAlignRequestStats {
   uint64_t batchCarryPeakBytes;
 } SStreamTimeAlignRequestStats;
 
+enum { MAX_ROLLUP_READ_OWNERS = 65536 };
+
 typedef struct {
   SStreamRuntimeFuncInfo funcInfo;  // shallow borrowed view; never destroy its fields
   const SStreamFetchContextSelection* pContextSelection;  // borrowed from this batch's prepared owner
   bool                                readerDimensionBatch;
   bool                   reuseReader;
   bool                   active;
+  SSHashObj*              pRollupReadOwners;
+  const SStreamGroupValue* pRollupReadPath;
+  uint64_t                 rollupReadRoot;
+  int32_t                  rollupSkippedTables;
+  bool                     rollupReadLimitExceeded;
 } SStreamFetchRuntimeInfo;
 
 typedef struct {

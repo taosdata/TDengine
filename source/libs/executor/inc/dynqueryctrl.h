@@ -109,6 +109,16 @@ typedef struct SVtbAggDispatchScope {
 
 typedef struct SDynVtbRefResolveCtx SDynVtbRefResolveCtx;
 
+enum { STREAM_ROLLUP_SOURCE_BATCH_TABLES = 16 };
+
+typedef struct SRollupSourceBatch {
+  SOperatorParam* request;
+  SSDataBlock* nextBlock;
+  int32_t firstTable;
+  int32_t count;
+  bool exhausted;
+} SRollupSourceBatch;
+
 typedef struct SVtbScanDynCtrlInfo {
   bool             batchProcessChild;
   bool             scanAllCols;
@@ -133,6 +143,7 @@ typedef struct SVtbScanDynCtrlInfo {
   int8_t           dstPrecision;
   int32_t          curTableIdx;
   int32_t          lastTableIdx;
+  SRollupSourceBatch sourceBatch;
   /* Runtime shard decision for a dynamic virtual-stable scan: the modulus every child hash is
    * taken against, and this execution shard's index (-1 = the task owns every child). */
   int32_t          paraShardCount;
@@ -147,6 +158,7 @@ typedef struct SVtbScanDynCtrlInfo {
   SArray*          childTableNames; // childTableList index -> virtual child name
   SArray*          colRefInfo; // Array of <SColRefInfo> used for single virtual normal/child table
   SHashObj*        newAddedVgInfo;
+  bool             lastRequestIsNewDeployed;
   SHashObj*        childTableMap;
   SHashObj*        dbVgInfoMap;
   SHashObj*        resolvedColRefMap; // key: root db.table.col ref, value: SDynResolvedColRef*

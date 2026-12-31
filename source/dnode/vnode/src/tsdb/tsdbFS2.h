@@ -51,6 +51,9 @@ void    tsdbFSDestroyCopySnapshot(TFileSetArray **fsetArr);
 int32_t tsdbFSCreateRefSnapshot(STFileSystem *fs, TFileSetArray **fsetArr);
 int32_t tsdbFSCreateRefSnapshotWithoutLock(STFileSystem *fs, TFileSetArray **fsetArr);
 void    tsdbFSDestroyRefSnapshot(TFileSetArray **fsetArr);
+int32_t tsdbFSAcquireReadFileSetSnapshot(STFileSystem *fs, STsdbReadSnap *snapshot, const char *id);
+void    tsdbFSReleaseReadFileSetSnapshot(STsdbReadSnap *snapshot);
+void    tsdbFSInvalidateReadFileSetSnapshot(STFileSystem *fs);
 
 int32_t tsdbFSCreateCopyRangedSnapshot(STFileSystem *fs, TFileSetRangeArray *pExclude, TFileSetArray **fsetArr,
                                        TFileOpArray *fopArr);
@@ -86,6 +89,7 @@ struct STFileSystem {
   EFEditT       etype;
   TFileSetArray fSetArr[1];
   TFileSetArray fSetArrTmp[1];
+  struct SReadFileSetSnapshot *pReadFileSetSnapshot;
 };
 
 #ifdef __cplusplus

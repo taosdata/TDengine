@@ -6827,6 +6827,119 @@ TEST(VirtualVtableContinuationTest, AdvancesContinuationWindowInScanDirection) {
   taosArrayDestroy(scan.pBlockColMap);
 }
 
+TEST(VirtualVtableContinuationTest, ReusesSourceBindingUntilMetadataGenerationChanges) {
+  struct Catalog {
+    int64_t uid = 17;
+    int64_t generation = 1;
+    int lookups = 0;
+    SSchema columns[2]{};
+  } catalog;
+  catalog.columns[0].colId = PRIMARYKEY_TIMESTAMP_COL_ID;
+  catalog.columns[0].type = TSDB_DATA_TYPE_TIMESTAMP;
+  catalog.columns[0].bytes = sizeof(int64_t);
+  catalog.columns[1].colId = 4;
+  catalog.columns[1].type = TSDB_DATA_TYPE_INT;
+  catalog.columns[1].bytes = sizeof(int32_t);
+  tstrncpy(catalog.columns[1].name, "value", sizeof(catalog.columns[1].name));
+
+  SStreamRuntimeInfo runtime{};
+  runtime.funcInfo.sessionId = STREAM_TRIGGER_HISTORY_SESSIONID;
+  runtime.funcInfo.withExternalWindow = true;
+  SExecTaskInfo task{};
+  task.pStreamRuntimeInfo = &runtime;
+  task.storageAPI.metaFn.getStreamLiteralTagGeneration =
+      [](void* vnode, int64_t, col_id_t, int64_t generation[2]) {
+        generation[0] = static_cast<Catalog*>(vnode)->generation;
+        generation[1] = 0;
+        return true;
+      };
+  auto& meta = task.storageAPI.metaReaderFn;
+  meta.initReader = [](SMetaReader* r, void* vnode, int32_t, SStoreMeta*, int64_t) { r->pMeta = vnode; };
+  meta.getTableEntryByName = [](SMetaReader* r, const char*) -> int32_t {
+    auto* c = static_cast<Catalog*>(r->pMeta);
+    ++c->lookups;
+    r->me.type = TSDB_NORMAL_TABLE;
+    r->me.uid = c->uid;
+    r->me.ntbEntry.schemaRow.nCols = 2;
+    r->me.ntbEntry.schemaRow.pSchema = c->columns;
+    return TSDB_CODE_SUCCESS;
+  };
+  meta.readerReleaseLock = [](SMetaReader*) {};
+  meta.clearReader = [](SMetaReader*) {};
+  auto& reader = task.storageAPI.tsdReader;
+  reader.tsdReaderOpen = [](void*, SQueryTableDataCond*, void*, int32_t, SSDataBlock*, void** body, const char*,
+                            SHashObj**) -> int32_t {
+    *body = nullptr;
+    return TSDB_CODE_SUCCESS;
+  };
+  reader.tsdReaderClose = [](void*) {};
+  reader.tsdReaderSetExecInfo = [](const void*, STableScanAnalyzeInfo* stats) { memset(stats, 0, sizeof(*stats)); };
+
+  STableScanInfo scan{};
+  scan.virtualStableScan = true;
+  scan.base.readerAPI = reader;
+  scan.base.readHandle.vnode = &catalog;
+  SColumnInfo requested{};
+  requested.colId = 2;
+  requested.type = TSDB_DATA_TYPE_INT;
+  requested.bytes = sizeof(int32_t);
+  scan.base.orgCond.colList = &requested;
+  scan.base.orgCond.numOfCols = 1;
+  scan.base.pTableListInfo = tableListCreate();
+  scan.readerCache = taosHashInit(1, taosGetDefaultHashFunction(TSDB_DATA_TYPE_BIGINT), false, HASH_NO_LOCK);
+  ASSERT_NE(nullptr, scan.base.pTableListInfo);
+  ASSERT_NE(nullptr, scan.readerCache);
+  ASSERT_EQ(0, createDataBlock(&scan.pOrgBlock));
+
+  SOrgTbInfo binding{};
+  tstrncpy(binding.tbName, "db.samples", sizeof(binding.tbName));
+  binding.colMap = taosArrayInit(1, sizeof(SColIdNameKV));
+  ASSERT_NE(nullptr, binding.colMap);
+  SColIdNameKV projection{};
+  projection.colId = 2;
+  tstrncpy(projection.colName, "value", sizeof(projection.colName));
+  ASSERT_NE(nullptr, taosArrayPush(binding.colMap, &projection));
+
+  STableScanPhysiNode node{};
+  STableScanOperatorParam param{};
+  param.pOrgTbInfo = &binding;
+  param.isNewParam = true;
+  SOperatorParam getParam{};
+  getParam.value = &param;
+  SOperatorInfo op{};
+  op.pTaskInfo = &task;
+  op.info = &scan;
+  op.pOperatorGetParam = &getParam;
+  op.pPhyNode = reinterpret_cast<SPhysiNode*>(&node);
+  int64_t windowStart = 100;
+  auto prepare = [&](uint64_t uid, col_id_t cid, int lookups) {
+    param.window = {windowStart, windowStart + 99};
+    windowStart += 100;
+    ASSERT_EQ(0, scanTestPrepareVtableSource(&op));
+    ASSERT_EQ(2, scan.base.cond.numOfCols);
+    EXPECT_EQ(cid, scan.base.cond.colList[1].colId);
+    EXPECT_EQ(uid, tableListGetInfo(scan.base.pTableListInfo, 0)->uid);
+    EXPECT_EQ(lookups, catalog.lookups);
+    taosHashClear(scan.readerCache);
+  };
+  prepare(17, 4, 1);
+  prepare(17, 4, 1);
+  catalog.uid = 29;
+  catalog.columns[1].colId = 6;
+  ++catalog.generation;
+  prepare(29, 6, 2);
+  prepare(29, 6, 2);
+
+  taosHashCleanup(scan.pVtableSourceBindings);
+  taosHashCleanup(scan.readerCache);
+  tableListDestroy(scan.base.pTableListInfo);
+  cleanupQueryTableDataCond(&scan.base.cond);
+  blockDataDestroy(scan.pResBlock);
+  blockDataDestroy(scan.pOrgBlock);
+  taosArrayDestroy(scan.pBlockColMap);
+  taosArrayDestroy(binding.colMap);
+}
+
 int32_t createInterpStoreVarBlock(uint64_t groupId, int32_t seed,
                                   int32_t rows,
                                   SSDataBlock** ppBlock) {
@@ -9119,6 +9232,25 @@ TEST_F(ScanReaderLifecycleTest, TableScanResetPreservesOnlyReuseReader) {
   scanTestResetTableScanReader(&tableInfo, false);
   EXPECT_EQ(1, spy_.closeCalls);
   EXPECT_EQ(nullptr, tableInfo.base.dataReader);
+}
+
+TEST_F(ScanReaderLifecycleTest, TableScanResetClearsBatchReaderState) {
+  STableScanInfo tableInfo = {};
+  STsdbReader   *reader = reinterpret_cast<STsdbReader *>(0x7000);
+  tableInfo.virtualStableScan = true;
+  tableInfo.base = base_;
+  installFreshReader(&tableInfo.base, reader);
+  tableInfo.pBatchColMap = taosArrayInit(1, sizeof(SOrgTbInfo));
+  ASSERT_NE(nullptr, tableInfo.pBatchColMap);
+  SOrgTbInfo orgInfo{};
+  orgInfo.colMap = taosArrayInit(1, sizeof(SColIdNameKV));
+  ASSERT_NE(nullptr, orgInfo.colMap);
+  ASSERT_NE(nullptr, taosArrayPush(tableInfo.pBatchColMap, &orgInfo));
+
+  scanTestResetTableScanReader(&tableInfo, true);
+  EXPECT_EQ(1, spy_.closeCalls);
+  EXPECT_EQ(nullptr, tableInfo.base.dataReader);
+  EXPECT_EQ(nullptr, tableInfo.pBatchColMap);
 }
 
 TEST_F(ScanReaderLifecycleTest, TableMergeResetPreservesOnlyReuseReader) {

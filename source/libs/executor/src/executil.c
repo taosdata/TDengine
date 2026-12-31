@@ -54,6 +54,10 @@ static bool physiNodeContainsMultiGroupJoin(const SPhysiNode* pNode) {
   if (QUERY_NODE_PHYSICAL_PLAN_HASH_JOIN == nodeType(pNode) && ((const SHashJoinPhysiNode*)pNode)->multiGroupJoin) {
     return true;
   }
+  if (QUERY_NODE_PHYSICAL_PLAN_HASH_EXTERNAL == nodeType(pNode) &&
+      ((const SExternalWindowPhysiNode*)pNode)->extWinInputMode == EXT_WIN_INPUT_ROLLUP_AGG) {
+    return true;
+  }
 
   SNode* pChild = NULL;
   FOREACH(pChild, pNode->pChildren) {
@@ -2954,6 +2958,8 @@ int32_t doFilterByTagCond(int64_t suid, SArray* pUidList, int64_t version, SNode
   SScalarParam output = {0};
   SArray*      pUidTagList = NULL;
   SArray*      pColList = NULL;
+  int64_t      generation[2] = {0};
+  const int64_t* allChildrenGeneration = NULL;
 
   SDataType type = {.type = TSDB_DATA_TYPE_BOOL, .bytes = sizeof(bool)};
 
@@ -2981,6 +2987,11 @@ int32_t doFilterByTagCond(int64_t suid, SArray* pUidList, int64_t version, SNode
       code = pAPI->metaFn.getTableTagsByUidVersion(pVnode, suid, pUidTagList, version, txnId);
     } else {
       taosArrayClearEx(pUidTagList, freeItem);  // no candidate uid: evaluate over all child tables
+      if (pStreamInfo != NULL && version == -1 && txnId == 0 &&
+          pAPI->metaFn.getStreamLiteralTagGeneration != NULL &&
+          pAPI->metaFn.getStreamLiteralTagGeneration(pVnode, suid, 0, generation)) {
+        allChildrenGeneration = generation;
+      }
       code = pAPI->metaFn.getTableTags(pVnode, suid, pUidTagList, txnId);
     }
     if (code != TSDB_CODE_SUCCESS) {
@@ -3020,7 +3031,11 @@ int32_t doFilterByTagCond(int64_t suid, SArray* pUidList, int64_t version, SNode
   // the resolve reports it as missing and aborts a query whose literal TAGs are fine.
   if (pAPI->metaFn.resolveVTableTagChain != NULL) {
     SArray* pTagCids = qBuildTagCidList(pColList);
-    int32_t rc = pAPI->metaFn.resolveVTableTagChain(pVnode, suid, pUidTagList, pTagCids, txnId);
+    int32_t rc = pStreamInfo != NULL && version == -1 && txnId == 0 &&
+                         pAPI->metaFn.resolveStreamVTableFilterTags != NULL
+                     ? pAPI->metaFn.resolveStreamVTableFilterTags(pVnode, suid, pUidTagList, pTagCids,
+                                                                allChildrenGeneration)
+                     : pAPI->metaFn.resolveVTableTagChain(pVnode, suid, pUidTagList, pTagCids, txnId);
     if (rc != TSDB_CODE_SUCCESS) {
       qError("%s resolveVTableTagChain rc=0x%x suid=%" PRIu64 " nCids=%d", __func__, rc, (uint64_t)suid,
             pTagCids == NULL ? -1 : (int32_t)taosArrayGetSize(pTagCids));
@@ -3439,6 +3454,46 @@ int32_t streamTagLookupBind(SStreamTagLookupPlan* pPlan, SStreamRuntimeFuncInfo*
   return TSDB_CODE_SUCCESS;
 }
 
+typedef struct {
+  col_id_t cid;
+  bool     supported;
+} SStreamLiteralTagCondition;
+
+static EDealRes checkStreamLiteralTagCondition(SNode* pNode, void* context) {
+  SStreamLiteralTagCondition* condition = context;
+  switch (nodeType(pNode)) {
+    case QUERY_NODE_COLUMN: {
+      const SColumnNode* column = (const SColumnNode*)pNode;
+      if (column->colType != COLUMN_TYPE_TAG || column->node.resType.type != TSDB_DATA_TYPE_VARCHAR ||
+          column->colId <= 0 || (condition->cid != 0 && condition->cid != column->colId)) break;
+      condition->cid = column->colId;
+      return DEAL_RES_CONTINUE;
+    }
+    case QUERY_NODE_VALUE:
+      if (((const SValueNode*)pNode)->node.resType.type == TSDB_DATA_TYPE_VARCHAR) return DEAL_RES_CONTINUE;
+      break;
+    case QUERY_NODE_LOGIC_CONDITION: {
+      ELogicConditionType type = ((const SLogicConditionNode*)pNode)->condType;
+      if (type == LOGIC_COND_TYPE_AND || type == LOGIC_COND_TYPE_OR) return DEAL_RES_CONTINUE;
+      break;
+    }
+    case QUERY_NODE_OPERATOR: {
+      EOperatorType type = ((const SOperatorNode*)pNode)->opType;
+      if (type == OP_TYPE_EQUAL || type == OP_TYPE_GREATER_EQUAL || type == OP_TYPE_LOWER_THAN) {
+        return DEAL_RES_CONTINUE;
+      }
+      break;
+    }
+    case QUERY_NODE_FUNCTION:
+      if (((const SFunctionNode*)pNode)->funcType == FUNCTION_TYPE_CONCAT) return DEAL_RES_CONTINUE;
+      break;
+    default:
+      break;
+  }
+  condition->supported = false;
+  return DEAL_RES_END;
+}
+
 static int32_t getTableListImpl(void* pVnode, SScanPhysiNode* pScanNode, SNode* pTagCond, SNode* pTagIndexCond,
                                 STableListInfo* pListInfo, uint8_t* digest, const char* idstr, SStorageAPI* pStorageAPI,
                                 void* pStreamInfo, int64_t txnId, SStreamTagLookupPlan* pTagLookupPlan,
@@ -3526,6 +3581,53 @@ static int32_t getTableListImpl(void* pVnode, SScanPhysiNode* pScanNode, SNode* 
     // entries of the super tables the txn touched (vnodeTxnInvalidateTagCaches), so nothing of it survives the txn.
     const bool stableCacheHasTxnState = isStream && hasTagCond && pStorageAPI->metaFn.hasPendingTxnEntries != NULL &&
                                         pStorageAPI->metaFn.hasPendingTxnEntries(pVnode);
+    int64_t literalGeneration[2] = {0};
+    SStreamLiteralTagCondition literalCondition = {.supported = true};
+    bool cacheLiteralResult = false;
+    uint8_t literalKey[16] = {0};
+    // Literal tag selections are stream vtable source metadata cached alongside the vc_cols scan results, so
+    // they share the stream vtable cache master switch; size 0 disables both caches.
+    if (tsStreamVcColsCache && tsStreamVcColsCacheSize > 0 && isStream && hasTagCond && bypassTagFilterCache &&
+        txnId == 0 && !stableCacheHasTxnState && pVnode != NULL && pScanNode->virtualStableScan &&
+        pTagIndexCond == NULL &&
+        pStorageAPI->metaFn.getStreamLiteralTagGeneration != NULL &&
+        pStorageAPI->metaFn.getCachedTableList != NULL && pStorageAPI->metaFn.putCachedTableList != NULL) {
+      nodesWalkExpr(pTagCond, checkStreamLiteralTagCondition, &literalCondition);
+      int64_t certifiedGeneration[2] = {0};
+      if (literalCondition.supported && literalCondition.cid != 0 &&
+          pStorageAPI->metaFn.getStreamLiteralTagGeneration(pVnode, pScanNode->suid, 0, literalGeneration)) {
+        T_MD5_CTX predicate = {0};
+        code = genTagFilterDigest(pTagCond, &predicate);
+        QUERY_CHECK_CODE(code, lino, end);
+        T_MD5_CTX versioned = {0};
+        tMD5Init(&versioned);
+        tMD5Update(&versioned, predicate.digest, sizeof(predicate.digest));
+        tMD5Update(&versioned, (uint8_t*)literalGeneration, sizeof(literalGeneration));
+        tMD5Final(&versioned);
+        memcpy(literalKey, versioned.digest, sizeof(literalKey));
+        cacheLiteralResult = true;
+        if (pStorageAPI->metaFn.getStreamLiteralTagGeneration(pVnode, pScanNode->suid, literalCondition.cid,
+                                                             certifiedGeneration) &&
+            memcmp(literalGeneration, certifiedGeneration, sizeof(literalGeneration)) == 0) {
+          code = pStorageAPI->metaFn.getCachedTableList(pVnode, pScanNode->suid, literalKey, sizeof(literalKey),
+                                                       pUidList, &acquired);
+          QUERY_CHECK_CODE(code, lino, end);
+        }
+        if (acquired) {
+          int64_t currentGeneration[2] = {0};
+          if (pStorageAPI->metaFn.getStreamLiteralTagGeneration(pVnode, pScanNode->suid, literalCondition.cid,
+                                                               currentGeneration) &&
+              memcmp(literalGeneration, currentGeneration, sizeof(literalGeneration)) == 0) {
+            qDebug("%s reused stream literal tag selection, suid:%" PRIu64 ", tables:%zu",
+                   idstr, pScanNode->suid, taosArrayGetSize(pUidList));
+            goto end;
+          }
+          taosArrayClear(pUidList);
+          acquired = false;
+          cacheLiteralResult = false;
+        }
+      }
+    }
     // first, check whether we can use stable tag filter cache
     if (!bypassTagFilterCache && !stableCacheHasTxnState && tsStableTagFilterCache && isStream && hasTagCond) {
       if (pTagLookupPlan != NULL) {
@@ -3695,6 +3797,26 @@ static int32_t getTableListImpl(void* pVnode, SScanPhysiNode* pScanNode, SNode* 
 
     // let's add the filter results into meta-cache
     numOfTables = taosArrayGetSize(pUidList);
+    if (tsStreamVcColsCache && tsStreamVcColsCacheSize > 0 && cacheLiteralResult && numOfTables <= 4096) {
+      int64_t currentGeneration[2] = {0};
+      if (pStorageAPI->metaFn.getStreamLiteralTagGeneration(pVnode, pScanNode->suid, literalCondition.cid,
+                                                           currentGeneration) &&
+          memcmp(literalGeneration, currentGeneration, sizeof(literalGeneration)) == 0) {
+        int32_t bytes = sizeof(int32_t) + numOfTables * sizeof(uint64_t);
+        void* selection = taosMemoryMalloc(bytes);
+        if (selection != NULL) {
+          *(int32_t*)selection = (int32_t)numOfTables;
+          if (numOfTables > 0) {
+            memcpy((char*)selection + sizeof(int32_t), taosArrayGet(pUidList, 0), numOfTables * sizeof(uint64_t));
+          }
+          int32_t cacheCode = pStorageAPI->metaFn.putCachedTableList(pVnode, pScanNode->suid, literalKey,
+                                                                    sizeof(literalKey), selection, bytes, 0);
+          if (cacheCode != TSDB_CODE_SUCCESS) taosMemoryFree(selection);
+          qDebug("%s cached stream literal tag selection, suid:%" PRIu64 ", tables:%zu, code:0x%x",
+                 idstr, pScanNode->suid, numOfTables, cacheCode);
+        }
+      }
+    }
 
     if (!bypassTagFilterCache && canCacheTagEqCondFilter) {
       qDebug("%s, suid:%" PRIu64 ", add uid list to stable tag filter cache, "

@@ -15055,11 +15055,14 @@ TEST_F(ParserStreamTest, TestStreamExternalWindowDirectBaseTableMultiRowsFunctio
       "select _twstart, tail(c1, 1) from stream_querydb.stream_t2 where c1 >= 0");
 }
 
-TEST_F(ParserStreamTest, TestStreamExternalWindowIndefiniteRowsFunctionDisabled) {
+TEST_F(ParserStreamTest, TestStreamExternalWindowIndefiniteRowsCumulativeFunctionEnabled) {
   setAsyncFlag("-1");
   useDb("root", "stream_streamdb");
+
+  /* CSUM is a cumulative indefinite-rows function. A single calculation source batches
+   * cumulative trigger windows through the external window node. */
   setCheckDdlFunc(
-      [&](const SQuery* pQuery, ParserStage stage) { pstCheckCalcPlanExternalWindowCount(pQuery, stage, 0); });
+      [&](const SQuery* pQuery, ParserStage stage) { pstCheckCalcPlanExternalWindowCount(pQuery, stage, 1); });
 
   run("create stream stream_streamdb.s_indefinite_rows interval(1s) sliding(1s) "
       "from stream_triggerdb.stream_t1 into stream_outdb.stream_out as "

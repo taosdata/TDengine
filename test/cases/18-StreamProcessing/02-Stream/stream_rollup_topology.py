@@ -16,7 +16,9 @@
 import time
 from pathlib import Path
 
-from new_test_framework.utils import tdLog, tdSql, tdStream
+import pytest
+
+from new_test_framework.utils import etool, tdLog, tdSql, tdStream
 from new_test_framework.utils.srvCtl import sc
 
 class TestStreamRollupTopology:
@@ -185,15 +187,15 @@ class TestStreamRollupTopology:
         assert "path" in message.lower()
 
 
-    def prepare_vstb_topology_data(self, db_options=""):
+    def prepare_vstb_topology_data(self, db_options="", value_type="int"):
         tdSql.executes(
             [
                 "drop database if exists db_rollup_vstb_topology force",
                 f"create database db_rollup_vstb_topology vgroups 1 {db_options}",
                 "use db_rollup_vstb_topology",
-                "create table src1 (ts timestamp, c1 int)",
-                "create table src2 (ts timestamp, c1 int)",
-                "create stable vstb (ts timestamp, c1 int) "
+                f"create table src1 (ts timestamp, c1 {value_type})",
+                f"create table src2 (ts timestamp, c1 {value_type})",
+                f"create stable vstb (ts timestamp, c1 {value_type}) "
                 "tags(path varchar(64), region varchar(20)) virtual 1",
                 "create vtable vctb1 (src1.c1) using vstb tags('A.B.C', 'north')",
             ]
@@ -441,17 +443,17 @@ class TestStreamRollupTopology:
         History:
             - 2026-12-18 WangMingming Add Rollup history placeholder regression coverage
         """
-        self.prepare_vstb_topology_data("minrows 10 stt_trigger 1")
+        self.prepare_vstb_topology_data("duration 1d minrows 10 stt_trigger 1")
         tdSql.query("show dnode 1 variables like 'tsdbDebugFlag'")
         previous_flag = tdSql.getData(0, 2)
-        tdSql.execute("alter dnode 1 'tsdbDebugFlag' '135'")
+        tdSql.execute("alter dnode 1 'tsdbDebugFlag' '143'")
         try:
             self.do_rollup_vstb_fill_history()
         finally:
             tdSql.execute(f"alter dnode 1 'tsdbDebugFlag' '{previous_flag}'")
 
     def do_rollup_vstb_fill_history(self):
-        start = 1777593600000
+        start = 1777590000000
         end = start + 3600000
         next_end = end + 3600000
         output = "rs_vhistory"
@@ -506,11 +508,26 @@ class TestStreamRollupTopology:
                     "where db_name='db_rollup_vstb_topology' and stream_name='s_vhistory_warm'")
         query_id = f"QID:0x{int(str(tdSql.getData(0, 0)), 16):x}"
         log_dir = Path(sc.dnodeLogPath(1))
-        assert any(
-            query_id in line and "replayed complete source scan" in line
+        messages = (
+            "replayed complete source scan",
+            "reused reader file snapshot",
+            "skipped file scan initialization on source scan replay",
+        )
+        seen = {
+            message
             for log_path in log_dir.glob("taosdlog.[01]")
             for line in self.iter_log_lines(log_path)
-        ), f"Missing source scan replay for {query_id}"
+            if query_id in line
+            for message in messages
+            if message in line
+        }
+        assert seen == set(messages), f"Missing {set(messages) - seen} for {query_id}"
+        assert any(
+            query_id in line and "replayed complete source scan" in line
+            and int(line.split("blocks:", 1)[1].split(",", 1)[0]) > 1
+            for log_path in log_dir.glob("taosdlog.[01]")
+            for line in self.iter_log_lines(log_path)
+        ), f"Missing multi-block source scan replay for {query_id}"
         tdSql.execute("drop stream s_vhistory_warm")
 
         tdSql.executes(
@@ -548,6 +565,146 @@ class TestStreamRollupTopology:
     def iter_log_lines(log_path):
         with log_path.open(encoding="utf-8", errors="replace") as log:
             yield from log
+
+    def test_rollup_vstb_sum_parent_and_children(self):
+        """Check parent aggregates with direct and descendant virtual tables.
+
+        Catalog:
+            - Streams:Rollup
+
+        Since: v3.4.4.0
+        Labels: common,ci
+        Feishu: https://project.feishu.cn/taosdata_td/feature/detail/7198123973
+        History:
+            - 2026-12-18 WangMingming Cover parent sum and closed window boundaries
+        """
+        self.prepare_vstb_topology_data(value_type="double")
+        start = 1777593600000
+        boundary = start + 86400000
+        end = boundary + 86400000
+        tdSql.executes(
+            [
+                "create vtable vctb_direct (src2.c1) using vstb tags('A.B', 'north')",
+                "create vtable vctb_alias (src1.c1) using vstb tags('A.B.D', 'north')",
+                "create table src3 (ts timestamp, c1 double)",
+                "create vtable vctb_null (src3.c1) using vstb tags('A.B.E', 'north')",
+                "create table src4 (ts timestamp, c1 double)",
+                "create vtable vctb_second (src4.c1) using vstb tags('A.B.E', 'north')",
+                f"insert into src1 values ({start + 1}, 10.25) ({boundary}, 20.5) ({end}, 30.75) "
+                f"src2 values ({start + 1}, 5.125) ({boundary}, 7.25) ({end}, 11.5) "
+                f"src3 values ({start + 1}, NULL) ({boundary}, NULL) ({end}, NULL)",
+                f"insert into src4 values ({start + 1}, 2) ({boundary}, 3) ({end}, 4)",
+                "create stream s_vsum interval(1d) sliding(1d) from vstb rollup by path "
+                f"stream_options(config(timezone = 'Etc/UTC') | fill_history({start}) | pre_filter(path like 'A%')) "
+                "into rs_vsum nodelay_create_subtable tags (loc varchar(64) as %%1) "
+                "as select _twend as ts, sum(c1) as total, _trollup_tbcount as tb_count, "
+                "count(c1) as n, avg(c1) as mean, min(c1) as low, max(c1) as high, spread(c1) as spread_value from vstb "
+                "where (path = %%1 or (path >= concat(%%1, '.') and path < concat(%%1, '/'))) "
+                "and _c0 >= _twstart and _c0 <= _twend",
+            ]
+        )
+        for ts, leaf_low, leaf_high, direct_low, direct_high, second_low, second_high in [
+            (boundary, 10.25, 20.5, 5.125, 7.25, 2, 3),
+            (end, 20.5, 30.75, 7.25, 11.5, 3, 4),
+        ]:
+            leaf = leaf_low + leaf_high
+            second = second_low + second_high
+            total = 2 * leaf + direct_low + direct_high + second
+            self.wait_scalar(f"select count(*) from rs_vsum where ts={ts}", 5, timeout=45)
+            tdSql.query(f"select loc, total, tb_count, n, mean, low, high, spread_value from rs_vsum where ts={ts} order by loc")
+            tdSql.checkRows(5)
+            parent = (total, 5, 8, total / 8, second_low, leaf_high, leaf_high - second_low)
+            child = (leaf, 1, 2, leaf / 2, leaf_low, leaf_high, leaf_high - leaf_low)
+            for row, result in enumerate(
+                [("A", *parent), ("A.B", *parent), ("A.B.C", *child), ("A.B.D", *child),
+                 ("A.B.E", second, 2, 2, second / 2, second_low, second_high, second_high - second_low)]
+            ):
+                for col, value in enumerate(result):
+                    tdSql.checkData(row, col, value)
+        tdSql.query("select stream_id from information_schema.ins_streams where stream_name='s_vsum'")
+        query_id = f"QID:0x{int(str(tdSql.getData(0, 0)), 16):x}"
+        assert any(
+            query_id in line and "rollup aggregate batch groups:5, merged groups:4, skipped virtual table reads:9" in line
+            for log_path in Path(sc.dnodeLogPath(1)).glob("taosdlog.[01]")
+            for line in self.iter_log_lines(log_path)
+        ), f"Missing parent sum reuse for {query_id}"
+        assert any(
+            query_id in line and "rollup source batch" in line and "sources:2," in line
+            for log_path in Path(sc.dnodeLogPath(1)).glob("taosdlog.[01]")
+            for line in self.iter_log_lines(log_path)
+        ), f"Missing multi-table read for {query_id}"
+
+    @pytest.mark.parametrize("interval_days", [1, 2])
+    def test_rollup_history_slices_keep_all_groups(self, interval_days):
+        """Keep all Rollup groups together when history spans multiple batches.
+
+        Verify bounded batches and rollup results for both tumbling and overlapping windows.
+
+        Catalog:
+            - Streams:Rollup
+
+        Since: v3.4.4.0
+
+        Labels: common,ci
+
+        History:
+            - 2026-12-19 WangMingming Cover window-first batching with a wide Rollup tree
+        """
+        self.do_rollup_history_slices_keep_all_groups(interval_days)
+
+    def do_rollup_history_slices_keep_all_groups(self, interval_days):
+        self.prepare_vstb_topology_data(value_type="double")
+        leaves = 510
+        groups = leaves + 2
+        windows_per_batch = 8
+        window_count = 2 * windows_per_batch + interval_days - 1
+        day = 86400000
+        start = 1777593600000
+        with etool.data_write_log():
+            for leaf in range(leaves - 1):
+                tdSql.execute(f"create vtable v{leaf} (src1.c1) using vstb tags('A.B.L{leaf}', 'north')")
+            rows = " ".join(f"({start + index * day + 1}, {index + 1})" for index in range(window_count + 1))
+            tdSql.execute(f"insert into src1 values {rows}")
+        tdSql.execute(
+            f"create stream s_vslice interval({interval_days}d) sliding(1d) from vstb rollup by path "
+            f"stream_options(config(timezone = 'Etc/UTC') | fill_history({start}) | pre_filter(path like 'A%')) "
+            "into rs_vslice nodelay_create_subtable tags (loc varchar(64) as %%1) "
+            "as select _twend as ts, sum(c1) as total from vstb "
+            "where (path = %%1 or (path >= concat(%%1, '.') and path < concat(%%1, '/'))) "
+            "and _c0 >= _twstart and _c0 <= _twend"
+        )
+        for index in range(interval_days, window_count + 1):
+            end = start + index * day
+            expected = sum(range(index - interval_days + 1, index + 1))
+            self.wait_scalar(f"select count(*) from rs_vslice where ts={end}", groups, timeout=120)
+            tdSql.query(f"select loc, total from rs_vslice where ts={end} and loc in ('A', 'A.B', 'A.B.C') order by loc")
+            tdSql.checkRows(3)
+            tdSql.checkData(0, 1, leaves * expected)
+            tdSql.checkData(1, 1, leaves * expected)
+            tdSql.checkData(2, 1, expected)
+
+        tdSql.query("select stream_id from information_schema.ins_streams where stream_name='s_vslice'")
+        stream_id = f"{int(str(tdSql.getData(0, 0)), 16):x}"
+        dispatch = f"dispatch rollup history slice, groups:{groups}, params:{groups * windows_per_batch},"
+        merge = f"rollup aggregate batch groups:{groups}, merged groups:{groups - 1},"
+        prefetch = "received prefetched history metadata,"
+        selection_hit = "reused stream literal tag selection,"
+        source_hit = "reused stream vtable source binding,"
+        messages = [
+            line
+            for log_path in Path(sc.dnodeLogPath(1)).glob("taosdlog.[01]")
+            for line in self.iter_log_lines(log_path)
+            if (f"STREAM:{stream_id}," in line and (dispatch in line or prefetch in line))
+            or (f"QID:0x{stream_id} " in line and any(
+                marker in line for marker in (merge, selection_hit, source_hit)
+            ))
+        ]
+        assert sum(dispatch in line for line in messages) >= 2, f"Missing complete day batches for {stream_id}"
+        assert sum(merge in line for line in messages) >= 2, f"Missing descendant aggregate reuse for {stream_id}"
+        assert any(prefetch in line for line in messages), f"Missing history metadata prefetch for {stream_id}"
+        assert any(selection_hit in line for line in messages), f"Missing virtual UID reuse for {stream_id}"
+        assert any(source_hit in line for line in messages), f"Missing physical source mapping reuse for {stream_id}"
+        print("rollup day batches with all groups [passed]")
 
     def test_rollup_subquery_like_path_index(self):
         """Rollup path range predicates use tag index filtering.

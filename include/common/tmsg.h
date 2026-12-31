@@ -6621,6 +6621,7 @@ typedef enum {
   DYN_TYPE_VSTB_BATCH_SCAN,
   DYN_TYPE_VSTB_WIN_SCAN,
   DYN_TYPE_TWO_PASS_RESCAN,  // coord-driven vtable two-pass phase-2 rescan
+  DYN_TYPE_VSTB_SOURCE_BATCH_SCAN,
 } ETableScanDynType;
 
 typedef enum {
@@ -6657,6 +6658,8 @@ typedef struct SRefColIdGroup {
   SArray* pSlotIdList;  // SArray<int32_t>
 } SRefColIdGroup;
 
+struct SSDataBlock;
+
 typedef struct SVTableScanOperatorParam {
   uint64_t        uid;
   STimeWindow     window;
@@ -6667,6 +6670,8 @@ typedef struct SVTableScanOperatorParam {
   SArray*         pForeignParamArray;  // SArray<SOperatorParam>  -  external FederatedScan params
   SArray*         pRefColGroups;       // SArray<SRefColIdGroup>
   SArray*         pResolvedTags;       // SArray<STagVal>, resolved tag values from source tables
+  void*           pSourceBatch;
+  int32_t         (*nextSourceBatchBlock)(void*, void*, struct SSDataBlock**);
 } SVTableScanOperatorParam;
 
 typedef struct SSysTableScanVtbRefReq {

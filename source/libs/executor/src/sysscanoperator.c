@@ -11506,9 +11506,18 @@ static int32_t resetSysTableScanOperState(SOperatorInfo* pOper) {
 
   if (pScanPhyNode->scan.virtualStableScan) {
     SExecTaskInfo* pTaskInfo = pOper->pTaskInfo;
+    SSubplan*     pPlan = pTaskInfo->pSubplan;
+    SNode*        pTagCond = pScanPhyNode->scan.pTagCond;
+    SNode*        pTagIndexCond = pScanPhyNode->scan.pTagIndexCond;
+    if (!pScanPhyNode->scan.tagCondOnScans && pPlan != NULL) {
+      // Single-scan plans serialize tag conditions on the subplan.
+      pTagCond = pPlan->pTagCond;
+      pTagIndexCond = pPlan->pTagIndexCond;
+    }
     tableListDestroy(pInfo->pSubTableListInfo);
     pInfo->pSubTableListInfo = NULL;
-    if (sysTableScanHasStreamRootUid(&pInfo->readHandle, &pScanPhyNode->scan)) {
+    if (sysTableScanHasStreamRootUid(&pInfo->readHandle, &pScanPhyNode->scan) &&
+        pTagCond == NULL && pTagIndexCond == NULL) {
       qDebug("%s skipped child enumeration for vc_cols, uid:%" PRIu64 ", suid:%" PRIu64,
              GET_TASKID(pTaskInfo), pInfo->readHandle.uid, pScanPhyNode->scan.suid);
     } else {
@@ -11522,8 +11531,7 @@ static int32_t resetSysTableScanOperState(SOperatorInfo* pOper) {
       bool savedDynamicOp = pScanPhyNode->scan.node.dynamicOp;
       pScanPhyNode->scan.node.dynamicOp = false;
       int32_t code = createScanTableListInfo((SScanPhysiNode*)pScanPhyNode, NULL, false, &pInfo->readHandle,
-                                             pInfo->pSubTableListInfo, pScanPhyNode->scan.pTagCond,
-                                             pScanPhyNode->scan.pTagIndexCond, pTaskInfo, NULL);
+                                             pInfo->pSubTableListInfo, pTagCond, pTagIndexCond, pTaskInfo, NULL);
       pScanPhyNode->scan.node.dynamicOp = savedDynamicOp;
       if (code != TSDB_CODE_SUCCESS) {
         pTaskInfo->code = code;

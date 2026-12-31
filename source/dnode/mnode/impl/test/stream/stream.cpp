@@ -7867,7 +7867,7 @@ TEST_F(MndStreamRecalcIntegrationTest, FirstHeartbeatCanReportFailureAtFullCover
   request.info.node = &mnode_;
   SShowObj show = {};
   ASSERT_EQ(mnode_.showMgmt.retrieveFps[TSDB_MGMT_TABLE_STREAM_RECALCULATES](&request, &show, block, 128), 1);
-  EXPECT_EQ(getVarCharValue(block, 5, 0), "99%");
+  EXPECT_EQ(getVarCharValue(block, 5, 0), "99.9%");
   EXPECT_EQ(getVarCharValue(block, 6, 0), "Failed");
   EXPECT_EQ(getVarCharValue(block, 8, 0), "[0x" + Hex8(static_cast<uint32_t>(error)) + "] " + tstrerror(error));
   blockDataDestroy(block);
@@ -8615,12 +8615,12 @@ TEST_F(MndStreamRecalcDispatchTest, FullCoverageRunningHeartbeatConfirmsDispatch
   SSDataBlock *block = QueryRecalculates();
   ASSERT_NE(block, nullptr);
   ASSERT_EQ(block->info.rows, 1);
-  EXPECT_EQ(getVarCharValue(block, 5, 0), "99%");
+  EXPECT_EQ(getVarCharValue(block, 5, 0), "99.9%");
   EXPECT_EQ(getVarCharValue(block, 6, 0), "Running");
   blockDataDestroy(block);
 }
 
-TEST_F(MndStreamRecalcDispatchTest, ReportIntegerProgressForFractionalHeartbeat) {
+TEST_F(MndStreamRecalcDispatchTest, FractionalProgressSurvivesLegacyHeartbeat) {
   const auto *record = AddRecord();
   ASSERT_NE(record, nullptr);
   SStreamRecalcSnapshot snapshot = record->snapshot;
@@ -8636,7 +8636,7 @@ TEST_F(MndStreamRecalcDispatchTest, ReportIntegerProgressForFractionalHeartbeat)
   SSDataBlock *block = QueryRecalculates();
   ASSERT_NE(block, nullptr);
   ASSERT_EQ(block->info.rows, 1);
-  EXPECT_EQ(getVarCharValue(block, 5, 0), "48%");
+  EXPECT_EQ(getVarCharValue(block, 5, 0), "48.9%");
   EXPECT_EQ(getVarCharValue(block, 6, 0), "Running");
   blockDataDestroy(block);
 }
