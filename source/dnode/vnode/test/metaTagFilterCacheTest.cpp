@@ -190,14 +190,15 @@ void unlockMetaThenMutate(SMeta* meta) {
   }
 }
 
-std::array<uint8_t, 16> tagKey(int32_t value) {
+std::array<uint8_t, 16> tagKey(int32_t value, bool isNull = false) {
   // The public cache API accepts the digest of (column id, typed TAG value).
   uint8_t bytes[sizeof(kTagId) + sizeof(value)] = {};
-  memcpy(bytes, &kTagId, sizeof(kTagId));
+  const col_id_t cid = isNull ? -kTagId : kTagId;
+  memcpy(bytes, &cid, sizeof(cid));
   memcpy(bytes + sizeof(kTagId), &value, sizeof(value));
   T_MD5_CTX context = {};
   tMD5Init(&context);
-  tMD5Update(&context, bytes, sizeof(bytes));
+  tMD5Update(&context, bytes, isNull ? sizeof(cid) : sizeof(bytes));
   tMD5Final(&context);
   std::array<uint8_t, 16> key = {};
   memcpy(key.data(), context.digest, key.size());
@@ -208,6 +209,7 @@ struct CacheResult {
   int32_t               code = 0;
   bool                  acquired = false;
   bool                  needWarmup = false;
+  int64_t               missGeneration = 0;
   std::vector<uint64_t> uids;
 };
 
@@ -423,7 +425,7 @@ class MetaTagFilterCacheTest : public ::testing::Test {
                                                    key.size(), columns_.get(), uids.get(), &result.acquired);
     } else {
       result.code = metaStableTagFilterCacheGet(&vnode_, kSuid, kCondition, sizeof(kCondition), key.data(), key.size(),
-                                                uids.get(), &result.acquired, &result.needWarmup);
+                                                uids.get(), &result.acquired, &result.needWarmup, &result.missGeneration);
     }
     for (size_t i = 0; i < taosArrayGetSize(uids.get()); ++i) {
       result.uids.push_back(*static_cast<uint64_t*>(taosArrayGet(uids.get(), i)));
@@ -2289,32 +2291,58 @@ TEST_F(MetaTagFilterCacheTest, WarmupReleasesMetaLockBetweenBatches) {
   };
   stub_.set(metaULock, unlockMetaThenMutate);
 
-  expectHit(0, {800000}, true);
+  const auto interrupted = lookup(0, true);
+  ASSERT_EQ(0, interrupted.code);
+  EXPECT_FALSE(interrupted.acquired);
+  EXPECT_TRUE(interrupted.uids.empty());
   ASSERT_TRUE(insertedDuringWarmup);
 
-  // The writer ran after the cursor passed kInsertedUid. The published map is
-  // allowed to be stale and therefore reports the missing tag family as empty.
-  expectHit(999999, {});
+  EXPECT_TRUE(lookup(999999).needWarmup);
+  expectHit(999999, {kInsertedUid}, true);
 }
 
-TEST_F(MetaTagFilterCacheTest, WarmupResumeAfterBoundaryDropAvoidsDuplicatePredecessor) {
-  constexpr int64_t kBatchTables = 8192;
-  for (int64_t i = 0; i <= kBatchTables; ++i) {
-    ASSERT_EQ(0, putChild(800000 + i, i));
+TEST_F(MetaTagFilterCacheTest, WarmupDiscardsNullBucketAfterConcurrentSetTag) {
+  constexpr uint64_t firstUid = 800000;
+  for (int32_t index = 0; index < 8192; ++index) {
+    ASSERT_EQ(0, putChild(firstUid + index, 1));
   }
 
-  onMetaUnlock = [&] {
-    ASSERT_EQ(0, dropChild(800000 + kBatchTables - 1));
-  };
+  onMetaUnlock = [&] { ASSERT_EQ(0, putChild(firstUid, 0, true)); };
   stub_.set(metaULock, unlockMetaThenMutate);
-  forceSuccessorResume = true;
-  successorResumeUid = 800000 + kBatchTables - 1;
 
-  expectHit(0, {800000}, true);
+  const auto nullKey = tagKey(0, true);
+  const auto interrupted = lookup(nullKey, true);
+  ASSERT_EQ(0, interrupted.code);
+  EXPECT_FALSE(interrupted.acquired);
+  EXPECT_TRUE(lookup(nullKey).needWarmup);
+  const auto rebuilt = lookup(nullKey, true);
+  ASSERT_EQ(0, rebuilt.code);
+  EXPECT_TRUE(rebuilt.acquired);
+  EXPECT_EQ((std::vector<uint64_t>{firstUid}), rebuilt.uids);
+}
+
+TEST_F(MetaTagFilterCacheTest, CursorResumeAfterBoundaryDropAvoidsDuplicatePredecessor) {
+  constexpr int32_t kBoundary = 8192;
+  constexpr uint64_t kFirstUid = 800000;
+  for (int32_t index = 0; index <= kBoundary; ++index) {
+    ASSERT_EQ(0, putChild(kFirstUid + index, index));
+  }
+  std::unique_ptr<SMCtbCursor, decltype(&metaCloseCtbCursor)> cursor(
+      metaOpenCtbCursor(&vnode_, kSuid, 1, 0), metaCloseCtbCursor);
+  ASSERT_NE(nullptr, cursor);
+  tb_uid_t uid = 0;
+  for (int32_t index = 0; index < kBoundary; ++index) {
+    ASSERT_EQ(0, metaCtbCursorNextChecked(cursor.get(), &uid));
+    ASSERT_EQ(kFirstUid + index, uid);
+  }
+  metaPauseCtbCursor(cursor.get());
+  ASSERT_EQ(0, dropChild(uid));
+  forceSuccessorResume = true;
+  successorResumeUid = uid;
+  ASSERT_EQ(0, metaResumeCtbCursor(cursor.get(), 0));
   ASSERT_TRUE(forcedSuccessorResume);
-  // The deleted boundary UID must not cause the predecessor to be emitted again.
-  expectHit(kBatchTables - 2, {800000 + static_cast<uint64_t>(kBatchTables) - 2});
-  expectHit(kBatchTables, {800000 + static_cast<uint64_t>(kBatchTables)});
+  ASSERT_EQ(0, metaCtbCursorNextChecked(cursor.get(), &uid));
+  ASSERT_EQ(kFirstUid + kBoundary, uid);
 }
 
 TEST_F(MetaTagFilterCacheTest, WarmupAbortsWhenPendingTransactionAppearsBetweenBatches) {
@@ -2352,7 +2380,11 @@ TEST_F(MetaTagFilterCacheTest, MetadataInsertAtUnlockCannotBeOverwrittenByWarmup
 
 TEST_F(MetaTagFilterCacheTest, CompleteMappingTracksInsertUpdateNullAndDrop) {
   ASSERT_EQ(0, putChild(800001, 1));
+  ASSERT_EQ(0, putChild(800003, 0, true));
   expectHit(1, {800001}, true);
+  const auto nullKey = tagKey(0, true);
+  EXPECT_TRUE(lookup(nullKey).acquired);
+  EXPECT_EQ((std::vector<uint64_t>{800003}), lookup(nullKey).uids);
   ASSERT_EQ(0, putChild(800002, 2));
   expectHit(2, {800002});
   ASSERT_EQ(0, putChild(800002, 3));
@@ -2360,12 +2392,63 @@ TEST_F(MetaTagFilterCacheTest, CompleteMappingTracksInsertUpdateNullAndDrop) {
   expectHit(3, {800002});
   ASSERT_EQ(0, putChild(800002, 0, true));
   expectHit(3, {});
+  EXPECT_EQ((std::vector<uint64_t>{800003, 800002}), lookup(nullKey).uids);
+  ASSERT_EQ(0, dropChild(800003));
+  EXPECT_EQ((std::vector<uint64_t>{800002}), lookup(nullKey).uids);
   ASSERT_EQ(0, putChild(800002, 1));
   expectHit(1, {800001, 800002});
+  EXPECT_TRUE(lookup(nullKey).acquired);
+  EXPECT_TRUE(lookup(nullKey).uids.empty());
   ASSERT_EQ(0, dropChild(800001));
   expectHit(1, {800002});
   ASSERT_EQ(0, dropChild(800002));
   expectHit(1, {});
+}
+
+TEST_F(MetaTagFilterCacheTest, UpdatingChildKeepsNullBucketVisibleAtCacheUnlock) {
+  constexpr uint64_t uid = 800001;
+  const auto nullKey = tagKey(0, true);
+  ASSERT_EQ(0, putChild(uid, 0, true));
+  ASSERT_EQ((std::vector<uint64_t>{uid}), lookup(nullKey, true).uids);
+
+  static Stub* lockStub = nullptr;
+  static TdThreadRwlock* cacheLock = nullptr;
+  static std::function<void()> afterCacheUnlock;
+  lockStub = &stub_;
+  cacheLock = nullptr;
+  static int32_t (*const unlock)(TdThreadRwlock*) = [](TdThreadRwlock* lock) -> int32_t {
+    lockStub->reset(taosThreadRwlockUnlock);
+    const int32_t code = taosThreadRwlockUnlock(lock);
+    if (cacheLock == nullptr) cacheLock = lock;
+    if (lock == cacheLock && afterCacheUnlock) afterCacheUnlock();
+    lockStub->set(taosThreadRwlockUnlock, unlock);
+    return code;
+  };
+
+  stub_.set(taosThreadRwlockUnlock, unlock);
+  const auto before = lookup(nullKey);
+  stub_.reset(taosThreadRwlockUnlock);
+  ASSERT_TRUE(before.acquired);
+  ASSERT_NE(nullptr, cacheLock);
+
+  int checks = 0;
+  afterCacheUnlock = [&] {
+    ++checks;
+    const auto during = lookup(nullKey);
+    EXPECT_EQ(0, during.code);
+    EXPECT_TRUE(during.acquired);
+    EXPECT_EQ((std::vector<uint64_t>{uid}), during.uids);
+  };
+  stub_.set(taosThreadRwlockUnlock, unlock);
+  const int32_t code = putChild(uid, 0, true);
+  stub_.reset(taosThreadRwlockUnlock);
+  afterCacheUnlock = nullptr;
+  lockStub = nullptr;
+  cacheLock = nullptr;
+
+  ASSERT_EQ(0, code);
+  EXPECT_EQ(1, checks);
+  EXPECT_EQ((std::vector<uint64_t>{uid}), lookup(nullKey).uids);
 }
 
 TEST_F(MetaTagFilterCacheTest, LateIndividualFillCannotPolluteCompleteMapping) {
@@ -2378,11 +2461,41 @@ TEST_F(MetaTagFilterCacheTest, LateIndividualFillCannotPolluteCompleteMapping) {
   SArray* columns = taosArrayDup(columns_.get(), nullptr);
   ASSERT_NE(nullptr, columns);
   const auto    key = tagKey(2);
+  bool          cacheable = false;
   const int32_t code = metaStableTagFilterCachePut(&vnode_, kSuid, kCondition, sizeof(kCondition), key.data(),
-                                                   key.size(), uids.get(), &columns);
+                                                   key.size(), uids.get(), &columns,
+                                                   atomic_load_64(&vnode_.pMeta->tableEntryGen), &cacheable);
   taosArrayDestroy(columns);
   ASSERT_EQ(0, code);
+  EXPECT_TRUE(cacheable);
   expectHit(2, {});
+}
+
+TEST_F(MetaTagFilterCacheTest, LateNullFillDoesNotOverwriteConcurrentSetTag) {
+  constexpr uint64_t uid = 800001;
+  ASSERT_EQ(0, putChild(uid, 1));
+  const auto key = tagKey(0, true);
+  const auto miss = lookup(key);
+  ASSERT_EQ(0, miss.code);
+  ASSERT_FALSE(miss.acquired);
+
+  ArrayOwner uids(taosArrayInit(1, sizeof(uint64_t)), taosArrayDestroy);
+  ASSERT_NE(nullptr, uids);
+  ASSERT_EQ(0, putChild(uid, 0, true));
+  SArray* columns = taosArrayDup(columns_.get(), nullptr);
+  ASSERT_NE(nullptr, columns);
+  bool cacheable = true;
+  const int32_t code = metaStableTagFilterCachePut(&vnode_, kSuid, kCondition, sizeof(kCondition), key.data(),
+                                                  key.size(), uids.get(), &columns, miss.missGeneration, &cacheable);
+  taosArrayDestroy(columns);
+  ASSERT_EQ(0, code);
+  EXPECT_FALSE(cacheable);
+  EXPECT_FALSE(lookup(key).acquired);
+
+  const auto refreshed = lookup(key, true);
+  ASSERT_EQ(0, refreshed.code);
+  EXPECT_TRUE(refreshed.acquired);
+  EXPECT_EQ((std::vector<uint64_t>{uid}), refreshed.uids);
 }
 
 TEST_F(MetaTagFilterCacheTest, FailedUidAppendInvalidatesIncompleteCachedResults) {
@@ -2657,29 +2770,125 @@ TEST_F(MetaTagFilterCacheTest, InlineCommitDropsStableTagCacheOfTouchedSuperTabl
 
 TEST_F(MetaTagFilterCacheTest, InlineRollbackDropsStableTagCacheOfUndoneTagChange) {
   constexpr uint64_t uid = 800001;
+  const auto nullKey = tagKey(0, true);
   ASSERT_EQ(0, putChild(uid, 1));
   expectHit(1, {uid}, true);
 
-  // SET TAG inside the txn: the in-place new value moved the cached mapping to tag value 2
   const int64_t origVersion = version_;
   ASSERT_EQ(0, vnodeTxnEnsureEntry(&vnode_, kTxnId, version_ + 1));
-  ASSERT_EQ(0, putChild(uid, 2));
+  ASSERT_EQ(0, putChild(uid, 0, true));
   // as the txn machinery does after the ALTER: mark the entry itself and the txn index
   ASSERT_EQ(0, metaMarkTableTxnStatus(vnode_.pMeta, uid, kTxnId, META_TXN_PRE_ALTER, origVersion));
   ASSERT_EQ(0, metaTxnIdxUpsert(vnode_.pMeta, uid, kTxnId, META_TXN_PRE_ALTER, origVersion));
   ASSERT_EQ(0, vnodeTxnTrackTable(&vnode_, kTxnId, uid));
-  // the tag change is already in the cached mapping
-  expectHit(2, {uid});
+  const auto pending = lookup(nullKey);
+  EXPECT_EQ(0, pending.code);
+  EXPECT_FALSE(pending.acquired);
+  EXPECT_FALSE(pending.needWarmup);
+  EXPECT_TRUE(pending.uids.empty());
 
   ASSERT_EQ(0, rollbackTxn(&vnode_, &version_));
   ASSERT_FALSE(metaHasPendingTxnEntries(vnode_.pMeta));
 
-  // without the drop the mapping would still say "1 -> nothing, 2 -> uid", the value the rollback undid
   const auto dropped = lookup(1);
   EXPECT_EQ(0, dropped.code);
   EXPECT_FALSE(dropped.acquired);
   expectHit(1, {uid}, true);
+  const auto restored = lookup(nullKey);
+  EXPECT_EQ(0, restored.code);
+  EXPECT_TRUE(restored.acquired);
+  EXPECT_TRUE(restored.uids.empty());
+}
+
+TEST_F(MetaTagFilterCacheTest, SetTagCanRollBackAfterOldCacheKeyAllocationFails) {
+  constexpr uint64_t uid = 800001;
+  const auto nullKey = tagKey(0, true);
+  ASSERT_EQ(0, putChild(uid, 0, true));
+  const auto warmed = lookup(nullKey, true);
+  ASSERT_EQ(0, warmed.code);
+  ASSERT_TRUE(warmed.acquired);
+  ASSERT_EQ((std::vector<uint64_t>{uid}), warmed.uids);
+
+  const int64_t original = version_;
+  ASSERT_EQ(0, vnodeTxnEnsureEntry(&vnode_, kTxnId, version_ + 1));
+  ASSERT_EQ(0, vnodeTxnTrackAlter(&vnode_, kTxnId, uid, original));
+  static Stub* allocStub = nullptr;
+  static bool failed = false;
+  static void* (*const callocWithFailure)(int64_t, int64_t) = [](int64_t count, int64_t bytes) -> void* {
+    allocStub->reset(taosMemCalloc);
+    if (count == 1 && bytes == sizeof(col_id_t)) {
+      failed = true;
+      terrno = TSDB_CODE_OUT_OF_MEMORY;
+      return nullptr;
+    }
+    void* result = taosMemCalloc(count, bytes);
+    allocStub->set(taosMemCalloc, callocWithFailure);
+    return result;
+  };
+  allocStub = &stub_;
+  failed = false;
+  stub_.set(taosMemCalloc, callocWithFailure);
+  const int32_t code = putChild(uid, 2);
+  stub_.reset(taosMemCalloc);
+  allocStub = nullptr;
+
+  ASSERT_TRUE(failed);
+  const auto dropped = lookup(nullKey);
+  EXPECT_EQ(0, dropped.code);
+  EXPECT_FALSE(dropped.acquired);
+  EXPECT_TRUE(dropped.needWarmup);
+  ASSERT_EQ(0, code);
+  ASSERT_EQ(0, metaMarkTableTxnStatus(vnode_.pMeta, uid, kTxnId, META_TXN_PRE_ALTER, original));
+  ASSERT_EQ(0, metaTxnIdxUpsert(vnode_.pMeta, uid, kTxnId, META_TXN_PRE_ALTER, original));
+  ASSERT_EQ(0, rollbackTxn(&vnode_, &version_));
+  const auto rebuilt = lookup(nullKey, true);
+  EXPECT_EQ(0, rebuilt.code);
+  EXPECT_TRUE(rebuilt.acquired);
+  EXPECT_EQ((std::vector<uint64_t>{uid}), rebuilt.uids);
   expectHit(2, {});
+}
+
+TEST_F(MetaTagFilterCacheTest, SetTagCanRollBackAfterNewNullCacheKeyAllocationFails) {
+  constexpr uint64_t uid = 800001;
+  const auto nullKey = tagKey(0, true);
+  ASSERT_EQ(0, putChild(uid, 1));
+  expectHit(1, {uid}, true);
+
+  const int64_t original = version_;
+  ASSERT_EQ(0, vnodeTxnEnsureEntry(&vnode_, kTxnId, version_ + 1));
+  ASSERT_EQ(0, vnodeTxnTrackAlter(&vnode_, kTxnId, uid, original));
+  static Stub* allocStub = nullptr;
+  static bool failed = false;
+  static void* (*const callocWithFailure)(int64_t, int64_t) = [](int64_t count, int64_t bytes) -> void* {
+    allocStub->reset(taosMemCalloc);
+    if (count == 1 && bytes == sizeof(col_id_t)) {
+      failed = true;
+      terrno = TSDB_CODE_OUT_OF_MEMORY;
+      return nullptr;
+    }
+    void* result = taosMemCalloc(count, bytes);
+    allocStub->set(taosMemCalloc, callocWithFailure);
+    return result;
+  };
+  allocStub = &stub_;
+  failed = false;
+  stub_.set(taosMemCalloc, callocWithFailure);
+  const int32_t code = putChild(uid, 0, true);
+  stub_.reset(taosMemCalloc);
+  allocStub = nullptr;
+
+  EXPECT_TRUE(failed);
+  EXPECT_EQ(0, code);
+  if (code == 0) {
+    ASSERT_EQ(0, metaMarkTableTxnStatus(vnode_.pMeta, uid, kTxnId, META_TXN_PRE_ALTER, original));
+    ASSERT_EQ(0, metaTxnIdxUpsert(vnode_.pMeta, uid, kTxnId, META_TXN_PRE_ALTER, original));
+  }
+  ASSERT_EQ(0, rollbackTxn(&vnode_, &version_));
+  expectHit(1, {uid}, true);
+  const auto restored = lookup(nullKey);
+  EXPECT_EQ(0, restored.code);
+  EXPECT_TRUE(restored.acquired);
+  EXPECT_TRUE(restored.uids.empty());
 }
 
 TEST_F(MetaTagFilterCacheTest, StrictHistoryTagReadSurvivesInlineRollbackAndRejectsDeletedMember) {

@@ -18,6 +18,8 @@ toc_max_heading_level: 4
 
 例如，[分层汇总](../01-sources/02-grouping.md) 的当前节点为 `A.Shop1` 时，`%%1` 取完整路径 `A.Shop1`，`%%rollup_tag` 取 `Shop1`。`%%trows` 包含本级和所有下级路径所关联子表的触发行。
 
+在流计算的计算查询中，标签列与分组占位符 `%%n` 可以用 `=` 或 `<=>` 比较。例如，按标签 `groupId` 分组时，`WHERE groupId = %%1` 和 `WHERE groupId <=> %%1` 都会在 `%%1` 为 `NULL` 时匹配 `groupId` 为 `NULL` 的子表。只有一侧为 `NULL` 时不匹配，两侧均为非 `NULL` 值时按等值规则比较。普通查询可用 `IS NULL` 筛选空值。
+
 ## 窗口的边界和行数 {#window}
 
 `_twstart`、`_twend`、`_tcurrent_ts` 等事件时间和 `_twduration` 的单位由触发表所在库决定。虚拟表触发时用虚拟表所在库的精度，计算查询引用其他库不会改变单位。例如，4 秒的窗口在毫秒库中时长为 `4000`，在微秒库中为 `4000000`。写入结果表前先核对[主时间戳的精度](03-output-tables.md#timestamp-precision)。系统时间占位符的单位见[下表](#clock)。

@@ -2787,7 +2787,12 @@ int32_t sclExecOperator(SOperatorNode *node, SScalarCtx *ctx, SScalarParam *outp
 
 //  output->nullResExpected = ctx->nullResExpected;
   
-  _bin_scalar_fn_t OperatorFn = getBinScalarOperatorFn(node->opType);
+  EOperatorType opType = node->opType;
+  if (opType == OP_TYPE_EQUAL && ctx->stream.pStreamRuntimeFuncInfo != NULL && fmIsStreamTagPartitionEquality(node)) {
+    opType = OP_TYPE_NULL_SAFE_EQUAL;
+    sclTrace("evaluate stream TAG partition equality with NULL-safe comparison");
+  }
+  _bin_scalar_fn_t OperatorFn = getBinScalarOperatorFn(opType);
   if (OperatorFn == NULL) {
     code = TSDB_CODE_QRY_INVALID_INPUT;
     goto _return;

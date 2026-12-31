@@ -97,6 +97,98 @@ class TestStreamTagCache:
             tdLog.info(f"Check NULL dimension TAGs with stableTagFilterCache={stable_cache}")
             self._check_null_dimension_tags(stable_cache)
 
+    def test_null_partition_equality(self):
+        """Match NULL TAGs with stream partition equality.
+
+        Compare shorthand and explicit NULL predicates with the stable tag
+        cache enabled and disabled, including metadata changes and empty TAGs.
+
+        Catalog:
+            - StreamProcessing:Others
+
+        Since: main
+
+        Labels: common,ci,stream,tagCache
+
+        Feishu: https://project.feishu.cn/taosdata_td/feature/detail/7275726609
+        """
+        self.check_null_partition_equality()
+
+    def check_null_partition_equality(self):
+        db = "stream_null_partition_eq"
+        base = 1765540800000
+        options = ("stableTagFilterCache", "tagFilterCache", "qDebugFlag")
+        original = {}
+        tdStream.ensureSnode()
+        try:
+            for option, value in zip(options, (1, 0, 135)):
+                tdSql.query(f"show dnode 1 variables like '{option}'")
+                original[option] = tdSql.getData(0, 2)
+                tdSql.execute(f"alter dnode 1 '{option}' '{value}'")
+            tdSql.execute(f"create database {db} vgroups 1 keep 3650")
+            tdSql.execute(f"use {db}")
+            for stable in ("src", "dim"):
+                tdSql.execute(f"create table {stable} (ts timestamp, v int) tags (code varchar(32), zone int)")
+            tdSql.execute(
+                "create table src_null using src tags (NULL,1) src_empty using src tags ('',1) "
+                "src_all_null using src tags (NULL,NULL) "
+                "d_null using dim tags (NULL,1) d_other using dim tags (NULL,2) "
+                "d_empty using dim tags ('',1) d_all_null using dim tags (NULL,NULL)"
+            )
+            tdSql.execute(f"insert into d_null values ({base},10) d_other values ({base},20) "
+                          f"d_empty values ({base},100) d_all_null values ({base},40)")
+            code_eq = "(code=%%1 or (code is null and %%1 is null))"
+            zone_eq = "(zone=%%2 or (zone is null and %%2 is null))"
+            for name, condition in (
+                ("single", "%%1=code"),
+                ("pair", "code=%%1 and zone=%%2"),
+                ("explicit", f"{code_eq} and {zone_eq}"),
+            ):
+                tdSql.execute(
+                    f"create stream s_{name} count_window(1) from src partition by code,zone,tbname "
+                    f"into res_{name} as select _twend as ts, sum(v) as total from dim where {condition}"
+                )
+            tdStream.checkStreamStatus()
+
+            stages = (
+                ("src_null", 70, 10, ()),
+                ("src_null", 70, 10, ()),
+                ("src_empty", 100, 100, ()),
+                ("src_all_null", 70, 40, ()),
+                ("src_null", 75, 15, ("create table d_added using dim tags (NULL,1)",
+                                      f"insert into d_added values ({base},5)")),
+                ("src_null", 35, 35, ("alter table d_other set tag zone=1",
+                                      "alter table d_all_null set tag code=''")),
+                ("src_null", 25, 25, ("drop table d_null",)),
+                ("src_null", 25, 25, ("alter dnode 1 'stableTagFilterCache' '0'",)),
+                ("src_empty", 140, 100, ()),
+            )
+            initial_hits = 0
+            for index, (source, single, pair, statements) in enumerate(stages, start=1):
+                for statement in statements:
+                    tdSql.execute(statement)
+                ts = base + index * 1000
+                tdSql.execute(f"insert into {source} values ({ts},1)")
+                for name, expected in (("single", single), ("pair", pair), ("explicit", pair)):
+                    tdSql.checkResultsByFunc(
+                        f"select total from res_{name} where ts={ts}",
+                        lambda: tdSql.queryResult == [(expected,)], retry=30,
+                    )
+                if index == 1:
+                    initial_hits = self.stable_tag_cache_log_counter(db, "dim", retry=2)
+                elif index == 2:
+                    assert self.stable_tag_cache_log_counter(db, "dim", retry=2) >= initial_hits + 2
+
+            tdSql.query("select v from dim where code=NULL")
+            tdSql.checkRows(0)
+            tdSql.query("select sum(v) from dim where code=''")
+            tdSql.checkData(0, 0, 140)
+        finally:
+            tdSql.execute(f"drop database if exists {db}")
+            for option, value in original.items():
+                tdSql.execute(f"alter dnode 1 '{option}' '{value}'")
+        print("NULL stream partition equality [passed]")
+
     def _check_null_dimension_tags(self, stable_cache):
         tdStream.ensureSnode()
         tdSql.query("show dnodes")
@@ -619,12 +711,12 @@ class TestStreamTagCache:
         tdSql.execute(f"create table ctb6 using {tb_name} tags (null, true, 1, 2.333, 'BJ', '涛思数据')", show=1)
         tdSql.execute("insert into ctb6 values('2025-12-12 12:00:35', 6)")
         tdSql.execute("insert into ctb6 values('2025-12-12 12:00:40', 6)")
-        # Equality with a NULL partition value matches no rows, so count(v) is zero.
+        # The NULL partition matches the new child table.
         for s in streams:
             tdSql.checkResultsByFunc(
                 f"select v, t_fix from res{s.id} where t_fix is null "
                 "and ts = '2025-12-12 12:00:30' and te = '2025-12-12 12:00:40'",
-                lambda: tdSql.queryResult == [(0, None)], retry=30,
+                lambda: tdSql.queryResult == [(1, None)], retry=30,
             )
 
         # The existing non-NULL group must continue processing after the NULL group.
