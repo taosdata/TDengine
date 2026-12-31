@@ -176,6 +176,20 @@ func TestEscapeInfluxProtocolPreservesTagValueBytes(t *testing.T) {
 	}
 }
 
+// A line break ends a line protocol record and the protocol has no escape for
+// it, so EscapeInfluxProtocol must not pass one through: the text behind it
+// would be read as a record of its own.
+func TestEscapeInfluxProtocolNeutralizesRecordSeparators(t *testing.T) {
+	escaped := EscapeInfluxProtocol("c1\nevil,priv_stn=pwned f=1f64 1700000000000")
+	assert.NotContains(t, escaped, "\n")
+	assert.NotContains(t, escaped, "\r")
+	assert.Equal(t, `c1\nevil\,priv_stn\=pwned\ f\=1f64\ 1700000000000`, escaped)
+
+	// a backslash followed by n stays distinguishable from a real line break
+	assert.Equal(t, `a\\nb`, EscapeInfluxProtocol(`a\nb`))
+	assert.Equal(t, `a\rb`, EscapeInfluxProtocol("a\rb"))
+}
+
 func TestGetQidOwn_CounterWraps_ResetsToOne(t *testing.T) {
 	const boundary = 0x00ffffffffffffff
 
