@@ -295,6 +295,7 @@ void    qReleaseQueryTableList(SQueryTableList* pList);
 typedef struct SDBVgInfoReq {
   tsem_t     ready;
   SUseDbRsp* pRsp;
+  int32_t    rspCode;  // written by the callback before it posts `ready`
 } SDBVgInfoReq;
 
 typedef struct SDBVgInfoMgr {

@@ -42,6 +42,7 @@
 #include "tlockfree.h"
 #include "tmsg.h"
 #include "tqueue.h"
+#include "trpc.h"
 
 extern SDataSinkStat gDataSinkStat;
 SHashObj*            gStreamGrpTableHash = NULL;
@@ -842,28 +843,38 @@ static int32_t processUseDbRspForInserter(void* param, SDataBuf* pMsg, int32_t c
   SDBVgInfoReq* pVgInfoReq = (SDBVgInfoReq*)param;
 
   if (TSDB_CODE_SUCCESS != code) {
-    // pInserter->pTaskInfo->code = rpcCvtErrCode(code);
-    // if (pInserter->pTaskInfo->code != code) {
-    //   qError("load db info rsp received, error:%s, cvted error:%s", tstrerror(code),
-    //          tstrerror(pInserter->pTaskInfo->code));
-    // } else {
-    //   qError("load db info rsp received, error:%s", tstrerror(code));
-    // }
     goto _return;
   }
 
-  pVgInfoReq->pRsp = taosMemoryMalloc(sizeof(SUseDbRsp));
+  if (pMsg == NULL || pMsg->pData == NULL) {
+    code = TSDB_CODE_INVALID_MSG;
+    QUERY_CHECK_CODE(code, lino, _return);
+  }
+
+  // calloc (not malloc) so a failed or partial deserialize leaves a zeroed struct that
+  // tFreeSUsedbRsp() can clean up without touching uninitialized pointers.
+  pVgInfoReq->pRsp = taosMemoryCalloc(1, sizeof(SUseDbRsp));
   QUERY_CHECK_NULL(pVgInfoReq->pRsp, code, lino, _return, terrno);
 
   code = tDeserializeSUseDbRsp(pMsg->pData, (int32_t)pMsg->len, pVgInfoReq->pRsp);
   QUERY_CHECK_CODE(code, lino, _return);
 
 _return:
-  taosMemoryFreeClear(pMsg->pData);
-  taosMemoryFreeClear(pMsg->pEpSet);
+  if (pMsg != NULL) {
+    taosMemoryFreeClear(pMsg->pData);
+    taosMemoryFreeClear(pMsg->pEpSet);
+  }
   if (code != 0){
     qError("%s failed at line %d since %s", __func__, lino, tstrerror(code));
+    // Never hand a failed or half-deserialized response to the waiter.
+    if (pVgInfoReq->pRsp != NULL) {
+      tFreeSUsedbRsp(pVgInfoReq->pRsp);
+      taosMemoryFreeClear(pVgInfoReq->pRsp);
+    }
   }
+  // Record the response code before posting so the waiter observes the real error;
+  // tsem_post() provides the release semantics for the fields written above.
+  pVgInfoReq->rspCode = (code == TSDB_CODE_SUCCESS) ? TSDB_CODE_SUCCESS : rpcCvtErrCode(code);
   int ret = tsem_post(&pVgInfoReq->ready);
   if (ret != 0) {
     qError("%s failed code: %d", __func__, ret);
@@ -911,11 +922,12 @@ static int32_t buildDbVgInfoMap(void* clientRpc, const char* dbFName, SUseDbOutp
     QUERY_CHECK_CODE(terrno, lino, _return);
   }
 
+  SEpSet pEpSet = {0};
+  code = getCurrentMnodeEpset(&pEpSet);
+  QUERY_CHECK_CODE(code, lino, _return);
+
   SMsgSendInfo* pMsgSendInfo = taosMemoryCalloc(1, sizeof(SMsgSendInfo));
   QUERY_CHECK_NULL(pMsgSendInfo, code, lino, _return, terrno);
-
-  SEpSet pEpSet = {0};
-  QUERY_CHECK_CODE(getCurrentMnodeEpset(&pEpSet), lino, _return);
 
   pMsgSendInfo->param = &dbVgInfoReq;
   pMsgSendInfo->msgInfo.pData = buf1;
@@ -930,6 +942,17 @@ static int32_t buildDbVgInfoMap(void* clientRpc, const char* dbFName, SUseDbOutp
 
   code = tsem_wait(&dbVgInfoReq.ready);
   QUERY_CHECK_CODE(code, lino, _return);
+
+  // MNode / RPC / deserialize failures are reported by the callback; propagate the
+  // real error instead of falling through to queryBuildUseDbOutput() with a NULL rsp.
+  if (dbVgInfoReq.rspCode != TSDB_CODE_SUCCESS) {
+    code = dbVgInfoReq.rspCode;
+    QUERY_CHECK_CODE(code, lino, _return);
+  }
+  if (dbVgInfoReq.pRsp == NULL) {
+    code = TSDB_CODE_QRY_EXECUTOR_INTERNAL_ERROR;
+    QUERY_CHECK_CODE(code, lino, _return);
+  }
 
   code = queryBuildUseDbOutput(output, dbVgInfoReq.pRsp);
   QUERY_CHECK_CODE(code, lino, _return);
@@ -1061,7 +1084,9 @@ int32_t inserterGetDbVgInfo(SDataInserterHandle* pInserter, const char* dbFName,
   SUseDbOutput** find = (SUseDbOutput**)taosHashGet(pInserter->dbVgInfoMap, dbFName, strlen(dbFName));
 
   if (find == NULL) {
-    output = taosMemoryMalloc(sizeof(SUseDbOutput));
+    // calloc (not malloc): the failure path calls freeUseDbOutput_tmp(), which reads
+    // output->dbVgroup; an uncleared struct would free/hash-clean a garbage pointer.
+    output = taosMemoryCalloc(1, sizeof(SUseDbOutput));
     if (output == NULL) {
       return TSDB_CODE_OUT_OF_MEMORY;
     }
@@ -1083,6 +1108,52 @@ _return:
   freeUseDbOutput_tmp(&output);
   return code;
 }
+
+#ifdef BUILD_TEST
+int32_t dataInserterTestBuildDbVgInfoMap(void* clientRpc, const char* dbFName, SUseDbOutput* output) {
+  return buildDbVgInfoMap(clientRpc, dbFName, output);
+}
+
+// Drives inserterGetDbVgInfo() with a synthetic handle and releases its per-inserter
+// cache before returning. `repeat` re-uses the same handle to exercise the cache hit
+// path. On success the caller owns *ppDbVgInfo.
+int32_t dataInserterTestGetDbVgInfo(const char* dbFName, int32_t repeat, SDBVgInfo** ppDbVgInfo,
+                                    int32_t* pCacheSize) {
+  SMsgCb              msgCb = {0};
+  SReadHandle         readHandle = {0};
+  SInserterParam      param = {0};
+  SDataInserterHandle inserter = {0};
+  SDBVgInfo*          dbInfo = NULL;
+  int32_t             code = TSDB_CODE_SUCCESS;
+
+  msgCb.clientRpc = (void*)0x1;
+  readHandle.pMsgCb = &msgCb;
+  param.readHandle = &readHandle;
+  inserter.pParam = &param;
+  inserter.dbFName = dbFName;
+
+  for (int32_t i = 0; i < (repeat > 0 ? repeat : 1); ++i) {
+    code = inserterGetDbVgInfo(&inserter, dbFName, &dbInfo);
+    if (code != TSDB_CODE_SUCCESS) break;
+  }
+
+  if (pCacheSize != NULL) {
+    *pCacheSize = inserter.dbVgInfoMap == NULL ? 0 : (int32_t)taosHashGetSize(inserter.dbVgInfoMap);
+  }
+  if (code == TSDB_CODE_SUCCESS && ppDbVgInfo != NULL) {
+    SUseDbOutput** find = (SUseDbOutput**)taosHashGet(inserter.dbVgInfoMap, dbFName, strlen(dbFName));
+    if (find != NULL) {
+      *ppDbVgInfo = (*find)->dbVgroup;
+      (*find)->dbVgroup = NULL;  // ownership transferred to the caller
+    }
+  }
+  if (inserter.dbVgInfoMap != NULL) {
+    taosHashSetFreeFp(inserter.dbVgInfoMap, freeUseDbOutput_tmp);
+    taosHashCleanup(inserter.dbVgInfoMap);
+  }
+  return code;
+}
+#endif
 
 int32_t getTableVgInfo(SDataInserterHandle* pInserter, const char* dbFName,
                        const char* tbName, SVgroupInfo* pVgInfo) {
