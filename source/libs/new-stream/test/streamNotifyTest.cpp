@@ -672,7 +672,8 @@ TEST_F(StreamNotifyContentTest, ResultStringsPreserveNcharAsUtf8) {
   SStreamRunnerTask task = {};
   char*             content = nullptr;
   bool              hasRows = false;
-  int32_t code = streamBuildBlockResultNotifyContent(&task, block.get(), &content, fields.get(), 0, rows - 1, &hasRows);
+  int32_t           code =
+      streamBuildBlockResultNotifyContent(&task, block.get(), &content, fields.get(), 0, rows - 1, 0, true, &hasRows);
   std::unique_ptr<char, decltype(&cJSON_free)> ownedContent(content, cJSON_free);
   ASSERT_EQ(code, TSDB_CODE_SUCCESS);
   ASSERT_TRUE(hasRows);
@@ -727,8 +728,8 @@ TEST_F(StreamNotifyContentTest, PersistResultDoesNotCountTrailingFieldSeparators
   SStreamRunnerTask task = {};
   ASSERT_EQ(streamNotifyPersistOpen(&openParam, &task.task.persistNotify), TSDB_CODE_SUCCESS);
   char* content = nullptr;
-  const int32_t code = streamBuildBlockResultNotifyContent(&task, block.get(), &content, fields.get(), 0, rows - 1,
-                                                           nullptr);
+  const int32_t code =
+      streamBuildBlockResultNotifyContent(&task, block.get(), &content, fields.get(), 0, rows - 1, 0, true, nullptr);
   std::unique_ptr<char, decltype(&cJSON_free)> ownedContent(content, cJSON_free);
   EXPECT_EQ(code, TSDB_CODE_SUCCESS);
   if (code == TSDB_CODE_SUCCESS) {

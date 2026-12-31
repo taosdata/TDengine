@@ -41,7 +41,7 @@ toc_max_heading_level: 4
 
 - 用 `streamName` 确认是哪条流。上例的触发表是普通表，没有按子表分组，因此 `triggerTableName` 为空字符串。`tableName` 是结果表名。
 - 用 `eventType` 区分开窗、关窗和其他事件。只发事件信息时可以没有 `result`，此时仍然要处理事件。
-- 用 `messageId` 识别整条消息。要关联同一窗口的开窗和关窗，请在同一个流和分组内匹配 `triggerId`。两个流可能产生相同的 `triggerId`，只用这个字段去重会丢掉另一条流的通知。
+- 用 `messageId` 识别整条消息。在同一条流、同一分组内，可用 `triggerId` 关联开窗和关窗。不同的流或窗口可能有相同的 `triggerId`，仅凭它去重可能丢掉通知。
 
 ## 从通知中读取计算结果 {#read-result}
 
@@ -69,7 +69,16 @@ toc_max_heading_level: 4
 }
 ```
 
-`result.data[0].n` 为 3，表示窗口内共有 3 条采样。`result.curSize` 为 1，表示本次通知包含 1 行计算结果。`triggerCondition.fieldValues.voltage` 为 249，表示使窗口关闭的电压。若查询返回多行，逐行读取 `data` 数组中的列名和对应值。当前实现将 `curOffset` 设为 0，`finish` 设为 `true`。
+`result.data[0].n` 为 3，表示窗口内共有 3 条采样。`result.curSize` 为 1，表示本次通知包含 1 行计算结果。`triggerCondition.fieldValues.voltage` 为 249，表示使窗口关闭的电压。若查询返回多行，逐行读取 `data` 数组中的列名和对应值。
+
+无论使用哪种触发方式，一次计算的结果都可能分成多批发送。按序接收时，可用 `streamName`、`groupId`、`eventType` 和 `triggerId` 匹配当前一轮计算的各批结果。收到 `result.finish = true` 后，这一轮结束。
+
+- `result.curOffset` 表示本批之前已有多少行结果符合通知条件。第一批从 0 开始，下一批的偏移量应等于上一批的 `curOffset` 加上 `curSize`。
+- 只有最后一批的 `result.finish` 为 `true`。如果只有一批，`curOffset` 为 0，`finish` 为 `true`。
+
+收到最后一批后，还要检查偏移量是否从 0 开始且连续。例如，第一批有 10 行，第二批的偏移量却是 15，说明中间缺了 5 行。
+
+下一轮计算可能复用这四个字段。例如，使用 `COUNT_WINDOW(1)` 时，同组内时间戳相同、主键值不同的两行各自形成一个窗口。两条关窗通知的这四个字段可以完全相同，偏移量都从 0 开始。若末批丢失或批次乱序，仅凭这四个字段无法可靠区分两轮结果。
 
 接收端应先检查 `result` 是否存在，再遍历 `data`。数组可能为空，即使 `curSize` 大于零，也不要直接假定 `data[0]` 存在。
 

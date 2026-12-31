@@ -1049,7 +1049,7 @@ static size_t notifyJsonStringBytes(const char* pValue, size_t len, bool nchar, 
 
 int32_t streamBuildBlockResultNotifyContent(const SStreamRunnerTask* pTask, const SSDataBlock* pBlock, char** ppContent,
                                             const SArray* pFields, const int32_t startRow, const int32_t endRow,
-                                            bool* pHasNotifyRows) {
+                                            uint64_t rowOffset, bool finished, bool* pHasNotifyRows) {
   int32_t code = 0, lino = 0;
   cJSON*  pContent = NULL;
   cJSON*  pResult = NULL;
@@ -1151,11 +1151,11 @@ int32_t streamBuildBlockResultNotifyContent(const SStreamRunnerTask* pTask, cons
   QUERY_CHECK_NULL(size, code, lino, _end, TSDB_CODE_OUT_OF_MEMORY);
   JSON_CHECK_ADD_ITEM_SAFE(pResult, "curSize", size);
 
-  cJSON* offset = cJSON_CreateNumber(0);
+  cJSON* offset = cJSON_CreateNumber(rowOffset);
   QUERY_CHECK_NULL(offset, code, lino, _end, TSDB_CODE_OUT_OF_MEMORY);
   JSON_CHECK_ADD_ITEM_SAFE(pResult, "curOffset", offset);
 
-  cJSON* finish = cJSON_CreateTrue();
+  cJSON* finish = cJSON_CreateBool(finished);
   QUERY_CHECK_NULL(finish, code, lino, _end, TSDB_CODE_OUT_OF_MEMORY);
   JSON_CHECK_ADD_ITEM_SAFE(pResult, "finish", finish);
 
