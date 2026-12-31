@@ -9894,17 +9894,26 @@ int32_t tsdbSetReaderCapacity(void* pReaderArg, int32_t capacity) {
 }
 
 int32_t tsdbSetDataBlock(STsdbReader* pReader, SSDataBlock* pBlock) {
-  int32_t code = checkSlotIdsInResBlock(&pReader->suppInfo, pBlock);
+  SColumnInfoData* pPrimaryTsCol = NULL;
+  int32_t          code = checkSlotIdsInResBlock(&pReader->suppInfo, pBlock);
+  if (code == TSDB_CODE_SUCCESS && pBlock != NULL) {
+    code = bdGetColumnInfoData(pBlock, pReader->suppInfo.slotId[0], &pPrimaryTsCol);
+  }
   if (code != TSDB_CODE_SUCCESS) {
-    // keep the block that was validated at open time, and tell the caller that pBlock was not taken over
     tsdbError("%s failed to bind the result block since %s, %s", __func__, tstrerror(code), pReader->idStr);
     return code;
   }
-  // Scan callers only rebind borrowed blocks, preserving the ownership
-  // established at open.
+
+  // External scan phases share the same slot layout and borrowed output.
+  // A cached side reader may resume after the executor frees the old block.
   pReader->resBlockInfo.pResBlock = pBlock;
-  if (pBlock) {
-    pReader->status.pPrimaryTsCol = taosArrayGet(pBlock->pDataBlock,  pReader->suppInfo.slotId[0]);
+  pReader->status.pPrimaryTsCol = pPrimaryTsCol;
+  for (size_t i = 0; i < ARRAY_SIZE(pReader->innerReader); ++i) {
+    STsdbReader* pInner = pReader->innerReader[i];
+    if (pInner != NULL && !pInner->resBlockInfo.freeBlock) {
+      pInner->resBlockInfo.pResBlock = pBlock;
+      pInner->status.pPrimaryTsCol = pPrimaryTsCol;
+    }
   }
   return TSDB_CODE_SUCCESS;
 }

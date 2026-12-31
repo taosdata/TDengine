@@ -4418,11 +4418,6 @@ setSingleSource:
   SVtableReaderState savedReaderState = {0};
   bool hasSavedReaderState = getVtableReaderState(pInfo, pUid, &savedReaderState);
 
-  if (pInfo->pResBlock) {
-    blockDataDestroy(pInfo->pResBlock);
-    pInfo->pResBlock = NULL;
-  }
-
   if (node->alignSeedMode && !state) {
     code = getAlignSourceState(pInfo, isNewScanParam(pParam), &pUid, sizeof(pUid), &state);
     QUERY_CHECK_CODE(code, lino, _return);
@@ -4465,6 +4460,11 @@ setSingleSource:
   pInfo->currentGroupId = 0;
   pInfo->ignoreTag = true;
 
+  // The previous source reader can stay cached while another source runs.
+  if (pInfo->pResBlock != NULL && pInfo->base.dataReader != NULL) {
+    code = pAPI->tsdReader.tsdReaderSetDatablock(pInfo->base.dataReader, NULL);
+    QUERY_CHECK_CODE(code, lino, _return);
+  }
   blockDataDestroy(pInfo->pResBlock);
   pInfo->pResBlock = NULL;
   code = createOneDataBlockWithColArray(pInfo->pOrgBlock, pBlockColArray, &pInfo->pResBlock);
