@@ -289,12 +289,15 @@ class TestInterpFill:
         start = 1_766_000_000_000  # 2025-12-18 03:33:20
         step = 1000                # 1 second
         size = 10000               # 10000 rows
+        batch_size = 500
+        end = start + size * step  # 1_766_010_000_000, 2025-12-18 06:20:00
         # insert enough rows into ntb1
-        for ts in range(start, start + size * step, 1 * step):
-            tdSql.execute(f"insert into ntb1 values ({ts}, {ts % 10000})")
+        for batch_start in range(start, end, batch_size * step):
+            batch_end = min(batch_start + batch_size * step, end)
+            values = " ".join(f"({ts}, {ts % 10000})" for ts in range(batch_start, batch_end, step))
+            tdSql.execute(f"insert into ntb1 values {values}")
 
         mid = start + size / 2 * step  # 1_766_005_000_000, 2025-12-18 04:56:40
-        end = start + size * step      # 1_766_010_000_000, 2025-12-18 06:20:00
         # this query will generate only 1 NEXT scan datablock
         tdSql.execute(f"select _irowts, interp(c1, 1) from ntb1 range({start} - 500a) fill(linear)")
         # this query will generate 1 PREV scan and 1 NEXT scan datablock
@@ -312,11 +315,13 @@ class TestInterpFill:
 
         # insert more null rows into ntb1
         start = end  # 1_766_010_000_000, 2025-12-18 06:20:00
-        for ts in range(start, start + size * step, 1 * step):
-            tdSql.execute(f"insert into ntb1 values ({ts}, NULL)")
+        end = start + size * step  # 1_766_020_000_000, 2025-12-18 09:06:40
+        for batch_start in range(start, end, batch_size * step):
+            batch_end = min(batch_start + batch_size * step, end)
+            values = " ".join(f"({ts}, NULL)" for ts in range(batch_start, batch_end, step))
+            tdSql.execute(f"insert into ntb1 values {values}")
 
         mid = start + size / 2 * step  # 1_766_015_000_000, 2025-12-18 07:43:20
-        end = start + size * step      # 1_766_020_000_000, 2025-12-18 09:06:40
         tdSql.execute(f"insert into ntb1 values ({start}, 77777)")
         tdSql.execute(f"insert into ntb1 values ({end}, 88888)")
 
@@ -2264,10 +2269,8 @@ class TestInterpFill:
             range_where_end = random.randint(range_where_start, end)
             every = random.randint(1, 15)
             sql = f"select _irowts_origin, _irowts, interp(c1), interp(c2), _isfilled from test.t0 where ts between {range_where_start} and {range_where_end} range({range_start}, {range_end}) every({every}s) fill(near)"
-            tdSql.query(f'select to_char(cast({range_where_start} as timestamp), \'YYYY-MM-DD HH24:MI:SS.MS\'), to_char(cast({range_where_end} as timestamp), \'YYYY-MM-DD HH24:MI:SS.MS\')', queryTimes=1)
-            where_start_str = tdSql.queryResult[0][0]
-            where_end_str = tdSql.queryResult[0][1]
-            sql_select_all = f"select ts, c1, c2 from test.t0 where ts between '{where_start_str}' and '{where_end_str}' order by ts asc"
+            sql_select_all = ("select ts, c1, c2 from test.t0 "
+                              f"where ts between {range_where_start} and {range_where_end} order by ts asc")
             sql_queue.put((sql, sql_select_all, None))
 
         for i in range(0, ROUND):
@@ -2282,10 +2285,8 @@ class TestInterpFill:
                 (range_point > range_where_end and abs(range_point - range_where_end) > one_hour_ms)):
                 continue
             sql = f"select _irowts_origin, _irowts, interp(c1), interp(c2), _isfilled from test.t0 where ts between {range_where_start} and {range_where_end} range({range_point}, 1h) fill(near, 1, 2)"
-            tdSql.query(f'select to_char(cast({range_where_start} as timestamp), \'YYYY-MM-DD HH24:MI:SS.MS\'), to_char(cast({range_where_end} as timestamp), \'YYYY-MM-DD HH24:MI:SS.MS\')', queryTimes=1)
-            where_start_str = tdSql.queryResult[0][0]
-            where_end_str = tdSql.queryResult[0][1]
-            sql_select_all = f"select ts, c1, c2 from test.t0 where ts between '{where_start_str}' and '{where_end_str}' order by ts asc"
+            sql_select_all = ("select ts, c1, c2 from test.t0 "
+                              f"where ts between {range_where_start} and {range_where_end} order by ts asc")
             sql_queue.put((sql, sql_select_all, None))
         for i in range(0, qt_threads_num):
             sql_queue.put(None)
