@@ -1019,6 +1019,9 @@ struct SSTriggerRealtimeContext {
   uint64_t                   nextNestedInputGeneration;
   ESTriggerWalMode           walMode;
   ESTriggerContextStatus     status;
+  // The last dispatch pass found materialized calc work that could not obtain
+  // a runner.
+  bool                       calcDispatchBlocked;
   // A name lookup suspends this context until its group-value response is cached.
   bool                       notifyGroupColValuePending;
   int64_t                    notifyGroupColValueGid;
