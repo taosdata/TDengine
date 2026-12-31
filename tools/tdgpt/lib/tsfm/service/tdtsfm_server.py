@@ -1045,7 +1045,13 @@ def init_model(model_folder: Optional[str] = None):
     )
 
     Taos_model = TaosForPrediction(config)
-    state_dict = torch.load(weight_path, map_location=torch.device("cpu"))
+    # The pinned torch (2.4.1) still defaults weights_only to False, so the load
+    # unpickles whatever the file carries and runs its reducers. taos.pth arrives
+    # from the resource repository, whose base URL a request can override and whose
+    # index supplies the digest it is checked against, so the file is not the trusted
+    # input that default implies. The other checkpoint loaders here already pass it,
+    # and a state_dict of tensors loads the same either way.
+    state_dict = torch.load(weight_path, map_location=torch.device("cpu"), weights_only=True)
 
     # convert model weight
     Taos_model.load_state_dict(state_dict, strict=True)
