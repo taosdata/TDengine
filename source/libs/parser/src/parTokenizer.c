@@ -35,6 +35,7 @@ static SKeyword keywordTable[] = {
     {"ACCOUNT",              TK_ACCOUNT},
     {"ACCOUNTS",             TK_ACCOUNTS},
     {"ADD",                  TK_ADD},
+    {"ADDDATE",              TK_ADDDATE},
     {"AES_DECRYPT",          TK_AES_DECRYPT},
     {"AES_ENCRYPT",          TK_AES_ENCRYPT},
     {"AGG",                  TK_AGG},

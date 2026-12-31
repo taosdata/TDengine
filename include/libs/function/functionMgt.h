@@ -289,6 +289,9 @@ typedef enum EFunctionType {
   // FUNCTION_TYPE_MYSQL_TIMESTAMP - FUNCTION_TYPE_MYSQL_CURDATE still fits in a TINYINT.
   // fmIsMySqlTimeFunc includes this type explicitly so the same runtime context is injected.
   FUNCTION_TYPE_MYSQL_TIMESTAMP,
+  // ADDDATE(date, INTERVAL expr unit) / ADDDATE(date, days): appended after TIMESTAMP so existing EFunctionType values
+  // (used by serialized plans) do not move. Shares the DATE_ADD/SUBDATE execution path.
+  FUNCTION_TYPE_MYSQL_ADDDATE,
 
   // system function
   FUNCTION_TYPE_DATABASE = 3000,

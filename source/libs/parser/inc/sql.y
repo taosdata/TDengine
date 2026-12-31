@@ -2821,6 +2821,7 @@ function_expression(A) ::= GET_FORMAT(B) NK_LP get_format_args(C) NK_RP(D). {
 mysql_interval_func(A) ::= DATE_ADD(B). { A = B; }
 mysql_interval_func(A) ::= DATE_SUB(B). { A = B; }
 mysql_interval_func(A) ::= SUBDATE(B).  { A = B; }
+mysql_interval_func(A) ::= ADDDATE(B).  { A = B; }
 %type mysql_interval_args { SNodeList* }
 %destructor mysql_interval_args { nodesDestroyList($$); }
 mysql_interval_args(A) ::= expr_or_subquery(B) NK_COMMA INTERVAL expr_or_subquery(C) NK_ID(D). {
@@ -3891,7 +3892,7 @@ ext_alter_clause(A) ::= SCHEMA NK_EQ NK_ID(B).                                  
 ext_alter_clause(A) ::= OPTIONS NK_LP NK_RP.                                       { A = createAlterExtClause(pCxt, EXT_ALTER_OPTIONS, NULL, NULL); }
 ext_alter_clause(A) ::= OPTIONS NK_LP ext_option_list(B) NK_RP.                   { A = createAlterExtClause(pCxt, EXT_ALTER_OPTIONS, B, NULL); }
 
-%fallback NK_ID MOD FROM_BASE64 TO_BASE64 MD5 SHA SHA1 SHA2 AES_ENCRYPT AES_DECRYPT SM4_ENCRYPT SM4_DECRYPT CLOSE CURRENT CURRENT_DATE CURRENT_TIME CURRENT_TIMESTAMP LOCALTIME LOCALTIMESTAMP GET_FORMAT DATE_ADD DATE_SUB SUBDATE
+%fallback NK_ID MOD FROM_BASE64 TO_BASE64 MD5 SHA SHA1 SHA2 AES_ENCRYPT AES_DECRYPT SM4_ENCRYPT SM4_DECRYPT CLOSE CURRENT CURRENT_DATE CURRENT_TIME CURRENT_TIMESTAMP LOCALTIME LOCALTIMESTAMP GET_FORMAT DATE_ADD DATE_SUB SUBDATE ADDDATE
   FOLLOWING OPEN OVER PRECEDING ROWS UNBOUNDED HOST META VALUE
   EXTERNAL SOURCE SOURCES REFRESH OPTIONS SCHEMA TYPE PASSWORD REFERENCE UNKNOWN DIV RLIKE.
 %fallback ABORT AFTER ATTACH BEFORE BEGIN BITAND BITNOT BITOR BLOCKS CHANGE COMMA CONCAT CONFLICT COPY DEFERRED DELIMITERS DETACH DIVIDE DOT EACH END FAIL

@@ -2810,6 +2810,8 @@ TEST(FunctionMgtTest, registersMySqlTimestampDiffFamily) {
                 "SEC_TO_TIME operation code must fit");
   static_assert(FUNCTION_TYPE_MYSQL_TIMESTAMP > FUNCTION_TYPE_MYSQL_SUBDATE, "append after part-3 block");
   static_assert(FUNCTION_TYPE_MYSQL_TIMESTAMP - FUNCTION_TYPE_MYSQL_CURDATE <= INT8_MAX, "operation code must fit");
+  static_assert(FUNCTION_TYPE_MYSQL_ADDDATE == FUNCTION_TYPE_MYSQL_TIMESTAMP + 1, "append after TIMESTAMP");
+  static_assert(FUNCTION_TYPE_MYSQL_ADDDATE - FUNCTION_TYPE_MYSQL_CURDATE <= INT8_MAX, "operation code must fit");
 
   const struct {
     const char*   name;
@@ -2824,6 +2826,7 @@ TEST(FunctionMgtTest, registersMySqlTimestampDiffFamily) {
       {"period_diff", FUNCTION_TYPE_MYSQL_PERIOD_DIFF, false},
       {"sec_to_time", FUNCTION_TYPE_MYSQL_SEC_TO_TIME, true},
       {"timestamp", FUNCTION_TYPE_MYSQL_TIMESTAMP, true},
+      {"adddate", FUNCTION_TYPE_MYSQL_ADDDATE, true},
   };
   for (const auto& function : functions) {
     SCOPED_TRACE(function.name);
@@ -2850,6 +2853,7 @@ TEST(FunctionMgtTest, registersMySqlTimestampDiffFamily) {
   EXPECT_TRUE(fmIsMySqlTimeFunc(FUNCTION_TYPE_MYSQL_YEARWEEK));
   EXPECT_TRUE(fmIsMySqlTimeFunc(FUNCTION_TYPE_MYSQL_SEC_TO_TIME));
   EXPECT_TRUE(fmIsMySqlTimeFunc(FUNCTION_TYPE_MYSQL_TIMESTAMP));
+  EXPECT_TRUE(fmIsMySqlTimeFunc(FUNCTION_TYPE_MYSQL_ADDDATE));
 }
 
 TEST(FunctionMgtTest, validatesMySqlTimestampAddRuntimeContext) {

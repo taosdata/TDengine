@@ -1,6 +1,7 @@
 const ANCHOR_PAGE = {
   "abs": "math",
   "acos": "math",
+  "adddate": "datetime",
   "addtime": "datetime",
   "aes_decrypt": "security-and-codec",
   "aes_encrypt": "security-and-codec",
