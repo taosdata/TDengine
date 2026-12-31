@@ -193,3 +193,46 @@ class TestWalLevelSkip:
         tdDnodes.start(1)
 
 
+
+
+class TestWalLevelSkipAlterWrite:
+
+    def test_wal_level_skip_alter_then_write(self):
+        """Options: wal level alter from skip mode keeps first write valid
+
+        1. create database wal_level = 0 and insert data
+        2. restart taosd so the vnode reopens WAL in skip mode
+        3. alter wal level from 0 to 1, then insert data (must not stop taosd)
+        4. restart taosd and verify the written rows are still there
+
+        Since: v3.0.0.0
+
+        Labels: common,ci
+
+        Jira: None
+
+        History:
+            - 2026-12-17 Fix WAL idx misaligned after wal_level 0 -> 1
+
+        """
+        tdSql.prepare()
+        tdSql.execute("drop database if exists db1;")
+        tdSql.execute("create database db1 vgroups 1 wal_level 0;")
+        tdSql.execute("create table db1.ntb (ts timestamp, c1 int);")
+        tdSql.execute("insert into db1.ntb values(now, 1);")
+        tdDnodes.stop(1)
+        tdDnodes.start(1)
+        time.sleep(1)
+
+        tdSql.execute("alter database db1 wal_level 1;")
+        time.sleep(1)
+        tdSql.execute("insert into db1.ntb values(now+1s, 2);")
+        tdSql.execute("insert into db1.ntb values(now+2s, 3);")
+        tdSql.query("select count(*) from db1.ntb;")
+        tdSql.checkData(0, 0, 3)
+
+        tdDnodes.stop(1)
+        tdDnodes.start(1)
+        time.sleep(1)
+        tdSql.query("select count(*) from db1.ntb;")
+        tdSql.checkData(0, 0, 3)

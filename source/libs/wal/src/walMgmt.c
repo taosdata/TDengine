@@ -327,6 +327,8 @@ int32_t walAlter(SWal *pWal, SWalCfg *pCfg) {
     pWal->writeCur = -1;
     pWal->totSize = 0;
     pWal->lastRollSeq = -1;
+    // empty-but-anchored state, same convention as walClearCorruption: [lastVer + 1, lastVer]
+    pWal->vers.firstVer = pWal->vers.lastVer + 1;
     taosRemoveDir(pWal->path);
     if (taosMkDir(pWal->path) != 0) {
       wError("vgId:%d, path:%s, failed to create directory since %s", pWal->cfg.vgId, pWal->path, tstrerror(terrno));
