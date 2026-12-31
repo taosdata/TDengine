@@ -3,9 +3,7 @@
 #include "tcq.h"
 #include "mndCq.h"
 #include "mndDb.h"
-#include "mndStream.h"
 #include "mndTopic.h"
-#include "mndVgroup.h"
 #include "sdb.h"
 #include <atomic>
 #include <string>
@@ -30,7 +28,6 @@ struct CqLocalTableMetaStub {
   int32_t calls;
 };
 
-static int cqLocalTableDummyVgroups;
 // cpp-stub patches the entry at run time, so the fixture works on every platform instead of
 // depending on the Linux only --wrap link option.
 static int32_t topicTestCaptureMndInit(SMnode *mnode) {
@@ -557,7 +554,7 @@ TEST_F(CqTopicTest, FourSegmentPathsRemainInvalidForMysqlAndPostgres) {
 }
 #endif
 
-#ifdef CQ_TEST_TOPIC_CAPTURE
+#if defined(CQ_TEST_TOPIC_CAPTURE) && defined(BUILD_TEST_SEAM)
 TEST_F(CqTopicTest, LocalTableBindingMustMatchAuthoritativeMetadata) {
   SMnode *mnode = topicTestMnode.load();
   ASSERT_NE(mnode, nullptr);
@@ -594,33 +591,11 @@ TEST_F(CqTopicTest, LocalTableBindingMustMatchAuthoritativeMetadata) {
   metaState.dbUid = dbUid;
   metaState.tableUid = 200;
   metaState.tableType = TSDB_NORMAL_TABLE;
-  void *savedClientRpc = mnode->msgCb.clientRpc;
-  mnode->msgCb.clientRpc = &metaState;
-  struct RestoreClientRpc {
-    SMnode *mnode;
-    void   *saved;
-    ~RestoreClientRpc() { mnode->msgCb.clientRpc = saved; }
-  } restore{mnode, savedClientRpc};
+  struct RestoreTableMetaRpc {
+    ~RestoreTableMetaRpc() { mndCqTestSetTableMetaRpc(nullptr, nullptr); }
+  } restore;
 
-  Stub stub;
-  stub.set(mstBuildDBVgroupsMap, +[](SMnode *, SSHashObj **pp) -> int32_t {
-    *pp = reinterpret_cast<SSHashObj *>(&cqLocalTableDummyVgroups);
-    return 0;
-  });
-  stub.set(mstDestroyDbVgroupsHash, +[](SSHashObj *) {});
-  stub.set(mstGetTableVgId, +[](SSHashObj *, char *, char *, int32_t *vgId) -> int32_t {
-    *vgId = 7;
-    return 0;
-  });
-  stub.set(mndGetVgroupEpsetById, +[](SMnode *, int32_t) -> SEpSet {
-    SEpSet eps{};
-    eps.numOfEps = 1;
-    eps.inUse = 0;
-    eps.eps[0].port = 6030;
-    return eps;
-  });
-  stub.set(rpcSendRecvWithTimeout, +[](void *arg, SEpSet *, SRpcMsg *req, SRpcMsg *rsp, int8_t *,
-                                      int32_t) -> int32_t {
+  mndCqTestSetTableMetaRpc(+[](SRpcMsg *req, SRpcMsg *rsp, void *arg) -> int32_t {
     auto *state = static_cast<CqLocalTableMetaStub *>(arg);
     ++state->calls;
     EXPECT_EQ(req->msgType, TDMT_VND_TABLE_META);
@@ -657,7 +632,7 @@ TEST_F(CqTopicTest, LocalTableBindingMustMatchAuthoritativeMetadata) {
     rsp->contLen = len;
     rsp->msgType = TDMT_VND_TABLE_META_RSP;
     return 0;
-  });
+  }, &metaState);
 
   auto request = requestFor("1.cq_local_valid", "SELECT * FROM cq_local_db.t1");
   request.definition.sourceBindings = taosArrayInit(1, sizeof(SCqSourceBinding));

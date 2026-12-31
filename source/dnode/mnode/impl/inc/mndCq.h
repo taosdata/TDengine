@@ -202,6 +202,8 @@ int32_t mndCqRegisterSubscriptionTables(SMnode *mnode);
 void    mndCqCleanupSubscriptions(SMnode *mnode);
 int32_t mndCqAfterRestored(SMnode *mnode);
 #ifdef BUILD_TEST_SEAM
+typedef int32_t (*MndCqTableMetaRpcFn)(SRpcMsg *request, SRpcMsg *response, void *context);
+void    mndCqTestSetTableMetaRpc(MndCqTableMetaRpcFn callback, void *context);
 void    mndCqSubscribeTestSetTopicMutationFailure(int32_t after);
 void    mndCqSubscriptionTestAllowIdentityDeletion(bool allow);
 #endif
