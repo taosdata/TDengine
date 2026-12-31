@@ -462,6 +462,9 @@ static bool fedScanTagCondMentionsColumn(const SNode* pCond, const char* colName
   return false;
 }
 
+static int32_t fedScanAppendSqlLiteral(char* buf, int32_t cap, int32_t* pOffset, const char* text);
+static int32_t fedScanAppendQuotedIdentBuf(char* buf, int32_t cap, int32_t* pOffset, SFedScanQuote q, const char* name);
+
 static int32_t fedScanBuildMissingTagFilter(const SNode* pCond, const SExtTableMeta* pMeta, SFedScanQuote q,
                                             char** ppSql, int32_t* pSqlLen) {
   if (ppSql == NULL || pSqlLen == NULL) {
@@ -474,8 +477,9 @@ static int32_t fedScanBuildMissingTagFilter(const SNode* pCond, const SExtTableM
     return TSDB_CODE_SUCCESS;
   }
 
-  int32_t cap = pMeta->numOfCols * (TSDB_COL_NAME_LEN + 24) + 1;
-  char* pSql = taosMemoryCalloc(1, cap);
+  // Two bytes per name character: quoting doubles the closing quote character.
+  int32_t cap = pMeta->numOfCols * (2 * TSDB_COL_NAME_LEN + 24) + 1;
+  char*   pSql = taosMemoryCalloc(1, cap);
   if (pSql == NULL) {
     return TSDB_CODE_OUT_OF_MEMORY;
   }
@@ -487,8 +491,17 @@ static int32_t fedScanBuildMissingTagFilter(const SNode* pCond, const SExtTableM
       continue;
     }
 
-    offset += snprintf(pSql + offset, cap - offset, "%s%c%s%c = ''",
-                       offset > 0 ? " AND " : "", q.open, pCol->colName, q.close);
+    int32_t code = fedScanAppendSqlLiteral(pSql, cap, &offset, offset > 0 ? " AND " : "");
+    if (code == TSDB_CODE_SUCCESS) {
+      code = fedScanAppendQuotedIdentBuf(pSql, cap, &offset, q, pCol->colName);
+    }
+    if (code == TSDB_CODE_SUCCESS) {
+      code = fedScanAppendSqlLiteral(pSql, cap, &offset, " = ''");
+    }
+    if (code != TSDB_CODE_SUCCESS) {
+      taosMemoryFree(pSql);
+      return code;
+    }
   }
 
   if (offset == 0) {
@@ -1895,60 +1908,56 @@ static int32_t fedScanAppendXmlTypeProjection(char* sql, int32_t sqlCapacity, in
   return TSDB_CODE_SUCCESS;
 }
 
-static int32_t fedScanAppendTimestampProjection(
-    char* sql, int32_t sqlCapacity, int32_t* pOffset,
-    EExtSourceType srcType, const char* colName, const char* extTypeName,
-    const char* timezone,
-    bool timezoneConversionSupported) {
-  EExtTimestampTzClass tzClass =
-      fedScanClassifyTimestampType(srcType, extTypeName);
-  int32_t remaining = sqlCapacity - *pOffset;
-  int32_t written = 0;
+// Renders `prefix <ident> midPrefix [timezone] midSuffix <ident>`, the shape
+// every timestamp cast below shares.  The identifier goes through the dialect
+// quoter and the timezone is re-checked here, so the statement stays well
+// formed whatever the remote catalog reports as a column name.
+static int32_t fedScanAppendTimestampCast(char* sql, int32_t sqlCapacity, int32_t* pOffset, SFedScanQuote q,
+                                          const char* colName, const char* prefix, const char* midPrefix,
+                                          const char* timezone, const char* midSuffix) {
+  if (timezone != NULL && !fedScanIsSafeTimezone(timezone)) {
+    return TSDB_CODE_INVALID_PARA;
+  }
+  TAOS_CHECK_RETURN(fedScanAppendSqlLiteral(sql, sqlCapacity, pOffset, prefix));
+  TAOS_CHECK_RETURN(fedScanAppendQuotedIdentBuf(sql, sqlCapacity, pOffset, q, colName));
+  TAOS_CHECK_RETURN(fedScanAppendSqlLiteral(sql, sqlCapacity, pOffset, midPrefix));
+  if (timezone != NULL) {
+    TAOS_CHECK_RETURN(fedScanAppendSqlLiteral(sql, sqlCapacity, pOffset, timezone));
+  }
+  TAOS_CHECK_RETURN(fedScanAppendSqlLiteral(sql, sqlCapacity, pOffset, midSuffix));
+  return fedScanAppendQuotedIdentBuf(sql, sqlCapacity, pOffset, q, colName);
+}
+
+int32_t fedScanAppendTimestampProjection(char* sql, int32_t sqlCapacity, int32_t* pOffset, EExtSourceType srcType,
+                                         const char* colName, const char* extTypeName, const char* timezone,
+                                         bool timezoneConversionSupported) {
+  EExtTimestampTzClass tzClass = fedScanClassifyTimestampType(srcType, extTypeName);
+  SFedScanQuote        q = fedScanQuoteFor(srcType);
 
   if (srcType == EXT_SOURCE_MYSQL) {
     if (tzClass == EXT_TIMESTAMP_TZ_CLASS_AWARE) {
-      written = snprintf(
-          sql + *pOffset, remaining,
-          "CAST(UNIX_TIMESTAMP(`%s`) * 1000000 AS SIGNED) AS `%s`",
-          colName, colName);
-    } else if (tzClass == EXT_TIMESTAMP_TZ_CLASS_NAIVE &&
-               timezoneConversionSupported) {
-      written = snprintf(
-          sql + *pOffset, remaining,
-          "CAST(TIMESTAMPDIFF(MICROSECOND, "
-          "'1970-01-01 00:00:00', CONVERT_TZ(`%s`, '%s', '+00:00')) "
-          "AS SIGNED) AS `%s`",
-          colName, timezone, colName);
+      return fedScanAppendTimestampCast(sql, sqlCapacity, pOffset, q, colName, "CAST(UNIX_TIMESTAMP(",
+                                        ") * 1000000 AS SIGNED) AS ", NULL, "");
+    } else if (tzClass == EXT_TIMESTAMP_TZ_CLASS_NAIVE && timezoneConversionSupported) {
+      return fedScanAppendTimestampCast(sql, sqlCapacity, pOffset, q, colName,
+                                        "CAST(TIMESTAMPDIFF(MICROSECOND, '1970-01-01 00:00:00', CONVERT_TZ(", ", '",
+                                        timezone, "', '+00:00')) AS SIGNED) AS ");
     } else {
-      written = snprintf(sql + *pOffset, remaining, "`%s`", colName);
+      return fedScanAppendQuotedIdentBuf(sql, sqlCapacity, pOffset, q, colName);
     }
   } else if (srcType == EXT_SOURCE_POSTGRESQL) {
     if (tzClass == EXT_TIMESTAMP_TZ_CLASS_AWARE) {
-      written = snprintf(
-          sql + *pOffset, remaining,
-          "CAST(EXTRACT(EPOCH FROM \"%s\") * 1000000 AS BIGINT) "
-          "AS \"%s\"",
-          colName, colName);
-    } else if (tzClass == EXT_TIMESTAMP_TZ_CLASS_NAIVE &&
-               timezoneConversionSupported) {
-      written = snprintf(
-          sql + *pOffset, remaining,
-          "CAST(EXTRACT(EPOCH FROM (CAST(\"%s\" AS TIMESTAMP) "
-          "AT TIME ZONE '%s')) * "
-          "1000000 AS BIGINT) AS \"%s\"",
-          colName, timezone, colName);
+      return fedScanAppendTimestampCast(sql, sqlCapacity, pOffset, q, colName, "CAST(EXTRACT(EPOCH FROM ",
+                                        ") * 1000000 AS BIGINT) AS ", NULL, "");
+    } else if (tzClass == EXT_TIMESTAMP_TZ_CLASS_NAIVE && timezoneConversionSupported) {
+      return fedScanAppendTimestampCast(sql, sqlCapacity, pOffset, q, colName, "CAST(EXTRACT(EPOCH FROM (CAST(",
+                                        " AS TIMESTAMP) AT TIME ZONE '", timezone, "')) * 1000000 AS BIGINT) AS ");
     } else {
-      written = snprintf(sql + *pOffset, remaining, "\"%s\"", colName);
+      return fedScanAppendQuotedIdentBuf(sql, sqlCapacity, pOffset, q, colName);
     }
-  } else {
-    return TSDB_CODE_INVALID_PARA;
   }
 
-  if (written < 0 || written >= remaining) {
-    return TSDB_CODE_OUT_OF_RANGE;
-  }
-  *pOffset += written;
-  return TSDB_CODE_SUCCESS;
+  return TSDB_CODE_INVALID_PARA;
 }
 
 static int64_t fedScanConvertTimeBound(int64_t value, int8_t fromPrecision, int8_t toPrecision,
