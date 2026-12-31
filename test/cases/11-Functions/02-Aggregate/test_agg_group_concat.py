@@ -13,6 +13,8 @@
 # You should have received a copy of the GNU Affero General Public License
 # along with this program. If not, see <http://www.gnu.org/licenses/>.
 
+import time
+
 from new_test_framework.utils import tdLog, tdSql, tdStream, sc, clusterComCheck
 
 
@@ -322,8 +324,47 @@ class TestAggGroupConcat:
         self._declared_width_bound()
         self._stream_out_col_clamp()
         self._stream_out_col_clamp_nchar()
+        self._stream_out_col_clamp_shared()
         self._notify_only_width()
         tdStream.dropAllStreamsAndDbs()
+
+    def _stream_out_col_clamp_shared(self):
+        self._prepare_db("db_gc_stream_shared")
+        tdSql.execute("CREATE STABLE s_pair (ts TIMESTAMP, v DOUBLE, s VARCHAR(16), f INT) TAGS (tb INT)")
+
+        tdSql.query("select * from information_schema.ins_snodes")
+        if tdSql.queryRows == 0:
+            tdSql.execute("create snode on dnode 1")
+
+        tdSql.execute("CREATE STREAM s_pair_stream COUNT_WINDOW(10) FROM s_pair PARTITION BY tbname INTO out_pair AS SELECT LAST(ts) AS ts, AVG(v) AS avg_v, GROUP_CONCAT(s, ',') AS s_arr, GROUP_CONCAT(CAST(f AS VARCHAR(4)), ',') AS f_arr FROM s_pair")
+        tdStream.checkStreamStatus("s_pair_stream")
+
+        # the group_concat columns must share the output row budget instead of the first one taking
+        # every byte, otherwise even a two value list cannot be produced
+        tdSql.query("desc out_pair")
+        widths = {}
+        for i in range(tdSql.queryRows):
+            widths[tdSql.getData(i, 0)] = tdSql.getData(i, 2)
+        assert widths["s_arr"] >= 32755, f"group_concat columns should share the row budget, got {widths}"
+        assert widths["f_arr"] >= 32755, f"group_concat columns should share the row budget, got {widths}"
+
+        # both concatenated lists must come out complete
+        tdSql.execute("create table ct_pair using s_pair tags(1)")
+        t0 = 1700400000000
+        rows = ",".join(f"({t0 + i * 1000}, 1.0, '1', 0)" for i in range(10))
+        tdSql.execute(f"insert into ct_pair values{rows}")
+
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            tdSql.query("select s_arr, f_arr from out_pair")
+            if tdSql.queryRows == 1:
+                break
+            time.sleep(0.5)
+        tdSql.checkRows(1)
+        tdSql.checkData(0, 0, ",".join(["1"] * 10))
+        tdSql.checkData(0, 1, ",".join(["0"] * 10))
+
+        tdLog.info("test_stream_out_col_clamp_shared passed")
 
     def _notify_only_width(self):
         self._prepare_db("db_gc_notify_only")

@@ -33155,6 +33155,12 @@ static void setStreamCalcColumnName(SExprNode* pExpr, SColumnDefNode* pColDef) {
   }
 }
 
+static bool isClampableGconcatCol(SNode* pExpr, const SColumnDefNode* pOutCol) {
+  return nodeType(pExpr) == QUERY_NODE_FUNCTION &&
+         ((SFunctionNode*)pExpr)->funcType == FUNCTION_TYPE_GROUP_CONCAT &&
+         (TSDB_DATA_TYPE_VARCHAR == pOutCol->dataType.type || TSDB_DATA_TYPE_NCHAR == pOutCol->dataType.type);
+}
+
 static int32_t createStreamReqSetDefaultOutCols(STranslateContext* pCxt,
                                                 SCreateStreamStmt* pStmt,
                                                 int8_t precision,
@@ -33243,55 +33249,110 @@ static int32_t createStreamReqSetDefaultOutCols(STranslateContext* pCxt,
   if (hasOutTable && !pColExists && pStmt->pCols) {
     // GROUP_CONCAT declares its result as wide as the maximum field length, which can push the
     // auto-derived output row over TSDB_MAX_BYTES_PER_ROW and get the stream rejected (#34504).
-    // Clamp such columns to what the output row can actually hold; a real value that still exceeds
-    // the (clamped) output column is rejected at write time instead of failing the stream creation.
-    int32_t    rowSize = 0;
-    SNode*     pTmp = NULL;
-    SListCell* pOutCell = pStmt->pCols->pHead;
+    // Clamp such columns to what the output row can actually hold and let them share that budget,
+    // so several group_concat columns stay usable; a value that still exceeds the clamped column
+    // is refused by the calculation instead of being written into a row that cannot be read back.
+    int32_t rowSize = 0;
+    SNode*  pTmp = NULL;
     FOREACH(pTmp, pStmt->pCols) { rowSize += ((SColumnDefNode*)pTmp)->dataType.bytes; }
+
     if (rowSize > TSDB_MAX_BYTES_PER_ROW) {
-      int32_t idx = 0;
+      // width the group_concat columns take today
+      int32_t    gcCnt = 0;
+      int32_t    gcSize = 0;
+      int32_t    idx = 0;
+      SListCell* pGcCell = pStmt->pCols->pHead;
       FOREACH(pTmp, pCalcProjection) {
-        if (NULL == pOutCell || idx >= bound || rowSize <= TSDB_MAX_BYTES_PER_ROW) {
+        if (NULL == pGcCell || idx >= bound) {
           break;
         }
-        SColumnDefNode* pOutCol = (SColumnDefNode*)pOutCell->pNode;
-        pOutCell = pOutCell->pNext;
-        if (nodeType(pTmp) == QUERY_NODE_FUNCTION &&
-            ((SFunctionNode*)pTmp)->funcType == FUNCTION_TYPE_GROUP_CONCAT &&
-            (TSDB_DATA_TYPE_VARCHAR == pOutCol->dataType.type || TSDB_DATA_TYPE_NCHAR == pOutCol->dataType.type)) {
-          // cut the column down to what the row can hold, but never below one character of payload.
-          // an NCHAR width must be a whole number of TSDB_NCHAR_SIZE bytes after the header, so the
-          // remaining payload is rounded down to keep the widest valid column that still fits.
-          int32_t excess = rowSize - TSDB_MAX_BYTES_PER_ROW;
-          int32_t newBytes = pOutCol->dataType.bytes - excess;
-          int32_t minBytes = VARSTR_HEADER_SIZE + 1;
-          if (TSDB_DATA_TYPE_NCHAR == pOutCol->dataType.type) {
-            int32_t payload = newBytes > VARSTR_HEADER_SIZE
-                                  ? ((newBytes - VARSTR_HEADER_SIZE) / TSDB_NCHAR_SIZE) * TSDB_NCHAR_SIZE
-                                  : 0;
-            newBytes = VARSTR_HEADER_SIZE + payload;
-            minBytes = VARSTR_HEADER_SIZE + TSDB_NCHAR_SIZE;
-          }
-          if (newBytes < minBytes) {
-            newBytes = minBytes;
-          }
-          int32_t reduce = pOutCol->dataType.bytes - newBytes;
-          if (reduce > 0) {
-            pOutCol->dataType.bytes = newBytes;
-            // narrow the calculation result as well, so GROUP_CONCAT refuses to build a value the
-            // (narrower) output column could not store instead of writing a row that cannot be read
-            ((SExprNode*)pTmp)->resType.bytes = newBytes;
-            if (ppResultCols != NULL) {
-              SColumnDefNode* pResult = (SColumnDefNode*)nodesListGetNode(*ppResultCols, idx);
-              if (NULL != pResult) {
-                pResult->dataType.bytes = newBytes;
-              }
-            }
-            rowSize -= reduce;
-          }
+        SColumnDefNode* pOutCol = (SColumnDefNode*)pGcCell->pNode;
+        pGcCell = pGcCell->pNext;
+        if (isClampableGconcatCol(pTmp, pOutCol)) {
+          gcCnt++;
+          gcSize += pOutCol->dataType.bytes;
         }
         idx++;
+      }
+
+      // the fixed columns keep their width, the rest of the row is the budget for group_concat
+      int32_t budget = TSDB_MAX_BYTES_PER_ROW - (rowSize - gcSize);
+      if (gcCnt > 0 && budget > 0 && budget < gcSize) {
+        // water-fill: a column already narrower than an even share keeps its width, the others
+        // split what is left
+        int32_t remaining = budget;
+        int32_t active = gcCnt;
+        int32_t share = 0;
+        while (active > 0) {
+          share = remaining / active;
+          int32_t settledCnt = 0;
+          int32_t settledSize = 0;
+          idx = 0;
+          pGcCell = pStmt->pCols->pHead;
+          FOREACH(pTmp, pCalcProjection) {
+            if (NULL == pGcCell || idx >= bound) {
+              break;
+            }
+            SColumnDefNode* pOutCol = (SColumnDefNode*)pGcCell->pNode;
+            pGcCell = pGcCell->pNext;
+            if (isClampableGconcatCol(pTmp, pOutCol) && pOutCol->dataType.bytes <= share) {
+              settledCnt++;
+              settledSize += pOutCol->dataType.bytes;
+            }
+            idx++;
+          }
+          if (settledCnt == 0) {
+            break;
+          }
+          remaining -= settledSize;
+          active -= settledCnt;
+        }
+
+        int32_t leftover = active > 0 ? remaining - share * active : 0;
+        idx = 0;
+        pGcCell = pStmt->pCols->pHead;
+        FOREACH(pTmp, pCalcProjection) {
+          if (NULL == pGcCell || idx >= bound) {
+            break;
+          }
+          SColumnDefNode* pOutCol = (SColumnDefNode*)pGcCell->pNode;
+          pGcCell = pGcCell->pNext;
+          if (isClampableGconcatCol(pTmp, pOutCol) && pOutCol->dataType.bytes > share) {
+            int32_t newBytes = share;
+            if (leftover > 0) {
+              newBytes += leftover;
+              leftover = 0;
+            }
+            // keep at least one character of payload; an NCHAR width must stay a whole number of
+            // TSDB_NCHAR_SIZE bytes after the header
+            int32_t minBytes = VARSTR_HEADER_SIZE + 1;
+            if (TSDB_DATA_TYPE_NCHAR == pOutCol->dataType.type) {
+              int32_t payload = newBytes > VARSTR_HEADER_SIZE
+                                    ? ((newBytes - VARSTR_HEADER_SIZE) / TSDB_NCHAR_SIZE) * TSDB_NCHAR_SIZE
+                                    : 0;
+              newBytes = VARSTR_HEADER_SIZE + payload;
+              minBytes = VARSTR_HEADER_SIZE + TSDB_NCHAR_SIZE;
+            }
+            if (newBytes < minBytes) {
+              newBytes = minBytes;
+            }
+            if (newBytes < pOutCol->dataType.bytes) {
+              int32_t reduce = pOutCol->dataType.bytes - newBytes;
+              pOutCol->dataType.bytes = newBytes;
+              // narrow the calculation result as well, so GROUP_CONCAT refuses to build a value
+              // the (narrower) output column could not store
+              ((SExprNode*)pTmp)->resType.bytes = newBytes;
+              if (ppResultCols != NULL) {
+                SColumnDefNode* pResult = (SColumnDefNode*)nodesListGetNode(*ppResultCols, idx);
+                if (NULL != pResult) {
+                  pResult->dataType.bytes = newBytes;
+                }
+              }
+              rowSize -= reduce;
+            }
+          }
+          idx++;
+        }
       }
     }
   }
