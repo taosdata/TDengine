@@ -88,7 +88,9 @@ class TestUdf:
         pyudf_dir = os.path.join(tempfile.gettempdir(), "pyudf")
         os.makedirs(pyudf_dir, exist_ok=True)
         # Python UDF source files are in docs/examples/udf/
-        udf_examples = os.path.join(projPath, "source", "taos-community", "docs", "examples", "udf")
+        udf_examples = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..", "docs", "examples", "udf"))
+        if not os.path.isdir(udf_examples):
+            udf_examples = os.path.join(projPath, "source", "taos-community", "docs", "examples", "udf")
         for pyfile in ("pybitand.py", "pyl2norm.py", "pycumsum.py"):
             src = os.path.join(udf_examples, pyfile)
             dst = os.path.join(pyudf_dir, pyfile)

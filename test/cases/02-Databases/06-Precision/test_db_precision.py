@@ -622,7 +622,8 @@ class TestDatabasePrecision:
         tb = tbPrefix + str(i)
 
         tdLog.info(f"=============== step1 ms db")
-        tdSql.prepare(dbname=db)
+        # The precision fixtures below use fixed timestamps starting in 2017.
+        tdSql.prepare(dbname=db, keep=36500)
         tdSql.execute(f"use {db}")
 
         tdSql.execute(f"create table {tb} (ts timestamp, speed int)")

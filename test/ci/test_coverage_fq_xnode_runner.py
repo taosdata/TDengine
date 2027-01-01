@@ -31,6 +31,26 @@ ADAPTER_BUILD = CI_DIR / "build_taosadapter.sh"
 
 
 class CoverageFqXnodeRunnerTests(unittest.TestCase):
+    def test_coverage_timeout_budgets(self):
+        import subprocess
+
+        script = COVERAGE_FUNC.read_text(encoding="utf-8")
+        start = script.index("prepare_coverage_case_cmd() {")
+        function = script[start:script.index("\n}", start) + 2]
+
+        def parse(cmd):
+            return subprocess.check_output(
+                ["bash", "-c", function + '\nprepare_coverage_case_cmd "$1"', "bash", cmd],
+                text=True,
+            ).splitlines()
+
+        subquery = "./ci/pytest.sh pytest cases/09-DataQuerying/08-SubQuery/test_scalar_sub1.py"
+        self.assertEqual(parse(subquery), ["2700", subquery + " --timeout=2400"])
+        self.assertEqual(parse("CASE_TIMEOUT=4000 " + subquery), ["4000", subquery])
+        self.assertEqual(parse(subquery + "::test_one"), ["", subquery + "::test_one"])
+        bench = "pytest --timeout=2400 cases/81-Tools/03-Benchmark/test_benchmark_basic.py"
+        self.assertEqual(parse("CASE_TIMEOUT=2400 " + bench), ["5700", bench.replace("2400", "5400")])
+
     def test_coverage_launcher_matches_tsdb_ci_case_runtime(self):
         text = COVERAGE_LAUNCHER.read_text(encoding="utf-8")
         self.assertIn("docker_cmd=(docker run --privileged=true)", text)

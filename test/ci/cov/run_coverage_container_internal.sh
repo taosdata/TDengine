@@ -441,7 +441,9 @@ if fq_ci_needs_databases "$cmd" && [[ "${FQ_CI_CONTAINER_ENV:-1}" == "1" ]]; the
     # still refuses a stack that would not fit.
     export FQ_CI_LOCAL_LOCK_DIR="${FQ_CI_LOCAL_LOCK_DIR:-/tmp/tdengine-coverage-fq-slots}"
     export FQ_CI_LOCAL_PORT_BASE="${FQ_CI_LOCAL_PORT_BASE:-26000}"
-    export FQ_CI_LOCAL_MAX_SLOTS="${FQ_CI_LOCAL_MAX_SLOTS:-8}"
+    # Each local slot can start a full database stack. Limit contention on
+    # the shared Docker daemon during Oracle exec and service cleanup.
+    export FQ_CI_LOCAL_MAX_SLOTS="${FQ_CI_LOCAL_MAX_SLOTS:-4}"
     export FQ_CI_PREPARE_TIMEOUT="${FQ_CI_PREPARE_TIMEOUT:-1200}"
     export FQ_CI_AIO_MAX_NR="${FQ_CI_AIO_MAX_NR:-4194304}"
     export FQ_CI_HYBRID="${FQ_CI_HYBRID:-1}"

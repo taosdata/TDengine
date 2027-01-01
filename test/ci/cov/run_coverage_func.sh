@@ -42,6 +42,24 @@ prepare_coverage_case_cmd() {
         timeout="${BASH_REMATCH[1]}"
         cmd="${cmd#CASE_TIMEOUT=${timeout} }"
     fi
+    # Keep pytest's timeout inside the container budget, including time for
+    # sanitizer teardown. Match whole tasks only, not individual node selectors.
+    if [[ -z "$timeout" && "$cmd" != *--timeout* ]]; then
+        case "$cmd" in
+            *"pytest cases/09-DataQuerying/08-SubQuery/test_quantified_sub2.py"|\
+            *"pytest cases/09-DataQuerying/08-SubQuery/test_scalar_sub1.py"|\
+            *"pytest cases/03-Tables/03-PrimaryKey/test_primary_key_insert.py"|\
+            *"pytest cases/04-SuperTables/03-Alter/test_stable_alter_basic.py"|\
+            *"pytest cases/04-SuperTables/03-Alter/test_stable_rename_column.py"|\
+            *"pytest cases/05-VirtualTables/04-Query/03-ExtSource/test_vtable_query_ext_source_runtime_libs.py")
+                timeout=2700
+                cmd+=" --timeout=2400"
+                ;;
+        esac
+    elif [[ "$timeout" == 2400 && "$cmd" == 'pytest --timeout=2400 cases/81-Tools/03-Benchmark/test_benchmark_basic.py' ]]; then
+        timeout=5700
+        cmd="${cmd/--timeout=2400/--timeout=5400}"
+    fi
     printf '%s\n' "${timeout}"
     printf '%s\n' "${cmd}"
 }
