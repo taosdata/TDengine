@@ -7,7 +7,7 @@ sidebar_label: Point mapping
 
 import Link from '@docusaurus/Link';
 
-import PiConversion from '../../../_partials/_opc-da-pi-conversion.mdx';
+import PiConversion from '../../../../_partials/_opc-da-pi-conversion.mdx';
 
 # OPC DA Point mapping CSV {#opc-da-point-mapping-csv}
 
@@ -31,7 +31,7 @@ First ask the Server administrator to confirm a readable Item ID using the actua
 | --- | --- |
 | `tag_name` | Required and unique within the task. Enter the exact source Item ID, such as `Channel1.Device1.Temperature`. |
 | `stable`, `tbname` | Required. Specify the target supertable and child table, such as `opc_{type}` and `t_{id}`. `{id}` uses the complete Item ID; `{tag_name}` / `{TagName}` uses only the segment after the last period, so identical final segments across devices may collide. |
-| `enabled` | Optional; use only `0` or `1`. Enabled by default. Use `enabled`, not the old header `enable`. |
+| `enabled` | Optional; use only `0` or `1`. Enabled by default. Use `enabled`, not the old header `enable`. Do not configure the same `tag_name` as both enabled and disabled, even across CSV files or when change reporting is off. To disable a Point, edit `enabled` in its existing row. |
 | `value_col`, `value_transform`, `type` | Retain the `value_col` header to store collected values. An empty cell in this column defaults the column name to `val`; omitting the header does not configure a value column automatically. Expressions reference the actual value column name. Type overrides are optional. |
 | `quality_col` | Target column for quality codes. Only removing this header means no quality column is configured; an existing header with an empty row value uses `quality`. |
 | `quality_mode` | Optional. `pi_compatible_v1` converts quality and values by the categories below and requires a quality column. Without it, original quality semantics are retained. |
@@ -47,6 +47,18 @@ Use the exact lowercase header `tag_name`. Do not use the table-name template va
 :::warning
 `enabled=0` may delete the corresponding child table and its historical data, not merely stop reads. Use the task stop operation to pause a task. Before submitting a disabled Point list or enabling deletion synchronization, assess all Points sharing the target table and preserve backups.
 :::
+
+### 1.1 Report changes per point {#point-change-reporting}
+
+For OPC DA polling, set `enable_change_reporting=1` on individual CSV rows. This example sets a threshold (absolute deadband) of 0.5 for the difference from the last reported temperature value. The meter total retains its existing reporting behavior. Change reporting can reduce the samples sent downstream without changing the polling frequency or the task's bad-quality setting.
+
+```csv
+tag_name,stable,tbname,value_col,type,quality_col,ts_col,enable_change_reporting,exc_dev
+Mixer.Temperature,temperatures,mixer_temp,val,double,quality,ts,1,0.5
+Meter.Total,meters,meter_total,val,double,quality,ts,0,
+```
+
+Use the complete Item ID as `tag_name`. See [OPC point change reporting](../03-change-reporting.md) for reporting rules, parameters, and when configuration changes take effect.
 
 ## 2. Single-Point example {#single-point-example}
 
@@ -97,7 +109,7 @@ Channel1.Device1.Temperature,1,opcda_meta,t_device1_temperature,val,quality,ts,"
 
 ### 3.1 Maintain ingested tags {#maintain-ingested-tags}
 
-Asset attributes and industrial metadata can be maintained in [TDengine IDMP](https://idmpdocs.taosdata.com/) through existing management processes. Check the actual integration configuration to determine whether IDMP attributes and TAGs in the TDengine database are linked. A change to the asset display alone does not establish that database tags have been updated. If IDMP is not used, or database TAGs must be maintained directly, have an authorized administrator execute SQL. For syntax, see [Modify tag values](../../../../05-tdengine-sql/02-ddl/02-table.md#modify-subtable-tag-value) and [Modify tag values in batches](../../../../05-tdengine-sql/02-ddl/02-table.md#batch-modify-subtable-tag-value).
+Asset attributes and industrial metadata can be maintained in [TDengine IDMP](https://idmpdocs.taosdata.com/) through existing management processes. Check the actual integration configuration to determine whether IDMP attributes and TAGs in the TDengine database are linked. A change to the asset display alone does not establish that database tags have been updated. If IDMP is not used, or database TAGs must be maintained directly, have an authorized administrator execute SQL. For syntax, see [Modify tag values](../../../../../05-tdengine-sql/02-ddl/02-table.md#modify-subtable-tag-value) and [Modify tag values in batches](../../../../../05-tdengine-sql/02-ddl/02-table.md#batch-modify-subtable-tag-value).
 
 The SQL below is only for the separate test child table described above. Confirm the target object and original tags before making changes:
 
@@ -142,4 +154,4 @@ Furnace01.Temp,1,ts_float32,tb_temp,ts,value,FLOAT,status,pi_compatible_v1,
 Furnace01.State,1,ts_digital,tb_state,ts,value,NCHAR(100),status,pi_compatible_v1,"{""0"":""Idle"",""1"":""Charge""}"
 ```
 
-Double quotes inside JSON are doubled according to CSV rules. Do not simply remove them or split a comma-containing dictionary across columns. Preview in a test task first. Check values and status in `tb_temp` and state names and state numbers in `tb_state`, then verify the handover window using [PI historical backfill and WinCC real-time collection](../../08-scenarios/01-pi-wincc.md).
+Double quotes inside JSON are doubled according to CSV rules. Do not simply remove them or split a comma-containing dictionary across columns. Preview in a test task first. Check values and status in `tb_temp` and state names and state numbers in `tb_state`, then verify the handover window using [PI historical backfill and WinCC real-time collection](../../../08-scenarios/01-pi-wincc.md).

@@ -2,7 +2,7 @@ import Link from '@docusaurus/Link';
 
 ## 17. OPC UA connection parameters {#opc-ua-connection-parameters}
 
-The following 11 names cover only connections and endpoint switching, not all collection, browsing, Point-list, event, or common task options. They are not CLI arguments of the same names. For procedures and screenshots, see [OPC UA](../03-data-ingestion/06-industrial/opc-ua/index.md).
+The following 11 names cover only connections and endpoint switching, not all collection, browsing, Point-list, event, or common task options. They are not CLI arguments of the same names. For procedures and screenshots, see [OPC UA](../03-data-ingestion/06-industrial/opc/opc-ua/index.md).
 
 The source address format is `opcua://HOST:PORT/PATH`. Host and port are required; use the source-published path. The plugin connects using `opc.tcp`. Do not treat the common port 4840 as a direct DSN default. Anonymous, username/password, and user-certificate identities are inferred from the supplied materials; there is no generic `auth_method` query key. Username/password takes precedence, and both must be nonempty. Do not mix these with user certificates or assume certificate identity takes precedence.
 

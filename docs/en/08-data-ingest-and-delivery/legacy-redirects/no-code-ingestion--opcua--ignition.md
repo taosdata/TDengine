@@ -10,4 +10,4 @@ import LegacyRedirect from '../_partials/_legacy-redirect.jsx';
 
 ## Legacy link redirect
 
-<LegacyRedirect docId="data-ingest-and-delivery/data-ingestion/industrial/opc-ua/ignition">Open the current documentation</LegacyRedirect>
+<LegacyRedirect docId="data-ingest-and-delivery/data-ingestion/industrial/opc/opc-ua/ignition">Open the current documentation</LegacyRedirect>

@@ -2,7 +2,7 @@ import Link from '@docusaurus/Link';
 
 ## 18. OPC DA 连接参数 {#opc-da-连接参数}
 
-下面 8 个名称只覆盖连接和端点切换，不包含全部采集、浏览、点表、事件和公共任务选项，也不是同名的 CLI 参数。操作和截图见 [OPC DA](../03-data-ingestion/06-industrial/opc-da/index.md)。
+下面 8 个名称只覆盖连接和端点切换，不包含全部采集、浏览、点表、事件和公共任务选项，也不是同名的 CLI 参数。操作和截图见 [OPC DA](../03-data-ingestion/06-industrial/opc/opc-da/index.md)。
 
 源地址格式为 `opcda://HOST/PROGID`，ProgID 必须和实际 Windows 源的注册名一致。使用 Windows 采集进程的 COM/DCOM 身份；不能通过 DSN 的用户名密码配置 UA 身份。Linux 上的 taosX 要经满足依赖的 Windows taosX-Agent 读取。
 
@@ -11,7 +11,7 @@ import Link from '@docusaurus/Link';
 | <Link id="opcda-source-connect-timeout" /> `connect_timeout`<br />整数，1–86400 | 60；新建表单初值 10<br />单位：秒 | 否；连接 OPC DA 服务器时 | 连接的最长等待时间。旧版曾忽略保存值，新版开始生效；升级前复核存量任务中的 10 秒配置，系统不会自动改写。 |
 | <Link id="opcda-source-request-timeout" /> `request_timeout`<br />整数，1–86400 | 60；新建表单初值 10<br />单位：秒 | 否；单次读取、浏览、加删点位、元数据批次和关闭等操作 | 初始化注册逐点计时，整个点表累计时间可超过该值。超时终止当前采集插件，由任务按故障策略处理。正常采样等待、数据上报，以及无备用时的重连和重新加点退避等待，不计入单次 COM 调用预算。 |
 
-独立连通性检查或点位扫描的每候选辅助进程总预算为 `connect_timeout + 3 × request_timeout + 300` 秒，含输出读取；省略参数时为 540 秒。大点表或低速扫描须覆盖多个元数据批次和限速等待；到期后终止并回收当前辅助进程，再尝试下一候选。预算调整及升级检查见 [连接与重试](../03-data-ingestion/06-industrial/opc-da/index.md#连接与重试)。
+独立连通性检查或点位扫描的每候选辅助进程总预算为 `connect_timeout + 3 × request_timeout + 300` 秒，含输出读取；省略参数时为 540 秒。大点表或低速扫描须覆盖多个元数据批次和限速等待；到期后终止并回收当前辅助进程，再尝试下一候选。预算调整及升级检查见 [连接与重试](../03-data-ingestion/06-industrial/opc/opc-da/index.md#连接与重试)。
 
 ### 18.1 重连与点位恢复 {#重连与点位恢复}
 
@@ -29,7 +29,7 @@ import Link from '@docusaurus/Link';
 
 | 参数与类型 | 未设置时与单位 | 必填性及生效条件 | 使用说明 |
 | --- | --- | --- | --- |
-| <Link id="opcda-source-failover-endpoints" /> `failover_endpoints`<br />英文逗号分隔的备用主机/ProgID 地址，可带 opcda:// 前缀 | 未设置，无额外备用地址<br />单位：地址列表 | 否，仅用于已部署且授权的源冗余；OPC 上层端点列表构建及检查 | 主源在前，备用按填写顺序尝试，使用相同驱动并继承主源查询参数；备用自带查询参数不会保留。主地址及每个备用均只能包含一台主机和对应 ProgID，不能混用主地址的多主机列表。候选须提供等价的 ItemID、类型、单位和时间戳含义，并允许 Windows 服务身份访问。配置备用会关闭底层自动重连；备用为空保留原行为。单任务一次只采一个端点，健康备用不主动回切；全部失败后本轮报错，服务调度器按已有重试策略从主地址重启，无外层调度器则直接报错。连通性检查在首个成功候选处结束，不验证全部备用。它不是 Xnode 的多节点接管、负载均衡或历史补采。升级顺序、触发条件及停采和重复写入限制见 [冗余服务器顺序切换](../03-data-ingestion/06-industrial/opc-da/index.md#冗余服务器顺序切换)。 |
+| <Link id="opcda-source-failover-endpoints" /> `failover_endpoints`<br />英文逗号分隔的备用主机/ProgID 地址，可带 opcda:// 前缀 | 未设置，无额外备用地址<br />单位：地址列表 | 否，仅用于已部署且授权的源冗余；OPC 上层端点列表构建及检查 | 主源在前，备用按填写顺序尝试，使用相同驱动并继承主源查询参数；备用自带查询参数不会保留。主地址及每个备用均只能包含一台主机和对应 ProgID，不能混用主地址的多主机列表。候选须提供等价的 ItemID、类型、单位和时间戳含义，并允许 Windows 服务身份访问。配置备用会关闭底层自动重连；备用为空保留原行为。单任务一次只采一个端点，健康备用不主动回切；全部失败后本轮报错，服务调度器按已有重试策略从主地址重启，无外层调度器则直接报错。连通性检查在首个成功候选处结束，不验证全部备用。它不是 Xnode 的多节点接管、负载均衡或历史补采。升级顺序、触发条件及停采和重复写入限制见 [冗余服务器顺序切换](../03-data-ingestion/06-industrial/opc/opc-da/index.md#冗余服务器顺序切换)。 |
 
 ### 18.3 更改后的验收 {#更改后的验收}
 

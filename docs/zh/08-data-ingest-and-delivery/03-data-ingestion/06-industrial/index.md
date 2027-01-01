@@ -13,10 +13,12 @@ sidebar_label: 工业采集
 
 即使点名相同，时间、质量和状态的含义也可能不同。
 
+要按点位减少 OPC 轮询的重复写入，见 [OPC 点位变化上报](opc/03-change-reporting.md)。
+
 | 来源 | 指南 | 前置检查 |
 | --- | --- | --- |
-| OPC UA | [OPC UA](opc-ua/index.md) | 插件、端点安全策略、证书信任和点位/事件权限。 |
-| OPC DA | [OPC DA](opc-da/index.md) | Windows 采集主机、COM/DCOM 和服务身份。 |
+| OPC UA | [OPC UA](opc/opc-ua/index.md) | 插件、端点安全策略、证书信任和点位/事件权限。 |
+| OPC DA | [OPC DA](opc/opc-da/index.md) | Windows 采集主机、COM/DCOM 和服务身份。 |
 | PI | [PI](03-pi/index.md) | Windows 采集主机、PI 插件、AF SDK、Data Archive/AF 权限和模型。 |
 | AVEVA Historian | [AVEVA Historian](04-aveva.md) | History/Live 模式、标签、源查询权限。 |
 | KingHistorian | [KingHistorian](05-kinghistorian.md) | Windows 采集主机、厂商客户端依赖、点表和历史/实时模式。 |

@@ -44,8 +44,8 @@ These indexes locate guides; they are not cross-platform certification tables. C
 | --- | --- | --- |
 | Kafka | Matching package, Broker networking and authentication; Kerberos requires its own runtime environment and keytab | [Kafka](../03-data-ingestion/04-messages/01-kafka.md) |
 | Pulsar and Tuya, MQTT, Sparkplug B | Their respective protocols, security, and task configuration; parameters are not interchangeable | [Message Queues](../03-data-ingestion/04-messages/index.md) |
-| OPC UA | Matching OPC plugin on the actual collection host; check certificates, points, and security modes. Check alarms and events independently | [OPC UA](../03-data-ingestion/06-industrial/opc-ua/index.md), [OPC UA Alarms and Events](../03-data-ingestion/06-industrial/opc-ua/06-alarms-and-events.md) |
-| OPC DA | Windows collection host, COM/DCOM, and source permissions | [OPC DA](../03-data-ingestion/06-industrial/opc-da/index.md) |
+| OPC UA | Matching OPC plugin on the actual collection host; check certificates, points, and security modes. Check alarms and events independently | [OPC UA](../03-data-ingestion/06-industrial/opc/opc-ua/index.md), [OPC UA Alarms and Events](../03-data-ingestion/06-industrial/opc/opc-ua/06-alarms-and-events.md) |
+| OPC DA | Windows collection host, COM/DCOM, and source permissions | [OPC DA](../03-data-ingestion/06-industrial/opc/opc-da/index.md) |
 | PI | Windows collection host, PI AF Client 2018+, .NET Framework 4.8+; configure historical and real-time modes separately | [PI](../03-data-ingestion/06-industrial/03-pi/index.md) |
 | AVEVA, KingHistorian, pSpace | Corresponding plugins, source interfaces, and runtime limits; a PI environment is not a substitute | [Industrial Data Collection](../03-data-ingestion/06-industrial/index.md) |
 | MySQL, Oracle, PostgreSQL, SQL Server, MongoDB | Check source version, driver/client, field types, and read method; also check native dependencies for Oracle and other applicable sources | [Databases](../03-data-ingestion/05-databases/index.md) |

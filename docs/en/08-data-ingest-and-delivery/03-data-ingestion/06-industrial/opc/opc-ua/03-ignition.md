@@ -36,7 +36,7 @@ Ask the administrator to provide an approved readable test Point with its type, 
 
 The following Ignition v8.3.4 interface example shows listener, published address, and security policy locations under **General Settings**. Hostnames, addresses, and the user source shown are examples; do not copy them directly to the site. For other Ignition versions, follow their administration menus.
 
-![Ignition listening interface and endpoint publication address locations](../../../assets/opcua-ignition-01.webp)
+![Ignition listening interface and endpoint publication address locations](../../../../assets/opcua-ignition-01.webp)
 
 A listener bound only to `localhost` cannot accept collection connections from another host. Ask the administrator to configure approved interfaces under **Bind Addresses**, add an address accessible from the actual collection host under **Endpoint Addresses**, and save through the site's change process. To confirm listening state, have the source administrator run the following read-only command in PowerShell on the Ignition Windows host, replacing the port with the actual value:
 
@@ -46,7 +46,7 @@ Get-NetTCPConnection -LocalPort 62541 -State Listen | Select-Object LocalAddress
 
 A `LocalAddress` of `127.0.0.1` or `::1` permits access only from that host. Binding to an actual network adapter address accepts connections only on that interface. `0.0.0.0` or `::` means listening on all corresponding IP interfaces; firewalls and authorization must still restrict access. If there is no output, check the service and port. A listener result does not prove that remote firewall access is allowed.
 
-![Ignition security policy, security mode, and user source configuration locations](../../../assets/opcua-ignition-05.webp)
+![Ignition security policy, security mode, and user source configuration locations](../../../../assets/opcua-ignition-05.webp)
 
 The image selects `Basic256Sha256`, `SignAndEncrypt`, and the `default` user source only to show where this combination is configured. If the actual account belongs to another configured user source, use that source. Under **Permissions** and **Default Tag Provider Permissions**, separately review permissions needed for browsing, reading, and subscribing. Do not unconditionally grant Write, Call, or permissions to all roles based on old examples.
 

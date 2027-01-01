@@ -47,8 +47,8 @@ sidebar_label: 连接器选择
 
 | 连接器             | 读取方式               | 执行位置及依赖                                   | 代理选择                           | 指南                                                                                      |
 | --------------- | ------------------ | ----------------------------------------- | ------------------------------ | --------------------------------------------------------------------------------------- |
-| OPC UA          | 点值轮询/订阅、事件订阅       | taosX/Agent 主机；匹配的 OPC 插件、端点策略和证书。        | 按源端可达性选择。                      | [OPC UA](06-industrial/opc-ua/index.md)、[OPC UA 告警与事件](06-industrial/opc-ua/06-alarms-and-events.md) |
-| OPC DA          | 当前点值采集             | Windows；OPC 插件、COM/DCOM 和服务身份。            | Linux taosX 需配置 Windows Agent。 | [OPC DA](06-industrial/opc-da/index.md)                                                |
+| OPC UA          | 点值轮询/订阅、事件订阅       | taosX/Agent 主机；匹配的 OPC 插件、端点策略和证书。        | 按源端可达性选择。                      | [OPC UA](06-industrial/opc/opc-ua/index.md)、[OPC UA 告警与事件](06-industrial/opc/opc-ua/06-alarms-and-events.md) |
+| OPC DA          | 当前点值采集             | Windows；OPC 插件、COM/DCOM 和服务身份。            | Linux taosX 需配置 Windows Agent。 | [OPC DA](06-industrial/opc/opc-da/index.md)                                                |
 | PI              | 实时或历史回填            | Windows；PI 插件、AF Client/SDK、.NET 和 PI 权限。 | Linux taosX 需配置 Windows Agent。 | [PI](06-industrial/03-pi/index.md)                                                     |
 | AVEVA Historian | 历史/History/Live 查询 | taosX/Agent 主机；源查询接口和账号权限。                | 按网络和源依赖选择。                     | [AVEVA Historian](06-industrial/04-aveva.md)                                            |
 | KingHistorian   | 历史读取/实时采集          | Windows；配套客户端/SDK。                        | Linux taosX 需配置 Windows Agent。 | [KingHistorian](06-industrial/05-kinghistorian.md)                                      |

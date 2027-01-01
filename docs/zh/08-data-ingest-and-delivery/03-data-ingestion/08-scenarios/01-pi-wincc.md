@@ -37,7 +37,7 @@ import PiConversion from '../../_partials/_opc-da-pi-conversion.mdx';
 | 质量与数值 | 历史质量状态集、Digital 字典、工程单位、缩放和偏移；质量转换范围见下文 |
 | 配套工具 | 使用映射工具时，向官方支持获取与现场版本匹配的软件、帮助和组件注册说明；它不是 `taosx` 的内置子命令 |
 
-PI 历史回填的依赖和 OPC DA 连接的依赖分别见 [PI](../06-industrial/03-pi/index.md) 和 [OPC DA](../06-industrial/opc-da/index.md)；不要因为一条链路成功，就省略另一条链路的服务身份和权限检查。
+PI 历史回填的依赖和 OPC DA 连接的依赖分别见 [PI](../06-industrial/03-pi/index.md) 和 [OPC DA](../06-industrial/opc/opc-da/index.md)；不要因为一条链路成功，就省略另一条链路的服务身份和权限检查。
 
 ## 2. 回填历史并保存模型基线 {#回填历史并保存模型基线}
 
@@ -111,13 +111,13 @@ PI 历史回填的依赖和 OPC DA 连接的依赖分别见 [PI](../06-industria
 4. 没有 `enabled=0` 行；这个设置可能执行删表，不能用来表示“本批暂不接入”。
 5. 离线结果带回现场后，重新核对对象、点值和服务身份；不能只凭旧快照就确认点表可用于现场。
 
-工具生成点表后，不要绕过原规则直接改一行再上传。需要修改时，调整经过审核的配置或决定，再重新生成，并保留前后差异。手工维护点表时，记录同样的来源和审批，格式见 [OPC DA 点位映射 CSV](../06-industrial/opc-da/01-point-mapping.md)。
+工具生成点表后，不要绕过原规则直接改一行再上传。需要修改时，调整经过审核的配置或决定，再重新生成，并保留前后差异。手工维护点表时，记录同样的来源和审批，格式见 [OPC DA 点位映射 CSV](../06-industrial/opc/opc-da/01-point-mapping.md)。
 
 ## 6. 处理质量 Digital 与数值 {#处理质量-digital-与数值}
 
 <PiConversion sectionNumber={6} startNumber={0} />
 
-CSV 字段和完整的两点示例见 [PI 历史模型接续](../06-industrial/opc-da/01-point-mapping.md#pi-历史模型接续)。目标历史如果使用更细的质量状态，不能为了让任务运行就把所有状态直接归成同一编号；这个语义差异要先取得业务确认。
+CSV 字段和完整的两点示例见 [PI 历史模型接续](../06-industrial/opc/opc-da/01-point-mapping.md#pi-历史模型接续)。目标历史如果使用更细的质量状态，不能为了让任务运行就把所有状态直接归成同一编号；这个语义差异要先取得业务确认。
 
 ## 7. 创建实时任务并小批试运行 {#创建实时任务并小批试运行}
 
@@ -160,7 +160,7 @@ ORDER BY ts DESC LIMIT 20;
 
 | 现象 | 检查顺序与下一步 |
 | --- | --- |
-| 交互可读但服务任务失败 | 检查实际代理服务身份、COM/DCOM、源端授权，按 [OPC DA 连接排查](../06-industrial/opc-da/02-troubleshooting.md) 定位 |
+| 交互可读但服务任务失败 | 检查实际代理服务身份、COM/DCOM、源端授权，按 [OPC DA 连接排查](../06-industrial/opc/opc-da/02-troubleshooting.md) 定位 |
 | 映射报告不完整 | 查数量限制、失败分支和权限，缩小范围后重新采集，不把部分成功当全量 |
 | 地址数与目标数不同 | 检查一源多目标的关系和分批清单，不能随意去掉目标 |
 | 写出新表或原表无新值 | 停止扩大范围，核对目标数据库、模板和明确的列名；不要删除历史表重试 |

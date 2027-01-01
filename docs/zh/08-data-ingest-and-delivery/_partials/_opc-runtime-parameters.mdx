@@ -4,7 +4,7 @@ import Link from '@docusaurus/Link';
 
 下面 34 个名称中包含共用项和别名，不是完整的 OPC 参数；要按每项的条件区分 UA、DA、事件、规则选点和 CSV。同名不代表两个协议或入口都生效，它们也不是独立的 CLI 开关。
 
-[UA 连接参数](../09-reference/03-dsn-and-parameters.md#opcua-connection-options) 和 [DA 连接参数](../09-reference/03-dsn-and-parameters.md#opcda-connection-options) 分别维护。原来的操作和截图见 [OPC UA](../03-data-ingestion/06-industrial/opc-ua/index.md)、[OPC DA](../03-data-ingestion/06-industrial/opc-da/index.md) 和 [OPC UA 告警与事件](../03-data-ingestion/06-industrial/opc-ua/06-alarms-and-events.md)；目标模板和完整的 CSV 字段要按点位模型专题核对，不要从本表推断。
+[UA 连接参数](../09-reference/03-dsn-and-parameters.md#opcua-connection-options) 和 [DA 连接参数](../09-reference/03-dsn-and-parameters.md#opcda-connection-options) 分别维护。原来的操作和截图见 [OPC UA](../03-data-ingestion/06-industrial/opc/opc-ua/index.md)、[OPC DA](../03-data-ingestion/06-industrial/opc/opc-da/index.md) 和 [OPC UA 告警与事件](../03-data-ingestion/06-industrial/opc/opc-ua/06-alarms-and-events.md)；目标模板和完整的 CSV 字段要按点位模型专题核对，不要从本表推断。
 
 ### 35.1 采集与事件 {#采集与事件}
 
@@ -41,7 +41,7 @@ import Link from '@docusaurus/Link';
 | <Link id="opc-runtime-batch-size" /> `batch_size`<br />64 位有符号整数；应使用适量正整数，负数会被拒绝 | 缺省为 1000；显式 0 在上报侧采用 1000，但持久缓存侧仍收到 0<br />单位：上报批次记录数；启用持久化时也影响缓存批次 | 否；启用持久化时应明确使用正值；UA、DA 正式采集和 UA 事件上报；启用持久化且具有任务身份时也用于缓存批次 | 用于各类值的上报凑批，不是单次源 Read/Browse 的节点数、采集总点数或 DA 点位枚举的批量。显式 0 只在上述上报侧改用 1000，持久缓存仍按原值配置，不能认为两层都会自动采用相同的默认值；开启缓存时应使用正值。这个数值也不是整条链路的总缓冲量，调大前要比较排队、内存和目标写入。 |
 | <Link id="opc-runtime-batch-timeout" /> `batch_timeout`<br />64 位有符号整数秒；应使用适量正值，上报侧最大支持 9223372036 秒 | 缺省为 1 秒；显式 0 在上报侧采用 2 秒，在持久缓存侧仍为 0 秒<br />单位：秒，整数；不是毫秒或带单位时长字符串 | 否；启用持久化时应明确使用正值；UA、DA 及 UA 事件的上报凑批；启用持久化且具有任务身份时也影响缓存批次等待 | 用于上报凑批的定时发送，不是 OPC 请求超时、连接超时或端到端最大延迟。省略和显式填写 0 并不等价：省略为 1 秒，0 在上报侧改用 2 秒，但持久缓存仍收到 0 秒。不能统一解释为 0 会自动配置；启用缓存时应使用正值。排队、背压和确认等待仍会增加延迟，要通过同一时间窗口的源值、积压和目标结果验收。 |
 | <Link id="opc-runtime-max-buffered-bytes" /> `max_buffered_bytes`<br />64 位有符号整数；显式值必须为 1..9223372036854775807，含两端 | 未设置时为 67108864 字节，即 64 MiB<br />单位：字节 | 否；显式 0、负数和空字符串均会被拒绝；UA、DA 及 UA 事件向 taosX 上报时，各路上报共享的值缓冲预算 | 缓冲不足时，上报会等待；单条值的估算大小超过预算则报错，不会无限追加数据。这一项只约束对应的上报值缓冲，不覆盖全部排队、编码、进程内存或磁盘持久缓存，不能当成进程内存的硬上限。直接 DSN 不允许用 0 表示默认值；出现背压时，要核对单值大小、下游处理能力和缓存空间，不要只持续增加预算。 |
-| <Link id="opc-runtime-report-timeout" /> `report_timeout`<br />64 位有符号整数；显式有效范围 1..9223372036，含两端 | 未设置时为 60 秒<br />单位：秒，整数 | 否；显式 0、负数和空字符串会被拒绝；UA、DA 及 UA 事件从采集插件向 taosX 建立上报连接、发送数据及等待确认 | 限制对应的上报连接等待，以及一次发送中的写入和确认等待；它不是 OPC Server 请求超时、源读取周期或整个任务的恢复时限。收到确认也不代表目标端的每一行都已写入成功。v3.4.4.2 中，UA/DA 上报失败（包括上报超时）会使采集插件退出；是否重新启动取决于实际外层监控进程和任务重试条件，见 [停止、恢复与限制](../03-data-ingestion/06-industrial/opc-ua/index.md#停止恢复与限制)。直接 DSN 不允许用 0 取得 60 秒的默认值；超时后要分别检查源采集、上报链路和目标结果，避免只调大这个值来掩盖下游阻塞。 |
+| <Link id="opc-runtime-report-timeout" /> `report_timeout`<br />64 位有符号整数；显式有效范围 1..9223372036，含两端 | 未设置时为 60 秒<br />单位：秒，整数 | 否；显式 0、负数和空字符串会被拒绝；UA、DA 及 UA 事件从采集插件向 taosX 建立上报连接、发送数据及等待确认 | 限制对应的上报连接等待，以及一次发送中的写入和确认等待；它不是 OPC Server 请求超时、源读取周期或整个任务的恢复时限。收到确认也不代表目标端的每一行都已写入成功。v3.4.4.2 中，UA/DA 上报失败（包括上报超时）会使采集插件退出；是否重新启动取决于实际外层监控进程和任务重试条件，见 [停止、恢复与限制](../03-data-ingestion/06-industrial/opc/opc-ua/index.md#停止恢复与限制)。直接 DSN 不允许用 0 取得 60 秒的默认值；超时后要分别检查源采集、上报链路和目标结果，避免只调大这个值来掩盖下游阻塞。 |
 
 ### 35.4 持久化与留存 {#持久化与留存}
 

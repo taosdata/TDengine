@@ -125,7 +125,7 @@ Check that the output includes `URI:urn:taosx-opc:client` and that the current t
 
 For ingestion through `taosx run`, use `certificate` and `private_key` for channel certificates and keys, and `auth_certificate` and `auth_private_key` for user certificates and keys. Specify each file with `@` followed by a controlled absolute path on the actual collection host. Encode paths according to DSN rules and quote the complete DSN for the shell. Beyond file existence, verify PEM loading, matching private keys, application URI, validity, and source trust. Do not treat a path on the browser host as a file on a remote taosX-Agent.
 
-For user-certificate authentication, do not also supply a DSN username/password. Provide both the user certificate and its private key. Putting raw PEM text directly in a user-certificate field does not guarantee selection of a user-certificate identity. For the CLI, prefer the `@file_path` form above. Base64, a plain filename, or a server certificate is not the same file representation. After an anonymous endpoint connection succeeds, separately verify authorization for the user-certificate identity. For complete parameters and entry-point differences, see [OPC UA connection parameters](../../../09-reference/03-dsn-and-parameters.md#opcua-connection-options).
+For user-certificate authentication, do not also supply a DSN username/password. Provide both the user certificate and its private key. Putting raw PEM text directly in a user-certificate field does not guarantee selection of a user-certificate identity. For the CLI, prefer the `@file_path` form above. Base64, a plain filename, or a server certificate is not the same file representation. After an anonymous endpoint connection succeeds, separately verify authorization for the user-certificate identity. For complete parameters and entry-point differences, see [OPC UA connection parameters](../../../../09-reference/03-dsn-and-parameters.md#opcua-connection-options).
 
 ## 4. Troubleshooting and renewal {#troubleshooting-and-renewal}
 
@@ -138,4 +138,4 @@ For user-certificate authentication, do not also supply a DSN username/password.
 
 Certificate renewal changes the identity material that must be trusted. Retain the current configuration before maintenance. Approve the new certificate first, then update and verify the task according to the maintenance plan. For rollback, use a paired copy of the original certificate and private key. Do not include private keys in screenshots, logs, support attachments, or version control.
 
-For other task, write, and runtime problems, see [Troubleshooting by symptom](../../../08-operations/06-troubleshooting.md).
+For other task, write, and runtime problems, see [Troubleshooting by symptom](../../../../08-operations/06-troubleshooting.md).

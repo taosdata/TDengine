@@ -73,7 +73,7 @@ Point group and name filters do not guarantee the read scope. When no specific g
 | `ts_transform` / `request_ts_transform` / `received_ts_transform` | Corresponding time transformations. After changes, check units, time zones, and overwrites of identical primary keys. |
 | `tag::type::name` | Multiple tag columns are allowed. Types, names, and per-point values must match the target model. |
 
-The point list uses `enabled`, not `enable`. The figure's help still shows the old spelling; retain the actual downloaded template's column name. The figure also describes `type` as optional with the source type as default, but production startup requires a valid `type` for every point and reports `missing value_type` when it is absent. Successful CSV parsing does not mean startup validation passed. For time column order, CSV quoting, and tag column syntax, see [OPC UA point mapping CSV](opc-ua/02-point-mapping.md). However, point identifiers must use this source's `tag_name`; do not copy the UA point-name column.
+The point list uses `enabled`, not `enable`. The figure's help still shows the old spelling; retain the actual downloaded template's column name. The figure also describes `type` as optional with the source type as default, but production startup requires a valid `type` for every point and reports `missing value_type` when it is absent. Successful CSV parsing does not mean startup validation passed. For time column order, CSV quoting, and tag column syntax, see [OPC UA point mapping CSV](opc/opc-ua/02-point-mapping.md). However, point identifiers must use this source's `tag_name`; do not copy the UA point-name column.
 
 :::warning
 

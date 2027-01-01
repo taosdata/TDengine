@@ -10,4 +10,4 @@ import LegacyRedirect from '../_partials/_legacy-redirect.jsx';
 
 ## 旧版链接跳转
 
-<LegacyRedirect docId="data-ingest-and-delivery/data-ingestion/industrial/opc-ua/index">查看新版文档</LegacyRedirect>
+<LegacyRedirect docId="data-ingest-and-delivery/data-ingestion/industrial/opc/opc-ua/index">查看新版文档</LegacyRedirect>

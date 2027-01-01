@@ -43,11 +43,11 @@ If only the agent host can access the source, first confirm the supported event 
 
 The Point set has four mutually exclusive tabs: **Select Data Points**, **Upload CSV Configuration File**, **Select Points from Tree**, and **Alarms and Events**. Select the last tab for this page. Submission uses only the current tab and does not merge ordinary-Point configuration from other tabs into the event task. To collect both process values and events, create separate Point-value and event tasks and verify each independently.
 
-![OPC UA alarm/event tab, types, source filter, severity, and preview entry](../../../assets/opcua-event-options-v34312.webp)
+![OPC UA alarm/event tab, types, source filter, severity, and preview entry](../../../../assets/opcua-event-options-v34312.webp)
 
 After selection, **Collection Configuration** automatically locks the mode to `event`; do not select `observe` or `subscribe` again. Do not switch back to an ordinary-Point tab to change an event collection interval.
 
-![OPC UA event collection mode automatically locked to event](../../../assets/opcua-event-mode-v34312.webp)
+![OPC UA event collection mode automatically locked to event](../../../../assets/opcua-event-mode-v34312.webp)
 
 ### 2.2 Narrow by type and source {#narrow-by-type-and-source}
 
@@ -58,11 +58,11 @@ After selection, **Collection Configuration** automatically locks the mode to `e
 
 The following image illustrates type-tree selection. Types and NodeIds come from an example Server, not a fixed list available at every site:
 
-![OPC UA event-type tree and parent/child type selection example](../../../assets/alarm-event-02.webp)
+![OPC UA event-type tree and parent/child type selection example](../../../../assets/alarm-event-02.webp)
 
 The following image illustrates a source tree. Replace source names with actual site nodes. If only one production line is needed, do not select the Server root instead of that line.
 
-![OPC UA event-source tree and area selection example](../../../assets/alarm-event-03.webp)
+![OPC UA event-source tree and area selection example](../../../../assets/alarm-event-03.webp)
 
 If type or source lists differ from the administrator's information, first confirm the connected endpoint, security identity, and browse permissions, then refresh using the interface. Refreshing accesses the Server; control its scope. Do not repeatedly refresh the entire tree instead of diagnosing permissions. Even ordinary events without alarm lifecycles can lose business notifications through severity filtering; confirm audit requirements as well.
 
@@ -76,7 +76,7 @@ After selecting at least one event type, click **Generate Preview** and check ea
 | Supertable and fields for each type | Review column names, target types, tag flags, and event primary keys by type or page. Do not check only the first page. |
 | Effective filters | Type, SourceNode, and severity match the selections. For a complete alarm lifecycle, confirm that no severity threshold was set accidentally. |
 
-![OPC UA event rule preview example with types, fields, primary keys, and filters](../../../assets/alarm-event-04.webp)
+![OPC UA event rule preview example with types, fields, primary keys, and filters](../../../../assets/alarm-event-04.webp)
 
 :::note
 
@@ -88,7 +88,7 @@ The preview connects from the taosX host to the source and derives a model from 
 
 For a direct DSN, set `collect_mode` to lowercase `event`. `event_types` must contain at least one complete event-type NodeId, not merely an interface display name. `event_source_filter` uses complete SourceNodes; omitting it adds no source filter. An explicit `event_min_severity` must be `1` to `1000`; `0` does not disable filtering.
 
-Type and source lists use ASCII commas. Semicolons, equals signs, spaces, and other characters must still be encoded according to the complete DSN's URL rules. Shell quoting does not replace encoding, and NodeIds must not be split arbitrarily. If a NodeId identifier itself contains a comma, do not assume backslashes or URL-encoding the entire value preserves it as one list item. First confirm that the supported entry point can express it. Check the actual endpoint and approved scope, then verify real events. For exact types, defaults, and reporting parameters, see [OPC collection and runtime parameters](../../../09-reference/03-dsn-and-parameters.md#opc-runtime-options).
+Type and source lists use ASCII commas. Semicolons, equals signs, spaces, and other characters must still be encoded according to the complete DSN's URL rules. Shell quoting does not replace encoding, and NodeIds must not be split arbitrarily. If a NodeId identifier itself contains a comma, do not assume backslashes or URL-encoding the entire value preserves it as one list item. First confirm that the supported entry point can express it. Check the actual endpoint and approved scope, then verify real events. For exact types, defaults, and reporting parameters, see [OPC collection and runtime parameters](../../../../09-reference/03-dsn-and-parameters.md#opc-runtime-options).
 
 ## 3. Models and verification {#models-and-verification}
 
@@ -171,12 +171,12 @@ Different events with the same source time are distinguished by `event_id`. Dedu
 | Vendor-defined types missing from the list | Check endpoint, type-browsing permissions, and source exposure of type inheritance. A standard type list does not prove vendor types are absent. |
 | Rule preview fails | Confirm selected event types, then check source metadata browsing and plugin logs. A preview is not a target-data query. |
 
-For other task, write, and runtime problems, see [Troubleshooting by symptom](../../../08-operations/06-troubleshooting.md).
+For other task, write, and runtime problems, see [Troubleshooting by symptom](../../../../08-operations/06-troubleshooting.md).
 
 ## 5. Stopping, recovery, and limitations {#stopping-recovery-and-limitations}
 
 After stopping and recovering the original task, check active alarm snapshots and new events after recovery. Snapshot behavior such as ConditionRefresh does not replay all offline event history. The source must guarantee historical audit completeness. Verify severity filtering, disconnection windows, and multiple event types separately.
 
-Cold starts and reconnections attempt to retrieve a snapshot of currently active alarms. If the source does not support or rejects `ConditionRefresh`, subsequent new events may still arrive, but this does not establish that existing active alarms were recovered. If logs show `ConditionRefresh not accepted by server`, ask the source administrator to confirm method support and authorization. Use [Logs and performance](../../../08-operations/03-logs-and-performance.md) to collect logs and target results for the same window. Do not blindly grant alarm acknowledgment or control permissions as a workaround.
+Cold starts and reconnections attempt to retrieve a snapshot of currently active alarms. If the source does not support or rejects `ConditionRefresh`, subsequent new events may still arrive, but this does not establish that existing active alarms were recovered. If logs show `ConditionRefresh not accepted by server`, ask the source administrator to confirm method support and authorization. Use [Logs and performance](../../../../08-operations/03-logs-and-performance.md) to collect logs and target results for the same window. Do not blindly grant alarm acknowledgment or control permissions as a workaround.
 
 Collection on this page does not execute `Acknowledge`, `Confirm`, or `AddComment`, and does not write back to Points. Servers, subscriptions, and browsing still consume resources. Assess subscription scope; read-only does not mean no production impact. The current entry point filters by type, source, and minimum severity. It does not offer arbitrary handwritten `ContentFilter` expressions or per-field selection. A static preview does not verify Server acceptance of a real subscription.

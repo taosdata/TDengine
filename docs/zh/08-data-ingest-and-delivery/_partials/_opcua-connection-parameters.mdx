@@ -2,7 +2,7 @@ import Link from '@docusaurus/Link';
 
 ## 17. OPC UA 连接参数 {#opc-ua-连接参数}
 
-下面 11 个名称只覆盖连接和端点切换，不包含全部采集、浏览、点表、事件和公共任务选项，也不是同名的 CLI 参数。操作步骤和截图见 [OPC UA](../03-data-ingestion/06-industrial/opc-ua/index.md)。
+下面 11 个名称只覆盖连接和端点切换，不包含全部采集、浏览、点表、事件和公共任务选项，也不是同名的 CLI 参数。操作步骤和截图见 [OPC UA](../03-data-ingestion/06-industrial/opc/opc-ua/index.md)。
 
 源地址格式为 `opcua://HOST:PORT/PATH`。主机和端口必填，路径取源端公布的值；插件连接时使用 `opc.tcp`，不要把常见的 4840 当作直接 DSN 的默认端口。匿名、用户名密码和用户证书三种身份由填写的材料推导，没有通用的 `auth_method` 查询键。用户名密码优先，两项必须同时非空；不要与用户证书混填，也不要假定证书身份会优先。
 

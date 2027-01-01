@@ -28,7 +28,7 @@ Kepware、Neuron 是独立的工业网关产品，不属于 taosX 原生连接�
 
 Kepware 先通过设备驱动采集现场数据，并提供 OPC UA 服务；taosX 通过 OPC UA 连接器读取点位，再写入 TDengine。设备驱动和 Kepware 配置由网关管理员维护；taosX 负责其后的 OPC UA 采集和目标写入，不代替网关管理。
 
-使用已部署的 Kepware 时，请网关管理员提供端点、安全策略、认证和一个允许测试的点位，按 [OPC UA](opc-ua/index.md) 完成单点验证。网关安装和专用配置见 [Kepware 集成指南](../../../13-ecosystem-integrations/01-collection/12-kepware.md)。
+使用已部署的 Kepware 时，请网关管理员提供端点、安全策略、认证和一个允许测试的点位，按 [OPC UA](opc/opc-ua/index.md) 完成单点验证。网关安装和专用配置见 [Kepware 集成指南](../../../13-ecosystem-integrations/01-collection/12-kepware.md)。
 
 ## 2. Neuron {#neuron}
 

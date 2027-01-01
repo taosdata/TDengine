@@ -1,6 +1,6 @@
 {
-  "label": "OPC DA",
-  "position": 0,
+  "label": "OPC UA",
+  "position": 1,
   "collapsed": true,
   "link": {
     "type": "doc",

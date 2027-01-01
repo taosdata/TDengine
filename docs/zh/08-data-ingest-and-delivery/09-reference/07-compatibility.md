@@ -44,8 +44,8 @@ taosX 兼容性矩阵按运行方式、平台前提和数据方向给出依赖�
 | --- | --- | --- |
 | Kafka | 匹配发行包、Broker 网络与认证；Kerberos 另备运行环境和 keytab | [Kafka](../03-data-ingestion/04-messages/01-kafka.md) |
 | Pulsar 与涂鸦、MQTT、Sparkplug B | 各自协议、安全和任务配置，不互换参数 | [消息队列](../03-data-ingestion/04-messages/index.md) |
-| OPC UA | 实际采集主机有匹配 OPC 插件，核对证书、点位与安全模式；告警事件独立核查 | [OPC UA](../03-data-ingestion/06-industrial/opc-ua/index.md)、[OPC UA 告警与事件](../03-data-ingestion/06-industrial/opc-ua/06-alarms-and-events.md) |
-| OPC DA | Windows 采集主机，COM/DCOM 与源端权限 | [OPC DA](../03-data-ingestion/06-industrial/opc-da/index.md) |
+| OPC UA | 实际采集主机有匹配 OPC 插件，核对证书、点位与安全模式；告警事件独立核查 | [OPC UA](../03-data-ingestion/06-industrial/opc/opc-ua/index.md)、[OPC UA 告警与事件](../03-data-ingestion/06-industrial/opc/opc-ua/06-alarms-and-events.md) |
+| OPC DA | Windows 采集主机，COM/DCOM 与源端权限 | [OPC DA](../03-data-ingestion/06-industrial/opc/opc-da/index.md) |
 | PI | Windows 采集主机、PI AF Client 2018+、.NET Framework 4.8+，历史和实时分别配置 | [PI](../03-data-ingestion/06-industrial/03-pi/index.md) |
 | AVEVA、KingHistorian、pSpace | 依对应插件、源端接口和运行时限制，不能用 PI 环境代替 | [工业数据采集](../03-data-ingestion/06-industrial/index.md) |
 | MySQL、Oracle、PostgreSQL、SQL Server、MongoDB | 按源版本、驱动/客户端、字段类型和读取方式核对；Oracle 等另查原生依赖 | [数据库](../03-data-ingestion/05-databases/index.md) |

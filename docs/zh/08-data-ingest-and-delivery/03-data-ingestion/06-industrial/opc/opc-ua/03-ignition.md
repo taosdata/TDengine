@@ -36,7 +36,7 @@ sidebar_label: Ignition
 
 下图为 Ignition v8.3.4 界面示意，显示 **General Settings** 中监听、发布地址和安全策略的位置。图中的主机名、地址和用户源是示例，不要直接复制到现场；其他 Ignition 版本以其管理菜单为准。
 
-![Ignition 的监听接口与端点发布地址位置](../../../../assets/opcua-ignition-01.webp)
+![Ignition 的监听接口与端点发布地址位置](../../../../../assets/opcua-ignition-01.webp)
 
 只在 `localhost` 上监听时，跨主机采集无法连接。请管理员在 **Bind Addresses** 中配置获准的接口，在 **Endpoint Addresses** 中添加实际采集主机能访问的地址，再按现场变更流程保存。需要确认监听结果时，由源管理员在 Ignition Windows 主机的 PowerShell 中执行下面的只读命令；端口改成现场实际值：
 
@@ -46,7 +46,7 @@ Get-NetTCPConnection -LocalPort 62541 -State Listen | Select-Object LocalAddress
 
 `LocalAddress` 为 `127.0.0.1` 或 `::1` 时，只允许该主机访问；绑定实际网卡地址时，只接受对应接口的连接。`0.0.0.0` 或 `::` 表示监听所有对应的 IP 接口，仍然要靠防火墙和授权限制访问。没有结果时检查服务和端口；有监听结果也不能证明远端防火墙已经放通。
 
-![Ignition 中安全策略安全模式与用户源的配置位置](../../../../assets/opcua-ignition-05.webp)
+![Ignition 中安全策略安全模式与用户源的配置位置](../../../../../assets/opcua-ignition-05.webp)
 
 上图选中 `Basic256Sha256`、`SignAndEncrypt`，并使用 `default` 用户源，只说明该组合的配置位置；实际账户属于其他已配置用户源时，用对应的用户源。进入 **Permissions** 和 **Default Tag Provider Permissions**，分别审核浏览、读取和订阅需要的权限，不要按旧示例无条件授予 Write、Call 或所有角色权限。
 

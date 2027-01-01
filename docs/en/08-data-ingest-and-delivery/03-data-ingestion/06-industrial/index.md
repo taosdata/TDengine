@@ -13,10 +13,12 @@ Entry point: taosExplorer → Data Ingestion, then select the industrial connect
 
 Even when point names are identical, the meanings of time, quality, and status may differ.
 
+To reduce repeated writes from OPC polling on a per-point basis, see [OPC point change reporting](opc/03-change-reporting.md).
+
 | Source | Guide | Prerequisite checks |
 | --- | --- | --- |
-| OPC UA | [OPC UA](opc-ua/index.md) | Plugin, endpoint security policy, certificate trust, and point/event permissions. |
-| OPC DA | [OPC DA](opc-da/index.md) | Windows collection host, COM/DCOM, and service identity. |
+| OPC UA | [OPC UA](opc/opc-ua/index.md) | Plugin, endpoint security policy, certificate trust, and point/event permissions. |
+| OPC DA | [OPC DA](opc/opc-da/index.md) | Windows collection host, COM/DCOM, and service identity. |
 | PI | [PI](03-pi/index.md) | Windows collection host, PI plugin, AF SDK, Data Archive/AF permissions, and model. |
 | AVEVA Historian | [AVEVA Historian](04-aveva.md) | History/Live mode, tags, and source query permissions. |
 | KingHistorian | [KingHistorian](05-kinghistorian.md) | Windows collection host, vendor client dependencies, point list, and historical/real-time mode. |

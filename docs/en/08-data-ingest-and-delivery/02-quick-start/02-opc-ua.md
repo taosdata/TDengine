@@ -58,7 +58,7 @@ Enter the service address from the perspective of the actual collection host. `1
 
 `original_ts` uses the source timestamp as the target primary key. A fallback time is used if the source timestamp is missing; this cannot establish that the source value was just updated. For the rules, see [Time semantics for regular point values](../08-operations/05-tuning-and-resources.md#inspect-opc-regular-point-value-retention). This section requires a test point with a source timestamp. Compare at the target database's millisecond precision; preserving sub-millisecond parts is not required.
 
-For secure connections, point filtering, and mapping rules, see [OPC UA](../03-data-ingestion/06-industrial/opc-ua/index.md). [OPC UA alarms and events](../03-data-ingestion/06-industrial/opc-ua/06-alarms-and-events.md) uses a different model, so this section's point-value verification does not apply.
+For secure connections, point filtering, and mapping rules, see [OPC UA](../03-data-ingestion/06-industrial/opc/opc-ua/index.md). [OPC UA alarms and events](../03-data-ingestion/06-industrial/opc/opc-ua/06-alarms-and-events.md) uses a different model, so this section's point-value verification does not apply.
 
 ## 4. Verification {#verification}
 
@@ -86,4 +86,4 @@ With `original_ts`, repeated polling that returns the same source timestamp does
 
 :::
 
-If no records are found, start with [No data on first ingestion](05-no-data.md). For full configuration and limitations, see [OPC UA](../03-data-ingestion/06-industrial/opc-ua/index.md). For stopping and recovery, see [Restarts, checkpoints, and store-and-forward](../08-operations/04-restart-and-recovery.md). For other symptoms, see [Troubleshooting by symptom](../08-operations/06-troubleshooting.md).
+If no records are found, start with [No data on first ingestion](05-no-data.md). For full configuration and limitations, see [OPC UA](../03-data-ingestion/06-industrial/opc/opc-ua/index.md). For stopping and recovery, see [Restarts, checkpoints, and store-and-forward](../08-operations/04-restart-and-recovery.md). For other symptoms, see [Troubleshooting by symptom](../08-operations/06-troubleshooting.md).

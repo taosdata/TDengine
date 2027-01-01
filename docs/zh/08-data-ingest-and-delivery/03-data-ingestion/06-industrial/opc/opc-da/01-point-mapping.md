@@ -7,7 +7,7 @@ sidebar_label: 点位映射
 
 import Link from '@docusaurus/Link';
 
-import PiConversion from '../../../_partials/_opc-da-pi-conversion.mdx';
+import PiConversion from '../../../../_partials/_opc-da-pi-conversion.mdx';
 
 # OPC DA 点位映射 CSV {#opc-da-点位映射-csv}
 
@@ -31,7 +31,7 @@ OPC DA 点表用 CSV 维护源 Item ID 与目标库表的对应关系，源标�
 | --- | --- |
 | `tag_name` | 必填，任务内唯一，精确填写源端的 Item ID，例如 `Channel1.Device1.Temperature`。 |
 | `stable`、`tbname` | 必填，指定目标超级表和子表，例如 `opc_{type}` 和 `t_{id}`。`{id}` 使用完整的 Item ID；`{tag_name}` / `{TagName}` 只取最后一个句点后面的片段，跨设备同名末段可能碰撞。 |
-| `enabled` | 可选，只使用 `0` 或 `1`；缺省启用。使用 `enabled`，不要照抄旧表头 `enable`。 |
+| `enabled` | 可选，只使用 `0` 或 `1`；缺省启用。使用 `enabled`，不要照抄旧表头 `enable`。同一个 `tag_name` 不能同时配置为启用和禁用，即使两行位于不同的 CSV，或未开启变化上报。要禁用点位，请修改原行的 `enabled`，不要另加一行。 |
 | `value_col`、`value_transform`、`type` | 保存采集值要保留 `value_col` 表头；这一列单元格为空时列名为 `val`，缺表头不会自动配置值列。表达式引用实际值列名，类型可选覆盖。 |
 | `quality_col` | 保存质量码的目标列；删除这个表头才表示不配置质量列，表头存在但行值为空时使用 `quality`。 |
 | `quality_mode` | 可选；`pi_compatible_v1` 按下文类别转换质量和值，必须同时配置质量列。不配置时保留原质量语义。 |
@@ -47,6 +47,18 @@ OPC DA 点表用 CSV 维护源 Item ID 与目标库表的对应关系，源标�
 :::warning
 `enabled=0` 可能删除点位对应的子表及其历史数据，不只是停止读值。暂停任务要用任务停止操作；提交禁用点表或删除同步前，先评估所有共享该目标表的点，并保全备份。
 :::
+
+### 1.1 按点位上报变化 {#点位变化上报}
+
+OPC DA 轮询可在 CSV 中对单个 Item 设置 `enable_change_reporting=1`。例如，下列温度点把与上次上报值相差 0.5 设为数值变化的门槛（绝对死区），累计量点仍按原方式上报。开启后可减少下游收到的样本，不改变轮询频率，也不改变任务的“上报异常值”设置。
+
+```csv
+tag_name,stable,tbname,value_col,type,quality_col,ts_col,enable_change_reporting,exc_dev
+Mixer.Temperature,temperatures,mixer_temp,val,double,quality,ts,1,0.5
+Meter.Total,meters,meter_total,val,double,quality,ts,0,
+```
+
+源标识仍填写完整的 `tag_name`。上报规则、参数和生效方式见 [OPC 点位变化上报](../03-change-reporting.md)。
 
 ## 2. 单点示例 {#单点示例}
 
@@ -97,7 +109,7 @@ Channel1.Device1.Temperature,1,opcda_meta,t_device1_temperature,val,quality,ts,"
 
 ### 3.1 维护已入库标签 {#维护已入库标签}
 
-资产属性和工业元数据可以按现有管理流程在 [TDengine IDMP](https://idmpdocs.taosdata.com/) 中维护。IDMP 中的属性和 TDengine 库内 TAG 是否联动，要按实际集成配置核对；只修改资产显示，不能认定库内标签已经更新。没有使用 IDMP，或需要直接维护库内 TAG 时，由有权限的管理员执行 SQL，语法见 [修改标签值](../../../../05-tdengine-sql/02-ddl/02-table.md#修改标签值) 和 [批量修改标签值](../../../../05-tdengine-sql/02-ddl/02-table.md#批量修改标签值)。
+资产属性和工业元数据可以按现有管理流程在 [TDengine IDMP](https://idmpdocs.taosdata.com/) 中维护。IDMP 中的属性和 TDengine 库内 TAG 是否联动，要按实际集成配置核对；只修改资产显示，不能认定库内标签已经更新。没有使用 IDMP，或需要直接维护库内 TAG 时，由有权限的管理员执行 SQL，语法见 [修改标签值](../../../../../05-tdengine-sql/02-ddl/02-table.md#修改标签值) 和 [批量修改标签值](../../../../../05-tdengine-sql/02-ddl/02-table.md#批量修改标签值)。
 
 下面的 SQL 仅用于前述独立测试子表；先确认目标对象和原标签，再执行修改：
 
@@ -142,4 +154,4 @@ Furnace01.Temp,1,ts_float32,tb_temp,ts,value,FLOAT,status,pi_compatible_v1,
 Furnace01.State,1,ts_digital,tb_state,ts,value,NCHAR(100),status,pi_compatible_v1,"{""0"":""Idle"",""1"":""Charge""}"
 ```
 
-JSON 内的双引号按 CSV 规则写成两个双引号，不能直接删去引号，也不能把含逗号的字典拆成多列。先在测试任务中预览，核对 `tb_temp` 的值和状态、`tb_state` 的状态名和状态编号，再按 [PI 历史回填与 WinCC 实时采集](../../08-scenarios/01-pi-wincc.md) 验收交接窗口。
+JSON 内的双引号按 CSV 规则写成两个双引号，不能直接删去引号，也不能把含逗号的字典拆成多列。先在测试任务中预览，核对 `tb_temp` 的值和状态、`tb_state` 的状态名和状态编号，再按 [PI 历史回填与 WinCC 实时采集](../../../08-scenarios/01-pi-wincc.md) 验收交接窗口。

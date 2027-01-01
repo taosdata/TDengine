@@ -58,7 +58,7 @@ CREATE DATABASE taosx_opc_demo PRECISION 'ms';
 
 `original_ts` 使用源时间戳作为目标主键。源时间戳缺失时会使用回退时间，不能据此判定源值刚刚更新；规则见 [普通点值的时间解释](../08-operations/05-tuning-and-resources.md#查看-opc-普通点值留存)。本节要求测试点提供源时间戳，按目标库的毫秒精度比较，不要求保留毫秒以下部分。
 
-安全连接、点位筛选和映射规则见 [OPC UA](../03-data-ingestion/06-industrial/opc-ua/index.md)。[OPC UA 告警与事件](../03-data-ingestion/06-industrial/opc-ua/06-alarms-and-events.md) 使用不同模型，不适用本节的点值验收。
+安全连接、点位筛选和映射规则见 [OPC UA](../03-data-ingestion/06-industrial/opc/opc-ua/index.md)。[OPC UA 告警与事件](../03-data-ingestion/06-industrial/opc/opc-ua/06-alarms-and-events.md) 使用不同模型，不适用本节的点值验收。
 
 ## 4. 验收 {#验收}
 
@@ -86,4 +86,4 @@ ORDER BY ts DESC LIMIT 10;
 
 :::
 
-查不到记录时，先按 [首次接入无数据](05-no-data.md) 检查。完整配置和限制见 [OPC UA](../03-data-ingestion/06-industrial/opc-ua/index.md)；停止与恢复见 [重启、断点与存储转发](../08-operations/04-restart-and-recovery.md)，其他症状见 [按症状排障](../08-operations/06-troubleshooting.md)。
+查不到记录时，先按 [首次接入无数据](05-no-data.md) 检查。完整配置和限制见 [OPC UA](../03-data-ingestion/06-industrial/opc/opc-ua/index.md)；停止与恢复见 [重启、断点与存储转发](../08-operations/04-restart-and-recovery.md)，其他症状见 [按症状排障](../08-operations/06-troubleshooting.md)。

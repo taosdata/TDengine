@@ -48,4 +48,4 @@ An old deployment example uses `SignAndEncrypt + Basic128Rsa15`, but this is not
 
 After certificate replacement, recheck the fingerprint and user association. Replacing files in taosExplorer alone is insufficient. After maintenance, verify source values, source times, and new target records. Retain controlled copies of the current certificate and original association configuration. Do not attach private keys to support tickets.
 
-For other task, write, and runtime problems, see [Troubleshooting by symptom](../../../08-operations/06-troubleshooting.md).
+For other task, write, and runtime problems, see [Troubleshooting by symptom](../../../../08-operations/06-troubleshooting.md).

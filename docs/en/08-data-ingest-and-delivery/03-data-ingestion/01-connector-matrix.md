@@ -47,8 +47,8 @@ All tables describe ingestion in the source → TDengine direction. OPC DA, PI, 
 
 | Connector | Reading method | Execution location and dependencies | Proxy selection | Guide |
 | --- | --- | --- | --- | --- |
-| OPC UA | Point-value polling/subscription, event subscription | taosX/Agent host; matching OPC plugin, endpoint policies, and certificates. | Based on source reachability. | [OPC UA](06-industrial/opc-ua/index.md), [OPC UA alarms and events](06-industrial/opc-ua/06-alarms-and-events.md) |
-| OPC DA | Current point-value collection | Windows; OPC plugin, COM/DCOM, and service identity. | Linux taosX requires a Windows Agent. | [OPC DA](06-industrial/opc-da/index.md) |
+| OPC UA | Point-value polling/subscription, event subscription | taosX/Agent host; matching OPC plugin, endpoint policies, and certificates. | Based on source reachability. | [OPC UA](06-industrial/opc/opc-ua/index.md), [OPC UA alarms and events](06-industrial/opc/opc-ua/06-alarms-and-events.md) |
+| OPC DA | Current point-value collection | Windows; OPC plugin, COM/DCOM, and service identity. | Linux taosX requires a Windows Agent. | [OPC DA](06-industrial/opc/opc-da/index.md) |
 | PI | Real-time collection or historical backfill | Windows; PI plugin, AF Client/SDK, .NET, and PI permissions. | Linux taosX requires a Windows Agent. | [PI](06-industrial/03-pi/index.md) |
 | AVEVA Historian | Historical/History/Live queries | taosX/Agent host; source query interface and account permissions. | Based on network and source dependencies. | [AVEVA Historian](06-industrial/04-aveva.md) |
 | KingHistorian | Historical reading/real-time collection | Windows; accompanying client/SDK. | Linux taosX requires a Windows Agent. | [KingHistorian](06-industrial/05-kinghistorian.md) |

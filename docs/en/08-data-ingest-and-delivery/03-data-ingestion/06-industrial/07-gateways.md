@@ -28,7 +28,7 @@ Whether taosX is used depends on the actual data path. An ingestion configuratio
 
 Kepware first collects field data through device drivers and provides an OPC UA service. taosX reads points through the OPC UA connector and writes them to TDengine. The gateway administrator maintains the device drivers and Kepware configuration. taosX handles the subsequent OPC UA collection and target writes; it does not replace gateway management.
 
-For an existing Kepware deployment, ask the gateway administrator for the endpoint, security policy, authentication, and one point authorized for testing. Follow [OPC UA](opc-ua/index.md) to verify that point. For gateway installation and specialized configuration, see the [Kepware integration guide](../../../13-ecosystem-integrations/01-collection/12-kepware.md).
+For an existing Kepware deployment, ask the gateway administrator for the endpoint, security policy, authentication, and one point authorized for testing. Follow [OPC UA](opc/opc-ua/index.md) to verify that point. For gateway installation and specialized configuration, see the [Kepware integration guide](../../../13-ecosystem-integrations/01-collection/12-kepware.md).
 
 ## 2. Neuron {#neuron}
 

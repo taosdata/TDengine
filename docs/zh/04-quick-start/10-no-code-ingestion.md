@@ -189,5 +189,5 @@ LIMIT 5;
 - [MQTT](../08-data-ingest-and-delivery/03-data-ingestion/04-messages/03-mqtt.md)：MQTT 数据接入完整配置说明。
 - [Kafka](../08-data-ingest-and-delivery/03-data-ingestion/04-messages/01-kafka.md)：Kafka 数据接入完整配置说明。
 - [CSV](../08-data-ingest-and-delivery/03-data-ingestion/07-files/01-csv.md)：通过 CSV 文件导入数据。
-- [OPC UA](../08-data-ingest-and-delivery/03-data-ingestion/06-industrial/opc-ua/index.md)：工业 OPC UA 数据接入。
+- [OPC UA](../08-data-ingest-and-delivery/03-data-ingestion/06-industrial/opc/opc-ua/index.md)：工业 OPC UA 数据接入。
 - [可视化管理](08-visual-management.md)：使用 taosExplorer 浏览数据、执行 SQL 和查看工具入口。

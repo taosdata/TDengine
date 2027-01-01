@@ -73,7 +73,7 @@ CSV 应由实际源端生成并审核，不要用另一现场的点表替换。�
 | `ts_transform` / `request_ts_transform` / `received_ts_transform` | 对应的时间变换，修改后检查单位、时区和同主键覆盖。 |
 | `tag::类型::名称` | 可以有多个标签列，类型、名称和逐点值要与目标模型一致。 |
 
-点表使用 `enabled`，不是 `enable`；图中帮助仍显示旧拼写，应保留实际下载模板的列名。图中还将 `type` 写为可选、默认取源类型，但正式启动要求每个点都有有效的 `type`，缺失时会报 `missing value_type`；CSV 解析通过不代表启动校验通过。时间列顺序、CSV 引号和标签列语法见 [OPC UA 点位映射 CSV](opc-ua/02-point-mapping.md)，但点标识必须使用本源的 `tag_name`，不能复制 UA 的点名列。
+点表使用 `enabled`，不是 `enable`；图中帮助仍显示旧拼写，应保留实际下载模板的列名。图中还将 `type` 写为可选、默认取源类型，但正式启动要求每个点都有有效的 `type`，缺失时会报 `missing value_type`；CSV 解析通过不代表启动校验通过。时间列顺序、CSV 引号和标签列语法见 [OPC UA 点位映射 CSV](opc/opc-ua/02-point-mapping.md)，但点标识必须使用本源的 `tag_name`，不能复制 UA 的点名列。
 
 :::warning
 

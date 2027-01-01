@@ -44,7 +44,7 @@ Entry point: taosExplorer → Data Ingestion → OPC UA → Point Set → Downlo
 | `point_id` | Required, unique within a task; for example `ns=2;s=Demo/Temperature` | Numeric, string, GUID, and opaque identifiers use `i=`, `s=`, `g=`, and `b=` respectively. Copy the actual NodeId in full. |
 | `stable` | Required, target supertable | `opc_{type}` separates tables by value type. An object-node template can generate `opc_object`; objects are not read as ordinary numeric Points. |
 | `tbname` | Required, target child table | Can use `t_{ns}_{id#/_}`. Check name conflicts after replacement, not merely whether source Point names differ. |
-| `enabled` | Optional, `1` enables and `0` disables; omitted or empty values mean enabled | Disabling risks table deletion; see the warning above. |
+| `enabled` | Optional, `1` enables and `0` disables; omitted or empty values mean enabled | Disabling risks table deletion; see the warning above. Do not configure the same NodeId as both enabled and disabled, even across CSV files or when change reporting is off. To disable a Point, edit `enabled` in its existing row. |
 | `value_col` | Retain this header to store collected values; an empty cell uses the column name `val` | Omitting the entire header does not configure a value column automatically. Column names and types for the same target structure must be consistent. |
 | `value_transform` | Optional value expression before writing | For example, with value column `val`, use `val * 1.8 + 32` for temperature conversion. Check types and values before and after conversion first. |
 | `type` | Optional value-column type override; an empty value retains the source type | Affects expansion of `{type}`. A type override does not mean arbitrary data can be converted without loss. |
@@ -67,7 +67,7 @@ To report Uncertain and Bad samples, also set `contains_bad=true`. `quality_mode
 
 Explicitly retain at least one nonempty time column. If none of the three time headers exists, the source-time column `ts` is used as a fallback. Do not expect the same fallback when a time header exists but the row value is empty. With multiple time headers, the leftmost determines the primary key, and every row must explicitly name that column. Do not unintentionally change the primary-key source by reordering headers.
 
-Before configuring target time columns, also confirm whether the Server supplies source timestamps. For fallback when UA source timestamps are missing, and differences in request and receive times between polling and subscriptions, see [Interpreting ordinary Point-value times](../../../08-operations/05-tuning-and-resources.md#inspect-opc-regular-point-value-retention). To verify source event time or freshness, first confirm that the source actually supplies timestamps, then compare target columns.
+Before configuring target time columns, also confirm whether the Server supplies source timestamps. For fallback when UA source timestamps are missing, and differences in request and receive times between polling and subscriptions, see [Interpreting ordinary Point-value times](../../../../08-operations/05-tuning-and-resources.md#inspect-opc-regular-point-value-retention). To verify source event time or freshness, first confirm that the source actually supplies timestamps, then compare target columns.
 
 Exported templates typically include the tag columns `tag::VARCHAR(1024)::name`, `BrowseName`, `DisplayName`, `Description`, and `Path`. These are browse information saved at download time, not another set of subscription addresses. Retain them to query by readable names or paths. Add custom plant or production-line tags separately, without duplicating existing tag or Property names.
 
@@ -106,6 +106,17 @@ When reviewing a Point list, use the following names or aliases for `type`. Thes
 
 Type-name parsing is case-insensitive, but `{type}` table-name expansion does not guarantee normalization of aliases to the same name. For example, explicit `f64` and `double` may generate different supertable names. Use a consistent spelling and check actual target tables. Setting the value column to `TIMESTAMP(us)` does not automatically change the time primary key or database precision. `type` and time-column settings such as `ts_col` are different settings.
 
+### 2.3 Point change reporting {#point-change-reporting}
+
+In OPC UA Observe mode (`collect_mode=observe`), set `enable_change_reporting=1` on a variable row. Leaving it empty, setting it to `0`, or omitting it preserves the existing reporting behavior for valid mappings. Subscribe does not support enabled rules, and alarms, events, and object nodes do not load them.
+
+```csv
+point_id,stable,tbname,value_col,type,quality_col,ts_col,enable_change_reporting,span,exc_dev_percent
+ns=2;s=Pump.Pressure,pressures,pump_pressure,val,double,quality,ts,1,50,2
+```
+
+In this example, 2% of the range width of 50 gives a numeric change threshold (deadband) of one source unit. See [OPC point change reporting](../03-change-reporting.md) for reporting rules, parameters, and when configuration changes take effect.
+
 ## 3. A verifiable single-Point example {#a-verifiable-single-point-example}
 
 This example assumes the administrator provides NodeId `ns=2;s=Demo/Temperature`. Replace it with a site Point for actual use. The target supertable expands using type `DOUBLE`. The complete file is:
@@ -131,13 +142,13 @@ Expect source time `ts`, receive time `rts`, value `val`, quality code `quality`
 This procedure appends a mapping to an existing OPC UA or OPC DA task using a CSV Point list. It does not modify rule filters or subscribe to events. OPC DA uses `tag_name` for the source identifier. For other DA-specific requirements, see [OPC DA Point mapping CSV](../opc-da/01-point-mapping.md).
 
 1. Find the original task in the task list. Record its name, target database, actual collection host, and agent, then click **Edit**. First download **CSV File in Use** and retain the original. Confirm that the new Point is not already in the list.
-2. Check **Point Update Mode**. Use `Append` to load additions into the running task, and confirm **Point Update Interval**. Use `Update` only when deletion synchronization is explicitly needed. `None` performs no periodic Point-list updates. Do not expect a running task to collect a new Point immediately just because appending succeeded. Schedule a maintenance window for the first mode change. Save and check task state using [Daily operations](../../../08-operations/01-daily-operations.md), then append Points.
-3. On **Upload CSV Configuration File**, click **Add Data Points**. Enter the complete `point_id` (`tag_name` for DA), `enabled=1`, supertable and child-table mappings, then values, quality, time, and tags individually. Dialog columns come from the original CSV headers and may differ from the image below. If a column is absent, first review the Point list using this page's rules. Do not enter optional column names into other fields.
-4. Click **OK**. Correct duplicate Point identifiers or model validation failures as prompted. Do not bypass duplicate source Point checks by changing the target table name. For agent tasks, also confirm that the agent is online and the Point list has reached the actual collection host.
+2. Check **Point Update Mode**. Use `Append` to load additions into the running task, and confirm **Point Update Interval**. Use `Update` only when deletion synchronization is explicitly needed. `None` performs no periodic Point-list updates. Do not expect a running task to collect a new Point immediately just because appending succeeded. Schedule a maintenance window for the first mode change. Save and check task state using [Daily operations](../../../../08-operations/01-daily-operations.md), then append Points.
+3. On **Upload CSV Configuration File**, click **Add Data Points**. Enter the complete `point_id` (`tag_name` for DA), `enabled=1`, supertable and child-table mappings, then values, quality, time, and tags individually. Dialog columns come from the first CSV in the task configuration and may differ from the image below. Adding points manually requires this CSV to be a writable file. If a column is absent, first review the Point list using this page's rules. Do not enter optional column names into other fields.
+4. Click **OK**. Do not configure the same NodeId as enabled in one row and disabled in another. If one row enables change reporting, only one row for that NodeId may take part in collection. Neither a different spelling of the NodeId nor a different target table bypasses these checks. Other duplicates follow the existing validation rules. For agent tasks, also confirm that the agent is online and the point list has reached the actual collection host.
 5. Click **View Point List**, check the new Point and mapping, then wait for Point-list updates and subsequent collection and writes. The update interval is only a check cycle, not a guarantee of when a new Point reaches the database.
 6. Query the target table by the added mapping in the taosExplorer Data Browser or taos CLI. Check the value, quality, and tags for the same source time, and spot-check that existing Points still update. Successful appending or a new row in the Point list does not replace this verification.
 
-![Example OPC UA mapping form for manually adding Points](../../../assets/opcua-10.webp)
+![Example OPC UA mapping form for manually adding Points](../../../../assets/opcua-10.webp)
 
 `ns=3;i=1003` and the tag values in the image only show input locations. Do not use them directly in the `Demo/Temperature` exercise above. `No.` is only an auxiliary number; `enabled` is the enable field. Time and tag columns follow the task's existing Point list. Adding a Point does not recover all changes before it joined collection. This procedure does not promise lossless data under every failure.
 

@@ -13,7 +13,7 @@ Entry point: PowerShell, Windows Services, and Event Viewer on the actual Window
 
 :::tip
 
-First record the complete error, failing step, actual Windows host, service identity, Server address and ProgID, and plugin version. Browser connectivity does not mean the collection host can access COM. A successful interactive-user test does not mean the service identity has the same permissions. For general log collection, see [Logs and performance](../../../08-operations/03-logs-and-performance.md).
+First record the complete error, failing step, actual Windows host, service identity, Server address and ProgID, and plugin version. Browser connectivity does not mean the collection host can access COM. A successful interactive-user test does not mean the service identity has the same permissions. For general log collection, see [Logs and performance](../../../../08-operations/03-logs-and-performance.md).
 
 :::
 
@@ -91,4 +91,4 @@ Before changing the setting, record the original value and schedule a maintenanc
 
 ## 5. Verification after recovery {#verification-after-recovery}
 
-After the connectivity check passes, read a test Item ID with the same actual service identity, then start the original task. Check the latest source time, Point value, and quality in the target database. Verify both existing and newly added Points. If the problem persists, submit the full error, redacted configuration, runtime identity, plugin architecture, and corresponding Windows events. For diagnostic materials, see [Diagnostic packages and support tickets](../../../08-operations/09-diagnostics.md).
+After the connectivity check passes, read a test Item ID with the same actual service identity, then start the original task. Check the latest source time, Point value, and quality in the target database. Verify both existing and newly added Points. If the problem persists, submit the full error, redacted configuration, runtime identity, plugin architecture, and corresponding Windows events. For diagnostic materials, see [Diagnostic packages and support tickets](../../../../08-operations/09-diagnostics.md).

@@ -199,5 +199,5 @@ This chapter demonstrates a minimal MQTT ingestion flow. For more sources and ad
 - [MQTT](../08-data-ingest-and-delivery/03-data-ingestion/04-messages/03-mqtt.md): Full MQTT ingestion configuration.
 - [Kafka](../08-data-ingest-and-delivery/03-data-ingestion/04-messages/01-kafka.md): Full Kafka ingestion configuration.
 - [CSV](../08-data-ingest-and-delivery/03-data-ingestion/07-files/01-csv.md): Import data from CSV files.
-- [OPC UA](../08-data-ingest-and-delivery/03-data-ingestion/06-industrial/opc-ua/index.md): Industrial OPC UA ingestion.
+- [OPC UA](../08-data-ingest-and-delivery/03-data-ingestion/06-industrial/opc/opc-ua/index.md): Industrial OPC UA ingestion.
 - [Visual Management](08-visual-management.md): Browse data, run SQL, and open tool entry points in Explorer.
