@@ -16,7 +16,7 @@ statsmodels==0.14.6
 # pandas, scipy, scikit-learn, and numpy.
 statsforecast==2.1.1
 # Keep the validated Lite dependency line; Linux Lite requires glibc >= 2.28.
-pyarrow<19
+pyarrow<27
 pyculiarity==0.0.7
 Cython==3.0.11
 pmdarima==2.0.4
